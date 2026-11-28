@@ -692,9 +692,7 @@ pub async fn run_tui_with_summary(
         );
     }
 
-    if app.features.side_panel && app.side_panel.open {
-        populate_side_panel_data(&ctx, &mut app).await;
-    }
+    populate_side_panel_data(&ctx, &mut app).await;
 
     let mut task_state = RunController::default();
     let loop_res: Result<(), Box<dyn std::error::Error>> = async {

@@ -434,6 +434,8 @@ pub struct SidePanelData {
     pub files: Vec<FileTouchRow>,
     pub git_changes: Vec<FileTouchRow>,
     pub git_diff_stat: String,
+    #[serde(default)]
+    pub git_branch: Option<String>,
     pub tools: Vec<ToolSummaryRow>,
     pub mcps: Vec<McpSummaryRow>,
     pub findings: Vec<String>,

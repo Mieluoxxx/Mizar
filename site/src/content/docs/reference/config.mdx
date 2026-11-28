@@ -104,8 +104,8 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时全部跳�
 | `sessionTitle.thinkingLevel` | `string` | `"low"` | 标题摘要思考强度（缺省或无法识别时回退 `"low"`） |
 | `ui.theme` | `string` | `"auto"` | 默认 TUI 主题 |
 | `ui.screenMode` | `string` | `"fullscreen"` | 启动视口模式：`"fullscreen"` \| `"inline"` |
-| `ui.showThinking` | `boolean` | `false` | 默认是否展开模型思考块与完整工具参数 |
-| `ui.verboseExpanded` | `boolean` | `false` | 是否默认以详细展开模式渲染卡片 |
+| `ui.showThinking` | `boolean` | `true` | 默认是否展开模型思考块（快捷键 `Ctrl+O`） |
+| `ui.verboseExpanded` | `boolean` | `false` | 在对话流中按类型分级展开工具参数、输出摘要与 diff 预览（通过 `/settings` 切换） |
 | `ui.sidePanelOpen` | `boolean` | `false` | 终端够宽时是否默认展开右侧分栏面板 |
 | `ui.mouseCapture` | `boolean` | `true`（Fullscreen） | 是否拦截终端鼠标事件（Inline 下默认为 `false`） |
 | `ui.approvalMode` | `string` | `"auto"` | 工具审批默认策略：`"auto"` \| `"ask"` |

@@ -104,8 +104,8 @@ All JSON keys use **camelCase**:
 | `sessionTitle.thinkingLevel` | `string` | `"low"` | Thinking level used when generating titles (falls back to `"low"`) |
 | `ui.theme` | `string` | `"auto"` | Active TUI theme |
 | `ui.screenMode` | `string` | `"fullscreen"` | Launch viewport: `"fullscreen"` \| `"inline"` |
-| `ui.showThinking` | `boolean` | `false` | Expand reasoning blocks & full tool args by default |
-| `ui.verboseExpanded` | `boolean` | `false` | Render verbose tool cards by default |
+| `ui.showThinking` | `boolean` | `true` | Expand reasoning blocks by default (`Ctrl+O`) |
+| `ui.verboseExpanded` | `boolean` | `false` | Render tiered tool arguments, outputs, and diff previews in transcript (toggled via `/settings`) |
 | `ui.sidePanelOpen` | `boolean` | `false` | Open split side panel on startup when terminal is wide enough |
 | `ui.mouseCapture` | `boolean` | `true` (Fullscreen) | Enable mouse capture (`false` by default in Inline mode) |
 | `ui.approvalMode` | `string` | `"auto"` | Default mutating tool gate: `"auto"` \| `"ask"` |

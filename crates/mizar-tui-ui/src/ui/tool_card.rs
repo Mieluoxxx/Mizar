@@ -1,14 +1,12 @@
-//! 工具调用卡片渲染、组上下文计算、窄宽度路径省略与可展开性判定。
-
-use std::collections::HashMap;
+//! 工具调用卡片渲染、组上下文计算与窄宽度路径省略。
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::app::{
-    ChatItem, ToolExtraMeta, ToolState, TranscriptRenderCache, abbreviate_home_path,
-    count_diff_stats, extract_inline_meta, format_diff_stat, format_expanded_tool_args,
-    is_path_arg_tool, is_read_only_compact_tool, truncate_display,
+    ChatItem, ToolExtraMeta, ToolState, abbreviate_home_path, count_diff_stats,
+    extract_inline_meta, format_diff_stat, format_expanded_tool_args, is_path_arg_tool,
+    is_read_only_compact_tool, truncate_display,
 };
 use crate::editor::{char_width, display_width};
 use crate::markdown::{RenderedLine, render_diff_rich, wrap_styled_spans_rich};
@@ -17,10 +15,7 @@ use crate::theme::Theme;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ToolGroupCtx {
     pub is_group_end: bool,
-    pub show_expand_hint: bool,
 }
-
-const EXPAND_HINT_INLINE: &str = " (Ctrl+O 展开)";
 
 pub(super) fn tool_extra_len(extra: Option<&ToolExtraMeta>) -> usize {
     extra.map_or(0, |e| {
@@ -40,111 +35,10 @@ pub(super) fn tool_base_status_code(status: ToolState) -> u8 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn compute_tool_group_ctx(
-    items: &[ChatItem],
-    start_item: usize,
-    idx: usize,
-    tool_extras: &HashMap<String, ToolExtraMeta>,
-    expanded: bool,
-    width: usize,
-    theme: &Theme,
-) -> ToolGroupCtx {
-    compute_tool_group_ctx_with_cache(
-        items,
-        start_item,
-        idx,
-        tool_extras,
-        None,
-        expanded,
-        width,
-        theme,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn compute_tool_group_ctx_cached(
-    items: &[ChatItem],
-    start_item: usize,
-    idx: usize,
-    tool_extras: &HashMap<String, ToolExtraMeta>,
-    cache: &mut TranscriptRenderCache,
-    expanded: bool,
-    width: usize,
-    theme: &Theme,
-) -> ToolGroupCtx {
-    compute_tool_group_ctx_with_cache(
-        items,
-        start_item,
-        idx,
-        tool_extras,
-        Some(cache),
-        expanded,
-        width,
-        theme,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn compute_tool_group_ctx_with_cache(
-    items: &[ChatItem],
-    start_item: usize,
-    idx: usize,
-    tool_extras: &HashMap<String, ToolExtraMeta>,
-    mut cache: Option<&mut TranscriptRenderCache>,
-    expanded: bool,
-    width: usize,
-    theme: &Theme,
-) -> ToolGroupCtx {
+pub(super) fn compute_tool_group_ctx(items: &[ChatItem], idx: usize) -> ToolGroupCtx {
     let is_group_end =
         idx + 1 >= items.len() || !matches!(items[idx + 1], ChatItem::ToolCall { .. });
-    if !is_group_end || expanded {
-        return ToolGroupCtx {
-            is_group_end,
-            show_expand_hint: false,
-        };
-    }
-
-    let mut show_expand_hint = false;
-    let mut j = idx;
-    while let ChatItem::ToolCall {
-        id,
-        name,
-        args_summary,
-        status,
-        output_preview,
-    } = &items[j]
-    {
-        let extra = tool_extras.get(id);
-        let status_code = tool_base_status_code(*status);
-        let extra_len = tool_extra_len(extra);
-        let preview_len = args_summary.len() + output_preview.len() + name.len();
-        let expandable = if let Some(cached) = cache
-            .as_deref()
-            .and_then(|c| c.get_expandable(j, width, status_code, extra_len, preview_len))
-        {
-            cached
-        } else {
-            let computed = is_tool_expandable(&items[j], extra, width, theme);
-            if let Some(c) = cache.as_deref_mut() {
-                c.insert_expandable(j, width, status_code, extra_len, preview_len, computed);
-            }
-            computed
-        };
-        if expandable {
-            show_expand_hint = true;
-            break;
-        }
-        if j == start_item || j == 0 {
-            break;
-        }
-        j -= 1;
-    }
-
-    ToolGroupCtx {
-        is_group_end,
-        show_expand_hint,
-    }
+    ToolGroupCtx { is_group_end }
 }
 
 fn tool_status_glyph(status: ToolState, theme: &Theme) -> (&'static str, Color) {
@@ -340,105 +234,24 @@ fn collapsed_header_budget(
     name: &str,
     abbr_args: &str,
     inline_meta: Option<&str>,
-    show_expand_hint: bool,
     width: usize,
-) -> (bool, bool, usize) {
+) -> (bool, usize) {
     let fixed_w = display_width(glyph) + 1 + display_width(name) + 2;
-    let hint_w = if show_expand_hint {
-        display_width(EXPAND_HINT_INLINE)
-    } else {
-        0
-    };
     let meta_w = inline_meta.map_or(0, |m| 3 + display_width(m));
     let full_args_w = display_width(abbr_args);
 
     if full_args_w == 0 {
         let rem = width.saturating_sub(fixed_w);
-        if meta_w + hint_w <= rem {
-            return (inline_meta.is_some(), show_expand_hint, 0);
-        }
-        if hint_w <= rem {
-            return (false, show_expand_hint, 0);
-        }
-        if meta_w <= rem {
-            return (inline_meta.is_some(), false, 0);
-        }
-        return (false, false, 0);
+        return (inline_meta.is_some() && meta_w <= rem, 0);
     }
 
-    if fixed_w + full_args_w + meta_w + hint_w <= width {
-        return (inline_meta.is_some(), show_expand_hint, full_args_w);
-    }
-    if width.saturating_sub(fixed_w + meta_w + hint_w) >= 16 {
-        return (
-            inline_meta.is_some(),
-            show_expand_hint,
-            width - fixed_w - meta_w - hint_w,
-        );
-    }
-    if width.saturating_sub(fixed_w + hint_w) >= 16 {
-        return (false, show_expand_hint, width - fixed_w - hint_w);
+    if fixed_w + full_args_w + meta_w <= width {
+        return (inline_meta.is_some(), full_args_w);
     }
     if width.saturating_sub(fixed_w + meta_w) >= 12 {
-        return (inline_meta.is_some(), false, width - fixed_w - meta_w);
+        return (inline_meta.is_some(), width - fixed_w - meta_w);
     }
-    (false, false, width.saturating_sub(fixed_w))
-}
-
-pub(super) fn is_tool_expandable(
-    item: &ChatItem,
-    extra: Option<&ToolExtraMeta>,
-    width: usize,
-    theme: &Theme,
-) -> bool {
-    let ChatItem::ToolCall {
-        name,
-        args_summary,
-        status,
-        output_preview,
-        ..
-    } = item
-    else {
-        return false;
-    };
-
-    let inline_meta = resolve_inline_meta(name, *status, output_preview, extra);
-    let abbr_args = abbreviate_home_path(args_summary);
-    let (glyph, _) = tool_status_glyph(*status, theme);
-    let (_, _, args_budget) = collapsed_header_budget(
-        glyph,
-        name,
-        &abbr_args,
-        inline_meta.as_deref(),
-        false,
-        width,
-    );
-    if !abbr_args.is_empty() && display_width(&abbr_args) > args_budget {
-        return true;
-    }
-
-    if matches!(status, ToolState::Error | ToolState::Blocked)
-        || extra
-            .and_then(|e| e.diff_raw.as_deref())
-            .is_some_and(|diff| !diff.trim().is_empty())
-    {
-        return true;
-    }
-    if tool_body(output_preview, extra).lines().any(|line| {
-        !matches!(
-            line.trim(),
-            "" | "(no output)" | "(empty file)" | "（空目录）"
-        )
-    }) {
-        return true;
-    }
-    if *status == ToolState::Drafting
-        && let Some(extra) = extra
-    {
-        return args_summary.ends_with('…') || extra.full_args.contains('\n');
-    }
-    let (expanded_args, extra_arg_lines) = format_expanded_tool_args(name, args_summary, extra);
-    !extra_arg_lines.is_empty() || abbreviate_home_path(&expanded_args) != abbr_args
+    (false, width.saturating_sub(fixed_w))
 }
 
 struct ToolHeaderSpec<'a> {
@@ -485,20 +298,14 @@ fn build_tool_header_base_spans(
     spans
 }
 
-fn build_collapsed_tool_header(spec: &ToolHeaderSpec<'_>, show_expand_hint: bool) -> RenderedLine {
+fn build_collapsed_tool_header(spec: &ToolHeaderSpec<'_>) -> RenderedLine {
     let (glyph, glyph_color) = tool_status_glyph(spec.status, spec.theme);
     let abbr_args = abbreviate_home_path(spec.args);
-    let (use_meta, use_hint, args_budget) = collapsed_header_budget(
-        glyph,
-        spec.name,
-        &abbr_args,
-        spec.inline_meta,
-        show_expand_hint,
-        spec.width,
-    );
+    let (use_meta, args_budget) =
+        collapsed_header_budget(glyph, spec.name, &abbr_args, spec.inline_meta, spec.width);
     let fitted_args = fit_collapsed_tool_args(spec.name, &abbr_args, args_budget);
     let visible_meta = use_meta.then_some(spec.inline_meta).flatten();
-    let mut spans = build_tool_header_base_spans(
+    let spans = build_tool_header_base_spans(
         glyph,
         glyph_color,
         spec.name,
@@ -506,27 +313,56 @@ fn build_collapsed_tool_header(spec: &ToolHeaderSpec<'_>, show_expand_hint: bool
         visible_meta,
         spec.theme,
     );
-    if use_hint {
-        spans.push(Span::styled(
-            EXPAND_HINT_INLINE,
-            Style::default().fg(spec.theme.text_dim),
-        ));
-    }
 
     RenderedLine::hard(Line::from(spans))
 }
 
 fn build_expanded_tool_header(spec: &ToolHeaderSpec<'_>) -> Vec<RenderedLine> {
     let (glyph, glyph_color) = tool_status_glyph(spec.status, spec.theme);
+    let abbr_args = abbreviate_home_path(spec.args);
     let spans = build_tool_header_base_spans(
         glyph,
         glyph_color,
         spec.name,
-        spec.args,
+        &abbr_args,
         spec.inline_meta,
         spec.theme,
     );
     wrap_styled_spans_rich(spans, None, None, spec.width)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolExpandKind {
+    ReadOnly,
+    FileChange,
+    Command,
+    Other,
+}
+
+fn classify_tool_expand(name: &str) -> ToolExpandKind {
+    if is_read_only_compact_tool(name) {
+        ToolExpandKind::ReadOnly
+    } else if matches!(name, "edit" | "write") {
+        ToolExpandKind::FileChange
+    } else if matches!(name, "bash" | "shell" | "exec" | "run_command") {
+        ToolExpandKind::Command
+    } else {
+        ToolExpandKind::Other
+    }
+}
+
+fn push_wrapped_detail_line(
+    dst: &mut Vec<RenderedLine>,
+    text: String,
+    style: Style,
+    body_w: usize,
+) {
+    dst.extend(wrap_styled_spans_rich(
+        vec![Span::styled(text, style)],
+        None,
+        None,
+        body_w,
+    ));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -552,10 +388,7 @@ pub(super) fn build_tool_lines(
         theme,
     };
     if !expanded {
-        out.push(build_collapsed_tool_header(
-            &header,
-            group_ctx.show_expand_hint,
-        ));
+        out.push(build_collapsed_tool_header(&header));
         if group_ctx.is_group_end {
             out.push(RenderedLine::hard(Line::raw("")));
         }
@@ -563,58 +396,136 @@ pub(super) fn build_tool_lines(
     }
 
     let body_w = width.saturating_sub(4).max(4);
-    let prefix = Span::styled("  │ ", Style::default().fg(theme.border));
     let (expanded_args, extra_arg_lines) = format_expanded_tool_args(name, args_summary, extra);
     out.extend(build_expanded_tool_header(&ToolHeaderSpec {
         args: &expanded_args,
         ..header
     }));
 
-    for raw in extra_arg_lines {
-        out.extend(wrap_styled_spans_rich(
-            vec![Span::styled(raw, Style::default().fg(theme.text_dim))],
-            Some(prefix.clone()),
-            Some(prefix.clone()),
-            width,
-        ));
+    let mut detail_lines: Vec<RenderedLine> = Vec::new();
+    let kind = classify_tool_expand(name);
+    let is_err = matches!(status, ToolState::Error | ToolState::Blocked);
+    let diff_opt = extra
+        .and_then(|e| e.diff_raw.as_deref())
+        .filter(|diff| !diff.trim().is_empty());
+
+    // `write` 在已有彩色 diff 时不再重复展开整段文件内容
+    if !extra_arg_lines.is_empty() && !(name == "write" && diff_opt.is_some()) {
+        let arg_limit = if name == "write" { 8 } else { 12 };
+        let total = extra_arg_lines.len();
+        for raw in extra_arg_lines.into_iter().take(arg_limit) {
+            push_wrapped_detail_line(
+                &mut detail_lines,
+                raw,
+                Style::default().fg(theme.text_dim),
+                body_w,
+            );
+        }
+        if total > arg_limit {
+            push_wrapped_detail_line(
+                &mut detail_lines,
+                format!("⋯ 其余 {} 行已折叠", total - arg_limit),
+                Style::default().fg(theme.text_dim),
+                body_w,
+            );
+        }
     }
 
     let mut body = tool_body(output_preview, extra);
-    if let Some(diff) = extra
-        .and_then(|e| e.diff_raw.as_deref())
-        .filter(|diff| !diff.trim().is_empty())
-    {
-        for rl in render_diff_rich(diff, body_w, theme) {
-            let mut spans = vec![prefix.clone()];
-            spans.extend(rl.line.spans);
-            out.push(RenderedLine {
-                line: Line::from(spans),
-                soft_wrapped: rl.soft_wrapped,
-            });
+    if let Some(diff) = diff_opt {
+        const MAX_DIFF_LINES: usize = 24;
+        let diff_lines = render_diff_rich(diff, body_w, theme);
+        let total_diff = diff_lines.len();
+        detail_lines.extend(diff_lines.into_iter().take(MAX_DIFF_LINES));
+        if total_diff > MAX_DIFF_LINES {
+            push_wrapped_detail_line(
+                &mut detail_lines,
+                format!("⋯ 其余 {} 行差异已省略", total_diff - MAX_DIFF_LINES),
+                Style::default().fg(theme.text_dim),
+                body_w,
+            );
         }
-        // 部分回执把同一份差异附在正文末尾，保留说明即可。
+        // 部分回执把同一份差异附在正文末尾，保留说明即可；正常变更回执直接抑制冗余正文。
         body = body
             .trim_end()
             .strip_suffix(diff.trim_end())
             .unwrap_or(body);
-    }
-    if !body.trim().is_empty() {
-        let color = match status {
-            ToolState::Error | ToolState::Blocked => theme.error,
-            _ => theme.text_muted,
-        };
-        for raw in body.lines() {
-            out.extend(wrap_styled_spans_rich(
-                vec![Span::styled(raw.to_owned(), Style::default().fg(color))],
-                Some(prefix.clone()),
-                Some(prefix.clone()),
-                width,
-            ));
+        if !is_err && matches!(name, "edit" | "write") {
+            body = "";
         }
     }
 
-    if group_ctx.is_group_end {
-        out.push(RenderedLine::hard(Line::raw("")));
+    if !body.trim().is_empty() {
+        let color = if is_err {
+            theme.error
+        } else {
+            theme.text_muted
+        };
+        let style = Style::default().fg(color);
+        let lines: Vec<&str> = body.lines().collect();
+        let total = lines.len();
+        match kind {
+            ToolExpandKind::Command => {
+                let limit = if is_err { 16 } else { 8 };
+                if total > limit {
+                    push_wrapped_detail_line(
+                        &mut detail_lines,
+                        format!("⋯ 已省略前 {} 行输出", total - limit),
+                        Style::default().fg(theme.text_dim),
+                        body_w,
+                    );
+                }
+                let start = total.saturating_sub(limit);
+                for raw in &lines[start..] {
+                    push_wrapped_detail_line(&mut detail_lines, (*raw).to_string(), style, body_w);
+                }
+            }
+            ToolExpandKind::ReadOnly => {
+                let limit = if is_err { 16 } else { 6 };
+                for raw in lines.iter().take(limit) {
+                    push_wrapped_detail_line(&mut detail_lines, (*raw).to_string(), style, body_w);
+                }
+                if total > limit {
+                    push_wrapped_detail_line(
+                        &mut detail_lines,
+                        format!("⋯ 其余 {} 行已折叠", total - limit),
+                        Style::default().fg(theme.text_dim),
+                        body_w,
+                    );
+                }
+            }
+            ToolExpandKind::FileChange | ToolExpandKind::Other => {
+                let limit = if is_err { 16 } else { 10 };
+                for raw in lines.iter().take(limit) {
+                    push_wrapped_detail_line(&mut detail_lines, (*raw).to_string(), style, body_w);
+                }
+                if total > limit {
+                    push_wrapped_detail_line(
+                        &mut detail_lines,
+                        format!("⋯ 其余 {} 行已折叠", total - limit),
+                        Style::default().fg(theme.text_dim),
+                        body_w,
+                    );
+                }
+            }
+        }
     }
+
+    let detail_count = detail_lines.len();
+    for (idx, rl) in detail_lines.into_iter().enumerate() {
+        let glyph = if idx + 1 == detail_count {
+            "  ╰ "
+        } else {
+            "  │ "
+        };
+        let mut spans = vec![Span::styled(glyph, Style::default().fg(theme.border))];
+        spans.extend(rl.line.spans);
+        out.push(RenderedLine {
+            line: Line::from(spans),
+            soft_wrapped: rl.soft_wrapped,
+        });
+    }
+
+    out.push(RenderedLine::hard(Line::raw("")));
     out
 }

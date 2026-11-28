@@ -235,6 +235,8 @@ pub struct AppState {
     pub flash_toast: Option<(String, Instant)>,
 
     // 侧栏、导轨、轨迹场景与浮层栈
+    pub git_branch: Option<String>,
+    pub git_dirty: bool,
     pub side_panel: SidePanelState,
     pub side_panel_data: SidePanelData,
     pub touched_files: Vec<FileTouchRow>,
@@ -322,6 +324,8 @@ impl AppState {
             selection_geom: SelectionGeometry::default(),
             last_buffer: None,
             flash_toast: None,
+            git_branch: None,
+            git_dirty: false,
             side_panel: SidePanelState::default(),
             side_panel_data: SidePanelData {
                 context: ContextBreakdownSnapshot {
@@ -586,6 +590,16 @@ impl AppState {
             })
             .unwrap_or(self.default_context_window)
             .max(4_096)
+    }
+
+    pub fn context_usage_pct(&self) -> Option<u64> {
+        let used = self.last_prompt_tokens.filter(|v| *v > 0)?;
+        let window = self.active_context_window().max(used).max(1);
+        Some(
+            ((used as f64 / window as f64) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u64,
+        )
     }
 
     pub fn available_efforts(&self) -> Vec<ReasoningEffort> {

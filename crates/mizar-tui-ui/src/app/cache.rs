@@ -35,15 +35,6 @@ struct CachedItemHeight {
 }
 
 #[derive(Debug, Clone)]
-struct CachedToolExpandable {
-    width: usize,
-    status_code: u8,
-    extra_len: usize,
-    preview_len: usize,
-    expandable: bool,
-}
-
-#[derive(Debug, Clone)]
 struct LruRenderEntry {
     item: CachedItemLines,
     last_used: u64,
@@ -62,13 +53,11 @@ pub(crate) struct StreamingMarkdownPrefixCache {
 
 /// 对话渲染双层缓存：
 /// - `heights` 仅保存每个条目的渲染行数（轻量常驻），支撑 O(N) 整数扫描与视口裁剪；
-/// - `entries` 用 LRU 上限仅缓存视口工作集附近的完整 `Arc<Vec<RenderedLine>>` 高亮结果；
-/// - `expandable` 缓存工具卡展开性判定，避免跨帧重复反序列化 JSON 与渲染 Diff。
+/// - `entries` 用 LRU 上限仅缓存视口工作集附近的完整 `Arc<Vec<RenderedLine>>` 高亮结果。
 #[derive(Debug, Default, Clone)]
 pub struct TranscriptRenderCache {
     heights: HashMap<usize, CachedItemHeight>,
     entries: HashMap<usize, LruRenderEntry>,
-    expandable: HashMap<usize, CachedToolExpandable>,
     pub(crate) span_scratch: Vec<(usize, usize, ItemRenderKey)>,
     pub(crate) streaming_prefix: Option<StreamingMarkdownPrefixCache>,
     clock: u64,
@@ -78,7 +67,6 @@ impl TranscriptRenderCache {
     pub fn clear(&mut self) {
         self.heights.clear();
         self.entries.clear();
-        self.expandable.clear();
         self.streaming_prefix = None;
     }
 
@@ -98,7 +86,6 @@ impl TranscriptRenderCache {
     pub fn invalidate_item(&mut self, idx: usize) {
         self.heights.remove(&idx);
         self.entries.remove(&idx);
-        self.expandable.remove(&idx);
         if self
             .streaming_prefix
             .as_ref()
@@ -110,7 +97,7 @@ impl TranscriptRenderCache {
 
     pub fn invalidate_tool_neighborhood(&mut self, items: &[ChatItem], idx: usize) {
         self.invalidate_item(idx);
-        // 向前失效同一连续工具组（前驱的 `is_group_end` / `show_expand_hint` 可能变化）
+        // 向前失效同一连续工具组（前驱的 `is_group_end` 可能变化）
         let mut cur = idx;
         while cur > 0 {
             cur -= 1;
@@ -174,43 +161,5 @@ impl TranscriptRenderCache {
         {
             self.entries.remove(&evict_idx);
         }
-    }
-
-    pub fn get_expandable(
-        &self,
-        idx: usize,
-        width: usize,
-        status_code: u8,
-        extra_len: usize,
-        preview_len: usize,
-    ) -> Option<bool> {
-        self.expandable.get(&idx).and_then(|c| {
-            (c.width == width
-                && c.status_code == status_code
-                && c.extra_len == extra_len
-                && c.preview_len == preview_len)
-                .then_some(c.expandable)
-        })
-    }
-
-    pub fn insert_expandable(
-        &mut self,
-        idx: usize,
-        width: usize,
-        status_code: u8,
-        extra_len: usize,
-        preview_len: usize,
-        expandable: bool,
-    ) {
-        self.expandable.insert(
-            idx,
-            CachedToolExpandable {
-                width,
-                status_code,
-                extra_len,
-                preview_len,
-                expandable,
-            },
-        );
     }
 }

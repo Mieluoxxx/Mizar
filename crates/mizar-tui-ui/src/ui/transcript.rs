@@ -10,8 +10,7 @@ use ratatui::text::{Line, Span};
 
 use super::chrome::render_inline_pills;
 use super::tool_card::{
-    ToolGroupCtx, build_tool_lines, compute_tool_group_ctx, compute_tool_group_ctx_cached,
-    is_tool_expandable, tool_base_status_code, tool_extra_len,
+    ToolGroupCtx, build_tool_lines, compute_tool_group_ctx, tool_base_status_code, tool_extra_len,
 };
 use super::welcome::build_welcome_section;
 use crate::app::{
@@ -63,23 +62,17 @@ pub fn build_item_lines_for_scrollback(
             status,
             output_preview,
             ..
-        } => {
-            let show_expand_hint = !verbose_expanded && is_tool_expandable(item, extra, w, theme);
-            build_tool_lines(
-                name,
-                args_summary,
-                *status,
-                output_preview,
-                extra,
-                verbose_expanded,
-                ToolGroupCtx {
-                    is_group_end: true,
-                    show_expand_hint,
-                },
-                w,
-                theme,
-            )
-        }
+        } => build_tool_lines(
+            name,
+            args_summary,
+            *status,
+            output_preview,
+            extra,
+            verbose_expanded,
+            ToolGroupCtx { is_group_end: true },
+            w,
+            theme,
+        ),
         ChatItem::Notice { level, text } => build_notice_lines(*level, text, w, theme, emphasis),
     };
     rendered.into_iter().map(|rl| rl.line).collect()
@@ -124,8 +117,7 @@ pub fn build_item_lines_for_scrollback_at(
             output_preview,
         } => {
             let extra = tool_extras.get(id);
-            let group_ctx =
-                compute_tool_group_ctx(items, 0, idx, tool_extras, verbose_expanded, w, theme);
+            let group_ctx = compute_tool_group_ctx(items, idx);
             build_tool_lines(
                 name,
                 args_summary,
@@ -146,7 +138,6 @@ pub fn build_item_lines_for_scrollback_at(
 #[allow(clippy::too_many_arguments)]
 fn build_transcript_item_lines(
     items: &[ChatItem],
-    start_item: usize,
     idx: usize,
     tool_extras: &HashMap<String, ToolExtraMeta>,
     reveal: &RevealController,
@@ -189,16 +180,7 @@ fn build_transcript_item_lines(
             output_preview,
         } => {
             let extra = tool_extras.get(id);
-            let group_ctx = compute_tool_group_ctx_cached(
-                items,
-                start_item,
-                idx,
-                tool_extras,
-                cache,
-                verbose_expanded,
-                width,
-                theme,
-            );
+            let group_ctx = compute_tool_group_ctx(items, idx);
             build_tool_lines(
                 name,
                 args_summary,
@@ -378,20 +360,10 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
                     output_preview,
                 } => {
                     let extra = tool_extras.get(id);
-                    let group_ctx = compute_tool_group_ctx_cached(
-                        items,
-                        start_item,
-                        idx,
-                        tool_extras,
-                        cache,
-                        verbose_expanded,
-                        width_usize,
-                        theme,
-                    );
+                    let group_ctx = compute_tool_group_ctx(items, idx);
                     let extra_len = tool_extra_len(extra);
-                    let status_code = tool_base_status_code(*status)
-                        | if group_ctx.is_group_end { 4 } else { 0 }
-                        | if group_ctx.show_expand_hint { 8 } else { 0 };
+                    let status_code =
+                        tool_base_status_code(*status) | if group_ctx.is_group_end { 4 } else { 0 };
                     ItemRenderKey {
                         width: width_usize,
                         theme_id: theme.id,
@@ -429,7 +401,6 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
             } else {
                 let built = Arc::new(build_transcript_item_lines(
                     items,
-                    start_item,
                     idx,
                     tool_extras,
                     reveal,
@@ -562,7 +533,6 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
             } else {
                 let built = Arc::new(build_transcript_item_lines(
                     items,
-                    start_item,
                     item_idx,
                     tool_extras,
                     reveal,
