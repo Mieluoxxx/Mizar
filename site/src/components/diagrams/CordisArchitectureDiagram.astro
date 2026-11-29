@@ -14,7 +14,7 @@ const isEn = locale === 'en';
 
 <DiagramFrame
   fig="FIG 06"
-  title={isEn ? 'Cordis 33-Crate Architecture & Pure Core Boundaries' : 'Cordis 33-Crate 分层架构与编译隔离红线'}
+  title={isEn ? 'Cordis 34-Crate Architecture & Pure Core Boundaries' : 'Cordis 34-Crate 分层架构与编译隔离红线'}
   caption={caption}
   locale={locale}
 >
@@ -24,8 +24,8 @@ const isEn = locale === 'en';
     height="600"
     role="img"
     aria-label={isEn
-      ? 'Mizar 33-crate layered architecture and compile-time isolation boundary: 28 runtime/plugin crates on the left from host and mizar-client down to cordis microkernel, a strict dependency firewall in the center forbidding tokio/cordis/reqwest/rquickjs/rusqlite and terminal libs on mizar-client*, and 5 pure core crates on the right'
-      : 'Mizar 33 个 Crate 分层架构与编译隔离红线：左侧为宿主与跨端运行时、编排观测、工具/压缩插件、核心服务、HTTP 协议栈与底层 cordis 微内核共 28 个 crate；中间为禁止引入重型运行时的编译隔离红线；右侧为受保护的 5 个纯核心 crate'}
+      ? 'Mizar 34-crate layered architecture and compile-time isolation boundary: 29 runtime/plugin crates on the left from host, mizar-bridge, and mizar-client down to cordis microkernel, a strict dependency firewall in the center forbidding tokio/cordis/reqwest/rquickjs and terminal libs on mizar-client*/mizar-bridge, and 5 pure core crates on the right'
+      : 'Mizar 34 个 Crate 分层架构与编译隔离红线：左侧为宿主、mizar-bridge 与跨端运行时、编排观测、工具/压缩插件、核心服务、HTTP 协议栈与底层 cordis 微内核共 29 个 crate；中间为禁止引入重型运行时的编译隔离红线；右侧为受保护的 5 个纯核心 crate'}
   >
     <defs>
       <pattern id="cord-hatch-firewall" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
@@ -48,30 +48,34 @@ const isEn = locale === 'en';
       </marker>
     </defs>
 
-    {/* ================= 左侧：运行时与插件栈 (28 Crates) ================= */}
+    {/* ================= 左侧：运行时与插件栈 (29 Crates) ================= */}
 
-    {/* 第 1 层：宿主、跨端运行时与装配层 (3) */}
+    {/* 第 1 层：宿主、桥接、跨端运行时与装配层 (4) */}
     <g>
       <rect x="21" y="20" width="514" height="72" fill="var(--grey-2)" stroke="var(--border-strong)" stroke-width="1.3" />
       <rect x="21" y="20" width="514" height="22" fill="var(--grey-3)" stroke="var(--border-strong)" stroke-width="1.3" />
-      <text x="33" y="35" font-size={isEn ? 9.8 : 10.5} font-weight="700" fill="var(--grey-11)">{isEn ? 'L1 Host, Cross-End Client & Spine (3 Crates)' : 'L1 终端宿主、跨端运行时 & 装配层 (3 Crates)'}</text>
+      <text x="33" y="35" font-size={isEn ? 9.8 : 10.5} font-weight="700" fill="var(--grey-11)">{isEn ? 'L1 Host, Bridge, Client & Spine (4 Crates)' : 'L1 终端宿主、桥接、跨端运行时 & 装配层 (4 Crates)'}</text>
       <text x="523" y="35" font-size="9" text-anchor="end" fill="var(--grey-8)">HOST / SPINE</text>
 
-      <rect x="31" y="49" width="146" height="35" fill="var(--grey-1)" stroke="var(--link)" stroke-width="1.1" />
-      <text x="104" y="64" font-size="9.5" font-weight="700" text-anchor="middle" fill="var(--grey-11)">mizar-tui</text>
-      <text x="104" y="77" font-size="8" text-anchor="middle" fill="var(--grey-8)">{isEn ? 'CLI · exec · Terminal IO' : 'CLI · exec · 终端桥接'}</text>
+      <rect x="30" y="49" width="106" height="35" fill="var(--grey-1)" stroke="var(--link)" stroke-width="1.1" />
+      <text x="83" y="64" font-size="9.2" font-weight="700" text-anchor="middle" fill="var(--grey-11)">mizar-tui</text>
+      <text x="83" y="77" font-size="7.5" text-anchor="middle" fill="var(--grey-8)">{isEn ? 'CLI · exec · TUI' : 'CLI · exec · 终端'}</text>
 
-      <line x1="177" y1="66" x2="189" y2="66" stroke="var(--grey-9)" stroke-width="1.2" marker-end="url(#cord-arr-ink)" />
+      <line x1="136" y1="66" x2="146" y2="66" stroke="var(--grey-9)" stroke-width="1.1" marker-end="url(#cord-arr-ink)" />
 
-      <rect x="192" y="49" width="154" height="35" fill="var(--grey-1)" stroke="var(--link)" stroke-width="1.1" />
-      <text x="269" y="64" font-size="9.5" font-weight="700" text-anchor="middle" fill="var(--grey-11)">mizar-client</text>
-      <text x="269" y="77" font-size="7.8" text-anchor="middle" fill="var(--grey-8)">{isEn ? 'Zero TUI deps (Merak)' : '零终端依赖 (Merak 直嵌)'}</text>
+      <rect x="148" y="49" width="118" height="35" fill="var(--grey-1)" stroke="var(--link)" stroke-width="1.1" />
+      <text x="207" y="64" font-size="9.2" font-weight="700" text-anchor="middle" fill="var(--grey-11)">mizar-bridge</text>
+      <text x="207" y="77" font-size="7.4" text-anchor="middle" fill="var(--grey-8)">{isEn ? 'JSON-RPC · Zero TUI' : 'JSON-RPC · 零终端'}</text>
 
-      <line x1="346" y1="66" x2="358" y2="66" stroke="var(--grey-9)" stroke-width="1.2" marker-end="url(#cord-arr-ink)" />
+      <rect x="274" y="49" width="118" height="35" fill="var(--grey-1)" stroke="var(--link)" stroke-width="1.1" />
+      <text x="333" y="64" font-size="9.2" font-weight="700" text-anchor="middle" fill="var(--grey-11)">mizar-client</text>
+      <text x="333" y="77" font-size="7.4" text-anchor="middle" fill="var(--grey-8)">{isEn ? 'Zero TUI (Merak)' : '零终端 (Merak)'}</text>
 
-      <rect x="361" y="49" width="164" height="35" fill="var(--grey-1)" stroke="var(--border-strong)" stroke-width="1.1" />
-      <text x="443" y="64" font-size="9.2" font-weight="700" text-anchor="middle" fill="var(--grey-11)">mizar-agent-spine</text>
-      <text x="443" y="77" font-size="7.8" text-anchor="middle" fill="var(--grey-8)">"spinePlugins" · 7 features</text>
+      <line x1="392" y1="66" x2="402" y2="66" stroke="var(--grey-9)" stroke-width="1.1" marker-end="url(#cord-arr-ink)" />
+
+      <rect x="404" y="49" width="122" height="35" fill="var(--grey-1)" stroke="var(--border-strong)" stroke-width="1.1" />
+      <text x="465" y="64" font-size="8.8" font-weight="700" text-anchor="middle" fill="var(--grey-11)">mizar-agent-spine</text>
+      <text x="465" y="77" font-size="7.4" text-anchor="middle" fill="var(--grey-8)">"spinePlugins" · 7 feat</text>
 
       <rect x="19" y="18" width="4" height="4" fill="var(--grey-1)" stroke="var(--grey-7)" stroke-width="1" />
     </g>
@@ -237,8 +241,8 @@ const isEn = locale === 'en';
       <text x="587" y="42" font-size={isEn ? 9.5 : 10} font-weight="700" text-anchor="middle" fill="var(--callout-danger-ink)">{isEn ? 'COMPILE' : '编译隔离'}</text>
       <text x="587" y="56" font-size={isEn ? 9.5 : 10} font-weight="700" text-anchor="middle" fill="var(--callout-danger-ink)">{isEn ? 'BOUNDARY' : '红线'}</text>
 
-      {/* 五项禁令依赖卡片 */}
-      <rect x="552" y="170" width="70" height="174" fill="var(--grey-2)" stroke="var(--status-outage)" stroke-width="1.3" />
+      {/* 四项禁令依赖卡片 */}
+      <rect x="552" y="170" width="70" height="153" fill="var(--grey-2)" stroke="var(--status-outage)" stroke-width="1.3" />
       <text x="587" y="187" font-size="9.5" font-weight="700" text-anchor="middle" fill="var(--callout-danger-ink)">{isEn ? 'FORBIDDEN' : '禁止引入'}</text>
       <line x1="558" y1="194" x2="616" y2="194" stroke="var(--status-outage)" stroke-width="0.9" />
 
@@ -246,15 +250,14 @@ const isEn = locale === 'en';
       <text x="587" y="233" font-size="9.5" font-weight="700" text-anchor="middle" fill="var(--grey-11)">✕ cordis</text>
       <text x="587" y="254" font-size="9.5" font-weight="700" text-anchor="middle" fill="var(--grey-11)">✕ reqwest</text>
       <text x="587" y="275" font-size="9.5" font-weight="700" text-anchor="middle" fill="var(--grey-11)">✕ rquickjs</text>
-      <text x="587" y="296" font-size="9.5" font-weight="700" text-anchor="middle" fill="var(--grey-11)">✕ rusqlite</text>
-      <line x1="558" y1="306" x2="616" y2="306" stroke="var(--status-outage)" stroke-width="0.7" stroke-dasharray="2 2" />
-      <text x="587" y="321" font-size="7.8" font-weight="700" text-anchor="middle" fill="var(--callout-danger-ink)">✕ ratatui*</text>
-      <text x="587" y="335" font-size="7.5" text-anchor="middle" fill="var(--grey-8)">(client*)</text>
+      <line x1="558" y1="285" x2="616" y2="285" stroke="var(--status-outage)" stroke-width="0.7" stroke-dasharray="2 2" />
+      <text x="587" y="300" font-size="7.8" font-weight="700" text-anchor="middle" fill="var(--callout-danger-ink)">✕ ratatui*</text>
+      <text x="587" y="314" font-size="7" text-anchor="middle" fill="var(--grey-8)">(client*/bridge)</text>
 
       {/* 红线底部说明 */}
       <rect x="552" y="468" width="70" height="86" fill="var(--grey-2)" stroke="var(--status-outage)" stroke-width="1.2" />
       <text x="587" y="489" font-size="9.5" font-weight="700" text-anchor="middle" fill="var(--callout-danger-ink)">{isEn ? 'NO CROSS' : '严禁越界'}</text>
-      <text x="587" y="508" font-size="8.5" text-anchor="middle" fill="var(--grey-9)">{isEn ? 'Async/HTTP' : '异步/HTTP/DB'}</text>
+      <text x="587" y="508" font-size="8.5" text-anchor="middle" fill="var(--grey-9)">{isEn ? 'Async/HTTP/JS' : '异步/HTTP/JS'}</text>
       <text x="587" y="523" font-size="8.5" text-anchor="middle" fill="var(--grey-9)">{isEn ? 'belongs in' : '须上移到'}</text>
       <text x="587" y="538" font-size="8.5" font-weight="600" text-anchor="middle" fill="var(--grey-11)">{isEn ? 'Host layer' : '宿主层'}</text>
 
@@ -336,11 +339,11 @@ const isEn = locale === 'en';
       <line x1="729" y1="262" x2="729" y2="270" stroke="var(--link)" stroke-width="1.2" marker-end="url(#cord-arr-link)" />
       <line x1="729" y1="346" x2="729" y2="363" stroke="var(--link)" stroke-width="1.2" stroke-dasharray="3 2" marker-end="url(#cord-arr-link)" />
 
-      {/* 右下总结卡：33 Crates 统计与边界 */}
+      {/* 右下总结卡：34 Crates 统计与边界 */}
       <rect x="639" y="462" width="180" height="105" fill="var(--grey-3)" stroke="var(--border-strong)" stroke-width="1.2" />
       <text x="729" y="483" font-size={isEn ? 10 : 10.5} font-weight="700" text-anchor="middle" fill="var(--grey-11)">{isEn ? 'Pure Cores (5 Crates)' : '纯核心孤岛 (5 Crates)'}</text>
-      <text x="651" y="503" font-size="9.2" fill="var(--grey-10)">{isEn ? '• 33 Workspace Crates' : '• 全仓 33 Crates Virtual'}</text>
-      <text x="651" y="520" font-size="9.2" fill="var(--grey-9)">{isEn ? '• 28 Runtime + 5 Pure Core' : '• 28 运行时 + 5 纯核心'}</text>
+      <text x="651" y="503" font-size="9.2" fill="var(--grey-10)">{isEn ? '• 34 Workspace Crates' : '• 全仓 34 Crates Virtual'}</text>
+      <text x="651" y="520" font-size="9.2" fill="var(--grey-9)">{isEn ? '• 29 Runtime + 5 Pure Core' : '• 29 运行时 + 5 纯核心'}</text>
       <text x="651" y="537" font-size="9.2" fill="var(--grey-9)">• Rust 1.98 · Ed 2024</text>
       <text x="651" y="554" font-size={isEn ? 8.8 : 9.2} fill="var(--grey-9)">{isEn ? '• Merak & Headless Ready' : '• Merak 跨端 & 无终端回归'}</text>
 

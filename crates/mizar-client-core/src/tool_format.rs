@@ -242,7 +242,7 @@ fn value_inline(val: &Value) -> String {
     }
 }
 
-/// 为展开态（`Ctrl+O`）解析完整参数与附带脚本/写入正文。
+/// 为展开态解析完整参数与附带脚本/写入正文。
 pub fn format_expanded_tool_args(
     name: &str,
     args_summary: &str,

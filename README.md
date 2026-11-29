@@ -54,6 +54,7 @@ cargo install --path crates/mizar-tui
 - **Rules & Skills**: Hierarchical `AGENTS.md` / `CLAUDE.md` discovery under a `64 KiB` budget plus hot-reloaded `SKILL.md` workflows (`<available_skills>` `<location>` pointers read on demand & `/<name>` gestures).
 - **MCP & Codemode**: Connect Stdio/HTTP MCP servers via `mcp.json`, discover large tool catalogs on demand with `tool_search`, and activate the isolated QuickJS (`rquickjs`) `codemode` sandbox on demand (auto-enabled for MCP `codemode` servers or via `--tools codemode` / `codemode.enabled`).
 - **Providers & Persistence**: OpenAI Completions/Responses, Anthropic Messages, and custom gateways configured via `~/.mizar/models.json` or live `/settings`, backed by tolerant append-only JSONL sessions with SHA-256 image blobs (`/tree` branching, B-5 `/compact`, & `/trace` profiler).
+- **Long-Lived Stdio Bridge (`mizar bridge`)**: Machine-readable NDJSON JSON-RPC 2.0 protocol (v1.0) over stdio with dynamic prompt sections, dynamic host tool registration + reverse `tool.invoke` callbacks, runtime MCP/router reload, and graceful shutdown for external hosts.
 
 ### Documentation & Development
 
@@ -63,7 +64,7 @@ cargo install --path crates/mizar-tui
   pnpm --dir site install --frozen-lockfile
   pnpm --dir site dev
   ```
-- **Architecture & Crates**: [`docs/plugins.md`](docs/plugins.md) (33 workspace crates built on `cordis`)
+- **Architecture & Crates**: [`docs/plugins.md`](docs/plugins.md) (34 workspace crates built on `cordis`)
 - **Contributing**: [`CONTRIBUTING.md`](CONTRIBUTING.md) · **Repository Rules**: [`AGENTS.md`](AGENTS.md)
 
 ### License

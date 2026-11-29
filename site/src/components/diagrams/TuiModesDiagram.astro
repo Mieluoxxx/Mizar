@@ -75,7 +75,7 @@ const isEn = locale === 'en';
       {/* 第二个 Turn 块 */}
       <rect x="41" y="200" width="202" height="58" fill="var(--grey-2)" stroke="var(--border)" stroke-width="1" />
       <text x="51" y="218" font-size={isEn ? 9.5 : 10} fill="var(--grey-10)">{isEn ? 'ASST: Updated config merge' : 'ASST: 已更新配置合并逻辑'}</text>
-      <text x="51" y="236" font-size="9.5" fill="var(--grey-8)">{isEn ? 'Ctrl+O expand thinking & args' : 'Ctrl+O 展开思考与完整参数'}</text>
+      <text x="51" y="236" font-size="9.5" fill="var(--grey-8)">{isEn ? 'Ctrl+O toggle thinking blocks' : 'Ctrl+O 展开/折叠思考块'}</text>
       <text x="51" y="250" font-size="9.5" fill="var(--grey-8)">{isEn ? 'Ctrl+T open /trace profiler' : 'Ctrl+T 跳转全屏轨迹分析'}</text>
 
       {/* 2 列 TimelineRail 轨道 */}
@@ -96,7 +96,7 @@ const isEn = locale === 'en';
       <text x="41" y="313" font-size="9.5" fill="var(--grey-8)">{isEn ? 'Tab: effort · /: cmd · !/!!: Bash' : 'Tab: effort · /: 命令 · !/!!: Bash'}</text>
 
       <rect x="31" y="332" width="244" height="26" fill="var(--grey-3)" stroke="var(--border)" stroke-width="1" />
-      <text x="41" y="349" font-size="9.5" fill="var(--grey-10)">deepseek · auto · ↑4.2k · 68t/s</text>
+      <text x="41" y="349" font-size="9.5" fill="var(--grey-10)">{isEn ? '~/mizar (main*) · Ctrl+O · ? help' : '~/mizar (main*) · Ctrl+O 思考 · ?'}</text>
 
       {/* 可拖拽 1 列分割线 */}
       <rect x="275" y="58" width="12" height="300" fill="url(#tui-hatch-panel)" />
@@ -201,7 +201,7 @@ const isEn = locale === 'en';
       <text x="531" y="300" font-size="10" fill="var(--grey-10)">{isEn ? '⠋ Streaming output / active tool card' : '⠋ 当前流式输出 / 工具状态卡片'}</text>
       <rect x="529" y="310" width="270" height="24" fill="var(--grey-2)" stroke="var(--status-ok)" stroke-width="1" />
       <text x="539" y="326" font-size="10" fill="var(--grey-11)">{isEn ? '> Enter prompt or !cmd ...' : '> 输入提示词或 !cmd ...'}</text>
-      <text x="531" y="350" font-size="9.5" fill="var(--grey-8)">{isEn ? 'Status · model · approval · tokens' : '状态栏 · model · approval · tokens'}</text>
+      <text x="531" y="350" font-size="9.5" fill="var(--grey-8)">{isEn ? '~/mizar (main*) · Ctrl+O · ? help' : '~/mizar (main*) · Ctrl+O 思考 · ? 帮助'}</text>
 
       {/* 底部注脚 */}
       <text x="664" y="380" font-size="9.5" text-anchor="middle" fill="var(--grey-9)">

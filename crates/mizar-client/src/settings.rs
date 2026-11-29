@@ -129,7 +129,7 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
             key: "ui.verboseExpanded".into(),
             category: "界面".into(),
             label: "展开工具详情".into(),
-            description: "默认展开工具参数与折叠 diff 预览（快捷键 Ctrl+O）".into(),
+            description: "在对话流中展开工具参数、输出摘要与 diff 预览".into(),
             kind: SettingItemKind::Toggle {
                 value: snap.verbose_expanded,
             },

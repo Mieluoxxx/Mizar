@@ -4,7 +4,7 @@ members = ["crates/*"]
 default-members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.5"
+version = "0.2.6"
 edition = "2024"
 license = "MIT"
 
@@ -63,6 +63,7 @@ mizar-trajectory-core = { path = "crates/mizar-trajectory-core" }
 mizar-trajectory = { path = "crates/mizar-trajectory" }
 mizar-client-core = { path = "crates/mizar-client-core" }
 mizar-client = { path = "crates/mizar-client" }
+mizar-bridge = { path = "crates/mizar-bridge" }
 mizar-tui-ui = { path = "crates/mizar-tui-ui" }
 mizar-tui = { path = "crates/mizar-tui" }
 

@@ -848,16 +848,17 @@ fn render_help_modal(
         ("Ctrl+L", "打开交互式模型选择器（等同 /model）"),
         ("Esc", "取消选区或浮层 -> 暂停当前生成 -> 清空输入"),
         (
-            "Ctrl+C",
-            "复制选区 / 关闭弹窗 / 单击清空输入 / 中断或双击退出",
+            "Ctrl+C / Ctrl+D",
+            "Ctrl+C 复制选区/关弹窗/清空/中断/双击退出；Ctrl+D 空闲退出",
         ),
         (
             "鼠标划词 / 双击 / 三击",
             "应用级分栏选区（自动拼接软换行），松手自动复制；F2 切换鼠标追踪",
         ),
+        ("F3", "Fullscreen ↔ Inline 视图热切"),
         (
             "Ctrl+B / Ctrl+O",
-            "Ctrl+B 开关侧栏；Ctrl+O 展开/折叠思考与完整工具输出",
+            "Ctrl+B 开关侧栏；Ctrl+O 展开/折叠思考过程（工具详情在 /settings 中开启）",
         ),
         (
             "Ctrl+T / /trace",
@@ -874,6 +875,14 @@ fn render_help_modal(
         (
             "Ctrl+R / Ctrl+Z / Ctrl+Y",
             "历史模糊搜索 / 词级撤销 / KillRing 粘回",
+        ),
+        (
+            "Ctrl+W / Ctrl+K / Alt+←→",
+            "向前删词 / 删到行尾 / 按词左右跳转",
+        ),
+        (
+            "PgUp/PgDn / Ctrl+Home/End",
+            "对话区按页上下翻滚 / 跳到对话顶部与底部",
         ),
         (
             "/settings /compact",

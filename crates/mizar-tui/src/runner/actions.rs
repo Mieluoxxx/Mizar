@@ -22,8 +22,8 @@ use mizar_client::settings::{
     apply_runtime_setting_change, persist_setting_change, toggle_spine_module,
 };
 use mizar_client::workspace::{
-    collect_mcps_summary, collect_tools_summary, collect_user_skill_names,
-    collect_workspace_panel_snapshot,
+    collect_git_branch_status, collect_mcps_summary, collect_tools_summary,
+    collect_user_skill_names, collect_workspace_panel_snapshot,
 };
 use mizar_client_core::{HostExtensionFlags, short_id};
 use mizar_instructions::AgentInstructions;
@@ -278,13 +278,18 @@ pub(super) fn populate_tools_and_mcps(ctx: &Context, app: &mut AppState) {
 }
 
 pub(super) async fn populate_side_panel_data(ctx: &Context, app: &mut AppState) {
-    if !app.features.side_panel {
+    if !app.features.side_panel || !app.side_panel.open {
+        let (branch, dirty) = collect_git_branch_status(&app.workspace).await;
+        app.git_branch = branch;
+        app.git_dirty = dirty;
         return;
     }
     app.refresh_context_breakdown();
     app.side_panel_data.files = app.touched_files.clone();
     let snapshot =
         collect_workspace_panel_snapshot(ctx, &app.workspace, Some(&app.session_id)).await;
+    app.git_branch = snapshot.git_branch.clone();
+    app.git_dirty = !snapshot.git_changes.is_empty();
     snapshot.apply_to_side_panel(&mut app.side_panel_data, &app.anomalies);
 }
 
@@ -410,9 +415,7 @@ pub async fn resume_session_into_app(
 
     app.restore_session_view(project_resume_view(&next));
     *active_session = next;
-    if app.features.side_panel && app.side_panel.open {
-        populate_side_panel_data(ctx, app).await;
-    }
+    populate_side_panel_data(ctx, app).await;
     app.set_flash(format!("✓ 已恢复会话 ({})", short_id(target_id)));
     true
 }
@@ -530,9 +533,7 @@ pub(super) async fn handle_action(
                 *active_sid.write().unwrap() = next.id.clone();
                 app.reset_for_new_session(next.id.clone(), title);
                 *active_session = next;
-                if app.features.side_panel && app.side_panel.open {
-                    populate_side_panel_data(ctx, app).await;
-                }
+                populate_side_panel_data(ctx, app).await;
             }
         }
         AppAction::OpenSessionPicker => {
@@ -975,9 +976,7 @@ pub(super) async fn handle_action(
             }
         }
         AppAction::RefreshSidePanelData => {
-            if app.features.side_panel && app.side_panel.open {
-                populate_side_panel_data(ctx, app).await;
-            }
+            populate_side_panel_data(ctx, app).await;
         }
         AppAction::RefreshSidePanelTools => {
             if app.features.side_panel && app.side_panel.open {
@@ -1070,9 +1069,7 @@ pub(super) async fn handle_action(
                         *active_sid.write().unwrap() = next.id.clone();
                         app.restore_session_view(project_fork_view(&next, target_seq));
                         *active_session = next;
-                        if app.features.side_panel && app.side_panel.open {
-                            populate_side_panel_data(ctx, app).await;
-                        }
+                        populate_side_panel_data(ctx, app).await;
                     }
                     Err(err) => {
                         app.push_notice(NoticeLevel::Error, format!("分叉会话失败：{err}"));
