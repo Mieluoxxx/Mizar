@@ -165,6 +165,34 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: sdk/ts/pnpm-lock.yaml
+
+      - name: Verify and pack @mizar/sdk tarball
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          sdk_version=$(node -p "require('./sdk/ts/package.json').version")
+          if [ "$sdk_version" != "$EXPECTED_VERSION" ]; then
+            echo "@mizar/sdk version mismatch: package.json=${sdk_version}, tag=${EXPECTED_VERSION}" >&2
+            exit 1
+          fi
+          pnpm --dir sdk/ts install --frozen-lockfile
+          pnpm --dir sdk/ts typecheck
+          pnpm --dir sdk/ts build
+          mkdir -p release-assets
+          pkg_name=$(cd sdk/ts && npm pack --pack-destination ../../release-assets | tail -n 1)
+          mv "release-assets/${pkg_name}" "release-assets/mizar-sdk-${TAG}.tgz"
+
       - name: Prepare checksums and installer
         run: |
           set -euo pipefail
@@ -172,7 +200,7 @@ jobs:
             cp scripts/install.sh release-assets/install.sh
             chmod 755 release-assets/install.sh
           fi
-          (cd release-assets && sha256sum mizar-*.tar.gz > checksums.txt)
+          (cd release-assets && sha256sum mizar-*.tar.gz mizar-sdk-*.tgz > checksums.txt)
           cat release-assets/checksums.txt
 
       - name: Publish GitHub Release
