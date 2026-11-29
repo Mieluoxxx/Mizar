@@ -1,11 +1,11 @@
 ---
-title: CLI Flags, Exec Contract & Environment Variables
-description: Complete CLI flags for mizar, mizar exec, and mizar update, JSON output schema, exit codes, and environment variables.
+title: CLI Flags, Exec & Bridge Contracts & Env Vars
+description: Complete CLI flags for mizar, mizar exec, mizar bridge, mizar update, and mizar install-tools, JSON schemas, exit codes, and environment variables.
 group: reference
 order: 7
 ---
 
-The `mizar` binary (compiled from `mizar-tui`) exposes four entrypoints sharing the same config resolution, routing logic, and Cordis plugin spine.
+The `mizar` binary exposes five entrypoints sharing the same config resolution, routing logic, and Cordis plugin spine.
 
 ## CLI Entrypoints
 
@@ -13,6 +13,7 @@ The `mizar` binary (compiled from `mizar-tui`) exposes four entrypoints sharing 
 | :--- | :--- | :--- |
 | `mizar [OPTIONS]` | Launch interactive TUI workbench; passing `-p` / `--prompt` / `--prompt-file` enters headless exec | Interactive input or `-p` / `--prompt-file` |
 | `mizar exec [OPTIONS] [<prompt>]` | Headless single-turn execution for CI, benchmarks, and shell scripts | Positional `<prompt>`, `-p`, `--prompt-file`, or piped `stdin` |
+| `mizar bridge [OPTIONS]` | Long-lived stdio NDJSON JSON-RPC 2.0 bridge (protocol v1.0) for external host runtimes | stdin/stdout NDJSON frames (internal logs routed to stderr) |
 | `mizar update [FLAGS]` | Verify SHA-256 and update binary from GitHub Releases | `-v/--version <ver>`, `-f/--force`, `--check`, `-h/--help` |
 | `mizar install-tools [--force] [rg\|fd ...]` | Install or locate managed `rg` & `fd` binaries in `$MIZAR_HOME/bin` | Installs both by default; `--force` reinstalls, with `ghfast.top` mirror fallback |
 
@@ -93,6 +94,32 @@ Each line is a flushed JSON object carrying `type` and `ts_ms`: `session`, `step
 <Callout type="note" title="Secret Redaction & Trace Resolution">
   Diagnostics printed to <code>stderr</code> or triggered by <code>--trace-out</code> write errors are automatically scrubbed against loaded API keys. When both <code>--trace-out</code> and <code>MIZAR_TRACE_OUT</code> are set, the CLI flag wins.
 </Callout>
+
+## `mizar bridge` Long-Lived Protocol (v1.0)
+
+`mizar bridge` (backed by `mizar-bridge`) allows external TypeScript or polyglot hosts to drive Mizar over strictly `\n`-delimited NDJSON JSON-RPC 2.0 on `stdin`/`stdout` (all internal logs go to `stderr`).
+
+### `mizar bridge` Flags
+
+| Flag | Value / Default | Description |
+| :--- | :--- | :--- |
+| `-C`, `--workspace <dir>` | Path (default `.`) | Workspace root directory |
+| `--sessions-dir <dir\|none>` | `MIZAR_SESSIONS_DIR` / `~/.mizar/sessions` | JSONL sessions directory, or `none` / `off` / `memory` to disable (disabled by default when `--isolated`) |
+| `--isolated` | Boolean flag | Skip user `~/.mizar` global config, MCP, skills, and sessions |
+| `--mock` | Boolean flag | Force offline mock LLM route |
+| `--identity <text>` | String | Override system identity prompt (defaults to `DEFAULT_IDENTITY`) |
+| `--identity-file <path>` | File path | Read system identity prompt from file |
+| `--personality <text>` | String | Optional system personality prompt section |
+| `--protocol-version` | — | Print supported bridge protocol version (`1.0`) to `stdout` and exit |
+| `-V`, `--version` | — | Print binary version and exit |
+| `-h`, `--help` | — | Print `mizar bridge` help and exit |
+
+### Protocol Contract & Lifecycle
+
+- **Ready Handshake**: Emits a `bridge.ready` notification once initialized, reporting `protocolVersion: "1.0"`, `bridgeVersion`, `workspace`, `isolated`, `mockMode`, `activeProvider`, and `activeModel`.
+- **19 Forward RPCs**: Covers lifecycle & routing (`runtime.info`, `runtime.shutdown`, `router.reload`), sessions (`session.create`, `session.list`, `session.history`, `session.fork`, `session.compact`), dynamic prompts (`prompt.set_section`, `prompt.remove_section`), dynamic tools (`tools.register`, `tools.unregister`, `tools.list`, `tools.set_session_active`, `tool.emit_update`), MCP management (`mcp.reload`, `mcp.status`), and turn control (`turn.run`, `turn.cancel`).
+- **14 Push Notifications & Reverse `tool.invoke`**: Streams `bridge.ready`, `turn.completed`, `compaction.end`, and 11 `agent.*` events; when a dynamically registered host tool is called, Mizar sends a reverse `tool.invoke` RPC request over the same stdio pipe and awaits the host result (propagating timeouts and cancellation).
+- **Graceful Shutdown**: Exits cleanly with code `0` on `runtime.shutdown` RPC (flushing `{"ok": true}` first), `stdin` EOF, or `SIGTERM` / `SIGINT`, cancelling active runs and disposing MCP/Cordis resources.
 
 ## Environment Variables Reference
 

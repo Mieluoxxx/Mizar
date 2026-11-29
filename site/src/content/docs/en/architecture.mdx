@@ -1,22 +1,22 @@
 ---
-title: 33-Crate Cordis Architecture & Development
-description: Cordis microkernel, 33-crate layered topology (28 runtime + 5 pure core), 3-stage tool waterfall, Cargo features, and static/story gates.
+title: 34-Crate Cordis Architecture & Development
+description: Cordis microkernel, 34-crate layered topology (29 runtime + 5 pure core), 3-stage tool waterfall, Cargo features, and static/story gates.
 group: ops-internals
 order: 11
 ---
 
-Mizar decomposes its entire agent stack into **33 crates** (**28 runtime/plugin crates + 5 pure core crates**) in a virtual Cargo workspace (pinned Rust `1.98.0`, Edition 2024) orchestrated by the `cordis` microkernel via `inject` / `provide` service containers and five event dispatch modes (`emit`, `parallel`, `serial`, `bail`, `waterfall`).
+Mizar decomposes its entire agent stack into **34 crates** (**29 runtime/plugin crates + 5 pure core crates**) in a virtual Cargo workspace (pinned Rust `1.98.0`, Edition 2024) orchestrated by the `cordis` microkernel via `inject` / `provide` service containers and five event dispatch modes (`emit`, `parallel`, `serial`, `bail`, `waterfall`).
 
 <DiagramEmbed
   id="cordis-architecture"
-  caption="FIG 06: Cordis 33-crate layered architecture — 28 runtime/plugin crates on the left and 5 firewall-protected pure core crates on the right."
+  caption="FIG 06: Cordis 34-crate layered architecture — 29 runtime/plugin crates on the left and 5 firewall-protected pure core crates on the right."
 />
 
-## 33-Crate Layered Topology
+## 34-Crate Layered Topology
 
 | Layer | Crates (Count) | Responsibility & Constraints |
 | :--- | :--- | :--- |
-| **L1 Host, Cross-End Client & Spine** (3) | `mizar-tui`, `mizar-client`, `mizar-agent-spine` | Single binary `mizar`, cross-end host runtime (**Merak boundary**: `mizar-client` forbids `ratatui`, `crossterm`, `mizar-tui-ui`), and `"spinePlugins"` assembling 12 optional modules |
+| **L1 Host, Bridge, Client & Spine** (4) | `mizar-tui`, `mizar-bridge`, `mizar-client`, `mizar-agent-spine` | Single binary `mizar` (including `mizar bridge`), terminal-free long-lived stdio JSON-RPC 2.0 host `mizar-bridge`, cross-end host runtime (**Merak/Bridge boundary**: `mizar-client` & `mizar-bridge` forbid `ratatui`, `crossterm`, `mizar-tui-ui`), and `"spinePlugins"` assembling 12 optional modules |
 | **L2 Agent Loop, Trace, Storage & Title** (4) | `mizar-agent-loop`, `mizar-trajectory`, `mizar-session-jsonl`, `mizar-session-title` | `"agentLoop"` core loop, trajectory spans + `RepeatToolGuard`, tolerant `cwd`-bucketed lazy JSONL persistence + SHA-256 blobs (zero version-number rejection), and async session titles |
 | **L3 Tool, Compaction & Instruction Plugins** (9) | `mizar-tools-coding`, `mizar-tool-search`, `mizar-codemode`, `mizar-mcp`, `mizar-skills`, `mizar-tool-fs`, `mizar-tool-time`, `mizar-instructions`, `mizar-compaction` | Hot-toggleable optional Cordis plugins. `mizar-instructions` injects only `"systemPrompt"`; `mizar-skills` registers no tool (injects `<available_skills>` and expands `/<name>` on demand) |
 | **L4 Core Services & LLM Protocol Stack** (4 + 7 = 11) | Core services: `mizar-llm`, `mizar-session`, `mizar-system-prompt`, `mizar-tools`; HTTP & adapters: `mizar-llm-http`, `mizar-llm-retry`, `mizar-llm-router`, `mizar-llm-completions`, `mizar-llm-responses`, `mizar-llm-messages`, `mizar-llm-mock` | Zero HTTP inside core traits; all `reqwest` TLS/SSE traffic isolated inside `mizar-llm-http`; adapters inject `"llm"` |
@@ -24,8 +24,8 @@ Mizar decomposes its entire agent stack into **33 crates** (**28 runtime/plugin 
 | **Pure Core Island** (5) | `mizar-client-core`, `mizar-tui-ui`, `mizar-trajectory-core`, `mizar-image`, `mizar-llm-types` | Zero async runtime or heavy IO dependencies (`mizar-image` handles PNG/JPEG/WebP/GIF magic sniffing, EXIF rotation, 100 MP guard, and 2048 px / 5 MB base64 pipeline) |
 
 <Callout type="danger" title="Two Non-Negotiable Compile-Time Firewalls">
-  1. <strong>Pure Core Boundary</strong>: <code>mizar-client-core</code>, <code>mizar-tui-ui</code>, <code>mizar-trajectory-core</code>, <code>mizar-image</code>, and <code>mizar-llm-types</code> <strong>must never depend on</strong> <code>tokio</code>, <code>cordis</code>, <code>reqwest</code>, <code>rquickjs</code>, or <code>rusqlite</code>.<br />
-  2. <strong>Cross-End Merak Boundary</strong>: <code>mizar-client</code> and <code>mizar-client-core</code> <strong>must never depend on</strong> <code>ratatui</code>, <code>crossterm</code>, or <code>mizar-tui-ui</code>.
+  1. <strong>Pure Core Boundary</strong>: <code>mizar-client-core</code>, <code>mizar-tui-ui</code>, <code>mizar-trajectory-core</code>, <code>mizar-image</code>, and <code>mizar-llm-types</code> <strong>must never depend on</strong> <code>tokio</code>, <code>cordis</code>, <code>reqwest</code>, or <code>rquickjs</code>.<br />
+  2. <strong>Cross-End Merak & Bridge Boundary</strong>: <code>mizar-client</code>, <code>mizar-client-core</code>, and <code>mizar-bridge</code> <strong>must never depend on</strong> <code>ratatui</code>, <code>crossterm</code>, or <code>mizar-tui-ui</code>.
 </Callout>
 
 ## Cordis Plugins & 3-Stage Tool Waterfall

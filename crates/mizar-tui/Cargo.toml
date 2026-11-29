@@ -19,6 +19,7 @@ cordis = { workspace = true }
 crossterm = { workspace = true, features = ["event-stream"] }
 mizar-agent-loop = { workspace = true }
 mizar-agent-spine = { workspace = true }
+mizar-bridge = { workspace = true }
 mizar-client = { workspace = true }
 mizar-client-core = { workspace = true }
 mizar-instructions = { workspace = true }

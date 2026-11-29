@@ -166,12 +166,12 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'CLI & Env Vars',
         },
         title: {
-          zh: 'CLI 参数、Exec 输出契约与环境变量',
-          en: 'CLI Flags, Exec Contract & Environment Variables',
+          zh: 'CLI 参数、Exec 与 Bridge 契约及环境变量',
+          en: 'CLI Flags, Exec & Bridge Contracts & Env Vars',
         },
         description: {
-          zh: 'mizar / mizar exec / mizar update 全量命令行参数、JSON 输出 Schema、退出码与全部环境变量。',
-          en: 'Complete CLI flags for mizar, mizar exec, and mizar update, JSON output schema, exit codes, and environment variables.',
+          zh: 'mizar / mizar exec / mizar bridge / mizar update 全量命令行参数、JSON 输出 Schema、退出码与全部环境变量。',
+          en: 'Complete CLI flags for mizar, mizar exec, mizar bridge, and mizar update, JSON schemas, exit codes, and environment variables.',
         },
       },
       {
@@ -239,12 +239,12 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'Architecture & Dev',
         },
         title: {
-          zh: '33-Crate Cordis 微内核架构与开发指南',
-          en: '33-Crate Cordis Architecture & Development',
+          zh: '34-Crate Cordis 微内核架构与开发指南',
+          en: '34-Crate Cordis Architecture & Development',
         },
         description: {
-          zh: 'Cordis 微内核、33 个 Crate 分层（28 运行时 + 5 纯核心）、三段工具管线、feature 门控与静态/用户故事验收。',
-          en: 'Cordis microkernel, 33-crate layered topology (28 runtime + 5 pure core), tool waterfall, Cargo features, and static/story gates.',
+          zh: 'Cordis 微内核、34 个 Crate 分层（29 运行时 + 5 纯核心）、三段工具管线、feature 门控与静态/用户故事验收。',
+          en: 'Cordis microkernel, 34-crate layered topology (29 runtime + 5 pure core), tool waterfall, Cargo features, and static/story gates.',
         },
       },
     ],

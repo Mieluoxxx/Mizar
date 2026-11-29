@@ -188,3 +188,14 @@
 | 发送用户图片或让工具返回图片，检查 JSONL 文件与同级 `blobs/` 目录；手工删除其中某个 `blobs/<sha256>` 后 `--resume <id>` 恢复会话。 | JSONL 事件行中图片 `data` 存为 `"blob:sha256:<hex>"`，同级 `blobs/<sha256>` 保存去重后的原始 base64；删除 blob 后恢复不报错崩溃，仅剔除丢失的图片附件并记告警日志，其余文本与完好附件正常载入。 |
 | 向既有 `.jsonl` 文件首行写入更高整数 `formatVersion`（如 `999`）或 `0`、插入未知 `record` 行、未知 `event`（保留 `seq`）、`header-patch` 补丁及末尾不带换行的半截 JSON 尾行，再执行恢复与续写。 | 高版本与 `0` 版本均正常打开不被拒；未知事件和截断尾行安全跳过，已有历史与标题补丁准确还原；续写前自动补齐 `\n` 不粘行，新事件的 `seq` 严格大于跳过的 `max_persisted_seq`。 |
 | 将 `MIZAR_SESSIONS_DIR` 指向不可写路径启动 TUI；另在合法目录启动后将目标会话目录改为只读并继续运行及退出。 | 启动不可写时 TUI 立即显式注入 `NoticeLevel::Error`（「会话持久化初始化失败，当前会话未落盘」），`mizar exec` 以 `storage` 退出码 1 失败；运行期或退出 `flush` 失败（含 `last_error()` 非空）时 TUI 与 CLI 均显式报错退出，绝不静默丢数据。 |
+
+## S16. 长驻 stdio JSON-RPC 2.0 桥接协议（`mizar bridge`）（Agent）
+
+独立上下文的 Agent 使用本地构建的 `mizar bridge`，通过管道驱动 stdin/stdout（逐行按 `\n` 解析 NDJSON 帧并独立采集 stderr）。
+
+| 操作 | 可观测结果 |
+| --- | --- |
+| 分别运行 `mizar bridge --protocol-version`、`mizar bridge --version` 与 `mizar bridge --help`。 | `--protocol-version` 仅向 stdout 输出 `1.0` 并以退出码 0 退出；`--version` 输出 `mizar <version>`；`--help` 列出桥接选项并退出 0。 |
+| 启动 `mizar bridge --isolated --mock --sessions-dir none`，检查首帧并依次调用 `runtime.info`、`session.create`、`prompt.set_section`、`tools.register`、`tools.list`。 | stdout 每行均为合法 JSON-RPC 2.0 帧（所有内部日志仅出现在 stderr）；首帧为 `bridge.ready` 通知，含 `protocolVersion == "1.0"`、`mockMode == true`、`activeProvider == "mock"`；`runtime.info` 同含 `protocolVersion == "1.0"`、`bridgeVersion` 与完整工具清单；注册的动态工具立即出现在 `tools.list` 中。 |
+| 通过 `tools.register` 注册一个宿主动态工具并启用 `tools.set_session_active`，向本地回放端点（或 mock 会话）发送 `turn.run` 触发该工具调用，在 `tool.invoke` 反向请求到达时由宿主返回工具结果，再中途测试一次 `turn.cancel`。 | 模型调用动态工具时 Mizar 经 stdout 发出 `tool.invoke` 反向 RPC 请求，收到宿主响应后继续推理并连续推送 `agent.*` 流式事件与最终 `turn.completed`；`turn.cancel` 命中在途回合返回 `cancelled: true` 并收敛终止。 |
+| 在空闲态分别通过发送 `runtime.shutdown` RPC、关闭子进程 stdin（EOF）以及发送 `SIGTERM` 终止三个独立 `mizar bridge` 实例。 | `runtime.shutdown` 返回 `{"ok": true}` 后再退出，进程以退出码 0 干净结束；EOF 与 `SIGTERM` 均取消在途任务、释放 MCP/Cordis 资源并在数秒内优雅退出。 |

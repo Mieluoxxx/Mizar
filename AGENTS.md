@@ -4,10 +4,11 @@ Mizar 是 Rust 编写的终端 AI 编程 Agent（微内核 `cordis` + 多 crate 
 
 ## 架构边界
 
-- **零异步/运行时边界**：`mizar-client-core`、`mizar-tui-ui`、`mizar-llm-types`、`mizar-trajectory-core`、`mizar-image` 禁止引入 `tokio` / `cordis` / `reqwest` / `rquickjs` / `rusqlite`。
-- **零终端依赖边界**：`mizar-client` 与 `mizar-client-core` 禁止引入 `ratatui` / `crossterm` / `mizar-tui-ui`（确保 Merak Desktop 可直嵌）。
+- **零异步/运行时边界**：`mizar-client-core`、`mizar-tui-ui`、`mizar-llm-types`、`mizar-trajectory-core`、`mizar-image` 禁止引入 `tokio` / `cordis` / `reqwest` / `rquickjs`。
+- **零终端依赖边界**：`mizar-client`、`mizar-client-core` 与 `mizar-bridge` 禁止引入 `ratatui` / `crossterm` / `mizar-tui-ui`（确保 Merak Desktop 可直嵌与无头桥接零终端依赖）。
 - **Workspace 依赖**：新增依赖统一进根 `Cargo.toml` 的 `[workspace.dependencies]`，子 crate 写 `{ workspace = true }` 并带 `[lints] workspace = true`。
 - **文档与参考仓**：改 crate 结构 / `inject` / 服务名时同步更新 `docs/plugins.md`；`references/` 为 TS 原版参考，**禁止 `git add`**。
+- **会话持久化**：采用 `mizar-session-jsonl` 宽容只追加 JSONL（默认 `~/.mizar/sessions/<encoded-cwd>/<YYYYMMDDTHHMMSSZ>_<id>.jsonl`，图片外置 `blobs/<sha256>`，`MIZAR_SESSIONS_DIR` 可覆写）；不要读取旧版残留的 `sessions.sqlite`。
 
 ## 验证策略
 

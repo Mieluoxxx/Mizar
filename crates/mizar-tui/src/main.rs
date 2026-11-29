@@ -2,6 +2,7 @@
 //!
 //! 子命令：
 //! - `mizar exec [<prompt>]`：非交互单次无头执行（无 explicit prompt 且 stdin 非 TTY 时读取 stdin 至 EOF）
+//! - `mizar bridge [OPTIONS]`：启动长驻 stdio NDJSON JSON-RPC 2.0 桥接服务
 //! - `mizar update [--version <ver>] [--force] [--check]`：从 GitHub Releases 检查并更新 `mizar` 二进制
 //! - `mizar install-tools [--force] [rg|fd ...]` 可为离线环境预先备齐搜索工具。
 //!
@@ -133,11 +134,13 @@ Terminal-native AI coding workbench
 Usage:
   mizar [OPTIONS]
   mizar exec [OPTIONS] [<prompt>]
+  mizar bridge [OPTIONS]
   mizar update [OPTIONS]
   mizar install-tools [--force] [rg|fd ...]
 
 Commands:
   exec                          Run a single non-interactive task and exit
+  bridge                        Run long-lived NDJSON JSON-RPC 2.0 bridge over stdio
   update                        Check and install the latest release binary
   install-tools                 Install or locate ripgrep and fd for Mizar
 
@@ -519,6 +522,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some((cmd, rest)) = raw_args.split_first() {
         let result = match cmd.as_str() {
+            "bridge" => Some(mizar_bridge::run_bridge_cli(rest).await),
             "update" => Some(run_update_cli(rest).await),
             "install-tools" => Some(run_install_tools_cli(rest).await),
             _ => None,
