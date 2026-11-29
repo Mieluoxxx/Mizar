@@ -65,6 +65,7 @@ cargo install --path crates/mizar-tui
   pnpm --dir site dev
   ```
 - **Architecture & Crates**: [`docs/plugins.md`](docs/plugins.md) (34 workspace crates built on `cordis`)
+- **TypeScript SDK**: [`sdk/ts/`](sdk/ts/) (`@mizar/sdk`, zero runtime dependencies, bundled as `mizar-sdk-<tag>.tgz` on GitHub Releases)
 - **Contributing**: [`CONTRIBUTING.md`](CONTRIBUTING.md) · **Repository Rules**: [`AGENTS.md`](AGENTS.md)
 
 ### License

@@ -121,6 +121,34 @@ Each line is a flushed JSON object carrying `type` and `ts_ms`: `session`, `step
 - **14 Push Notifications & Reverse `tool.invoke`**: Streams `bridge.ready`, `turn.completed`, `compaction.end`, and 11 `agent.*` events; when a dynamically registered host tool is called, Mizar sends a reverse `tool.invoke` RPC request over the same stdio pipe and awaits the host result (propagating timeouts and cancellation).
 - **Graceful Shutdown**: Exits cleanly with code `0` on `runtime.shutdown` RPC (flushing `{"ok": true}` first), `stdin` EOF, or `SIGTERM` / `SIGINT`, cancelling active runs and disposing MCP/Cordis resources.
 
+### Official TypeScript SDK (`@mizar/sdk`)
+
+Each GitHub Release also publishes the zero-runtime-dependency `@mizar/sdk` tarball (`mizar-sdk-<tag>.tgz`, source in `sdk/ts/`), providing a strict `\n`-delimited NDJSON parser, typed methods for all 19 RPCs and 14 events, reverse `tool.invoke` callbacks, `onUnexpectedExit`, and SHA-256 verified binary resolution (`mizar-sdk install` / `ensureMizarBinary`):
+
+```sh title="Install and provision @mizar/sdk"
+pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.2.6/mizar-sdk-v0.2.6.tgz
+pnpm exec mizar-sdk install   # Download and SHA-256 verify matching mizar binary
+```
+
+```ts title="Drive a long-lived session with MizarClient"
+import { MizarClient, ensureMizarBinary } from "@mizar/sdk";
+
+await ensureMizarBinary();
+const client = new MizarClient({
+  workspace: process.cwd(),
+  onUnexpectedExit: ({ code, signal }) => {
+    console.error(`mizar bridge exited: code=${code} signal=${signal}`);
+  },
+});
+
+await client.start();
+const { sessionId } = await client.createSession({ title: "sdk-demo" });
+const off = client.on("agent.text_delta", (ev) => process.stdout.write(ev.text));
+await client.runTurnAndWait({ sessionId, input: "Summarize README.md" });
+off();
+await client.stop();
+```
+
 ## Environment Variables Reference
 
 ### 1. LLM Routing & Credentials

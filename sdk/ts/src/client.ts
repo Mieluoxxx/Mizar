@@ -1,0 +1,610 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+
+import {
+  MIZAR_SDK_VERSION,
+  SUPPORTED_PROTOCOL_MAJOR,
+  ensureMizarBinary,
+  parseProtocolMajor,
+  resolveMizarBinary,
+} from "./binary.js";
+import { attachNdjsonReader } from "./ndjson.js";
+import type {
+  BridgeEventMap,
+  BridgeEventName,
+  BridgeReadyEvent,
+  CompactReport,
+  DynamicToolSpec,
+  JsonRpcErrorObject,
+  JsonRpcId,
+  JsonRpcNotification,
+  JsonRpcRequest,
+  JsonRpcResponse,
+  McpReloadParams,
+  McpServerStatus,
+  ProviderInfo,
+  RuntimeInfoResponse,
+  SessionHeader,
+  ToolInvokeHandler,
+  ToolInvokeRequest,
+  ToolRuntimeInfo,
+  TurnCompletedEvent,
+  TurnRunAck,
+  TurnRunParams,
+  UnexpectedExitInfo,
+} from "./types.js";
+
+export class MizarRpcError extends Error {
+  readonly code: number;
+  readonly data?: unknown;
+
+  constructor(err: JsonRpcErrorObject) {
+    super(err.message);
+    this.name = "MizarRpcError";
+    this.code = err.code;
+    this.data = err.data;
+  }
+}
+
+export interface MizarClientOptions {
+  binaryPath?: string;
+  autoDownload?: boolean;
+  version?: string;
+  releaseBaseUrl?: string;
+  cacheDir?: string;
+  workspace: string;
+  sessionsDir?: string | "none";
+  isolated?: boolean;
+  mock?: boolean;
+  identity?: string;
+  identityFile?: string;
+  personality?: string;
+  env?: Record<string, string | undefined>;
+  requestTimeoutMs?: number;
+  onStderr?: (line: string) => void;
+  onUnexpectedExit?: (info: UnexpectedExitInfo) => void;
+}
+
+interface PendingRpc {
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+type EventListener = (payload: unknown) => void;
+type AnyEventListener = (event: { event: string; payload: unknown }) => void;
+type UnexpectedExitListener = (info: UnexpectedExitInfo) => void;
+
+export class MizarClient {
+  private readonly opts: MizarClientOptions;
+  private proc: ChildProcessWithoutNullStreams | null = null;
+  private stopStdoutReader: (() => void) | null = null;
+  private stopStderrReader: (() => void) | null = null;
+  private nextId = 1;
+  private stopping = false;
+  private readonly pending = new Map<string, PendingRpc>();
+  private readonly listeners = new Map<string, Set<EventListener>>();
+  private readonly anyListeners = new Set<AnyEventListener>();
+  private readonly unexpectedExitListeners = new Set<UnexpectedExitListener>();
+  private toolInvokeHandler: ToolInvokeHandler | null = null;
+  private readyInfo: BridgeReadyEvent | null = null;
+
+  constructor(opts: MizarClientOptions) {
+    this.opts = opts;
+  }
+
+  get ready(): BridgeReadyEvent | null {
+    return this.readyInfo;
+  }
+
+  setToolInvokeHandler(handler: ToolInvokeHandler | null): void {
+    this.toolInvokeHandler = handler;
+  }
+
+  on<K extends BridgeEventName>(
+    event: K,
+    listener: (payload: BridgeEventMap[K]) => void,
+  ): () => void {
+    let set = this.listeners.get(event);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(event, set);
+    }
+    const wrapped = listener as EventListener;
+    set.add(wrapped);
+    return () => {
+      set?.delete(wrapped);
+    };
+  }
+
+  onAny(listener: AnyEventListener): () => void {
+    this.anyListeners.add(listener);
+    return () => {
+      this.anyListeners.delete(listener);
+    };
+  }
+
+  onUnexpectedExit(listener: UnexpectedExitListener): () => void {
+    this.unexpectedExitListeners.add(listener);
+    return () => {
+      this.unexpectedExitListeners.delete(listener);
+    };
+  }
+
+  async start(): Promise<BridgeReadyEvent> {
+    if (this.proc) {
+      throw new Error("MizarClient is already running");
+    }
+
+    this.stopping = false;
+    this.readyInfo = null;
+
+    let resolved = resolveMizarBinary({
+      binaryPath: this.opts.binaryPath,
+      version: this.opts.version,
+      cacheDir: this.opts.cacheDir,
+    });
+
+    if (!resolved) {
+      if (this.opts.autoDownload) {
+        const downloaded = await ensureMizarBinary({
+          version: this.opts.version ?? MIZAR_SDK_VERSION,
+          releaseBaseUrl: this.opts.releaseBaseUrl,
+          cacheDir: this.opts.cacheDir,
+        });
+        resolved = { path: downloaded, source: "cache" };
+      } else {
+        throw new Error(
+          `Mizar binary not found. Run "mizar-sdk install" (or set MIZAR_BIN / opts.binaryPath / autoDownload: true).`,
+        );
+      }
+    }
+
+    const args = ["bridge", "--workspace", this.opts.workspace];
+    if (this.opts.sessionsDir !== undefined) {
+      args.push("--sessions-dir", this.opts.sessionsDir);
+    }
+    if (this.opts.isolated) {
+      args.push("--isolated");
+    }
+    if (this.opts.mock) {
+      args.push("--mock");
+    }
+    if (this.opts.identity !== undefined) {
+      args.push("--identity", this.opts.identity);
+    }
+    if (this.opts.identityFile !== undefined) {
+      args.push("--identity-file", this.opts.identityFile);
+    }
+    if (this.opts.personality !== undefined) {
+      args.push("--personality", this.opts.personality);
+    }
+
+    const proc = spawn(resolved.path, args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, ...this.opts.env },
+    });
+    this.proc = proc;
+
+    const readyPromise = new Promise<BridgeReadyEvent>((resolve, reject) => {
+      let settled = false;
+
+      const offReady = this.on("bridge.ready", (ev) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        offReady();
+
+        const major = parseProtocolMajor(ev.protocolVersion ?? "");
+        if (major !== SUPPORTED_PROTOCOL_MAJOR) {
+          const mismatchErr = new Error(
+            `Incompatible mizar bridge protocolVersion "${ev.protocolVersion}"; expected ${SUPPORTED_PROTOCOL_MAJOR}.x`,
+          );
+          this.stopping = true;
+          proc.kill("SIGTERM");
+          reject(mismatchErr);
+          return;
+        }
+
+        this.readyInfo = ev;
+        resolve(ev);
+      });
+
+      proc.once("error", (err) => {
+        if (!settled) {
+          settled = true;
+          offReady();
+          reject(err);
+        }
+      });
+
+      proc.once("exit", (code, signal) => {
+        const exitErr = new Error(`mizar bridge exited (code=${code}, signal=${signal})`);
+        this.rejectAllPending(exitErr);
+        this.cleanupReaders();
+        if (this.proc === proc) {
+          this.proc = null;
+        }
+
+        if (!settled) {
+          settled = true;
+          offReady();
+          reject(
+            new Error(
+              `mizar bridge exited before ready (code=${code}, signal=${signal})`,
+            ),
+          );
+          return;
+        }
+
+        if (!this.stopping) {
+          const info: UnexpectedExitInfo = { code, signal };
+          this.opts.onUnexpectedExit?.(info);
+          for (const listener of this.unexpectedExitListeners) {
+            listener(info);
+          }
+        }
+      });
+    });
+
+    if (this.opts.onStderr) {
+      this.stopStderrReader = attachNdjsonReader(proc.stderr, (line) => {
+        if (line.length > 0) {
+          this.opts.onStderr?.(line);
+        }
+      });
+    } else {
+      proc.stderr.resume();
+    }
+
+    this.stopStdoutReader = attachNdjsonReader(proc.stdout, (line) => {
+      this.handleStdoutLine(line);
+    });
+
+    return readyPromise;
+  }
+
+  async stop(): Promise<void> {
+    if (!this.proc) {
+      return;
+    }
+    const proc = this.proc;
+    this.stopping = true;
+
+    try {
+      await Promise.race([
+        this.call("runtime.shutdown"),
+        new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+      ]);
+    } catch {
+      // Fall through to signal termination.
+    }
+
+    if (this.proc === proc && proc.exitCode === null && proc.signalCode === null) {
+      proc.kill("SIGTERM");
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          if (proc.exitCode === null && proc.signalCode === null) {
+            proc.kill("SIGKILL");
+          }
+          resolve();
+        }, 2000);
+        proc.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+
+    this.cleanupReaders();
+  }
+
+  private cleanupReaders(): void {
+    this.stopStdoutReader?.();
+    this.stopStdoutReader = null;
+    this.stopStderrReader?.();
+    this.stopStderrReader = null;
+  }
+
+  private handleStdoutLine(line: string): void {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      return;
+    }
+
+    let msg: Partial<JsonRpcRequest & JsonRpcResponse & JsonRpcNotification>;
+    try {
+      msg = JSON.parse(trimmed) as typeof msg;
+    } catch (err) {
+      this.opts.onStderr?.(
+        `[@mizar/sdk] malformed JSON line from bridge: ${String(err)}`,
+      );
+      return;
+    }
+
+    if (typeof msg.method === "string") {
+      if (msg.id !== undefined && msg.id !== null) {
+        void this.handleReverseRequest(msg.id, msg.method, msg.params);
+      } else {
+        this.emitNotification(msg.method, msg.params);
+      }
+      return;
+    }
+
+    if (msg.id !== undefined && msg.id !== null) {
+      const key = String(msg.id);
+      const entry = this.pending.get(key);
+      if (!entry) {
+        return;
+      }
+      this.pending.delete(key);
+      clearTimeout(entry.timer);
+      if (msg.error) {
+        entry.reject(new MizarRpcError(msg.error));
+      } else {
+        entry.resolve(msg.result);
+      }
+    }
+  }
+
+  private emitNotification(method: string, params: unknown): void {
+    const set = this.listeners.get(method);
+    if (set) {
+      for (const fn of set) {
+        fn(params);
+      }
+    }
+    for (const fn of this.anyListeners) {
+      fn({ event: method, payload: params });
+    }
+  }
+
+  private async handleReverseRequest(
+    id: JsonRpcId,
+    method: string,
+    params: unknown,
+  ): Promise<void> {
+    if (method !== "tool.invoke") {
+      this.sendRaw({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32601, message: `unsupported reverse method: ${method}` },
+      });
+      return;
+    }
+
+    if (!this.toolInvokeHandler) {
+      this.sendRaw({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32002, message: "no toolInvokeHandler registered in @mizar/sdk client" },
+      });
+      return;
+    }
+
+    try {
+      const result = await this.toolInvokeHandler(params as ToolInvokeRequest);
+      this.sendRaw({
+        jsonrpc: "2.0",
+        id,
+        result,
+      });
+    } catch (err) {
+      this.sendRaw({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          text: err instanceof Error ? err.message : String(err),
+          isError: true,
+        },
+      });
+    }
+  }
+
+  private sendRaw(payload: unknown): void {
+    if (!this.proc || !this.proc.stdin.writable) {
+      throw new Error("mizar bridge process is not running");
+    }
+    this.proc.stdin.write(`${JSON.stringify(payload)}\n`);
+  }
+
+  private rejectAllPending(err: Error): void {
+    for (const [key, entry] of this.pending.entries()) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+      this.pending.delete(key);
+    }
+  }
+
+  async call<T = unknown>(method: string, params?: unknown): Promise<T> {
+    if (!this.proc) {
+      throw new Error("MizarClient is not started");
+    }
+    const id = String(this.nextId++);
+    const timeoutMs = this.opts.requestTimeoutMs ?? 60_000;
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`RPC call "${method}" timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pending.set(id, {
+        resolve: resolve as (v: unknown) => void,
+        reject,
+        timer,
+      });
+
+      try {
+        this.sendRaw({
+          jsonrpc: "2.0",
+          id,
+          method,
+          params: params ?? {},
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  info(): Promise<RuntimeInfoResponse> {
+    return this.call("runtime.info");
+  }
+
+  reloadRouter(config: unknown): Promise<{ providers: ProviderInfo[] }> {
+    return this.call("router.reload", config);
+  }
+
+  createSession(params?: {
+    id?: string;
+    cwd?: string;
+    title?: string;
+  }): Promise<{ sessionId: string; header: SessionHeader }> {
+    return this.call("session.create", params ?? {});
+  }
+
+  listSessions(params?: {
+    cwd?: string;
+    limit?: number;
+  }): Promise<{ sessions: SessionHeader[] }> {
+    return this.call("session.list", params ?? {});
+  }
+
+  getSessionHistory(sessionId: string): Promise<{
+    header: SessionHeader;
+    messages: unknown[];
+    lastSeq: number;
+  }> {
+    return this.call("session.history", { sessionId });
+  }
+
+  forkSession(params: {
+    sessionId: string;
+    newId?: string;
+    atSeq?: number;
+    title?: string;
+  }): Promise<{ sessionId: string; header: SessionHeader }> {
+    return this.call("session.fork", params);
+  }
+
+  compactSession(params: {
+    sessionId: string;
+    focus?: string;
+    provider?: string;
+    model?: string;
+  }): Promise<CompactReport> {
+    return this.call("session.compact", params);
+  }
+
+  setPromptSection(params: {
+    id: string;
+    order?: number;
+    content: string;
+    sessionId?: string;
+  }): Promise<{ ok: boolean }> {
+    return this.call("prompt.set_section", params);
+  }
+
+  removePromptSection(params: {
+    id: string;
+    sessionId?: string;
+  }): Promise<{ removed: boolean }> {
+    return this.call("prompt.remove_section", params);
+  }
+
+  registerTool(spec: DynamicToolSpec): Promise<{ ok: boolean; name: string }> {
+    return this.call("tools.register", spec);
+  }
+
+  unregisterTool(name: string): Promise<{ removed: boolean }> {
+    return this.call("tools.unregister", { name });
+  }
+
+  listTools(): Promise<{ tools: ToolRuntimeInfo[] }> {
+    return this.call("tools.list");
+  }
+
+  setSessionActiveTools(
+    sessionId: string,
+    names: string[],
+  ): Promise<{ activeTools: string[] }> {
+    return this.call("tools.set_session_active", { sessionId, names });
+  }
+
+  emitToolUpdate(params: {
+    callId: string;
+    preview: string;
+    details?: unknown;
+  }): Promise<{ ok: boolean }> {
+    return this.call("tool.emit_update", params);
+  }
+
+  reloadMcp(params?: McpReloadParams): Promise<{ statuses: McpServerStatus[] }> {
+    return this.call("mcp.reload", params ?? {});
+  }
+
+  mcpStatus(): Promise<{ statuses: McpServerStatus[] }> {
+    return this.call("mcp.status");
+  }
+
+  runTurn(params: TurnRunParams): Promise<TurnRunAck> {
+    return this.call("turn.run", params);
+  }
+
+  async runTurnAndWait(params: TurnRunParams): Promise<TurnCompletedEvent> {
+    let ack: TurnRunAck | null = null;
+    const buffered: TurnCompletedEvent[] = [];
+
+    return new Promise<TurnCompletedEvent>((resolve, reject) => {
+      let offCompleted: () => void = () => {};
+      let offExit: () => void = () => {};
+
+      const cleanup = (): void => {
+        offCompleted();
+        offExit();
+      };
+
+      offCompleted = this.on("turn.completed", (ev) => {
+        if (!ack) {
+          if (ev.sessionId === params.sessionId) {
+            buffered.push(ev);
+          }
+          return;
+        }
+        if (ev.runId === ack.runId) {
+          cleanup();
+          resolve(ev);
+        }
+      });
+
+      offExit = this.onUnexpectedExit(({ code, signal }) => {
+        cleanup();
+        reject(
+          new Error(
+            `mizar bridge exited unexpectedly during turn (code=${code}, signal=${signal})`,
+          ),
+        );
+      });
+
+      this.runTurn(params)
+        .then((res) => {
+          ack = res;
+          const match = buffered.find((e) => e.runId === res.runId);
+          if (match) {
+            cleanup();
+            resolve(match);
+          }
+        })
+        .catch((err) => {
+          cleanup();
+          reject(err);
+        });
+    });
+  }
+
+  cancelTurn(sessionId: string): Promise<{ cancelled: boolean }> {
+    return this.call("turn.cancel", { sessionId });
+  }
+}
