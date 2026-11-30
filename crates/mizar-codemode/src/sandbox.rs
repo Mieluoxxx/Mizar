@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use mizar_tool_search::{Bm25Ranker, ToolSearchDocument, create_tool_search_document};
 use mizar_tools::truncate::{
-    DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, format_size, truncate_head, write_temp_output,
+    DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, format_size, slice_utf8_head, truncate_head,
+    write_temp_output,
 };
 use mizar_tools::{
     MAX_IMAGES_PER_MESSAGE, ToolCallContext, ToolExecution, ToolOutput, ToolRuntime,
@@ -26,6 +27,9 @@ pub const CODEMODE_MEMORY_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 pub const CODEMODE_STACK_SIZE_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_CODEMODE_TIMEOUT_MS: u64 = 120_000;
 const ARGS_PREVIEW_CHARS: usize = 160;
+const MAX_FAILURE_NESTED_DETAILS: usize = 8;
+const MAX_FAILURE_ERROR_BYTES: usize = 4096;
+const MAX_FAILURE_ERROR_LINES: usize = 80;
 
 #[derive(Debug, Clone, Default)]
 enum ScriptExitSignal {
@@ -73,6 +77,131 @@ fn format_preview_calls(calls: &[CodemodeNestedCall]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum NestedCallOutcome {
+    Unconfirmed = 0,
+    Failed = 1,
+    Succeeded = 2,
+}
+
+impl NestedCallOutcome {
+    fn from_status(status: &str) -> Self {
+        match status {
+            "✓" => Self::Succeeded,
+            "✗" => Self::Failed,
+            _ => Self::Unconfirmed,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Unconfirmed => "unconfirmed",
+            Self::Failed => "returned error",
+            Self::Succeeded => "returned successfully",
+        }
+    }
+}
+
+fn format_failure_nested_summary(calls: &[CodemodeNestedCall]) -> String {
+    if calls.is_empty() {
+        return "Nested calls: 0 started".to_string();
+    }
+
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut unconfirmed = 0usize;
+    for call in calls {
+        match NestedCallOutcome::from_status(&call.status) {
+            NestedCallOutcome::Succeeded => succeeded += 1,
+            NestedCallOutcome::Failed => failed += 1,
+            NestedCallOutcome::Unconfirmed => unconfirmed += 1,
+        }
+    }
+
+    let mut counts = Vec::new();
+    if succeeded > 0 {
+        counts.push(format!("{succeeded} returned successfully"));
+    }
+    if failed > 0 {
+        counts.push(format!("{failed} returned error"));
+    }
+    if unconfirmed > 0 {
+        counts.push(format!("{unconfirmed} unconfirmed"));
+    }
+
+    let mut lines = vec![format!(
+        "Nested calls: {} started, {}",
+        calls.len(),
+        counts.join(", ")
+    )];
+
+    let mut prioritized: Vec<(NestedCallOutcome, usize, &CodemodeNestedCall)> = calls
+        .iter()
+        .enumerate()
+        .map(|(idx, call)| (NestedCallOutcome::from_status(&call.status), idx, call))
+        .collect();
+    prioritized.sort_by_key(|(outcome, idx, _)| (*outcome, *idx));
+
+    for (outcome, _, call) in prioritized.iter().take(MAX_FAILURE_NESTED_DETAILS) {
+        lines.push(format!(
+            "  {}  {}  ({})",
+            call.id,
+            call.name,
+            outcome.label()
+        ));
+    }
+
+    if prioritized.len() > MAX_FAILURE_NESTED_DETAILS {
+        let omitted = &prioritized[MAX_FAILURE_NESTED_DETAILS..];
+        let mut omitted_ok = 0usize;
+        let mut omitted_err = 0usize;
+        let mut omitted_unconfirmed = 0usize;
+        for (outcome, _, _) in omitted {
+            match outcome {
+                NestedCallOutcome::Succeeded => omitted_ok += 1,
+                NestedCallOutcome::Failed => omitted_err += 1,
+                NestedCallOutcome::Unconfirmed => omitted_unconfirmed += 1,
+            }
+        }
+        let mut omitted_parts = Vec::new();
+        if omitted_unconfirmed > 0 {
+            omitted_parts.push(format!("{omitted_unconfirmed} unconfirmed"));
+        }
+        if omitted_err > 0 {
+            omitted_parts.push(format!("{omitted_err} returned error"));
+        }
+        if omitted_ok > 0 {
+            omitted_parts.push(format!("{omitted_ok} returned successfully"));
+        }
+        lines.push(format!(
+            "  ... ({} more omitted: {})",
+            omitted.len(),
+            omitted_parts.join(", ")
+        ));
+    }
+
+    lines.join("\n")
+}
+
+// 限制单行超长错误直接触发 `truncate_head` 整行丢弃，保留前缀诊断并把全文留作溢出存档。
+fn bound_failure_error_section(err: &str) -> (String, bool) {
+    let lines: Vec<&str> = err.split('\n').collect();
+    let needs_line_trim = lines.len() > MAX_FAILURE_ERROR_LINES;
+    let limited_lines = if needs_line_trim {
+        lines[..MAX_FAILURE_ERROR_LINES].join("\n")
+    } else {
+        err.to_string()
+    };
+    if limited_lines.len() <= MAX_FAILURE_ERROR_BYTES && !needs_line_trim {
+        return (limited_lines, false);
+    }
+    let head = slice_utf8_head(&limited_lines, MAX_FAILURE_ERROR_BYTES);
+    (
+        format!("{head}\n[... error truncated; full error included below ...]"),
+        true,
+    )
 }
 
 fn parse_timeout_override(code: &str, default_ms: u64) -> u64 {
@@ -270,6 +399,16 @@ pub async fn execute_codemode_script(
                     "__host_exit",
                     Func::from(move |msg: Option<String>| {
                         *exit_cb.lock().unwrap() = ScriptExitSignal::Requested(msg);
+                    }),
+                )
+                .map_err(|e| e.to_string())?;
+
+            let exit_clear_cb = Arc::clone(&exit_host);
+            globals
+                .set(
+                    "__host_clear_exit",
+                    Func::from(move || {
+                        *exit_clear_cb.lock().unwrap() = ScriptExitSignal::Running;
                     }),
                 )
                 .map_err(|e| e.to_string())?;
@@ -508,8 +647,7 @@ pub async fn execute_codemode_script(
                 .map_err(|e| format!("Prelude error: {e}"))?;
 
             let wrapped = format!(
-                "(async () => {{\n{}\n}})().then(__v => __v === undefined ? null : JSON.stringify(__v))",
-                code
+                "(async () => {{\n  try {{\n    const __v = await (async () => {{\n{code}\n    }})();\n    __host_clear_exit();\n    return __v === undefined ? null : JSON.stringify(__v);\n  }} catch (__e) {{\n    if (!(__e && __e.__codemodeExit === true)) {{\n      __host_clear_exit();\n    }}\n    throw __e;\n  }}\n}})()"
             );
             let mut opts = EvalOptions::default();
             opts.promise = false;
@@ -549,7 +687,15 @@ pub async fn execute_codemode_script(
         }
     };
 
-    rt.idle().await;
+    // 仅正常结束路径驱动剩余微任务收尾；失败/超时/主动退出立即取消在途任务，防止 `rt.idle()` 挂起或改写快照状态。
+    if script_outcome.is_ok()
+        && !call_ctx.cancel.is_cancelled()
+        && !timed_out_hit.load(Ordering::SeqCst)
+    {
+        rt.idle().await;
+    } else {
+        script_cancel.cancel();
+    }
 
     let calls_snapshot = nested_calls.lock().unwrap().clone();
     let mut logs_snapshot = logs.lock().unwrap().clone();
@@ -557,14 +703,17 @@ pub async fn execute_codemode_script(
 
     let outcome = if call_ctx.cancel.is_cancelled() {
         ScriptOutcome::Aborted
-    } else if let ScriptExitSignal::Requested(message) = recorded_exit {
+    } else if timed_out_hit.load(Ordering::SeqCst)
+        || (script_outcome.is_err() && started.elapsed() >= timeout)
+    {
+        ScriptOutcome::TimedOut { timeout_ms }
+    } else if script_outcome.is_err()
+        && let ScriptExitSignal::Requested(message) = recorded_exit
+    {
         ScriptOutcome::Exited { message }
     } else {
         match script_outcome {
             Ok(returned_json) => ScriptOutcome::Completed { returned_json },
-            Err(_) if timed_out_hit.load(Ordering::SeqCst) || started.elapsed() >= timeout => {
-                ScriptOutcome::TimedOut { timeout_ms }
-            }
             Err(message) => ScriptOutcome::Failed { message },
         }
     };
@@ -593,26 +742,41 @@ pub async fn execute_codemode_script(
     };
 
     let mut sections = Vec::new();
-    sections.push(if is_error {
-        "Script failed".to_string()
+    if is_error {
+        sections.push("Script failed".to_string());
+        let store_line =
+            "Session store: previous values retained. This run's staged writes were discarded.";
+        let calls_summary = format_failure_nested_summary(&calls_snapshot);
+        sections.push(format!("{store_line}\n{calls_summary}"));
+        let mut full_err_to_append = None;
+        if let Some(err) = &error_msg {
+            let (bounded_err, err_truncated) = bound_failure_error_section(err);
+            sections.push(format!("Script error:\n{bounded_err}"));
+            if err_truncated {
+                full_err_to_append = Some(err.as_str());
+            }
+        }
+        if !logs_snapshot.is_empty() {
+            sections.push(format!("Script output:\n{}", logs_snapshot.join("\n")));
+        }
+        if let Some(full_err) = full_err_to_append {
+            sections.push(format!("Full script error:\n{full_err}"));
+        }
     } else {
-        "Script completed".to_string()
-    });
-    if !logs_snapshot.is_empty() {
-        sections.push(logs_snapshot.join("\n"));
-    }
-    if let Some(ret_json) = &returned_val {
-        let pretty = serde_json::from_str::<Value>(ret_json)
-            .ok()
-            .and_then(|v| match v {
-                Value::String(s) => Some(s),
-                other => serde_json::to_string_pretty(&other).ok(),
-            })
-            .unwrap_or_else(|| ret_json.clone());
-        sections.push(format!("Return value:\n{pretty}"));
-    }
-    if let Some(err) = &error_msg {
-        sections.push(format!("Script error:\n{err}"));
+        sections.push("Script completed".to_string());
+        if !logs_snapshot.is_empty() {
+            sections.push(logs_snapshot.join("\n"));
+        }
+        if let Some(ret_json) = &returned_val {
+            let pretty = serde_json::from_str::<Value>(ret_json)
+                .ok()
+                .and_then(|v| match v {
+                    Value::String(s) => Some(s),
+                    other => serde_json::to_string_pretty(&other).ok(),
+                })
+                .unwrap_or_else(|| ret_json.clone());
+            sections.push(format!("Return value:\n{pretty}"));
+        }
     }
 
     let raw_text = sections.join("\n\n");

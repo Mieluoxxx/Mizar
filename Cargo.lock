@@ -1523,7 +1523,7 @@ dependencies = [
 name = "mizar-image"
 version = "0.2.6"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "image",
  "mizar-llm-types",
  "thiserror 2.0.21",
@@ -1656,7 +1656,7 @@ dependencies = [
 name = "mizar-mcp"
 version = "0.2.6"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "cordis",
  "dirs",
  "mizar-image",
@@ -1828,7 +1828,7 @@ dependencies = [
 name = "mizar-tui"
 version = "0.2.6"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "cordis",
  "crossterm",
