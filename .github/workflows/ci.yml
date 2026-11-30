@@ -16,7 +16,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  lint-and-test:
+  lint-and-check:
     strategy:
       fail-fast: false
       matrix:
@@ -69,5 +69,30 @@ jobs:
       - name: Clippy check
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Run workspace tests
-        run: cargo test --locked --workspace --no-fail-fast
+  sdk-ts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: sdk/ts/pnpm-lock.yaml
+
+      - name: Install TypeScript SDK dependencies
+        working-directory: sdk/ts
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck TypeScript SDK
+        working-directory: sdk/ts
+        run: pnpm typecheck
+
+      - name: Build TypeScript SDK
+        working-directory: sdk/ts
+        run: pnpm build

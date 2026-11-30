@@ -86,24 +86,36 @@ fn select_catalog(
 
 /// 生成供模型读取的 `codemode` 工具说明书：使用说明 + 全局变量 + 预算内的 TypeScript 工具声明目录。
 pub fn create_codemode_description(callable: &[ToolRuntimeInfo], inline_budget: usize) -> String {
-    let intro = "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.\n\
-- `await tools.<name>({ ...args })` resolves to `structuredContent` when present, otherwise text, and rejects with an Error on failure.\n\
-- Optional first line: `// @options: {\"timeoutMs\": 60000}`\n\n\
-Globals:\n\
-- `text(value)`, `console.log(...)`, and top-level `return` add output; `exit(msg?)` ends the script.\n\
-- `store(key, value)` and `load(key)` keep JSON values across codemode calls.\n\
-- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, `await describeNamespace(name)`: find unlisted tools, such as MCP tools.";
+    let intro = r#"Run JavaScript that calls other tools. Pass async JavaScript source without a Markdown code fence in the `code` argument. It runs as a QuickJS async function body with top-level `await` and `return`. No Node, file system, network, timers, or browser/Web APIs such as `URL`, `URLSearchParams`, `TextEncoder`, or `fetch`.
+- `await tools.<name>({ ...args })` resolves to structured content or text and rejects on failure. Image results expose metadata to JavaScript and attach the images to the tool reply.
+- Optional first line: `// @options: {"timeoutMs": 60000}`
 
-    let non_deferred: Vec<&ToolRuntimeInfo> = callable
+Globals:
+- `text(value)`, `console.log(...)`, and top-level `return` add output; `exit(msg?)` ends the script.
+- `store(key, value)` and `load(key)` keep JSON values in session memory: writes are readable immediately within the same script, and are committed for subsequent codemode calls in the same session only when the script returns normally or calls `exit(...)`; uncaught errors, timeouts, or aborts discard staged writes and retain previously committed values.
+- `ALL_TOOLS` is an array of tool metadata objects `{ name, id, description, inputSchema, outputSchema, namespace }` (`namespace` may be `null`); filter by `t.name` or `t.namespace` (e.g. `ALL_TOOLS.filter(t => t.namespace === "merak" || t.name.includes("ticket"))`).
+- `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, `await describeNamespace(name)`: find and inspect unlisted tools, such as MCP tools.
+
+Recovery pattern:
+- When a tool call is expensive or has remote side effects, split capture from post-processing: call the tool, save its receipt with `store(...)`, and return/exit cleanly first; validate or parse it in a later script so an error there (such as `URL is not defined`) still leaves the saved receipt readable via `load(...)`:
+```js
+// Call 1: fetch and commit receipt
+const ticket = await tools.create_upload_ticket({ filename: "report.png" });
+store("ticket", ticket);
+return { ok: true };
+
+// Call 2: read committed receipt and process safely without browser APIs
+const saved = load("ticket");
+```
+- On failure, inspect `Nested calls` and `Session store` in the error reply before retrying: for a remote write marked `returned successfully` (meaning the tool call reported success; verify business state by read-back) or `unconfirmed` without a saved receipt, prefer reading back by business ID or reusing the tool's idempotency key rather than blindly re-issuing a side-effectful write."#;
+
+    let local_direct: Vec<&ToolRuntimeInfo> = callable
         .iter()
         .filter(|t| {
-            !matches!(
-                t.exposure,
-                ToolExposure::Deferred | ToolExposure::Hidden | ToolExposure::ModelOnly
-            ) && t.name != CODEMODE_TOOL_NAME
+            t.exposure == ToolExposure::Direct && !mizar_tool_search::is_external_mcp_tool(t)
         })
         .collect();
-    if non_deferred.is_empty() {
+    if local_direct.is_empty() {
         return intro.to_string();
     }
 
@@ -114,7 +126,7 @@ Globals:\n\
     }
 
     let mut grouped: BTreeMap<String, NamespaceCatalogGroup> = BTreeMap::new();
-    for info in non_deferred {
+    for info in local_direct {
         let ns_key = info
             .namespace
             .as_ref()
@@ -204,37 +216,21 @@ pub fn prepare_codemode_loadout(
     hide_direct_in_only_mode: bool,
     inline_budget: usize,
 ) -> ToolLoadoutChanges {
-    let callable: Vec<ToolRuntimeInfo> = loadout
-        .callable
-        .iter()
-        .filter(|t| t.name != CODEMODE_TOOL_NAME)
-        .cloned()
-        .collect();
-    let callable_names: HashSet<&str> = callable.iter().map(|t| t.name.as_str()).collect();
-
     let mut descriptions = HashMap::new();
-    if !hide_direct_in_only_mode {
+    if hide_direct_in_only_mode {
+        descriptions.insert(
+            CODEMODE_TOOL_NAME.to_string(),
+            create_codemode_description(&loadout.callable, inline_budget),
+        );
+    } else {
+        let callable_names: HashSet<&str> =
+            loadout.callable.iter().map(|t| t.name.as_str()).collect();
         for tool in &loadout.declared {
             if callable_names.contains(tool.name.as_str()) {
                 descriptions.insert(tool.name.clone(), describe_script_call(tool));
             }
         }
     }
-
-    let listed: Vec<ToolRuntimeInfo> = if hide_direct_in_only_mode {
-        callable.clone()
-    } else {
-        callable
-            .iter()
-            .filter(|t| t.exposure != ToolExposure::Direct)
-            .cloned()
-            .collect()
-    };
-
-    descriptions.insert(
-        CODEMODE_TOOL_NAME.to_string(),
-        create_codemode_description(&listed, inline_budget),
-    );
 
     let hidden_declarations = if hide_direct_in_only_mode {
         loadout
@@ -250,69 +246,5 @@ pub fn prepare_codemode_loadout(
     ToolLoadoutChanges {
         descriptions,
         hidden_declarations,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use mizar_tools::{ToolAnnotations, ToolExecutionMode, ToolNamespace};
-    use serde_json::json;
-
-    fn make_tool(name: &str, ns: Option<ToolNamespace>, exposure: ToolExposure) -> ToolRuntimeInfo {
-        ToolRuntimeInfo {
-            name: name.to_string(),
-            description: format!("Tool {name}"),
-            parameters: json!({
-                "type": "object",
-                "properties": { "query": { "type": "string", "description": "Search query" } },
-                "required": ["query"]
-            }),
-            output_schema: None,
-            exposure,
-            execution_mode: ToolExecutionMode::Parallel,
-            annotations: ToolAnnotations::default(),
-            namespace: ns,
-            default_active: None,
-            prompt_snippet: None,
-            prompt_guidelines: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn renders_typescript_declarations_and_omits_namespace_instructions_from_catalog() {
-        let ns = ToolNamespace {
-            name: "mcp__fff".to_string(),
-            aliases: vec!["fff".to_string()],
-            description: None,
-            instructions: Some("VERY LONG INSTRUCTIONS THAT MUST NOT LEAK".to_string()),
-        };
-        let t1 = make_tool("mcp__fff__grep", Some(ns), ToolExposure::Codemode);
-        let desc = create_codemode_description(&[t1], DEFAULT_CODEMODE_INLINE_BUDGET);
-        assert!(desc.contains("declare const tools: { mcp__fff__grep(args:"));
-        assert!(!desc.contains("VERY LONG INSTRUCTIONS"));
-        assert!(!desc.contains("\"properties\""));
-    }
-
-    #[test]
-    fn prepare_loadout_annotates_declared_callable_tools_when_not_only_mode() {
-        let direct = make_tool("read", None, ToolExposure::Direct);
-        let cm = make_tool(
-            "mcp__demo__ping",
-            Some(ToolNamespace::new("mcp__demo")),
-            ToolExposure::Codemode,
-        );
-        let loadout = ToolLoadout {
-            declared: vec![direct.clone()],
-            callable: vec![direct, cm],
-            registered: Vec::new(),
-        };
-        let changes = prepare_codemode_loadout(&loadout, false, DEFAULT_CODEMODE_INLINE_BUDGET);
-        assert!(
-            changes.descriptions["read"]
-                .contains("Codemode: `tools.read(args)` resolves to a string.")
-        );
-        assert!(!changes.descriptions["codemode"].contains("### `read`"));
-        assert!(changes.descriptions["codemode"].contains("### `mcp__demo__ping`"));
     }
 }

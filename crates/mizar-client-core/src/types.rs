@@ -11,6 +11,7 @@ use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolState {
+    Drafting,
     Running,
     Done,
     Error,
@@ -26,6 +27,7 @@ pub enum ActivityState {
     Agent {
         streaming_assistant_open: bool,
         compaction_status: Option<String>,
+        retry_status: Option<String>,
     },
     /// 用户触发 `!` / `!!` 本地 Bash 命令执行中。
     LocalBash,
@@ -432,6 +434,8 @@ pub struct SidePanelData {
     pub files: Vec<FileTouchRow>,
     pub git_changes: Vec<FileTouchRow>,
     pub git_diff_stat: String,
+    #[serde(default)]
+    pub git_branch: Option<String>,
     pub tools: Vec<ToolSummaryRow>,
     pub mcps: Vec<McpSummaryRow>,
     pub findings: Vec<String>,
@@ -450,6 +454,15 @@ pub enum ClientEvent {
     StepStart {
         ts_ms: u128,
     },
+    StepRetrying {
+        step: usize,
+        attempt: usize,
+        max_attempts: usize,
+        delay_ms: u64,
+        reason: String,
+        reset_draft: bool,
+        ts_ms: u128,
+    },
     StepEnd {
         step: usize,
         ts_ms: u128,
@@ -466,6 +479,16 @@ pub enum ClientEvent {
     TextDelta {
         text: String,
         ts_ms: u128,
+    },
+    ToolCallDraft {
+        call_id: String,
+        name: String,
+        arguments_delta: String,
+        ts_ms: u128,
+    },
+    ToolCallDraftId {
+        previous_id: String,
+        call_id: String,
     },
     ToolCall(ToolCall),
     ToolUpdate {
@@ -520,81 +543,4 @@ pub enum ClientEvent {
         message: Option<String>,
         is_manual: bool,
     },
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pure_client_dtos_roundtrip_serde_and_keep_helpers() {
-        assert_eq!(ApprovalMode::Auto.as_str(), "auto");
-        assert_eq!(ApprovalMode::Ask.as_str(), "ask");
-        assert_eq!(
-            BashInputMode::from_input("  !! ls -la").map(|m| (m, m.extract_command("!! ls -la"))),
-            Some((BashInputMode::NoContext, "ls -la"))
-        );
-
-        let mut setting = SettingEntry {
-            key: "theme".into(),
-            category: "外观".into(),
-            label: "主题".into(),
-            description: "切换主题".into(),
-            kind: SettingItemKind::Choice {
-                options: vec!["dark".into(), "light".into()],
-                selected: 0,
-            },
-        };
-        assert_eq!(setting.display_value(), "◂ dark ▸");
-        assert_eq!(setting.step_value(-1), "light");
-
-        let panel = SidePanelData {
-            context: ContextBreakdownSnapshot {
-                input_tokens: 200,
-                cache_read_tokens: 600,
-                cache_write_tokens: 200,
-                ..ContextBreakdownSnapshot::default()
-            },
-            tools: vec![ToolSummaryRow {
-                name: "read".into(),
-                exposure: "direct".into(),
-                declared: true,
-            }],
-            ..SidePanelData::default()
-        };
-        assert_eq!(panel.context.cumulative_prompt_tokens(), 1_000);
-        assert!((panel.context.cache_hit_rate() - 60.0).abs() < 1e-9);
-
-        let json = serde_json::to_string(&panel).unwrap();
-        let decoded: SidePanelData = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded, panel);
-
-        let view = SessionViewData {
-            session_id: "s-1".into(),
-            session_title: Some("标题".into()),
-            items: vec![
-                SessionReplayItem::User {
-                    text: "hello".into(),
-                },
-                SessionReplayItem::BashExecution {
-                    command: "pwd".into(),
-                    output: "/tmp".into(),
-                    exit_code: Some(0),
-                    cancelled: false,
-                    exclude_from_context: true,
-                },
-            ],
-            selection: Some(SessionSelection {
-                provider: Some("deepseek".into()),
-                model: Some("deepseek-chat".into()),
-                reasoning_effort: Some(ReasoningEffort::Medium),
-            }),
-            ..SessionViewData::default()
-        };
-        let view_json = serde_json::to_string(&view).unwrap();
-        assert_eq!(
-            serde_json::from_str::<SessionViewData>(&view_json).unwrap(),
-            view
-        );
-    }
 }

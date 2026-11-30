@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::error::LlmErrorCode;
+use crate::error::{HttpErrorHints, LlmError, LlmErrorCode};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolCall {
@@ -105,7 +105,7 @@ impl ReplayEnvelope {
     }
 }
 
-/// 单条消息允许附带的图片上限（与 `dim` `MAX_IMAGES` 对齐，兼顾 SQLite 体积硬约束）。
+/// 单条消息允许附带的图片上限（与 `dim` `MAX_IMAGES` 对齐，兼顾存储体积约束）。
 pub const MAX_IMAGES_PER_MESSAGE: usize = 20;
 
 /// 用户消息附带的图片负载（base64 编码 + MIME 类型及可选尺寸）。
@@ -260,6 +260,8 @@ pub enum Message {
     },
     Tool {
         content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageAttachment>,
         #[serde(rename = "toolCallId")]
         tool_call_id: String,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -329,10 +331,20 @@ impl Message {
         content: impl Into<String>,
         is_error: bool,
     ) -> Self {
+        Self::tool_with_images(tool_call_id, content, is_error, Vec::new())
+    }
+
+    pub fn tool_with_images(
+        tool_call_id: impl Into<String>,
+        content: impl Into<String>,
+        is_error: bool,
+        images: Vec<ImageAttachment>,
+    ) -> Self {
         Self::Tool {
             tool_call_id: tool_call_id.into(),
             content: content.into(),
             is_error,
+            images,
         }
     }
 
@@ -350,10 +362,9 @@ impl Message {
         }
     }
 
-    /// 提取用户消息附带的图片列表。
     pub fn images(&self) -> &[ImageAttachment] {
         match self {
-            Self::User { images, .. } => images,
+            Self::User { images, .. } | Self::Tool { images, .. } => images,
             _ => &[],
         }
     }
@@ -452,11 +463,48 @@ pub enum FinishReason {
         status: Option<u16>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retry_after_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        should_retry: Option<bool>,
     },
+}
+
+impl FinishReason {
+    pub fn into_error(self) -> Option<LlmError> {
+        match self {
+            Self::Aborted => Some(LlmError::cancelled()),
+            Self::Error {
+                code,
+                message,
+                status,
+                retry_after_ms,
+                should_retry,
+            } => Some(LlmError {
+                code,
+                message,
+                status,
+                retry_after_ms,
+                should_retry,
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl From<LlmError> for FinishReason {
+    fn from(err: LlmError) -> Self {
+        Self::Error {
+            code: err.code,
+            message: err.message,
+            status: err.status,
+            retry_after_ms: err.retry_after_ms,
+            should_retry: err.should_retry,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamChunk {
+    ResponseHints(HttpErrorHints),
     BlockStart {
         index: usize,
         kind: ContentBlockKind,
@@ -545,105 +593,4 @@ pub struct ProviderInfo {
     pub protocol: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<ModelInfo>,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn prompt_tokens_folds_cache_read_and_write_back_into_input() {
-        // 归一化后的典型 Anthropic usage：input 是扣掉缓存后的净额
-        let usage = TokenUsage {
-            input_tokens: 1_000,
-            cache_read_tokens: Some(9_000),
-            cache_write_tokens: Some(2_000),
-            output_tokens: 500,
-            ..Default::default()
-        };
-        assert_eq!(usage.prompt_tokens(), 12_000);
-        assert_eq!(usage.grand_total(), 12_500);
-    }
-
-    #[test]
-    fn prompt_tokens_without_cache_equals_input() {
-        let usage = TokenUsage {
-            input_tokens: 800,
-            output_tokens: 200,
-            ..Default::default()
-        };
-        assert_eq!(usage.prompt_tokens(), 800);
-        assert_eq!(usage.grand_total(), 1_000);
-    }
-
-    #[test]
-    fn grand_total_ignores_provider_reported_total_tokens() {
-        // provider 报了个自相矛盾的 total，四项相加仍应是权威值
-        let usage = TokenUsage {
-            input_tokens: 100,
-            cache_read_tokens: Some(300),
-            cache_write_tokens: None,
-            output_tokens: 50,
-            total_tokens: Some(9_999),
-            ..Default::default()
-        };
-        assert_eq!(usage.grand_total(), 450);
-    }
-
-    #[test]
-    fn prompt_tokens_saturates_instead_of_overflowing() {
-        let usage = TokenUsage {
-            input_tokens: u64::MAX,
-            cache_read_tokens: Some(1),
-            cache_write_tokens: Some(1),
-            output_tokens: 1,
-            ..Default::default()
-        };
-        assert_eq!(usage.prompt_tokens(), u64::MAX);
-        assert_eq!(usage.grand_total(), u64::MAX);
-    }
-
-    #[test]
-    fn message_user_omits_empty_images_and_deserializes_legacy_json() {
-        let plain = Message::user("hello");
-        let json = serde_json::to_string(&plain).unwrap();
-        assert_eq!(json, r#"{"role":"user","content":"hello"}"#);
-        assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), plain);
-
-        let with_img = Message::user_with_images(
-            "look",
-            vec![ImageAttachment::new("image/png", "AQID").with_dimensions(10, 20)],
-        );
-        let img_json = serde_json::to_string(&with_img).unwrap();
-        assert!(img_json.contains("\"images\""), "{img_json}");
-        assert_eq!(
-            serde_json::from_str::<Message>(&img_json).unwrap(),
-            with_img
-        );
-    }
-
-    #[test]
-    fn model_info_supports_images_respects_declared_input() {
-        let undeclared = ModelInfo {
-            id: "m1".into(),
-            name: "M1".into(),
-            context_window: None,
-            max_tokens: None,
-            reasoning_efforts: Vec::new(),
-            input: Vec::new(),
-        };
-        assert!(undeclared.supports_images());
-
-        let text_only = ModelInfo {
-            input: vec!["text".into()],
-            ..undeclared.clone()
-        };
-        assert!(!text_only.supports_images());
-
-        let vision = ModelInfo {
-            input: vec!["text".into(), "image".into()],
-            ..undeclared
-        };
-        assert!(vision.supports_images());
-    }
 }

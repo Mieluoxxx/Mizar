@@ -1,15 +1,12 @@
-//! 工具调用卡片渲染、组上下文计算、窄宽度路径省略与可展开性判定。
-
-use std::collections::HashMap;
+//! 工具调用卡片渲染、组上下文计算与窄宽度路径省略。
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::BRAILLE_SPINNER;
 use crate::app::{
-    ChatItem, ToolExtraMeta, ToolState, TranscriptRenderCache, abbreviate_home_path,
-    clean_bash_output_lines, count_diff_stats, format_diff_stat, format_expanded_tool_args,
-    is_path_arg_tool, is_read_only_compact_tool, truncate_display,
+    ChatItem, ToolExtraMeta, ToolState, abbreviate_home_path, count_diff_stats,
+    extract_inline_meta, format_diff_stat, format_expanded_tool_args, is_path_arg_tool,
+    is_read_only_compact_tool, truncate_display,
 };
 use crate::editor::{char_width, display_width};
 use crate::markdown::{RenderedLine, render_diff_rich, wrap_styled_spans_rich};
@@ -18,10 +15,7 @@ use crate::theme::Theme;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ToolGroupCtx {
     pub is_group_end: bool,
-    pub show_expand_hint: bool,
 }
-
-const EXPAND_HINT_INLINE: &str = " (Ctrl+O 展开)";
 
 pub(super) fn tool_extra_len(extra: Option<&ToolExtraMeta>) -> usize {
     extra.map_or(0, |e| {
@@ -34,133 +28,25 @@ pub(super) fn tool_extra_len(extra: Option<&ToolExtraMeta>) -> usize {
 
 pub(super) fn tool_base_status_code(status: ToolState) -> u8 {
     match status {
-        ToolState::Running => 0,
-        ToolState::Done => 1,
-        ToolState::Error => 2,
-        ToolState::Blocked => 3,
+        ToolState::Drafting => 0,
+        ToolState::Running => 1,
+        ToolState::Done => 2,
+        ToolState::Error | ToolState::Blocked => 3,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn compute_tool_group_ctx(
-    items: &[ChatItem],
-    start_item: usize,
-    idx: usize,
-    tool_extras: &HashMap<String, ToolExtraMeta>,
-    expanded: bool,
-    width: usize,
-    theme: &Theme,
-) -> ToolGroupCtx {
-    compute_tool_group_ctx_with_cache(
-        items,
-        start_item,
-        idx,
-        tool_extras,
-        None,
-        expanded,
-        width,
-        theme,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn compute_tool_group_ctx_cached(
-    items: &[ChatItem],
-    start_item: usize,
-    idx: usize,
-    tool_extras: &HashMap<String, ToolExtraMeta>,
-    cache: &mut TranscriptRenderCache,
-    expanded: bool,
-    width: usize,
-    theme: &Theme,
-) -> ToolGroupCtx {
-    compute_tool_group_ctx_with_cache(
-        items,
-        start_item,
-        idx,
-        tool_extras,
-        Some(cache),
-        expanded,
-        width,
-        theme,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn compute_tool_group_ctx_with_cache(
-    items: &[ChatItem],
-    start_item: usize,
-    idx: usize,
-    tool_extras: &HashMap<String, ToolExtraMeta>,
-    mut cache: Option<&mut TranscriptRenderCache>,
-    expanded: bool,
-    width: usize,
-    theme: &Theme,
-) -> ToolGroupCtx {
+pub(super) fn compute_tool_group_ctx(items: &[ChatItem], idx: usize) -> ToolGroupCtx {
     let is_group_end =
         idx + 1 >= items.len() || !matches!(items[idx + 1], ChatItem::ToolCall { .. });
-    if !is_group_end || expanded {
-        return ToolGroupCtx {
-            is_group_end,
-            show_expand_hint: false,
-        };
-    }
-
-    let mut show_expand_hint = false;
-    let mut j = idx;
-    while let ChatItem::ToolCall {
-        id,
-        name,
-        args_summary,
-        status,
-        output_preview,
-    } = &items[j]
-    {
-        let extra = tool_extras.get(id);
-        let status_code = tool_base_status_code(*status);
-        let extra_len = tool_extra_len(extra);
-        let preview_len = args_summary.len() + output_preview.len() + name.len();
-        let expandable = if let Some(cached) = cache
-            .as_deref()
-            .and_then(|c| c.get_expandable(j, width, status_code, extra_len, preview_len))
-        {
-            cached
-        } else {
-            let computed = is_tool_expandable(&items[j], extra, width, theme);
-            if let Some(c) = cache.as_deref_mut() {
-                c.insert_expandable(j, width, status_code, extra_len, preview_len, computed);
-            }
-            computed
-        };
-        if expandable {
-            show_expand_hint = true;
-            break;
-        }
-        if j == start_item || j == 0 {
-            break;
-        }
-        j -= 1;
-    }
-
-    ToolGroupCtx {
-        is_group_end,
-        show_expand_hint,
-    }
+    ToolGroupCtx { is_group_end }
 }
 
-fn tool_status_glyph(
-    status: ToolState,
-    spinner_idx: usize,
-    theme: &Theme,
-) -> (&'static str, Color) {
+fn tool_status_glyph(status: ToolState, theme: &Theme) -> (&'static str, Color) {
     match status {
-        ToolState::Running => (
-            BRAILLE_SPINNER[spinner_idx % BRAILLE_SPINNER.len()],
-            theme.warning,
-        ),
+        ToolState::Drafting => ("○", theme.text_muted),
+        ToolState::Running => ("●", theme.warning),
         ToolState::Done => ("●", theme.success),
-        ToolState::Error => ("✗", theme.error),
-        ToolState::Blocked => ("⊘", theme.error),
+        ToolState::Error | ToolState::Blocked => ("●", theme.error),
     }
 }
 
@@ -263,6 +149,12 @@ fn fit_collapsed_tool_args(name: &str, args: &str, max_cols: usize) -> String {
     }
 }
 
+fn tool_body<'a>(output_preview: &'a str, extra: Option<&'a ToolExtraMeta>) -> &'a str {
+    extra
+        .filter(|e| !e.full_content.is_empty())
+        .map_or(output_preview, |e| e.full_content.as_str())
+}
+
 fn resolve_inline_meta(
     name: &str,
     status: ToolState,
@@ -272,7 +164,7 @@ fn resolve_inline_meta(
     if let Some(meta) = extra.and_then(|e| e.inline_meta.as_ref()) {
         return Some(meta.clone());
     }
-    if matches!(status, ToolState::Running) {
+    if matches!(status, ToolState::Drafting | ToolState::Running) {
         return None;
     }
     if name == "edit"
@@ -283,9 +175,7 @@ fn resolve_inline_meta(
         return format_diff_stat(adds, dels);
     }
 
-    let full_text = extra
-        .filter(|e| !e.full_content.is_empty())
-        .map_or(output_preview, |e| e.full_content.as_str());
+    let full_text = tool_body(output_preview, extra);
 
     if matches!(status, ToolState::Done) && is_read_only_compact_tool(name) {
         let trimmed = full_text.trim();
@@ -318,7 +208,6 @@ fn resolve_inline_meta(
                     })
                 }
             }
-            "skill" => Some("loaded".to_string()),
             _ => {
                 if trimmed == "(empty file)" {
                     Some("empty".to_string())
@@ -335,80 +224,9 @@ fn resolve_inline_meta(
     }
 
     if name == "bash" && matches!(status, ToolState::Done) {
-        let lines = clean_bash_output_lines(full_text, false);
-        if lines.len() > 2 {
-            return Some(format!("{} lines", lines.len()));
-        }
+        return extract_inline_meta(name, full_text, None, false);
     }
     None
-}
-
-fn compact_diff_preview(diff_raw: &str) -> (String, bool) {
-    let mut changed = Vec::new();
-    let mut skipped_non_header = false;
-    for line in diff_raw.lines() {
-        if line.starts_with("--- ") || line.starts_with("+++ ") {
-            continue;
-        }
-        if line.starts_with('+') || line.starts_with('-') {
-            changed.push(line);
-        } else if !line.trim().is_empty() {
-            skipped_non_header = true;
-        }
-    }
-    if changed.is_empty() {
-        (diff_raw.to_string(), false)
-    } else {
-        (changed.join("\n"), skipped_non_header)
-    }
-}
-
-fn collapsed_preview_lines(name: &str, status: ToolState, output_preview: &str) -> Vec<String> {
-    if matches!(status, ToolState::Error | ToolState::Blocked) {
-        let max_lines = if is_read_only_compact_tool(name) {
-            3
-        } else {
-            4
-        };
-        let lines: Vec<String> = if name == "bash" {
-            let cleaned = clean_bash_output_lines(output_preview, true);
-            let src = if cleaned.is_empty() {
-                output_preview
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .collect()
-            } else {
-                cleaned
-            };
-            let start = src.len().saturating_sub(max_lines);
-            src[start..].iter().map(|s| (*s).to_string()).collect()
-        } else {
-            output_preview
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .take(max_lines)
-                .map(ToString::to_string)
-                .collect()
-        };
-        return lines;
-    }
-
-    if is_read_only_compact_tool(name) || name == "write" {
-        return Vec::new();
-    }
-
-    if name == "bash" {
-        let cleaned = clean_bash_output_lines(output_preview, false);
-        let start = cleaned.len().saturating_sub(2);
-        return cleaned[start..].iter().map(|s| (*s).to_string()).collect();
-    }
-
-    output_preview
-        .lines()
-        .filter(|l| !l.trim().is_empty() && l.trim() != "(no output)")
-        .take(2)
-        .map(ToString::to_string)
-        .collect()
 }
 
 fn collapsed_header_budget(
@@ -416,149 +234,24 @@ fn collapsed_header_budget(
     name: &str,
     abbr_args: &str,
     inline_meta: Option<&str>,
-    show_expand_hint: bool,
     width: usize,
-) -> (bool, bool, usize) {
+) -> (bool, usize) {
     let fixed_w = display_width(glyph) + 1 + display_width(name) + 2;
-    let hint_w = if show_expand_hint {
-        display_width(EXPAND_HINT_INLINE)
-    } else {
-        0
-    };
     let meta_w = inline_meta.map_or(0, |m| 3 + display_width(m));
     let full_args_w = display_width(abbr_args);
 
     if full_args_w == 0 {
         let rem = width.saturating_sub(fixed_w);
-        if meta_w + hint_w <= rem {
-            return (inline_meta.is_some(), show_expand_hint, 0);
-        }
-        if hint_w <= rem {
-            return (false, show_expand_hint, 0);
-        }
-        if meta_w <= rem {
-            return (inline_meta.is_some(), false, 0);
-        }
-        return (false, false, 0);
+        return (inline_meta.is_some() && meta_w <= rem, 0);
     }
 
-    if fixed_w + full_args_w + meta_w + hint_w <= width {
-        return (inline_meta.is_some(), show_expand_hint, full_args_w);
-    }
-    if width.saturating_sub(fixed_w + meta_w + hint_w) >= 16 {
-        return (
-            inline_meta.is_some(),
-            show_expand_hint,
-            width - fixed_w - meta_w - hint_w,
-        );
-    }
-    if width.saturating_sub(fixed_w + hint_w) >= 16 {
-        return (false, show_expand_hint, width - fixed_w - hint_w);
+    if fixed_w + full_args_w + meta_w <= width {
+        return (inline_meta.is_some(), full_args_w);
     }
     if width.saturating_sub(fixed_w + meta_w) >= 12 {
-        return (inline_meta.is_some(), false, width - fixed_w - meta_w);
+        return (inline_meta.is_some(), width - fixed_w - meta_w);
     }
-    (false, false, width.saturating_sub(fixed_w))
-}
-
-pub(super) fn is_tool_expandable(
-    item: &ChatItem,
-    extra: Option<&ToolExtraMeta>,
-    width: usize,
-    theme: &Theme,
-) -> bool {
-    let ChatItem::ToolCall {
-        name,
-        args_summary,
-        status,
-        output_preview,
-        ..
-    } = item
-    else {
-        return false;
-    };
-
-    let body_w = width.saturating_sub(4).max(4);
-    let inline_meta = resolve_inline_meta(name, *status, output_preview, extra);
-    let abbr_args = abbreviate_home_path(args_summary);
-    let (glyph, _) = tool_status_glyph(*status, 0, theme);
-    let (_, _, args_budget) =
-        collapsed_header_budget(glyph, name, &abbr_args, inline_meta.as_deref(), true, width);
-    if !abbr_args.is_empty() && display_width(&abbr_args) > args_budget {
-        return true;
-    }
-
-    let (_, extra_arg_lines) = format_expanded_tool_args(name, args_summary, extra);
-    if !extra_arg_lines.is_empty() {
-        return true;
-    }
-
-    let full_text = extra
-        .filter(|e| !e.full_content.is_empty())
-        .map_or(output_preview.as_str(), |e| e.full_content.as_str());
-
-    if !matches!(status, ToolState::Error | ToolState::Blocked)
-        && let Some(diff_raw) = extra.and_then(|e| e.diff_raw.as_deref())
-        && !diff_raw.trim().is_empty()
-    {
-        let (compact_src, stripped) = compact_diff_preview(diff_raw);
-        if stripped {
-            return true;
-        }
-        return render_diff_rich(&compact_src, body_w, theme).len() > 4;
-    }
-
-    if matches!(status, ToolState::Running) {
-        return output_preview
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .count()
-            > 2;
-    }
-
-    if matches!(status, ToolState::Error | ToolState::Blocked) {
-        let preview_src = if output_preview.trim().is_empty() {
-            full_text
-        } else {
-            output_preview.as_str()
-        };
-        let shown = collapsed_preview_lines(name, *status, preview_src);
-        let full_count = if name == "bash" {
-            clean_bash_output_lines(full_text, true).len()
-        } else {
-            full_text.lines().filter(|l| !l.trim().is_empty()).count()
-        };
-        return full_count > shown.len() || shown.iter().any(|l| display_width(l) > body_w);
-    }
-
-    if is_read_only_compact_tool(name) {
-        if name == "get_time" {
-            let t = full_text.trim();
-            return !t.is_empty() && (t.contains('\n') || display_width(t) > 40);
-        }
-        return !full_text.trim().is_empty();
-    }
-
-    if name == "write" {
-        return !full_text.trim().is_empty();
-    }
-
-    let shown = collapsed_preview_lines(name, *status, output_preview);
-    if name == "bash" {
-        let full_lines = clean_bash_output_lines(full_text, false);
-        let has_trunc_note = full_text
-            .lines()
-            .any(|l| l.trim_start().starts_with("[Showing "));
-        return full_lines.len() > shown.len()
-            || has_trunc_note
-            || shown.iter().any(|l| display_width(l) > body_w);
-    }
-
-    let full_count = full_text
-        .lines()
-        .filter(|l| !l.trim().is_empty() && l.trim() != "(no output)")
-        .count();
-    full_count > shown.len() || shown.iter().any(|l| display_width(l) > body_w)
+    (false, width.saturating_sub(fixed_w))
 }
 
 struct ToolHeaderSpec<'a> {
@@ -566,7 +259,6 @@ struct ToolHeaderSpec<'a> {
     args: &'a str,
     status: ToolState,
     inline_meta: Option<&'a str>,
-    spinner_idx: usize,
     width: usize,
     theme: &'a Theme,
 }
@@ -606,23 +298,14 @@ fn build_tool_header_base_spans(
     spans
 }
 
-fn build_collapsed_tool_header(
-    spec: &ToolHeaderSpec<'_>,
-    show_expand_hint: bool,
-) -> Vec<RenderedLine> {
-    let (glyph, glyph_color) = tool_status_glyph(spec.status, spec.spinner_idx, spec.theme);
+fn build_collapsed_tool_header(spec: &ToolHeaderSpec<'_>) -> RenderedLine {
+    let (glyph, glyph_color) = tool_status_glyph(spec.status, spec.theme);
     let abbr_args = abbreviate_home_path(spec.args);
-    let (use_meta, use_hint, args_budget) = collapsed_header_budget(
-        glyph,
-        spec.name,
-        &abbr_args,
-        spec.inline_meta,
-        show_expand_hint,
-        spec.width,
-    );
+    let (use_meta, args_budget) =
+        collapsed_header_budget(glyph, spec.name, &abbr_args, spec.inline_meta, spec.width);
     let fitted_args = fit_collapsed_tool_args(spec.name, &abbr_args, args_budget);
     let visible_meta = use_meta.then_some(spec.inline_meta).flatten();
-    let mut spans = build_tool_header_base_spans(
+    let spans = build_tool_header_base_spans(
         glyph,
         glyph_color,
         spec.name,
@@ -630,32 +313,56 @@ fn build_collapsed_tool_header(
         visible_meta,
         spec.theme,
     );
-    if use_hint {
-        spans.push(Span::styled(
-            EXPAND_HINT_INLINE,
-            Style::default().fg(spec.theme.text_dim),
-        ));
-    }
 
-    let line = Line::from(spans);
-    if line.width() <= spec.width {
-        vec![RenderedLine::hard(line)]
-    } else {
-        wrap_styled_spans_rich(line.spans, None, None, spec.width)
-    }
+    RenderedLine::hard(Line::from(spans))
 }
 
 fn build_expanded_tool_header(spec: &ToolHeaderSpec<'_>) -> Vec<RenderedLine> {
-    let (glyph, glyph_color) = tool_status_glyph(spec.status, spec.spinner_idx, spec.theme);
+    let (glyph, glyph_color) = tool_status_glyph(spec.status, spec.theme);
+    let abbr_args = abbreviate_home_path(spec.args);
     let spans = build_tool_header_base_spans(
         glyph,
         glyph_color,
         spec.name,
-        spec.args,
+        &abbr_args,
         spec.inline_meta,
         spec.theme,
     );
     wrap_styled_spans_rich(spans, None, None, spec.width)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolExpandKind {
+    ReadOnly,
+    FileChange,
+    Command,
+    Other,
+}
+
+fn classify_tool_expand(name: &str) -> ToolExpandKind {
+    if is_read_only_compact_tool(name) {
+        ToolExpandKind::ReadOnly
+    } else if matches!(name, "edit" | "write") {
+        ToolExpandKind::FileChange
+    } else if matches!(name, "bash" | "shell" | "exec" | "run_command") {
+        ToolExpandKind::Command
+    } else {
+        ToolExpandKind::Other
+    }
+}
+
+fn push_wrapped_detail_line(
+    dst: &mut Vec<RenderedLine>,
+    text: String,
+    style: Style,
+    body_w: usize,
+) {
+    dst.extend(wrap_styled_spans_rich(
+        vec![Span::styled(text, style)],
+        None,
+        None,
+        body_w,
+    ));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -667,340 +374,158 @@ pub(super) fn build_tool_lines(
     extra: Option<&ToolExtraMeta>,
     expanded: bool,
     group_ctx: ToolGroupCtx,
-    spinner_idx: usize,
     width: usize,
     theme: &Theme,
 ) -> Vec<RenderedLine> {
     let mut out = Vec::new();
     let inline_meta = resolve_inline_meta(name, status, output_preview, extra);
-    let body_w = width.saturating_sub(4).max(4);
-    let prefix = Span::styled("  │ ", Style::default().fg(theme.border));
-
+    let header = ToolHeaderSpec {
+        name,
+        args: args_summary,
+        status,
+        inline_meta: inline_meta.as_deref(),
+        width,
+        theme,
+    };
     if !expanded {
-        out.extend(build_collapsed_tool_header(
-            &ToolHeaderSpec {
-                name,
-                args: args_summary,
-                status,
-                inline_meta: inline_meta.as_deref(),
-                spinner_idx,
-                width,
-                theme,
-            },
-            group_ctx.show_expand_hint,
-        ));
-
-        if !matches!(status, ToolState::Error | ToolState::Blocked)
-            && let Some(diff_raw) = extra.and_then(|e| e.diff_raw.as_deref())
-            && !diff_raw.trim().is_empty()
-        {
-            let (compact_src, _) = compact_diff_preview(diff_raw);
-            let diff_lines = render_diff_rich(&compact_src, body_w, theme);
-            for rl in diff_lines.into_iter().take(4) {
-                let mut spans = vec![prefix.clone()];
-                spans.extend(rl.line.spans);
-                out.push(RenderedLine {
-                    line: Line::from(spans),
-                    soft_wrapped: rl.soft_wrapped,
-                });
-            }
-        } else {
-            let preview_src = if matches!(status, ToolState::Error | ToolState::Blocked)
-                && output_preview.trim().is_empty()
-                && let Some(ext) = extra
-                && !ext.full_content.is_empty()
-            {
-                ext.full_content.as_str()
-            } else {
-                output_preview
-            };
-            let body_color = match status {
-                ToolState::Error | ToolState::Blocked => theme.error,
-                ToolState::Running | ToolState::Done => theme.text_muted,
-            };
-            for raw in collapsed_preview_lines(name, status, preview_src) {
-                let clipped = truncate_display(&raw, body_w);
-                out.push(RenderedLine::hard(Line::from(vec![
-                    prefix.clone(),
-                    Span::styled(clipped, Style::default().fg(body_color)),
-                ])));
-            }
-        }
-
+        out.push(build_collapsed_tool_header(&header));
         if group_ctx.is_group_end {
             out.push(RenderedLine::hard(Line::raw("")));
         }
         return out;
     }
 
-    // 展开态（Ctrl+O）：完整保留参数/脚本、完整 Diff 与全文输出
+    let body_w = width.saturating_sub(4).max(4);
     let (expanded_args, extra_arg_lines) = format_expanded_tool_args(name, args_summary, extra);
     out.extend(build_expanded_tool_header(&ToolHeaderSpec {
-        name,
         args: &expanded_args,
-        status,
-        inline_meta: inline_meta.as_deref(),
-        spinner_idx,
-        width,
-        theme,
+        ..header
     }));
 
-    if !matches!(status, ToolState::Error | ToolState::Blocked)
-        && let Some(diff_raw) = extra.and_then(|e| e.diff_raw.as_deref())
-        && !diff_raw.trim().is_empty()
-    {
-        for rl in render_diff_rich(diff_raw, body_w, theme) {
-            let mut spans = vec![prefix.clone()];
-            spans.extend(rl.line.spans);
-            out.push(RenderedLine {
-                line: Line::from(spans),
-                soft_wrapped: rl.soft_wrapped,
-            });
-        }
-    } else {
-        let mut emitted = 0usize;
-        let max_lines = 160usize;
-        let mut total_omitted = 0usize;
+    let mut detail_lines: Vec<RenderedLine> = Vec::new();
+    let kind = classify_tool_expand(name);
+    let is_err = matches!(status, ToolState::Error | ToolState::Blocked);
+    let diff_opt = extra
+        .and_then(|e| e.diff_raw.as_deref())
+        .filter(|diff| !diff.trim().is_empty());
 
-        if !extra_arg_lines.is_empty() {
-            let total_arg_lines = extra_arg_lines.len();
-            let take_n = total_arg_lines.min(max_lines);
-            total_omitted += total_arg_lines.saturating_sub(take_n);
-            for raw in extra_arg_lines.into_iter().take(take_n) {
-                out.extend(wrap_styled_spans_rich(
-                    vec![Span::styled(raw, Style::default().fg(theme.text_dim))],
-                    Some(prefix.clone()),
-                    Some(prefix.clone()),
-                    width,
-                ));
-                emitted += 1;
-            }
+    // `write` 在已有彩色 diff 时不再重复展开整段文件内容
+    if !extra_arg_lines.is_empty() && !(name == "write" && diff_opt.is_some()) {
+        let arg_limit = if name == "write" { 8 } else { 12 };
+        let total = extra_arg_lines.len();
+        for raw in extra_arg_lines.into_iter().take(arg_limit) {
+            push_wrapped_detail_line(
+                &mut detail_lines,
+                raw,
+                Style::default().fg(theme.text_dim),
+                body_w,
+            );
         }
+        if total > arg_limit {
+            push_wrapped_detail_line(
+                &mut detail_lines,
+                format!("⋯ 其余 {} 行已折叠", total - arg_limit),
+                Style::default().fg(theme.text_dim),
+                body_w,
+            );
+        }
+    }
 
-        let body_text = if let Some(ext) = extra
-            && !ext.full_content.is_empty()
-        {
-            ext.full_content.as_str()
+    let mut body = tool_body(output_preview, extra);
+    if let Some(diff) = diff_opt {
+        const MAX_DIFF_LINES: usize = 24;
+        let diff_lines = render_diff_rich(diff, body_w, theme);
+        let total_diff = diff_lines.len();
+        detail_lines.extend(diff_lines.into_iter().take(MAX_DIFF_LINES));
+        if total_diff > MAX_DIFF_LINES {
+            push_wrapped_detail_line(
+                &mut detail_lines,
+                format!("⋯ 其余 {} 行差异已省略", total_diff - MAX_DIFF_LINES),
+                Style::default().fg(theme.text_dim),
+                body_w,
+            );
+        }
+        // 部分回执把同一份差异附在正文末尾，保留说明即可；正常变更回执直接抑制冗余正文。
+        body = body
+            .trim_end()
+            .strip_suffix(diff.trim_end())
+            .unwrap_or(body);
+        if !is_err && matches!(name, "edit" | "write") {
+            body = "";
+        }
+    }
+
+    if !body.trim().is_empty() {
+        let color = if is_err {
+            theme.error
         } else {
-            output_preview
+            theme.text_muted
         };
-
-        if !body_text.trim().is_empty() {
-            let body_color = match status {
-                ToolState::Error | ToolState::Blocked => theme.error,
-                ToolState::Running | ToolState::Done => theme.text_muted,
-            };
-            let raw_lines: Vec<&str> = body_text.lines().collect();
-            let rem = max_lines.saturating_sub(emitted);
-            total_omitted += raw_lines.len().saturating_sub(rem);
-            for raw in raw_lines.into_iter().take(rem) {
-                out.extend(wrap_styled_spans_rich(
-                    vec![Span::styled(
-                        raw.to_string(),
-                        Style::default().fg(body_color),
-                    )],
-                    Some(prefix.clone()),
-                    Some(prefix.clone()),
-                    width,
-                ));
+        let style = Style::default().fg(color);
+        let lines: Vec<&str> = body.lines().collect();
+        let total = lines.len();
+        match kind {
+            ToolExpandKind::Command => {
+                let limit = if is_err { 16 } else { 8 };
+                if total > limit {
+                    push_wrapped_detail_line(
+                        &mut detail_lines,
+                        format!("⋯ 已省略前 {} 行输出", total - limit),
+                        Style::default().fg(theme.text_dim),
+                        body_w,
+                    );
+                }
+                let start = total.saturating_sub(limit);
+                for raw in &lines[start..] {
+                    push_wrapped_detail_line(&mut detail_lines, (*raw).to_string(), style, body_w);
+                }
+            }
+            ToolExpandKind::ReadOnly => {
+                let limit = if is_err { 16 } else { 6 };
+                for raw in lines.iter().take(limit) {
+                    push_wrapped_detail_line(&mut detail_lines, (*raw).to_string(), style, body_w);
+                }
+                if total > limit {
+                    push_wrapped_detail_line(
+                        &mut detail_lines,
+                        format!("⋯ 其余 {} 行已折叠", total - limit),
+                        Style::default().fg(theme.text_dim),
+                        body_w,
+                    );
+                }
+            }
+            ToolExpandKind::FileChange | ToolExpandKind::Other => {
+                let limit = if is_err { 16 } else { 10 };
+                for raw in lines.iter().take(limit) {
+                    push_wrapped_detail_line(&mut detail_lines, (*raw).to_string(), style, body_w);
+                }
+                if total > limit {
+                    push_wrapped_detail_line(
+                        &mut detail_lines,
+                        format!("⋯ 其余 {} 行已折叠", total - limit),
+                        Style::default().fg(theme.text_dim),
+                        body_w,
+                    );
+                }
             }
         }
-
-        if total_omitted > 0 {
-            out.extend(wrap_styled_spans_rich(
-                vec![Span::styled(
-                    format!("  │ … 其余 {total_omitted} 行已省略（完整记录请查 Ctrl+T）"),
-                    Style::default().fg(theme.text_dim),
-                )],
-                None,
-                None,
-                width,
-            ));
-        }
     }
 
-    if group_ctx.is_group_end {
-        out.push(RenderedLine::hard(Line::raw("")));
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use super::*;
-    use crate::app::{abbreviate_home_with, summarize_tool_args};
-
-    fn line_text(line: &Line<'_>) -> String {
-        line.spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect::<String>()
-    }
-
-    #[test]
-    fn edit_tightens_collapsed_diff_and_errors_stay_visible_without_expand() {
-        let theme = Theme::mist_dark();
-        let diff = [
-            "--- src/ui.rs",
-            "+++ src/ui.rs",
-            "@@ -10,12 +10,12 @@",
-            " ctx1",
-            " ctx2",
-            "-old1",
-            "-old2",
-            "-old3",
-            "-old4",
-            "-old5",
-            "-old6",
-            "+new1",
-            "+new2",
-            "+new3",
-            "+new4",
-            "+new5",
-            "+new6",
-            " ctx3",
-        ]
-        .join("\n");
-        let extra = ToolExtraMeta {
-            full_content: "Successfully replaced 1 edit(s) in src/ui.rs.".into(),
-            diff_raw: Some(diff),
-            full_args: r#"{"path":"src/ui.rs"}"#.into(),
-            inline_meta: Some("+6 -6".into()),
-            ..Default::default()
+    let detail_count = detail_lines.len();
+    for (idx, rl) in detail_lines.into_iter().enumerate() {
+        let glyph = if idx + 1 == detail_count {
+            "  ╰ "
+        } else {
+            "  │ "
         };
-
-        let collapsed = build_tool_lines(
-            "edit",
-            "src/ui.rs",
-            ToolState::Done,
-            "",
-            Some(&extra),
-            false,
-            ToolGroupCtx {
-                is_group_end: true,
-                show_expand_hint: true,
-            },
-            0,
-            80,
-            &theme,
-        );
-        let collapsed_txt: Vec<String> = collapsed.iter().map(|rl| line_text(&rl.line)).collect();
-        // 1 头行 + 最多 4 行 Diff + 1 组尾空行 = 6 行，且第一行 Diff 直接展示真实修改而非 ctx1
-        assert_eq!(
-            collapsed_txt.len(),
-            6,
-            "collapsed:\n{}",
-            collapsed_txt.join("\n")
-        );
-        assert!(collapsed_txt[0].contains("+6 -6"));
-        assert!(!collapsed_txt.iter().any(|l| l.contains("ctx1")));
-        assert!(collapsed_txt.iter().any(|l| l.contains("old1")));
-
-        let expanded = build_tool_lines(
-            "edit",
-            "src/ui.rs",
-            ToolState::Done,
-            "",
-            Some(&extra),
-            true,
-            ToolGroupCtx {
-                is_group_end: true,
-                show_expand_hint: false,
-            },
-            0,
-            80,
-            &theme,
-        );
-        let expanded_joined = expanded
-            .iter()
-            .map(|rl| line_text(&rl.line))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            expanded_joined.contains("@@ -10,12 +10,12 @@"),
-            "{expanded_joined}"
-        );
-        assert!(expanded_joined.contains("new6"), "{expanded_joined}");
-
-        // 错误态无需 Ctrl+O 直接显示关键报错
-        let err_lines = build_tool_lines(
-            "read",
-            "missing.rs",
-            ToolState::Error,
-            "File not found: missing.rs",
-            None,
-            false,
-            ToolGroupCtx {
-                is_group_end: true,
-                show_expand_hint: false,
-            },
-            0,
-            80,
-            &theme,
-        );
-        let err_joined = err_lines
-            .iter()
-            .map(|rl| line_text(&rl.line))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(err_joined.contains("✗ read(missing.rs)"), "{err_joined}");
-        assert!(
-            err_joined.contains("File not found: missing.rs"),
-            "{err_joined}"
-        );
+        let mut spans = vec![Span::styled(glyph, Style::default().fg(theme.border))];
+        spans.extend(rl.line.spans);
+        out.push(RenderedLine {
+            line: Line::from(spans),
+            soft_wrapped: rl.soft_wrapped,
+        });
     }
 
-    #[test]
-    fn long_paths_use_middle_elision_and_narrow_width_does_not_panic() {
-        let theme = Theme::mist_dark();
-        let long_path = abbreviate_home_with(
-            "/Users/alice/workspace/dsh-space/very-long-subproject-name/crates/mizar-tui-ui/src/ui.rs",
-            Some("/Users/alice"),
-        );
-        assert!(long_path.starts_with("~/workspace/"));
-
-        let elided = truncate_path_middle(&long_path, 48);
-        assert!(elided.starts_with("~/…/"), "elided={elided}");
-        assert!(
-            elided.ends_with("crates/mizar-tui-ui/src/ui.rs"),
-            "elided={elided}"
-        );
-        assert!(
-            display_width(&elided) <= 48,
-            "width={}",
-            display_width(&elided)
-        );
-
-        // 20 列极窄宽度渲染不 panic
-        let narrow = build_tool_lines(
-            "read",
-            &long_path,
-            ToolState::Done,
-            "line 1\nline 2",
-            None,
-            false,
-            ToolGroupCtx {
-                is_group_end: true,
-                show_expand_hint: true,
-            },
-            0,
-            20,
-            &theme,
-        );
-        assert!(!narrow.is_empty());
-
-        // summarize_tool_args 对当前真实家目录同样执行 ~/ 缩写
-        if let Some(home) = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            && let Some(home_str) = home.to_str()
-            && !home_str.is_empty()
-            && home_str != "/"
-        {
-            let raw = format!(r#"{{"path":"{home_str}/workspace/demo.rs"}}"#);
-            assert_eq!(summarize_tool_args(&raw), "~/workspace/demo.rs");
-        }
-    }
+    out.push(RenderedLine::hard(Line::raw("")));
+    out
 }

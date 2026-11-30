@@ -4,7 +4,7 @@
 
 pub mod approval;
 pub mod events;
-pub mod images;
+pub use mizar_image as images;
 pub mod local_bash;
 pub mod mentions;
 pub mod session_view;
@@ -42,7 +42,7 @@ pub use settings::{
     build_settings_entries, persist_setting_change, persist_setting_change_to, toggle_spine_module,
 };
 pub use workspace::{
-    WorkspacePanelSnapshot, collect_git_summary, collect_instructions_summary,
-    collect_mcps_summary, collect_tools_summary, collect_trajectory_findings,
-    collect_user_skill_names, collect_workspace_panel_snapshot,
+    WorkspacePanelSnapshot, collect_git_branch_status, collect_git_summary,
+    collect_instructions_summary, collect_mcps_summary, collect_tools_summary,
+    collect_trajectory_findings, collect_user_skill_names, collect_workspace_panel_snapshot,
 };

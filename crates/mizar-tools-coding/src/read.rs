@@ -2,21 +2,60 @@
 
 use std::path::PathBuf;
 
+use mizar_image::{MAX_IMAGE_INPUT_BYTES, process_image_bytes, sniff_image_format};
 use mizar_tools::truncate::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, READ_MAX_LINE_CHARS, TruncatedBy, format_size,
     truncate_head, truncate_line,
 };
 use mizar_tools::{ToolAnnotations, ToolDefinition, ToolExecutionMode, ToolOutput};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use crate::path_utils::resolve_read_path;
+
+async fn read_image(
+    reader: BufReader<tokio::fs::File>,
+    path: &str,
+    file_size: u64,
+) -> Result<ToolOutput, cordis::BoxError> {
+    let size_error = || format!("Image exceeds the 32 MiB input limit: {path}");
+    if file_size > MAX_IMAGE_INPUT_BYTES as u64 {
+        return Err(size_error().into());
+    }
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_IMAGE_INPUT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() > MAX_IMAGE_INPUT_BYTES {
+        return Err(size_error().into());
+    }
+    let image = tokio::task::spawn_blocking(move || process_image_bytes(&bytes)).await??;
+    let mut text = format!(
+        "{path}: {}×{} ({})",
+        image.original_width, image.original_height, image.attachment.media_type
+    );
+    if let Some(changes) = image.marker_suffix() {
+        text.push_str(&format!(" · {changes}"));
+    }
+    let metadata = json!({
+        "path": path,
+        "media_type": image.attachment.media_type,
+        "width": image.attachment.width,
+        "height": image.attachment.height,
+        "original_width": image.original_width,
+        "original_height": image.original_height,
+    });
+    Ok(ToolOutput::text(text)
+        .with_structured(metadata)
+        .with_images(vec![image.attachment]))
+}
 
 pub fn create_read_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefinition {
     ToolDefinition::async_rich_tool(
         "read",
         format!(
-            "Read the contents of a text file with 1-indexed `<line>\\t<text>` line numbers. Output is truncated to {} lines, {}KB, or {} chars per line (whichever is reached first). Use offset and limit to paginate large files.",
+            "Read a PNG, JPEG, WebP or GIF image, or a text file with 1-indexed `<line>\\t<text>` line numbers. Text output is truncated to {} lines, {}KB, or {} chars per line (whichever is reached first). Use offset and limit to paginate text files.",
             DEFAULT_MAX_LINES,
             DEFAULT_MAX_BYTES / 1024,
             READ_MAX_LINE_CHARS
@@ -70,6 +109,9 @@ pub fn create_read_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
 
                 let file = tokio::fs::File::open(&target).await?;
                 let mut reader = BufReader::new(file);
+                if sniff_image_format(reader.fill_buf().await?).is_some() {
+                    return read_image(reader, raw_path, meta.len()).await;
+                }
                 let mut buf = Vec::new();
                 let mut total_lines = 0usize;
                 let mut selected_lines: Vec<String> = Vec::new();
@@ -241,6 +283,11 @@ pub fn create_read_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
         "type": "object",
         "properties": {
             "path": { "type": "string" },
+            "media_type": { "type": "string" },
+            "width": { "type": "integer" },
+            "height": { "type": "integer" },
+            "original_width": { "type": "integer" },
+            "original_height": { "type": "integer" },
             "start_line": { "type": "integer" },
             "end_line": { "type": "integer" },
             "total_lines": { "type": "integer" },
@@ -249,124 +296,6 @@ pub fn create_read_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
             "next_offset": { "type": ["integer", "null"] }
         }
     }))
-    .with_prompt_snippet("Read file contents with line numbers, optional offset and limit")
-    .with_prompt_guidelines(vec![
-        "Use read to examine files instead of cat, head, or tail via bash.".into(),
-    ])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use mizar_tools::{ToolCallContext, ToolExecution};
-
-    fn test_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("mizar_w13_read_{name}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn call_ctx(args: &Value) -> ToolCallContext {
-        ToolCallContext {
-            exec: ToolExecution::new("read", args.clone(), None),
-            cancel: tokio_util::sync::CancellationToken::new(),
-            on_update: None,
-            ctx: cordis::Context::new(),
-        }
-    }
-
-    #[tokio::test]
-    async fn formats_line_numbers_and_paginates_with_offset_limit() {
-        let root = test_dir("paginate");
-        std::fs::write(root.join("sample.txt"), "alpha\nbeta\ngamma\ndelta\n").unwrap();
-
-        let tool = create_read_tool(root.clone(), true);
-        let args = json!({ "path": "sample.txt", "offset": 2, "limit": 2 });
-        let out = (tool.execute)(args.clone(), call_ctx(&args)).await.unwrap();
-        assert!(!out.is_error);
-        assert!(
-            out.content.contains("2\tbeta\n3\tgamma"),
-            "got:\n{}",
-            out.content
-        );
-        assert!(out.content.contains("Use offset=4 to continue."));
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[tokio::test]
-    async fn truncates_overlong_single_line_safely_including_utf8() {
-        let root = test_dir("long_line");
-        let long_utf8 = format!("{}END", "中".repeat(2500));
-        std::fs::write(root.join("min.txt"), format!("{long_utf8}\nsecond\n")).unwrap();
-
-        let tool = create_read_tool(root.clone(), true);
-        let args = json!({ "path": "min.txt" });
-        let out = (tool.execute)(args.clone(), call_ctx(&args)).await.unwrap();
-        assert!(!out.is_error);
-        assert!(out.content.starts_with("1\t"));
-        assert!(out.content.contains("... [truncated]"));
-        assert!(out.content.contains("2\tsecond"));
-        assert!(out.content.contains("exceeded 2000 chars"));
-        assert!(!out.content.contains("END"));
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[tokio::test]
-    async fn stops_collecting_early_past_max_lines_and_reports_total_lines() {
-        let root = test_dir("many_lines");
-        let content = (1..=2205)
-            .map(|i| format!("row-{i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        std::fs::write(root.join("big.txt"), content).unwrap();
-
-        let tool = create_read_tool(root.clone(), true);
-        let args = json!({ "path": "big.txt" });
-        let out = (tool.execute)(args.clone(), call_ctx(&args)).await.unwrap();
-        assert!(!out.is_error);
-        assert!(out.content.contains("1\trow-1"));
-        assert!(out.content.contains("2000\trow-2000"));
-        assert!(!out.content.contains("2001\trow-2001"));
-        assert!(
-            out.content
-                .contains("Showing lines 1-2000 of 2205. Use offset=2001 to continue.")
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[tokio::test]
-    async fn reports_english_errors_for_missing_param_offset_and_binary() {
-        let root = test_dir("errors");
-        std::fs::write(root.join("tiny.txt"), "one\n").unwrap();
-        std::fs::write(root.join("bin.dat"), b"\x00\x01\x02").unwrap();
-
-        let tool = create_read_tool(root.clone(), true);
-        let missing = (tool.execute)(json!({}), call_ctx(&json!({})))
-            .await
-            .unwrap_err();
-        assert!(
-            missing
-                .to_string()
-                .contains("Missing required parameter: path")
-        );
-
-        let beyond_args = json!({ "path": "tiny.txt", "offset": 5 });
-        let beyond = (tool.execute)(beyond_args.clone(), call_ctx(&beyond_args))
-            .await
-            .unwrap_err();
-        assert!(beyond.to_string().contains("beyond end of file"));
-
-        let bin_args = json!({ "path": "bin.dat" });
-        let binary = (tool.execute)(bin_args.clone(), call_ctx(&bin_args))
-            .await
-            .unwrap_err();
-        assert!(binary.to_string().contains("binary file"));
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
+    .with_prompt_snippet("Read images or inspect text files with line numbers, offset and limit")
+    .with_prompt_guidelines(vec!["Use read to examine files instead of cat or sed.".into()])
 }

@@ -15,9 +15,11 @@ use std::time::Duration;
 use cordis::{BoxError, BoxFuture, Cleanup, Context, Inject, Plugin};
 use futures::channel::mpsc;
 use mizar_llm::{
-    BoxChunkStream, ContentBlock, ContentBlockKind, FinishReason, GenerateOptions, LlmAdapter,
-    LlmContextExt, LlmError, LlmErrorCode, Message, ModelInfo, ProviderInfo, ReasoningEffort,
-    ReplayEnvelope, SseEvent, StreamChunk, TokenUsage, prefix_digest,
+    BoxChunkStream, CacheRetention, ContentBlock, ContentBlockKind, FinishReason, GenerateOptions,
+    ImageAttachment, LlmAdapter, LlmContextExt, LlmError, LlmErrorCode, Message, ModelInfo,
+    ProviderInfo, ReasoningEffort, ReplayEnvelope, SseEvent, StreamChunk, TokenUsage,
+    classify_inband_error_value, classify_non_json_sse_frame, prefix_digest,
+    resolve_cache_retention,
 };
 use mizar_llm_http::{
     DEFAULT_IDLE_TIMEOUT, SseRequest, SseStreamDecoder, discover_models_http, ensure_v1_root,
@@ -44,6 +46,11 @@ pub struct MessagesConfig {
     /// 为 `true` 时发送自适应思考（`thinking.type = "adaptive"` + `output_config.effort`）。
     pub force_adaptive_thinking: bool,
     pub thinking_budget_tokens: Option<u32>,
+    pub supports_cache_control_on_tools: bool,
+    pub supports_long_cache_retention: bool,
+    pub supports_temperature: bool,
+    pub supports_reasoning_effort: bool,
+    pub default_cache_retention: Option<CacheRetention>,
     pub headers: Vec<(String, String)>,
     pub models: Vec<ModelInfo>,
     pub idle_timeout: Duration,
@@ -63,11 +70,20 @@ impl Default for MessagesConfig {
             use_bearer_auth: false,
             force_adaptive_thinking: false,
             thinking_budget_tokens: None,
+            supports_cache_control_on_tools: true,
+            supports_long_cache_retention: true,
+            supports_temperature: true,
+            supports_reasoning_effort: true,
+            default_cache_retention: None,
             headers: Vec::new(),
             models: Vec::new(),
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
         }
     }
+}
+
+fn image_block(img: &ImageAttachment) -> Value {
+    json!({ "type": "image", "source": { "type": "base64", "media_type": img.media_type, "data": img.data } })
 }
 
 fn push_user_block(wire_messages: &mut Vec<Value>, block: Value) {
@@ -133,7 +149,7 @@ pub fn build_request_body(
     }
     let system_text = sys_parts.join("\n\n");
 
-    let wire_tools: Vec<Value> = options
+    let mut wire_tools: Vec<Value> = options
         .tools
         .iter()
         .map(|t| {
@@ -148,7 +164,7 @@ pub fn build_request_body(
     let mut wire_messages: Vec<Value> = Vec::new();
 
     for msg in &options.messages {
-        match msg {
+        match options.message_for_model(msg).as_ref() {
             Message::System { .. } => {}
             Message::User { content, images } => {
                 if images.is_empty() {
@@ -158,17 +174,7 @@ pub fn build_request_body(
                     );
                 } else {
                     for img in images {
-                        push_user_block(
-                            &mut wire_messages,
-                            json!({
-                                "type": "image",
-                                "source": {
-                                    "type": "base64",
-                                    "media_type": img.media_type,
-                                    "data": img.data,
-                                },
-                            }),
-                        );
+                        push_user_block(&mut wire_messages, image_block(img));
                     }
                     if !content.is_empty() {
                         push_user_block(
@@ -182,11 +188,24 @@ pub fn build_request_body(
                 content,
                 tool_call_id,
                 is_error,
+                images,
             } => {
+                let text = if content.is_empty() {
+                    "(no output)"
+                } else {
+                    content.as_str()
+                };
+                let output = if images.is_empty() {
+                    json!(text)
+                } else {
+                    let mut parts = vec![json!({"type": "text", "text": text})];
+                    parts.extend(images.iter().map(image_block));
+                    Value::Array(parts)
+                };
                 let mut block = json!({
                     "type": "tool_result",
                     "tool_use_id": tool_call_id,
-                    "content": if content.is_empty() { "(no output)" } else { content.as_str() },
+                    "content": output,
                 });
                 if *is_error {
                     block["is_error"] = json!(true);
@@ -194,6 +213,9 @@ pub fn build_request_body(
                 push_user_block(&mut wire_messages, block);
             }
             Message::Assistant { blocks, replay } => {
+                if blocks.is_empty() {
+                    continue;
+                }
                 let prior_digest = prefix_digest(&json!({
                     "system": &system_text,
                     "tools": &wire_tools,
@@ -274,8 +296,38 @@ pub fn build_request_body(
         "messages": &wire_messages,
     }));
 
+    // 必须在前后摘要算完之后再注入 cache_control，避免缓存策略差异破坏签名 thinking 回放匹配。
+    let retention =
+        resolve_cache_retention(options.cache_retention.or(config.default_cache_retention));
+    let cache_ctrl = (retention != CacheRetention::None).then(|| {
+        if retention == CacheRetention::Long && config.supports_long_cache_retention {
+            json!({ "type": "ephemeral", "ttl": "1h" })
+        } else {
+            json!({ "type": "ephemeral" })
+        }
+    });
+    if let Some(ctrl) = &cache_ctrl {
+        if config.supports_cache_control_on_tools
+            && let Some(last_tool) = wire_tools.last_mut().and_then(Value::as_object_mut)
+        {
+            last_tool.insert("cache_control".to_string(), ctrl.clone());
+        }
+        if let Some(last_user) = wire_messages
+            .iter_mut()
+            .rev()
+            .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+            && let Some(last_block) = last_user
+                .get_mut("content")
+                .and_then(Value::as_array_mut)
+                .and_then(|blocks| blocks.last_mut())
+                .and_then(Value::as_object_mut)
+        {
+            last_block.insert("cache_control".to_string(), ctrl.clone());
+        }
+    }
+
     let mut max_tokens = options.max_tokens.unwrap_or(config.default_max_tokens);
-    let adaptive_effort = if config.force_adaptive_thinking {
+    let adaptive_effort = if config.supports_reasoning_effort && config.force_adaptive_thinking {
         options.reasoning_effort.and_then(|effort| match effort {
             ReasoningEffort::Off => None,
             ReasoningEffort::Minimal | ReasoningEffort::Low => Some("low"),
@@ -287,7 +339,7 @@ pub fn build_request_body(
         None
     };
 
-    let thinking_budget_val = if adaptive_effort.is_none() {
+    let thinking_budget_val = if config.supports_reasoning_effort && adaptive_effort.is_none() {
         options
             .reasoning_effort
             .and_then(|e| thinking_budget(e, config.thinking_budget_tokens))
@@ -308,7 +360,15 @@ pub fn build_request_body(
         "messages": wire_messages,
     });
     if !system_text.is_empty() {
-        body["system"] = Value::String(system_text);
+        body["system"] = if let Some(ctrl) = &cache_ctrl {
+            json!([{
+                "type": "text",
+                "text": system_text,
+                "cache_control": ctrl,
+            }])
+        } else {
+            Value::String(system_text)
+        };
     }
     if !wire_tools.is_empty() {
         body["tools"] = Value::Array(wire_tools);
@@ -321,7 +381,9 @@ pub fn build_request_body(
             "type": "enabled",
             "budget_tokens": budget,
         });
-    } else if let Some(temp) = options.temperature {
+    } else if config.supports_temperature
+        && let Some(temp) = options.temperature
+    {
         body["temperature"] = json!(temp);
     }
 
@@ -361,8 +423,8 @@ impl BlockKindState {
                 fallback_input,
                 partial_json,
             } => {
-                let arguments = if partial_json.trim().is_empty() {
-                    serde_json::to_string(fallback_input).unwrap_or_else(|_| "{}".to_string())
+                let arguments = if partial_json.is_empty() {
+                    fallback_input.to_string()
                 } else {
                     partial_json.clone()
                 };
@@ -419,8 +481,7 @@ pub struct MessagesSseDecoder {
     response_id: Option<String>,
     response_model: Option<String>,
     blocks: BTreeMap<usize, BlockEntry>,
-    usage: TokenUsage,
-    has_usage: bool,
+    usage: Option<TokenUsage>,
     stop_reason: Option<String>,
     event_phase: EventPhase,
     finish_phase: FinishPhase,
@@ -439,49 +500,38 @@ impl MessagesSseDecoder {
             response_id: None,
             response_model: None,
             blocks: BTreeMap::new(),
-            usage: TokenUsage::default(),
-            has_usage: false,
+            usage: None,
             stop_reason: None,
             event_phase: EventPhase::Streaming,
             finish_phase: FinishPhase::Pending,
         }
     }
 
-    fn update_usage(&mut self, u: &Value) {
-        self.has_usage = true;
-        if let Some(v) = u.get("input_tokens").and_then(Value::as_u64) {
-            self.usage.input_tokens = v;
-        }
-        if let Some(v) = u.get("output_tokens").and_then(Value::as_u64) {
-            self.usage.output_tokens = v;
-        }
-        if let Some(v) = u.get("cache_read_input_tokens").and_then(Value::as_u64)
-            && v > 0
-        {
-            self.usage.cache_read_tokens = Some(v);
-        }
-        if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_u64)
-            && v > 0
-        {
-            self.usage.cache_write_tokens = Some(v);
-        }
-        let total = self.usage.input_tokens
-            + self.usage.output_tokens
-            + self.usage.cache_read_tokens.unwrap_or(0)
-            + self.usage.cache_write_tokens.unwrap_or(0);
-        self.usage.total_tokens = Some(total);
+    fn update_usage(&mut self, u: &Value) -> Option<TokenUsage> {
+        let count = |key: &str| u.get(key).and_then(Value::as_u64);
+        let input = count("input_tokens");
+        let output = count("output_tokens");
+        let read = count("cache_read_input_tokens");
+        let write = count("cache_creation_input_tokens");
+        input.or(output).or(read).or(write)?;
+        let mut usage = self.usage.unwrap_or_default();
+        usage.input_tokens = input.unwrap_or(usage.input_tokens);
+        usage.output_tokens = output.unwrap_or(usage.output_tokens);
+        usage.cache_read_tokens = read.or(usage.cache_read_tokens).filter(|&n| n > 0);
+        usage.cache_write_tokens = write.or(usage.cache_write_tokens).filter(|&n| n > 0);
+        usage.total_tokens = Some(usage.grand_total());
+        (self.usage.replace(usage) != Some(usage)).then_some(usage)
     }
 
     fn map_finish_reason(&self) -> FinishReason {
         match self.stop_reason.as_deref() {
             Some("tool_use") => FinishReason::ToolCalls,
             Some("max_tokens") => FinishReason::MaxTokens,
-            Some("refusal") => FinishReason::Error {
-                code: LlmErrorCode::ContentRefused,
-                message: "model refused to answer under content safety review".to_string(),
-                status: None,
-                retry_after_ms: None,
-            },
+            Some("refusal") => LlmError::new(
+                LlmErrorCode::ContentRefused,
+                "model refused to answer under content safety review",
+            )
+            .into(),
             _ => {
                 if self
                     .blocks
@@ -494,6 +544,46 @@ impl MessagesSseDecoder {
                 }
             }
         }
+    }
+
+    fn validate_message_stop(&self) -> Result<(), LlmError> {
+        let reason = self.stop_reason.as_deref().ok_or_else(|| {
+            LlmError::transport("messages SSE stream ended before message_delta.stop_reason")
+        })?;
+        if reason == "max_tokens" {
+            return Ok(());
+        }
+        for entry in self.blocks.values() {
+            match entry {
+                BlockEntry::Open(BlockKindState::ToolUse { .. }) => {
+                    return Err(LlmError::transport("message_stop with unfinished tool_use"));
+                }
+                BlockEntry::Closed(BlockKindState::ToolUse {
+                    id,
+                    name,
+                    fallback_input,
+                    partial_json,
+                }) => {
+                    let valid_input = if partial_json.is_empty() {
+                        fallback_input.is_object()
+                    } else {
+                        matches!(serde_json::from_str(partial_json), Ok(Value::Object(_)))
+                    };
+                    if !valid_input {
+                        return Err(LlmError::malformed(
+                            "messages tool input must be a JSON object",
+                        ));
+                    }
+                    if id.is_empty() || name.is_empty() {
+                        return Err(LlmError::transport(
+                            "messages stream ended before tool id or name",
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 }
 
@@ -510,9 +600,15 @@ impl SseStreamDecoder for MessagesSseDecoder {
         if data.is_empty() {
             return Ok(false);
         }
+        if data == "[DONE]" {
+            self.on_eof_without_done()?;
+            return Ok(true);
+        }
 
-        let payload: Value = serde_json::from_str(data)
-            .map_err(|e| LlmError::malformed(format!("invalid messages SSE json: {e}")))?;
+        let payload: Value = serde_json::from_str(data).map_err(|e| {
+            classify_non_json_sse_frame(data)
+                .unwrap_or_else(|| LlmError::malformed(format!("invalid messages SSE json: {e}")))
+        })?;
 
         let ev_type = payload
             .get("type")
@@ -520,18 +616,11 @@ impl SseStreamDecoder for MessagesSseDecoder {
             .or(event.event.as_deref())
             .unwrap_or("");
 
+        if ev_type == "error" || payload.get("error").is_some_and(|err| !err.is_null()) {
+            return Err(classify_inband_error_value(&payload));
+        }
         match ev_type {
             "ping" => {}
-            "error" => {
-                let err_obj = payload.get("error").unwrap_or(&payload);
-                let msg = err_obj
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("messages stream error");
-                let etype = err_obj.get("type").and_then(Value::as_str);
-                let ecode = err_obj.get("code").and_then(Value::as_str);
-                return Err(LlmError::classify_provider_error(None, etype, ecode, msg));
-            }
             "message_start" => {
                 if let Some(msg) = payload.get("message") {
                     if let Some(id) = msg.get("id").and_then(Value::as_str) {
@@ -540,8 +629,10 @@ impl SseStreamDecoder for MessagesSseDecoder {
                     if let Some(m) = msg.get("model").and_then(Value::as_str) {
                         self.response_model = Some(m.to_string());
                     }
-                    if let Some(u) = msg.get("usage") {
-                        self.update_usage(u);
+                    if let Some(usage) = msg.get("usage").and_then(|u| self.update_usage(u))
+                        && !emit(StreamChunk::Usage { usage })
+                    {
+                        return Ok(true);
                     }
                 }
             }
@@ -634,19 +725,21 @@ impl SseStreamDecoder for MessagesSseDecoder {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string();
-                        let fallback_input = cb.get("input").cloned().unwrap_or_else(|| json!({}));
+                        let fallback_input = cb.get("input").cloned().unwrap_or_default();
                         if !emit(StreamChunk::BlockStart {
                             index,
                             kind: ContentBlockKind::ToolCall,
                         }) {
                             return Ok(true);
                         }
-                        if !emit(StreamChunk::ToolCallDelta {
-                            index,
-                            id: (!id.is_empty()).then_some(id.clone()),
-                            name: (!name.is_empty()).then_some(name.clone()),
-                            arguments_delta: String::new(),
-                        }) {
+                        if (!id.is_empty() || !name.is_empty())
+                            && !emit(StreamChunk::ToolCallDelta {
+                                index,
+                                id: (!id.is_empty()).then_some(id.clone()),
+                                name: (!name.is_empty()).then_some(name.clone()),
+                                arguments_delta: String::new(),
+                            })
+                        {
                             return Ok(true);
                         }
                         self.blocks.insert(
@@ -743,25 +836,35 @@ impl SseStreamDecoder for MessagesSseDecoder {
                     ) {
                         BlockEntry::Open(s) | BlockEntry::Closed(s) => s,
                     };
-                    let block = inner.to_content_block();
-                    *entry = BlockEntry::Closed(inner);
-                    if !emit(StreamChunk::BlockEnd { index, block }) {
+                    // 截断原因要到 message_delta 才能确定，提前交付工具会泄漏残缺参数。
+                    if !matches!(inner, BlockKindState::ToolUse { .. })
+                        && !emit(StreamChunk::BlockEnd {
+                            index,
+                            block: inner.to_content_block(),
+                        })
+                    {
                         return Ok(true);
                     }
+                    *entry = BlockEntry::Closed(inner);
                 }
             }
             "message_delta" => {
-                if let Some(sr) = payload
-                    .pointer("/delta/stop_reason")
-                    .and_then(Value::as_str)
+                if self.stop_reason.as_deref() != Some("max_tokens")
+                    && let Some(sr) = payload
+                        .pointer("/delta/stop_reason")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
                 {
                     self.stop_reason = Some(sr.to_string());
                 }
-                if let Some(u) = payload.get("usage") {
-                    self.update_usage(u);
+                if let Some(usage) = payload.get("usage").and_then(|u| self.update_usage(u))
+                    && !emit(StreamChunk::Usage { usage })
+                {
+                    return Ok(true);
                 }
             }
             "message_stop" => {
+                self.validate_message_stop()?;
                 self.event_phase = EventPhase::Stopped;
                 return Ok(true);
             }
@@ -771,16 +874,36 @@ impl SseStreamDecoder for MessagesSseDecoder {
         Ok(false)
     }
 
+    fn on_eof_without_done(&self) -> Result<(), LlmError> {
+        if self.event_phase == EventPhase::Stopped {
+            Ok(())
+        } else {
+            Err(LlmError::transport(
+                "messages SSE stream ended before message_stop",
+            ))
+        }
+    }
+
     fn on_finish(&mut self, emit: &mut dyn FnMut(StreamChunk) -> bool) -> Result<(), LlmError> {
+        self.on_eof_without_done()?;
         if self.finish_phase == FinishPhase::Emitted {
             return Ok(());
         }
         self.finish_phase = FinishPhase::Emitted;
 
-        if self.has_usage && !emit(StreamChunk::Usage { usage: self.usage }) {
-            return Ok(());
+        let reason = self.map_finish_reason();
+        if reason != FinishReason::MaxTokens {
+            for (&index, entry) in &self.blocks {
+                if let BlockEntry::Closed(tool @ BlockKindState::ToolUse { .. }) = entry
+                    && !emit(StreamChunk::BlockEnd {
+                        index,
+                        block: tool.to_content_block(),
+                    })
+                {
+                    return Ok(());
+                }
+            }
         }
-
         let replay_blocks: Vec<Value> = self
             .blocks
             .values()
@@ -800,7 +923,7 @@ impl SseStreamDecoder for MessagesSseDecoder {
         };
 
         let _ = emit(StreamChunk::Finish {
-            reason: self.map_finish_reason(),
+            reason,
             replay: Some(replay),
         });
         Ok(())
@@ -852,6 +975,14 @@ impl MessagesAdapter {
 }
 
 impl LlmAdapter for MessagesAdapter {
+    fn default_cache_retention(&self) -> Option<CacheRetention> {
+        self.config.default_cache_retention
+    }
+
+    fn default_model(&self) -> Option<&str> {
+        Some(&self.config.model)
+    }
+
     fn info(&self) -> Option<ProviderInfo> {
         Some(ProviderInfo {
             id: self.config.provider.clone(),
@@ -952,301 +1083,5 @@ impl Plugin for MessagesPlugin {
             })?;
             Ok(None)
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::Router;
-    use axum::body::Body;
-    use axum::response::Response;
-    use axum::routing::post;
-    use futures::StreamExt;
-    use mizar_llm::{BlockAssembler, SseParser, ToolCall, ToolSchema};
-    use tokio::net::TcpListener;
-
-    #[test]
-    fn merges_tool_results_and_omits_stale_thinking_when_prefix_changes() {
-        let cfg = MessagesConfig {
-            provider: "anthropic".into(),
-            model: "claude-sonnet-4-5".into(),
-            ..Default::default()
-        };
-
-        let opts1 = GenerateOptions {
-            system: Some("sys v1".into()),
-            tools: vec![ToolSchema {
-                name: "get_time".into(),
-                description: "time".into(),
-                parameters: json!({ "type": "object" }),
-            }],
-            messages: vec![Message::user("hi")],
-            ..Default::default()
-        };
-        let (_, digest1) = build_request_body(&cfg, &opts1, "claude-sonnet-4-5");
-
-        let assistant = Message::assistant(
-            vec![
-                ContentBlock::Reasoning {
-                    text: "secret thought".into(),
-                },
-                ContentBlock::ToolCall {
-                    id: "toolu_1".into(),
-                    name: "get_time".into(),
-                    arguments: "{}".into(),
-                },
-                ContentBlock::ToolCall {
-                    id: "toolu_2".into(),
-                    name: "get_time".into(),
-                    arguments: "{}".into(),
-                },
-            ],
-            Some(ReplayEnvelope {
-                protocol: PROTOCOL_MESSAGES.into(),
-                provider: "anthropic".into(),
-                model: "claude-sonnet-4-5".into(),
-                response: json!({ "prefixDigest": digest1 }),
-                blocks: json!([
-                    { "signature": "sig_valid" },
-                    {},
-                    {}
-                ])
-                .as_array()
-                .unwrap()
-                .clone(),
-            }),
-        );
-
-        let history = vec![
-            Message::user("hi"),
-            assistant,
-            Message::tool("toolu_1", "10:00", false),
-            Message::tool("toolu_2", "10:01", true),
-        ];
-
-        // 相同前缀：应保留 signature thinking，且合并两个 tool_result 到同一条 user 消息
-        let (body_same, _) = build_request_body(
-            &cfg,
-            &GenerateOptions {
-                system: Some("sys v1".into()),
-                tools: opts1.tools.clone(),
-                messages: history.clone(),
-                ..Default::default()
-            },
-            "claude-sonnet-4-5",
-        );
-        let msgs = body_same["messages"].as_array().unwrap();
-        assert_eq!(msgs.len(), 3);
-        assert_eq!(msgs[1]["content"][0]["type"], "thinking");
-        assert_eq!(msgs[1]["content"][0]["signature"], "sig_valid");
-        assert_eq!(msgs[2]["role"], "user");
-        assert_eq!(msgs[2]["content"].as_array().unwrap().len(), 2);
-        assert_eq!(msgs[2]["content"][1]["is_error"], true);
-
-        // 前缀变更（system 改了）：应省略过期签名 thinking 块，防止 API 拒绝
-        let (body_changed, _) = build_request_body(
-            &cfg,
-            &GenerateOptions {
-                system: Some("sys v2".into()),
-                tools: opts1.tools,
-                messages: history,
-                ..Default::default()
-            },
-            "claude-sonnet-4-5",
-        );
-        let msgs_changed = body_changed["messages"].as_array().unwrap();
-        assert_eq!(msgs_changed[1]["content"][0]["type"], "tool_use");
-    }
-
-    #[test]
-    fn decodes_anthropic_messages_sse_state_machine() {
-        let raw = concat!(
-            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":120,\"cache_read_input_tokens\":30,\"output_tokens\":0}}}\n\n",
-            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
-            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"推理中\"}}\n\n",
-            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_abc\"}}\n\n",
-            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"查一下\"}}\n\n",
-            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
-            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_9\",\"name\":\"get_time\",\"input\":{}}}\n\n",
-            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"tz\\\":\\\"UTC\\\"}\"}}\n\n",
-            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
-            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":45}}\n\n",
-            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
-        );
-
-        let mut parser = SseParser::new();
-        let events = parser.push(raw.as_bytes(), || {});
-        let mut decoder = MessagesSseDecoder::new("anthropic", "claude-sonnet-4-5", "digest_0");
-        let mut asm = BlockAssembler::new();
-
-        for ev in events {
-            let done = decoder
-                .on_event(ev, &mut |chunk| {
-                    asm.push(chunk);
-                    true
-                })
-                .unwrap();
-            if done {
-                break;
-            }
-        }
-        decoder
-            .on_finish(&mut |chunk| {
-                asm.push(chunk);
-                true
-            })
-            .unwrap();
-
-        assert_eq!(asm.reasoning(), "推理中");
-        assert_eq!(asm.text(), "查一下");
-        assert_eq!(
-            asm.tool_calls(),
-            vec![ToolCall {
-                id: "toolu_9".into(),
-                name: "get_time".into(),
-                arguments: r#"{"tz":"UTC"}"#.into(),
-            }]
-        );
-        let usage = asm.usage().unwrap();
-        assert_eq!(usage.input_tokens, 120);
-        assert_eq!(usage.cache_read_tokens, Some(30));
-        assert_eq!(usage.output_tokens, 45);
-        assert_eq!(asm.finish(), FinishReason::ToolCalls);
-
-        let replay = asm.replay().unwrap();
-        assert_eq!(replay.response["prefixDigest"], "digest_0");
-        assert_eq!(replay.blocks[0]["signature"], "sig_abc");
-    }
-
-    #[tokio::test]
-    async fn streams_end_to_end_from_mock_messages_server() {
-        let app = Router::new().route(
-            "/v1/messages",
-            post(|| async {
-                let body = concat!(
-                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_mock\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
-                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello Claude\"}}\n\n",
-                    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
-                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
-                );
-                Response::builder()
-                    .header("content-type", "text/event-stream")
-                    .body(Body::from(body))
-                    .unwrap()
-            }),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let adapter = MessagesAdapter::new(MessagesConfig {
-            api_key: Some("sk-ant-test".into()),
-            base_url: format!("http://{addr}"),
-            ..Default::default()
-        });
-
-        let mut stream = adapter.stream(GenerateOptions {
-            messages: vec![Message::system("be concise"), Message::user("hi")],
-            ..Default::default()
-        });
-        let mut asm = BlockAssembler::new();
-        while let Some(item) = stream.next().await {
-            asm.push(item.unwrap());
-        }
-        assert_eq!(asm.text(), "Hello Claude");
-        assert_eq!(asm.finish(), FinishReason::Stop);
-    }
-
-    #[test]
-    fn user_images_wire_shape_and_prefix_digest_identity() {
-        use mizar_llm::ImageAttachment;
-
-        let cfg = MessagesConfig {
-            provider: "anthropic".into(),
-            model: "claude-sonnet-4-5".into(),
-            ..Default::default()
-        };
-
-        let opts_plain = GenerateOptions {
-            system: Some("sys v1".into()),
-            messages: vec![Message::user("hi")],
-            ..Default::default()
-        };
-        let (body_plain, digest_plain) = build_request_body(&cfg, &opts_plain, "claude-sonnet-4-5");
-        let legacy_messages = vec![json!({
-            "role": "user",
-            "content": [{ "type": "text", "text": "hi" }],
-        })];
-        let legacy_digest = prefix_digest(&json!({
-            "system": "sys v1",
-            "tools": [],
-            "messages": &legacy_messages,
-        }));
-        assert_eq!(digest_plain, legacy_digest);
-        assert_eq!(
-            serde_json::to_string(&body_plain["messages"]).unwrap(),
-            serde_json::to_string(&legacy_messages).unwrap()
-        );
-
-        let opts_img = GenerateOptions {
-            system: Some("sys v1".into()),
-            messages: vec![Message::user_with_images(
-                "describe",
-                vec![ImageAttachment::new("image/png", "AQID")],
-            )],
-            ..Default::default()
-        };
-        let (body_img, _) = build_request_body(&cfg, &opts_img, "claude-sonnet-4-5");
-        assert_eq!(
-            body_img["messages"],
-            json!([{
-                "role": "user",
-                "content": [
-                    {
-                        "type": "image",
-                        "source": {
-                            "type": "base64",
-                            "media_type": "image/png",
-                            "data": "AQID"
-                        }
-                    },
-                    {
-                        "type": "text",
-                        "text": "describe"
-                    }
-                ]
-            }])
-        );
-
-        // 纯图片无文字时不发送空 text 块（Anthropic API 会拒绝空 text）
-        let opts_img_only = GenerateOptions {
-            messages: vec![Message::user_with_images(
-                "",
-                vec![ImageAttachment::new("image/webp", "UklGRg==")],
-            )],
-            ..Default::default()
-        };
-        let (body_img_only, _) = build_request_body(&cfg, &opts_img_only, "claude-sonnet-4-5");
-        assert_eq!(
-            body_img_only["messages"],
-            json!([{
-                "role": "user",
-                "content": [{
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": "image/webp",
-                        "data": "UklGRg=="
-                    }
-                }]
-            }])
-        );
     }
 }

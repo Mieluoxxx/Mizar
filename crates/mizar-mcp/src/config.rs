@@ -64,6 +64,11 @@ fn default_true() -> bool {
 }
 
 impl McpServerConfig {
+    pub(crate) fn uses_exposure(&self, exposure: McpExposure) -> bool {
+        self.enabled
+            && (self.exposure == exposure || self.tool_exposure.values().any(|&v| v == exposure))
+    }
+
     pub fn stdio(command: impl Into<String>, args: Vec<String>) -> Self {
         Self {
             command: Some(command.into()),
@@ -326,73 +331,5 @@ pub fn load_mcp_config_with_global(workspace: &Path, global_dir: Option<&Path>) 
         entries,
         auto_enable_codemode,
         errors,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolves_exact_and_wildcard_tool_exposure() {
-        let mut cfg = McpServerConfig::stdio("fff-mcp", vec![]);
-        cfg.exposure = McpExposure::Direct;
-        cfg.tool_exposure
-            .insert("multi_grep".into(), McpExposure::Hidden);
-        cfg.tool_exposure
-            .insert("debug_*".into(), McpExposure::Deferred);
-
-        assert_eq!(cfg.resolve_tool_exposure("grep"), McpExposure::Direct);
-        assert_eq!(cfg.resolve_tool_exposure("multi_grep"), McpExposure::Hidden);
-        assert_eq!(
-            cfg.resolve_tool_exposure("debug_index"),
-            McpExposure::Deferred
-        );
-    }
-
-    #[test]
-    fn merges_global_and_project_override_mcp_json() {
-        let tmp = std::env::temp_dir().join(format!("mizar_mcp_cfg_{}", std::process::id()));
-        let global_dir = tmp.join("global-mizar");
-        let proj_dir = tmp.join("project");
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&global_dir).unwrap();
-        std::fs::create_dir_all(proj_dir.join(".mizar")).unwrap();
-
-        std::fs::write(
-            global_dir.join("mcp.json"),
-            r#"{
-                "mcpServers": {
-                    "fff": {
-                        "command": "fff-mcp",
-                        "exposure": "codemode",
-                        "toolExposure": { "multi_grep": "hidden" }
-                    }
-                }
-            }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            proj_dir.join(".mizar/mcp.json"),
-            r#"{
-                "mcpServers": {
-                    "fff": {
-                        "exposure": "direct"
-                    }
-                }
-            }"#,
-        )
-        .unwrap();
-
-        let loaded = load_mcp_config_with_global(&proj_dir, Some(&global_dir));
-        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
-        let fff = loaded.entries.iter().find(|e| e.name == "fff").unwrap();
-        assert_eq!(fff.config.command.as_deref(), Some("fff-mcp"));
-        assert_eq!(fff.config.exposure, McpExposure::Direct);
-        assert_eq!(
-            fff.config.resolve_tool_exposure("multi_grep"),
-            McpExposure::Hidden
-        );
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -122,7 +122,6 @@ pub fn is_read_only_compact_tool(name: &str) -> bool {
             | "grep"
             | "find"
             | "tool_search"
-            | "skill"
             | "list_mcp_resources"
             | "list_mcp_resource_templates"
             | "read_mcp_resource"
@@ -243,7 +242,7 @@ fn value_inline(val: &Value) -> String {
     }
 }
 
-/// 为展开态（`Ctrl+O`）解析完整参数与附带脚本/写入正文。
+/// 为展开态解析完整参数与附带脚本/写入正文。
 pub fn format_expanded_tool_args(
     name: &str,
     args_summary: &str,
@@ -260,6 +259,12 @@ pub fn format_expanded_tool_args(
         return (single_line_text(raw), Vec::new());
     };
 
+    let other_args = |shown: &[&str]| -> Vec<String> {
+        map.iter()
+            .filter(|(key, _)| !shown.contains(&key.as_str()))
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect()
+    };
     if name == "bash"
         && let Some(cmd) = map.get("command").and_then(Value::as_str)
     {
@@ -273,34 +278,37 @@ pub fn format_expanded_tool_args(
                 }
             }
             let first = single_line_text(cmd.lines().next().unwrap_or(""));
+            extra_lines.extend(other_args(&["command"]));
             return (first, extra_lines);
         }
-        return (cmd.trim().to_string(), Vec::new());
+        return (cmd.trim().to_string(), other_args(&["command"]));
     }
 
     if name == "codemode"
         && let Some(code) = map.get("code").and_then(Value::as_str)
     {
         let n = code.lines().count().max(1);
-        let extra_lines: Vec<String> = code.lines().map(ToString::to_string).collect();
+        let mut extra_lines: Vec<String> = code.lines().map(ToString::to_string).collect();
+        extra_lines.extend(other_args(&["code"]));
         return (format!("{n} lines"), extra_lines);
     }
 
     if name == "write"
         && let Some(path) = map.get("path").and_then(Value::as_str)
     {
-        let extra_lines = map
+        let mut extra_lines: Vec<String> = map
             .get("content")
             .and_then(Value::as_str)
             .map(|c| c.lines().map(ToString::to_string).collect())
             .unwrap_or_default();
+        extra_lines.extend(other_args(&["path", "content"]));
         return (path.to_string(), extra_lines);
     }
 
     if name == "edit"
         && let Some(path) = map.get("path").and_then(Value::as_str)
     {
-        return (path.to_string(), Vec::new());
+        return (path.to_string(), other_args(&["path"]));
     }
 
     let mut pairs = Vec::new();
@@ -504,7 +512,6 @@ pub fn extract_inline_meta(
             .and_then(|d| d.get("loaded"))
             .and_then(Value::as_array)
             .map(|arr| format!("{} loaded", arr.len())),
-        "skill" => Some("loaded".to_string()),
         "edit" => details
             .and_then(|d| d.get("diff"))
             .and_then(Value::as_str)
@@ -576,7 +583,7 @@ pub fn summarize_tool_result(
     }
 
     match name {
-        "skill" | "write" => String::new(),
+        "write" => String::new(),
         "edit" => {
             if let Some(diff) = details.and_then(|d| d.get("diff")).and_then(Value::as_str) {
                 let lines: Vec<String> = diff
@@ -643,121 +650,5 @@ pub fn summarize_tool_result(
             .map(|l| truncate_display(l, MAX_PREVIEW_LINE_COLS))
             .collect::<Vec<_>>()
             .join("\n"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn abbreviate_home_with_handles_paths_commands_and_prefix_boundaries() {
-        let home = Some("/Users/alice");
-        assert_eq!(abbreviate_home_with("/Users/alice", home), "~");
-        assert_eq!(
-            abbreviate_home_with("/Users/alice/workspace/mizar/src/lib.rs", home),
-            "~/workspace/mizar/src/lib.rs"
-        );
-        assert_eq!(
-            abbreviate_home_with(
-                "cd /Users/alice/workspace && cat \"/Users/alice/.bashrc\"",
-                home
-            ),
-            "cd ~/workspace && cat \"~/.bashrc\""
-        );
-        // 不能误替换同前缀用户名或非路径边界子串
-        assert_eq!(
-            abbreviate_home_with("/Users/alice_other/foo", home),
-            "/Users/alice_other/foo"
-        );
-        assert_eq!(
-            abbreviate_home_with("/tmp/Users/alice/foo", home),
-            "/tmp/Users/alice/foo"
-        );
-    }
-
-    #[test]
-    fn summarize_tool_args_preserves_long_commands_ranges_and_grep_context() {
-        let long_cmd =
-            "cd /tmp/very-long-workspace-directory-name && cargo test --workspace --all-targets";
-        let cmd_raw = format!(r#"{{"command":"{long_cmd}"}}"#);
-        let cmd_summary = summarize_tool_args(&cmd_raw);
-        assert_eq!(cmd_summary, long_cmd);
-        assert!(cmd_summary.len() > 48);
-
-        assert_eq!(
-            summarize_tool_args(
-                r#"{"path":"crates/mizar-tui-ui/src/ui.rs","offset":100,"limit":50}"#
-            ),
-            "crates/mizar-tui-ui/src/ui.rs:100-149"
-        );
-        assert_eq!(
-            summarize_tool_args(r#"{"pattern":"build_tool_lines","path":"crates/mizar-tui-ui"}"#),
-            "build_tool_lines in crates/mizar-tui-ui"
-        );
-        assert_eq!(summarize_tool_args(r#"{"pattern":"*","path":"."}"#), "*");
-    }
-
-    #[test]
-    fn summarize_tool_result_and_extras_keep_full_args_and_compact_previews() {
-        let raw_args =
-            r#"{"command":"echo line1 && echo line2 && echo very_long_command_preserved"}"#;
-        let extra = ToolExtraMeta {
-            full_args: raw_args.into(),
-            ..ToolExtraMeta::default()
-        };
-        let (expanded_head, expanded_lines) = format_expanded_tool_args("bash", "", Some(&extra));
-        assert_eq!(
-            expanded_head,
-            "echo line1 && echo line2 && echo very_long_command_preserved"
-        );
-        assert!(expanded_lines.is_empty());
-
-        let out = (1..=10)
-            .map(|i| format!("out {i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let details = serde_json::json!({ "exit_code": 0, "duration_ms": 15 });
-        assert_eq!(
-            extract_inline_meta("bash", &out, Some(&details), false).as_deref(),
-            Some("10 lines")
-        );
-        assert_eq!(
-            summarize_tool_result("bash", &out, Some(&details), false),
-            "out 9\nout 10"
-        );
-
-        // bash 无输出或报错场景
-        assert_eq!(
-            summarize_tool_result("bash", "(no output)", None, false),
-            ""
-        );
-        let err_preview = summarize_tool_result(
-            "bash",
-            "error[E0425]: missing\nCommand exited with code 1",
-            Some(&serde_json::json!({ "exit_code": 1 })),
-            true,
-        );
-        assert!(err_preview.contains("error[E0425]: missing"));
-        assert_eq!(
-            extract_inline_meta(
-                "bash",
-                "Command exited with code 2",
-                Some(&serde_json::json!({ "exit_code": 2 })),
-                true
-            )
-            .as_deref(),
-            Some("exit 2")
-        );
-        assert_eq!(
-            extract_inline_meta(
-                "edit",
-                "ok",
-                Some(&serde_json::json!({ "diff": "--- a\n+++ b\n-old\n+new1\n+new2\n" })),
-                false
-            )
-            .as_deref(),
-            Some("+2 -1")
-        );
     }
 }

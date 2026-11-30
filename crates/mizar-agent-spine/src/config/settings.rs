@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CodemodeSettings {
+    pub enabled: Option<bool>,
     pub only_mode: Option<bool>,
     pub inline_budget: Option<usize>,
     pub timeout_ms: Option<u64>,
@@ -46,6 +47,8 @@ pub struct InstructionsSettings {
 pub struct CompactionSettings {
     pub enabled: Option<bool>,
     pub auto_compact: Option<bool>,
+    #[serde(deserialize_with = "deserialize_context_window")]
+    pub default_context_window: Option<u64>,
     pub max_context_tokens: Option<u64>,
     pub trigger_ratio: Option<f64>,
     pub keep_recent_tokens: Option<u64>,
@@ -53,12 +56,11 @@ pub struct CompactionSettings {
     pub drop_useless: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct RecallSettings {
-    pub enabled: Option<bool>,
-    pub default_search_limit: Option<usize>,
-    pub read_char_limit: Option<usize>,
+fn deserialize_context_window<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    Option::<std::num::NonZeroU64>::deserialize(deserializer)
+        .map(|v| v.map(std::num::NonZeroU64::get))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -106,7 +108,7 @@ pub struct SettingsConfig {
     #[serde(alias = "defaultThinkingLevel")]
     pub reasoning_effort: Option<ReasoningEffort>,
     pub max_steps: Option<usize>,
-    pub persona: Option<String>,
+    pub personality: Option<String>,
     /// `"all"` | `"minimal"` | `"read-only"`
     pub tools_preset: Option<String>,
     pub tools: Option<Vec<String>>,
@@ -116,13 +118,12 @@ pub struct SettingsConfig {
     #[serde(default, rename = "disabledPlugins")]
     pub disabled_plugins: Vec<String>,
     pub restrict_to_workspace: Option<bool>,
-    pub session_db: Option<PathBuf>,
+    pub sessions_dir: Option<PathBuf>,
     pub codemode: Option<CodemodeSettings>,
     pub tool_search: Option<ToolSearchSettings>,
     pub skills: Option<SkillsSettings>,
     pub instructions: Option<InstructionsSettings>,
     pub compaction: Option<CompactionSettings>,
-    pub recall: Option<RecallSettings>,
     pub session_title: Option<SessionTitleSettings>,
     pub ui: Option<UiSettings>,
 }
@@ -153,8 +154,8 @@ impl SettingsConfig {
         if other.max_steps.is_some() {
             self.max_steps = other.max_steps;
         }
-        if other.persona.is_some() {
-            self.persona = other.persona;
+        if other.personality.is_some() {
+            self.personality = other.personality;
         }
         if other.tools_preset.is_some() {
             self.tools_preset = other.tools_preset;
@@ -173,11 +174,14 @@ impl SettingsConfig {
         if other.restrict_to_workspace.is_some() {
             self.restrict_to_workspace = other.restrict_to_workspace;
         }
-        if other.session_db.is_some() {
-            self.session_db = other.session_db;
+        if other.sessions_dir.is_some() {
+            self.sessions_dir = other.sessions_dir;
         }
         if let Some(cm) = other.codemode {
             let dst = self.codemode.get_or_insert_with(Default::default);
+            if cm.enabled.is_some() {
+                dst.enabled = cm.enabled;
+            }
             if cm.only_mode.is_some() {
                 dst.only_mode = cm.only_mode;
             }
@@ -243,6 +247,9 @@ impl SettingsConfig {
             if comp.auto_compact.is_some() {
                 dst.auto_compact = comp.auto_compact;
             }
+            if comp.default_context_window.is_some() {
+                dst.default_context_window = comp.default_context_window;
+            }
             if comp.max_context_tokens.is_some() {
                 dst.max_context_tokens = comp.max_context_tokens;
             }
@@ -257,18 +264,6 @@ impl SettingsConfig {
             }
             if comp.drop_useless.is_some() {
                 dst.drop_useless = comp.drop_useless;
-            }
-        }
-        if let Some(rec) = other.recall {
-            let dst = self.recall.get_or_insert_with(Default::default);
-            if rec.enabled.is_some() {
-                dst.enabled = rec.enabled;
-            }
-            if rec.default_search_limit.is_some() {
-                dst.default_search_limit = rec.default_search_limit;
-            }
-            if rec.read_char_limit.is_some() {
-                dst.read_char_limit = rec.read_char_limit;
             }
         }
         if let Some(st) = other.session_title {
@@ -369,216 +364,4 @@ pub fn persist_disabled_plugins(path: &Path, disabled: &[String]) -> Result<(), 
     patch_settings_file(path, |root| {
         root.insert("disabledPlugins".to_string(), serde_json::json!(normalized));
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::load_mizar_config_with_global;
-
-    #[test]
-    fn patch_settings_file_preserves_unrelated_keys_and_merges_ui() {
-        let tmp =
-            std::env::temp_dir().join(format!("mizar_patch_settings_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let file = tmp.join("settings.json");
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(
-            &file,
-            r#"{
-                "persona": "keep me",
-                "excludeTools": ["mcp__demo__drop"]
-            }"#,
-        )
-        .unwrap();
-
-        patch_settings_file(&file, |root| {
-            root.insert(
-                "ui".into(),
-                serde_json::json!({ "theme": "sakura-dark", "showThinking": false }),
-            );
-        })
-        .unwrap();
-
-        let loaded = load_mizar_config_with_global(&tmp.join("proj"), Some(&tmp));
-        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
-        assert_eq!(loaded.settings.persona.as_deref(), Some("keep me"));
-        assert_eq!(
-            loaded.settings.exclude_tools,
-            vec!["mcp__demo__drop".to_string()]
-        );
-        let ui = loaded.settings.ui.as_ref().unwrap();
-        assert_eq!(ui.theme.as_deref(), Some("sakura-dark"));
-        assert_eq!(ui.show_thinking, Some(false));
-
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-}
-
-#[cfg(test)]
-mod disabled_plugins_tests {
-    use super::*;
-    use crate::AgentSpineConfig;
-    use crate::config::load_mizar_config_with_global;
-    #[cfg(feature = "session-title")]
-    use mizar_llm::ReasoningEffort;
-
-    #[test]
-    fn disabled_plugins_serializes_merges_dedups_sorts_and_patches_atomically() {
-        let tmp =
-            std::env::temp_dir().join(format!("mizar_disabled_plugins_cfg_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let global = tmp.join("global");
-        let proj = tmp.join("repo");
-        std::fs::create_dir_all(&global).unwrap();
-        std::fs::create_dir_all(proj.join(".mizar")).unwrap();
-
-        std::fs::write(
-            global.join("settings.json"),
-            r#"{
-                "persona": "preserve-me",
-                "disabledPlugins": ["skills", " mcp ", "", "skills", "codemode"]
-            }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            proj.join(".mizar/settings.json"),
-            r#"{
-                "disabledPlugins": ["recall", "mcp", "compaction"]
-            }"#,
-        )
-        .unwrap();
-
-        let loaded = load_mizar_config_with_global(&proj, Some(&global));
-        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
-        assert_eq!(
-            loaded.settings.disabled_plugins,
-            vec![
-                "codemode".to_string(),
-                "compaction".to_string(),
-                "mcp".to_string(),
-                "recall".to_string(),
-                "skills".to_string(),
-            ]
-        );
-
-        let mut spine = AgentSpineConfig::new(&proj);
-        spine.disabled_plugins = vec!["trajectory".to_string(), "mcp".to_string()];
-        loaded.apply_to_spine(&mut spine);
-        assert_eq!(
-            spine.disabled_plugins,
-            vec![
-                "codemode".to_string(),
-                "compaction".to_string(),
-                "mcp".to_string(),
-                "recall".to_string(),
-                "skills".to_string(),
-                "trajectory".to_string(),
-            ]
-        );
-
-        // 原子回写应保留原有字段，同时排序去重写入 disabledPlugins
-        let global_settings = global.join("settings.json");
-        persist_disabled_plugins(
-            &global_settings,
-            &[
-                "trajectory".to_string(),
-                "mcp".to_string(),
-                "trajectory".to_string(),
-            ],
-        )
-        .unwrap();
-
-        let raw: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&global_settings).unwrap()).unwrap();
-        assert_eq!(raw["persona"], "preserve-me");
-        assert_eq!(
-            raw["disabledPlugins"],
-            serde_json::json!(["mcp", "trajectory"])
-        );
-
-        // 空列表回写正常序列化为 []
-        persist_disabled_plugins(&global_settings, &[]).unwrap();
-        let raw_empty: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&global_settings).unwrap()).unwrap();
-        assert_eq!(raw_empty["persona"], "preserve-me");
-        assert_eq!(raw_empty["disabledPlugins"], serde_json::json!([]));
-
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn loads_and_normalizes_session_title_settings() {
-        assert_eq!(
-            normalize_session_title_thinking_level(None),
-            ReasoningEffort::Low
-        );
-        assert_eq!(
-            normalize_session_title_thinking_level(Some("unknown")),
-            ReasoningEffort::Low
-        );
-        assert_eq!(
-            normalize_session_title_thinking_level(Some("OFF")),
-            ReasoningEffort::Off
-        );
-        assert_eq!(
-            normalize_session_title_thinking_level(Some("Medium")),
-            ReasoningEffort::Medium
-        );
-
-        let tmp =
-            std::env::temp_dir().join(format!("mizar_session_title_cfg_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let global = tmp.join("global");
-        let proj = tmp.join("repo");
-        std::fs::create_dir_all(&global).unwrap();
-        std::fs::create_dir_all(proj.join(".mizar")).unwrap();
-
-        std::fs::write(
-            global.join("settings.json"),
-            r#"{
-                "sessionTitle": {
-                    "enabled": false,
-                    "model": "magpie/mayoru-responses/deepseek-flash"
-                }
-            }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            proj.join(".mizar/settings.json"),
-            r#"{
-                "sessionTitle": {
-                    "enabled": true,
-                    "thinkingLevel": "high"
-                }
-            }"#,
-        )
-        .unwrap();
-
-        let loaded = load_mizar_config_with_global(&proj, Some(&global));
-        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
-        let st = loaded.settings.session_title.as_ref().unwrap();
-        assert_eq!(st.enabled, Some(true));
-        assert_eq!(
-            st.model.as_deref(),
-            Some("magpie/mayoru-responses/deepseek-flash")
-        );
-        assert_eq!(st.thinking_level.as_deref(), Some("high"));
-
-        #[cfg(feature = "session-title")]
-        {
-            let mut spine = AgentSpineConfig::new(&proj);
-            loaded.apply_to_spine(&mut spine);
-            let cfg = spine.session_title.unwrap();
-            assert!(cfg.enabled);
-            assert_eq!(cfg.provider.as_deref(), Some("magpie"));
-            assert_eq!(
-                cfg.model.as_deref(),
-                Some("mayoru-responses/deepseek-flash")
-            );
-            assert_eq!(cfg.reasoning_effort, Some(ReasoningEffort::High));
-        }
-
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
 }

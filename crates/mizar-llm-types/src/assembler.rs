@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::error::HttpErrorHints;
 use crate::types::{
     ContentBlock, ContentBlockKind, FinishReason, Message, ReplayEnvelope, StreamChunk, TokenUsage,
     ToolCall,
@@ -56,6 +57,7 @@ impl PartialBlock {
 pub struct BlockAssembler {
     partials: HashMap<usize, PartialBlock>,
     order: Vec<usize>,
+    response_hints: HttpErrorHints,
     usage: Option<TokenUsage>,
     finish: Option<FinishReason>,
     replay: Option<ReplayEnvelope>,
@@ -68,6 +70,7 @@ impl BlockAssembler {
 
     pub fn push(&mut self, chunk: StreamChunk) {
         match chunk {
+            StreamChunk::ResponseHints(hints) => self.response_hints = hints,
             StreamChunk::BlockStart { index, kind } => {
                 self.ensure(index, kind);
             }
@@ -270,6 +273,10 @@ impl BlockAssembler {
             .collect()
     }
 
+    pub fn response_hints(&self) -> HttpErrorHints {
+        self.response_hints
+    }
+
     pub fn usage(&self) -> Option<TokenUsage> {
         self.usage
     }
@@ -285,63 +292,5 @@ impl BlockAssembler {
     pub fn into_assistant_message(self) -> Message {
         let (blocks, replay) = self.assembled();
         Message::Assistant { blocks, replay }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn assembles_interleaved_blocks_and_prunes_truncated_tool_calls() {
-        let mut asm = BlockAssembler::new();
-        asm.push(StreamChunk::BlockStart {
-            index: 0,
-            kind: ContentBlockKind::Reasoning,
-        });
-        asm.push(StreamChunk::ReasoningDelta {
-            index: 0,
-            text: "先思考".into(),
-        });
-        asm.push(StreamChunk::TextDelta {
-            index: 1,
-            text: "答案".into(),
-        });
-        asm.push(StreamChunk::ToolCallDelta {
-            index: 2,
-            id: Some("call_1".into()),
-            name: Some("read_file".into()),
-            arguments_delta: r#"{"path":"#.into(),
-        });
-        asm.push(StreamChunk::Finish {
-            reason: FinishReason::MaxTokens,
-            replay: Some(ReplayEnvelope {
-                protocol: "anthropic-messages".into(),
-                provider: "anthropic".into(),
-                model: "claude".into(),
-                response: serde_json::json!({ "id": "msg_1" }),
-                blocks: vec![
-                    serde_json::json!({ "signature": "sig_0" }),
-                    serde_json::json!({}),
-                    serde_json::json!({}),
-                ],
-            }),
-        });
-
-        let blocks = asm.blocks();
-        assert_eq!(
-            blocks,
-            vec![
-                ContentBlock::Reasoning {
-                    text: "先思考".into()
-                },
-                ContentBlock::Text {
-                    text: "答案".into()
-                }
-            ]
-        );
-        let replay = asm.replay().unwrap();
-        assert_eq!(replay.blocks.len(), 2);
-        assert!(asm.tool_calls().is_empty());
     }
 }

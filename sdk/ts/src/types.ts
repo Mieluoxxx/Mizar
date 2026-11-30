@@ -1,0 +1,371 @@
+export type JsonRpcId = string | number;
+
+export interface JsonRpcRequest {
+  jsonrpc: "2.0";
+  id: JsonRpcId;
+  method: string;
+  params?: unknown;
+}
+
+export interface JsonRpcNotification {
+  jsonrpc: "2.0";
+  method: string;
+  params?: unknown;
+}
+
+export interface JsonRpcErrorObject {
+  code: number;
+  message: string;
+  data?: unknown;
+}
+
+export interface JsonRpcResponse {
+  jsonrpc: "2.0";
+  id: JsonRpcId | null;
+  result?: unknown;
+  error?: JsonRpcErrorObject;
+}
+
+export type ReasoningEffort =
+  | "off"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
+
+export interface ImageAttachment {
+  mediaType: string;
+  data: string;
+  width?: number;
+  height?: number;
+}
+
+export interface TokenUsage {
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens?: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  reasoning_tokens?: number;
+}
+
+export interface ModelInfo {
+  id: string;
+  name: string;
+  context_window?: number;
+  max_tokens?: number;
+  reasoning_efforts?: ReasoningEffort[];
+  input?: string[];
+}
+
+export interface ProviderInfo {
+  id: string;
+  name: string;
+  protocol: string;
+  models?: ModelInfo[];
+}
+
+export type ToolExposure = "direct" | "model-only" | "codemode" | "deferred" | "hidden";
+export type ToolExecutionMode = "sequential" | "parallel";
+
+export interface ToolNamespace {
+  name: string;
+  aliases?: string[];
+  description?: string;
+  instructions?: string;
+}
+
+export interface ToolAnnotations {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
+export interface DynamicToolSpec {
+  name: string;
+  description: string;
+  parameters?: Record<string, unknown>;
+  exposure?: ToolExposure;
+  executionMode?: ToolExecutionMode;
+  annotations?: ToolAnnotations;
+  namespace?: ToolNamespace;
+  defaultActive?: boolean;
+  promptSnippet?: string;
+  promptGuidelines?: string[];
+  timeoutMs?: number;
+}
+
+export interface ToolRuntimeInfo {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  exposure: ToolExposure;
+  executionMode: ToolExecutionMode;
+  annotations: ToolAnnotations;
+  namespace: ToolNamespace | null;
+  defaultActive: boolean | null;
+  promptSnippet: string | null;
+  promptGuidelines: string[];
+}
+
+export type McpExposure = "codemode" | "deferred" | "direct" | "hidden";
+
+export interface McpServerConfig {
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  cwd?: string;
+  url?: string;
+  headers?: Record<string, string>;
+  enabled?: boolean;
+  exposure?: McpExposure;
+  toolExposure?: Record<string, McpExposure>;
+  description?: string;
+  timeoutMs?: number;
+}
+
+export interface McpServerStatus {
+  name: string;
+  exposure: McpExposure;
+  source: string;
+  state: "connecting" | "connected" | "disabled" | "failed";
+  toolsCount: number | null;
+  hasResources: boolean | null;
+  error: string | null;
+  registeredTools: Array<{ name: string; exposure: ToolExposure }>;
+  description: string | null;
+  instructions: string | null;
+}
+
+export interface SessionHeader {
+  id: string;
+  formatVersion: number;
+  cwd?: string;
+  title?: string;
+  titleSource?: "auto" | "manual";
+  parentId?: string;
+  forkSeq?: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+  eventCount: number;
+  surfaceCount: number;
+  compactedUpToSeq?: number;
+}
+
+export interface BridgeReadyEvent {
+  protocolVersion: string;
+  bridgeVersion: string;
+  workspace: string;
+  isolated: boolean;
+  mockMode: boolean;
+  activeProvider: string;
+  activeModel: string | null;
+}
+
+export interface RuntimeInfoResponse {
+  protocolVersion: string;
+  bridgeVersion: string;
+  workspace: string;
+  isolated: boolean;
+  mockMode: boolean;
+  activeProvider: string;
+  activeModel: string | null;
+  providers: ProviderInfo[];
+  tools: ToolRuntimeInfo[];
+  mcpStatuses: McpServerStatus[];
+}
+
+export interface TurnRunParams {
+  sessionId: string;
+  input: string;
+  images?: ImageAttachment[];
+  provider?: string;
+  model?: string;
+  maxSteps?: number;
+  maxTokens?: number;
+  temperature?: number;
+  reasoningEffort?: ReasoningEffort;
+}
+
+export interface TurnRunAck {
+  runId: string;
+  sessionId: string;
+}
+
+export interface TurnCompletedEvent {
+  runId: string;
+  sessionId: string;
+  ok: boolean;
+  text?: string;
+  reason?: string;
+  lastStepOutcome?: string | null;
+  steps?: number;
+  error?: string;
+}
+
+export interface AgentTextDeltaEvent {
+  sessionId: string;
+  text: string;
+  tsMs: number;
+}
+
+export interface AgentReasoningDeltaEvent {
+  sessionId: string;
+  text: string;
+  tsMs: number;
+}
+
+export interface AgentToolCallEvent {
+  sessionId: string;
+  callId: string;
+  name: string;
+  arguments: string;
+}
+
+export interface AgentToolUpdateEvent {
+  sessionId: string;
+  toolCallId: string;
+  name: string;
+  preview: string;
+  details: unknown;
+}
+
+export interface AgentToolResultEvent {
+  sessionId: string;
+  toolCallId: string;
+  name: string;
+  content: string;
+  isError: boolean;
+  blocked: boolean;
+  details: unknown;
+}
+
+export interface AgentStepStartEvent {
+  sessionId: string;
+  turn: number;
+  step: number;
+  systemPromptChars: number;
+  toolsCount: number;
+  tsMs: number;
+}
+
+export interface AgentStepEndEvent {
+  sessionId: string;
+  turn: number;
+  step: number;
+  provider: string | null;
+  model: string | null;
+  outcome: string;
+  usage: TokenUsage | null;
+  tsMs: number;
+}
+
+export interface AgentTurnStartEvent {
+  sessionId: string;
+  turn: number;
+  tsMs: number;
+}
+
+export interface AgentTurnEndEvent {
+  sessionId: string;
+  turn: number;
+  reason: string;
+  tsMs: number;
+}
+
+export interface AgentRetryEvent {
+  sessionId: string;
+  turn: number;
+  step: number;
+  attempt: number;
+  maxAttempts: number;
+  delayMs: number;
+  reason: string;
+  resetDraft: boolean;
+  tsMs: number;
+}
+
+export interface AgentUsageEvent {
+  sessionId: string;
+  usage: TokenUsage;
+}
+
+export interface CompactionEndEvent {
+  sessionId: string;
+  trigger: string;
+  outcome: string;
+  tokensBefore: number;
+  tokensAfter: number;
+  firstKeptSeq: number | null;
+  summaryPreview: string | null;
+  skippedReason: string | null;
+}
+
+export interface BridgeEventMap {
+  "bridge.ready": BridgeReadyEvent;
+  "agent.turn_start": AgentTurnStartEvent;
+  "agent.turn_end": AgentTurnEndEvent;
+  "agent.step_start": AgentStepStartEvent;
+  "agent.step_end": AgentStepEndEvent;
+  "agent.text_delta": AgentTextDeltaEvent;
+  "agent.reasoning_delta": AgentReasoningDeltaEvent;
+  "agent.tool_call": AgentToolCallEvent;
+  "agent.tool_update": AgentToolUpdateEvent;
+  "agent.tool_result": AgentToolResultEvent;
+  "agent.retry": AgentRetryEvent;
+  "agent.usage": AgentUsageEvent;
+  "compaction.end": CompactionEndEvent;
+  "turn.completed": TurnCompletedEvent;
+}
+
+export type BridgeEventName = keyof BridgeEventMap;
+
+export interface ToolInvokeRequest {
+  callId: string;
+  sessionId: string | null;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+export interface ToolInvokeResult {
+  text: string;
+  isError?: boolean;
+  images?: ImageAttachment[];
+  structuredContent?: unknown;
+  details?: unknown;
+}
+
+export type ToolInvokeHandler = (
+  req: ToolInvokeRequest,
+) => Promise<ToolInvokeResult> | ToolInvokeResult;
+
+export interface McpReloadParams {
+  servers?: Record<string, McpServerConfig>;
+  loadConfigFiles?: boolean;
+  skipGlobalConfig?: boolean;
+  autoEnableCodemode?: boolean;
+  waitReady?: boolean;
+}
+
+export interface CompactReport {
+  outcome: string;
+  trigger: string;
+  tokensBefore: number;
+  tokensAfter: number;
+  firstKeptSeq: number | null;
+  summaryPreview: string | null;
+  skippedReason: string | null;
+}
+
+export interface UnexpectedExitInfo {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+}
+
+export interface MizarBinaryResolution {
+  path: string;
+  source: "explicit" | "env" | "cache" | "path";
+}

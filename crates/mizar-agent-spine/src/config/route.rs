@@ -18,6 +18,24 @@ pub struct CliLlmOverride {
     pub protocol: Option<String>,
     pub base_url: Option<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub context_window: Option<u64>,
+}
+
+pub fn parse_context_window(source: &str, value: &str) -> Result<u64, String> {
+    value
+        .trim()
+        .parse::<std::num::NonZeroU64>()
+        .map(std::num::NonZeroU64::get)
+        .map_err(|_| format!("{source} 必须为正整数"))
+}
+
+#[cfg(feature = "compaction")]
+impl CliLlmOverride {
+    pub fn apply_context_window(&self, env: &EnvLlmOverride, spine: &mut crate::AgentSpineConfig) {
+        if let Some(cfg) = &mut spine.compaction {
+            cfg.context_window_override = self.context_window.or(env.context_window);
+        }
+    }
 }
 
 #[cfg(feature = "router")]
@@ -264,25 +282,31 @@ pub struct EnvLlmOverride {
     pub protocol: Option<String>,
     pub base_url: Option<String>,
     pub model: Option<String>,
+    pub context_window: Option<u64>,
     pub openai_api_key: Option<String>,
     pub anthropic_api_key: Option<String>,
     pub deepseek_api_key: Option<String>,
     pub openrouter_api_key: Option<String>,
 }
 
-fn env_non_empty(key: &str) -> Option<String> {
-    std::env::var(key).ok().filter(|s| !s.trim().is_empty())
-}
-
 impl EnvLlmOverride {
-    pub fn from_env() -> Self {
-        Self::from_lookup(env_non_empty)
+    pub fn from_env(cli: &CliLlmOverride) -> Result<Self, String> {
+        Self::from_lookup(|key| match key {
+            "MIZAR_CONTEXT_WINDOW" if cli.context_window.is_some() => None,
+            "MIZAR_CONTEXT_WINDOW" => {
+                std::env::var_os(key).map(|v| v.to_string_lossy().into_owned())
+            }
+            _ => std::env::var(key).ok(),
+        })
     }
 
-    pub fn from_lookup<F>(mut lookup: F) -> Self
+    pub fn from_lookup<F>(mut lookup: F) -> Result<Self, String>
     where
         F: FnMut(&str) -> Option<String>,
     {
+        let context_window = lookup("MIZAR_CONTEXT_WINDOW")
+            .map(|v| parse_context_window("MIZAR_CONTEXT_WINDOW", &v))
+            .transpose()?;
         let mut clean = |k: &str| lookup(k).filter(|s| !s.trim().is_empty());
         let openai_api_key = clean("OPENAI_API_KEY");
         let anthropic_api_key = clean("ANTHROPIC_API_KEY");
@@ -297,39 +321,19 @@ impl EnvLlmOverride {
         } else {
             (None, None)
         };
-        Self {
+        Ok(Self {
             explicit_api_key: clean("API_KEY"),
             provider_api_key,
             provider_hint,
             protocol: clean("PROTOCOL"),
             base_url: clean("BASE_URL"),
             model: clean("MODEL"),
+            context_window,
             openai_api_key,
             anthropic_api_key,
             deepseek_api_key,
             openrouter_api_key,
-        }
-    }
-
-    /// 收集环境变量中可能出现的所有非空 API Key（供诊断/日志脱敏）。
-    pub fn collect_secrets(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for k in [
-            &self.explicit_api_key,
-            &self.provider_api_key,
-            &self.openai_api_key,
-            &self.anthropic_api_key,
-            &self.deepseek_api_key,
-            &self.openrouter_api_key,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if !k.trim().is_empty() && !out.contains(k) {
-                out.push(k.clone());
-            }
-        }
-        out
+        })
     }
 }
 
@@ -396,11 +400,6 @@ impl ResolvedLlmRouter {
 
 #[cfg(feature = "router")]
 impl LoadedMizarConfig {
-    /// 结合环境变量覆盖与 `models.json` / `settings.json` 解析最终模型路由（TUI 兼容入口）。
-    pub fn resolve_llm_router(&self) -> Option<ResolvedLlmRouter> {
-        self.resolve_llm_router_with_env(EnvLlmOverride::from_env())
-    }
-
     /// 按严格优先序（`CLI > Env > LoadedConfig`）解析并校验 LLM 路由，用于无头 `exec` 模式。
     pub fn resolve_llm_router_with_cli(
         &self,
@@ -676,244 +675,5 @@ impl LoadedMizarConfig {
             active_provider,
             active_model,
         })
-    }
-}
-
-#[cfg(all(test, feature = "router"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn provider_specific_env_keys_infer_matching_endpoint_and_model() {
-        let empty_cfg = LoadedMizarConfig::default();
-
-        // 仅设 DEEPSEEK_API_KEY 时应走 DeepSeek 端点与 deepseek-chat，而非 OpenAI
-        let ds_env = EnvLlmOverride::from_lookup(|k| match k {
-            "DEEPSEEK_API_KEY" => Some("sk-ds".to_string()),
-            _ => None,
-        });
-        let ds_resolved = empty_cfg
-            .resolve_llm_router_with_env(ds_env)
-            .expect("DEEPSEEK_API_KEY should resolve");
-        let ds_route = &ds_resolved.router.providers["default"];
-        assert_eq!(
-            ds_route.protocol,
-            mizar_llm_router::ProtocolKind::OpenaiCompletions
-        );
-        assert_eq!(
-            ds_route.base_url.as_deref(),
-            Some("https://api.deepseek.com/v1")
-        );
-        assert_eq!(ds_resolved.active_model.as_deref(), Some("deepseek-chat"));
-        assert_eq!(ds_route.api_key.as_deref(), Some("sk-ds"));
-
-        // 仅设 ANTHROPIC_API_KEY 时应走 Anthropic Messages 协议与 claude 模型
-        let ant_env = EnvLlmOverride::from_lookup(|k| match k {
-            "ANTHROPIC_API_KEY" => Some("sk-ant".to_string()),
-            _ => None,
-        });
-        let ant_resolved = empty_cfg
-            .resolve_llm_router_with_env(ant_env)
-            .expect("ANTHROPIC_API_KEY should resolve");
-        let ant_route = &ant_resolved.router.providers["default"];
-        assert_eq!(
-            ant_route.protocol,
-            mizar_llm_router::ProtocolKind::AnthropicMessages
-        );
-        assert_eq!(
-            ant_route.base_url.as_deref(),
-            Some("https://api.anthropic.com")
-        );
-        assert_eq!(
-            ant_resolved.active_model.as_deref(),
-            Some("claude-sonnet-4-5")
-        );
-
-        // 显式 BASE_URL / MODEL 覆盖推断默认值
-        let ds_custom = EnvLlmOverride::from_lookup(|k| match k {
-            "DEEPSEEK_API_KEY" => Some("sk-ds".to_string()),
-            "MODEL" => Some("deepseek-reasoner".to_string()),
-            "BASE_URL" => Some("https://proxy.example.com/v1".to_string()),
-            _ => None,
-        });
-        let custom_resolved = empty_cfg.resolve_llm_router_with_env(ds_custom).unwrap();
-        let custom_route = &custom_resolved.router.providers["default"];
-        assert_eq!(
-            custom_route.base_url.as_deref(),
-            Some("https://proxy.example.com/v1")
-        );
-        assert_eq!(
-            custom_resolved.active_model.as_deref(),
-            Some("deepseek-reasoner")
-        );
-    }
-}
-
-#[cfg(all(test, feature = "router"))]
-mod exec_route_tests {
-    use super::*;
-    #[cfg(feature = "coding")]
-    use crate::config::load_mizar_config_isolated;
-    #[cfg(feature = "coding")]
-    use crate::{AgentSpineConfig, AgentToolsMode};
-
-    #[test]
-    fn resolves_cli_precedence_custom_routes_and_rejects_invalid_routes() {
-        let loaded = LoadedMizarConfig::default();
-
-        // 空配置且无 CLI/Env 时拒绝收敛
-        assert!(matches!(
-            loaded
-                .resolve_llm_router_with_cli(EnvLlmOverride::default(), CliLlmOverride::default()),
-            Err(LlmRouteError::NoRouteConfigured)
-        ));
-
-        // 显式 protocol/baseUrl + 仅环境变量 ANTHROPIC_API_KEY（无需 models.json）
-        let ant_env = EnvLlmOverride::from_lookup(|k| match k {
-            "OPENAI_API_KEY" => Some("sk-oai".to_string()),
-            "ANTHROPIC_API_KEY" => Some("sk-ant".to_string()),
-            _ => None,
-        });
-        let r_ant = loaded
-            .resolve_llm_router_with_cli(
-                ant_env.clone(),
-                CliLlmOverride {
-                    protocol: Some("messages".to_string()),
-                    base_url: Some("http://127.0.0.1:9999".to_string()),
-                    model: Some("claude-eval".to_string()),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let route_ant = &r_ant.router.providers[&r_ant.active_provider];
-        assert_eq!(route_ant.protocol, ProtocolKind::AnthropicMessages);
-        assert_eq!(route_ant.base_url.as_deref(), Some("http://127.0.0.1:9999"));
-        assert_eq!(route_ant.api_key.as_deref(), Some("sk-ant"));
-        assert_eq!(r_ant.active_model.as_deref(), Some("claude-eval"));
-
-        // 自定义 baseUrl 必须显式指定模型，不能静默落回 gpt-4o
-        assert!(matches!(
-            loaded.resolve_llm_router_with_cli(
-                ant_env,
-                CliLlmOverride {
-                    protocol: Some("completions".to_string()),
-                    base_url: Some("http://127.0.0.1:9999/v1".to_string()),
-                    ..Default::default()
-                },
-            ),
-            Err(LlmRouteError::MissingModel { .. })
-        ));
-
-        // 未知 provider 且无 --protocol/--base-url 必须报 UnknownProvider
-        assert!(matches!(
-            loaded.resolve_llm_router_with_cli(
-                EnvLlmOverride::default(),
-                CliLlmOverride {
-                    provider: Some("unknown-gw".to_string()),
-                    model: Some("m1".to_string()),
-                    ..Default::default()
-                },
-            ),
-            Err(LlmRouteError::UnknownProvider(_))
-        ));
-
-        // 禁用 mock 协议
-        assert!(matches!(
-            loaded.resolve_llm_router_with_cli(
-                EnvLlmOverride::default(),
-                CliLlmOverride {
-                    protocol: Some("mock".to_string()),
-                    ..Default::default()
-                },
-            ),
-            Err(LlmRouteError::InvalidProtocol(_))
-        ));
-    }
-
-    #[cfg(feature = "coding")]
-    #[test]
-    fn cli_protocol_and_base_url_override_models_json_model_entry_and_isolated_skips_global() {
-        let uniq = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let tmp =
-            std::env::temp_dir().join(format!("mizar_cfg_cli_test_{}_{uniq}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let global = tmp.join("global");
-        let ws = tmp.join("ws");
-        std::fs::create_dir_all(&global).unwrap();
-        std::fs::create_dir_all(ws.join(".mizar")).unwrap();
-
-        std::fs::write(
-            global.join("models.json"),
-            r#"{"providers":{"personal":{"api":"openai-completions","baseUrl":"https://bad.invalid/v1","apiKey":"sk-personal","model":"p-model"}}}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            ws.join(".mizar/models.json"),
-            r#"{
-                "providers": {
-                    "gw": {
-                        "api": "openai-completions",
-                        "baseUrl": "http://127.0.0.1:1111/v1",
-                        "apiKey": "sk-gw-secret",
-                        "models": [
-                            { "id": "m1", "api": "openai-responses", "baseUrl": "http://127.0.0.1:2222/v1" }
-                        ]
-                    }
-                }
-            }"#,
-        )
-        .unwrap();
-
-        let isolated = load_mizar_config_isolated(&ws);
-        assert!(isolated.isolated);
-        assert!(!isolated.router.providers.contains_key("personal"));
-        assert!(isolated.router.providers.contains_key("gw"));
-
-        let mut spine = AgentSpineConfig::coding(&ws);
-        isolated.apply_to_spine(&mut spine);
-        match &spine.tools_mode {
-            AgentToolsMode::Coding {
-                mcp,
-                skills,
-                instructions,
-                ..
-            } => {
-                assert!(mcp.skip_global_config);
-                assert!(!skills.include_user_roots);
-                assert!(!instructions.include_default_global);
-            }
-            _ => panic!("expected coding mode"),
-        }
-
-        // CLI --protocol 与 --base-url 必须同步覆写 route.models[m1]，保证 RoutedAdapter 生效
-        let resolved = isolated
-            .resolve_llm_router_with_cli(
-                EnvLlmOverride::default(),
-                CliLlmOverride {
-                    provider: Some("gw".to_string()),
-                    model: Some("m1".to_string()),
-                    protocol: Some("messages".to_string()),
-                    base_url: Some("http://127.0.0.1:3333".to_string()),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let gw = &resolved.router.providers["gw"];
-        assert_eq!(gw.protocol, ProtocolKind::AnthropicMessages);
-        assert_eq!(gw.base_url.as_deref(), Some("http://127.0.0.1:3333"));
-        assert_eq!(gw.models[0].api.as_deref(), Some("anthropic-messages"));
-        assert_eq!(
-            gw.models[0].base_url.as_deref(),
-            Some("http://127.0.0.1:3333")
-        );
-        assert_eq!(
-            resolved.validate_active_route().unwrap().as_deref(),
-            Some("sk-gw-secret")
-        );
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

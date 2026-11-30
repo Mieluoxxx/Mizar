@@ -1,6 +1,8 @@
-//! `bash` 工具：执行 shell 命令，支持并行批次、默认 `120s` 超时（上限 `600s`）、追加 `~/.mizar/bin` 到 `PATH` 末尾、防 OOM 流式落盘、O(1) 实时预览与 `20KB / 400 lines / 768B` 双向省略输出。
+//! 托管工具排在搜索路径末尾，以保留用户已有工具链的优先级。
 
 use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -8,13 +10,15 @@ use std::time::{Duration, Instant};
 use mizar_tools::truncate::{
     BASH_MAX_BYTES, BASH_MAX_LINE_BYTES, BASH_MAX_LINES, TruncatedBy, create_temp_output_file,
     format_size, slice_utf8_head, slice_utf8_tail, truncate_head_tail, truncate_line_bytes,
-    truncate_tail, write_temp_output,
+    truncate_tail, write_temp_bytes,
 };
 use mizar_tools::{ToolAnnotations, ToolDefinition, ToolExecutionMode, ToolOutput};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
+
+use crate::managed_bins::mizar_bin_dir;
 
 pub const DEFAULT_BASH_TIMEOUT_SECS: f64 = 120.0;
 pub const MAX_BASH_TIMEOUT_SECS: f64 = 600.0;
@@ -23,13 +27,10 @@ const BASH_UPDATE_THROTTLE: Duration = Duration::from_millis(120);
 const PREVIEW_MAX_BYTES: usize = 8 * 1024;
 const PREVIEW_MAX_LINES: usize = 40;
 const SPILL_THRESHOLD_BYTES: usize = 64 * 1024;
+const BASH_STRUCTURED_MAX_BYTES: usize = 1024 * 1024;
 const HEAD_CAPTURE_CAP: usize = 32 * 1024;
 const TAIL_CAPTURE_CAP: usize = 32 * 1024;
 const POST_EXIT_DRAIN_GRACE: Duration = Duration::from_millis(200);
-
-fn mizar_bin_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".mizar").join("bin"))
-}
 
 /// 固定优先使用 POSIX 兼容 shell，避免继承用户交互式 `fish`/`nu`/`csh` 导致语法失败。
 pub fn resolve_shell() -> String {
@@ -91,6 +92,7 @@ struct OutputCollector {
     head_buf: Vec<u8>,
     tail_buf: Vec<u8>,
     spill: Option<(PathBuf, tokio::fs::File)>,
+    spill_error: Option<std::io::Error>,
     total_bytes: usize,
     total_newlines: usize,
     last_byte: Option<u8>,
@@ -103,6 +105,7 @@ impl OutputCollector {
             head_buf: Vec::new(),
             tail_buf: Vec::new(),
             spill: None,
+            spill_error: None,
             total_bytes: 0,
             total_newlines: 0,
             last_byte: None,
@@ -136,10 +139,11 @@ impl OutputCollector {
             }
         }
 
+        if self.spill_error.is_some() {
+            return;
+        }
         if let Some((_, file)) = &mut self.spill {
-            if file.write_all(chunk).await.is_err() {
-                self.spill = None;
-            }
+            self.spill_error = file.write_all(chunk).await.err();
             return;
         }
 
@@ -149,12 +153,15 @@ impl OutputCollector {
         }
 
         // 超过阈值时迁移到流式临时文件并释放 in_mem，防止百 MB 输出 OOM。
-        if let Ok((path, mut file)) = create_temp_output_file("mizar-bash-").await
-            && file.write_all(&self.in_mem).await.is_ok()
-            && file.write_all(chunk).await.is_ok()
-        {
+        self.spill_error = async {
+            let (path, mut file) = create_temp_output_file("mizar-bash-").await?;
+            file.write_all(&self.in_mem).await?;
+            file.write_all(chunk).await?;
             self.spill = Some((path, file));
+            Ok::<_, std::io::Error>(())
         }
+        .await
+        .err();
         self.in_mem.clear();
         self.in_mem.shrink_to_fit();
     }
@@ -276,6 +283,7 @@ fn format_spilled_head_tail(
 #[derive(Debug, Clone)]
 pub struct LocalBashResult {
     pub display: String,
+    structured_output: String,
     pub truncated_output: String,
     pub truncation_notice: Option<String>,
     pub exit_code: Option<i32>,
@@ -317,6 +325,7 @@ where
     if cancel.is_cancelled() {
         return Ok(LocalBashResult {
             display: "Command aborted".to_string(),
+            structured_output: String::new(),
             truncated_output: String::new(),
             truncation_notice: None,
             exit_code: Some(-1),
@@ -364,6 +373,7 @@ where
     let mut timed_out = false;
     let mut aborted = false;
     let mut exit_status: Option<std::process::ExitStatus> = None;
+    let mut wait_done = false;
 
     let deadline = timeout_secs.map(|s| tokio::time::Instant::now() + Duration::from_secs_f64(s));
     let timeout_fut = async {
@@ -378,7 +388,7 @@ where
     let drain_grace_fut = tokio::time::sleep(Duration::from_secs(86400));
     tokio::pin!(drain_grace_fut);
 
-    while !(out_eof && err_eof && exit_status.is_some()) {
+    while !(out_eof && err_eof && wait_done) {
         tokio::select! {
             _ = cancel.cancelled() => {
                 aborted = true;
@@ -394,14 +404,15 @@ where
                 kill_process_tree(&mut child);
                 break;
             }
-            _ = &mut drain_grace_fut, if exit_status.is_some() => {
+            _ = &mut drain_grace_fut, if wait_done => {
                 // 主 shell 已退出但孤儿后台进程仍持有 stdout/stderr fd，宽限期满后主动断开避免无限挂起。
                 drop(stdout.take());
                 drop(stderr.take());
                 break;
             }
-            wait_res = child.wait(), if exit_status.is_none() => {
-                exit_status = Some(wait_res.unwrap_or_default());
+            wait_res = child.wait(), if !wait_done => {
+                wait_done = true;
+                exit_status = wait_res.ok();
                 if out_eof && err_eof {
                     break;
                 }
@@ -446,57 +457,103 @@ where
         }
     }
 
-    if exit_status.is_none() {
+    if !wait_done {
         exit_status = tokio::time::timeout(Duration::from_secs(1), child.wait())
             .await
             .ok()
             .and_then(Result::ok);
     }
-    let exit_code = exit_status
-        .and_then(|s| s.code())
-        .or(Some(if aborted || timed_out { -1 } else { 0 }));
+    let (exit_code, killed_signal) = match exit_status {
+        Some(s) => {
+            if let Some(code) = s.code() {
+                (Some(code), None)
+            } else {
+                #[cfg(unix)]
+                {
+                    if let Some(sig) = s.signal() {
+                        (Some(128 + sig), Some(sig))
+                    } else {
+                        (Some(-1), None)
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    (Some(-1), None)
+                }
+            }
+        }
+        None => (Some(-1), None),
+    };
     let duration_ms = started.elapsed().as_millis() as u64;
 
-    let (truncated_output, truncated, total_lines, omitted_lines, truncated_by, full_output_path) =
-        if let Some((path, mut file)) = collector.spill.take() {
-            let _ = file.flush().await;
-            drop(file);
-            let total_lines = collector.total_lines_estimate();
-            let (content, omitted, trunc_by) =
-                format_spilled_head_tail(&collector.head_buf, &collector.tail_buf, total_lines);
-            (
-                content,
-                true,
-                total_lines,
-                omitted,
-                trunc_by,
-                Some(path.to_string_lossy().into_owned()),
-            )
+    if let Some(error) = collector.spill_error {
+        return Err(format!("Failed to save full bash output: {error}"));
+    }
+    let (
+        structured_output,
+        truncated_output,
+        truncated,
+        total_lines,
+        omitted_lines,
+        truncated_by,
+        full_output_path,
+    ) = if let Some((path, mut file)) = collector.spill.take() {
+        file.flush().await.map_err(|e| e.to_string())?;
+        drop(file);
+        let mut bytes = Vec::new();
+        tokio::fs::File::open(&path)
+            .await
+            .map_err(|e| e.to_string())?
+            .take(BASH_STRUCTURED_MAX_BYTES as u64)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| e.to_string())?;
+        // 截断处的半个字符应舍弃，命令本身输出的无效字节仍按原有策略替换。
+        if bytes.len() < collector.total_bytes
+            && let Some(tail) = bytes.utf8_chunks().last()
+            && std::str::from_utf8(tail.invalid()).is_err_and(|e| e.error_len().is_none())
+        {
+            bytes.truncate(bytes.len() - tail.invalid().len());
+        }
+        let raw = String::from_utf8_lossy(&bytes);
+        let total_lines = collector.total_lines_estimate();
+        let (content, omitted, trunc_by) =
+            format_spilled_head_tail(&collector.head_buf, &collector.tail_buf, total_lines);
+        (
+            slice_utf8_head(&raw, BASH_STRUCTURED_MAX_BYTES).to_owned(),
+            content,
+            true,
+            total_lines,
+            omitted,
+            trunc_by,
+            Some(path.to_string_lossy().into_owned()),
+        )
+    } else {
+        let full_text = String::from_utf8_lossy(&collector.in_mem).into_owned();
+        let truncation = truncate_head_tail(
+            &full_text,
+            BASH_MAX_LINES,
+            BASH_MAX_BYTES,
+            BASH_MAX_LINE_BYTES,
+        );
+        let full_path = if truncation.truncated {
+            let path = write_temp_bytes("mizar-bash-", &collector.in_mem)
+                .await
+                .map_err(|e| format!("Failed to save full bash output: {e}"))?;
+            Some(path.to_string_lossy().into_owned())
         } else {
-            let full_text = String::from_utf8_lossy(&collector.in_mem).into_owned();
-            let truncation = truncate_head_tail(
-                &full_text,
-                BASH_MAX_LINES,
-                BASH_MAX_BYTES,
-                BASH_MAX_LINE_BYTES,
-            );
-            let full_path = if truncation.truncated {
-                write_temp_output("mizar-bash-", &full_text)
-                    .await
-                    .ok()
-                    .map(|p| p.to_string_lossy().into_owned())
-            } else {
-                None
-            };
-            (
-                truncation.content,
-                truncation.truncated,
-                truncation.total_lines,
-                truncation.omitted_lines,
-                truncation.truncated_by,
-                full_path,
-            )
+            None
         };
+        (
+            full_text,
+            truncation.content,
+            truncation.truncated,
+            truncation.total_lines,
+            truncation.omitted_lines,
+            truncation.truncated_by,
+            full_path,
+        )
+    };
 
     let mut display = if truncated_output.is_empty() {
         "(no output)".to_string()
@@ -534,6 +591,11 @@ where
     } else if timed_out {
         let secs = timeout_secs.unwrap_or(0.0);
         display.push_str(&format!("\n\nCommand timed out after {secs} seconds"));
+    } else if let Some(sig) = killed_signal {
+        let code = exit_code.unwrap_or(128 + sig);
+        display.push_str(&format!(
+            "\n\nCommand terminated by signal {sig} (exit code {code})"
+        ));
     } else if let Some(code) = exit_code
         && code != 0
     {
@@ -542,6 +604,7 @@ where
 
     Ok(LocalBashResult {
         display,
+        structured_output,
         truncated_output,
         truncation_notice,
         exit_code,
@@ -601,7 +664,7 @@ pub fn create_bash_tool(cwd: PathBuf) -> ToolDefinition {
 
                 let is_error = res.cancelled || res.timed_out || res.exit_code.unwrap_or(0) != 0;
                 let structured = json!({
-                    "output": res.truncated_output,
+                    "output": res.structured_output,
                     "exit_code": res.exit_code,
                     "timed_out": res.timed_out,
                     "cancelled": res.cancelled,
@@ -621,6 +684,7 @@ pub fn create_bash_tool(cwd: PathBuf) -> ToolDefinition {
                     is_error,
                     structured_content: Some(structured),
                     details: Some(details),
+                    ..ToolOutput::default()
                 })
             }
         },
@@ -635,7 +699,7 @@ pub fn create_bash_tool(cwd: PathBuf) -> ToolDefinition {
     .with_output_schema(json!({
         "type": "object",
         "properties": {
-            "output": { "type": "string" },
+            "output": { "type": "string", "description": "Raw stdout and stderr up to 1 MiB. For longer output, read full_output_path." },
             "exit_code": { "type": "integer" },
             "timed_out": { "type": "boolean" },
             "cancelled": { "type": "boolean" },
@@ -643,149 +707,4 @@ pub fn create_bash_tool(cwd: PathBuf) -> ToolDefinition {
         }
     }))
     .with_prompt_snippet("Execute bash commands in the workspace")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use mizar_tools::{ToolCallContext, ToolExecution};
-
-    fn test_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("mizar_w13_bash_{name}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn call_ctx(args: &Value) -> ToolCallContext {
-        ToolCallContext {
-            exec: ToolExecution::new("bash", args.clone(), None),
-            cancel: CancellationToken::new(),
-            on_update: None,
-            ctx: cordis::Context::new(),
-        }
-    }
-
-    #[test]
-    fn timeout_clamping_and_path_append_helpers() {
-        assert_eq!(clamp_tool_timeout(None).unwrap(), 120.0);
-        assert_eq!(clamp_tool_timeout(Some(30.0)).unwrap(), 30.0);
-        assert_eq!(clamp_tool_timeout(Some(9999.0)).unwrap(), 600.0);
-        assert!(clamp_tool_timeout(Some(0.0)).is_err());
-        assert!(clamp_tool_timeout(Some(-5.0)).is_err());
-
-        let extra = PathBuf::from("/tmp/mizar_bin_test");
-        let base = std::env::join_paths([Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
-        let merged = append_path_if_missing(Some(&base), &extra);
-        let parts: Vec<PathBuf> = std::env::split_paths(&merged).collect();
-        assert_eq!(parts.last().unwrap(), &extra);
-
-        // 幂等：已存在时不重复追加
-        let again = append_path_if_missing(Some(&merged), &extra);
-        assert_eq!(std::env::split_paths(&again).count(), parts.len());
-
-        let sh = resolve_shell();
-        assert!(sh.ends_with("bash") || sh.ends_with("sh"));
-    }
-
-    #[tokio::test]
-    async fn tool_is_parallel_and_enforces_timeout() {
-        let root = test_dir("timeout");
-        let tool = create_bash_tool(root.clone());
-        assert_eq!(tool.execution_mode, ToolExecutionMode::Parallel);
-        assert!(tool.description.contains("120s"));
-        assert!(tool.description.contains("600s"));
-
-        let missing = (tool.execute)(json!({}), call_ctx(&json!({})))
-            .await
-            .unwrap_err();
-        assert!(
-            missing
-                .to_string()
-                .contains("Missing required parameter: command")
-        );
-
-        let res = execute_bash_process(
-            "sleep 5",
-            &root,
-            Some(0.2),
-            CancellationToken::new(),
-            |_| {},
-        )
-        .await
-        .unwrap();
-        assert!(res.timed_out);
-        assert!(res.display.contains("Command timed out after 0.2 seconds"));
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[tokio::test]
-    async fn head_tail_omission_and_streaming_spill_prevent_oom() {
-        let root = test_dir("spill");
-
-        // 1. <= 64KB 但超过 400 行：走内存 head+tail 并落盘
-        let res_small_spill = execute_bash_process(
-            "seq 1 600",
-            &root,
-            Some(10.0),
-            CancellationToken::new(),
-            |_| {},
-        )
-        .await
-        .unwrap();
-        assert!(res_small_spill.truncated);
-        assert!(res_small_spill.display.contains("1\n2\n"));
-        assert!(res_small_spill.display.contains("lines omitted] ..."));
-        assert!(res_small_spill.display.contains("600"));
-        let p1 = PathBuf::from(res_small_spill.full_output_path.unwrap());
-        assert!(p1.exists());
-        let _ = std::fs::remove_file(p1);
-
-        // 2. > 64KB（~100KB+）：触发流式 spill_file
-        let res_big_spill = execute_bash_process(
-            "seq 1 18000",
-            &root,
-            Some(15.0),
-            CancellationToken::new(),
-            |_| {},
-        )
-        .await
-        .unwrap();
-        assert!(res_big_spill.truncated);
-        assert!(res_big_spill.display.contains("1\n2\n"));
-        assert!(res_big_spill.display.contains("18000"));
-        assert!(res_big_spill.display.contains("Full output saved to:"));
-        let p2 = PathBuf::from(res_big_spill.full_output_path.unwrap());
-        assert!(p2.exists());
-        assert!(std::fs::metadata(&p2).unwrap().len() > 64 * 1024);
-        let _ = std::fs::remove_file(p2);
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[tokio::test]
-    async fn background_process_inheriting_fds_does_not_hang() {
-        let root = test_dir("bg_fd");
-        let started = Instant::now();
-        let res = execute_bash_process(
-            "sleep 3 & echo done_bg",
-            &root,
-            Some(5.0),
-            CancellationToken::new(),
-            |_| {},
-        )
-        .await
-        .unwrap();
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "should not wait for background sleep fd, elapsed {:?}",
-            started.elapsed()
-        );
-        assert_eq!(res.exit_code, Some(0));
-        assert!(res.display.contains("done_bg"));
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }

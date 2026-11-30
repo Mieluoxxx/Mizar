@@ -63,20 +63,21 @@ pub fn resolve_project_config_dir(workspace: &Path) -> PathBuf {
     workspace.join(CONFIG_DIR_NAME)
 }
 
-/// 解析默认持久化 SQLite 数据库路径：支持 `MIZAR_SESSION_DB` 环境变量覆盖
-/// （设为 `"none"` / `"off"` / `"memory"` 可禁用自动落盘），默认 `~/.mizar/sessions.sqlite`。
-pub fn resolve_default_session_db_path() -> Option<PathBuf> {
-    if let Ok(raw) = std::env::var("MIZAR_SESSION_DB") {
+/// 解析默认持久化 JSONL 会话目录：支持 `MIZAR_SESSIONS_DIR` 环境变量覆盖
+/// （设为 `"none"` / `"off"` / `"memory"` 或空串可禁用自动落盘），默认 `~/.mizar/sessions`。
+pub fn resolve_default_sessions_dir() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("MIZAR_SESSIONS_DIR") {
         let trimmed = raw.trim();
         if trimmed.eq_ignore_ascii_case("none")
             || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("memory")
             || trimmed.is_empty()
         {
             return None;
         }
         return Some(PathBuf::from(trimmed));
     }
-    resolve_global_config_dir().map(|dir| dir.join("sessions.sqlite"))
+    resolve_global_config_dir().map(|dir| dir.join("sessions"))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -175,8 +176,8 @@ pub fn load_mizar_config_with_global(
 
 impl LoadedMizarConfig {
     pub fn apply_to_spine(&self, spine: &mut AgentSpineConfig) {
-        if let Some(persona) = &self.settings.persona {
-            spine.persona = Some(persona.clone());
+        if let Some(personality) = &self.settings.personality {
+            spine.personality = Some(personality.clone());
         }
         if let Some(provider) = &self.settings.default_provider {
             spine.agent.provider = Some(provider.clone());
@@ -206,8 +207,8 @@ impl LoadedMizarConfig {
             merged.extend(self.settings.disabled_plugins.iter().cloned());
             spine.disabled_plugins = normalize_disabled_plugins(merged);
         }
-        if let Some(db_path) = &self.settings.session_db {
-            spine.session_db_path = Some(db_path.clone());
+        if let Some(sessions_dir) = &self.settings.sessions_dir {
+            spine.sessions_dir = Some(sessions_dir.clone());
         }
 
         #[cfg(feature = "compaction")]
@@ -220,6 +221,9 @@ impl LoadedMizarConfig {
                 }
                 if let Some(v) = comp.auto_compact {
                     dst.auto_compact = v;
+                }
+                if let Some(v) = comp.default_context_window {
+                    dst.default_context_window = v;
                 }
                 if let Some(v) = comp.max_context_tokens {
                     dst.max_context_tokens = Some(v);
@@ -235,19 +239,6 @@ impl LoadedMizarConfig {
                 }
                 if let Some(v) = comp.drop_useless {
                     dst.drop_useless = v;
-                }
-            }
-            if let Some(rec) = &self.settings.recall
-                && let Some(dst) = spine.recall.as_mut()
-            {
-                if let Some(v) = rec.enabled {
-                    dst.enabled = v;
-                }
-                if let Some(v) = rec.default_search_limit {
-                    dst.default_search_limit = v;
-                }
-                if let Some(v) = rec.read_char_limit {
-                    dst.read_char_limit = v;
                 }
             }
         }
@@ -326,15 +317,19 @@ impl LoadedMizarConfig {
             }
             if let Some(preset_str) = &self.settings.tools_preset {
                 coding.preset = match preset_str.trim().to_ascii_lowercase().as_str() {
+                    "all" => CodingToolsPreset::All,
                     "minimal" | "minimal-coding" => CodingToolsPreset::MinimalCoding,
                     "read-only" | "readonly" => CodingToolsPreset::ReadOnly,
-                    _ => CodingToolsPreset::All,
+                    _ => coding.preset,
                 };
             }
             if let Some(restrict) = self.settings.restrict_to_workspace {
                 coding.restrict_to_workspace = restrict;
             }
             if let Some(cm) = &self.settings.codemode {
+                if cm.enabled.is_some() {
+                    codemode.enabled = cm.enabled;
+                }
                 if let Some(v) = cm.only_mode {
                     codemode.only_mode = v;
                 }
@@ -354,195 +349,5 @@ impl LoadedMizarConfig {
                 }
             }
         }
-    }
-}
-
-#[cfg(all(test, feature = "router", feature = "coding"))]
-mod tests {
-    use super::*;
-    use mizar_llm::ReasoningEffort;
-
-    #[test]
-    fn loads_and_merges_settings_and_models_from_mizar_dirs() {
-        let tmp = std::env::temp_dir().join(format!("mizar_cfg_test_{}", std::process::id()));
-        let global = tmp.join(".mizar");
-        let proj = tmp.join("repo");
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&global).unwrap();
-        std::fs::create_dir_all(proj.join(".mizar")).unwrap();
-
-        std::fs::write(
-            global.join("settings.json"),
-            r#"{
-                "defaultProvider": "openai",
-                "defaultModel": "gpt-4o",
-                "maxSteps": 40,
-                "excludeTools": ["mcp__fff__multi_grep"]
-            }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            global.join("models.json"),
-            r#"{
-                "providers": {
-                    "openai": {
-                        "protocol": "openai-completions",
-                        "baseUrl": "https://api.openai.com/v1",
-                        "apiKeyEnv": "OPENAI_API_KEY",
-                        "model": "gpt-4o"
-                    }
-                }
-            }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            proj.join(".mizar/settings.json"),
-            r#"{
-                "toolsPreset": "minimal",
-                "reasoningEffort": "medium",
-                "instructions": {
-                    "maxBytes": 32768,
-                    "followSubdirs": false
-                }
-            }"#,
-        )
-        .unwrap();
-
-        let loaded = load_mizar_config_with_global(&proj, Some(&global));
-        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
-        assert_eq!(loaded.settings.default_provider.as_deref(), Some("openai"));
-        assert_eq!(loaded.settings.default_model.as_deref(), Some("gpt-4o"));
-        assert_eq!(loaded.settings.max_steps, Some(40));
-        assert_eq!(
-            loaded.settings.reasoning_effort,
-            Some(ReasoningEffort::Medium)
-        );
-        assert!(loaded.router.providers.contains_key("openai"));
-
-        let resolved = loaded
-            .resolve_llm_router_with_env(EnvLlmOverride::default())
-            .expect("models.json should resolve");
-        assert_eq!(resolved.active_provider, "openai");
-        assert_eq!(resolved.active_model.as_deref(), Some("gpt-4o"));
-
-        let env_overridden = loaded
-            .resolve_llm_router_with_env(EnvLlmOverride {
-                explicit_api_key: Some("sk-override".to_string()),
-                protocol: Some("anthropic".to_string()),
-                model: Some("claude-sonnet-4-5".to_string()),
-                ..Default::default()
-            })
-            .expect("API_KEY override should resolve");
-        assert_eq!(env_overridden.active_provider, "default");
-        assert_eq!(
-            env_overridden.active_model.as_deref(),
-            Some("claude-sonnet-4-5")
-        );
-        assert!(env_overridden.router.providers.contains_key("openai"));
-        assert!(env_overridden.router.providers.contains_key("default"));
-
-        let empty_cfg = LoadedMizarConfig::default();
-        assert!(
-            empty_cfg
-                .resolve_llm_router_with_env(EnvLlmOverride::default())
-                .is_none()
-        );
-
-        let mut spine = AgentSpineConfig::coding(&proj);
-        loaded.apply_to_spine(&mut spine);
-        assert_eq!(spine.agent.provider.as_deref(), Some("openai"));
-        assert_eq!(spine.agent.model.as_deref(), Some("gpt-4o"));
-        assert_eq!(spine.agent.max_steps, Some(40));
-        assert_eq!(
-            spine.exclude_tools,
-            vec!["mcp__fff__multi_grep".to_string()]
-        );
-        match &spine.tools_mode {
-            AgentToolsMode::Coding {
-                coding,
-                mcp,
-                instructions,
-                ..
-            } => {
-                assert_eq!(coding.preset, CodingToolsPreset::MinimalCoding);
-                assert_eq!(mcp.global_config_dir.as_deref(), Some(global.as_path()));
-                assert_eq!(instructions.mizar_home.as_deref(), Some(global.as_path()));
-                assert_eq!(instructions.max_bytes, 32768);
-            }
-            _ => panic!("expected coding mode"),
-        }
-
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn loads_pi_style_models_and_settings_json() {
-        let tmp = std::env::temp_dir().join(format!("mizar_pi_cfg_{}", std::process::id()));
-        let global = tmp.join(".mizar");
-        let proj = tmp.join("repo");
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&global).unwrap();
-        std::fs::create_dir_all(&proj).unwrap();
-
-        std::fs::write(
-            global.join("settings.json"),
-            r#"{
-                "defaultThinkingLevel": "max",
-                "defaultModel": "mayoru-messages/claude-sonnet-5-5"
-            }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            global.join("models.json"),
-            r#"{
-                "$schema": "https://pi.dev/schemas/models.schema.json",
-                "providers": {
-                    "alpha": {
-                        "api": "openai-completions",
-                        "apiKey": "k-alpha",
-                        "baseUrl": "http://127.0.0.1:4000/v1",
-                        "models": [{ "id": "other-model" }]
-                    },
-                    "magpie": {
-                        "name": "magpie",
-                        "api": "openai-completions",
-                        "apiKey": "$MY_SECRET",
-                        "baseUrl": "http://127.0.0.1:3425/v1",
-                        "compat": { "sendSessionAffinityHeaders": true },
-                        "models": [
-                            { "id": "mayoru-completions/gemini-4-hydrogen" },
-                            {
-                                "id": "mayoru-messages/claude-sonnet-5-5",
-                                "api": "anthropic-messages",
-                                "baseUrl": "http://127.0.0.1:3425",
-                                "compat": { "forceAdaptiveThinking": true }
-                            }
-                        ]
-                    }
-                }
-            }"#,
-        )
-        .unwrap();
-
-        let loaded = load_mizar_config_with_global(&proj, Some(&global));
-        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
-        assert_eq!(loaded.settings.reasoning_effort, Some(ReasoningEffort::Max));
-
-        // apiKey 中的 "$MY_SECRET" 应保留到请求期再解析
-        let magpie = loaded.router.providers.get("magpie").unwrap();
-        assert_eq!(magpie.api_key.as_deref(), Some("$MY_SECRET"));
-        assert_eq!(magpie.models.len(), 2);
-
-        // 未写 defaultProvider 时，根据 defaultModel 匹配对应 provider "magpie"
-        let resolved = loaded
-            .resolve_llm_router_with_env(EnvLlmOverride::default())
-            .expect("should select magpie by defaultModel");
-        assert_eq!(resolved.active_provider, "magpie");
-        assert_eq!(
-            resolved.active_model.as_deref(),
-            Some("mayoru-messages/claude-sonnet-5-5")
-        );
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

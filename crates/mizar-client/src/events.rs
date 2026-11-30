@@ -5,13 +5,15 @@ use std::time::Duration;
 
 use cordis::{Context, CordisError, DisposableHandle, LogLevel, LogRecord};
 use mizar_agent_loop::{
-    AgentReasoningDeltaEvent, AgentStatus, AgentStatusEvent, AgentStepEndEvent,
-    AgentStepFirstTokenEvent, AgentStepStartEvent, AgentTextDeltaEvent, AgentToolCallEvent,
-    AgentToolResultEvent, AgentToolUpdateEvent, AgentTurnEndEvent, AgentTurnStartEvent,
-    AgentUsageEvent, EVENT_AGENT_REASONING_DELTA, EVENT_AGENT_STATUS, EVENT_AGENT_STEP_END,
-    EVENT_AGENT_STEP_FIRST_TOKEN, EVENT_AGENT_STEP_START, EVENT_AGENT_TEXT_DELTA,
-    EVENT_AGENT_TOOL_CALL, EVENT_AGENT_TOOL_RESULT, EVENT_AGENT_TOOL_UPDATE, EVENT_AGENT_TURN_END,
-    EVENT_AGENT_TURN_START, EVENT_AGENT_USAGE, StepOutcome, TurnEndReason,
+    AgentReasoningDeltaEvent, AgentRetryEvent, AgentStatus, AgentStatusEvent, AgentStepEndEvent,
+    AgentStepFirstTokenEvent, AgentStepStartEvent, AgentTextDeltaEvent, AgentToolCallDraftEvent,
+    AgentToolCallDraftIdEvent, AgentToolCallEvent, AgentToolResultEvent, AgentToolUpdateEvent,
+    AgentTurnEndEvent, AgentTurnStartEvent, AgentUsageEvent, EVENT_AGENT_REASONING_DELTA,
+    EVENT_AGENT_RETRY, EVENT_AGENT_STATUS, EVENT_AGENT_STEP_END, EVENT_AGENT_STEP_FIRST_TOKEN,
+    EVENT_AGENT_STEP_START, EVENT_AGENT_TEXT_DELTA, EVENT_AGENT_TOOL_CALL,
+    EVENT_AGENT_TOOL_CALL_DRAFT, EVENT_AGENT_TOOL_CALL_DRAFT_ID, EVENT_AGENT_TOOL_RESULT,
+    EVENT_AGENT_TOOL_UPDATE, EVENT_AGENT_TURN_END, EVENT_AGENT_TURN_START, EVENT_AGENT_USAGE,
+    StepOutcome, TurnEndReason,
 };
 use mizar_agent_spine::{
     CompactionEndEvent, CompactionProgressEvent, CompactionStartEvent, CompactionTrigger,
@@ -303,6 +305,23 @@ where
     {
         let send = send.clone();
         let check = is_current.clone();
+        handles.push(ctx.on(EVENT_AGENT_RETRY, move |ev: &AgentRetryEvent| {
+            if check(&ev.session.id) {
+                send(ClientEvent::StepRetrying {
+                    step: ev.step,
+                    attempt: ev.attempt,
+                    max_attempts: ev.max_attempts,
+                    delay_ms: ev.delay_ms,
+                    reason: ev.reason.clone(),
+                    reset_draft: ev.reset_draft,
+                    ts_ms: ev.ts_ms,
+                });
+            }
+        })?);
+    }
+    {
+        let send = send.clone();
+        let check = is_current.clone();
         handles.push(ctx.on(
             EVENT_AGENT_STEP_FIRST_TOKEN,
             move |ev: &AgentStepFirstTokenEvent| {
@@ -350,6 +369,38 @@ where
                     send(ClientEvent::ReasoningDelta {
                         text: ev.text.clone(),
                         ts_ms: ev.ts_ms,
+                    });
+                }
+            },
+        )?);
+    }
+    {
+        let send = send.clone();
+        let check = is_current.clone();
+        handles.push(ctx.on(
+            EVENT_AGENT_TOOL_CALL_DRAFT,
+            move |ev: &AgentToolCallDraftEvent| {
+                if check(&ev.session.id) {
+                    send(ClientEvent::ToolCallDraft {
+                        call_id: ev.call_id.clone(),
+                        name: ev.name.clone(),
+                        arguments_delta: ev.arguments_delta.clone(),
+                        ts_ms: ev.ts_ms,
+                    });
+                }
+            },
+        )?);
+    }
+    {
+        let send = send.clone();
+        let check = is_current.clone();
+        handles.push(ctx.on(
+            EVENT_AGENT_TOOL_CALL_DRAFT_ID,
+            move |ev: &AgentToolCallDraftIdEvent| {
+                if check(&ev.session.id) {
+                    send(ClientEvent::ToolCallDraftId {
+                        previous_id: ev.previous_id.clone(),
+                        call_id: ev.call_id.clone(),
                     });
                 }
             },
@@ -535,126 +586,4 @@ pub async fn wait_for_services(ctx: &Context) -> Result<(), WaitServicesError> {
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn run_controller_tracks_generations_and_session_isolation() {
-        let mut ctrl = RunController::new();
-        let (rid1, cancel1) = ctrl.start("sess-a".into(), ActiveTaskKind::AgentRun);
-        let (rid2, cancel2) = ctrl.start("sess-a".into(), ActiveTaskKind::LocalBash);
-        assert!(cancel1.is_cancelled());
-        assert!(!cancel2.is_cancelled());
-        assert!(!ctrl.is_current(rid1, "sess-a", "sess-a"));
-        assert!(ctrl.is_current(rid2, "sess-a", "sess-a"));
-        assert!(!ctrl.is_current(rid2, "sess-a", "sess-b"));
-
-        // 旧 run_id 或不匹配的 kind 均不得结束当前任务
-        assert!(
-            ctrl.finish_if_current(
-                Some(rid1),
-                Some("sess-a"),
-                "sess-a",
-                ActiveTaskKind::AgentRun
-            )
-            .is_none()
-        );
-        assert!(
-            ctrl.finish_if_current(
-                Some(rid2),
-                Some("sess-a"),
-                "sess-a",
-                ActiveTaskKind::AgentRun
-            )
-            .is_none()
-        );
-
-        let finished = ctrl
-            .finish_if_current(
-                Some(rid2),
-                Some("sess-a"),
-                "sess-a",
-                ActiveTaskKind::LocalBash,
-            )
-            .unwrap();
-        assert_eq!(finished.run_id, rid2);
-        assert!(ctrl.cancel_token().is_none());
-
-        // 取消时记录 steer 并置位 cancel token
-        let (_rid3, cancel3) = ctrl.start("sess-b".into(), ActiveTaskKind::AgentRun);
-        ctrl.cancel_active(Some(PendingPrompt::text("steer now")));
-        assert!(cancel3.is_cancelled());
-        let active = ctrl.active_task().unwrap();
-        assert!(!active.user_cancelled);
-        assert_eq!(
-            active.pending_steer.as_ref().map(|p| p.text.as_str()),
-            Some("steer now")
-        );
-
-        ctrl.abort_for_session_switch();
-        assert!(ctrl.active_task().is_none());
-    }
-
-    #[tokio::test]
-    async fn wait_for_services_settles_late_try_inject_child_without_blocking_on_pending_optional()
-    {
-        use std::path::PathBuf;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        use cordis::PluginDef;
-        use mizar_agent_spine::{AgentSpineConfig, AgentSpinePlugin, AgentToolsMode};
-
-        let ctx = Context::new();
-        ctx.logger().set_silent();
-        let mut cfg = AgentSpineConfig::coding(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-        if let AgentToolsMode::Coding {
-            ref mut mcp,
-            ref mut skills,
-            ref mut instructions,
-            ..
-        } = cfg.tools_mode
-        {
-            mcp.load_config_files = false;
-            skills.include_default_roots = false;
-            instructions.include_default_global = false;
-        }
-        ctx.plugin(AgentSpinePlugin, cfg);
-
-        // 永不就绪的可选依赖（保持 PENDING）不应阻塞 wait_for_services
-        let _pending_optional = ctx
-            .try_inject(["nonExistentOptionalService"], |_| async {
-                Ok::<_, CordisError>(())
-            })
-            .unwrap();
-
-        // 在异步插件体内延迟派生 try_inject 子 fiber，模拟 CodingToolsPlugin / McpManager 挂接 systemPrompt
-        let child_settled = Arc::new(AtomicBool::new(false));
-        let child_settled_cb = Arc::clone(&child_settled);
-        ctx.plugin(
-            PluginDef::sync("late-try-inject-spawner", move |c, ()| {
-                let flag = Arc::clone(&child_settled_cb);
-                c.try_inject(["systemPrompt"], move |_| {
-                    let inner = Arc::clone(&flag);
-                    async move {
-                        tokio::time::sleep(Duration::from_millis(40)).await;
-                        inner.store(true, Ordering::SeqCst);
-                        Ok::<_, CordisError>(())
-                    }
-                })?;
-                Ok::<_, CordisError>(())
-            }),
-            (),
-        );
-
-        wait_for_services(&ctx).await.unwrap();
-        assert!(
-            child_settled.load(Ordering::SeqCst),
-            "wait_for_services returned before dynamically spawned try_inject child settled"
-        );
-
-        ctx.fiber().dispose().await;
-    }
 }

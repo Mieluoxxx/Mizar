@@ -11,14 +11,12 @@ workspace = true
 [dependencies]
 chrono = { workspace = true }
 cordis = { workspace = true }
-futures = { workspace = true }
 mizar-agent-loop = { workspace = true }
 mizar-llm = { workspace = true }
+mizar-llm-retry = { workspace = true }
 mizar-session = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 
-[dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

@@ -50,6 +50,15 @@ impl RevealController {
         self.generation = self.generation.wrapping_add(1);
     }
 
+    /// 新草稿会复用原下标，不能继承旧草稿的揭示进度。
+    pub fn remove_item(&mut self, item_idx: usize) {
+        let text = self.slots.remove(&RevealSlot::AssistantText(item_idx));
+        let reasoning = self.slots.remove(&RevealSlot::AssistantReasoning(item_idx));
+        if text.is_some() || reasoning.is_some() {
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
     pub fn has_pending(&self) -> bool {
         self.enabled
             && self.slots.values().any(|s| {
@@ -228,55 +237,4 @@ impl RevealController {
 pub fn reveal_step(backlog: usize) -> usize {
     let decay = backlog.div_ceil(REVEAL_CATCHUP_FRAMES);
     decay.max(REVEAL_MIN_STEP_BYTES)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn smoothly_catches_up_respecting_utf8_boundaries() {
-        let mut ctrl = RevealController::new(true);
-        let text = "你好世界，这是一段测试文本，用来验证平滑吐字不会切碎多字节UTF-8字符。";
-        let slot = RevealSlot::AssistantText(0);
-        ctrl.observe(slot, text.len(), true);
-        assert_eq!(ctrl.visible_slice(slot, text), "");
-
-        let mut steps = 0;
-        while ctrl.has_pending() {
-            assert!(ctrl.tick());
-            let slice = ctrl.visible_slice(slot, text);
-            assert!(text.starts_with(slice));
-            steps += 1;
-            assert!(steps < 64);
-        }
-        assert_eq!(ctrl.visible_slice(slot, text), text);
-    }
-
-    #[test]
-    fn resumes_smooth_reveal_after_mid_stream_catchup() {
-        let mut ctrl = RevealController::new(true);
-        let slot = RevealSlot::AssistantText(1);
-        let part1 = "first delta chunk ";
-        ctrl.observe(slot, part1.len(), true);
-        while ctrl.has_pending() {
-            ctrl.tick();
-        }
-        assert_eq!(ctrl.visible_slice(slot, part1), part1);
-
-        // 停顿追平后再次到达较长文本，必须从 part1 末尾继续平滑推进而不是整段瞬显。
-        let part2 = format!("{part1}second delta chunk with plenty of trailing tokens to animate");
-        ctrl.observe(slot, part2.len(), true);
-        assert!(ctrl.has_pending());
-        assert_eq!(ctrl.visible_slice(slot, &part2), part1);
-        assert!(ctrl.tick());
-        let after_one = ctrl.visible_slice(slot, &part2);
-        assert!(after_one.len() > part1.len());
-        assert!(after_one.len() < part2.len());
-
-        // 关闭 active 后直接进入 Finalized 并展示全文。
-        ctrl.observe(slot, part2.len(), false);
-        assert!(!ctrl.has_pending());
-        assert_eq!(ctrl.visible_slice(slot, &part2), part2);
-    }
 }

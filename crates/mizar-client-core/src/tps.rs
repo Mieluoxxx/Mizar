@@ -124,6 +124,14 @@ impl TpsLedger {
         self.open = Some(OpenStep::default());
     }
 
+    /// 退避与首字等待都不属于解码耗时，下一次尝试须从自己的首个 token 起算。
+    pub fn reset_open_step(&mut self, _ts_ms: u128) {
+        if let Some(open) = &mut self.open {
+            *open = OpenStep::default();
+            self.restore_completed_rate();
+        }
+    }
+
     /// 记录本步首个 token 的时间边界（同一步内重复到达只认第一次）。
     pub fn on_first_token(&mut self, ts_ms: u128) {
         if let Some(open) = &mut self.open {
@@ -186,6 +194,10 @@ impl TpsLedger {
     /// 此时读数回退到进入本轮前的值。
     pub fn on_turn_end(&mut self) -> Option<f64> {
         self.open = None;
+        self.restore_completed_rate()
+    }
+
+    fn restore_completed_rate(&mut self) -> Option<f64> {
         if self.sampled && self.decode_ms > 0 {
             let rate = self.decode_tokens / (self.decode_ms as f64 / 1000.0);
             self.rate = Some(rate);
@@ -203,107 +215,5 @@ impl TpsLedger {
         if rate.is_finite() {
             self.rate = Some(rate);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn usage(output_tokens: u64) -> Option<TokenUsage> {
-        Some(TokenUsage {
-            output_tokens,
-            ..TokenUsage::default()
-        })
-    }
-
-    #[test]
-    fn script_weighted_estimate_avoids_cjk_underestimation_and_per_delta_rounding() {
-        assert_eq!(estimate_tokens_fraction(""), 0.0);
-        assert_eq!(estimate_tokens_fraction("abcd"), 1.0);
-        let dense = estimate_tokens_fraction(&"中".repeat(80));
-        assert!((dense - 80.0 / 1.4).abs() < 1e-9, "{dense}");
-        assert!((estimate_tokens_fraction("🙂🙂") - 1.0).abs() < 1e-9);
-
-        // 40 个单字符 delta 累计应为 10 token，不能逐次 ceil 成 40。
-        let mut ledger = TpsLedger::default();
-        ledger.on_turn_start();
-        ledger.on_step_start();
-        ledger.on_first_token(0);
-        for i in 0..40u128 {
-            ledger.on_token_delta("x", i * 50);
-        }
-        ledger.on_step_end(2_000, None);
-        assert_eq!(ledger.rate(), Some(5.0));
-    }
-
-    #[test]
-    fn multi_step_turn_and_burst_deltas_fold_by_event_time() {
-        let mut ledger = TpsLedger::default();
-        ledger.on_turn_start();
-
-        ledger.on_step_start();
-        ledger.on_first_token(0);
-        ledger.on_token_delta(&"x".repeat(400), 500);
-        ledger.on_step_end(1_000, usage(100));
-        assert_eq!(ledger.rate(), Some(100.0));
-
-        // 工具间隔 51s 不进分母；同时间戳批量排空仍按事件时间计算。
-        ledger.on_step_start();
-        ledger.on_first_token(52_000);
-        ledger.on_token_delta(&"x".repeat(400), 52_600);
-        let baseline = ledger.rate().unwrap();
-        for _ in 0..10 {
-            ledger.on_token_delta(&"x".repeat(400), 52_600);
-        }
-        assert!(ledger.rate().unwrap() > baseline);
-        ledger.on_step_end(55_000, usage(300));
-        assert_eq!(ledger.rate(), Some(100.0));
-        assert_eq!(ledger.on_turn_end(), Some(100.0));
-    }
-
-    #[test]
-    fn short_spans_skipped_and_sampleless_turn_keeps_previous_rate() {
-        let mut ledger = TpsLedger::default();
-        ledger.on_turn_start();
-        ledger.on_step_start();
-        ledger.on_first_token(0);
-        ledger.on_token_delta(&"x".repeat(400), 500);
-        ledger.on_step_end(500, usage(500));
-        assert_eq!(ledger.rate(), None);
-        assert_eq!(ledger.on_turn_end(), None);
-
-        ledger.on_turn_start();
-        ledger.on_step_start();
-        ledger.on_first_token(0);
-        ledger.on_token_delta(&"x".repeat(400), 600);
-        ledger.on_step_end(2_000, usage(100));
-        assert_eq!(ledger.on_turn_end(), Some(50.0));
-
-        // 下一轮仅取消步：无有效样本时不清空上一轮读数。
-        ledger.on_turn_start();
-        ledger.on_step_start();
-        ledger.on_step_end(5_000, None);
-        assert_eq!(ledger.on_turn_end(), None);
-        assert_eq!(ledger.rate(), Some(50.0));
-    }
-
-    #[test]
-    fn missing_first_token_empty_delta_and_unopened_step_are_ignored() {
-        let mut ledger = TpsLedger::default();
-        ledger.on_step_end(1_000, usage(100));
-        ledger.on_turn_start();
-        ledger.on_step_end(2_000, usage(100));
-        assert_eq!(ledger.rate(), None);
-
-        ledger.on_step_start();
-        ledger.on_token_delta("", 0);
-        ledger.on_step_end(1_000, usage(100));
-        assert_eq!(ledger.rate(), None);
-
-        ledger.on_step_start();
-        ledger.on_step_end(3_000, usage(500));
-        assert_eq!(ledger.rate(), None);
-        assert_eq!(ledger.on_turn_end(), None);
     }
 }

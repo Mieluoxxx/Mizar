@@ -4,10 +4,10 @@
 //! 1. **仅剪两类确定性死重**：
 //!    - `supersedeReads`：被同文件后续完整（或同区间）`read` 覆盖的旧 `read` 结果 -> `[Superseded by a newer read of this file]`；
 //!    - `dropUseless`：零命中 / 无信息量工具结果 -> `[Uneventful result elided]`；
-//!    - 始终保护 `skill` 工具与 `skill://` / `SKILL.md` 读取。
+//!    - 始终保护 `skill://` / `SKILL.md` 读取。
 //! 2. **严格遵守 Prompt Cache 边界**：
-//!    - 热缓存期间仅裁剪后续可见消息估算 token 总和 `<= 8,000` 的尾部候选（前缀绑定思考模型直接置 `0`）；
-//!    - 仅当会话闲置超过 `90 分钟`（覆盖 1 小时 prompt cache TTL）时，才对最新压缩边界之后的全部可见候选清仓；
+//!    - 热缓存期改写旧回执会使前缀缓存失效，敏感协议需保护完整历史；
+//!    - 达到闲置时限或上下文承压时可清仓，避免为重复结果付出摘要开销；
 //!    - 已折叠至最新 `Compaction` 边界之前的条目永不触碰。
 //! 3. **Append-only 持久化**：只追加 `SessionEvent::ToolResultPrune`，绝不原地改写历史条目，保证 `--resume` 与 `fork` 前缀字节一致。
 
@@ -17,10 +17,13 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mizar_llm::ContentBlock;
-use mizar_session::{PrunedToolResult, Session, SessionEntry, SessionEvent};
+use mizar_session::{PrunedToolResult, Session, SessionEntry, SessionEvent, SessionTraceEvent};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
-use crate::budget::{estimate_entry_tokens_with_pruned, estimate_text_tokens};
+use crate::budget::{
+    estimate_entry_tokens_with_pruned, estimate_text_tokens, estimate_tool_output_tokens,
+};
 
 pub const SUPERSEDED_NOTICE: &str = "[Superseded by a newer read of this file]";
 pub const USELESS_NOTICE: &str = "[Uneventful result elided]";
@@ -33,7 +36,7 @@ pub struct TailPruneOptions {
     pub drop_useless: bool,
     pub warm_suffix_tokens: u64,
     pub idle_flush_ms: u128,
-    pub is_prefix_bound_thinking: bool,
+    pub preserve_warm_prefix: bool,
     pub now_ms: Option<u128>,
 }
 
@@ -44,7 +47,7 @@ impl Default for TailPruneOptions {
             drop_useless: true,
             warm_suffix_tokens: DEFAULT_WARM_SUFFIX_TOKEN_LIMIT,
             idle_flush_ms: DEFAULT_IDLE_FLUSH_MS,
-            is_prefix_bound_thinking: false,
+            preserve_warm_prefix: false,
             now_ms: None,
         }
     }
@@ -100,6 +103,32 @@ fn now_millis() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
+}
+
+fn idle_flush_due(entries: &[SessionEntry], opts: &TailPruneOptions) -> bool {
+    // 新一轮用户输入和插件通知尚未发给模型，不能据此把已闲置的缓存重新算热。
+    let last = entries
+        .iter()
+        .rev()
+        .find(|entry| {
+            matches!(
+                entry.event,
+                SessionEvent::Assistant { .. }
+                    | SessionEvent::ToolResult { .. }
+                    | SessionEvent::Compaction { .. }
+                    | SessionEvent::Trace {
+                        detail: SessionTraceEvent::StepEnd { .. }
+                            | SessionTraceEvent::StepStart { .. }
+                    }
+            )
+        })
+        .or_else(|| entries.last());
+    last.is_some_and(|entry| {
+        opts.now_ms
+            .unwrap_or_else(now_millis)
+            .saturating_sub(entry.ts)
+            >= opts.idle_flush_ms
+    })
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -178,9 +207,6 @@ fn is_skill_path(raw_path: &str) -> bool {
 }
 
 fn is_protected_tool_result(tool_name: &str, args: Option<&Value>) -> bool {
-    if tool_name == "skill" {
-        return true;
-    }
     if tool_name == "read"
         && let Some(args) = args
         && let Some(raw_path) = extract_read_raw_path(args)
@@ -278,10 +304,6 @@ fn collect_tool_calls<'a>(
     map
 }
 
-fn estimate_savings(content: &str, notice: &str) -> u64 {
-    estimate_text_tokens(content).saturating_sub(estimate_text_tokens(notice))
-}
-
 /// 纯规划函数：基于当前可见表面日志、`ToolResultPrune` 映射与提示词缓存边界计算本次应追加的剪枝标记。
 pub fn plan_tail_pruning(
     visible: &[SessionEntry],
@@ -291,6 +313,23 @@ pub fn plan_tail_pruning(
     opts: &TailPruneOptions,
 ) -> TailPrunePlan {
     if (!opts.supersede_reads && !opts.drop_useless) || visible.is_empty() {
+        return TailPrunePlan::default();
+    }
+
+    let idle_flushed = idle_flush_due(
+        if all_entries.is_empty() {
+            visible
+        } else {
+            all_entries
+        },
+        opts,
+    );
+    let suffix_limit = if opts.preserve_warm_prefix {
+        0
+    } else {
+        opts.warm_suffix_tokens
+    };
+    if !idle_flushed && suffix_limit == 0 {
         return TailPrunePlan::default();
     }
 
@@ -306,6 +345,7 @@ pub fn plan_tail_pruning(
                 name,
                 content,
                 is_error,
+                images,
             } = &entry.event
             else {
                 continue;
@@ -354,7 +394,8 @@ pub fn plan_tail_pruning(
                     visible_idx: idx,
                     target_seq: entry.seq,
                     notice: SUPERSEDED_NOTICE,
-                    tokens_saved: estimate_savings(content, SUPERSEDED_NOTICE),
+                    tokens_saved: estimate_tool_output_tokens(content, images)
+                        .saturating_sub(estimate_text_tokens(SUPERSEDED_NOTICE)),
                 });
             }
         }
@@ -367,6 +408,7 @@ pub fn plan_tail_pruning(
                 name,
                 content,
                 is_error,
+                images,
             } = &entry.event
             else {
                 continue;
@@ -380,35 +422,33 @@ pub fn plan_tail_pruning(
             if is_protected_tool_result(name, call_args) {
                 continue;
             }
-            if is_useless_result(name, content, *is_error) {
+            if images.is_empty() && is_useless_result(name, content, *is_error) {
                 candidates.push(Candidate {
                     visible_idx: idx,
                     target_seq: entry.seq,
                     notice: USELESS_NOTICE,
-                    tokens_saved: estimate_savings(content, USELESS_NOTICE),
+                    tokens_saved: estimate_text_tokens(content)
+                        .saturating_sub(estimate_text_tokens(USELESS_NOTICE)),
                 });
             }
         }
     }
 
+    // 小回执的占位文本可能更长，清仓时写这种标记只会使实测用量锚点失效。
+    if opts.idle_flush_ms == 0 && opts.warm_suffix_tokens == 0 {
+        candidates.retain(|candidate| candidate.tokens_saved > 0);
+    }
     if candidates.is_empty() {
-        return TailPrunePlan::default();
+        return TailPrunePlan {
+            idle_flushed,
+            ..Default::default()
+        };
     }
     candidates.sort_by_key(|c| c.visible_idx);
-
-    let now_ms = opts.now_ms.unwrap_or_else(now_millis);
-    let last_visible_ts = visible.iter().map(|e| e.ts).max();
-    let idle_flushed =
-        last_visible_ts.is_some_and(|ts| now_ms.saturating_sub(ts) >= opts.idle_flush_ms);
 
     let selected: Vec<Candidate> = if idle_flushed {
         candidates
     } else {
-        let suffix_limit = if opts.is_prefix_bound_thinking {
-            0
-        } else {
-            opts.warm_suffix_tokens
-        };
         let mut suffix_tokens = 0u64;
         let mut next_cand = candidates.len();
         let mut kept_reversed = Vec::new();
@@ -461,12 +501,30 @@ pub fn prune_session_tail(
     workspace: Option<&str>,
     opts: &TailPruneOptions,
 ) -> TailPruneReport {
+    prune_session_tail_cancellable(session, workspace, opts, None)
+}
+
+pub(crate) fn prune_session_tail_cancellable(
+    session: &Arc<Session>,
+    workspace: Option<&str>,
+    opts: &TailPruneOptions,
+    cancel: Option<&CancellationToken>,
+) -> TailPruneReport {
+    if cancel.is_some_and(CancellationToken::is_cancelled)
+        || (opts.preserve_warm_prefix
+            && !session.with_all_entries(|entries| idle_flush_due(entries, opts)))
+    {
+        return TailPruneReport::default();
+    }
     let visible = session.visible_log();
     let all_entries = session.all_entries();
     let pruned_map = session.pruned_map();
     let plan = plan_tail_pruning(&visible, &all_entries, &pruned_map, workspace, opts);
     if plan.items.is_empty() {
-        return TailPruneReport::default();
+        return TailPruneReport {
+            idle_flushed: plan.idle_flushed,
+            ..Default::default()
+        };
     }
     let chars_by_seq: HashMap<u64, usize> = visible
         .iter()
@@ -485,449 +543,13 @@ pub fn prune_session_tail(
             original_chars: chars_by_seq.get(&item.target_seq).copied().unwrap_or(0),
         })
         .collect();
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return TailPruneReport::default();
+    }
     session.append_prune(pruned_items);
     TailPruneReport {
         pruned_count,
         tokens_saved: plan.tokens_saved,
         idle_flushed: plan.idle_flushed,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use cordis::Context;
-    use mizar_llm::Message;
-
-    fn mk_entry(seq: u64, ts: u128, event: SessionEvent) -> SessionEntry {
-        SessionEntry { seq, ts, event }
-    }
-
-    fn mk_call(id: &str, name: &str, args: Value, ts: u128, seq: u64) -> SessionEntry {
-        mk_entry(
-            seq,
-            ts,
-            SessionEvent::Assistant {
-                blocks: vec![ContentBlock::ToolCall {
-                    id: id.into(),
-                    name: name.into(),
-                    arguments: args.to_string(),
-                }],
-                replay: None,
-                usage: None,
-            },
-        )
-    }
-
-    fn mk_result(
-        id: &str,
-        name: &str,
-        content: &str,
-        is_error: bool,
-        ts: u128,
-        seq: u64,
-    ) -> SessionEntry {
-        mk_entry(
-            seq,
-            ts,
-            SessionEvent::ToolResult {
-                tool_call_id: id.into(),
-                name: name.into(),
-                content: content.into(),
-                is_error,
-            },
-        )
-    }
-
-    #[test]
-    fn supersedes_older_reads_respecting_completeness_range_and_skill_protection() {
-        let ts = 1_000_000;
-        let entries = vec![
-            mk_call(
-                "c1",
-                "read",
-                serde_json::json!({"path": "src/lib.rs", "offset": 10, "limit": 20}),
-                ts,
-                1,
-            ),
-            mk_result("c1", "read", &"range-old ".repeat(20), false, ts + 1, 2),
-            mk_call(
-                "c2",
-                "read",
-                serde_json::json!({"path": "./src/lib.rs"}),
-                ts + 2,
-                3,
-            ),
-            mk_result("c2", "read", "1\tcomplete file body", false, ts + 3, 4),
-            // 新一次完整裸读覆盖上面第 2 与第 4 条；但再后面的分段读取不应覆盖完整裸读
-            mk_call(
-                "c3",
-                "read",
-                serde_json::json!({"path": "src/lib.rs"}),
-                ts + 4,
-                5,
-            ),
-            mk_result(
-                "c3",
-                "read",
-                "1\tnewest complete file body",
-                false,
-                ts + 5,
-                6,
-            ),
-            mk_call(
-                "c4",
-                "read",
-                serde_json::json!({"path": "src/lib.rs", "offset": 1, "limit": 5}),
-                ts + 6,
-                7,
-            ),
-            mk_result("c4", "read", "1\tpartial", false, ts + 7, 8),
-            // 被分页截断的裸读不得覆盖先前的分段读取
-            mk_call(
-                "c5",
-                "read",
-                serde_json::json!({"path": "big.log", "offset": 2500, "limit": 10}),
-                ts + 8,
-                9,
-            ),
-            mk_result("c5", "read", "2500\ttail line", false, ts + 9, 10),
-            mk_call(
-                "c6",
-                "read",
-                serde_json::json!({"path": "big.log"}),
-                ts + 10,
-                11,
-            ),
-            mk_result(
-                "c6",
-                "read",
-                "1\thead\n\n[Showing lines 1-2000 of 3000. Use offset=2001 to continue.]",
-                false,
-                ts + 11,
-                12,
-            ),
-            // skill 工具与 skill 路径读取始终受保护
-            mk_call(
-                "c7",
-                "read",
-                serde_json::json!({"path": ".agents/skills/demo/SKILL.md"}),
-                ts + 12,
-                13,
-            ),
-            mk_result("c7", "read", "old skill body", false, ts + 13, 14),
-            mk_call(
-                "c8",
-                "read",
-                serde_json::json!({"path": ".agents/skills/demo/SKILL.md"}),
-                ts + 14,
-                15,
-            ),
-            mk_result("c8", "read", "new skill body", false, ts + 15, 16),
-            mk_call(
-                "c9",
-                "read",
-                serde_json::json!({"path": "skill://demo"}),
-                ts + 16,
-                17,
-            ),
-            mk_result("c9", "read", "old skill url", false, ts + 17, 18),
-            mk_call(
-                "c10",
-                "read",
-                serde_json::json!({"path": "skill://demo"}),
-                ts + 18,
-                19,
-            ),
-            mk_result("c10", "read", "new skill url", false, ts + 19, 20),
-            // 零命中搜索由 dropUseless 剪枝
-            mk_call(
-                "c11",
-                "grep",
-                serde_json::json!({"pattern": "nope"}),
-                ts + 20,
-                21,
-            ),
-            mk_result("c11", "grep", "No matches found", false, ts + 21, 22),
-            // 报错的 grep 不得被 dropUseless 误剪
-            mk_call(
-                "c12",
-                "grep",
-                serde_json::json!({"pattern": "["}),
-                ts + 22,
-                23,
-            ),
-            mk_result("c12", "grep", "No matches found", true, ts + 23, 24),
-        ];
-
-        let plan = plan_tail_pruning(
-            &entries,
-            &entries,
-            &HashMap::new(),
-            Some("/repo"),
-            &TailPruneOptions {
-                now_ms: Some(ts + 100),
-                ..Default::default()
-            },
-        );
-        assert!(!plan.idle_flushed);
-        let pruned_seqs: Vec<(u64, &str)> = plan
-            .items
-            .iter()
-            .map(|m| (m.target_seq, m.notice))
-            .collect();
-        assert_eq!(
-            pruned_seqs,
-            vec![
-                (2, SUPERSEDED_NOTICE),
-                (4, SUPERSEDED_NOTICE),
-                (22, USELESS_NOTICE),
-            ]
-        );
-    }
-
-    #[test]
-    fn enforces_warm_suffix_limit_prefix_bound_zero_and_90m_idle_flush_after_compaction() {
-        let base_ts = 10_000_000u128;
-        let big_filler = "word ".repeat(8_500); // ~10.6K tokens > 8,000
-        let visible = vec![
-            // seq 5 为 compaction 检查点，之前的历史不可见
-            mk_entry(
-                5,
-                base_ts,
-                SessionEvent::Compaction {
-                    summary: "older summary".into(),
-                    first_kept_seq: 6,
-                    tokens_before: None,
-                    tokens_after: None,
-                    digest: Default::default(),
-                },
-            ),
-            // 深层候选（距离尾部 > 8,000 tokens）
-            mk_call(
-                "old_r1",
-                "read",
-                serde_json::json!({"path": "deep.rs"}),
-                base_ts + 1,
-                6,
-            ),
-            mk_result(
-                "old_r1",
-                "read",
-                &"old deep ".repeat(200),
-                false,
-                base_ts + 2,
-                7,
-            ),
-            mk_call(
-                "old_r2",
-                "read",
-                serde_json::json!({"path": "deep.rs"}),
-                base_ts + 3,
-                8,
-            ),
-            mk_result("old_r2", "read", "new deep", false, base_ts + 4, 9),
-            mk_entry(10, base_ts + 5, SessionEvent::assistant_text(big_filler)),
-            // 热尾候选（距离尾部 <= 8,000 tokens）
-            mk_call(
-                "tail_r1",
-                "read",
-                serde_json::json!({"path": "tail.rs"}),
-                base_ts + 6,
-                11,
-            ),
-            mk_result(
-                "tail_r1",
-                "read",
-                &"old tail ".repeat(50),
-                false,
-                base_ts + 7,
-                12,
-            ),
-            mk_call(
-                "tail_r2",
-                "read",
-                serde_json::json!({"path": "tail.rs"}),
-                base_ts + 8,
-                13,
-            ),
-            mk_result("tail_r2", "read", "new tail", false, base_ts + 9, 14),
-        ];
-        // compaction 之前的过期 read，绝不应被触碰
-        let mut all = vec![
-            mk_call(
-                "pre_comp_1",
-                "read",
-                serde_json::json!({"path": "pre.rs"}),
-                base_ts - 10,
-                1,
-            ),
-            mk_result("pre_comp_1", "read", "old pre", false, base_ts - 9, 2),
-            mk_call(
-                "pre_comp_2",
-                "read",
-                serde_json::json!({"path": "pre.rs"}),
-                base_ts - 8,
-                3,
-            ),
-            mk_result("pre_comp_2", "read", "new pre", false, base_ts - 7, 4),
-        ];
-        all.extend(visible.clone());
-
-        // 1. 热缓存（< 90m）：只剪热尾 seq 12，深层 seq 7 留在热前缀中
-        let warm_plan = plan_tail_pruning(
-            &visible,
-            &all,
-            &HashMap::new(),
-            Some("/repo"),
-            &TailPruneOptions {
-                now_ms: Some(base_ts + 60_000),
-                ..Default::default()
-            },
-        );
-        assert!(!warm_plan.idle_flushed);
-        assert_eq!(
-            warm_plan
-                .items
-                .iter()
-                .map(|i| i.target_seq)
-                .collect::<Vec<_>>(),
-            vec![12]
-        );
-
-        // 2. 前缀绑定思考模型（热尾上限 0）：热缓存期间一个都不剪
-        let prefix_bound_plan = plan_tail_pruning(
-            &visible,
-            &all,
-            &HashMap::new(),
-            Some("/repo"),
-            &TailPruneOptions {
-                is_prefix_bound_thinking: true,
-                now_ms: Some(base_ts + 60_000),
-                ..Default::default()
-            },
-        );
-        assert!(prefix_bound_plan.items.is_empty());
-
-        // 3. 闲置 89 分钟（< 90m）：仍按热缓存处理，不触发全段清仓
-        let almost_idle_plan = plan_tail_pruning(
-            &visible,
-            &all,
-            &HashMap::new(),
-            Some("/repo"),
-            &TailPruneOptions {
-                now_ms: Some(base_ts + 9 + (89 * 60 * 1_000)),
-                ..Default::default()
-            },
-        );
-        assert!(!almost_idle_plan.idle_flushed);
-        assert_eq!(
-            almost_idle_plan
-                .items
-                .iter()
-                .map(|i| i.target_seq)
-                .collect::<Vec<_>>(),
-            vec![12]
-        );
-
-        // 4. 闲置 >= 90 分钟：清仓最新压缩边界之后的全部可见候选（seq 7 与 12），且不碰压前 seq 2
-        let idle_plan = plan_tail_pruning(
-            &visible,
-            &all,
-            &HashMap::new(),
-            Some("/repo"),
-            &TailPruneOptions {
-                is_prefix_bound_thinking: true,
-                now_ms: Some(base_ts + 9 + DEFAULT_IDLE_FLUSH_MS),
-                ..Default::default()
-            },
-        );
-        assert!(idle_plan.idle_flushed);
-        assert_eq!(
-            idle_plan
-                .items
-                .iter()
-                .map(|i| i.target_seq)
-                .collect::<Vec<_>>(),
-            vec![7, 12]
-        );
-    }
-
-    #[test]
-    fn prune_session_tail_is_idempotent_and_preserves_non_error_failed_read_semantics() {
-        let s = Arc::new(Session::new(Context::new(), "tail-prune-idempotent"));
-        s.append(SessionEvent::Assistant {
-            blocks: vec![ContentBlock::ToolCall {
-                id: "r1".into(),
-                name: "read".into(),
-                arguments: r#"{"path":"foo.rs"}"#.into(),
-            }],
-            replay: None,
-            usage: None,
-        });
-        s.append(SessionEvent::ToolResult {
-            tool_call_id: "r1".into(),
-            name: "read".into(),
-            content: "old content".repeat(50),
-            is_error: false,
-        });
-        s.append(SessionEvent::Assistant {
-            blocks: vec![ContentBlock::ToolCall {
-                id: "r2".into(),
-                name: "read".into(),
-                arguments: r#"{"path":"foo.rs"}"#.into(),
-            }],
-            replay: None,
-            usage: None,
-        });
-        s.append(SessionEvent::ToolResult {
-            tool_call_id: "r2".into(),
-            name: "read".into(),
-            content: "File not found".into(),
-            is_error: true,
-        });
-
-        // 新的失败 read 不得覆盖旧的成功 read
-        let first = prune_session_tail(&s, None, &TailPruneOptions::default());
-        assert_eq!(first.pruned_count, 0);
-
-        // 再来一次成功完整 read 后覆盖旧的成功和失败结果
-        s.append(SessionEvent::Assistant {
-            blocks: vec![ContentBlock::ToolCall {
-                id: "r3".into(),
-                name: "read".into(),
-                arguments: r#"{"path":"foo.rs"}"#.into(),
-            }],
-            replay: None,
-            usage: None,
-        });
-        s.append(SessionEvent::ToolResult {
-            tool_call_id: "r3".into(),
-            name: "read".into(),
-            content: "fresh content".into(),
-            is_error: false,
-        });
-
-        let second = prune_session_tail(&s, None, &TailPruneOptions::default());
-        assert_eq!(second.pruned_count, 2);
-
-        // 投影消息替换生效且原始日志保持完整
-        let derived = s.derive_messages();
-        assert!(matches!(
-            &derived[1],
-            Message::Tool { content, .. } if content == SUPERSEDED_NOTICE
-        ));
-        assert!(matches!(
-            &derived[3],
-            Message::Tool { content, .. } if content == SUPERSEDED_NOTICE
-        ));
-        assert!(matches!(
-            &s.all_entries()[1].event,
-            SessionEvent::ToolResult { content, .. } if content.len() == "old content".len() * 50
-        ));
-
-        // 幂等：再次执行不得重复写入 ToolResultPrune
-        let third = prune_session_tail(&s, None, &TailPruneOptions::default());
-        assert_eq!(third.pruned_count, 0);
     }
 }

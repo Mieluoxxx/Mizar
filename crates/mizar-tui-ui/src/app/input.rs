@@ -467,16 +467,18 @@ impl AppState {
                 if !self.features.trajectory_view {
                     return AppAction::None;
                 }
-                // 把 Ctrl+T 设为打开全屏轨迹（对齐 dsh-TUI），Ctrl+O 开关思考/详情展开
+                // 把 Ctrl+T 设为打开全屏轨迹（对齐 dsh-TUI），Ctrl+O 仅切换思考过程显示
                 return AppAction::OpenTrajectoryScene(self.trajectory_scene.mode);
             }
             KeyCode::Char('o') if ctrl => {
-                let next = !self.verbose_expanded;
-                self.verbose_expanded = next;
-                self.show_thinking = next;
+                self.show_thinking = !self.show_thinking;
                 self.item_cache.clear();
-                let state = if next { "展开" } else { "收起" };
-                self.set_flash(format!("思考与工具详情已{state}"));
+                let state = if self.show_thinking {
+                    "展开"
+                } else {
+                    "收起"
+                };
+                self.set_flash(format!("思考过程已{state}"));
                 return AppAction::None;
             }
             KeyCode::Char('b') if ctrl => {

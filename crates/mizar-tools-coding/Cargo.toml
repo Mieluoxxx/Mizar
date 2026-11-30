@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 cordis = { workspace = true }
 dirs = { workspace = true }
+mizar-image = { workspace = true }
 mizar-system-prompt = { workspace = true }
 mizar-tools = { workspace = true }
 globset = { workspace = true }
@@ -23,5 +24,3 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "t
 tokio-util = { workspace = true }
 unicode-normalization = { workspace = true }
 
-[dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread"] }

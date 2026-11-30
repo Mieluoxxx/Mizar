@@ -15,6 +15,9 @@ Mizar 的终端界面由纯前端状态机 `mizar-tui-ui` 与跨端宿主层 `mi
 ## 双模视口与分栏诊断
 
 - **Fullscreen（默认）**：占用 Alternate Screen，内置虚拟化 Markdown 渲染、词级 Diff、`TimelineRail`（终端宽度 `>= 60` 列且 `>= 2` 轮对话时自动出现，点击圆点直接跳转对应用户轮次）与右侧 `Ctrl+B` 分栏。
+- **四态工具圆灯与分级展开卡片**：每条工具调用均展示 4 态圆形状态灯——参数接收中显示灰色空心圈 `○`（`Drafting`），执行中就地转为黄色实心圆 `●`（`Running`），成功为绿色 `●`（`Done`），失败或被拦截为红色 `●`（`Error`/`Blocked`）。默认折叠状态下每张工具卡片严格占 **1 行标题**（零正文预览行）；在 `/settings` 中开启「展开工具详情」（`ui.verboseExpanded`）后按工具类型分级展开——`bash` 保留尾部输出、`read`/`grep` 仅预览头部、`edit`/`write` 优先展示彩色 diff 并抑制冗余回执，每张展开卡片以 `╰` 收口。截断或按 `Esc` 取消时未派发草稿自动收为红灯。
+- **底部四象限状态区**：输入框顶边左显示实时运行状态与瞬时吞吐速率、右显示当前模型 `[思考强度]` 与 `ctx` 占比；最底一行左显示工作区路径与 Git 分支/脏标（以及 `[Inline]` / `[原生选区]` / `[回看中]` 条件徽章或瞬时 Flash 通知，不展示审批徽章），右贴边展示全局快捷键提示。
+- **后台搜索工具自动补齐**：TUI 启动时会在后台并发按需安装 `rg` 与 `fd` 至 `~/.mizar/bin`（直连慢速或停滞自动切换 `ghfast.top` 镜像），`grep` 复用同一次安装过程，也可通过 `mizar install-tools` 提前安装。
 - **Inline（`--inline` / `/view inline`）**：保留 7~14 行底部紧凑交互框，空闲时把已完成轮次推入终端原生 scrollback，支持终端自带 `Cmd+F` 搜索与原生划词，且默认关闭鼠标捕捉（`mouse_capture=false`）。
 - **右侧分栏面板（`Ctrl+B` / `/panel`）**：终端宽度 `>= 96` 列时显示，默认 42 列（最小 30 列，可用鼠标拖拽分隔线调宽），包含 `Ctx`（上下文占用与 TTFT / TPS）、`File`、`Tool`、`Stat` 等视图。
 - **鼠标划词放行（`F2` / `/mouse`）**：Fullscreen 下默认启用应用内拖拽复制；按 `F2` 临时暂停鼠标捕捉后，可直接用终端自身组合键（如 macOS `Option+Drag` / iTerm2 划词）复制跨区文本。
@@ -22,7 +25,7 @@ Mizar 的终端界面由纯前端状态机 `mizar-tui-ui` 与跨端宿主层 `mi
 ## 输入增强与本地 Bash（`!` / `!!`）
 
 - **`@` 模糊文件引用**：输入 `@` 触发由 `WorkspaceFileCache`（尊重 `.gitignore`）支撑的实时文件补全；提交后由 `FileMentionsPlugin` 在步前注入 `ContextNotice` 提示上下文。
-- **多行输入与忙碌入队**：`Shift+Enter`、`Alt+Enter` 或 `Ctrl+J` 插入换行；模型仍在生成时可直接提交后续指令进入 `PromptQueue` 排队。
+- **多行输入与队列调度**：`Shift+Enter`、`Alt+Enter` 或 `Ctrl+J` 插入换行；模型仍在生成时可直接提交后续指令进入 `PromptQueue` 排队。草稿空时按 `↑` 打开队列选择器（`Enter` 撤回编辑、`Ctrl+Enter` 立即插队、`Delete`/`Ctrl+X` 丢弃），或直接按 `Alt+↑` 一步撤回队尾消息。
 - **剪贴板粘贴（`Ctrl+V`）**：除文本外支持直接粘贴系统剪贴板图片（经 `mizar-client` 进行格式嗅探与自适应缩放后送入支持图像的多模态模型）。
 - **本地 Bash 前缀**：
   - `! <command>`：在本地执行 shell 命令，**并将输出作为上下文送入下一轮对话**（适合跑完 `cargo test` 让模型接着修）。
@@ -33,22 +36,24 @@ Mizar 的终端界面由纯前端状态机 `mizar-tui-ui` 与跨端宿主层 `mi
 | 按键 | 作用 | 备注 |
 | :--- | :--- | :--- |
 | `Enter` | 提交当前输入（忙碌时加入待发队列） | `/` 开头命令直接触发内置指令或技能 |
-| `Ctrl+Enter` | 立即插队提交（优先打断/插话队列） | — |
-| `Shift+Enter` / `Alt+Enter` / `Ctrl+J` | 插入换行符 | 兼容多种终端模拟器的多行协议 |
+| `Ctrl+Enter` | 立即插队提交（优先打断当前回合并发送） | — |
+| `Shift+Enter` / `Alt+Enter` / `Ctrl+J` | 插入换行符 | 草稿为空且队列非空时，`Alt+Enter` 可作为无 Kitty 协议终端的立即发送队首备用键 |
 | `Tab` | 轮换思考强度 `reasoningEffort` | 按模型支持能力在 `off..max` 间步进 |
-| `Ctrl+C` | 生成中：中断当前轮；空闲时退出/清屏提示 | 按终端与状态机处理取消信号 |
-| `Ctrl+D` | 输入框为空时退出工作台 | 等价于 `/exit` |
+| `Ctrl+C` | 复制选区 / 关弹窗 / 清输入 / 中断 / 双击退出 | 按当前选区、浮层与输入状态优先级响应 |
+| `Ctrl+D` | 输入框为空且空闲时退出工作台 | 等价于 `/exit` |
 | `Ctrl+T` | 打开/关闭全屏三泳道轨迹分析 | 等价于 `/trace` |
-| `Ctrl+O` | 展开/折叠推理过程与完整工具参数 | 等价于 `/thinking` |
+| `Ctrl+O` | 仅展开/折叠模型思考过程 | 等价于 `/thinking`；工具详情在 `/settings` 控制 |
 | `Ctrl+B` | 展开/折叠右侧分栏面板 | 等价于 `/panel`（需终端宽 `>= 96` 列） |
 | `Ctrl+L` | 打开交互式模型与 Provider 选择器 | 等价于 `/model` |
 | `F2` | 切换鼠标捕捉（放行终端原生划词复制） | 等价于 `/mouse` |
 | `F3` | 热切换 Fullscreen / Inline 双模视口 | 等价于 `/view` |
-| `Ctrl+W` / `Ctrl+K` / `Ctrl+U` | 删词 / 删至行尾 / 清空行内输入 | 标准 readline 编辑键 |
-| `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做输入框编辑 | — |
-| `Ctrl+R` / `Ctrl+E` / `Ctrl+G` | 历史搜索 / 跳转或外置编辑器联动 | 受 `VISUAL` / `EDITOR` 环境变量影响 |
-| `Ctrl+V` | 粘贴剪贴板文本或图片 | 图片自动编码为视觉输入块 |
-| `Alt+Up` / `PageUp` / `PageDown` | 回溯历史或按页滚动对话流 | `Esc` 可关闭弹窗或取消当前操作 |
+| `Ctrl+W` / `Ctrl+K` | 向前删词 / 删至行尾 | — |
+| `Ctrl+Z` / `Ctrl+Y` | 词级撤销 / KillRing 粘回（yank） | — |
+| `Ctrl+R` / `Ctrl+E` / `Ctrl+G` | 历史模糊搜索 / 就地展开折叠粘贴块 / 调用 `$EDITOR` 编辑草稿 | 受 `VISUAL` / `EDITOR` 环境变量影响 |
+| `Ctrl+V` | 粘贴剪贴板文本、路径或图片 | 图片自动编码为视觉输入块 |
+| `Alt+←/→` / `Ctrl+←/→` | 按词左右移动光标 | — |
+| `Alt+↑` / `↑`（空草稿） | 一步撤回队尾消息 / 打开待发队列选择器 | 队列内支持 `Enter`、`Ctrl+Enter`、`Delete`/`Ctrl+X` |
+| `PageUp` / `PageDown` / `Ctrl+U` / `Ctrl+Home` / `Ctrl+End` | 按页上下滚动 / 向上翻页 / 跳至对话顶部与底部 | `Esc` 可清除选区、关闭弹窗、中断生成或清空输入 |
 | `?`（空输入框） | 打开快捷键与命令帮助面板 | 等价于 `/help` |
 
 ## 内置斜杠命令全表（24 个）
@@ -64,12 +69,12 @@ Mizar 的终端界面由纯前端状态机 `mizar-tui-ui` 与跨端宿主层 `mi
 | `/model` | — | `[spec]` | 打开模型/Provider 选择器（`Ctrl+L`）或直接切换 |
 | `/effort` | — | `[level]` | 调整推理强度：`off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` |
 | `/compact` | — | `[focus]` | 手动压缩当前会话上下文，可附带重点保留说明 |
-| `/session` | — | 无 | 查看当前会话 ID、SQLite 存储路径、事件构成与压缩边界 |
+| `/session` | — | 无 | 查看当前会话 ID、JSONL 存储路径、生效上下文窗口、事件构成与压缩边界 |
 | `/theme` | — | `[name]` | 切换主题（`auto` / `mist-dark` / `mist-light` / `sakura-dark` / `system` / `ansi16`） |
 | `/trace` | — | 无 | 打开全屏三泳道轨迹分析器（`Ctrl+T`） |
 | `/panel` | — | 无 | 展开/折叠右侧分栏面板（`Ctrl+B`） |
 | `/approval` | — | `[auto\|ask]` | 运行时切换非只读工具审批策略 |
-| `/thinking` | — | 无 | 切换是否展开思考块与详情（`Ctrl+O`） |
+| `/thinking` | — | 无 | 仅切换是否显示推理思考过程（`Ctrl+O`） |
 | `/tools` | — | 无 | 查看当前已注册工具及其 `ToolExposure` 暴露状态 |
 | `/mcp` | — | 无 | 查看 `mcp.json` 中各个 MCP Server 的连接与工具状态 |
 | `/skills` | — | 无 | 打开交互式技能列表与选择器 |
@@ -85,7 +90,7 @@ Mizar 的终端界面由纯前端状态机 `mizar-tui-ui` 与跨端宿主层 `mi
 ## 主题与视觉强调（`pi-emphasis`）
 
 - **内置 6 套主题**：`auto`（根据终端 `COLORFGBG` 与明暗检测自动适配 `mist-dark` / `mist-light`）、`mist-dark`、`mist-light`、`sakura-dark`、`system`、`ansi16`。在无 TTY 或 CI 子进程环境下如需验证 24-bit 色彩，建议设置 `COLORTERM=truecolor`。
-- **`pi-emphasis` 视觉语法**：交互模式默认启用闭环视觉高亮，模型输出中的 `[[Done]]`、`[[Failed]]`、`[[Needs you]]` 等状态标签会被渲染为语义胶囊，而 SQLite 会话存储、剪贴板复制与 `/export` 导出仍保留纯净 Markdown。可通过环境变量按需关闭：
+- **`pi-emphasis` 视觉语法**：交互模式默认启用闭环视觉高亮，模型输出中的 `[[Done]]`、`[[Failed]]`、`[[Needs you]]` 等状态标签会被渲染为语义胶囊，而 JSONL 会话存储、剪贴板复制与 `/export` 导出仍保留纯净 Markdown。可通过环境变量按需关闭：
   - `MIZAR_TUI_EMPHASIS=0`：全局关闭视觉强调渲染
   - `MIZAR_TUI_ROUND_CAPS=0`（或 `PI_EMPHASIS_ROUND_CAPS=0`）：关闭圆角胶囊边界
   - `MIZAR_TUI_PILL_ICONS=0`（或 `PI_EMPHASIS_PILL_ICONS=0`）：隐藏 Nerd Font 图标前缀

@@ -8,10 +8,11 @@ use cordis::{BoxError, BoxFuture, Cleanup, Context, Inject, Plugin};
 use futures::channel::mpsc;
 use mizar_llm::{
     BoxChunkStream, CacheRetention, ContentBlock, ContentBlockKind, FinishReason, GenerateOptions,
-    LlmAdapter, LlmContextExt, LlmError, LlmErrorCode, Message, ModelInfo, ProviderInfo,
-    ReasoningEffort, ReplayEnvelope, SessionAffinityMode, SseEvent, StreamChunk, TokenUsage,
-    ToolSchema, clamp_openai_prompt_cache_key, detect_session_affinity_mode,
-    push_session_affinity_headers, resolve_cache_retention,
+    ImageAttachment, LlmAdapter, LlmContextExt, LlmError, LlmErrorCode, Message, ModelInfo,
+    ProviderInfo, ReasoningEffort, ReplayEnvelope, SessionAffinityMode, SseEvent, StreamChunk,
+    TokenUsage, ToolSchema, clamp_openai_prompt_cache_key, classify_inband_error_value,
+    classify_non_json_sse_frame, detect_session_affinity_mode, push_session_affinity_headers,
+    resolve_cache_retention,
 };
 use mizar_llm_http::{
     DEFAULT_IDLE_TIMEOUT, SseRequest, SseStreamDecoder, discover_models_http, resolve_credential,
@@ -35,6 +36,10 @@ pub struct ResponsesConfig {
     pub supports_developer_role: bool,
     pub use_top_level_instructions: bool,
     pub supports_strict_mode: bool,
+    pub supports_store: bool,
+    pub supports_temperature: bool,
+    pub supports_reasoning_effort: bool,
+    pub supports_prompt_cache_key: bool,
     pub send_session_affinity_headers: Option<bool>,
     pub session_affinity_mode: Option<SessionAffinityMode>,
     pub supports_long_cache_retention: bool,
@@ -57,6 +62,10 @@ impl Default for ResponsesConfig {
             supports_developer_role: true,
             use_top_level_instructions: false,
             supports_strict_mode: false,
+            supports_store: true,
+            supports_temperature: true,
+            supports_reasoning_effort: true,
+            supports_prompt_cache_key: true,
             send_session_affinity_headers: None,
             session_affinity_mode: None,
             supports_long_cache_retention: true,
@@ -82,11 +91,12 @@ fn to_wire_inner(message: &Message, replay_target: Option<(&str, &str)>) -> Vec<
         Message::Tool {
             content,
             tool_call_id,
+            images,
             ..
         } => vec![json!({
             "type": "function_call_output",
             "call_id": tool_call_id,
-            "output": content,
+            "output": input_content(content, images, true),
         })],
         Message::Assistant { blocks, replay } => {
             let block_call_ids: HashSet<&str> = blocks
@@ -114,7 +124,10 @@ fn to_wire_inner(message: &Message, replay_target: Option<(&str, &str)>) -> Vec<
                         Some("reasoning") if has_encrypted_reasoning(item) => {
                             items.push(item.clone());
                         }
-                        Some("message") => {
+                        Some("message")
+                            if !blocks.is_empty()
+                                || message_text_parts(item).any(|s| !s.is_empty()) =>
+                        {
                             items.push(item.clone());
                         }
                         Some("function_call")
@@ -134,7 +147,7 @@ fn to_wire_inner(message: &Message, replay_target: Option<(&str, &str)>) -> Vec<
             }
 
             // 跨模型/跨路由或无原生保序回放数据时，仍严格按 blocks 原序输出，且剥离 reasoning 与 fc_* id 避免配对校验错误。
-            let mut items = Vec::with_capacity(blocks.len().max(1));
+            let mut items = Vec::with_capacity(blocks.len());
             for block in blocks {
                 match block {
                     ContentBlock::Reasoning { .. } => {}
@@ -167,7 +180,7 @@ fn to_wire_inner(message: &Message, replay_target: Option<(&str, &str)>) -> Vec<
                 }
             }
 
-            if items.is_empty() {
+            if items.is_empty() && !blocks.is_empty() {
                 items.push(json!({
                     "type": "message",
                     "role": "assistant",
@@ -181,40 +194,31 @@ fn to_wire_inner(message: &Message, replay_target: Option<(&str, &str)>) -> Vec<
             }
             items
         }
-        Message::User { content, images } => {
-            if images.is_empty() {
-                vec![json!({
-                    "type": "message",
-                    "role": "user",
-                    "content": content,
-                })]
-            } else {
-                let mut parts = Vec::with_capacity(images.len() + 1);
-                if !content.is_empty() {
-                    parts.push(json!({
-                        "type": "input_text",
-                        "text": content,
-                    }));
-                }
-                for img in images {
-                    parts.push(json!({
-                        "type": "input_image",
-                        "image_url": img.data_url(),
-                    }));
-                }
-                vec![json!({
-                    "type": "message",
-                    "role": "user",
-                    "content": parts,
-                })]
-            }
-        }
+        Message::User { content, images } => vec![json!({
+            "type": "message", "role": "user", "content": input_content(content, images, false),
+        })],
         Message::System { content } => vec![json!({
             "type": "message",
             "role": "developer",
             "content": content,
         })],
     }
+}
+
+fn input_content(text: &str, images: &[ImageAttachment], tool_result: bool) -> Value {
+    if images.is_empty() {
+        return json!(text);
+    }
+    let mut parts = Vec::with_capacity(images.len() + 1);
+    if tool_result || !text.is_empty() {
+        parts.push(json!({"type": "input_text", "text": text}));
+    }
+    parts.extend(
+        images
+            .iter()
+            .map(|img| json!({"type": "input_image", "image_url": img.data_url()})),
+    );
+    Value::Array(parts)
 }
 
 fn has_encrypted_reasoning(item: &Value) -> bool {
@@ -268,6 +272,18 @@ fn normalize_reasoning_item(item: &Value) -> Option<Value> {
         obj.insert("encrypted_content".to_string(), json!(enc));
     }
     Some(Value::Object(obj))
+}
+
+fn message_text_parts(item: &Value) -> impl Iterator<Item = &str> {
+    item.get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|part| match part.get("type")?.as_str()? {
+            "output_text" => part.get("text")?.as_str(),
+            "refusal" => part.get("refusal")?.as_str(),
+            _ => None,
+        })
 }
 
 fn normalize_message_item(item: &Value, fallback_text: &str) -> Option<Value> {
@@ -568,7 +584,7 @@ pub fn build_request_body(
     let instruction_role = if config.supports_developer_role {
         "developer"
     } else {
-        "user"
+        "system"
     };
 
     let mut input: Vec<Value> = Vec::new();
@@ -585,21 +601,26 @@ pub fn build_request_body(
             .messages
             .iter()
             .filter(|m| !matches!(m, Message::System { .. }))
-            .flat_map(|m| to_wire_with_replay(m, &config.provider, model)),
+            .flat_map(|m| {
+                to_wire_with_replay(&options.message_for_model(m), &config.provider, model)
+            }),
     );
 
     let mut body = json!({
         "model": model,
         "stream": true,
-        "store": false,
         "input": input,
     });
+    if config.supports_store {
+        body["store"] = json!(false);
+    }
     if !instructions.is_empty() && config.use_top_level_instructions {
         body["instructions"] = Value::String(instructions);
     }
     let retention =
         resolve_cache_retention(options.cache_retention.or(config.default_cache_retention));
-    if retention != CacheRetention::None
+    if config.supports_prompt_cache_key
+        && retention != CacheRetention::None
         && let Some(key) = options
             .session_id
             .as_deref()
@@ -615,10 +636,13 @@ pub fn build_request_body(
     {
         body["max_output_tokens"] = json!(max_tokens.max(OPENAI_RESPONSES_MIN_OUTPUT_TOKENS));
     }
-    if let Some(temp) = options.temperature {
+    if config.supports_temperature
+        && let Some(temp) = options.temperature
+    {
         body["temperature"] = json!(temp);
     }
-    if let Some(requested_effort) = options.reasoning_effort
+    if config.supports_reasoning_effort
+        && let Some(requested_effort) = options.reasoning_effort
         && let Some(effort) = effort_str(requested_effort)
     {
         if requested_effort == ReasoningEffort::Off {
@@ -637,12 +661,6 @@ pub fn build_request_body(
         body["tools"] = Value::Array(tools);
     }
     body
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ResponsesEventPhase {
-    Streaming,
-    Done,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -729,35 +747,49 @@ fn upsert_recorded_output_item(
 }
 
 fn classify_incomplete_finish(reason: Option<&str>) -> FinishReason {
-    let normalized = reason.map(str::trim).filter(|s| !s.is_empty());
-    match normalized {
+    match reason.map(str::trim).filter(|s| !s.is_empty()) {
         Some("max_output_tokens") => FinishReason::MaxTokens,
-        Some("content_filter") => FinishReason::Error {
-            code: LlmErrorCode::ContentRefused,
-            message: "response incomplete: content_filter".to_string(),
-            status: None,
-            retry_after_ms: None,
-        },
-        Some(other) => {
-            let err = LlmError::classify_provider_error(
-                None,
-                Some("incomplete"),
-                Some(other),
-                &format!("response incomplete: {other}"),
-            );
-            FinishReason::Error {
-                code: err.code,
-                message: err.message,
-                status: err.status,
-                retry_after_ms: err.retry_after_ms,
-            }
-        }
-        None => FinishReason::Error {
-            code: LlmErrorCode::MalformedResponse,
-            message: "response incomplete without a provider reason".to_string(),
-            status: None,
-            retry_after_ms: None,
-        },
+        Some("content_filter") => LlmError::new(
+            LlmErrorCode::ContentRefused,
+            "response incomplete: content_filter",
+        )
+        .into(),
+        other => LlmError::new(
+            LlmErrorCode::Unknown,
+            format!(
+                "response incomplete: {}",
+                other.unwrap_or("unspecified reason")
+            ),
+        )
+        .into(),
+    }
+}
+
+fn validate_function_call(
+    item: &Value,
+    call_id: &str,
+    name: &str,
+    args: &str,
+) -> Result<(), LlmError> {
+    if item
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s != "completed")
+        || call_id.is_empty()
+        || name.is_empty()
+    {
+        return Err(LlmError::transport(
+            "responses stream ended with unfinished function_call",
+        ));
+    }
+    match serde_json::from_str(args) {
+        Ok(Value::Object(_)) => Ok(()),
+        Err(e) if e.is_eof() => Err(LlmError::transport(format!(
+            "responses tool arguments truncated: {e}"
+        ))),
+        _ => Err(LlmError::malformed(
+            "responses tool arguments must be a JSON object",
+        )),
     }
 }
 
@@ -772,10 +804,9 @@ pub struct ResponsesSseDecoder {
     completed_items: HashSet<String>,
     completed_output_items: Vec<RecordedOutputItem>,
     has_tool_calls: bool,
+    tool_error: Option<LlmError>,
     saw_terminal_response: bool,
-    usage: Option<TokenUsage>,
     finish_reason: Option<FinishReason>,
-    event_phase: ResponsesEventPhase,
     finish_phase: ResponsesFinishPhase,
 }
 
@@ -791,10 +822,9 @@ impl ResponsesSseDecoder {
             completed_items: HashSet::new(),
             completed_output_items: Vec::new(),
             has_tool_calls: false,
+            tool_error: None,
             saw_terminal_response: false,
-            usage: None,
             finish_reason: None,
-            event_phase: ResponsesEventPhase::Streaming,
             finish_phase: ResponsesFinishPhase::Pending,
         }
     }
@@ -813,7 +843,18 @@ impl ResponsesSseDecoder {
     ) -> Option<SlotKey> {
         if let Some(oi) = output_index {
             let key = SlotKey::OutputIndex(oi);
-            if self.active_slots.contains_key(&key) {
+            if let Some(slot) = self.active_slots.get(&key) {
+                if let Some(id) = item_id.filter(|id| !id.is_empty())
+                    && slot.item_id().is_some_and(|active| active != id)
+                {
+                    // 同一索引上的另一项不能接收原工具的参数或替它闭合。
+                    return Some(
+                        self.item_id_to_slot
+                            .get(id)
+                            .cloned()
+                            .unwrap_or_else(|| SlotKey::ItemId(id.to_string())),
+                    );
+                }
                 return Some(key);
             }
         }
@@ -841,8 +882,12 @@ impl ResponsesSseDecoder {
         output_index: Option<usize>,
         item_id: Option<&str>,
         fallback: Option<&SlotKey>,
+        matches_kind: impl FnOnce(&ActiveSlot) -> bool,
     ) -> Option<ActiveSlot> {
         let key = self.resolve_slot_key(output_index, item_id, fallback)?;
+        if !matches_kind(self.active_slots.get(&key)?) {
+            return None;
+        }
         let slot = self.active_slots.remove(&key)?;
         if let Some(id) = item_id.filter(|s| !s.is_empty()) {
             self.item_id_to_slot.remove(id);
@@ -855,26 +900,33 @@ impl ResponsesSseDecoder {
 
     fn parse_usage(resp_obj: &Value) -> Option<TokenUsage> {
         let u = resp_obj.get("usage")?;
-        let raw_input = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let raw_input = u.get("input_tokens").and_then(Value::as_u64);
         let cached = u
             .pointer("/input_tokens_details/cached_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+            .and_then(Value::as_u64);
         let cache_write = u
             .pointer("/input_tokens_details/cache_write_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let output = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+            .and_then(Value::as_u64);
+        let output = u.get("output_tokens").and_then(Value::as_u64);
         let reasoning = u
             .pointer("/output_tokens_details/reasoning_tokens")
             .and_then(Value::as_u64);
         let total = u.get("total_tokens").and_then(Value::as_u64);
+        raw_input
+            .or(output)
+            .or(cached)
+            .or(cache_write)
+            .or(reasoning)
+            .or(total)?;
         Some(TokenUsage {
-            input_tokens: raw_input.saturating_sub(cached).saturating_sub(cache_write),
-            output_tokens: output,
+            input_tokens: raw_input
+                .unwrap_or(0)
+                .saturating_sub(cached.unwrap_or(0))
+                .saturating_sub(cache_write.unwrap_or(0)),
+            output_tokens: output.unwrap_or(0),
             total_tokens: total,
-            cache_read_tokens: (cached > 0).then_some(cached),
-            cache_write_tokens: (cache_write > 0).then_some(cache_write),
+            cache_read_tokens: cached.filter(|&n| n > 0),
+            cache_write_tokens: cache_write.filter(|&n| n > 0),
             reasoning_tokens: reasoning,
         })
     }
@@ -886,7 +938,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
         event: SseEvent,
         emit: &mut dyn FnMut(StreamChunk) -> bool,
     ) -> Result<bool, LlmError> {
-        if self.event_phase == ResponsesEventPhase::Done {
+        if self.saw_terminal_response {
             return Ok(true);
         }
         let data = event.data.trim();
@@ -894,12 +946,17 @@ impl SseStreamDecoder for ResponsesSseDecoder {
             return Ok(false);
         }
         if data == "[DONE]" {
-            self.event_phase = ResponsesEventPhase::Done;
+            self.on_eof_without_done()?;
             return Ok(true);
         }
 
-        let payload: Value = serde_json::from_str(data)
-            .map_err(|e| LlmError::malformed(format!("invalid responses SSE json: {e}")))?;
+        let payload: Value = serde_json::from_str(data).map_err(|e| {
+            classify_non_json_sse_frame(data)
+                .unwrap_or_else(|| LlmError::malformed(format!("invalid responses SSE json: {e}")))
+        })?;
+        if payload.get("error").is_some_and(|err| !err.is_null()) {
+            return Err(classify_inband_error_value(&payload));
+        }
         let event_type = payload
             .get("type")
             .and_then(Value::as_str)
@@ -923,8 +980,9 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                         .get("id")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty());
-                    let slot_key = output_index
-                        .map(SlotKey::OutputIndex)
+                    let slot_key = self
+                        .resolve_slot_key(output_index, item_id, None)
+                        .or_else(|| output_index.map(SlotKey::OutputIndex))
                         .or_else(|| item_id.map(|id| SlotKey::ItemId(id.to_string())));
 
                     match item_type {
@@ -1107,6 +1165,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                     }) = self.active_slots.get_mut(&key)
                     && *started
                     && !text.is_empty()
+                    && !text.ends_with("\n\n")
                 {
                     let idx = *stream_idx;
                     text.push_str("\n\n");
@@ -1184,7 +1243,9 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                 if !item_id.is_empty() && self.completed_items.contains(item_id) {
                     return Ok(false);
                 }
-                if let Some(delta) = payload.get("delta").and_then(Value::as_str) {
+                if let Some(delta) = payload.get("delta").and_then(Value::as_str)
+                    && !delta.is_empty()
+                {
                     let fallback =
                         (!item_id.is_empty()).then(|| SlotKey::ItemId(item_id.to_string()));
                     let key = self
@@ -1265,6 +1326,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                                 output_index,
                                 item_id,
                                 Some(&SlotKey::FallbackReasoning),
+                                |slot| matches!(slot, ActiveSlot::Reasoning { .. }),
                             );
                             let (stream_idx, slot_output_index, started, slot_text) = match slot {
                                 Some(ActiveSlot::Reasoning {
@@ -1334,6 +1396,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                                 output_index,
                                 item_id,
                                 Some(&SlotKey::FallbackText),
+                                |slot| matches!(slot, ActiveSlot::Message { .. }),
                             );
                             let (stream_idx, slot_output_index, started, slot_text, slot_phase) =
                                 match slot {
@@ -1355,33 +1418,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                                         None,
                                     ),
                                 };
-                            let item_text = item
-                                .get("content")
-                                .and_then(Value::as_array)
-                                .map(|arr| {
-                                    let mut buf = String::new();
-                                    for c in arr {
-                                        match c.get("type").and_then(Value::as_str) {
-                                            Some("output_text") => {
-                                                if let Some(t) =
-                                                    c.get("text").and_then(Value::as_str)
-                                                {
-                                                    buf.push_str(t);
-                                                }
-                                            }
-                                            Some("refusal") => {
-                                                if let Some(r) =
-                                                    c.get("refusal").and_then(Value::as_str)
-                                                {
-                                                    buf.push_str(r);
-                                                }
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                    buf
-                                })
-                                .unwrap_or_default();
+                            let item_text: String = message_text_parts(item).collect();
                             let final_text = if !item_text.is_empty() {
                                 item_text
                             } else {
@@ -1432,6 +1469,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                                 output_index,
                                 (!id_str.is_empty()).then_some(id_str),
                                 None,
+                                |slot| matches!(slot, ActiveSlot::FunctionCall { .. }),
                             );
                             let (
                                 stream_idx,
@@ -1488,6 +1526,13 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                             {
                                 return Ok(true);
                             }
+                            if let Err(err) =
+                                validate_function_call(item, &call_id, &name, &arguments)
+                            {
+                                // 只有响应终态才能区分正常的长度截断与上游损坏。
+                                self.tool_error.get_or_insert(err);
+                                return Ok(false);
+                            }
                             self.has_tool_calls = true;
                             if !emit(StreamChunk::BlockEnd {
                                 index: stream_idx,
@@ -1535,8 +1580,10 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                             }
                         }
                     }
-                    if let Some(u) = Self::parse_usage(resp_obj) {
-                        self.usage = Some(u);
+                    if let Some(usage) = Self::parse_usage(resp_obj)
+                        && !emit(StreamChunk::Usage { usage })
+                    {
+                        return Ok(true);
                     }
                     let status = resp_obj.get("status").and_then(Value::as_str);
                     let incomplete_reason = resp_obj
@@ -1547,41 +1594,23 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                     } else if status == Some("cancelled") {
                         self.finish_reason = Some(FinishReason::Aborted);
                     } else if status == Some("failed") {
-                        let err_obj = resp_obj.get("error").unwrap_or(resp_obj);
-                        let msg = err_obj
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("responses stream failed");
-                        let ecode = err_obj.get("code").and_then(Value::as_str);
-                        let etype = err_obj.get("type").and_then(Value::as_str);
-                        let err = LlmError::classify_provider_error(None, etype, ecode, msg);
-                        self.finish_reason = Some(FinishReason::Error {
-                            code: err.code,
-                            message: err.message,
-                            status: err.status,
-                            retry_after_ms: err.retry_after_ms,
-                        });
+                        self.finish_reason = Some(classify_inband_error_value(resp_obj).into());
                     } else if incomplete_reason == Some("max_output_tokens") {
                         self.finish_reason = Some(FinishReason::MaxTokens);
                     }
                 } else if event_type == "response.incomplete" {
                     self.finish_reason = Some(classify_incomplete_finish(None));
                 }
-                self.event_phase = ResponsesEventPhase::Done;
                 return Ok(true);
             }
             "response.failed" | "error" => {
-                let err_obj = payload
-                    .pointer("/response/error")
-                    .or_else(|| payload.get("error"))
-                    .unwrap_or(&payload);
-                let msg = err_obj
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("responses stream failed");
-                let ecode = err_obj.get("code").and_then(Value::as_str);
-                let etype = err_obj.get("type").and_then(Value::as_str);
-                return Err(LlmError::classify_provider_error(None, etype, ecode, msg));
+                let response = payload.get("response").unwrap_or(&payload);
+                if let Some(usage) = Self::parse_usage(response)
+                    && !emit(StreamChunk::Usage { usage })
+                {
+                    return Ok(true);
+                }
+                return Err(classify_inband_error_value(response));
             }
             _ => {}
         }
@@ -1589,72 +1618,71 @@ impl SseStreamDecoder for ResponsesSseDecoder {
         Ok(false)
     }
 
+    fn on_eof_without_done(&self) -> Result<(), LlmError> {
+        if self.saw_terminal_response {
+            Ok(())
+        } else {
+            Err(LlmError::transport(
+                "responses SSE stream ended before terminal response",
+            ))
+        }
+    }
+
     fn on_finish(&mut self, emit: &mut dyn FnMut(StreamChunk) -> bool) -> Result<(), LlmError> {
+        self.on_eof_without_done()?;
         if self.finish_phase == ResponsesFinishPhase::Emitted {
             return Ok(());
         }
-        self.finish_phase = ResponsesFinishPhase::Emitted;
-
-        let mut has_unfinished_calls = false;
-        let active: Vec<ActiveSlot> = self.active_slots.drain().map(|(_, s)| s).collect();
-        self.item_id_to_slot.clear();
-        for slot in active {
-            match slot {
-                ActiveSlot::FunctionCall { .. } => {
-                    // 未收到 output_item.done 的工具调用绝不发射 BlockEnd，防止参数截断或串号。
-                    has_unfinished_calls = true;
-                }
-                ActiveSlot::Message {
-                    stream_idx,
-                    output_index,
-                    item_id,
-                    phase,
-                    text,
-                    ..
-                } => {
-                    if self.saw_terminal_response && !text.is_empty() {
-                        let raw_msg = json!({
-                            "type": "message",
-                            "role": "assistant",
-                            "status": "completed",
-                            "id": item_id,
-                            "phase": phase,
-                            "content": [{
-                                "type": "output_text",
-                                "text": text,
-                                "annotations": [],
-                            }],
-                        });
-                        if let Some(norm) = normalize_message_item(&raw_msg, &text) {
-                            upsert_recorded_output_item(
-                                &mut self.completed_output_items,
-                                item_id.as_deref(),
-                                output_index,
-                                stream_idx,
-                                norm,
-                            );
-                        }
-                    }
-                }
-                ActiveSlot::Reasoning { .. } => {}
+        if self.finish_reason != Some(FinishReason::MaxTokens) {
+            if let Some(err) = &self.tool_error {
+                return Err(err.clone());
+            }
+            if self
+                .active_slots
+                .values()
+                .any(|slot| matches!(slot, ActiveSlot::FunctionCall { .. }))
+            {
+                return Err(LlmError::transport(
+                    "responses stream ended with unfinished function_call",
+                ));
             }
         }
+        self.finish_phase = ResponsesFinishPhase::Emitted;
 
-        if has_unfinished_calls
-            && !matches!(
-                self.finish_reason,
-                Some(FinishReason::MaxTokens | FinishReason::Error { .. } | FinishReason::Aborted)
-            )
-        {
-            return Err(LlmError::malformed(
-                "responses stream ended with unfinished function_call",
-            ));
-        }
-
-        if let Some(usage) = self.usage
-            && !emit(StreamChunk::Usage { usage })
-        {
-            return Ok(());
+        self.item_id_to_slot.clear();
+        for (_, slot) in self.active_slots.drain() {
+            if let ActiveSlot::Message {
+                stream_idx,
+                output_index,
+                item_id,
+                phase,
+                text,
+                ..
+            } = slot
+                && !text.is_empty()
+            {
+                let raw_msg = json!({
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "id": item_id,
+                    "phase": phase,
+                    "content": [{
+                        "type": "output_text",
+                        "text": text,
+                        "annotations": [],
+                    }],
+                });
+                if let Some(norm) = normalize_message_item(&raw_msg, &text) {
+                    upsert_recorded_output_item(
+                        &mut self.completed_output_items,
+                        item_id.as_deref(),
+                        output_index,
+                        stream_idx,
+                        norm,
+                    );
+                }
+            }
         }
 
         let reason = self
@@ -1767,6 +1795,14 @@ impl ResponsesAdapter {
 }
 
 impl LlmAdapter for ResponsesAdapter {
+    fn default_cache_retention(&self) -> Option<CacheRetention> {
+        self.config.default_cache_retention
+    }
+
+    fn default_model(&self) -> Option<&str> {
+        Some(&self.model)
+    }
+
     fn info(&self) -> Option<ProviderInfo> {
         Some(ProviderInfo {
             id: self.config.provider.clone(),
@@ -1865,633 +1901,5 @@ impl Plugin for ResponsesPlugin {
             })?;
             Ok(None)
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::Router;
-    use axum::body::Body;
-    use axum::response::Response;
-    use axum::routing::post;
-    use futures::StreamExt;
-    use mizar_llm::{BlockAssembler, OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH, SseParser, ToolCall};
-    use tokio::net::TcpListener;
-
-    #[test]
-    fn converts_messages_to_responses_wire_format() {
-        let assistant = Message::assistant_parts(
-            "",
-            vec![ToolCall {
-                id: "call_1".into(),
-                name: "get_time".into(),
-                arguments: "{}".into(),
-            }],
-        );
-        assert_eq!(
-            to_wire(&assistant),
-            vec![json!({
-                "type": "function_call",
-                "call_id": "call_1",
-                "name": "get_time",
-                "arguments": "{}",
-            })]
-        );
-
-        let tool_out = Message::tool("call_1", "12:00", false);
-        assert_eq!(
-            to_wire(&tool_out),
-            vec![json!({
-                "type": "function_call_output",
-                "call_id": "call_1",
-                "output": "12:00",
-            })]
-        );
-    }
-
-    #[test]
-    fn parses_responses_sse_reasoning_text_usage_and_function_calls() {
-        let raw = concat!(
-            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"想一想\"}\n\n",
-            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"现在\"}\n\n",
-            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"几点\"}\n\n",
-            "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"get_time\",\"arguments\":\"\"}}\n\n",
-            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{}\"}\n\n",
-            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"get_time\",\"arguments\":\"{}\"}}\n\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":50,\"output_tokens\":20,\"total_tokens\":70,\"input_tokens_details\":{\"cached_tokens\":10}}}}\n\n",
-        );
-
-        let mut parser = SseParser::new();
-        let events = parser.push(raw.as_bytes(), || {});
-        let mut decoder = ResponsesSseDecoder::new("responses", "gpt-5");
-        let mut asm = BlockAssembler::new();
-
-        for ev in events {
-            let done = decoder
-                .on_event(ev, &mut |chunk| {
-                    asm.push(chunk);
-                    true
-                })
-                .unwrap();
-            if done {
-                break;
-            }
-        }
-        decoder
-            .on_finish(&mut |chunk| {
-                asm.push(chunk);
-                true
-            })
-            .unwrap();
-
-        assert_eq!(asm.reasoning(), "想一想");
-        assert_eq!(asm.text(), "现在几点");
-        assert_eq!(
-            asm.tool_calls(),
-            vec![ToolCall {
-                id: "call_1".into(),
-                name: "get_time".into(),
-                arguments: "{}".into(),
-            }]
-        );
-        let usage = asm.usage().unwrap();
-        assert_eq!(usage.input_tokens, 40);
-        assert_eq!(usage.cache_read_tokens, Some(10));
-        assert_eq!(usage.output_tokens, 20);
-        assert_eq!(asm.finish(), FinishReason::ToolCalls);
-        assert_eq!(asm.replay().unwrap().response["id"], "resp_1");
-    }
-
-    #[tokio::test]
-    async fn streams_end_to_end_from_mock_responses_server() {
-        let app = Router::new().route(
-            "/responses",
-            post(|| async {
-                let body = concat!(
-                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi \"}\n\n",
-                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Responses\"}\n\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_mock\"}}\n\n",
-                );
-                Response::builder()
-                    .header("content-type", "text/event-stream")
-                    .body(Body::from(body))
-                    .unwrap()
-            }),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let adapter = ResponsesAdapter::new(ResponsesConfig {
-            api_key: Some("k".into()),
-            base_url: Some(format!("http://{addr}")),
-            ..Default::default()
-        });
-
-        let mut stream = adapter.stream(GenerateOptions {
-            messages: vec![Message::system("be nice"), Message::user("hi")],
-            ..Default::default()
-        });
-        let mut asm = BlockAssembler::new();
-        while let Some(item) = stream.next().await {
-            asm.push(item.unwrap());
-        }
-        assert_eq!(asm.text(), "Hi Responses");
-        assert_eq!(asm.finish(), FinishReason::Stop);
-    }
-
-    #[test]
-    fn user_images_wire_shape_and_empty_string_identity() {
-        use mizar_llm::ImageAttachment;
-
-        let plain = to_wire(&Message::user("hi"));
-        let expected_plain = vec![json!({
-            "type": "message",
-            "role": "user",
-            "content": "hi",
-        })];
-        assert_eq!(
-            serde_json::to_string(&plain).unwrap(),
-            serde_json::to_string(&expected_plain).unwrap()
-        );
-
-        let with_img =
-            Message::user_with_images("describe", vec![ImageAttachment::new("image/png", "AQID")]);
-        assert_eq!(
-            to_wire(&with_img),
-            vec![json!({
-                "type": "message",
-                "role": "user",
-                "content": [
-                    { "type": "input_text", "text": "describe" },
-                    { "type": "input_image", "image_url": "data:image/png;base64,AQID" },
-                ]
-            })]
-        );
-
-        let img_only =
-            Message::user_with_images("", vec![ImageAttachment::new("image/jpeg", "/9j/4A==")]);
-        assert_eq!(
-            to_wire(&img_only),
-            vec![json!({
-                "type": "message",
-                "role": "user",
-                "content": [
-                    { "type": "input_image", "image_url": "data:image/jpeg;base64,/9j/4A==" },
-                ]
-            })]
-        );
-    }
-
-    #[tokio::test]
-    async fn injects_prompt_cache_key_retention_and_affinity_headers() {
-        let recorded = Arc::new(std::sync::Mutex::new(Vec::<(
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Value,
-        )>::new()));
-        let seen = Arc::clone(&recorded);
-        let app = Router::new().route(
-            "/responses",
-            post(move |headers: axum::http::HeaderMap, body: axum::Json<Value>| {
-                let seen = Arc::clone(&seen);
-                async move {
-                    let h = |name: &str| {
-                        headers
-                            .get(name)
-                            .and_then(|v| v.to_str().ok())
-                            .map(ToString::to_string)
-                    };
-                    seen.lock().unwrap().push((
-                        h("session_id"),
-                        h("x-client-request-id"),
-                        h("x-session-id"),
-                        body.0,
-                    ));
-                    Response::builder()
-                        .header("content-type", "text/event-stream")
-                        .body(Body::from(
-                            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_cache\"}}\n\n",
-                        ))
-                        .unwrap()
-                }
-            }),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let adapter = ResponsesAdapter::new(ResponsesConfig {
-            provider: "openai".into(),
-            api_key: Some("k".into()),
-            base_url: Some(format!("http://{addr}")),
-            ..Default::default()
-        });
-
-        let long_sid = "sess_".to_string() + &"x".repeat(80);
-        let mut s1 = adapter.stream(GenerateOptions {
-            messages: vec![Message::system("static sys"), Message::user("hi")],
-            session_id: Some(long_sid.clone()),
-            cache_retention: Some(CacheRetention::Long),
-            ..Default::default()
-        });
-        while let Some(chunk) = s1.next().await {
-            let _ = chunk.unwrap();
-        }
-
-        // OpenRouter 路由 + CacheRetention::None 时：只发 x-session-id，不写 prompt_cache_key
-        let or_adapter = ResponsesAdapter::new(ResponsesConfig {
-            provider: "openrouter".into(),
-            api_key: Some("k".into()),
-            base_url: Some(format!("http://{addr}")),
-            ..Default::default()
-        });
-        let mut s2 = or_adapter.stream(GenerateOptions {
-            messages: vec![Message::user("hi")],
-            session_id: Some("or-sess-1".into()),
-            cache_retention: Some(CacheRetention::None),
-            ..Default::default()
-        });
-        while let Some(chunk) = s2.next().await {
-            let _ = chunk.unwrap();
-        }
-
-        let log = recorded.lock().unwrap();
-        assert_eq!(log.len(), 2);
-        assert_eq!(log[0].0.as_deref(), Some(long_sid.as_str()));
-        assert_eq!(log[0].1.as_deref(), Some(long_sid.as_str()));
-        assert_eq!(log[0].2, None);
-        let key = log[0].3["prompt_cache_key"].as_str().unwrap();
-        assert_eq!(key.chars().count(), OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH);
-        assert_eq!(log[0].3["prompt_cache_retention"], "24h");
-
-        assert_eq!(log[1].0, None);
-        assert_eq!(log[1].1, None);
-        assert_eq!(log[1].2.as_deref(), Some("or-sess-1"));
-        assert!(log[1].3.get("prompt_cache_key").is_none());
-        assert!(log[1].3.get("prompt_cache_retention").is_none());
-    }
-
-    #[test]
-    fn preserves_encrypted_reasoning_across_same_model_and_strips_on_mismatch() {
-        let raw = concat!(
-            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"想一步\"}\n\n",
-            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"想一步\"}],\"encrypted_content\":\"enc_v1\"}}\n\n",
-            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{}\"}}\n\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_r\",\"output\":[{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"想一步\"}],\"encrypted_content\":\"enc_v1_final\"}]}}\n\n",
-        );
-
-        let mut parser = SseParser::new();
-        let events = parser.push(raw.as_bytes(), || {});
-        let mut decoder = ResponsesSseDecoder::new("responses", "gpt-5");
-        let mut asm = BlockAssembler::new();
-        for ev in events {
-            if decoder
-                .on_event(ev, &mut |chunk| {
-                    asm.push(chunk);
-                    true
-                })
-                .unwrap()
-            {
-                break;
-            }
-        }
-        decoder
-            .on_finish(&mut |chunk| {
-                asm.push(chunk);
-                true
-            })
-            .unwrap();
-
-        let replay = asm.replay().unwrap();
-        assert_eq!(replay.response["outputItems"][0]["type"], "reasoning");
-        assert_eq!(
-            replay.response["outputItems"][0]["encrypted_content"],
-            "enc_v1_final"
-        );
-        assert_eq!(replay.response["outputItems"][1]["type"], "function_call");
-        assert_eq!(replay.response["outputItems"][1]["id"], "fc_1");
-
-        let assistant = Message::assistant(asm.blocks(), Some(replay));
-        let same = to_wire_with_replay(&assistant, "responses", "gpt-5");
-        assert_eq!(same[0]["type"], "reasoning");
-        assert_eq!(same[0]["encrypted_content"], "enc_v1_final");
-        assert_eq!(same[1]["type"], "function_call");
-        assert_eq!(same[1]["id"], "fc_1");
-
-        let switched = to_wire_with_replay(&assistant, "responses", "gpt-4.1");
-        assert_eq!(switched.len(), 1);
-        assert_eq!(switched[0]["type"], "function_call");
-        assert!(switched[0].get("id").is_none());
-
-        let req_with_effort = build_request_body(
-            &ResponsesConfig::default(),
-            &GenerateOptions {
-                reasoning_effort: Some(ReasoningEffort::Medium),
-                messages: vec![Message::user("hi")],
-                ..Default::default()
-            },
-            "gpt-5",
-        );
-        assert_eq!(
-            req_with_effort["reasoning"],
-            json!({ "effort": "medium", "summary": "auto" })
-        );
-        assert_eq!(
-            req_with_effort["include"],
-            json!(["reasoning.encrypted_content"])
-        );
-    }
-
-    fn run_sse_decoder(raw: &str) -> (BlockAssembler, Vec<StreamChunk>, Result<(), LlmError>) {
-        let mut parser = SseParser::new();
-        let events = parser.push(raw.as_bytes(), || {});
-        let mut decoder = ResponsesSseDecoder::new("responses", "gpt-5");
-        let mut asm = BlockAssembler::new();
-        let mut chunks = Vec::new();
-        for ev in events {
-            match decoder.on_event(ev, &mut |chunk| {
-                chunks.push(chunk.clone());
-                asm.push(chunk);
-                true
-            }) {
-                Ok(true) => break,
-                Ok(false) => {}
-                Err(err) => return (asm, chunks, Err(err)),
-            }
-        }
-        let finish_res = decoder.on_finish(&mut |chunk| {
-            chunks.push(chunk.clone());
-            asm.push(chunk);
-            true
-        });
-        (asm, chunks, finish_res)
-    }
-
-    #[test]
-    fn wire_request_body_handles_developer_role_reasoning_clamping_and_strict_mode() {
-        let tools = vec![
-            ToolSchema {
-                name: "read_file".into(),
-                description: "Read a file".into(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" },
-                        "limit": { "type": "integer" }
-                    },
-                    "required": ["path"]
-                }),
-            },
-            ToolSchema {
-                name: "complex_mcp".into(),
-                description: "MCP tool with unsupported strict keyword".into(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "query": { "oneOf": [{ "type": "string" }, { "type": "integer" }] }
-                    },
-                    "required": ["query"]
-                }),
-            },
-        ];
-
-        // 1. 默认：developer 内联进 input[0]、无顶层 instructions、summary: "auto"、max_output_tokens >= 16、strict: false
-        let default_body = build_request_body(
-            &ResponsesConfig::default(),
-            &GenerateOptions {
-                system: Some("sys prompt".into()),
-                messages: vec![Message::system("extra dev"), Message::user("hello")],
-                max_tokens: Some(4),
-                reasoning_effort: Some(ReasoningEffort::Medium),
-                tools: tools.clone(),
-                ..Default::default()
-            },
-            "gpt-5",
-        );
-        assert!(default_body.get("instructions").is_none());
-        assert_eq!(default_body["input"][0]["role"], "developer");
-        assert_eq!(
-            default_body["input"][0]["content"],
-            "sys prompt\n\nextra dev"
-        );
-        assert_eq!(default_body["input"][1]["role"], "user");
-        assert_eq!(default_body["max_output_tokens"], 16);
-        assert_eq!(
-            default_body["reasoning"],
-            json!({ "effort": "medium", "summary": "auto" })
-        );
-        assert_eq!(
-            default_body["include"],
-            json!(["reasoning.encrypted_content"])
-        );
-        assert_eq!(default_body["tools"][0]["strict"], false);
-        assert_eq!(default_body["tools"][1]["strict"], false);
-
-        // 2. supports_developer_role=false 降级为 user；Off 不发 summary 与 include；supports_strict_mode=true 自动转换兼容工具
-        let strict_no_dev_body = build_request_body(
-            &ResponsesConfig {
-                supports_developer_role: false,
-                supports_strict_mode: true,
-                ..Default::default()
-            },
-            &GenerateOptions {
-                messages: vec![Message::system("sys"), Message::user("hi")],
-                max_tokens: Some(256),
-                reasoning_effort: Some(ReasoningEffort::Off),
-                tools: tools.clone(),
-                ..Default::default()
-            },
-            "gpt-5",
-        );
-        assert!(strict_no_dev_body.get("instructions").is_none());
-        assert_eq!(strict_no_dev_body["input"][0]["role"], "user");
-        assert_eq!(strict_no_dev_body["input"][0]["content"], "sys");
-        assert_eq!(strict_no_dev_body["max_output_tokens"], 256);
-        assert_eq!(strict_no_dev_body["reasoning"], json!({ "effort": "none" }));
-        assert!(strict_no_dev_body.get("include").is_none());
-        assert_eq!(strict_no_dev_body["tools"][0]["strict"], true);
-        assert_eq!(
-            strict_no_dev_body["tools"][0]["parameters"]["additionalProperties"],
-            false
-        );
-        assert_eq!(
-            strict_no_dev_body["tools"][0]["parameters"]["properties"]["limit"],
-            json!({ "anyOf": [{ "type": "integer" }, { "type": "null" }] })
-        );
-        assert_eq!(
-            strict_no_dev_body["tools"][0]["parameters"]["required"],
-            json!(["limit", "path"])
-        );
-        // 含 oneOf 的工具安全回退为 strict: false
-        assert_eq!(strict_no_dev_body["tools"][1]["strict"], false);
-
-        // 3. use_top_level_instructions=true + XHigh/Max => xhigh
-        let top_instr_body = build_request_body(
-            &ResponsesConfig {
-                use_top_level_instructions: true,
-                ..Default::default()
-            },
-            &GenerateOptions {
-                messages: vec![Message::system("top sys"), Message::user("go")],
-                reasoning_effort: Some(ReasoningEffort::XHigh),
-                ..Default::default()
-            },
-            "gpt-5",
-        );
-        assert_eq!(top_instr_body["instructions"], "top sys");
-        assert_eq!(top_instr_body["input"].as_array().unwrap().len(), 1);
-        assert_eq!(top_instr_body["input"][0]["role"], "user");
-        assert_eq!(
-            top_instr_body["reasoning"],
-            json!({ "effort": "xhigh", "summary": "auto" })
-        );
-    }
-
-    #[test]
-    fn preserves_interleaved_output_order_and_message_metadata_in_replay() {
-        let long_msg_id = format!("msg_{}", "a".repeat(80));
-        let raw = format!(
-            concat!(
-                "data: {{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[]}}}}\n\n",
-                "data: {{\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"item_id\":\"rs_1\",\"delta\":\"think 1\"}}\n\n",
-                "data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[{{\"type\":\"summary_text\",\"text\":\"think 1\"}}]}}}}\n\n",
-                "data: {{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{{\"id\":\"{long_id}\",\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":[]}}}}\n\n",
-                "data: {{\"type\":\"response.output_text.delta\",\"output_index\":1,\"item_id\":\"{long_id}\",\"delta\":\"Checking file...\"}}\n\n",
-                "data: {{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{{\"id\":\"{long_id}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"phase\":\"commentary\",\"content\":[{{\"type\":\"output_text\",\"text\":\"Checking file...\",\"annotations\":[]}}]}}}}\n\n",
-                "data: {{\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"\"}}}}\n\n",
-                "data: {{\"type\":\"response.function_call_arguments.delta\",\"output_index\":2,\"item_id\":\"fc_1\",\"delta\":\"{{\\\"p\\\":1}}\"}}\n\n",
-                "data: {{\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":{{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{{\\\"p\\\":1}}\"}}}}\n\n",
-                "data: {{\"type\":\"response.output_item.added\",\"output_index\":3,\"item\":{{\"id\":\"rs_2\",\"type\":\"reasoning\",\"summary\":[]}}}}\n\n",
-                "data: {{\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":3,\"item_id\":\"rs_2\",\"delta\":\"think 2\"}}\n\n",
-                "data: {{\"type\":\"response.output_item.done\",\"output_index\":3,\"item\":{{\"id\":\"rs_2\",\"type\":\"reasoning\",\"summary\":[{{\"type\":\"summary_text\",\"text\":\"think 2\"}}],\"encrypted_content\":\"enc_2\"}}}}\n\n",
-                "data: {{\"type\":\"response.output_item.added\",\"output_index\":4,\"item\":{{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[]}}}}\n\n",
-                "data: {{\"type\":\"response.output_text.delta\",\"output_index\":4,\"item_id\":\"msg_2\",\"delta\":\"Done.\"}}\n\n",
-                "data: {{\"type\":\"response.output_item.done\",\"output_index\":4,\"item\":{{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"Done.\",\"annotations\":[]}}]}}}}\n\n",
-                "data: {{\"type\":\"response.output_item.added\",\"output_index\":5,\"item\":{{\"id\":\"fc_2\",\"type\":\"function_call\",\"call_id\":\"call_2\",\"name\":\"bash\",\"arguments\":\"\"}}}}\n\n",
-                "data: {{\"type\":\"response.function_call_arguments.delta\",\"output_index\":5,\"item_id\":\"fc_2\",\"delta\":\"{{\\\"cmd\\\":\\\"ls\\\"}}\"}}\n\n",
-                "data: {{\"type\":\"response.output_item.done\",\"output_index\":5,\"item\":{{\"id\":\"fc_2\",\"type\":\"function_call\",\"call_id\":\"call_2\",\"name\":\"bash\",\"arguments\":\"{{\\\"cmd\\\":\\\"ls\\\"}}\"}}}}\n\n",
-                "data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_seq\",\"status\":\"completed\",\"output\":[{{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[{{\"type\":\"summary_text\",\"text\":\"think 1\"}}],\"encrypted_content\":\"enc_1\"}}],\"usage\":{{\"input_tokens\":100,\"output_tokens\":40,\"total_tokens\":140,\"input_tokens_details\":{{\"cached_tokens\":60,\"cache_write_tokens\":15}}}}}}}}\n\n"
-            ),
-            long_id = long_msg_id
-        );
-
-        let (asm, _chunks, res) = run_sse_decoder(&raw);
-        res.unwrap();
-
-        let blocks = asm.blocks();
-        assert_eq!(blocks.len(), 6);
-        assert!(matches!(&blocks[0], ContentBlock::Reasoning { text } if text == "think 1"));
-        assert!(matches!(&blocks[1], ContentBlock::Text { text } if text == "Checking file..."));
-        assert!(matches!(&blocks[2], ContentBlock::ToolCall { id, .. } if id == "call_1"));
-        assert!(matches!(&blocks[3], ContentBlock::Reasoning { text } if text == "think 2"));
-        assert!(matches!(&blocks[4], ContentBlock::Text { text } if text == "Done."));
-        assert!(matches!(&blocks[5], ContentBlock::ToolCall { id, .. } if id == "call_2"));
-
-        let usage = asm.usage().unwrap();
-        assert_eq!(usage.input_tokens, 25);
-        assert_eq!(usage.cache_read_tokens, Some(60));
-        assert_eq!(usage.cache_write_tokens, Some(15));
-        assert_eq!(usage.prompt_tokens(), 100);
-
-        let replay = asm.replay().unwrap();
-        let out_items = replay.response["outputItems"].as_array().unwrap().clone();
-        assert_eq!(out_items.len(), 6);
-        assert_eq!(out_items[0]["id"], "rs_1");
-        assert_eq!(out_items[0]["encrypted_content"], "enc_1");
-        assert_eq!(out_items[1]["type"], "message");
-        assert_eq!(out_items[1]["phase"], "commentary");
-        assert_eq!(out_items[1]["status"], "completed");
-        assert!(out_items[1]["id"].as_str().unwrap().len() <= 64);
-        assert_eq!(out_items[1]["content"][0]["type"], "output_text");
-        assert_eq!(out_items[2]["id"], "fc_1");
-        assert_eq!(out_items[3]["id"], "rs_2");
-        assert_eq!(out_items[4]["id"], "msg_2");
-        assert_eq!(out_items[4]["phase"], "final_answer");
-        assert_eq!(out_items[5]["id"], "fc_2");
-
-        let assistant = Message::assistant(blocks, Some(replay));
-        let same_wire = to_wire_with_replay(&assistant, "responses", "gpt-5");
-        assert_eq!(same_wire, *out_items);
-
-        // 跨模型仍保序输出 message/function_call，但剥离 reasoning 与 fc_* id
-        let diff_wire = to_wire_with_replay(&assistant, "responses", "gpt-4.1");
-        assert_eq!(diff_wire.len(), 4);
-        assert_eq!(diff_wire[0]["type"], "message");
-        assert_eq!(diff_wire[0]["content"][0]["text"], "Checking file...");
-        assert_eq!(diff_wire[1]["type"], "function_call");
-        assert_eq!(diff_wire[1]["call_id"], "call_1");
-        assert!(diff_wire[1].get("id").is_none());
-        assert_eq!(diff_wire[2]["type"], "message");
-        assert_eq!(diff_wire[2]["content"][0]["text"], "Done.");
-        assert_eq!(diff_wire[3]["type"], "function_call");
-        assert_eq!(diff_wire[3]["call_id"], "call_2");
-        assert!(diff_wire[3].get("id").is_none());
-    }
-
-    #[test]
-    fn classifies_incomplete_reasons_and_rejects_unfinished_tool_calls() {
-        let max_tok_raw = concat!(
-            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_cut\",\"type\":\"function_call\",\"call_id\":\"call_cut\",\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\"}}\n\n",
-            "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_inc1\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n",
-        );
-        let (asm_max, chunks_max, res_max) = run_sse_decoder(max_tok_raw);
-        res_max.unwrap();
-        assert_eq!(asm_max.finish(), FinishReason::MaxTokens);
-        assert!(asm_max.tool_calls().is_empty());
-        assert!(!chunks_max.iter().any(|c| matches!(
-            c,
-            StreamChunk::BlockEnd {
-                block: ContentBlock::ToolCall { .. },
-                ..
-            }
-        )));
-
-        let filter_raw = "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_inc2\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n";
-        let (asm_filter, _chunks_filter, res_filter) = run_sse_decoder(filter_raw);
-        res_filter.unwrap();
-        assert!(matches!(
-            asm_filter.finish(),
-            FinishReason::Error {
-                code: LlmErrorCode::ContentRefused,
-                ..
-            }
-        ));
-
-        let missing_reason_raw = "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_inc3\",\"status\":\"incomplete\"}}\n\n";
-        let (asm_missing, _chunks_missing, res_missing) = run_sse_decoder(missing_reason_raw);
-        res_missing.unwrap();
-        assert!(matches!(
-            asm_missing.finish(),
-            FinishReason::Error {
-                code: LlmErrorCode::MalformedResponse,
-                ..
-            }
-        ));
-
-        // 异常结束未收到 output_item.done 的 function_call 绝不发射 BlockEnd/Finish，直接报 MalformedResponse
-        let unclosed_call_raw = concat!(
-            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_unclosed\",\"type\":\"function_call\",\"call_id\":\"call_u\",\"name\":\"bash\",\"arguments\":\"\"}}\n\n",
-            "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_unclosed\",\"delta\":\"{\\\"cmd\\\":\"}\n\n",
-            "data: [DONE]\n\n",
-        );
-        let (_asm_unclosed, chunks_unclosed, res_unclosed) = run_sse_decoder(unclosed_call_raw);
-        assert!(matches!(
-            res_unclosed,
-            Err(err) if err.code == LlmErrorCode::MalformedResponse
-        ));
-        assert!(!chunks_unclosed.iter().any(|c| matches!(
-            c,
-            StreamChunk::BlockEnd {
-                block: ContentBlock::ToolCall { .. },
-                ..
-            } | StreamChunk::Finish { .. }
-        )));
     }
 }

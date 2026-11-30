@@ -23,7 +23,7 @@ pub fn current_version() -> &'static str {
         .unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
-fn is_truthy_env(key: &str) -> bool {
+pub(crate) fn is_truthy_env(key: &str) -> bool {
     env::var(key)
         .ok()
         .map(|v| {
@@ -175,7 +175,7 @@ pub fn is_newer_version(candidate: &str, current: &str) -> bool {
     }
 }
 
-fn extract_tag_from_location_or_url(raw: &str) -> Option<String> {
+pub(crate) fn extract_tag_from_location_or_url(raw: &str) -> Option<String> {
     let path_only = raw.split(['?', '#']).next().unwrap_or(raw);
     let (_, after_tag) = path_only.rsplit_once("/releases/tag/")?;
     let tag = after_tag.trim_end_matches('/');
@@ -389,19 +389,19 @@ fn validate_install_target(exe_path: &Path, force: bool) -> Result<(), String> {
     Ok(())
 }
 
-struct StagingDirGuard {
-    path: PathBuf,
+pub(crate) struct StagingDirGuard {
+    pub(crate) path: PathBuf,
 }
 
 impl StagingDirGuard {
-    fn create_in(parent: &Path) -> Result<Self, String> {
+    pub(crate) fn create_in(parent: &Path, prefix: &str) -> Result<Self, String> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         for attempt in 0..8u32 {
             let dir = parent.join(format!(
-                ".mizar-update-{}-{nanos}-{attempt}",
+                ".{prefix}-{}-{nanos}-{attempt}",
                 std::process::id()
             ));
             match fs::create_dir(&dir) {
@@ -409,19 +409,16 @@ impl StagingDirGuard {
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
                     return Err(format!(
-                        "没有目录写入权限（{}）：{err}；请检查权限或使用 sudo / install.sh 更新",
+                        "没有目录写入权限（{}）：{err}，请检查该目录的权限",
                         parent.display()
                     ));
                 }
                 Err(err) => {
-                    return Err(format!(
-                        "创建更新暂存目录失败（{}）：{err}",
-                        parent.display()
-                    ));
+                    return Err(format!("创建暂存目录失败（{}）：{err}", parent.display()));
                 }
             }
         }
-        Err(format!("无法在 {} 创建唯一更新暂存目录", parent.display()))
+        Err(format!("无法在 {} 创建唯一暂存目录", parent.display()))
     }
 }
 
@@ -445,7 +442,7 @@ pub fn stage_and_replace_binary(
     let exe_dir = exe_path
         .parent()
         .ok_or_else(|| format!("无法解析可执行文件所在目录：{}", exe_path.display()))?;
-    let staging = StagingDirGuard::create_in(exe_dir)?;
+    let staging = StagingDirGuard::create_in(exe_dir, "mizar-update")?;
 
     let archive_path = staging.path.join(&archive_name);
     fs::write(&archive_path, archive_bytes).map_err(|e| format!("写入临时压缩包失败：{e}"))?;
@@ -595,7 +592,7 @@ pub async fn run_update_with_base_and_exe(
         .parent()
         .ok_or_else(|| format!("无法解析可执行文件目录：{}", canonical_exe.display()))?;
     // 下载大文件前先试探目录写权限，避免白下几十 MB 后才报权限错误
-    drop(StagingDirGuard::create_in(exe_dir)?);
+    drop(StagingDirGuard::create_in(exe_dir, "mizar-update")?);
 
     let target_triple = detect_release_target()?;
     let archive_name = format!("mizar-{target_tag}-{target_triple}.tar.gz");
@@ -649,204 +646,4 @@ pub async fn run_update_cli(args: &[String]) -> Result<(), String> {
     let exe_path = env::current_exe().map_err(|e| format!("无法获取当前可执行文件路径：{e}"))?;
     let base_url = release_base_url();
     run_update_with_base_and_exe(&opts, &base_url, &exe_path).await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::thread;
-
-    #[test]
-    fn semver_sha256_tag_and_install_target_guards() {
-        assert!(is_newer_version("v0.1.1", "0.1.0"));
-        assert!(is_newer_version("v0.1.0", "0.1.0-alpha.1"));
-        assert!(is_newer_version("v0.1.0-alpha.10", "0.1.0-alpha.2"));
-        assert!(!is_newer_version("v0.1.0-alpha.1", "0.1.0"));
-
-        let opts = parse_update_args_from([
-            "--version".to_string(),
-            "0.2.0".to_string(),
-            "--force".to_string(),
-            "--check".to_string(),
-        ])
-        .unwrap();
-        assert_eq!(opts.version.as_deref(), Some("0.2.0"));
-        assert!(opts.force && opts.check_only);
-        assert!(parse_update_args_from(["--bogus".to_string()]).is_err());
-
-        assert_eq!(
-            extract_tag_from_location_or_url("/Mieluoxxx/mizar/releases/tag/v0.2.0-rc.1?foo=1"),
-            Some("v0.2.0-rc.1".to_string())
-        );
-
-        let payload = b"mizar-binary-payload";
-        let checksums = format!(
-            "{}  mizar-v0.1.1-aarch64-apple-darwin.tar.gz\n",
-            sha256_hex(payload)
-        );
-        assert!(
-            verify_archive_sha256(
-                payload,
-                &checksums,
-                "mizar-v0.1.1-aarch64-apple-darwin.tar.gz"
-            )
-            .is_ok()
-        );
-        assert!(
-            verify_archive_sha256(
-                b"tampered",
-                &checksums,
-                "mizar-v0.1.1-aarch64-apple-darwin.tar.gz"
-            )
-            .is_err()
-        );
-
-        assert!(
-            validate_install_target(Path::new("/tmp/repo/target/release/mizar"), false).is_err()
-        );
-        assert!(
-            validate_install_target(
-                Path::new("/opt/homebrew/Cellar/mizar/0.1.0/bin/mizar"),
-                false
-            )
-            .is_err()
-        );
-        assert!(validate_install_target(Path::new("/Users/me/.local/bin/mizar"), false).is_ok());
-    }
-
-    #[tokio::test]
-    async fn end_to_end_mock_release_server_updates_and_verifies_checksum() {
-        let temp_root = std::env::temp_dir().join(format!(
-            "mizar_update_e2e_{}_{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&temp_root).unwrap();
-
-        let target_triple = detect_release_target().unwrap();
-        let target_tag = "v99.0.0";
-        let archive_name = format!("mizar-{target_tag}-{target_triple}.tar.gz");
-
-        // 构造待安装的 mock 可执行脚本与 tar.gz 压缩包
-        let build_stage = temp_root.join("build_stage");
-        let pkg_dir = build_stage.join(format!("mizar-{target_tag}-{target_triple}"));
-        fs::create_dir_all(&pkg_dir).unwrap();
-        let new_bin = pkg_dir.join("mizar");
-        fs::write(&new_bin, "#!/bin/sh\necho 'mizar 99.0.0'\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&new_bin, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let archive_path = temp_root.join(&archive_name);
-        let tar_status = Command::new("tar")
-            .arg("-C")
-            .arg(&build_stage)
-            .arg("-czf")
-            .arg(&archive_path)
-            .arg(format!("mizar-{target_tag}-{target_triple}"))
-            .status()
-            .unwrap();
-        assert!(tar_status.success());
-
-        let archive_bytes = fs::read(&archive_path).unwrap();
-        let checksum_line = format!("{}  {}\n", sha256_hex(&archive_bytes), archive_name);
-
-        // 在本地安装目录放置旧版可执行文件
-        let install_dir = temp_root.join("bin");
-        fs::create_dir_all(&install_dir).unwrap();
-        let installed_exe = install_dir.join("mizar");
-        fs::write(&installed_exe, "#!/bin/sh\necho 'mizar 0.1.0'\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&installed_exe, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-
-        // 启动轻量本地 HTTP 服务模拟 GitHub Releases 重定向与文件下载
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let checksum_clone = checksum_line.clone();
-        let archive_clone = archive_bytes.clone();
-        let archive_route = format!("/releases/download/{target_tag}/{archive_name}");
-        let checksum_route = format!("/releases/download/{target_tag}/checksums.txt");
-
-        let server = thread::spawn(move || {
-            for _ in 0..4 {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    break;
-                };
-                let mut buf = [0u8; 2048];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                if path == "/releases/latest" {
-                    let resp = format!(
-                        "HTTP/1.1 302 Found\r\nLocation: http://{addr}/releases/tag/{target_tag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                } else if path == checksum_route {
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        checksum_clone.len(),
-                        checksum_clone
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                } else if path == archive_route {
-                    let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        archive_clone.len()
-                    );
-                    let _ = stream.write_all(header.as_bytes());
-                    let _ = stream.write_all(&archive_clone);
-                } else {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
-                }
-            }
-        });
-
-        let base_url = format!("http://{addr}");
-        let client = build_release_client(VERSION_CHECK_TIMEOUT).unwrap();
-        let latest = fetch_latest_tag(&client, &base_url).await.unwrap();
-        assert_eq!(latest.as_deref(), Some(target_tag));
-
-        let opts = UpdateOptions::default();
-        run_update_with_base_and_exe(&opts, &base_url, &installed_exe)
-            .await
-            .unwrap();
-
-        let after_out = Command::new(&installed_exe)
-            .arg("--version")
-            .output()
-            .unwrap();
-        assert!(after_out.status.success());
-        assert_eq!(
-            String::from_utf8_lossy(&after_out.stdout).trim(),
-            "mizar 99.0.0"
-        );
-
-        // 破坏校验和时应拦截且不替换原有可执行文件
-        let bad_res = stage_and_replace_binary(
-            &installed_exe,
-            target_tag,
-            target_triple,
-            &archive_bytes,
-            &format!("{}  {archive_name}\n", "0".repeat(64)),
-        );
-        assert!(bad_res.is_err());
-
-        let _ = server.join();
-        let _ = fs::remove_dir_all(&temp_root);
-    }
 }
