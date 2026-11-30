@@ -74,14 +74,22 @@
 
 ## S7. 多协议 LLM 路由与 MCP / Codemode（Agent）
 
-- **前置条件**：配置 OpenAI Completions / Responses / Anthropic Messages 三种协议的模型配置，以及一个本地 stdio MCP 测试服务。
+- **前置条件**：配置 OpenAI Completions / Responses / Anthropic Messages 三种协议的模型配置与本地 stdio MCP 测试服务；另由独立上下文的 Agent 在临时工作区、专用 JSONL 会话目录中用 `mizar exec` 连接可记录请求并回放固定工具调用的本地模型端点（所有 `store()` 与 `load()` 步骤放在同一个进程、同一个会话里），核对下一条模型请求与落盘 JSONL。
 - **操作步骤**：
   1. 在同一工作区内分别切换三种协议的模型完成一次包含工具调用的对话。
   2. 启用 stdio MCP 服务，通过 `tool_search` 发现延迟工具，并通过 `codemode` 脚本调用工具。
-  3. 在 `codemode` 中执行抛错脚本与超时死循环脚本。
+  3. 按下表在 `codemode` 中执行抛错、超时、超预算日志及 `store()`/`load()` 用例，核对模型请求、工具回执、工作区文件与落盘 JSONL。
 - **可观测结果**：
   - 三种协议均能正确流式接收文本、推理与工具调用；MCP 工具可被发现、调用且暴露策略（hidden/codemode/deferred）生效。
-  - 脚本异常与超时会迅速干净地返回错误给模型，不会拖垮或卡死宿主进程。
+  - 脚本异常与超时会迅速干净地返回错误给模型，不会拖垮或卡死宿主进程；下一条模型请求和落盘 JSONL 两处都能看到包含 `Session store`、`Nested calls` 与 `Script error` 的恢复摘要。
+
+| 操作 | 预期结果 |
+| --- | --- |
+| 先存入 `marker=before`。下一段脚本写入临时文件，把 `marker` 改为 `after`，然后抛错 | 回执显示 `write` 返回成功，文件确实写入，下一段 `load('marker')` 读到 `before` |
+| 在第一次工具调用前抛错 | 回执显示启动了 0 个子调用，并保留原始错误 |
+| 完成一次工具调用后触发脚本超时 | 回执保留该工具的已返回状态，并说明暂存值已丢弃 |
+| 打印超出预算的日志再抛错 | 输出有截断提示，子调用摘要和错误原因仍然可见 |
+| 分别通过正常返回和 `exit()` 结束脚本 | 后续调用都能读到已提交的值 |
 
 ## S8. 随工具声明生成的系统提示词与可选 `personality`（Agent）
 

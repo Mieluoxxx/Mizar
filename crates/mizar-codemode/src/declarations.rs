@@ -86,13 +86,28 @@ fn select_catalog(
 
 /// 生成供模型读取的 `codemode` 工具说明书：使用说明 + 全局变量 + 预算内的 TypeScript 工具声明目录。
 pub fn create_codemode_description(callable: &[ToolRuntimeInfo], inline_budget: usize) -> String {
-    let intro = "Run JavaScript that calls other tools. Pass async JavaScript source without a Markdown code fence in the `code` argument. It runs as a QuickJS async function body with top-level `await` and `return`. No Node, file system, network, or timers.\n\
-- `await tools.<name>({ ...args })` resolves to structured content or text and rejects on failure. Image results expose metadata to JavaScript and attach the images to the tool reply.\n\
-- Optional first line: `// @options: {\"timeoutMs\": 60000}`\n\n\
-Globals:\n\
-- `text(value)`, `console.log(...)`, and top-level `return` add output; `exit(msg?)` ends the script.\n\
-- `store(key, value)` and `load(key)` keep JSON values across codemode calls.\n\
-- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, `await describeNamespace(name)`: find unlisted tools, such as MCP tools.";
+    let intro = r#"Run JavaScript that calls other tools. Pass async JavaScript source without a Markdown code fence in the `code` argument. It runs as a QuickJS async function body with top-level `await` and `return`. No Node, file system, network, timers, or browser/Web APIs such as `URL`, `URLSearchParams`, `TextEncoder`, or `fetch`.
+- `await tools.<name>({ ...args })` resolves to structured content or text and rejects on failure. Image results expose metadata to JavaScript and attach the images to the tool reply.
+- Optional first line: `// @options: {"timeoutMs": 60000}`
+
+Globals:
+- `text(value)`, `console.log(...)`, and top-level `return` add output; `exit(msg?)` ends the script.
+- `store(key, value)` and `load(key)` keep JSON values in session memory: writes are readable immediately within the same script, and are committed for subsequent codemode calls in the same session only when the script returns normally or calls `exit(...)`; uncaught errors, timeouts, or aborts discard staged writes and retain previously committed values.
+- `ALL_TOOLS` is an array of tool metadata objects `{ name, id, description, inputSchema, outputSchema, namespace }` (`namespace` may be `null`); filter by `t.name` or `t.namespace` (e.g. `ALL_TOOLS.filter(t => t.namespace === "merak" || t.name.includes("ticket"))`).
+- `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, `await describeNamespace(name)`: find and inspect unlisted tools, such as MCP tools.
+
+Recovery pattern:
+- When a tool call is expensive or has remote side effects, split capture from post-processing: call the tool, save its receipt with `store(...)`, and return/exit cleanly first; validate or parse it in a later script so an error there (such as `URL is not defined`) still leaves the saved receipt readable via `load(...)`:
+```js
+// Call 1: fetch and commit receipt
+const ticket = await tools.create_upload_ticket({ filename: "report.png" });
+store("ticket", ticket);
+return { ok: true };
+
+// Call 2: read committed receipt and process safely without browser APIs
+const saved = load("ticket");
+```
+- On failure, inspect `Nested calls` and `Session store` in the error reply before retrying: for a remote write marked `returned successfully` (meaning the tool call reported success; verify business state by read-back) or `unconfirmed` without a saved receipt, prefer reading back by business ID or reusing the tool's idempotency key rather than blindly re-issuing a side-effectful write."#;
 
     let local_direct: Vec<&ToolRuntimeInfo> = callable
         .iter()
