@@ -47,3 +47,8 @@ site/node_modules/
 site/dist/
 site/.astro/
 
+# TypeScript SDK build artifacts & dependencies
+sdk/ts/node_modules/
+sdk/ts/dist/
+sdk/ts/*.tgz
+

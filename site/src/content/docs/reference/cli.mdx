@@ -121,6 +121,34 @@ order: 7
 - **14 个推送事件与反向 `tool.invoke`**：实时推送 `bridge.ready`、`turn.completed`、`compaction.end` 与 11 类 `agent.*` 流式事件；模型调用动态注册的宿主工具时，Mizar 通过同一 stdio 管道向宿主发送 `tool.invoke` 反向 RPC 请求并等待结果（支持超时与取消联动）。
 - **优雅退出**：收到 `runtime.shutdown` RPC（返回 `{"ok": true}` 并刷新输出后退出）、关闭子进程 `stdin`（EOF）或收到 `SIGTERM` / `SIGINT` 时，自动取消在途回合、关闭 MCP 子进程并释放 Cordis 上下文，返回退出码 `0`。
 
+### 官方 TypeScript SDK（`@mizar/sdk`）
+
+随 GitHub Releases 一同发布零外部运行时依赖的 `@mizar/sdk`（`mizar-sdk-<tag>.tgz`，源码位于 `sdk/ts/`），封装了严格按 `\n` 字节切分的 NDJSON 解析器、19 个正向 RPC、14 个事件流、反向 `tool.invoke` 回调、`onUnexpectedExit` 崩溃通知与按版本校验 SHA-256 的二进制下载器：
+
+```sh title="安装与初始化 @mizar/sdk"
+pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.2.6/mizar-sdk-v0.2.6.tgz
+pnpm exec mizar-sdk install   # 下载并校验匹配版本的 mizar 二进制
+```
+
+```ts title="使用 MizarClient 驱动长驻会话"
+import { MizarClient, ensureMizarBinary } from "@mizar/sdk";
+
+await ensureMizarBinary();
+const client = new MizarClient({
+  workspace: process.cwd(),
+  onUnexpectedExit: ({ code, signal }) => {
+    console.error(`mizar bridge exited: code=${code} signal=${signal}`);
+  },
+});
+
+await client.start();
+const { sessionId } = await client.createSession({ title: "sdk-demo" });
+const off = client.on("agent.text_delta", (ev) => process.stdout.write(ev.text));
+await client.runTurnAndWait({ sessionId, input: "Summarize README.md" });
+off();
+await client.stop();
+```
+
 ## 环境变量完整参考
 
 ### 1. 模型路由与凭据
