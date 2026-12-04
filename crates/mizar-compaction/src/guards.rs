@@ -106,39 +106,61 @@ fn ensure_session_initialized(
     st.initialized = true;
 
     let mut pending_paths: HashMap<String, PathBuf> = HashMap::new();
-    for entry in session.all_entries() {
-        match &entry.event {
-            SessionEvent::Assistant { blocks, .. } => {
-                for block in blocks {
-                    if let ContentBlock::ToolCall {
-                        id,
-                        name,
-                        arguments,
-                    } = block
-                        && matches!(name.as_str(), "read" | "write")
-                        && let Ok(args) = serde_json::from_str::<Value>(arguments)
-                        && let Some(raw_path) = extract_raw_path(&args)
-                    {
-                        pending_paths.insert(id.clone(), normalize_tool_path(workspace, raw_path));
+    session.with_all_entries(|log| {
+        for entry in log {
+            match &entry.event {
+                SessionEvent::Assistant { blocks, .. } => {
+                    for block in blocks {
+                        if let ContentBlock::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        } = block
+                            && matches!(name.as_str(), "read" | "write")
+                            && let Ok(args) = serde_json::from_str::<Value>(arguments)
+                            && let Some(raw_path) = extract_raw_path(&args)
+                        {
+                            pending_paths
+                                .insert(id.clone(), normalize_tool_path(workspace, raw_path));
+                        }
                     }
                 }
-            }
-            SessionEvent::ToolResult {
-                tool_call_id,
-                is_error,
-                ..
-            } => {
-                if let Some(canon) = pending_paths.remove(tool_call_id)
-                    && !is_error
-                {
-                    st.last_read_seq
-                        .entry(canon)
-                        .and_modify(|prev| *prev = (*prev).max(entry.seq))
-                        .or_insert(entry.seq);
+                SessionEvent::ToolResult {
+                    tool_call_id,
+                    is_error,
+                    ..
+                } => {
+                    if let Some(canon) = pending_paths.remove(tool_call_id)
+                        && !is_error
+                    {
+                        st.last_read_seq
+                            .entry(canon)
+                            .and_modify(|prev| *prev = (*prev).max(entry.seq))
+                            .or_insert(entry.seq);
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
+    });
+}
+
+pub(crate) struct FileAccess {
+    session_id: String,
+    raw_path: String,
+    call_id: String,
+}
+
+impl FileAccess {
+    pub(crate) fn from_execution(exec: &ToolExecution) -> Option<Self> {
+        if exec.nested || !matches!(exec.name.as_str(), "read" | "write") {
+            return None;
+        }
+        Some(Self {
+            session_id: exec.session_id.as_ref()?.clone(),
+            raw_path: extract_raw_path(&exec.args)?.to_owned(),
+            call_id: exec.call_id.clone(),
+        })
     }
 }
 
@@ -218,39 +240,34 @@ impl FileGuardTracker {
         result: ToolResult,
         sessions: &SessionStore,
     ) -> ToolResult {
-        if exec.nested
-            || result.is_error
-            || result.blocked
-            || !matches!(exec.name.as_str(), "read" | "write")
+        if !result.is_error
+            && !result.blocked
+            && let Some(access) = FileAccess::from_execution(exec)
         {
-            return result;
+            self.record_access(access, sessions);
         }
-        let Some(sid) = exec.session_id.as_deref() else {
-            return result;
-        };
-        let Some(raw_path) = extract_raw_path(&exec.args) else {
-            return result;
-        };
-        let Some(session) = sessions.get(sid) else {
-            return result;
-        };
+        result
+    }
 
+    pub(crate) fn record_access(&self, access: FileAccess, sessions: &SessionStore) {
+        let Some(session) = sessions.get(&access.session_id) else {
+            return;
+        };
         let header = session.header();
         let ws = header.cwd.clone().or_else(|| sessions.default_cwd());
-        let canon = normalize_tool_path(ws.as_deref(), raw_path);
+        let canon = normalize_tool_path(ws.as_deref(), &access.raw_path);
         let approx_seq = session.last_seq().saturating_add(1);
 
         let mut guard = self.sessions.lock().unwrap();
-        let st = guard.entry(sid.to_string()).or_default();
+        let st = guard.entry(access.session_id).or_default();
         ensure_session_initialized(st, &session, ws.as_deref());
         st.last_read_seq.insert(canon.clone(), approx_seq);
 
-        if !exec.call_id.is_empty() {
+        if !access.call_id.is_empty() {
             if st.pending_calls.len() >= 128 {
                 st.pending_calls.clear();
             }
-            st.pending_calls.insert(exec.call_id.clone(), canon);
+            st.pending_calls.insert(access.call_id, canon);
         }
-        result
     }
 }

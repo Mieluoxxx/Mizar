@@ -2,6 +2,7 @@
 
 pub mod blob;
 pub mod format;
+mod index;
 pub mod writer;
 
 use std::path::{Path, PathBuf};
@@ -12,15 +13,14 @@ use cordis::{BoxError, BoxFuture, Cleanup, Context, Logger, Plugin};
 use mizar_session::{
     LoadedSession, PersistenceError, PersistenceResult, SERVICE_SESSION_PERSISTENCE, SessionEntry,
     SessionHeader, SessionHeaderPatch, SessionListQuery, SessionPersistence,
-    SessionPersistenceHandle,
+    SessionPersistenceHandle, SessionSelection,
 };
 use tokio::sync::oneshot;
 
 use crate::blob::BlobStore;
-use crate::format::{
-    find_session_file, list_sessions_in_dir, read_session_file, validate_session_id,
-};
-use crate::writer::{BarrierReply, WriteCmd, run_writer_loop};
+use crate::format::{read_session_file, validate_session_id};
+use crate::index::DirectoryIndex;
+use crate::writer::{BarrierReply, WriteCmd, run_indexed_writer};
 
 #[derive(Debug, Clone)]
 pub struct JsonlPersistenceConfig {
@@ -44,6 +44,7 @@ enum WriterLifecycle {
 pub struct JsonlSessionPersistence {
     sessions_dir: PathBuf,
     blobs: BlobStore,
+    index: Arc<DirectoryIndex>,
     tx: mpsc::Sender<WriteCmd>,
     lifecycle: Mutex<WriterLifecycle>,
     last_error: Arc<Mutex<Option<String>>>,
@@ -91,10 +92,13 @@ impl JsonlSessionPersistence {
         let writer_dir = sessions_dir.clone();
         let writer_blobs = blobs.clone();
         let writer_logger = logger.clone();
+        let index = Arc::new(DirectoryIndex::default());
+        let writer_index = index.clone();
         let handle = std::thread::Builder::new()
             .name("mizar-jsonl-writer".to_string())
             .spawn(move || {
-                run_writer_loop(
+                run_indexed_writer(
+                    writer_index,
                     writer_dir,
                     writer_blobs,
                     writer_logger,
@@ -106,6 +110,7 @@ impl JsonlSessionPersistence {
         Ok(Arc::new(Self {
             sessions_dir,
             blobs,
+            index,
             tx,
             lifecycle: Mutex::new(WriterLifecycle::Open(handle)),
             last_error,
@@ -179,16 +184,37 @@ impl SessionPersistence for JsonlSessionPersistence {
     fn load_session(&self, session_id: &str) -> PersistenceResult<Option<LoadedSession>> {
         validate_session_id(session_id)?;
         self.flush(Some(session_id))?;
-        let Some(path) = find_session_file(&self.sessions_dir, self.blobs.blobs_dir(), session_id)?
+        let Some((path, _, _)) =
+            self.index
+                .find(&self.sessions_dir, self.blobs.blobs_dir(), session_id)?
         else {
             return Ok(None);
         };
         read_session_file(&path, Some(&self.blobs), self.logger.as_ref(), true)
     }
 
+    fn load_header(&self, session_id: &str) -> PersistenceResult<Option<SessionHeader>> {
+        validate_session_id(session_id)?;
+        self.flush(Some(session_id))?;
+        Ok(self
+            .index
+            .find(&self.sessions_dir, self.blobs.blobs_dir(), session_id)?
+            .map(|(_, summary, _)| summary.header))
+    }
+
+    fn peek_selection(&self, session_id: &str) -> PersistenceResult<Option<SessionSelection>> {
+        validate_session_id(session_id)?;
+        self.flush(Some(session_id))?;
+        Ok(self
+            .index
+            .find(&self.sessions_dir, self.blobs.blobs_dir(), session_id)?
+            .and_then(|(_, summary, _)| summary.latest_selection.map(|(_, selection)| selection)))
+    }
+
     fn list_sessions(&self, query: &SessionListQuery) -> PersistenceResult<Vec<SessionHeader>> {
         self.flush(None)?;
-        list_sessions_in_dir(&self.sessions_dir, self.blobs.blobs_dir(), query)
+        self.index
+            .list(&self.sessions_dir, self.blobs.blobs_dir(), query)
     }
 
     fn append_events(&self, session_id: &str, entries: &[SessionEntry]) -> PersistenceResult<()> {

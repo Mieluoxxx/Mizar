@@ -13,10 +13,10 @@ use tokio::sync::oneshot;
 
 use crate::blob::BlobStore;
 use crate::format::{
-    apply_header_patch, find_session_file, read_session_file, read_session_seqs,
-    serialize_entry_line, serialize_header_patch_line, serialize_session_header_line,
-    session_file_path,
+    FileSummary, apply_header_patch, push_entry, push_header, push_patch, read_session_seqs,
+    scan_session_file, session_file_path,
 };
+use crate::index::{DirectoryIndex, FileStamp};
 
 const MAX_BATCH_COMMANDS: usize = 128;
 
@@ -58,12 +58,38 @@ pub enum WriteCmd {
     Shutdown(mpsc::SyncSender<PersistenceResult<()>>),
 }
 
+impl WriteCmd {
+    fn append_target(&self) -> Option<&str> {
+        match self {
+            Self::AppendEvents { session_id, .. } | Self::UpdateHeader { session_id, .. } => {
+                Some(session_id)
+            }
+            _ => None,
+        }
+    }
+}
+
 struct MaterializedSession {
     path: PathBuf,
-    seen_seqs: HashSet<u64>,
+    seen_seqs: Option<HashSet<u64>>,
+    summary: Option<FileSummary>,
+    stamp: Option<FileStamp>,
+}
+
+impl MaterializedSession {
+    fn refresh(&mut self) -> PersistenceResult<()> {
+        let stamp = FileStamp::at(&self.path);
+        if stamp.is_none() || self.stamp != stamp {
+            self.seen_seqs = None;
+            self.summary = scan_session_file(&self.path, None, None, false, None)?.map(|(_, s)| s);
+            self.stamp = stamp.filter(|_| FileStamp::at(&self.path) == stamp);
+        }
+        Ok(())
+    }
 }
 
 struct WriterState {
+    index: Arc<DirectoryIndex>,
     sessions_dir: PathBuf,
     blobs: BlobStore,
     logger: Option<cordis::Logger>,
@@ -72,40 +98,35 @@ struct WriterState {
 }
 
 impl WriterState {
-    fn resolve_existing_path(&mut self, session_id: &str) -> PersistenceResult<Option<PathBuf>> {
-        if let Some(mat) = self.materialized.get(session_id) {
-            return Ok(Some(mat.path.clone()));
-        }
-        let Some(path) = find_session_file(&self.sessions_dir, self.blobs.blobs_dir(), session_id)?
+    fn lookup(&mut self, id: &str) -> PersistenceResult<bool> {
+        let Some((path, summary, stamp)) =
+            self.index
+                .find(&self.sessions_dir, self.blobs.blobs_dir(), id)?
         else {
-            return Ok(None);
+            self.materialized.remove(id);
+            return Ok(false);
         };
-        let seen_seqs = read_session_seqs(&path)?;
-        self.materialized.insert(
-            session_id.to_string(),
-            MaterializedSession {
-                path: path.clone(),
-                seen_seqs,
-            },
-        );
-        Ok(Some(path))
+        if !self
+            .materialized
+            .get(id)
+            .is_some_and(|m| stamp.is_some() && m.path == path && m.stamp == stamp)
+        {
+            self.materialized.insert(
+                id.to_owned(),
+                MaterializedSession {
+                    path,
+                    summary: Some(summary),
+                    stamp,
+                    seen_seqs: None,
+                },
+            );
+        }
+        Ok(true)
     }
 
     fn apply_create_session(&mut self, header: SessionHeader) -> PersistenceResult<()> {
-        if self.materialized.contains_key(&header.id) {
-            return Ok(());
-        }
-        if let Some(existing_path) =
-            find_session_file(&self.sessions_dir, self.blobs.blobs_dir(), &header.id)?
-        {
-            let seen_seqs = read_session_seqs(&existing_path)?;
-            self.materialized.insert(
-                header.id,
-                MaterializedSession {
-                    path: existing_path,
-                    seen_seqs,
-                },
-            );
+        if self.lookup(&header.id)? {
+            self.pending.remove(&header.id);
             return Ok(());
         }
         if let Some(existing) = self.pending.get_mut(&header.id) {
@@ -139,73 +160,112 @@ impl WriterState {
         Ok(())
     }
 
-    fn apply_update_header(
+    fn apply_group(
         &mut self,
-        session_id: &str,
-        patch: &SessionHeaderPatch,
+        id: &str,
+        commands: &[WriteCmd],
+        buf: &mut Vec<u8>,
     ) -> PersistenceResult<()> {
-        if let Some(pending_header) = self.pending.get_mut(session_id) {
-            apply_header_patch(pending_header, patch);
-            return Ok(());
+        let mut pending = self.pending.get(id).cloned();
+        if pending.is_none() && !self.materialized.contains_key(id) {
+            self.lookup(id)?;
         }
-        let Some(path) = self.resolve_existing_path(session_id)? else {
+        if let Some(mat) = self.materialized.get_mut(id) {
+            mat.refresh()?;
+            if mat.seen_seqs.is_none() && commands.iter().any(|cmd| matches!(cmd, WriteCmd::AppendEvents { entries, .. } if !entries.is_empty())) {
+                mat.seen_seqs = Some(read_session_seqs(&mat.path)?);
+            }
+        }
+        let mat = self.materialized.get(id);
+        let mut summary = mat.and_then(|m| m.summary.clone());
+        let mut path = mat.map(|m| m.path.clone());
+        let existing = path.is_some();
+        let seen = mat.and_then(|m| m.seen_seqs.as_ref());
+        let mut added = HashSet::new();
+        buf.clear();
+        // Reserve the leading separator. A partial last line needs it in the same write.
+        if existing {
+            buf.push(b'\n');
+        }
+        for (n, command) in commands.iter().enumerate() {
+            match command {
+                WriteCmd::UpdateHeader { patch, .. } => {
+                    if path.is_some() {
+                        push_patch(buf, patch)?;
+                        if let Some(s) = &mut summary {
+                            apply_header_patch(&mut s.header, patch);
+                        }
+                    } else if let Some(h) = &mut pending {
+                        apply_header_patch(h, patch);
+                    }
+                }
+                WriteCmd::AppendEvents { entries, .. } => {
+                    for entry in entries {
+                        if seen.is_some_and(|seqs| seqs.contains(&entry.seq))
+                            || !added.insert(entry.seq)
+                        {
+                            continue;
+                        }
+                        if path.is_none() {
+                            let header = pending
+                                .take()
+                                .unwrap_or_else(|| SessionHeader::new(id, entry.ts));
+                            path = Some(session_file_path(&self.sessions_dir, &header)?);
+                            push_header(buf, &header)?;
+                            summary = Some(FileSummary::new(header));
+                        }
+                        if let Err(error) = push_entry(buf, entry, &self.blobs) {
+                            // Earlier commands in this group would already have committed on their own.
+                            if n > 0 {
+                                self.apply_group(id, &commands[..n], buf)?;
+                            }
+                            return Err(error);
+                        }
+                        if let Some(s) = &mut summary {
+                            s.append(entry);
+                        }
+                    }
+                }
+                _ => unreachable!("only adjacent appends and patches are grouped"),
+            }
+        }
+        let Some(path) = path else {
+            if let Some(h) = pending {
+                self.pending.insert(id.to_owned(), h);
+            }
             return Ok(());
         };
-        if let Some(line) = serialize_header_patch_line(patch)? {
-            append_lines_to_file(&path, &[line])?;
-        }
-        Ok(())
-    }
-
-    fn apply_append_events(
-        &mut self,
-        session_id: &str,
-        entries: &[SessionEntry],
-    ) -> PersistenceResult<()> {
-        if entries.is_empty() {
+        if existing && buf.len() == 1 {
             return Ok(());
         }
-
-        if let Some(pending_header) = self.pending.get(session_id).cloned() {
-            let path = session_file_path(&self.sessions_dir, &pending_header)?;
-            let (lines, seen_seqs) =
-                build_initial_session_lines(&pending_header, entries, &self.blobs)?;
-            write_new_file_atomic(&path, &lines)?;
-            self.pending.remove(session_id);
-            self.materialized.insert(
-                session_id.to_string(),
-                MaterializedSession { path, seen_seqs },
-            );
-            return Ok(());
-        }
-
-        if self.resolve_existing_path(session_id)?.is_none() {
-            let header = SessionHeader::new(session_id, entries[0].ts);
-            let path = session_file_path(&self.sessions_dir, &header)?;
-            let (lines, seen_seqs) = build_initial_session_lines(&header, entries, &self.blobs)?;
-            write_new_file_atomic(&path, &lines)?;
-            self.materialized.insert(
-                session_id.to_string(),
-                MaterializedSession { path, seen_seqs },
-            );
-            return Ok(());
-        }
-
-        let mat = self
-            .materialized
-            .get_mut(session_id)
-            .expect("resolved session must exist in materialized map");
-        let mut lines = Vec::new();
-        let mut newly_seen = Vec::new();
-        for entry in entries {
-            if mat.seen_seqs.contains(&entry.seq) || newly_seen.contains(&entry.seq) {
-                continue;
+        let mat = if existing {
+            let mat = self.materialized.get_mut(id).unwrap();
+            let stamp = append_bytes(&path, buf, mat.stamp)?;
+            mat.stamp = stamp;
+            if let Some(seen) = &mut mat.seen_seqs {
+                seen.extend(added);
             }
-            lines.push(serialize_entry_line(entry, &self.blobs)?);
-            newly_seen.push(entry.seq);
+            mat.summary = summary;
+            if stamp.is_none() {
+                mat.refresh()?;
+            }
+            mat
+        } else {
+            let stamp = write_new_file_atomic(&path, buf)?;
+            self.pending.remove(id);
+            self.materialized
+                .entry(id.to_owned())
+                .insert_entry(MaterializedSession {
+                    path,
+                    seen_seqs: Some(added),
+                    summary,
+                    stamp,
+                })
+                .into_mut()
+        };
+        if let Some(summary) = &mat.summary {
+            self.index.publish(&mat.path, mat.stamp, summary);
         }
-        append_lines_to_file(&mat.path, &lines)?;
-        mat.seen_seqs.extend(newly_seen);
         Ok(())
     }
 
@@ -215,33 +275,35 @@ impl WriterState {
         up_to_seq: u64,
         new_header: &SessionHeader,
     ) -> ForkOutcome {
-        let copied_entries = if self.pending.contains_key(from_id) {
+        let mut copied_entries = if self.pending.contains_key(from_id) {
             Vec::new()
         } else {
-            let from_path = match self.resolve_existing_path(from_id) {
-                Ok(Some(p)) => p,
-                Ok(None) => {
-                    return ForkOutcome::CallerErr(PersistenceError::NotFound(from_id.to_string()));
-                }
-                Err(err) => return ForkOutcome::StorageErr(err),
-            };
-            let loaded = match read_session_file(
+            let from_path =
+                match self
+                    .index
+                    .find(&self.sessions_dir, self.blobs.blobs_dir(), from_id)
+                {
+                    Ok(Some((path, _, _))) => path,
+                    Ok(None) => {
+                        return ForkOutcome::CallerErr(PersistenceError::NotFound(
+                            from_id.to_owned(),
+                        ));
+                    }
+                    Err(err) => return ForkOutcome::StorageErr(err),
+                };
+            match scan_session_file(
                 &from_path,
-                Some(&self.blobs),
+                None,
                 self.logger.as_ref(),
                 true,
+                Some(up_to_seq),
             ) {
-                Ok(Some(l)) => l,
+                Ok(Some((loaded, _))) => loaded.entries,
                 Ok(None) => {
                     return ForkOutcome::CallerErr(PersistenceError::NotFound(from_id.to_string()));
                 }
                 Err(err) => return ForkOutcome::StorageErr(err),
-            };
-            loaded
-                .entries
-                .into_iter()
-                .filter(|e| e.seq <= up_to_seq)
-                .collect()
+            }
         };
 
         let mut fresh_header = new_header.clone();
@@ -255,16 +317,16 @@ impl WriterState {
             })
             .max();
 
-        if fresh_header.id == from_id
-            || self.pending.contains_key(&fresh_header.id)
-            || self.materialized.contains_key(&fresh_header.id)
-        {
+        if fresh_header.id == from_id || self.pending.contains_key(&fresh_header.id) {
             return ForkOutcome::CallerErr(PersistenceError::InvalidArgument(format!(
                 "session \"{}\" already exists",
                 fresh_header.id
             )));
         }
-        match find_session_file(&self.sessions_dir, self.blobs.blobs_dir(), &fresh_header.id) {
+        match self
+            .index
+            .find(&self.sessions_dir, self.blobs.blobs_dir(), &fresh_header.id)
+        {
             Ok(Some(_)) => {
                 return ForkOutcome::CallerErr(PersistenceError::InvalidArgument(format!(
                     "session \"{}\" already exists",
@@ -285,20 +347,38 @@ impl WriterState {
                 fresh_header.id
             )));
         }
-        let (lines, seen_seqs) =
-            match build_initial_session_lines(&fresh_header, &copied_entries, &self.blobs) {
-                Ok(res) => res,
-                Err(err) => return ForkOutcome::StorageErr(err),
-            };
-        if let Err(err) = write_new_file_atomic(&child_path, &lines) {
-            return ForkOutcome::StorageErr(err);
-        }
-
+        let mut bytes = Vec::new();
+        let mut cache = HashMap::new();
+        let mut summary = FileSummary::new(fresh_header.clone());
+        let mut write = || -> PersistenceResult<Option<FileStamp>> {
+            push_header(&mut bytes, &fresh_header)?;
+            for entry in &mut copied_entries {
+                // Drop unreadable references before persisting the child. Keep valid addresses on disk.
+                self.blobs.resolve_images(
+                    &mut entry.event,
+                    self.logger.as_ref(),
+                    &mut cache,
+                    false,
+                );
+                push_entry(&mut bytes, entry, &self.blobs)?;
+                self.blobs
+                    .resolve_images(&mut entry.event, self.logger.as_ref(), &mut cache, true);
+                summary.append(entry);
+            }
+            write_new_file_atomic(&child_path, &bytes)
+        };
+        let stamp = match write() {
+            Ok(stamp) => stamp,
+            Err(err) => return ForkOutcome::StorageErr(err),
+        };
+        self.index.publish(&child_path, stamp, &summary);
         self.materialized.insert(
             fresh_header.id.clone(),
             MaterializedSession {
                 path: child_path,
-                seen_seqs,
+                seen_seqs: Some(copied_entries.iter().map(|e| e.seq).collect()),
+                summary: Some(summary),
+                stamp,
             },
         );
 
@@ -322,23 +402,7 @@ enum ForkOutcome {
     StorageErr(PersistenceError),
 }
 
-fn build_initial_session_lines(
-    header: &SessionHeader,
-    entries: &[SessionEntry],
-    blobs: &BlobStore,
-) -> PersistenceResult<(Vec<String>, HashSet<u64>)> {
-    let mut lines = Vec::with_capacity(1 + entries.len());
-    lines.push(serialize_session_header_line(header)?);
-    let mut seen_seqs = HashSet::with_capacity(entries.len());
-    for entry in entries {
-        if seen_seqs.insert(entry.seq) {
-            lines.push(serialize_entry_line(entry, blobs)?);
-        }
-    }
-    Ok((lines, seen_seqs))
-}
-
-fn write_new_file_atomic(path: &Path, lines: &[String]) -> PersistenceResult<()> {
+fn write_new_file_atomic(path: &Path, bytes: &[u8]) -> PersistenceResult<Option<FileStamp>> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -348,67 +412,59 @@ fn write_new_file_atomic(path: &Path, lines: &[String]) -> PersistenceResult<()>
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| PersistenceError::InvalidArgument("invalid session file path".into()))?;
-    let tmp_path = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
-    let mut buf = String::new();
-    for line in lines {
-        buf.push_str(line);
-        if !line.ends_with('\n') {
-            buf.push('\n');
-        }
-    }
-    if let Err(err) = std::fs::write(&tmp_path, buf.as_bytes()) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-    Ok(())
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp_path = path.with_file_name(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let write = || -> std::io::Result<Option<FileStamp>> {
+        let mut file = std::fs::File::create_new(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        let stamp = FileStamp::from_metadata(&file.metadata()?).ok();
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        Ok(stamp)
+    };
+    write()
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp_path);
+        })
+        .map_err(Into::into)
 }
 
-fn append_lines_to_file(path: &Path, lines: &[String]) -> PersistenceResult<()> {
-    if lines.is_empty() {
-        return Ok(());
-    }
+fn append_bytes(
+    path: &Path,
+    buf: &[u8],
+    expected: Option<FileStamp>,
+) -> PersistenceResult<Option<FileStamp>> {
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .append(true)
         .open(path)?;
-    let len = file.metadata()?.len();
-    let mut needs_newline = false;
-    if len > 0 {
+    let before = file.metadata()?;
+    let mut last = *b"\n";
+    if before.len() > 0 {
         file.seek(SeekFrom::End(-1))?;
-        let mut last = [0u8; 1];
         file.read_exact(&mut last)?;
-        if last[0] != b'\n' {
-            needs_newline = true;
-        }
     }
-    let mut buf = String::new();
-    if needs_newline {
-        buf.push('\n');
-    }
-    for line in lines {
-        buf.push_str(line);
-        if !line.ends_with('\n') {
-            buf.push('\n');
-        }
-    }
-    file.write_all(buf.as_bytes())?;
+    let bytes = if last[0] == b'\n' { &buf[1..] } else { buf };
+    file.write_all(bytes)?;
     file.flush()?;
-    Ok(())
+    let after = FileStamp::from_metadata(&file.metadata()?).ok();
+    Ok(after.filter(|s| {
+        expected.is_some()
+            && expected == FileStamp::from_metadata(&before).ok()
+            && s.file_size == before.len() + bytes.len() as u64
+    }))
 }
 
 fn stops_batch_collection(cmd: &WriteCmd) -> bool {
-    matches!(cmd, WriteCmd::ForkSession { .. } | WriteCmd::Shutdown(_))
-}
-
-fn clone_err_res(res: &PersistenceResult<()>) -> PersistenceResult<()> {
-    match res {
-        Ok(()) => Ok(()),
-        Err(err) => Err(PersistenceError::Backend(err.to_string())),
-    }
+    matches!(
+        cmd,
+        WriteCmd::Flush(_) | WriteCmd::ForkSession { .. } | WriteCmd::Shutdown(_)
+    )
 }
 
 pub fn run_writer_loop(
@@ -418,7 +474,27 @@ pub fn run_writer_loop(
     rx: mpsc::Receiver<WriteCmd>,
     last_error: Arc<Mutex<Option<String>>>,
 ) {
+    run_indexed_writer(
+        Arc::new(DirectoryIndex::default()),
+        sessions_dir,
+        blobs,
+        logger,
+        rx,
+        last_error,
+    );
+}
+
+pub(crate) fn run_indexed_writer(
+    index: Arc<DirectoryIndex>,
+    sessions_dir: PathBuf,
+    blobs: BlobStore,
+    logger: Option<cordis::Logger>,
+    rx: mpsc::Receiver<WriteCmd>,
+    last_error: Arc<Mutex<Option<String>>>,
+) {
+    let mut buffer = Vec::new();
     let mut state = WriterState {
+        index,
         sessions_dir,
         blobs,
         logger,
@@ -427,33 +503,19 @@ pub fn run_writer_loop(
     };
     let mut sticky_error: Option<String> = None;
 
+    let mut writes = Vec::with_capacity(MAX_BATCH_COMMANDS);
     while let Ok(first) = rx.recv() {
-        let mut writes = Vec::new();
-        let mut flushes = Vec::new();
-        let mut tail_action: Option<WriteCmd> = None;
-
-        let mut push_cmd = |cmd: WriteCmd| -> bool {
-            let stop = stops_batch_collection(&cmd);
-            match cmd {
-                WriteCmd::CreateSession(_)
-                | WriteCmd::AppendEvents { .. }
-                | WriteCmd::UpdateHeader { .. } => writes.push(cmd),
-                WriteCmd::Flush(reply) => flushes.push(reply),
-                other => tail_action = Some(other),
+        writes.clear();
+        let mut tail_action = None;
+        let batch = std::iter::once(first)
+            .chain(rx.try_iter())
+            .take(MAX_BATCH_COMMANDS);
+        for cmd in batch {
+            if stops_batch_collection(&cmd) {
+                tail_action = Some(cmd);
+                break;
             }
-            stop
-        };
-
-        let mut stopped = push_cmd(first);
-        let mut count = 1usize;
-        while !stopped && count < MAX_BATCH_COMMANDS {
-            match rx.try_recv() {
-                Ok(cmd) => {
-                    count += 1;
-                    stopped = push_cmd(cmd);
-                }
-                Err(_) => break,
-            }
+            writes.push(cmd);
         }
 
         let write_res = if let Some(ref err_msg) = sticky_error {
@@ -462,17 +524,12 @@ pub fn run_writer_loop(
             Ok(())
         } else {
             let mut batch_res = Ok(());
-            for cmd in writes {
-                let res = match cmd {
-                    WriteCmd::CreateSession(header) => state.apply_create_session(header),
-                    WriteCmd::AppendEvents {
-                        session_id,
-                        entries,
-                    } => state.apply_append_events(&session_id, &entries),
-                    WriteCmd::UpdateHeader { session_id, patch } => {
-                        state.apply_update_header(&session_id, &patch)
-                    }
-                    _ => Ok(()),
+            for group in writes.chunk_by(|a, b| {
+                a.append_target().is_some() && a.append_target() == b.append_target()
+            }) {
+                let res = match &group[0] {
+                    WriteCmd::CreateSession(header) => state.apply_create_session(header.clone()),
+                    cmd => state.apply_group(cmd.append_target().unwrap(), group, &mut buffer),
                 };
                 if let Err(err) = res {
                     let msg = err.to_string();
@@ -484,10 +541,6 @@ pub fn run_writer_loop(
             }
             batch_res
         };
-
-        for reply in flushes {
-            reply.send(clone_err_res(&write_res));
-        }
 
         if let Some(action) = tail_action {
             match action {
@@ -516,10 +569,8 @@ pub fn run_writer_loop(
                     let _ = reply.send(write_res);
                     break;
                 }
-                WriteCmd::CreateSession(_)
-                | WriteCmd::AppendEvents { .. }
-                | WriteCmd::UpdateHeader { .. }
-                | WriteCmd::Flush(_) => {}
+                WriteCmd::Flush(reply) => reply.send(write_res),
+                _ => unreachable!("write commands are handled in groups"),
             }
         }
     }

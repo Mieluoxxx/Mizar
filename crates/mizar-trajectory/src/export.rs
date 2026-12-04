@@ -478,11 +478,6 @@ pub fn write_trace_export_atomic(path: &Path, export: &TrajectoryExport) -> std:
         _ => Path::new("."),
     };
 
-    let mut payload = serde_json::to_vec_pretty(export).map_err(|e| {
-        std::io::Error::other(format!("failed to serialize trajectory export: {e}"))
-    })?;
-    payload.push(b'\n');
-
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -492,12 +487,15 @@ pub fn write_trace_export_atomic(path: &Path, export: &TrajectoryExport) -> std:
     let tmp_path = parent_dir.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp_path)?;
-        file.write_all(&payload)?;
-        file.flush()?;
+        let mut writer = std::io::BufWriter::new(&file);
+        serde_json::to_writer_pretty(&mut writer, export).map_err(std::io::Error::from)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+        drop(writer);
         let _ = file.sync_all();
         drop(file);
         std::fs::rename(&tmp_path, path)?;

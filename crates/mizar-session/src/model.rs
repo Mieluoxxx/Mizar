@@ -238,7 +238,7 @@ pub enum SessionEvent {
 }
 
 /// 一次 `Selection` 事件的只读投影。三个字段各自可缺省，`None` 表示「当时未指定」。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSelection {
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -721,13 +721,18 @@ fn shorten_uuids(input: &str) -> String {
     out
 }
 
-/// 从首条用户输入提取简短单行会话标题（剥离 `mizar --resume` 前缀、缩窄绝对路径与 UUID，超 72 字符截断）。
-pub fn derive_session_title(input: &str) -> Option<String> {
-    let first_line = input
+/// A title source line after stripping a pasted resume command, before formatting paths and UUIDs.
+pub(crate) fn session_title_line(input: &str) -> Option<&str> {
+    input
         .lines()
         .map(str::trim)
         .map(strip_mizar_resume_prefix)
-        .find(|line| !line.is_empty())?;
+        .find(|line| !line.is_empty())
+}
+
+/// 从首条用户输入提取简短单行会话标题（剥离 `mizar --resume` 前缀、缩窄绝对路径与 UUID，超 72 字符截断）。
+pub fn derive_session_title(input: &str) -> Option<String> {
+    let first_line = session_title_line(input)?;
     let paths_cleaned = shorten_absolute_paths(first_line);
     let uuid_cleaned = shorten_uuids(&paths_cleaned);
     let collapsed = uuid_cleaned
