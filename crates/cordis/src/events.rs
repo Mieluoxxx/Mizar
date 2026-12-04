@@ -6,8 +6,8 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use futures::future::join_all;
 
@@ -131,7 +131,8 @@ struct HookEntry {
 
 pub struct EventsService {
     next_id: AtomicU64,
-    hooks: Mutex<HashMap<String, Vec<HookEntry>>>,
+    hooks: RwLock<HashMap<String, Arc<[HookEntry]>>>,
+    has_internal_dispatch: AtomicBool,
 }
 
 impl Default for EventsService {
@@ -144,14 +145,15 @@ impl EventsService {
     pub fn new() -> Self {
         Self {
             next_id: AtomicU64::new(1),
-            hooks: Mutex::new(HashMap::new()),
+            hooks: RwLock::new(HashMap::new()),
+            has_internal_dispatch: AtomicBool::new(false),
         }
     }
 
     /// 取出某个事件的当前监听列表快照，并按需触发 `internal/dispatch`。
     /// 锁在返回前立即释放，避免监听函数内部再次操作事件总线时死锁。
-    fn dispatch(&self, mode: DispatchMode, name: &str) -> Vec<HookKind> {
-        if !name.starts_with("internal/") {
+    fn dispatch(&self, mode: DispatchMode, name: &str) -> Option<Arc<[HookEntry]>> {
+        if self.has_internal_dispatch.load(Ordering::Acquire) && !name.starts_with("internal/") {
             self.emit(
                 INTERNAL_DISPATCH,
                 InternalDispatchEvent {
@@ -160,18 +162,15 @@ impl EventsService {
                 },
             );
         }
-        let hooks = self.hooks.lock().unwrap();
-        hooks
-            .get(name)
-            .map(|list| list.iter().map(|entry| entry.kind.clone()).collect())
-            .unwrap_or_default()
+        self.hooks.read().unwrap().get(name).cloned()
     }
 
     /// 广播：同步调用所有监听者，不管返回值。
     pub fn emit<P: Any>(&self, name: &str, payload: P) {
         let any: &dyn Any = &payload;
-        for kind in self.dispatch(DispatchMode::Emit, name) {
-            match kind {
+        let hooks = self.dispatch(DispatchMode::Emit, name);
+        for entry in hooks.as_deref().unwrap_or_default() {
+            match &entry.kind {
                 HookKind::Emit(cb) => cb(any),
                 HookKind::EmitSignal(cb) => cb(),
                 _ => {}
@@ -182,8 +181,9 @@ impl EventsService {
     /// 同步版 `serial`：按顺序调用，谁返回 `Some(result)` 就停下并返回它。
     pub fn bail<P: Any, R: 'static>(&self, name: &str, payload: P) -> Option<R> {
         let any: &dyn Any = &payload;
-        for kind in self.dispatch(DispatchMode::Bail, name) {
-            if let HookKind::Bail(cb) = kind
+        let hooks = self.dispatch(DispatchMode::Bail, name);
+        for entry in hooks.as_deref().unwrap_or_default() {
+            if let HookKind::Bail(cb) = &entry.kind
                 && let Some(boxed) = cb(any)
             {
                 let res = *boxed
@@ -200,8 +200,10 @@ impl EventsService {
         let futs: Vec<_> = {
             let any: &dyn Any = &payload;
             self.dispatch(DispatchMode::Serial, name)
-                .into_iter()
-                .filter_map(|kind| match kind {
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|entry| match &entry.kind {
                     HookKind::Serial(cb) => Some(cb(any)),
                     _ => None,
                 })
@@ -223,8 +225,10 @@ impl EventsService {
         let futs: Vec<_> = {
             let any: &dyn Any = &payload;
             self.dispatch(DispatchMode::Parallel, name)
-                .into_iter()
-                .filter_map(|kind| match kind {
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|entry| match &entry.kind {
                     HookKind::Parallel(cb) => Some(cb(any)),
                     _ => None,
                 })
@@ -247,16 +251,18 @@ impl EventsService {
         O: Send + 'static,
         F: FnOnce(I) -> O + Send + 'static,
     {
-        let hooks: Vec<WaterfallFn> = self
-            .dispatch(DispatchMode::Waterfall, name)
-            .into_iter()
-            .filter_map(|kind| match kind {
+        let snapshot = self.dispatch(DispatchMode::Waterfall, name);
+        let mut hooks = snapshot
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .rev()
+            .filter_map(|entry| match &entry.kind {
                 HookKind::Waterfall(cb) => Some(cb),
                 _ => None,
             })
-            .collect();
-
-        if hooks.is_empty() {
+            .peekable();
+        if hooks.peek().is_none() {
             return inner(input);
         }
 
@@ -272,7 +278,8 @@ impl EventsService {
             Box::new(inner(typed))
         });
 
-        for cb in hooks.into_iter().rev() {
+        for cb in hooks {
+            let cb = Arc::clone(cb);
             let next = current;
             current = Box::new(move |boxed: DynAnySend| cb(boxed, next));
         }
@@ -301,8 +308,10 @@ impl EventsService {
 
         ctx.fiber().effect(&label, move || {
             {
-                let mut hooks = events.hooks.lock().unwrap();
-                let list = hooks.entry(name.clone()).or_default();
+                let mut hooks = events.hooks.write().unwrap();
+                let mut list = hooks
+                    .get(&name)
+                    .map_or_else(Vec::new, |entries| entries.to_vec());
                 let entry = HookEntry {
                     id,
                     priority: options.priority,
@@ -318,16 +327,28 @@ impl EventsService {
                         .unwrap_or(list.len())
                 };
                 list.insert(insert_idx, entry);
+                hooks.insert(name.clone(), list.into());
+                if name == INTERNAL_DISPATCH {
+                    events.has_internal_dispatch.store(true, Ordering::Release);
+                }
             }
             let events_cleanup = Arc::clone(&events);
             Ok::<_, CordisError>(Some(crate::fiber::Cleanup::sync(move || {
-                let mut hooks = events_cleanup.hooks.lock().unwrap();
+                let mut hooks = events_cleanup.hooks.write().unwrap();
                 if let Some(list) = hooks.get_mut(&name) {
-                    if let Some(idx) = list.iter().position(|e| e.id == id) {
-                        list.remove(idx);
-                    }
-                    if list.is_empty() {
+                    if list.len() == 1 && list[0].id == id {
                         hooks.remove(&name);
+                        if name == INTERNAL_DISPATCH {
+                            events_cleanup
+                                .has_internal_dispatch
+                                .store(false, Ordering::Release);
+                        }
+                    } else {
+                        *list = list
+                            .iter()
+                            .filter(|entry| entry.id != id)
+                            .cloned()
+                            .collect();
                     }
                 }
             })))

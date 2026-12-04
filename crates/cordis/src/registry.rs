@@ -1,13 +1,14 @@
 //! 插件登记表：`ctx.plugin()` 和 `ctx.inject()` 的实现（对应 `packages/cordis/src/registry.ts`）。
 
 use std::any::{Any, TypeId};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::context::Context;
-use crate::fiber::{Cleanup, CordisError, Fiber};
+use crate::fiber::{Cleanup, CordisError, Fiber, FiberInner};
 use crate::utils::{BoxError, BoxFuture, DisposableList};
 
 /// 依赖声明：保存所需的服务名列表（保留声明顺序并去重）。
@@ -362,6 +363,7 @@ impl<P: Plugin> ErasedPlugin for P {
 
 /// 同一个插件（不管挂了几份）共享一个 `PluginRuntime`。
 pub struct PluginRuntime {
+    order: u64,
     pub key: PluginKey,
     pub name: Option<String>,
     pub(crate) plugin: Arc<dyn ErasedPlugin>,
@@ -369,14 +371,6 @@ pub struct PluginRuntime {
 }
 
 impl PluginRuntime {
-    pub(crate) fn push_fiber(&self, fiber: Fiber) -> u64 {
-        self.fibers.lock().unwrap().push(fiber)
-    }
-
-    pub(crate) fn remove_fiber(&self, sn: u64) {
-        self.fibers.lock().unwrap().remove(sn);
-    }
-
     pub fn is_empty(&self) -> bool {
         self.fibers.lock().unwrap().is_empty()
     }
@@ -386,9 +380,23 @@ impl PluginRuntime {
     }
 }
 
+#[derive(Default)]
+struct RegistryState {
+    runtimes: Vec<Arc<PluginRuntime>>,
+    // Registration order is (runtime order, fiber serial within that runtime).
+    dependents: HashMap<String, Vec<Dependent>>,
+    last_runtime_order: u64,
+}
+
+struct Dependent {
+    runtime: u64,
+    serial: u64,
+    fiber: Weak<FiberInner>,
+}
+
 pub struct RegistryService {
     counter: AtomicU64,
-    runtimes: Mutex<Vec<Arc<PluginRuntime>>>,
+    state: Mutex<RegistryState>,
 }
 
 impl Default for RegistryService {
@@ -401,8 +409,78 @@ impl RegistryService {
     pub fn new() -> Self {
         Self {
             counter: AtomicU64::new(0),
-            runtimes: Mutex::new(Vec::new()),
+            state: Mutex::new(RegistryState::default()),
         }
+    }
+
+    pub(crate) fn attach(&self, rt: &PluginRuntime, fiber: &Fiber) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        let serial = rt.fibers.lock().unwrap().push(fiber.clone());
+        if state.runtimes.iter().any(|r| r.order == rt.order) {
+            for name in fiber.0.inject.iter() {
+                let list = state.dependents.entry(name.to_owned()).or_default();
+                let pos = list.partition_point(|d| d.runtime <= rt.order);
+                list.insert(
+                    pos,
+                    Dependent {
+                        runtime: rt.order,
+                        serial,
+                        fiber: fiber.downgrade(),
+                    },
+                );
+            }
+        }
+        serial
+    }
+
+    pub(crate) fn detach(&self, rt: &PluginRuntime, fiber: &FiberInner, serial: u64) {
+        let mut state = self.state.lock().unwrap();
+        let mut fibers = rt.fibers.lock().unwrap();
+        fibers.remove(serial);
+        for name in fiber.inject.iter() {
+            if let Some(list) = state.dependents.get_mut(name) {
+                list.retain(|d| (d.runtime, d.serial) != (rt.order, serial));
+                if list.is_empty() {
+                    state.dependents.remove(name);
+                }
+            }
+        }
+        if fibers.is_empty() {
+            state.runtimes.retain(|r| r.order != rt.order);
+        }
+    }
+
+    pub(crate) fn last_runtime_order(&self) -> u64 {
+        self.state.lock().unwrap().last_runtime_order
+    }
+
+    // Snapshot one runtime at a time: a reentrant listener may mount/detach fibers on later runtimes.
+    pub(crate) fn next_dependents(
+        &self,
+        names: &[&str],
+        after: u64,
+        through: u64,
+    ) -> Option<(u64, Vec<Fiber>)> {
+        let state = self.state.lock().unwrap();
+        let tails = || {
+            names.iter().filter_map(|name| {
+                let list = state.dependents.get(*name)?;
+                Some(&list[list.partition_point(|d| d.runtime <= after)..])
+            })
+        };
+        let order = tails()
+            .filter_map(|tail| Some(tail.first()?.runtime))
+            .min()
+            .filter(|order| *order <= through)?;
+        let mut fibers = BTreeMap::new();
+        for tail in tails() {
+            for d in tail.iter().take_while(|d| d.runtime == order) {
+                if let Some(fiber) = d.fiber.upgrade() {
+                    fibers.insert(d.serial, Fiber::from_inner(fiber));
+                }
+            }
+        }
+        Some((order, fibers.into_values().collect()))
     }
 
     /// 每个插件实例分配一个递增 `uid`（根 Fiber 为 0，插件从 1 开始）。
@@ -419,8 +497,8 @@ impl RegistryService {
     }
 
     pub fn get_by_key(&self, key: &PluginKey) -> Option<Arc<PluginRuntime>> {
-        let runtimes = self.runtimes.lock().unwrap();
-        runtimes.iter().find(|r| &r.key == key).cloned()
+        let state = self.state.lock().unwrap();
+        state.runtimes.iter().find(|r| &r.key == key).cloned()
     }
 
     pub fn has<P: Plugin>(&self, plugin: &P) -> bool {
@@ -428,8 +506,8 @@ impl RegistryService {
     }
 
     pub fn has_key(&self, key: &PluginKey) -> bool {
-        let runtimes = self.runtimes.lock().unwrap();
-        runtimes.iter().any(|r| &r.key == key)
+        let state = self.state.lock().unwrap();
+        state.runtimes.iter().any(|r| &r.key == key)
     }
 
     /// 删除一个插件（按实例或类型）：卸载它的全部 Fiber 实例。
@@ -443,9 +521,14 @@ impl RegistryService {
 
     pub fn delete_by_key(&self, key: &PluginKey) -> Option<Arc<PluginRuntime>> {
         let removed = {
-            let mut runtimes = self.runtimes.lock().unwrap();
-            let idx = runtimes.iter().position(|r| &r.key == key)?;
-            runtimes.remove(idx)
+            let mut state = self.state.lock().unwrap();
+            let idx = state.runtimes.iter().position(|r| &r.key == key)?;
+            let rt = state.runtimes.remove(idx);
+            state.dependents.retain(|_, list| {
+                list.retain(|d| d.runtime != rt.order);
+                !list.is_empty()
+            });
+            rt
         };
         for fiber in removed.fibers() {
             drop(fiber.dispose());
@@ -455,7 +538,7 @@ impl RegistryService {
 
     /// 按注册顺序返回当前所有 `PluginRuntime` 的快照。
     pub fn values(&self) -> Vec<Arc<PluginRuntime>> {
-        self.runtimes.lock().unwrap().clone()
+        self.state.lock().unwrap().runtimes.clone()
     }
 
     /// `ctx.inject(['a'], cb)`：创建一个只有依赖声明的匿名子插件。
@@ -486,21 +569,23 @@ impl RegistryService {
         let inject = plugin.inject();
 
         let runtime = {
-            let mut runtimes = self.runtimes.lock().unwrap();
-            if let Some(existing) = runtimes.iter().find(|r| r.key == key) {
+            let mut state = self.state.lock().unwrap();
+            if let Some(existing) = state.runtimes.iter().find(|r| r.key == key) {
                 Arc::clone(existing)
             } else {
                 let name = plugin
                     .name()
                     .filter(|s| !s.is_empty() && *s != "apply")
                     .map(str::to_string);
+                state.last_runtime_order += 1;
                 let rt = Arc::new(PluginRuntime {
+                    order: state.last_runtime_order,
                     key,
                     name,
                     plugin: Arc::new(plugin),
                     fibers: Mutex::new(DisposableList::new()),
                 });
-                runtimes.push(Arc::clone(&rt));
+                state.runtimes.push(Arc::clone(&rt));
                 rt
             }
         };

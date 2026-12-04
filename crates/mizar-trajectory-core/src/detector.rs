@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Value, json};
+use std::sync::OnceLock;
 
 use crate::model::{
     RecordKind, Severity, TraceEvent, TraceEventKind, TrajectoryFinding, TrajectorySnapshot,
@@ -231,14 +232,22 @@ fn push_r06_for_record(
     }
 }
 
+enum CallArguments {
+    Record(usize),
+    // Public push_event also accepts events without a folded record to refer back to.
+    Detached { name: String, canon: String },
+}
+
 /// 增量轨迹异常检测器：按事件逐条维护 R01..R05 状态机，并对新完成的记录增量执行 R06 检测。
 pub struct IncrementalDetector {
     cfg: DetectorConfig,
     repeat_streak: Option<RepeatStreak>,
     error_streak: usize,
     error_last_info: Option<(Option<u64>, Option<usize>, u64, String)>,
-    call_meta: HashMap<String, (u64, usize, String, String)>,
-    denied_keys: HashSet<(String, String)>,
+    call_meta: HashMap<String, (u64, usize, CallArguments)>,
+    denied_keys: HashMap<String, HashSet<String>>,
+    active_repeat: OnceLock<Option<TrajectoryFinding>>,
+    active_error: OnceLock<Option<TrajectoryFinding>>,
     open_steps: HashMap<(u64, usize), u64>,
     open_tools: HashMap<String, (u64, usize, u64, String)>,
     current_turn: Option<u64>,
@@ -257,7 +266,9 @@ impl IncrementalDetector {
             error_streak: 0,
             error_last_info: None,
             call_meta: HashMap::new(),
-            denied_keys: HashSet::new(),
+            denied_keys: HashMap::new(),
+            active_repeat: OnceLock::new(),
+            active_error: OnceLock::new(),
             open_steps: HashMap::new(),
             open_tools: HashMap::new(),
             current_turn: None,
@@ -269,24 +280,50 @@ impl IncrementalDetector {
         }
     }
 
+    fn repeat_finding(&self) -> Option<&TrajectoryFinding> {
+        self.active_repeat
+            .get_or_init(|| {
+                self.repeat_streak
+                    .as_ref()
+                    .and_then(|s| repeat_streak_to_finding(s, &self.cfg))
+            })
+            .as_ref()
+    }
+
+    fn error_finding(&self) -> Option<&TrajectoryFinding> {
+        self.active_error
+            .get_or_init(|| {
+                self.error_last_info
+                    .as_ref()
+                    .and_then(|info| error_streak_to_finding(self.error_streak, info, &self.cfg))
+            })
+            .as_ref()
+    }
+
     fn flush_repeat(&mut self) {
         if let Some(s) = self.repeat_streak.take()
-            && let Some(f) = repeat_streak_to_finding(&s, &self.cfg)
+            && let Some(f) = self
+                .active_repeat
+                .take()
+                .unwrap_or_else(|| repeat_streak_to_finding(&s, &self.cfg))
         {
-            if let Some(seq) = f.seq {
-                self.settled_r01_seqs.insert(seq);
-            }
+            self.settled_r01_seqs.insert(s.last_seq);
             self.settled_event_findings.push(f);
         }
+        self.active_repeat.take();
     }
 
     fn flush_errors(&mut self) {
         let cnt = std::mem::take(&mut self.error_streak);
         if let Some(info) = self.error_last_info.take()
-            && let Some(f) = error_streak_to_finding(cnt, &info, &self.cfg)
+            && let Some(f) = self
+                .active_error
+                .take()
+                .unwrap_or_else(|| error_streak_to_finding(cnt, &info, &self.cfg))
         {
             self.settled_event_findings.push(f);
         }
+        self.active_error.take();
     }
 
     /// 推进单条事件并同步消费所有连续已决（耗时确定）的折叠记录用于 R06 检测。
@@ -347,13 +384,39 @@ impl IncrementalDetector {
                 arguments,
             } => {
                 let canon = canonicalize_args_str(arguments);
-                self.call_meta
-                    .insert(call_id.clone(), (*turn, *step, name.clone(), canon.clone()));
+                // Online folding just appended this call. Offline replay supplies the complete ledger.
+                let matches_call = |r: &TrajectoryRecord| {
+                    r.seq == ev.seq
+                        && r.call_id.as_ref() == Some(call_id)
+                        && r.input_detail.is_some()
+                };
+                let index = records
+                    .last()
+                    .filter(|r| matches_call(r))
+                    .map(|_| records.len() - 1)
+                    .or_else(|| {
+                        records
+                            .binary_search_by_key(&ev.seq, |r| r.seq)
+                            .ok()
+                            .filter(|&i| matches_call(&records[i]))
+                    });
+                let args = index.map_or_else(
+                    || CallArguments::Detached {
+                        name: name.clone(),
+                        canon: canon.clone(),
+                    },
+                    CallArguments::Record,
+                );
+                self.call_meta.insert(call_id.clone(), (*turn, *step, args));
                 self.open_tools
                     .insert(call_id.clone(), (*turn, *step, ev.seq, name.clone()));
 
                 // R03：如果同工具同参数之前被拦截过仍重试
-                if self.denied_keys.contains(&(name.clone(), canon.clone())) {
+                if self
+                    .denied_keys
+                    .get(name)
+                    .is_some_and(|args| args.contains(&canon))
+                {
                     self.settled_event_findings.push(TrajectoryFinding {
                         rule_id: "R03_RETRY_AFTER_DENIED".to_string(),
                         severity: Severity::Warn,
@@ -375,6 +438,7 @@ impl IncrementalDetector {
                 // R01：连续相同调用统计
                 match &mut self.repeat_streak {
                     Some(s) if s.name == *name && s.canonical_args == canon => {
+                        self.active_repeat.take();
                         s.count += 1;
                         s.turn = *turn;
                         s.step = *step;
@@ -405,11 +469,26 @@ impl IncrementalDetector {
                 let turn = meta.map(|m| m.0).or(self.current_turn);
                 let step = meta.map(|m| m.1);
 
-                if *blocked && let Some((_, _, orig_name, canon)) = meta {
-                    self.denied_keys.insert((orig_name.clone(), canon.clone()));
+                if *blocked && let Some((_, _, args)) = meta {
+                    let key = match args {
+                        CallArguments::Record(i) => records.get(*i).and_then(|rec| {
+                            Some((
+                                rec.tool_name.as_ref()?,
+                                canonicalize_args_str(rec.input_detail.as_deref()?),
+                            ))
+                        }),
+                        CallArguments::Detached { name, canon } => Some((name, canon.clone())),
+                    };
+                    if let Some((name, canon)) = key {
+                        self.denied_keys
+                            .entry(name.clone())
+                            .or_default()
+                            .insert(canon);
+                    }
                 }
 
                 if *is_error {
+                    self.active_error.take();
                     self.error_streak += 1;
                     self.error_last_info = Some((turn, step, ev.seq, name.clone()));
                 } else {
@@ -470,18 +549,8 @@ impl IncrementalDetector {
     ) -> Vec<TrajectoryFinding> {
         let mut out = Vec::new();
         out.extend(self.settled_event_findings[event_cursor..].iter().cloned());
-        if let Some(f) = self
-            .repeat_streak
-            .as_ref()
-            .and_then(|s| repeat_streak_to_finding(s, &self.cfg))
-        {
-            out.push(f);
-        }
-        if let Some(info) = &self.error_last_info
-            && let Some(f) = error_streak_to_finding(self.error_streak, info, &self.cfg)
-        {
-            out.push(f);
-        }
+        out.extend(self.repeat_finding().cloned());
+        out.extend(self.error_finding().cloned());
         out.extend(self.settled_r06_findings[r06_cursor..].iter().cloned());
         out
     }
@@ -489,18 +558,8 @@ impl IncrementalDetector {
     /// 输出与全量 `detect_anomalies` 完全等价的当前告警列表（不改变未闭合尾链状态）。
     pub fn findings(&self, records: &[TrajectoryRecord]) -> Vec<TrajectoryFinding> {
         let mut out = self.settled_event_findings.clone();
-        if let Some(f) = self
-            .repeat_streak
-            .as_ref()
-            .and_then(|s| repeat_streak_to_finding(s, &self.cfg))
-        {
-            out.push(f);
-        }
-        if let Some(info) = &self.error_last_info
-            && let Some(f) = error_streak_to_finding(self.error_streak, info, &self.cfg)
-        {
-            out.push(f);
-        }
+        out.extend(self.repeat_finding().cloned());
+        out.extend(self.error_finding().cloned());
         out.extend(self.settled_r06_findings.iter().cloned());
         for rec in records.iter().skip(self.next_r06_record_idx) {
             push_r06_for_record(rec, &self.cfg, &mut out);
@@ -511,22 +570,35 @@ impl IncrementalDetector {
     /// 包含在线守卫直接记录的 `Anomaly` 事件（对 `GUARD_REPEAT_TOOL` 与 R01 同 seq 去重）。
     pub fn findings_with_guards(&self, records: &[TrajectoryRecord]) -> Vec<TrajectoryFinding> {
         let mut out = self.findings(records);
-        let tail_r01_seq = self
-            .repeat_streak
-            .as_ref()
-            .and_then(|s| repeat_streak_to_finding(s, &self.cfg))
-            .and_then(|f| f.seq);
-
-        for g in &self.guard_anomalies {
-            if g.rule_id == "GUARD_REPEAT_TOOL"
-                && let Some(seq) = g.seq
-                && (self.settled_r01_seqs.contains(&seq) || tail_r01_seq == Some(seq))
-            {
-                continue;
-            }
-            out.push(g.clone());
-        }
+        out.extend(self.visible_guards().cloned());
         out
+    }
+
+    fn visible_guards(&self) -> impl Iterator<Item = &TrajectoryFinding> {
+        let tail_seq = self.repeat_finding().and_then(|f| f.seq);
+        self.guard_anomalies.iter().filter(move |g| {
+            !(g.rule_id == "GUARD_REPEAT_TOOL"
+                && g.seq.is_some_and(|seq| {
+                    self.settled_r01_seqs.contains(&seq) || tail_seq == Some(seq)
+                }))
+        })
+    }
+
+    pub fn finding_counts_with_guards(&self, records: &[TrajectoryRecord]) -> (usize, bool) {
+        let mut pending = Vec::new();
+        for rec in &records[self.next_r06_record_idx.min(records.len())..] {
+            push_r06_for_record(rec, &self.cfg, &mut pending);
+        }
+        self.settled_event_findings
+            .iter()
+            .chain(self.repeat_finding())
+            .chain(self.error_finding())
+            .chain(&self.settled_r06_findings)
+            .chain(&pending)
+            .chain(self.visible_guards())
+            .fold((0, false), |(n, errors), f| {
+                (n + 1, errors || f.severity == Severity::Error)
+            })
     }
 }
 

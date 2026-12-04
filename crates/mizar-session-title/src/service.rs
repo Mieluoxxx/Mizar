@@ -14,7 +14,7 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 use crate::format::{format_session_title, parse_model_title_output};
-use crate::prompt::{build_title_messages, extract_user_messages};
+use crate::prompt::session_title_messages;
 
 pub const SERVICE_SESSION_TITLE: &str = "sessionTitle";
 pub const DEFAULT_REFRESH_INTERVAL_TURNS: u64 = 20;
@@ -179,11 +179,9 @@ impl SessionTitleRuntime {
             return;
         };
 
-        let user_messages = extract_user_messages(&session.all_entries());
-        if user_messages.is_empty() {
-            drop(in_flight_guard);
+        let Some(messages) = session_title_messages(&session) else {
             return;
-        }
+        };
 
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             drop(in_flight_guard);
@@ -224,7 +222,7 @@ impl SessionTitleRuntime {
             if let Err(err) = rt
                 .run_generation_and_apply(GenerationParams {
                     session,
-                    user_messages,
+                    messages,
                     provider,
                     model,
                     reasoning_effort: cfg.reasoning_effort.or(Some(ReasoningEffort::Low)),
@@ -269,10 +267,7 @@ impl SessionTitleRuntime {
             fallback_model.as_deref(),
         )?;
 
-        let user_messages = extract_user_messages(&session.all_entries());
-        if user_messages.is_empty() {
-            return Err(SessionTitleError::NoUserMessages);
-        }
+        let messages = session_title_messages(&session).ok_or(SessionTitleError::NoUserMessages)?;
 
         let header = session.header();
         let ts_ms = header.created_at_ms;
@@ -281,7 +276,7 @@ impl SessionTitleRuntime {
 
         self.run_generation_and_apply(GenerationParams {
             session,
-            user_messages,
+            messages,
             provider: eff_provider,
             model: eff_model,
             reasoning_effort: cfg.reasoning_effort.or(Some(ReasoningEffort::Low)),
@@ -306,7 +301,7 @@ impl SessionTitleRuntime {
             .map_err(|err| SessionTitleError::LlmUnavailable(err.to_string()))?;
 
         let opts = GenerateOptions {
-            messages: build_title_messages(&params.user_messages),
+            messages: params.messages,
             tools: Vec::new(),
             model: params.model,
             supports_images: None,
@@ -354,7 +349,7 @@ impl SessionTitleRuntime {
 
 struct GenerationParams {
     session: Arc<Session>,
-    user_messages: Vec<String>,
+    messages: Vec<mizar_llm::Message>,
     provider: Option<String>,
     model: Option<String>,
     reasoning_effort: Option<ReasoningEffort>,

@@ -6,9 +6,9 @@ pub mod export;
 pub mod guard;
 
 pub use collector::{
-    EVENT_TRAJECTORY_ANOMALY, EVENT_TRAJECTORY_EVENT, TrajectoryAnomalyEvent, TrajectoryConfig,
-    TrajectoryContextExt, TrajectoryEventEmitted, TrajectoryRuntime, trace_events_from_entries,
-    trace_events_from_session,
+    AnomalyFinding, EVENT_TRAJECTORY_ANOMALY, EVENT_TRAJECTORY_EVENT, TrajectoryAnomalyEvent,
+    TrajectoryConfig, TrajectoryContextExt, TrajectoryEventEmitted, TrajectoryRuntime,
+    TrajectoryStatsSummary, trace_events_from_entries, trace_events_from_session,
 };
 pub use export::{
     DEFAULT_TOOL_RESULT_SUMMARY_MAX_CHARS, TRAJECTORY_EXPORT_SCHEMA_VERSION, TraceCompactionEvent,

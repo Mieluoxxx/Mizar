@@ -216,12 +216,19 @@ fn is_protected_tool_result(tool_name: &str, args: Option<&Value>) -> bool {
     false
 }
 
-fn parse_read_key(workspace: Option<&str>, args: &Value) -> Option<ReadKey> {
+fn parse_read_key(
+    workspace: Option<&str>,
+    args: &Value,
+    paths: &mut HashMap<String, String>,
+) -> Option<ReadKey> {
     let raw_path = extract_read_raw_path(args)?;
     if raw_path.contains("://") {
         return None;
     }
-    let norm = normalize_read_key_path(workspace, raw_path);
+    let norm = paths
+        .entry(raw_path.to_owned())
+        .or_insert_with(|| normalize_read_key_path(workspace, raw_path))
+        .clone();
     let offset = args
         .get("offset")
         .and_then(Value::as_u64)
@@ -275,33 +282,32 @@ fn is_useless_result(tool_name: &str, content: &str, is_error: bool) -> bool {
 }
 
 fn collect_tool_calls<'a>(
-    visible: &'a [SessionEntry],
-    all_entries: &'a [SessionEntry],
+    mut needed: HashSet<&'a str>,
+    entries: impl Iterator<Item = &'a SessionEntry>,
 ) -> HashMap<&'a str, (&'a str, Option<Value>)> {
-    let mut map = HashMap::new();
-    let mut ingest = |entries: &'a [SessionEntry]| {
-        for entry in entries {
-            if let SessionEvent::Assistant { blocks, .. } = &entry.event {
-                for b in blocks {
-                    if let ContentBlock::ToolCall {
-                        id,
-                        name,
-                        arguments,
-                    } = b
-                    {
-                        let parsed = serde_json::from_str::<Value>(arguments).ok();
-                        map.insert(id.as_str(), (name.as_str(), parsed));
-                    }
+    let mut calls = HashMap::new();
+    for entry in entries {
+        if needed.is_empty() {
+            break;
+        }
+        if let SessionEvent::Assistant { blocks, .. } = &entry.event {
+            for block in blocks.iter().rev() {
+                if let ContentBlock::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                } = block
+                    && needed.remove(id.as_str())
+                {
+                    calls.insert(
+                        id.as_str(),
+                        (name.as_str(), serde_json::from_str(arguments).ok()),
+                    );
                 }
             }
         }
-    };
-    // 若跨压缩边界存在引用早期 Assistant 的工具结果，优先按全量历史填充再由可见区覆盖最新调用
-    if all_entries.len() > visible.len() {
-        ingest(all_entries);
     }
-    ingest(visible);
-    map
+    calls
 }
 
 /// 纯规划函数：基于当前可见表面日志、`ToolResultPrune` 映射与提示词缓存边界计算本次应追加的剪枝标记。
@@ -312,18 +318,33 @@ pub fn plan_tail_pruning(
     workspace: Option<&str>,
     opts: &TailPruneOptions,
 ) -> TailPrunePlan {
-    if (!opts.supersede_reads && !opts.drop_useless) || visible.is_empty() {
+    let history = if all_entries.is_empty() {
+        visible
+    } else {
+        all_entries
+    };
+    plan_pruning(
+        visible.len(),
+        |i| &visible[i],
+        history,
+        pruned_map,
+        workspace,
+        opts,
+    )
+}
+
+fn plan_pruning<'a>(
+    len: usize,
+    entry_at: impl Fn(usize) -> &'a SessionEntry,
+    all_entries: &'a [SessionEntry],
+    pruned_map: &HashMap<u64, String>,
+    workspace: Option<&str>,
+    opts: &TailPruneOptions,
+) -> TailPrunePlan {
+    if (!opts.supersede_reads && !opts.drop_useless) || len == 0 {
         return TailPrunePlan::default();
     }
-
-    let idle_flushed = idle_flush_due(
-        if all_entries.is_empty() {
-            visible
-        } else {
-            all_entries
-        },
-        opts,
-    );
+    let idle_flushed = idle_flush_due(all_entries, opts);
     let suffix_limit = if opts.preserve_warm_prefix {
         0
     } else {
@@ -333,13 +354,46 @@ pub fn plan_tail_pruning(
         return TailPrunePlan::default();
     }
 
-    let tool_calls = collect_tool_calls(visible, all_entries);
+    let mut start = 0;
+    if !idle_flushed {
+        let mut suffix_tokens = 0u64;
+        start = len;
+        while start > 0 && suffix_tokens <= suffix_limit {
+            start -= 1;
+            suffix_tokens = suffix_tokens.saturating_add(estimate_entry_tokens_with_pruned(
+                entry_at(start),
+                pruned_map,
+            ));
+        }
+    }
+    let window = || (start..len).map(|i| (i, entry_at(i)));
+    let mut paths = HashMap::new();
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut superseded_seqs: HashSet<u64> = HashSet::new();
 
     if opts.supersede_reads {
         let mut newer_by_key: HashMap<ReadKey, NewerReadState> = HashMap::new();
-        for (idx, entry) in visible.iter().enumerate().rev() {
+        let needed = window()
+            .filter_map(|(_, e)| match &e.event {
+                SessionEvent::ToolResult {
+                    name, tool_call_id, ..
+                } if name == "read" && !pruned_map.contains_key(&e.seq) => {
+                    Some(tool_call_id.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        // Newest visible call wins, including duplicate IDs. Only unresolved calls cross a checkpoint.
+        let fallback = if all_entries.len() > len {
+            all_entries
+        } else {
+            &[]
+        };
+        let tool_calls = collect_tool_calls(
+            needed,
+            (0..len).rev().map(&entry_at).chain(fallback.iter().rev()),
+        );
+        for (idx, entry) in window().rev() {
             let SessionEvent::ToolResult {
                 tool_call_id,
                 name,
@@ -362,7 +416,7 @@ pub fn plan_tail_pruning(
             let Some(args) = call_args.as_ref() else {
                 continue;
             };
-            let Some(key) = parse_read_key(workspace, args) else {
+            let Some(key) = parse_read_key(workspace, args, &mut paths) else {
                 continue;
             };
 
@@ -402,24 +456,18 @@ pub fn plan_tail_pruning(
     }
 
     if opts.drop_useless {
-        for (idx, entry) in visible.iter().enumerate() {
+        for (idx, entry) in window() {
             let SessionEvent::ToolResult {
-                tool_call_id,
                 name,
                 content,
                 is_error,
                 images,
+                ..
             } = &entry.event
             else {
                 continue;
             };
             if pruned_map.contains_key(&entry.seq) || superseded_seqs.contains(&entry.seq) {
-                continue;
-            }
-            let call_args = tool_calls
-                .get(tool_call_id.as_str())
-                .and_then(|(_, a)| a.as_ref());
-            if is_protected_tool_result(name, call_args) {
                 continue;
             }
             if images.is_empty() && is_useless_result(name, content, *is_error) {
@@ -446,40 +494,8 @@ pub fn plan_tail_pruning(
     }
     candidates.sort_by_key(|c| c.visible_idx);
 
-    let selected: Vec<Candidate> = if idle_flushed {
-        candidates
-    } else {
-        let mut suffix_tokens = 0u64;
-        let mut next_cand = candidates.len();
-        let mut kept_reversed = Vec::new();
-
-        for idx in (0..visible.len()).rev() {
-            if suffix_tokens > suffix_limit || next_cand == 0 {
-                break;
-            }
-            while next_cand > 0 && candidates[next_cand - 1].visible_idx == idx {
-                next_cand -= 1;
-                let popped = &candidates[next_cand];
-                kept_reversed.push(Candidate {
-                    visible_idx: popped.visible_idx,
-                    target_seq: popped.target_seq,
-                    notice: popped.notice,
-                    tokens_saved: popped.tokens_saved,
-                });
-            }
-            suffix_tokens = suffix_tokens
-                .saturating_add(estimate_entry_tokens_with_pruned(&visible[idx], pruned_map));
-        }
-        kept_reversed.reverse();
-        kept_reversed
-    };
-
-    if selected.is_empty() {
-        return TailPrunePlan::default();
-    }
-
-    let tokens_saved: u64 = selected.iter().map(|c| c.tokens_saved).sum();
-    let items = selected
+    let tokens_saved: u64 = candidates.iter().map(|c| c.tokens_saved).sum();
+    let items = candidates
         .into_iter()
         .map(|c| PruneMarker {
             target_seq: c.target_seq,
@@ -510,46 +526,48 @@ pub(crate) fn prune_session_tail_cancellable(
     opts: &TailPruneOptions,
     cancel: Option<&CancellationToken>,
 ) -> TailPruneReport {
-    if cancel.is_some_and(CancellationToken::is_cancelled)
-        || (opts.preserve_warm_prefix
-            && !session.with_all_entries(|entries| idle_flush_due(entries, opts)))
-    {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
         return TailPruneReport::default();
     }
-    let visible = session.visible_log();
-    let all_entries = session.all_entries();
-    let pruned_map = session.pruned_map();
-    let plan = plan_tail_pruning(&visible, &all_entries, &pruned_map, workspace, opts);
-    if plan.items.is_empty() {
-        return TailPruneReport {
+    let (report, pruned_items) = session.with_visible_and_pruned(|log, visible, pruned| {
+        let plan = plan_pruning(
+            visible.len(),
+            |i| &log[visible[i]],
+            log,
+            pruned,
+            workspace,
+            opts,
+        );
+        let report = TailPruneReport {
+            pruned_count: plan.items.len(),
+            tokens_saved: plan.tokens_saved,
             idle_flushed: plan.idle_flushed,
-            ..Default::default()
         };
+        let items = plan
+            .items
+            .into_iter()
+            .map(|item| {
+                let idx = log
+                    .binary_search_by_key(&item.target_seq, |e| e.seq)
+                    .expect("selected visible result");
+                let SessionEvent::ToolResult { content, .. } = &log[idx].event else {
+                    unreachable!()
+                };
+                PrunedToolResult {
+                    target_seq: item.target_seq,
+                    replacement: item.notice.to_owned(),
+                    original_chars: content.chars().count(),
+                }
+            })
+            .collect();
+        (report, items)
+    });
+    if report.pruned_count == 0 {
+        return report;
     }
-    let chars_by_seq: HashMap<u64, usize> = visible
-        .iter()
-        .filter_map(|e| match &e.event {
-            SessionEvent::ToolResult { content, .. } => Some((e.seq, content.chars().count())),
-            _ => None,
-        })
-        .collect();
-    let pruned_count = plan.items.len();
-    let pruned_items: Vec<PrunedToolResult> = plan
-        .items
-        .into_iter()
-        .map(|item| PrunedToolResult {
-            target_seq: item.target_seq,
-            replacement: item.notice.to_string(),
-            original_chars: chars_by_seq.get(&item.target_seq).copied().unwrap_or(0),
-        })
-        .collect();
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return TailPruneReport::default();
     }
     session.append_prune(pruned_items);
-    TailPruneReport {
-        pruned_count,
-        tokens_saved: plan.tokens_saved,
-        idle_flushed: plan.idle_flushed,
-    }
+    report
 }
