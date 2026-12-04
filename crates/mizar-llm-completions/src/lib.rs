@@ -11,9 +11,9 @@ use cordis::{BoxError, BoxFuture, Cleanup, Context, Inject, Plugin};
 use futures::channel::mpsc;
 use mizar_llm::{
     BoxChunkStream, CacheRetention, ContentBlock, ContentBlockKind, FinishReason, GenerateOptions,
-    ImageAttachment, LlmAdapter, LlmContextExt, LlmError, LlmErrorCode, Message, ModelInfo,
-    ProviderInfo, ReasoningEffort, ReplayEnvelope, SessionAffinityMode, SseEvent, StreamChunk,
-    TokenUsage, clamp_openai_prompt_cache_key, classify_inband_error_value,
+    ImageAttachment, LlmAdapter, LlmContextExt, LlmError, LlmErrorCode, Message, ModelCatalog,
+    ModelInfo, ModelRouteInfo, ProviderInfo, ReasoningEffort, ReplayEnvelope, SessionAffinityMode,
+    SseEvent, StreamChunk, TokenUsage, clamp_openai_prompt_cache_key, classify_inband_error_value,
     classify_non_json_sse_frame, detect_session_affinity_mode, push_session_affinity_headers,
     resolve_cache_retention,
 };
@@ -137,7 +137,7 @@ pub fn to_wire(message: &Message, provider: &str, model: &str) -> Value {
                     parts.push(json!({ "type": "text", "text": content }));
                 }
                 parts.extend(images.iter().map(image_block));
-                json!({ "role": "user", "content": parts })
+                user_parts(parts)
             }
         }
         Message::Tool {
@@ -145,14 +145,17 @@ pub fn to_wire(message: &Message, provider: &str, model: &str) -> Value {
             tool_call_id,
             images,
             ..
-        } => json!({
-            "role": "tool",
-            "content": if images.is_empty() { json!(content) } else { json!(format!("{content}\n(see attached image)")) },
-            "tool_call_id": tool_call_id,
-        }),
+        } => {
+            let mut tool = json!({ "role": "tool", "tool_call_id": tool_call_id });
+            tool["content"] = Value::String(if images.is_empty() {
+                content.clone()
+            } else {
+                format!("{content}\n(see attached image)")
+            });
+            tool
+        }
         Message::Assistant { blocks, replay } => {
             let text = message.text_content();
-            let reasoning = message.reasoning_content();
             let calls: Vec<Value> = blocks
                 .iter()
                 .filter_map(|b| match b {
@@ -180,21 +183,23 @@ pub fn to_wire(message: &Message, provider: &str, model: &str) -> Value {
                     if text.is_empty() {
                         Value::Null
                     } else {
-                        json!(text)
+                        Value::String(text)
                     },
                 );
                 obj.insert("tool_calls".to_string(), Value::Array(calls));
             } else {
-                obj.insert("content".to_string(), json!(text));
+                obj.insert("content".to_string(), Value::String(text));
             }
 
             // 仅当由同协议/同路由/同模型生成时保留 reasoning_content 供同轮工具续传。
-            if !reasoning.is_empty()
-                && replay
-                    .as_ref()
-                    .is_some_and(|r| r.matches(PROTOCOL_COMPLETIONS, provider, model))
+            if replay
+                .as_ref()
+                .is_some_and(|r| r.matches(PROTOCOL_COMPLETIONS, provider, model))
             {
-                obj.insert("reasoning_content".to_string(), json!(reasoning));
+                let reasoning = message.reasoning_content();
+                if !reasoning.is_empty() {
+                    obj.insert("reasoning_content".to_string(), Value::String(reasoning));
+                }
             }
 
             Value::Object(obj)
@@ -203,7 +208,13 @@ pub fn to_wire(message: &Message, provider: &str, model: &str) -> Value {
 }
 
 fn image_block(img: &ImageAttachment) -> Value {
-    json!({"type": "image_url", "image_url": {"url": img.data_url()}})
+    let mut block = json!({"type": "image_url"});
+    block["image_url"]["url"] = Value::String(img.data_url());
+    block
+}
+
+fn user_parts(parts: Vec<Value>) -> Value {
+    Value::from_iter([("role", "user".into()), ("content", Value::Array(parts))])
 }
 
 fn effort_str(effort: ReasoningEffort) -> &'static str {
@@ -253,15 +264,15 @@ pub fn build_request_body(
             }
         }
         if !attachments.is_empty() {
-            messages.push(json!({"role": "user", "content": attachments}));
+            messages.push(user_parts(attachments));
         }
     }
 
     let mut body = json!({
         "model": model,
         "stream": true,
-        "messages": messages,
     });
+    body["messages"] = Value::Array(messages);
 
     let retention =
         resolve_cache_retention(options.cache_retention.or(config.default_cache_retention));
@@ -778,6 +789,7 @@ impl SseStreamDecoder for CompletionsSseDecoder {
 
 pub struct CompletionsAdapter {
     config: CompletionsConfig,
+    models: Arc<ModelCatalog>,
     client: reqwest::Client,
 }
 
@@ -786,8 +798,23 @@ impl CompletionsAdapter {
         Self::with_client(config, shared_http_client())
     }
 
-    pub fn with_client(config: CompletionsConfig, client: reqwest::Client) -> Self {
-        Self { config, client }
+    pub fn with_client(mut config: CompletionsConfig, client: reqwest::Client) -> Self {
+        let models = Arc::new(ModelCatalog::new(std::mem::take(&mut config.models)));
+        Self::with_model_catalog(config, models, client)
+    }
+
+    /// 路由内的各模型目标共享同一快照，目录以 `models` 为准。
+    pub fn with_model_catalog(
+        mut config: CompletionsConfig,
+        models: Arc<ModelCatalog>,
+        client: reqwest::Client,
+    ) -> Self {
+        config.models = Vec::new();
+        Self {
+            config,
+            models,
+            client,
+        }
     }
 
     fn resolve_api_key(&self) -> Result<Option<String>, LlmError> {
@@ -834,6 +861,22 @@ impl LlmAdapter for CompletionsAdapter {
         Some(&self.config.model)
     }
 
+    fn find_model_info(&self, model: &str) -> Option<ModelInfo> {
+        self.models.get(model).cloned()
+    }
+
+    fn model_supports_images(&self, model: &str) -> Option<bool> {
+        self.models.get(model).map(ModelInfo::supports_images)
+    }
+
+    fn model_route(&self, model: Option<&str>) -> Option<ModelRouteInfo> {
+        Some(self.models.route(
+            PROTOCOL_COMPLETIONS,
+            model.or_else(|| self.default_model()),
+            self.default_cache_retention(),
+        ))
+    }
+
     fn info(&self) -> Option<ProviderInfo> {
         Some(ProviderInfo {
             id: self.config.provider.clone(),
@@ -843,7 +886,7 @@ impl LlmAdapter for CompletionsAdapter {
                 .clone()
                 .unwrap_or_else(|| self.config.provider.clone()),
             protocol: PROTOCOL_COMPLETIONS.to_string(),
-            models: self.config.models.clone(),
+            models: self.models.as_slice().to_vec(),
         })
     }
 
@@ -855,8 +898,8 @@ impl LlmAdapter for CompletionsAdapter {
         &self,
         extra_headers: &[(String, String)],
     ) -> BoxFuture<'static, Result<Vec<ModelInfo>, LlmError>> {
-        if !self.config.models.is_empty() {
-            let models = self.config.models.clone();
+        if !self.models.as_slice().is_empty() {
+            let models = self.models.as_slice().to_vec();
             return Box::pin(async move { Ok(models) });
         }
         let api_key = match self.resolve_api_key() {

@@ -508,7 +508,7 @@ impl RouterModelConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ProviderRouteConfig {
     /// 协议类型（兼容 Pi 的 `"api"` 与既有 `"protocol"`）。

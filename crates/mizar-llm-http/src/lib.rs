@@ -4,9 +4,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
-use futures::channel::mpsc;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
+use tokio::sync::mpsc;
 use tokio::time::{Instant, Sleep, sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
 
@@ -21,6 +21,7 @@ const BODY_TIMEOUT: Duration = Duration::from_secs(15);
 const ERROR_BODY_LIMIT: usize = 64 * 1024;
 const MODELS_BODY_LIMIT: usize = 2 * 1024 * 1024;
 const TERMINAL_GRACE: Duration = Duration::from_secs(3);
+const CHUNK_QUEUE_CAPACITY: usize = 32;
 
 fn format_reqwest_error(err: &reqwest::Error) -> String {
     let mut msg = err.to_string();
@@ -449,54 +450,111 @@ impl SseBody {
 
 /// 共用 SSE 流式请求驱动：处理取消、HTTP 错误归类、空闲超时与帧解码。
 pub fn spawn_sse_stream<D: SseStreamDecoder>(req_spec: SseRequest, decoder: D) -> BoxChunkStream {
-    let (tx, rx) = mpsc::unbounded();
+    let (tx, mut rx) = mpsc::channel(CHUNK_QUEUE_CAPACITY + 1);
     tokio::spawn(async move {
-        if let Err(err) = drive_sse_stream(req_spec, decoder, &tx).await {
-            let _ = tx.unbounded_send(Err(err));
+        // 即使消费者暂停且数据队列已满，取消或终态错误也能入队并立即释放 HTTP 任务。
+        let Ok(error_slot) = tx.try_reserve() else {
+            return;
+        };
+        let result = tokio::select! {
+            biased;
+            _ = tx.closed() => return,
+            result = drive_sse_stream(req_spec, decoder, &tx) => result,
+        };
+        if let Err(err) = result {
+            error_slot.send(Err(err));
         }
     });
-    Box::pin(rx)
+    Box::pin(futures::stream::poll_fn(move |cx| rx.poll_recv(cx)))
 }
+
+type ChunkSender = mpsc::Sender<Result<StreamChunk, LlmError>>;
 
 async fn drive_sse_stream(
     req_spec: SseRequest,
     decoder: impl SseStreamDecoder,
-    tx: &mpsc::UnboundedSender<Result<StreamChunk, LlmError>>,
+    tx: &ChunkSender,
 ) -> Result<(), LlmError> {
-    let req = req_spec
-        .client
-        .post(&req_spec.url)
+    let SseRequest {
+        client,
+        url,
+        headers,
+        body,
+        cancel,
+        idle_timeout,
+    } = req_spec;
+    let req = client
+        .post(url)
         .header("Content-Type", "application/json")
         .header("Accept", "text/event-stream")
-        .headers(build_header_map(&req_spec.headers)?)
-        .json(&req_spec.body);
+        .headers(build_header_map(&headers)?)
+        .json(&body);
+    drop(body);
     let idle = std::env::var("MIZAR_LLM_IDLE_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<i64>().ok())
         .map(|s| Duration::from_secs(s.clamp(10, 1800) as u64))
-        .unwrap_or(req_spec.idle_timeout);
-    let cancel = &req_spec.cancel;
-    let response = send_request(req, sleep(idle), cancel).await?;
-    let response = check_response(response, Instant::now() + BODY_TIMEOUT, cancel).await?;
+        .unwrap_or(idle_timeout);
+    let response = send_request(req, sleep(idle), &cancel).await?;
+    let response = check_response(response, Instant::now() + BODY_TIMEOUT, &cancel).await?;
     let hints = http_error_hints(response.headers());
-    let mut emit = |mut chunk| {
+    let mut output = SseOutput {
+        tx,
+        hints,
+        pending: Vec::new(),
+    };
+    // 空响应可能在上层才被判为错误，也需要这次响应的重试限制。
+    if hints != HttpErrorHints::default() && !output.emit(StreamChunk::ResponseHints(hints)) {
+        return Ok(());
+    }
+    decode_sse(response, decoder, idle, &cancel, &mut output)
+        .await
+        .map_err(|err| err.with_http_hints(hints))
+}
+
+struct SseOutput<'a> {
+    tx: &'a ChunkSender,
+    hints: HttpErrorHints,
+    // 解码回调是同步的，仅暂存当前事件溢出的分片，交付完才解码下一帧。
+    pending: Vec<StreamChunk>,
+}
+
+impl SseOutput<'_> {
+    fn emit(&mut self, mut chunk: StreamChunk) -> bool {
         if let StreamChunk::Finish {
             reason: reason @ FinishReason::Error { .. },
             ..
         } = &mut chunk
             && let Some(err) = reason.clone().into_error()
         {
-            *reason = err.with_http_hints(hints).into();
+            *reason = err.with_http_hints(self.hints).into();
         }
-        tx.unbounded_send(Ok(chunk)).is_ok()
-    };
-    // 空响应可能在上层才被判为错误，也需要这次响应的重试限制。
-    if hints != HttpErrorHints::default() && !emit(StreamChunk::ResponseHints(hints)) {
-        return Ok(());
+        if self.pending.is_empty() {
+            match self.tx.try_reserve() {
+                Ok(slot) => {
+                    slot.send(Ok(chunk));
+                    return true;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => return false,
+                Err(mpsc::error::TrySendError::Full(_)) => {}
+            }
+        } else if self.tx.is_closed() {
+            return false;
+        }
+        self.pending.push(chunk);
+        true
     }
-    decode_sse(response, decoder, idle, cancel, &mut emit)
-        .await
-        .map_err(|err| err.with_http_hints(hints))
+
+    async fn flush(&mut self, cancel: &CancellationToken) -> Result<(), LlmError> {
+        for chunk in self.pending.drain(..) {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(LlmError::cancelled()),
+                sent = self.tx.send(Ok(chunk)) => if sent.is_err() { break; },
+            }
+        }
+        Ok(())
+    }
 }
 
 async fn decode_sse(
@@ -504,7 +562,7 @@ async fn decode_sse(
     mut decoder: impl SseStreamDecoder,
     idle: Duration,
     cancel: &CancellationToken,
-    emit: &mut (impl FnMut(StreamChunk) -> bool + Send),
+    output: &mut SseOutput<'_>,
 ) -> Result<(), LlmError> {
     if cancel.is_cancelled() {
         return Err(LlmError::cancelled());
@@ -546,21 +604,27 @@ async fn decode_sse(
             None => body.finish(declared_sse)?,
         };
         for event in events {
-            let mut receiver_closed = false;
             let done = decoder.on_event(event, &mut |chunk| {
-                if !emit(chunk) {
-                    receiver_closed = true;
+                if !output.emit(chunk) {
                     return false;
                 }
                 if !terminal && let Some(deadline) = Instant::now().checked_add(idle) {
                     watchdog.as_mut().reset(deadline);
                 }
                 true
-            })?;
-            if receiver_closed {
+            });
+            if !output.pending.is_empty() {
+                // 消费端背压占用的时间不计入上游 idle 或终态宽限。
+                let start = Instant::now();
+                output.flush(cancel).await?;
+                if let Some(deadline) = watchdog.deadline().checked_add(start.elapsed()) {
+                    watchdog.as_mut().reset(deadline);
+                }
+            }
+            if output.tx.is_closed() {
                 return Ok(());
             }
-            if done {
+            if done? {
                 break 'stream true;
             }
             if !terminal && decoder.has_terminal_finish() {
@@ -576,95 +640,130 @@ async fn decode_sse(
     if !done {
         decoder.on_eof_without_done()?;
     }
-    decoder.on_finish(emit)
+    let result = decoder.on_finish(&mut |chunk| output.emit(chunk));
+    output.flush(cancel).await?;
+    result
 }
 
-/// 解析 Pi 风格凭据/请求头字符串：
-/// - 支持 `$$` -> `$`、`\$!` / `$!` -> `!`
-/// - 以 `!` 开头时执行 shell 命令并裁剪首尾空白（按 Pi `models.json` `!command` 语义）
-/// - 支持 `$VAR` 与 `${VAR}` 环境变量展开
-///
-/// 返回 `(resolved_value, missing_var_names)`。
-pub fn expand_pi_value(provider: &str, raw: &str) -> Result<(String, Vec<String>), LlmError> {
-    if let Some(cmd) = raw.strip_prefix('!') {
-        let out = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(cmd)
-            .output()
-            .map_err(|e| {
-                LlmError::missing_credential(format!(
-                    "failed to execute credential command for provider \"{provider}\": {e}"
-                ))
-            })?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(LlmError::missing_credential(format!(
-                "credential command for provider \"{provider}\" exited with {}: {}",
-                out.status,
-                stderr.trim()
-            )));
+/// 预编译的 Pi 字面量、环境变量模板或凭据命令。动态部分在每次请求时求值。
+pub struct PiValue(PiExpression);
+
+enum PiExpression {
+    Command(String),
+    Template {
+        expansions: Vec<(String, String)>,
+        tail: String,
+    },
+}
+
+impl PiValue {
+    pub fn parse(raw: &str) -> Self {
+        if let Some(cmd) = raw.strip_prefix('!') {
+            return Self(PiExpression::Command(cmd.to_string()));
         }
-        let val = String::from_utf8_lossy(&out.stdout)
-            .trim_end_matches(&['\r', '\n'][..])
-            .to_string();
-        return Ok((val, Vec::new()));
-    }
-
-    let mut out = String::with_capacity(raw.len());
-    let mut missing = Vec::new();
-    let chars: Vec<char> = raw.chars().collect();
-    let mut i = 0;
-
-    while i < chars.len() {
-        if chars[i] == '$' && i + 1 < chars.len() {
-            let next = chars[i + 1];
-            if next == '$' {
-                out.push('$');
-                i += 2;
+        let mut expansions = Vec::new();
+        let mut literal = String::new();
+        let mut rest = raw;
+        let mut no_closing_brace = false;
+        while let Some((prefix, tail)) = rest.split_once('$') {
+            literal.push_str(prefix);
+            rest = tail;
+            if let Some(after) = tail.strip_prefix('$') {
+                literal.push('$');
+                rest = after;
                 continue;
             }
-            if next == '!' {
-                out.push('!');
-                i += 2;
+            if let Some(after) = tail.strip_prefix('!') {
+                literal.push('!');
+                rest = after;
                 continue;
             }
-            if next == '{'
-                && let Some(rel_end) = chars[i + 2..].iter().position(|&c| c == '}')
+            let variable = if !no_closing_brace && let Some(braced) = tail.strip_prefix('{') {
+                let pair = braced.split_once('}');
+                no_closing_brace = pair.is_none();
+                pair
+            } else if tail
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
             {
-                let var: String = chars[i + 2..i + 2 + rel_end].iter().collect();
-                if let Ok(val) = std::env::var(&var)
-                    && !val.trim().is_empty()
-                {
-                    out.push_str(&val);
-                } else if !var.is_empty() {
-                    missing.push(var);
+                let len = tail
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    .count();
+                Some(tail.split_at(len))
+            } else {
+                None
+            };
+            if let Some((name, after)) = variable {
+                if !name.is_empty() {
+                    expansions.push((std::mem::take(&mut literal), name.to_owned()));
                 }
-                i = i + 2 + rel_end + 1;
-                continue;
-            }
-            if next.is_ascii_alphabetic() || next == '_' {
-                let mut end = i + 2;
-                while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
-                {
-                    end += 1;
-                }
-                let var: String = chars[i + 1..end].iter().collect();
-                if let Ok(val) = std::env::var(&var)
-                    && !val.trim().is_empty()
-                {
-                    out.push_str(&val);
-                } else {
-                    missing.push(var);
-                }
-                i = end;
-                continue;
+                rest = after;
+            } else {
+                literal.push('$');
             }
         }
-        out.push(chars[i]);
-        i += 1;
+        literal.push_str(rest);
+        Self(PiExpression::Template {
+            expansions,
+            tail: literal,
+        })
     }
 
-    Ok((out, missing))
+    pub fn resolve(&self, provider: &str) -> Result<(String, Vec<String>), LlmError> {
+        match &self.0 {
+            PiExpression::Command(cmd) => resolve_command(provider, cmd).map(|s| (s, Vec::new())),
+            PiExpression::Template { expansions, tail } => {
+                if expansions.is_empty() {
+                    return Ok((tail.clone(), Vec::new()));
+                }
+                let mut out = String::new();
+                let mut missing = Vec::new();
+                for (prefix, name) in expansions {
+                    out.push_str(prefix);
+                    match std::env::var(name) {
+                        Ok(value) if !value.trim().is_empty() => out.push_str(&value),
+                        _ => missing.push(name.clone()),
+                    }
+                }
+                out.push_str(tail);
+                Ok((out, missing))
+            }
+        }
+    }
+}
+
+fn resolve_command(provider: &str, cmd: &str) -> Result<String, LlmError> {
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .output()
+        .map_err(|e| {
+            LlmError::missing_credential(format!(
+                "failed to execute credential command for provider \"{provider}\": {e}"
+            ))
+        })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(LlmError::missing_credential(format!(
+            "credential command for provider \"{provider}\" exited with {}: {}",
+            out.status,
+            stderr.trim()
+        )));
+    }
+    let val = String::from_utf8_lossy(&out.stdout)
+        .trim_end_matches(&['\r', '\n'][..])
+        .to_string();
+    Ok(val)
+}
+
+/// 展开 Pi 风格的 `$$`、`$!`、`$VAR`、`${VAR}` 或 `!command`，并返回缺失变量名。
+pub fn expand_pi_value(provider: &str, raw: &str) -> Result<(String, Vec<String>), LlmError> {
+    if !raw.starts_with('!') && !raw.contains('$') {
+        return Ok((raw.to_owned(), Vec::new()));
+    }
+    PiValue::parse(raw).resolve(provider)
 }
 
 /// 按请求解析静态 `api_key`（支持 `$VAR` / `${VAR}` / `!command`）或 `api_key_env`；
