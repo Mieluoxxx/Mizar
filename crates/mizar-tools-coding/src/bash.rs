@@ -10,11 +10,11 @@ use std::time::{Duration, Instant};
 use mizar_tools::truncate::{
     BASH_MAX_BYTES, BASH_MAX_LINE_BYTES, BASH_MAX_LINES, TruncatedBy, create_temp_output_file,
     format_size, slice_utf8_head, slice_utf8_tail, truncate_head_tail, truncate_line_bytes,
-    truncate_tail, write_temp_bytes,
+    write_temp_bytes,
 };
 use mizar_tools::{ToolAnnotations, ToolDefinition, ToolExecutionMode, ToolOutput};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -91,7 +91,7 @@ struct OutputCollector {
     in_mem: Vec<u8>,
     head_buf: Vec<u8>,
     tail_buf: Vec<u8>,
-    spill: Option<(PathBuf, tokio::fs::File)>,
+    spill: Option<(PathBuf, BufWriter<tokio::fs::File>)>,
     spill_error: Option<std::io::Error>,
     total_bytes: usize,
     total_newlines: usize,
@@ -154,7 +154,8 @@ impl OutputCollector {
 
         // 超过阈值时迁移到流式临时文件并释放 in_mem，防止百 MB 输出 OOM。
         self.spill_error = async {
-            let (path, mut file) = create_temp_output_file("mizar-bash-").await?;
+            let (path, file) = create_temp_output_file("mizar-bash-").await?;
+            let mut file = BufWriter::with_capacity(256 * 1024, file);
             file.write_all(&self.in_mem).await?;
             file.write_all(chunk).await?;
             self.spill = Some((path, file));
@@ -170,7 +171,18 @@ impl OutputCollector {
         let tail_start = self.tail_buf.len().saturating_sub(TAIL_CAPTURE_CAP);
         let tail_slice = &self.tail_buf[tail_start..];
         let lossy = String::from_utf8_lossy(tail_slice);
-        truncate_tail(&lossy, PREVIEW_MAX_LINES, PREVIEW_MAX_BYTES).content
+        let mut bytes = 0;
+        for (i, line) in lossy.rsplit('\n').take(PREVIEW_MAX_LINES).enumerate() {
+            let next = bytes + line.len() + usize::from(i != 0);
+            if next > PREVIEW_MAX_BYTES {
+                if i == 0 {
+                    return slice_utf8_tail(line, PREVIEW_MAX_BYTES).to_owned();
+                }
+                break;
+            }
+            bytes = next;
+        }
+        lossy[lossy.len() - bytes..].to_owned()
     }
 
     fn total_lines_estimate(&self) -> usize {
@@ -311,11 +323,21 @@ pub async fn execute_bash_process<F>(
     cwd: &Path,
     timeout_secs: Option<f64>,
     cancel: CancellationToken,
-    mut on_preview: F,
+    on_preview: F,
 ) -> Result<LocalBashResult, String>
 where
     F: FnMut(&str) + Send + 'static,
 {
+    run_bash(command, cwd, timeout_secs, cancel, Some(on_preview)).await
+}
+
+async fn run_bash<F: FnMut(&str) + Send>(
+    command: &str,
+    cwd: &Path,
+    timeout_secs: Option<f64>,
+    cancel: CancellationToken,
+    mut on_preview: Option<F>,
+) -> Result<LocalBashResult, String> {
     if let Some(secs) = timeout_secs
         && (!secs.is_finite() || secs <= 0.0)
     {
@@ -430,9 +452,9 @@ where
                     Ok(0) | Err(_) => out_eof = true,
                     Ok(n) => {
                         collector.push(&out_buf[..n]).await;
-                        if last_update.elapsed() >= BASH_UPDATE_THROTTLE {
+                        if let Some(preview) = &mut on_preview && last_update.elapsed() >= BASH_UPDATE_THROTTLE {
                             last_update = Instant::now();
-                            on_preview(&collector.preview_tail());
+                            preview(&collector.preview_tail());
                         }
                     }
                 }
@@ -447,9 +469,9 @@ where
                     Ok(0) | Err(_) => err_eof = true,
                     Ok(n) => {
                         collector.push(&err_buf[..n]).await;
-                        if last_update.elapsed() >= BASH_UPDATE_THROTTLE {
+                        if let Some(preview) = &mut on_preview && last_update.elapsed() >= BASH_UPDATE_THROTTLE {
                             last_update = Instant::now();
-                            on_preview(&collector.preview_tail());
+                            preview(&collector.preview_tail());
                         }
                     }
                 }
@@ -650,15 +672,13 @@ pub fn create_bash_tool(cwd: PathBuf) -> ToolDefinition {
                 if call_ctx.cancel.is_cancelled() {
                     return Err("Command aborted".into());
                 }
-                let ctx_clone = call_ctx.clone();
-                let res = execute_bash_process(
+                let preview = call_ctx.on_update.map(|cb| move |text: &str| cb(mizar_tools::ToolUpdate { preview: text.to_owned(), details: None }));
+                let res = run_bash(
                     &command,
                     &cwd,
                     Some(effective_timeout),
                     call_ctx.cancel.clone(),
-                    move |preview| {
-                        ctx_clone.emit_update(preview.to_string(), None);
-                    },
+                    preview,
                 )
                 .await?;
 

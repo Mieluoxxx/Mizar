@@ -1,16 +1,17 @@
-use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::hash::{Hash, Hasher};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use cordis::Context;
 
-use crate::frontmatter::parse_skill_markdown;
-use crate::registry::{BoxFuture, SkillProvider};
+use crate::frontmatter::{ParsedSkillFile, parse_skill_markdown};
+use crate::registry::{BoxFuture, SkillProvider, SkillProviderUpdate};
 use crate::types::{
     BUNDLED_SKILL_RANK, SkillCandidate, SkillDefinition, SkillLookupOptions,
     SkillProviderObservation, SkillResourceBase, SkillSource, SkillSummary,
@@ -114,10 +115,41 @@ pub fn is_potential_skill_path(root: &Path, target: &Path) -> bool {
     }
 }
 
+#[derive(Debug, PartialEq, Eq, Hash, Clone)]
+struct FileStamp {
+    size: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+impl FileStamp {
+    fn from(meta: &std::fs::Metadata) -> Self {
+        Self {
+            size: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            identity: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+            },
+        }
+    }
+}
+
+type FileCache = HashMap<PathBuf, (FileStamp, Arc<ParsedSkillFile>)>;
+struct DiscoveredSkill {
+    locator: LocalLocator,
+    canonical: PathBuf,
+    stamp: FileStamp,
+    rank: u32,
+}
+
+#[derive(Clone)]
 pub struct FilesystemSkillProvider {
     ctx: Context,
     config: FilesystemSkillConfig,
     default_cwd: Option<PathBuf>,
+    headers: Arc<Mutex<FileCache>>,
 }
 
 impl FilesystemSkillProvider {
@@ -126,6 +158,7 @@ impl FilesystemSkillProvider {
             ctx,
             config,
             default_cwd,
+            headers: Arc::default(),
         }
     }
 
@@ -227,19 +260,12 @@ impl FilesystemSkillProvider {
     }
 }
 
-fn hash_mtime(meta: &std::fs::Metadata, hasher: &mut DefaultHasher) {
-    meta.len().hash(hasher);
-    if let Ok(mtime) = meta.modified()
-        && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
-    {
-        dur.as_secs().hash(hasher);
-        dur.subsec_nanos().hash(hasher);
-    }
-}
-
 /// 扫描单个技能根目录，返回排序后的 `(skill_md_path, resource_base_dir)` 列表。
 /// 若某子目录直接包含 `SKILL.md`，加载后停止继续下钻；否则递归扫描下级目录以兼容技能包结构。
-fn scan_root_skill_files(root_path: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+fn scan_root_skill_files(
+    root_path: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     if !root_path.exists() {
         return Ok(Vec::new());
     }
@@ -249,6 +275,9 @@ fn scan_root_skill_files(root_path: &Path) -> Result<Vec<(PathBuf, PathBuf)>, St
     let mut discovered = Vec::new();
 
     while let Some((dir, is_root, depth)) = stack.pop() {
+        if cancel.is_cancelled() {
+            return Err("skill discovery cancelled".into());
+        }
         let canonical_dir = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
         if !visited_dirs.insert(canonical_dir) {
             continue;
@@ -268,6 +297,9 @@ fn scan_root_skill_files(root_path: &Path) -> Result<Vec<(PathBuf, PathBuf)>, St
 
         let mut next_subdirs = Vec::new();
         for (name, entry_path) in entries {
+            if cancel.is_cancelled() {
+                return Err("skill discovery cancelled".into());
+            }
             if should_skip_entry_name(&name) {
                 continue;
             }
@@ -296,78 +328,147 @@ fn scan_root_skill_files(root_path: &Path) -> Result<Vec<(PathBuf, PathBuf)>, St
     Ok(discovered)
 }
 
-fn compute_roots_fingerprint(roots: &[SkillRoot]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    for root in roots {
-        root.path.hash(&mut hasher);
-        let Ok(root_meta) = std::fs::metadata(&root.path) else {
-            false.hash(&mut hasher);
-            continue;
-        };
-        true.hash(&mut hasher);
-        hash_mtime(&root_meta, &mut hasher);
-        let Ok(files) = scan_root_skill_files(&root.path) else {
-            continue;
-        };
-        for (file_path, _) in files {
-            if let Ok(meta) = std::fs::metadata(&file_path) {
-                file_path.hash(&mut hasher);
-                hash_mtime(&meta, &mut hasher);
+impl FilesystemSkillProvider {
+    fn scan(
+        &self,
+        options: &SkillLookupOptions,
+    ) -> Result<(u64, Vec<DiscoveredSkill>, bool), String> {
+        let mut hasher = DefaultHasher::new();
+        let mut files = Vec::new();
+        let mut complete = true;
+        for root in self.resolve_roots(options.cwd.as_deref()) {
+            if options.cancel.is_cancelled() {
+                return Err("skill discovery cancelled".into());
             }
-        }
-    }
-    hasher.finish()
-}
-
-async fn discover_root(
-    ctx: &Context,
-    provider_name: &str,
-    root: &SkillRoot,
-) -> Result<Vec<SkillCandidate>, String> {
-    let root_path = root.path.clone();
-    let files = tokio::task::spawn_blocking(move || scan_root_skill_files(&root_path))
-        .await
-        .map_err(|err| format!("scan_root_skill_files join error: {err}"))??;
-
-    let mut candidates = Vec::new();
-    for (skill_path, resource_dir) in files {
-        let locator = LocalLocator {
-            path: skill_path,
-            directory: resource_dir,
-            source: root.source.clone(),
-        };
-
-        match read_and_parse_skill(&locator.path).await {
-            Ok(Some((canonical_path, parsed))) => {
-                candidates.push(SkillCandidate {
-                    summary: SkillSummary {
-                        path: Some(canonical_path),
-                        name: parsed.name,
-                        description: parsed.description,
-                        when_to_use: parsed.when_to_use,
-                        invocation: parsed.invocation,
+            root.path.hash(&mut hasher);
+            std::fs::metadata(&root.path)
+                .ok()
+                .map(|m| FileStamp::from(&m))
+                .hash(&mut hasher);
+            let found = match scan_root_skill_files(&root.path, &options.cancel) {
+                Ok(items) => items,
+                Err(err) => {
+                    self.ctx.logger_named("skills").warn(format!(
+                        "skill root `{}` skipped: {err}",
+                        root.path.display()
+                    ));
+                    complete = false;
+                    continue;
+                }
+            };
+            for (path, directory) in found {
+                let Ok(canonical) = std::fs::canonicalize(&path) else {
+                    continue;
+                };
+                let Ok(meta) = std::fs::metadata(&canonical) else {
+                    continue;
+                };
+                let stamp = FileStamp::from(&meta);
+                path.hash(&mut hasher);
+                canonical.hash(&mut hasher);
+                stamp.hash(&mut hasher);
+                files.push(DiscoveredSkill {
+                    locator: LocalLocator {
+                        path,
+                        directory,
                         source: root.source.clone(),
-                        provider: provider_name.to_string(),
-                        resource_base: Some(SkillResourceBase::Directory {
-                            path: locator.directory.clone(),
-                        }),
                     },
+                    canonical,
+                    stamp,
                     rank: root.rank,
-                    locator: Arc::new(locator),
-                    metadata: parsed.metadata,
                 });
             }
-            Ok(None) => {}
-            Err(reason) => {
-                ctx.logger_named("skills").warn(format!(
-                    "skill file {} ignored: {reason}",
-                    locator.path.display()
-                ));
-            }
         }
+        Ok((hasher.finish(), files, complete))
     }
 
-    Ok(candidates)
+    fn header(&self, file: &DiscoveredSkill) -> Result<(Arc<ParsedSkillFile>, bool), String> {
+        if let Some((stamp, parsed)) = self.headers.lock().unwrap().get(&file.canonical)
+            && *stamp == file.stamp
+            && stamp.modified.is_some()
+        {
+            return Ok((parsed.clone(), true));
+        }
+        let mut reader =
+            BufReader::new(std::fs::File::open(&file.canonical).map_err(|e| e.to_string())?);
+        let mut header = String::new();
+        loop {
+            let start = header.len();
+            let n = reader.read_line(&mut header).map_err(|e| e.to_string())?;
+            let line = header[start..].trim_end_matches(['\r', '\n']);
+            if n == 0 || (start == 0 && line.strip_prefix('\u{feff}').unwrap_or(line) != "---") {
+                return Err("missing YAML frontmatter (`--- ... ---`)".into());
+            }
+            if start > 0 && line == "---" {
+                break;
+            }
+        }
+        // Invalid UTF-8 anywhere in a skill has always disqualified the file from discovery.
+        mizar_tools::truncate::visit_utf8(&mut reader, |_| {}).map_err(|e| e.to_string())?;
+        let parsed = Arc::new(parse_skill_markdown(&header)?);
+        let stable = reader
+            .get_ref()
+            .metadata()
+            .is_ok_and(|m| FileStamp::from(&m) == file.stamp);
+        if stable && file.stamp.modified.is_some() {
+            let mut cache = self.headers.lock().unwrap();
+            if cache.len() >= 4096 {
+                cache.clear();
+            }
+            cache.insert(file.canonical.clone(), (file.stamp.clone(), parsed.clone()));
+        }
+        Ok((parsed, stable))
+    }
+
+    fn observe_files(
+        &self,
+        options: &SkillLookupOptions,
+        previous: Option<Option<u64>>,
+    ) -> Result<SkillProviderUpdate, String> {
+        let (fp, files, mut complete) = self.scan(options)?;
+        if complete && previous == Some(Some(fp)) {
+            return Ok(SkillProviderUpdate::Unchanged);
+        }
+        let mut candidates = Vec::new();
+        for file in files {
+            if options.cancel.is_cancelled() {
+                return Err("skill discovery cancelled".into());
+            }
+            match self.header(&file) {
+                Ok((parsed, stable)) => {
+                    complete &= stable;
+                    candidates.push(SkillCandidate {
+                        summary: SkillSummary {
+                            path: Some(file.canonical),
+                            name: parsed.name.clone(),
+                            description: parsed.description.clone(),
+                            when_to_use: parsed.when_to_use.clone(),
+                            invocation: parsed.invocation,
+                            source: file.locator.source.clone(),
+                            provider: self.config.provider_name.clone(),
+                            resource_base: Some(SkillResourceBase::Directory {
+                                path: file.locator.directory.clone(),
+                            }),
+                        },
+                        rank: file.rank,
+                        locator: Arc::new(file.locator),
+                        metadata: parsed.metadata.clone(),
+                    });
+                }
+                Err(reason) => self.ctx.logger_named("skills").warn(format!(
+                    "skill file {} ignored: {reason}",
+                    file.locator.path.display()
+                )),
+            }
+        }
+        Ok(SkillProviderUpdate::Listed {
+            fingerprint: Some(fp),
+            observation: SkillProviderObservation {
+                candidates,
+                complete,
+            },
+        })
+    }
 }
 
 async fn read_and_parse_skill(
@@ -410,8 +511,31 @@ impl SkillProvider for FilesystemSkillProvider {
         &self,
         options: &SkillLookupOptions,
     ) -> Pin<Box<dyn Future<Output = Option<u64>> + Send + '_>> {
-        let roots = self.resolve_roots(options.cwd.as_deref());
-        Box::pin(async move { Some(compute_roots_fingerprint(&roots)) })
+        let provider = self.clone();
+        let options = options.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || provider.scan(&options).ok().map(|(fp, _, _)| fp))
+                .await
+                .ok()
+                .flatten()
+        })
+    }
+
+    fn observe(
+        &self,
+        options: SkillLookupOptions,
+        previous: Option<Option<u64>>,
+    ) -> BoxFuture<'_, Result<SkillProviderUpdate, String>> {
+        let provider = self.clone();
+        Box::pin(async move {
+            let cancel = options.cancel.clone();
+            run_cancellable(&cancel, async move {
+                tokio::task::spawn_blocking(move || provider.observe_files(&options, previous))
+                    .await
+                    .map_err(|e| e.to_string())?
+            })
+            .await
+        })
     }
 
     fn list(
@@ -419,38 +543,10 @@ impl SkillProvider for FilesystemSkillProvider {
         options: SkillLookupOptions,
     ) -> BoxFuture<'_, Result<SkillProviderObservation, String>> {
         Box::pin(async move {
-            let roots = self.resolve_roots(options.cwd.as_deref());
-            let mut candidates = Vec::new();
-            let mut complete = true;
-
-            for root in &roots {
-                if options.cancel.is_cancelled() {
-                    return Err("skill discovery cancelled".to_string());
-                }
-                match run_cancellable(
-                    &options.cancel,
-                    discover_root(&self.ctx, &self.config.provider_name, root),
-                )
-                .await
-                {
-                    Ok(found) => candidates.extend(found),
-                    Err(err) => {
-                        if options.cancel.is_cancelled() {
-                            return Err(err);
-                        }
-                        complete = false;
-                        self.ctx.logger_named("skills").warn(format!(
-                            "skill root `{}` skipped: {err}",
-                            root.path.display()
-                        ));
-                    }
-                }
+            match self.observe(options, None).await? {
+                SkillProviderUpdate::Listed { observation, .. } => Ok(observation),
+                SkillProviderUpdate::Unchanged => unreachable!(),
             }
-
-            Ok(SkillProviderObservation {
-                candidates,
-                complete,
-            })
         })
     }
 

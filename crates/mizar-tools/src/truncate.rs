@@ -365,12 +365,90 @@ pub fn truncate_head_tail(
 
 /// 截断单行过长文本（按字符数），避免 minified 文件炸掉上下文。
 pub fn truncate_line(line: &str, max_chars: usize) -> (String, bool) {
-    let total_chars = line.chars().count();
-    if total_chars <= max_chars {
-        return (line.to_string(), false);
+    match line.char_indices().nth(max_chars) {
+        None => (line.to_string(), false),
+        Some((end, _)) => (format!("{}... [truncated]", &line[..end]), true),
     }
-    let prefix: String = line.chars().take(max_chars).collect();
-    (format!("{prefix}... [truncated]"), true)
+}
+
+/// Incremental UTF-8 validation with at most one incomplete scalar between chunks.
+#[derive(Default)]
+pub struct Utf8Chunks {
+    pending: [u8; 4],
+    len: usize,
+}
+
+impl Utf8Chunks {
+    pub fn push(&mut self, mut bytes: &[u8], mut visit: impl FnMut(&str)) -> std::io::Result<()> {
+        while self.len != 0 && !bytes.is_empty() {
+            self.pending[self.len] = bytes[0];
+            self.len += 1;
+            bytes = &bytes[1..];
+            match str::from_utf8(&self.pending[..self.len]) {
+                Ok(text) => {
+                    visit(text);
+                    self.len = 0;
+                }
+                Err(err) if err.error_len().is_some() => return Err(invalid_utf8()),
+                Err(_) => {}
+            }
+        }
+        match str::from_utf8(bytes) {
+            Ok(text) => visit(text),
+            Err(err) if err.error_len().is_none() => {
+                let (valid, tail) = bytes.split_at(err.valid_up_to());
+                visit(str::from_utf8(valid).unwrap());
+                self.pending[..tail.len()].copy_from_slice(tail);
+                self.len = tail.len();
+            }
+            Err(_) => return Err(invalid_utf8()),
+        }
+        Ok(())
+    }
+
+    pub fn finish(&self) -> std::io::Result<()> {
+        if self.len == 0 {
+            Ok(())
+        } else {
+            Err(invalid_utf8())
+        }
+    }
+}
+
+fn invalid_utf8() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "stream did not contain valid UTF-8",
+    )
+}
+
+pub fn visit_utf8(
+    mut reader: impl std::io::Read,
+    mut visit: impl FnMut(&str),
+) -> std::io::Result<()> {
+    let mut buf = [0; 32 * 1024];
+    let mut utf8 = Utf8Chunks::default();
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return utf8.finish(),
+            Ok(n) => utf8.push(&buf[..n], &mut visit)?,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Create a seekable output archive on a blocking I/O thread.
+pub fn create_temp_output_file_sync(prefix: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let dir = std::env::temp_dir().join("mizar");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{prefix}{}.log", uuid::Uuid::new_v4()));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    Ok((path, file))
 }
 
 /// 创建用于流式落盘的唯一临时输出文件。

@@ -186,7 +186,7 @@ impl Plugin for CodingToolsPlugin {
                                     "coding_tools",
                                     30,
                                     move |session_id| {
-                                        let declared = tools.list_declared_infos(session_id);
+                                        let declared = tools.declared_infos(session_id);
                                         Some(build_tools_guide(&declared))
                                     },
                                 ),
