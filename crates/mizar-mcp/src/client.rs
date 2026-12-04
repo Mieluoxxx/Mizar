@@ -1,5 +1,6 @@
 //! MCP 协议客户端会话（`initialize`、`tools/list`、`tools/call`、资源列举与读取）。
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -84,8 +85,9 @@ impl McpClient {
         let timeout = Duration::from_millis(config.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
         let transport = McpTransport::connect(server_name, config, workspace, logger).await?;
 
-        let init_res = transport
-            .request(
+        let init_res = tokio::select! {
+            _ = cancel.cancelled() => Err(McpError::Cancelled),
+            res = transport.request(
                 "initialize",
                 Some(json!({
                     "protocolVersion": "2025-03-26",
@@ -97,8 +99,8 @@ impl McpClient {
                 })),
                 timeout,
                 cancel,
-            )
-            .await;
+            ) => res,
+        };
 
         let init = match init_res {
             Ok(val) => val,
@@ -108,7 +110,10 @@ impl McpClient {
             }
         };
 
-        let _ = transport.notify("notifications/initialized", None).await;
+        tokio::select! {
+            _ = cancel.cancelled() => { transport.close().await; return Err(McpError::Cancelled); }
+            _ = transport.notify("notifications/initialized", None) => {}
+        }
 
         let instructions = init
             .get("instructions")
@@ -135,21 +140,29 @@ impl McpClient {
     ) -> Result<Vec<McpRemoteTool>, McpError> {
         let mut all = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut seen = HashSet::new();
         for _ in 0..MAX_LIST_PAGES {
             let params = cursor.as_ref().map(|c| json!({ "cursor": c }));
-            let res = self
+            let mut res = self
                 .transport
                 .request("tools/list", params, self.timeout, cancel)
                 .await?;
-            if let Some(arr) = res.get("tools").and_then(Value::as_array) {
-                for item in arr {
-                    if let Ok(tool) = serde_json::from_value::<McpRemoteTool>(item.clone()) {
+            if let Some(arr) = res.get_mut("tools").and_then(Value::as_array_mut) {
+                for item in arr.drain(..) {
+                    if let Ok(tool) = serde_json::from_value::<McpRemoteTool>(item) {
                         all.push(tool);
                     }
                 }
             }
             match res.get("nextCursor").and_then(Value::as_str) {
-                Some(next) if !next.is_empty() => cursor = Some(next.to_string()),
+                Some(next) if !next.is_empty() => {
+                    if !seen.insert(next.to_string()) {
+                        return Err(McpError::Transport(format!(
+                            "tools/list repeated cursor: {next}"
+                        )));
+                    }
+                    cursor = Some(next.to_string());
+                }
                 _ => break,
             }
         }

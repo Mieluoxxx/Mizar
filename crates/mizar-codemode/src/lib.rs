@@ -1,12 +1,14 @@
 //! `codemode` 插件：把 `codemode` 工具常驻注册到 `ToolRuntime`，支持 QuickJS 沙箱执行、
 //! `prepare_loadout` 动态目录生成与声明工具反向引导。
 
+mod catalog;
 pub mod declarations;
+mod output;
 pub mod sandbox;
 pub mod schema_ts;
+mod store;
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use cordis::{BoxError, BoxFuture, Cleanup, Context, Inject, Plugin};
 use mizar_tools::{
@@ -64,8 +66,7 @@ impl Plugin for CodemodePlugin {
     ) -> BoxFuture<'static, Result<Option<Cleanup>, BoxError>> {
         Box::pin(async move {
             let tools = ctx.tools()?;
-            let session_store: Arc<Mutex<HashMap<String, HashMap<String, Value>>>> =
-                Arc::new(Mutex::new(HashMap::new()));
+            let session_store = Arc::new(store::SessionStore::default());
             let worker_sem = Arc::new(Semaphore::new(config.max_workers.max(1)));
             let only_mode = config.only_mode;
             let inline_budget = config.inline_budget;
@@ -75,7 +76,7 @@ impl Plugin for CodemodePlugin {
             let sem_for_exec = Arc::clone(&worker_sem);
 
             ctx.effect("codemode.register", || {
-                Ok::<_, mizar_tools::ToolError>(Some(tools.register(
+                Ok::<_, mizar_tools::ToolError>(Some(tools.register_stable_loadout(
                     ToolDefinition::async_rich_tool(
                         CODEMODE_TOOL_NAME,
                         create_codemode_description(&[], inline_budget),
@@ -99,7 +100,7 @@ impl Plugin for CodemodePlugin {
                                     .ok_or("缺少 code 参数")?
                                     .to_string();
                                 let rt = call_ctx.ctx.tools()?;
-                                execute_codemode_script(
+                                sandbox::run_script(
                                     code,
                                     call_ctx,
                                     rt,

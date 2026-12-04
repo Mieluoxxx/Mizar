@@ -48,14 +48,17 @@ async fn run_fd(
     let is_path_pat = clean_pat.contains('/');
     let ignore_case = clean_pat == clean_pat.to_lowercase();
 
-    let mut cmd = Command::new("fd");
+    let Some(fd) = crate::managed_bins::resolve_managed_bin("fd") else {
+        return Ok(None);
+    };
+    let mut cmd = Command::new(fd);
     cmd.arg("--color=never")
         .arg("--hidden")
         .arg("--exclude")
         .arg(".git")
         .arg("--glob")
         .arg("--max-results")
-        .arg((effective_limit + 1).to_string());
+        .arg(effective_limit.saturating_add(1).to_string());
 
     if !has_git_ancestor(search_path) {
         cmd.arg("--no-require-git");
@@ -83,7 +86,8 @@ async fn run_fd(
     cmd.arg(search_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -164,20 +168,15 @@ async fn run_ignore_walk(
             if path == search_path {
                 continue;
             }
+            if !is_path_pat && !matcher.is_match(entry.file_name()) {
+                continue;
+            }
             let rel = path
                 .strip_prefix(&search_path)
                 .map(|r| r.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"));
 
-            let matched = if is_path_pat {
-                matcher.is_match(&rel)
-            } else {
-                path.file_name()
-                    .map(|n| matcher.is_match(n))
-                    .unwrap_or(false)
-            };
-
-            if matched {
+            if !is_path_pat || matcher.is_match(&rel) {
                 let display = if entry.file_type().is_some_and(|ft| ft.is_dir()) {
                     format!("{rel}/")
                 } else {
@@ -257,7 +256,7 @@ pub fn create_find_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
 
                 let limit_reached = results.len() > effective_limit;
                 results.truncate(effective_limit);
-                results.sort_by_key(|s| s.to_ascii_lowercase());
+                results.sort_by_cached_key(|s| s.to_ascii_lowercase());
 
                 let joined = results.join("\n");
                 let trunc = truncate_head(&joined, usize::MAX, DEFAULT_MAX_BYTES);

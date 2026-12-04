@@ -7,13 +7,14 @@ use std::sync::{Arc, Mutex};
 
 use cordis::{BoxError, BoxFuture, Cleanup, Context, Inject, Plugin};
 use mizar_tools::{
-    EVENT_TOOLS_CHANGE, ToolAnnotations, ToolDefinition, ToolExecutionMode, ToolExposure,
-    ToolOutput, ToolRuntime, ToolRuntimeInfo, ToolsContextExt,
+    EVENT_TOOLS_CHANGE, ToolAnnotations, ToolCatalog, ToolDefinition, ToolExecutionMode,
+    ToolExposure, ToolOutput, ToolRuntime, ToolRuntimeInfo, ToolsContextExt,
 };
 use serde_json::{Value, json};
 
 pub use ranker::{
-    Bm25Ranker, ToolSearchDocument, ToolSearchMatch, create_tool_search_document, tokenize,
+    Bm25Index, Bm25Ranker, ToolSearchDocument, ToolSearchMatch, create_tool_search_document,
+    tokenize,
 };
 
 pub const TOOL_SEARCH_TOOL_NAME: &str = "tool_search";
@@ -57,8 +58,17 @@ enum AutoEnableState {
     Active,
 }
 
+fn searchable_definition(tool: &ToolDefinition) -> bool {
+    is_searchable_exposure(tool.exposure)
+        && (tool.name.starts_with("mcp__")
+            || tool
+                .namespace
+                .as_ref()
+                .is_some_and(|ns| ns.name.starts_with("mcp__")))
+}
+
 fn sync_auto_enable(tools: &ToolRuntime, state: &Mutex<AutoEnableState>) {
-    let has_searchable = tools.list_all().into_iter().any(|t| is_searchable_tool(&t));
+    let has_searchable = tools.has_matching_tool(searchable_definition);
     let next = if has_searchable {
         AutoEnableState::Active
     } else {
@@ -78,6 +88,10 @@ fn sync_auto_enable(tools: &ToolRuntime, state: &Mutex<AutoEnableState>) {
     }
 }
 
+pub fn search_index(catalog: &ToolCatalog) -> Arc<Bm25Index> {
+    catalog.index(|infos| Bm25Index::new(infos.iter().map(create_tool_search_document)))
+}
+
 pub fn search_inactive_tools(
     tools: &ToolRuntime,
     session_id: Option<&str>,
@@ -87,23 +101,19 @@ pub fn search_inactive_tools(
     let active: HashSet<String> = match session_id {
         Some(sid) => tools.get_active_tools(sid).into_iter().collect(),
         None => tools
-            .list_declared(None)
-            .into_iter()
-            .map(|t| t.name)
+            .declared_infos(None)
+            .iter()
+            .map(|t| t.name.clone())
             .collect(),
     };
 
-    let candidates: Vec<ToolRuntimeInfo> = tools
-        .list_all()
-        .into_iter()
-        .filter(|t| is_searchable_tool(t) && !active.contains(&t.name))
+    let (catalog, candidates) =
+        tools.matching_catalog(|tool| searchable_definition(tool) && !active.contains(&tool.name));
+    let matches = search_index(&catalog).rank(&Bm25Ranker::default(), query, candidates, limit);
+    let matched_names: Vec<_> = matches
+        .iter()
+        .map(|(id, _)| catalog.tools()[*id].name.clone())
         .collect();
-
-    let docs: Vec<ToolSearchDocument> =
-        candidates.iter().map(create_tool_search_document).collect();
-    let matches = Bm25Ranker::default().rank(query, &docs, limit);
-
-    let matched_names: Vec<String> = matches.iter().map(|m| m.name.clone()).collect();
     if let Some(sid) = session_id {
         if !matched_names.is_empty() {
             tools.activate_tools(sid, &matched_names);
@@ -116,7 +126,7 @@ pub fn search_inactive_tools(
 
     matches
         .into_iter()
-        .filter_map(|m| candidates.iter().find(|t| t.name == m.name).cloned())
+        .map(|(id, _)| catalog.tools()[id].clone())
         .collect()
 }
 

@@ -1,12 +1,13 @@
 //! BM25 工具元数据检索排序器（对齐 `pi` `tool-search/tool.ts`）。
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
 
 use mizar_tools::ToolRuntimeInfo;
 use serde_json::Value;
 
-const NAME_WEIGHT: f64 = 4.0;
-const NAMESPACE_WEIGHT: f64 = 2.0;
+const NAME_WEIGHT: u8 = 4;
+const NAMESPACE_WEIGHT: u8 = 2;
 
 #[derive(Debug, Clone)]
 pub struct ToolSearchDocument {
@@ -150,13 +151,24 @@ pub fn create_tool_search_document(info: &ToolRuntimeInfo) -> ToolSearchDocument
     }
 }
 
-struct IndexedDoc<'a> {
-    name: &'a str,
-    name_terms: HashSet<String>,
-    local_name_terms: Vec<String>,
-    namespace_terms: HashSet<String>,
-    text_counts: HashMap<String, usize>,
-    text_length: usize,
+struct IndexedDoc {
+    exact_name: String,
+    exact_local: String,
+    local_terms: Vec<String>,
+    length: usize,
+}
+
+#[derive(Default)]
+struct Frequency {
+    text: usize,
+    field_weight: u8,
+}
+
+/// Document IDs are positions in the original catalog. Each posting occurs once per document.
+#[derive(Default)]
+pub struct Bm25Index {
+    docs: Vec<IndexedDoc>,
+    postings: HashMap<String, Vec<(usize, Frequency)>>,
 }
 
 fn local_tool_name(name: &str) -> &str {
@@ -168,30 +180,136 @@ fn local_tool_name(name: &str) -> &str {
     name
 }
 
-fn is_exact_name_query(exact_query: &str, tool_name: &str) -> bool {
-    let norm = normalize_name(tool_name);
-    exact_query == norm || exact_query == normalize_name(local_tool_name(tool_name))
+impl Bm25Index {
+    pub fn new(documents: impl IntoIterator<Item = ToolSearchDocument>) -> Self {
+        let mut index = Self::default();
+        for doc in documents {
+            let id = index.docs.len();
+            let text = tokenize(&doc.text);
+            let length = text.len();
+            let mut terms = HashMap::<String, Frequency>::new();
+            for term in text {
+                terms.entry(term).or_default().text += 1;
+            }
+            for term in tokenize(&doc.name) {
+                terms.entry(term).or_default().field_weight |= NAME_WEIGHT;
+            }
+            for term in tokenize(&doc.namespace_text) {
+                terms.entry(term).or_default().field_weight |= NAMESPACE_WEIGHT;
+            }
+            for (term, freq) in terms {
+                index.postings.entry(term).or_default().push((id, freq));
+            }
+            let local = local_tool_name(&doc.name);
+            index.docs.push(IndexedDoc {
+                exact_name: normalize_name(&doc.name),
+                exact_local: normalize_name(local),
+                local_terms: tokenize(local),
+                length,
+            });
+        }
+        index
+    }
+
+    pub fn rank(
+        &self,
+        ranker: &Bm25Ranker,
+        query: &str,
+        candidates: impl IntoIterator<Item = usize>,
+        limit: usize,
+    ) -> Vec<(usize, f64)> {
+        let terms: BTreeSet<_> = tokenize(query).into_iter().collect();
+        if limit == 0 || terms.is_empty() {
+            return Vec::new();
+        }
+        let mut allowed = vec![false; self.docs.len()];
+        let mut count = 0;
+        let mut length = 0;
+        for id in candidates {
+            if !allowed[id] {
+                allowed[id] = true;
+                count += 1;
+                length += self.docs[id].length;
+            }
+        }
+        if count == 0 {
+            return Vec::new();
+        }
+        let avg = (length as f64 / count as f64).max(1.0);
+        let mut scores = HashMap::<usize, (usize, f64)>::new();
+        let mut bonus = 0.0;
+        for term in &terms {
+            let postings = self.postings.get(term).map_or(&[][..], Vec::as_slice);
+            let df = postings.iter().filter(|(id, _)| allowed[*id]).count();
+            let idf = (1.0 + ((count - df) as f64 + 0.5) / (df as f64 + 0.5)).ln();
+            bonus += idf;
+            for (id, freq) in postings.iter().filter(|(id, _)| allowed[*id]) {
+                let mut weight = f64::from(freq.field_weight);
+                if freq.text > 0 {
+                    let n = freq.text as f64;
+                    let norm = ranker.k1
+                        * (1.0 - ranker.b + ranker.b * self.docs[*id].length as f64 / avg);
+                    weight += n * (ranker.k1 + 1.0) / (n + norm);
+                }
+                let (covered, score) = scores.entry(*id).or_default();
+                *covered += usize::from(weight > 0.0);
+                *score += idf * weight;
+            }
+        }
+        let exact = normalize_name(query);
+        let mut best = BinaryHeap::new();
+        for (id, (covered, mut score)) in scores {
+            if score == 0.0 {
+                continue;
+            }
+            let doc = &self.docs[id];
+            if !doc.local_terms.is_empty() && doc.local_terms.iter().all(|t| terms.contains(t)) {
+                score += bonus;
+            }
+            let hit = Hit {
+                exact: exact == doc.exact_name || exact == doc.exact_local,
+                covered,
+                score,
+                id,
+            };
+            best.push(Reverse(hit));
+            if best.len() > limit {
+                best.pop();
+            }
+        }
+        best.into_sorted_vec()
+            .into_iter()
+            .map(|Reverse(h)| (h.id, h.score))
+            .collect()
+    }
 }
 
-fn index_doc<'a>(doc: &'a ToolSearchDocument) -> IndexedDoc<'a> {
-    let name_terms: HashSet<String> = tokenize(&doc.name).into_iter().collect();
-    let local_name_terms = tokenize(local_tool_name(&doc.name));
-    let namespace_terms: HashSet<String> = tokenize(&doc.namespace_text).into_iter().collect();
-    let text_tokens = tokenize(&doc.text);
-    let text_length = text_tokens.len();
-    let mut text_counts = HashMap::new();
-    for tok in text_tokens {
-        *text_counts.entry(tok).or_insert(0) += 1;
-    }
-    IndexedDoc {
-        name: &doc.name,
-        name_terms,
-        local_name_terms,
-        namespace_terms,
-        text_counts,
-        text_length,
+struct Hit {
+    exact: bool,
+    covered: usize,
+    score: f64,
+    id: usize,
+}
+impl Ord for Hit {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.exact
+            .cmp(&other.exact)
+            .then(self.covered.cmp(&other.covered))
+            .then_with(|| self.score.total_cmp(&other.score))
+            .then_with(|| other.id.cmp(&self.id))
     }
 }
+impl PartialOrd for Hit {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for Hit {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for Hit {}
 
 pub struct Bm25Ranker {
     pub k1: f64,
@@ -211,103 +329,12 @@ impl Bm25Ranker {
         documents: &[ToolSearchDocument],
         limit: usize,
     ) -> Vec<ToolSearchMatch> {
-        let query_terms: HashSet<String> = tokenize(query).into_iter().collect();
-        if query_terms.is_empty() || documents.is_empty() || limit == 0 {
-            return Vec::new();
-        }
-        let indexed: Vec<IndexedDoc<'_>> = documents.iter().map(index_doc).collect();
-        let avg_len = (indexed.iter().map(|d| d.text_length).sum::<usize>() as f64
-            / indexed.len() as f64)
-            .max(1.0);
-        let doc_count = indexed.len() as f64;
-
-        let idf: HashMap<&str, f64> = query_terms
-            .iter()
-            .map(|term| {
-                let freq = indexed
-                    .iter()
-                    .filter(|d| {
-                        d.name_terms.contains(term)
-                            || d.text_counts.contains_key(term)
-                            || d.namespace_terms.contains(term)
-                    })
-                    .count() as f64;
-                let score = (1.0 + (doc_count - freq + 0.5) / (freq + 0.5)).ln();
-                (term.as_str(), score)
-            })
-            .collect();
-
-        let full_name_bonus: f64 = idf.values().sum();
-        let exact_query = normalize_name(query);
-
-        struct Candidate<'a> {
-            name: &'a str,
-            score: f64,
-            covered: usize,
-            exact: bool,
-            order: usize,
-        }
-
-        let mut matches = Vec::new();
-        for (order, doc) in indexed.iter().enumerate() {
-            let norm = self.k1 * (1.0 - self.b + (self.b * doc.text_length as f64) / avg_len);
-            let mut score = 0.0;
-            let mut covered = 0usize;
-            for term in &query_terms {
-                let count = *doc.text_counts.get(term).unwrap_or(&0) as f64;
-                let mut weight = 0.0;
-                if doc.name_terms.contains(term) {
-                    weight += NAME_WEIGHT;
-                }
-                if doc.namespace_terms.contains(term) {
-                    weight += NAMESPACE_WEIGHT;
-                }
-                if count > 0.0 {
-                    weight += (count * (self.k1 + 1.0)) / (count + norm);
-                }
-                if weight > 0.0 {
-                    covered += 1;
-                }
-                score += idf.get(term.as_str()).copied().unwrap_or(0.0) * weight;
-            }
-            if score == 0.0 {
-                continue;
-            }
-            if !doc.local_name_terms.is_empty()
-                && doc
-                    .local_name_terms
-                    .iter()
-                    .all(|term| query_terms.contains(term))
-            {
-                score += full_name_bonus;
-            }
-            matches.push(Candidate {
-                name: doc.name,
-                score,
-                covered,
-                exact: is_exact_name_query(&exact_query, doc.name),
-                order,
-            });
-        }
-
-        matches.sort_by(|a, b| {
-            b.exact
-                .cmp(&a.exact)
-                .then_with(|| b.covered.cmp(&a.covered))
-                .then_with(|| {
-                    b.score
-                        .partial_cmp(&a.score)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .then_with(|| a.order.cmp(&b.order))
-        });
-
-        matches
+        Bm25Index::new(documents.iter().cloned())
+            .rank(self, query, 0..documents.len(), limit)
             .into_iter()
-            .take(limit)
-            .map(|c| ToolSearchMatch {
-                name: c.name.to_string(),
-                score: c.score,
+            .map(|(id, score)| ToolSearchMatch {
+                name: documents[id].name.clone(),
+                score,
             })
             .collect()
     }

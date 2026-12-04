@@ -1,18 +1,13 @@
 //! QuickJS (`rquickjs`) 沙箱执行器：安全运行模型编写的多工具 JS 编排脚本。
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use mizar_tool_search::{Bm25Ranker, ToolSearchDocument, create_tool_search_document};
-use mizar_tools::truncate::{
-    DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, format_size, slice_utf8_head, truncate_head,
-    write_temp_output,
-};
+use mizar_tool_search::{Bm25Ranker, search_index};
+use mizar_tools::truncate::slice_utf8_head;
 use mizar_tools::{
-    MAX_IMAGES_PER_MESSAGE, ToolCallContext, ToolExecution, ToolOutput, ToolRuntime,
-    ToolRuntimeInfo,
+    MAX_IMAGES_PER_MESSAGE, ToolCallContext, ToolExecution, ToolOutput, ToolRuntime, ToolUpdate,
 };
 use rquickjs::context::EvalOptions;
 use rquickjs::prelude::{Async, Func};
@@ -21,7 +16,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
-use crate::declarations::{CODEMODE_TOOL_NAME, to_codemode_identifier};
+use crate::catalog::{callable_catalog, metadata};
+use crate::declarations::to_codemode_identifier;
+use crate::output::ScriptLogs;
+use crate::store::{LegacyStore, SessionStore};
 
 pub const CODEMODE_MEMORY_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 pub const CODEMODE_STACK_SIZE_BYTES: usize = 1024 * 1024;
@@ -56,14 +54,75 @@ pub struct CodemodeNestedCall {
 }
 
 fn preview_json(v: &Value, max_chars: usize) -> String {
-    let raw = serde_json::to_string(v).unwrap_or_default();
-    let count = raw.chars().count();
-    if count <= max_chars {
-        raw
-    } else {
-        let head: String = raw.chars().take(max_chars.saturating_sub(3)).collect();
-        format!("{head}...")
+    struct Prefix {
+        text: String,
+        remaining: usize,
     }
+    impl Prefix {
+        fn write(&mut self, text: &str) {
+            for c in text.chars().take(self.remaining) {
+                self.text.push(c);
+                self.remaining -= 1;
+            }
+        }
+        fn string(&mut self, text: &str) {
+            let end = text
+                .char_indices()
+                .nth(self.remaining)
+                .map_or(text.len(), |(i, _)| i);
+            self.write(&serde_json::to_string(&text[..end]).unwrap());
+        }
+        fn value(&mut self, v: &Value) {
+            match v {
+                Value::String(s) => self.string(s),
+                Value::Array(items) => {
+                    self.write("[");
+                    for (i, item) in items.iter().enumerate() {
+                        if self.remaining == 0 {
+                            break;
+                        }
+                        if i != 0 {
+                            self.write(",");
+                        }
+                        self.value(item);
+                    }
+                    self.write("]");
+                }
+                Value::Object(fields) => {
+                    self.write("{");
+                    for (i, (key, value)) in fields.iter().enumerate() {
+                        if self.remaining == 0 {
+                            break;
+                        }
+                        if i != 0 {
+                            self.write(",");
+                        }
+                        self.string(key);
+                        self.write(":");
+                        self.value(value);
+                    }
+                    self.write("}");
+                }
+                scalar => self.write(&scalar.to_string()),
+            }
+        }
+    }
+    let mut prefix = Prefix {
+        text: String::new(),
+        remaining: max_chars + 1,
+    };
+    prefix.value(v);
+    if prefix.remaining == 0 {
+        let end = prefix
+            .text
+            .char_indices()
+            .nth(max_chars.saturating_sub(3))
+            .unwrap()
+            .0;
+        prefix.text.truncate(end);
+        prefix.text.push_str("...");
+    }
+    prefix.text
 }
 
 fn format_preview_calls(calls: &[CodemodeNestedCall]) -> String {
@@ -220,8 +279,10 @@ fn parse_timeout_override(code: &str, default_ms: u64) -> u64 {
 }
 
 const PRELUDE_JS: &str = r#"
-const __idToRaw = JSON.parse(__ID_TO_RAW_JSON);
-const ALL_TOOLS = JSON.parse(__ALL_TOOLS_JSON);
+Object.defineProperty(globalThis, "ALL_TOOLS", {
+    get: (() => { let value; return () => value ??= JSON.parse(__host_all_tools()); })(),
+    set() { throw new TypeError("ALL_TOOLS is read-only"); }
+});
 
 function __formatArg(v) {
     if (typeof v === "string") return v;
@@ -277,7 +338,7 @@ async function describeNamespace(name) {
 }
 
 async function __callTool(prop, args) {
-    const rawName = __idToRaw[prop] || prop;
+    const rawName = prop;
     const jsonArgs = JSON.stringify(args === undefined ? {} : args);
     const respRaw = await __host_call_tool(rawName, jsonArgs);
     const resp = JSON.parse(respRaw);
@@ -299,7 +360,26 @@ pub async fn execute_codemode_script(
     code: String,
     call_ctx: ToolCallContext,
     tools_rt: Arc<ToolRuntime>,
-    session_store: Arc<Mutex<HashMap<String, HashMap<String, Value>>>>,
+    session_store: LegacyStore,
+    worker_sem: Arc<Semaphore>,
+    default_timeout_ms: u64,
+) -> Result<ToolOutput, cordis::BoxError> {
+    run_script(
+        code,
+        call_ctx,
+        tools_rt,
+        Arc::new(SessionStore::Legacy(session_store)),
+        worker_sem,
+        default_timeout_ms,
+    )
+    .await
+}
+
+pub(crate) async fn run_script(
+    code: String,
+    call_ctx: ToolCallContext,
+    tools_rt: Arc<ToolRuntime>,
+    session_store: Arc<SessionStore>,
     worker_sem: Arc<Semaphore>,
     default_timeout_ms: u64,
 ) -> Result<ToolOutput, cordis::BoxError> {
@@ -311,37 +391,9 @@ pub async fn execute_codemode_script(
 
     let session_key = call_ctx.session_id().unwrap_or("__default__").to_string();
 
-    let callable: Vec<ToolRuntimeInfo> = tools_rt
-        .list_callable(call_ctx.session_id())
-        .into_iter()
-        .filter(|t| t.name != CODEMODE_TOOL_NAME)
-        .collect();
-
-    let mut id_to_raw = HashMap::<String, String>::new();
-    let mut all_tools_meta = Vec::new();
-    for info in &callable {
-        let js_id = to_codemode_identifier(&info.name);
-        id_to_raw.insert(js_id.clone(), info.name.clone());
-        id_to_raw.insert(info.name.clone(), info.name.clone());
-        all_tools_meta.push(json!({
-            "name": info.name,
-            "id": js_id,
-            "description": info.description,
-            "inputSchema": info.parameters,
-            "outputSchema": info.output_schema,
-            "namespace": info.namespace.as_ref().map(|n| n.name.clone()),
-        }));
-    }
-
-    let id_to_raw_json = serde_json::to_string(&id_to_raw)?;
-    let all_tools_json = serde_json::to_string(&all_tools_meta)?;
-
-    let staging_store: HashMap<String, Value> = {
-        let guard = session_store.lock().unwrap();
-        guard.get(&session_key).cloned().unwrap_or_default()
-    };
-    let store_state = Arc::new(Mutex::new(staging_store));
-    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (catalog, callable) = callable_catalog(&tools_rt, call_ctx.session_id());
+    let store_state = Arc::new(Mutex::new(session_store.begin(&session_key)));
+    let logs = Arc::new(Mutex::new(ScriptLogs::default()));
     let nested_calls = Arc::new(Mutex::new(Vec::<CodemodeNestedCall>::new()));
     let attachments = Arc::new(Mutex::new(Vec::new()));
     let nested_seq = Arc::new(AtomicUsize::new(0));
@@ -367,10 +419,6 @@ pub async fn execute_codemode_script(
         .await
         .map_err(|e| format!("Failed to init QuickJS context: {e}"))?;
 
-    let callable_for_search = callable.clone();
-    let callable_for_desc = callable.clone();
-    let callable_for_ns = callable.clone();
-
     let logs_host = Arc::clone(&logs);
     let store_get = Arc::clone(&store_state);
     let store_set = Arc::clone(&store_state);
@@ -378,7 +426,8 @@ pub async fn execute_codemode_script(
     let attachments_host = Arc::clone(&attachments);
     let seq_host = Arc::clone(&nested_seq);
     let tools_host = Arc::clone(&tools_rt);
-    let call_ctx_host = call_ctx.clone();
+    let parent_session = call_ctx.exec.session_id.clone();
+    let updates = call_ctx.on_update.clone();
     let nested_cancel = script_cancel.clone();
     let exit_host = Arc::clone(&exit_signal);
 
@@ -386,12 +435,17 @@ pub async fn execute_codemode_script(
     let script_outcome: Result<Option<String>, String> = {
         let mut eval_fut = Box::pin(qctx.async_with(async |ctx| {
             let globals = ctx.globals();
-            globals
-                .set("__ID_TO_RAW_JSON", id_to_raw_json.as_str())
-                .map_err(|e| e.to_string())?;
-            globals
-                .set("__ALL_TOOLS_JSON", all_tools_json.as_str())
-                .map_err(|e| e.to_string())?;
+            let all = callable.clone();
+            let cat = catalog.clone();
+            globals.set("__host_all_tools", Func::from(move || {
+                let all: Vec<_> = all.ids.iter().map(|&id| {
+                    let t = &cat.tools()[id];
+                    let mut value = metadata(t);
+                    value["namespace"] = json!(t.namespace.as_ref().map(|ns| &ns.name));
+                    value
+                }).collect();
+                serde_json::to_string(&all).unwrap()
+            })).map_err(|e| e.to_string())?;
 
             let exit_cb = Arc::clone(&exit_host);
             globals
@@ -434,11 +488,8 @@ pub async fn execute_codemode_script(
                 .set(
                     "__host_store_get",
                     Func::from(move |key: String| -> Option<String> {
-                        store_get
-                            .lock()
-                            .unwrap()
-                            .get(&key)
-                            .and_then(|v| serde_json::to_string(v).ok())
+                        let value = store_get.lock().unwrap().get(&key)?;
+                        serde_json::to_string(value.as_ref()).ok()
                     }),
                 )
                 .map_err(|e| e.to_string())?;
@@ -447,116 +498,48 @@ pub async fn execute_codemode_script(
                 .set(
                     "__host_store_set",
                     Func::from(move |key: String, json_opt: Option<String>| {
-                        let mut map = store_set.lock().unwrap();
-                        match json_opt {
-                            None => {
-                                map.remove(&key);
-                            }
-                            Some(raw) => {
-                                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                                    map.insert(key, v);
-                                }
-                            }
-                        }
+                        let value = match json_opt {
+                            None => None,
+                            Some(raw) => match serde_json::from_str(&raw) { Ok(v) => Some(Arc::new(v)), Err(_) => return },
+                        };
+                        store_set.lock().unwrap().changes.insert(key, value);
                     }),
                 )
                 .map_err(|e| e.to_string())?;
 
-            globals
-                .set(
-                    "__host_search_tools",
-                    Func::from(move |query: String, limit: usize, ns: Option<String>| -> String {
-                        let filtered: Vec<&ToolRuntimeInfo> = callable_for_search
-                            .iter()
-                            .filter(|t| {
-                                ns.as_deref().is_none_or(|want| {
-                                    t.namespace.as_ref().is_some_and(|n| {
-                                        n.name == want || n.aliases.iter().any(|a| a == want)
-                                    })
-                                })
-                            })
-                            .collect();
-                        let docs: Vec<ToolSearchDocument> = filtered
-                            .iter()
-                            .map(|t| create_tool_search_document(t))
-                            .collect();
-                        let matches = Bm25Ranker::default().rank(&query, &docs, limit.clamp(1, 32));
-                        let out: Vec<Value> = matches
-                            .into_iter()
-                            .filter_map(|m| filtered.iter().find(|t| t.name == m.name))
-                            .map(|t| {
-                                json!({
-                                    "name": t.name,
-                                    "id": to_codemode_identifier(&t.name),
-                                    "description": t.description,
-                                    "inputSchema": t.parameters,
-                                    "outputSchema": t.output_schema,
-                                })
-                            })
-                            .collect();
-                        serde_json::to_string(&out).unwrap_or_else(|_| "[]".into())
-                    }),
-                )
-                .map_err(|e| e.to_string())?;
+            let cat = catalog.clone();
+            let view = callable.clone();
+            globals.set("__host_search_tools", Func::from(move |query: String, limit: usize, ns: Option<String>| {
+                let ids = match ns { None => &view.ids[..], Some(ns) => view.namespaces.get(&ns).map_or(&[][..], Vec::as_slice) };
+                let hits = search_index(&cat).rank(&Bm25Ranker::default(), &query, ids.iter().copied(), limit.clamp(1,32));
+                let out: Vec<_> = hits.into_iter().map(|(id, _)| metadata(&cat.tools()[id])).collect();
+                serde_json::to_string(&out).unwrap()
+            })).map_err(|e| e.to_string())?;
 
-            globals
-                .set(
-                    "__host_describe_tool",
-                    Func::from(move |name: String| -> Option<String> {
-                        callable_for_desc
-                            .iter()
-                            .find(|t| t.name == name || to_codemode_identifier(&t.name) == name)
-                            .and_then(|t| {
-                                serde_json::to_string(&json!({
-                                    "name": t.name,
-                                    "id": to_codemode_identifier(&t.name),
-                                    "description": t.description,
-                                    "inputSchema": t.parameters,
-                                    "outputSchema": t.output_schema,
-                                    "guidelines": t.prompt_guidelines,
-                                }))
-                                .ok()
-                            })
-                    }),
-                )
-                .map_err(|e| e.to_string())?;
+            let cat = catalog.clone();
+            let view = callable.clone();
+            globals.set("__host_describe_tool", Func::from(move |name: String| -> Option<String> {
+                let t = &cat.tools()[*view.describe.get(&name)?];
+                let mut desc = metadata(t); desc["guidelines"] = json!(t.prompt_guidelines);
+                serde_json::to_string(&desc).ok()
+            })).map_err(|e| e.to_string())?;
 
-            globals
-                .set(
-                    "__host_describe_namespace",
-                    Func::from(move |name: String| -> Option<String> {
-                        let matching: Vec<&ToolRuntimeInfo> = callable_for_ns
-                            .iter()
-                            .filter(|t| {
-                                t.namespace.as_ref().is_some_and(|n| {
-                                    n.name == name || n.aliases.iter().any(|a| a == &name)
-                                })
-                            })
-                            .collect();
-                        if matching.is_empty() {
-                            return None;
-                        }
-                        let ns_info = matching[0].namespace.as_ref().unwrap();
-                        serde_json::to_string(&json!({
-                            "name": ns_info.name,
-                            "description": ns_info.description,
-                            "instructions": ns_info.instructions,
-                            "tools": matching.iter().map(|t| json!({
-                                "name": t.name,
-                                "id": to_codemode_identifier(&t.name),
-                                "description": t.description,
-                            })).collect::<Vec<_>>(),
-                        }))
-                        .ok()
-                    }),
-                )
-                .map_err(|e| e.to_string())?;
+            let cat = catalog.clone();
+            let view = callable.clone();
+            globals.set("__host_describe_namespace", Func::from(move |name: String| -> Option<String> {
+                let ids = view.namespaces.get(&name)?;
+                let ns = cat.tools()[ids[0]].namespace.as_ref()?;
+                Some(json!({"name": ns.name, "description": ns.description, "instructions": ns.instructions,
+                    "tools": ids.iter().map(|&id| { let t = &cat.tools()[id]; json!({"name": t.name, "id": to_codemode_identifier(&t.name), "description": t.description}) }).collect::<Vec<_>>() }).to_string())
+            })).map_err(|e| e.to_string())?;
 
             let call_fn = Function::new(
                 ctx.clone(),
                 Async(move |raw_name: String, args_json: String| {
                     let tools = Arc::clone(&tools_host);
-                    let parent_ctx = call_ctx_host.clone();
+                    let session = parent_session.clone();
+                    let updates = updates.clone();
+                    let raw_name = callable.dispatch.get(&raw_name).map(|&i| catalog.tools()[i].name.clone()).unwrap_or(raw_name);
                     let child_cancel = nested_cancel.clone();
                     let nested = Arc::clone(&nested_host);
                     let attachments = Arc::clone(&attachments_host);
@@ -568,25 +551,19 @@ pub async fn execute_codemode_script(
                             serde_json::from_str(&args_json).unwrap_or_else(|_| json!({}));
                         let args_preview = preview_json(&parsed_args, ARGS_PREVIEW_CHARS);
 
-                        {
+                        let (slot, preview) = {
                             let mut list = nested.lock().unwrap();
-                            list.push(CodemodeNestedCall {
-                                id: call_id.clone(),
-                                name: raw_name.clone(),
-                                args_preview: args_preview.clone(),
-                                status: "⏳".into(),
-                                duration_ms: 0,
-                            });
-                            parent_ctx.emit_update(format_preview_calls(&list), None);
-                        }
+                            let slot = list.len();
+                            list.push(CodemodeNestedCall { id: call_id, name: raw_name.clone(), args_preview, status: "⏳".into(), duration_ms: 0 });
+                            (slot, updates.as_ref().map(|_| format_preview_calls(&list)))
+                        };
+                        if let (Some(cb), Some(preview)) = (&updates, preview) { cb(ToolUpdate {preview, details: None}); }
 
                         let t0 = Instant::now();
                         let res = tools
                             .execute_nested(
                                 ToolExecution::new(
-                                    raw_name.clone(),
-                                    parsed_args,
-                                    parent_ctx.exec.session_id.clone(),
+                                    raw_name, parsed_args, session,
                                 ),
                                 child_cancel,
                                 None,
@@ -594,18 +571,15 @@ pub async fn execute_codemode_script(
                             .await;
                         let elapsed = t0.elapsed().as_millis() as u64;
 
-                        {
+                        let preview = {
                             let mut list = nested.lock().unwrap();
-                            if let Some(entry) = list.iter_mut().find(|c| c.id == call_id) {
-                                entry.status = if res.is_error {
-                                    "✗".into()
-                                } else {
-                                    "✓".into()
-                                };
+                            if let Some(entry) = list.get_mut(slot) {
+                                entry.status = if res.is_error { "✗" } else { "✓" }.into();
                                 entry.duration_ms = elapsed;
-                            }
-                            parent_ctx.emit_update(format_preview_calls(&list), None);
-                        }
+                                updates.as_ref().map(|_| format_preview_calls(&list))
+                            } else { None }
+                        };
+                        if let (Some(cb), Some(preview)) = (&updates, preview) { cb(ToolUpdate {preview, details: None}); }
 
                         let mut structured = res.structured_content;
                         if !res.images.is_empty() {
@@ -692,13 +666,17 @@ pub async fn execute_codemode_script(
         && !call_ctx.cancel.is_cancelled()
         && !timed_out_hit.load(Ordering::SeqCst)
     {
-        rt.idle().await;
+        tokio::select! {
+            _ = rt.idle() => {},
+            _ = call_ctx.cancel.cancelled() => script_cancel.cancel(),
+            _ = tokio::time::sleep_until(deadline) => { timed_out_hit.store(true, Ordering::SeqCst); script_cancel.cancel(); },
+        }
     } else {
         script_cancel.cancel();
     }
 
-    let calls_snapshot = nested_calls.lock().unwrap().clone();
-    let mut logs_snapshot = logs.lock().unwrap().clone();
+    let calls_snapshot = std::mem::take(&mut *nested_calls.lock().unwrap());
+    let mut logs_snapshot = std::mem::take(&mut *logs.lock().unwrap());
     let recorded_exit = exit_signal.lock().unwrap().clone();
 
     let outcome = if call_ctx.cancel.is_cancelled() {
@@ -720,13 +698,11 @@ pub async fn execute_codemode_script(
 
     let (is_error, returned_val, error_msg) = match outcome {
         ScriptOutcome::Completed { returned_json } => {
-            let mut guard = session_store.lock().unwrap();
-            guard.insert(session_key, store_state.lock().unwrap().clone());
+            session_store.commit(session_key, &store_state);
             (false, returned_json, None)
         }
         ScriptOutcome::Exited { message } => {
-            let mut guard = session_store.lock().unwrap();
-            guard.insert(session_key, store_state.lock().unwrap().clone());
+            session_store.commit(session_key, &store_state);
             if let Some(msg) = message.filter(|m| !m.trim().is_empty()) {
                 logs_snapshot.push(msg);
             }
@@ -741,7 +717,11 @@ pub async fn execute_codemode_script(
         ScriptOutcome::Failed { message } => (true, None, Some(message)),
     };
 
+    let structured = returned_val
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
     let mut sections = Vec::new();
+    let mut suffix = None;
     if is_error {
         sections.push("Script failed".to_string());
         let store_line =
@@ -756,57 +736,29 @@ pub async fn execute_codemode_script(
                 full_err_to_append = Some(err.as_str());
             }
         }
-        if !logs_snapshot.is_empty() {
-            sections.push(format!("Script output:\n{}", logs_snapshot.join("\n")));
-        }
         if let Some(full_err) = full_err_to_append {
-            sections.push(format!("Full script error:\n{full_err}"));
+            suffix = Some(format!("Full script error:\n{full_err}"));
         }
     } else {
         sections.push("Script completed".to_string());
-        if !logs_snapshot.is_empty() {
-            sections.push(logs_snapshot.join("\n"));
-        }
-        if let Some(ret_json) = &returned_val {
-            let pretty = serde_json::from_str::<Value>(ret_json)
-                .ok()
-                .and_then(|v| match v {
-                    Value::String(s) => Some(s),
-                    other => serde_json::to_string_pretty(&other).ok(),
-                })
-                .unwrap_or_else(|| ret_json.clone());
-            sections.push(format!("Return value:\n{pretty}"));
+        if let Some(raw) = returned_val {
+            let pretty = match &structured {
+                Some(Value::String(s)) => s.clone(),
+                Some(v) => serde_json::to_string_pretty(v)?,
+                None => raw,
+            };
+            suffix = Some(format!("Return value:\n{pretty}"));
         }
     }
-
-    let raw_text = sections.join("\n\n");
-    let trunc = truncate_head(&raw_text, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
-    let final_text = if trunc.truncated {
-        let spilled = write_temp_output("mizar-codemode-", &raw_text)
-            .await
-            .ok()
-            .map(|p| format!(" Full output saved to: {}", p.display()))
-            .unwrap_or_default();
-        format!(
-            "{}\n\n[Truncated to {} lines / {}.{}]",
-            trunc.content,
-            trunc.output_lines,
-            format_size(DEFAULT_MAX_BYTES),
-            spilled
-        )
-    } else {
-        trunc.content
-    };
+    let (final_text, truncated) = logs_snapshot
+        .finish(sections.join("\n\n"), is_error, suffix)
+        .await;
 
     let details = json!({
         "nested_calls": calls_snapshot,
         "duration_ms": started.elapsed().as_millis() as u64,
-        "truncated": trunc.truncated,
+        "truncated": truncated,
     });
-    let structured = returned_val
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok());
-
     Ok(ToolOutput {
         content: final_text,
         images: attachments

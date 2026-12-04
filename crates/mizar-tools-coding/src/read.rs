@@ -1,15 +1,19 @@
 //! `read` 工具：按行分页流式读取文件（支持 `offset` 与 `limit`，输出 `<line>\t<text>` 行号，限制单行字符数与总输出上限）。
 
-use std::path::PathBuf;
+use std::collections::VecDeque;
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use mizar_image::{MAX_IMAGE_INPUT_BYTES, process_image_bytes, sniff_image_format};
 use mizar_tools::truncate::{
-    DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, READ_MAX_LINE_CHARS, TruncatedBy, format_size,
-    truncate_head, truncate_line,
+    DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, READ_MAX_LINE_CHARS, TruncatedBy, Utf8Chunks,
+    format_size, truncate_head, truncate_line,
 };
 use mizar_tools::{ToolAnnotations, ToolDefinition, ToolExecutionMode, ToolOutput};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 
 use crate::path_utils::resolve_read_path;
 
@@ -49,6 +53,196 @@ async fn read_image(
     Ok(ToolOutput::text(text)
         .with_structured(metadata)
         .with_images(vec![image.attachment]))
+}
+
+const STRIDE: usize = 256;
+const MAX_CHECKPOINTS: usize = 64 * 1024;
+const MAX_CACHED_FILES: usize = 32;
+
+#[derive(PartialEq, Eq)]
+struct FileVersion {
+    path: PathBuf,
+    size: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileVersion {
+    fn new(path: &Path, meta: &std::fs::Metadata) -> Option<Self> {
+        if !meta.is_file() || meta.len() == 0 {
+            return None;
+        }
+        Some(Self {
+            path: path.to_owned(),
+            size: meta.len(),
+            modified: meta.modified().ok()?,
+            #[cfg(unix)]
+            identity: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+            },
+        })
+    }
+}
+
+struct LineIndex {
+    // Entry i is the start of 1-based line 1 + STRIDE * i.
+    offsets: Vec<u64>,
+    total_lines: usize,
+}
+
+static INDEXES: Mutex<VecDeque<(FileVersion, Arc<LineIndex>)>> = Mutex::new(VecDeque::new());
+
+pub(crate) async fn invalidate_index(path: &Path) {
+    let canonical = tokio::fs::canonicalize(path)
+        .await
+        .unwrap_or_else(|_| path.to_owned());
+    INDEXES
+        .lock()
+        .unwrap()
+        .retain(|(key, _)| key.path != canonical);
+}
+
+#[derive(Default)]
+struct Page {
+    lines: Vec<String>,
+    bytes: usize,
+    line_truncated: bool,
+}
+
+async fn scan_page(
+    reader: &mut BufReader<tokio::fs::File>,
+    path: &Path,
+    offset: usize,
+    limit: Option<usize>,
+    cached: Option<&LineIndex>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(Page, LineIndex), cordis::BoxError> {
+    let cap = limit.unwrap_or(usize::MAX).min(DEFAULT_MAX_LINES + 1);
+    let mut page = Page::default();
+    let mut index = LineIndex {
+        offsets: vec![0],
+        total_lines: 0,
+    };
+    let mut position = 0;
+    let mut line = 1;
+    if let Some(known) = cached {
+        let checkpoint = ((offset - 1) / STRIDE).min(known.offsets.len() - 1);
+        position = known.offsets[checkpoint];
+        if position != 0 {
+            reader.seek(SeekFrom::Start(position)).await?;
+        }
+        line += checkpoint * STRIDE;
+    }
+    let mut prefix = String::new();
+    let mut retained = 0;
+    let mut utf8 = Utf8Chunks::default();
+    let mut unfinished = false;
+    let invalid = |_| format!("File is not valid UTF-8 text: {}", path.display());
+    loop {
+        if cancel.is_cancelled() {
+            return Err("Operation aborted".into());
+        }
+        let room = page.lines.len() < cap && page.bytes <= DEFAULT_MAX_BYTES + 4096;
+        if cached.is_some_and(|idx| !room || offset > idx.total_lines) {
+            break;
+        }
+        let buf = reader.fill_buf().await?;
+        let eof = buf.is_empty();
+        if eof && !unfinished {
+            break;
+        }
+        let lf = buf.iter().position(|&b| b == b'\n');
+        let bytes = &buf[..lf.unwrap_or(buf.len())];
+        if line == 1
+            && position < 512
+            && bytes.iter().take(512 - position as usize).any(|&b| b == 0)
+        {
+            return Err(format!("Cannot read binary file as text: {}", path.display()).into());
+        }
+        let selected = room && line >= offset;
+        if selected {
+            utf8.push(bytes, |text| {
+                for ch in text.chars().take((READ_MAX_LINE_CHARS + 2) - retained) {
+                    prefix.push(ch);
+                    retained += 1;
+                }
+            })
+            .map_err(invalid)?;
+        }
+        let consumed = bytes.len() + usize::from(lf.is_some());
+        reader.consume(consumed);
+        position += consumed as u64;
+        unfinished = lf.is_none() && !eof;
+        if !unfinished {
+            if selected {
+                utf8.finish().map_err(invalid)?;
+                let clean = prefix.strip_suffix('\r').unwrap_or(&prefix);
+                let (short, capped) = truncate_line(clean, READ_MAX_LINE_CHARS);
+                page.line_truncated |= capped;
+                let numbered = format!("{line}\t{short}");
+                page.bytes += numbered.len() + 1;
+                page.lines.push(numbered);
+                prefix.clear();
+                retained = 0;
+            }
+            index.total_lines = line;
+            if cached.is_none()
+                && line.is_multiple_of(STRIDE)
+                && index.offsets.len() < MAX_CHECKPOINTS
+            {
+                index.offsets.push(position);
+            }
+            line += 1;
+        }
+        if eof {
+            break;
+        }
+    }
+    if let Some(known) = cached {
+        index.total_lines = known.total_lines;
+    }
+    Ok((page, index))
+}
+
+async fn indexed_page(
+    mut reader: BufReader<tokio::fs::File>,
+    path: &Path,
+    before: Option<FileVersion>,
+    offset: usize,
+    limit: Option<usize>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(Page, usize), cordis::BoxError> {
+    let cached = before.as_ref().and_then(|key| {
+        INDEXES
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, index)| index.clone())
+    });
+    let scanned = scan_page(&mut reader, path, offset, limit, cached.as_deref(), cancel).await;
+    if let Some(key) = before {
+        if FileVersion::new(&key.path, &reader.get_ref().metadata().await?).as_ref() != Some(&key) {
+            reader.seek(SeekFrom::Start(0)).await?;
+            let (page, index) = scan_page(&mut reader, path, offset, limit, None, cancel).await?;
+            return Ok((page, index.total_lines));
+        }
+        if cached.is_none() {
+            let (page, index) = scanned?;
+            let total = index.total_lines;
+            let mut entries = INDEXES.lock().unwrap();
+            entries.retain(|(old, _)| old.path != key.path);
+            if entries.len() == MAX_CACHED_FILES {
+                entries.pop_front();
+            }
+            entries.push_back((key, Arc::new(index)));
+            return Ok((page, total));
+        }
+    }
+    let (page, index) = scanned?;
+    Ok((page, index.total_lines))
 }
 
 pub fn create_read_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefinition {
@@ -108,69 +302,16 @@ pub fn create_read_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
                 }
 
                 let file = tokio::fs::File::open(&target).await?;
+                let file_meta = file.metadata().await?;
+                let canonical = tokio::fs::canonicalize(&target).await.unwrap_or_else(|_| target.clone());
+                let version = FileVersion::new(&canonical, &file_meta);
                 let mut reader = BufReader::new(file);
                 if sniff_image_format(reader.fill_buf().await?).is_some() {
-                    return read_image(reader, raw_path, meta.len()).await;
+                    return read_image(reader, raw_path, file_meta.len()).await;
                 }
-                let mut buf = Vec::new();
-                let mut total_lines = 0usize;
-                let mut selected_lines: Vec<String> = Vec::new();
-                let mut collected_bytes = 0usize;
-                let mut any_line_truncated = false;
-                let max_collect_lines = limit
-                    .unwrap_or(DEFAULT_MAX_LINES)
-                    .min(DEFAULT_MAX_LINES)
-                    .saturating_add(1);
-                let byte_cap = DEFAULT_MAX_BYTES.saturating_add(4096);
-
-                loop {
-                    if call_ctx.cancel.is_cancelled() {
-                        return Err("Operation aborted".into());
-                    }
-                    buf.clear();
-                    let n = reader.read_until(b'\n', &mut buf).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    if total_lines == 0 && buf.iter().take(512).any(|&b| b == 0) {
-                        return Err(format!(
-                            "Cannot read binary file as text: {}",
-                            target.display()
-                        )
-                        .into());
-                    }
-
-                    total_lines += 1;
-                    if total_lines < offset {
-                        continue;
-                    }
-                    // 达到行数或字节收集上限后仅继续统计总行数，避免超长行或大文件继续占内存。
-                    if selected_lines.len() >= max_collect_lines || collected_bytes > byte_cap {
-                        if buf.capacity() > 64 * 1024 {
-                            buf.shrink_to(4096);
-                        }
-                        continue;
-                    }
-                    if let Some(lim) = limit
-                        && selected_lines.len() >= lim
-                    {
-                        continue;
-                    }
-
-                    let line_str = String::from_utf8(buf.clone())
-                        .map_err(|_| format!("File is not valid UTF-8 text: {}", target.display()))?;
-                    let line_no_lf = line_str.strip_suffix('\n').unwrap_or(&line_str);
-                    let clean_line = line_no_lf.strip_suffix('\r').unwrap_or(line_no_lf);
-                    let (short_line, was_line_trunc) =
-                        truncate_line(clean_line, READ_MAX_LINE_CHARS);
-                    if was_line_trunc {
-                        any_line_truncated = true;
-                    }
-
-                    let numbered = format!("{total_lines}\t{short_line}");
-                    collected_bytes += numbered.len() + 1;
-                    selected_lines.push(numbered);
-                }
+                let (page, total_lines) = indexed_page(reader, &target, version, offset, limit, &call_ctx.cancel).await?;
+                let selected_lines = page.lines;
+                let any_line_truncated = page.line_truncated;
 
                 if total_lines == 0 {
                     return Ok(ToolOutput::text("(empty file)")
