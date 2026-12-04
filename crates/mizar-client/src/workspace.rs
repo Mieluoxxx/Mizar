@@ -12,7 +12,7 @@ use mizar_instructions::AgentInstructions;
 use mizar_mcp::{McpConnectionState, McpManager};
 use mizar_skills::{SkillLookupOptions, SkillRegistry};
 use mizar_tools::{ToolExposure, ToolRuntime};
-use mizar_trajectory::{TimelineMode, TrajectoryRuntime};
+use mizar_trajectory::TrajectoryRuntime;
 use tokio_util::sync::CancellationToken;
 
 /// 工作区与后端服务观测数据的纯数据快照，供各端（TUI / Merak）渲染侧栏或仪表盘。
@@ -85,14 +85,13 @@ pub fn collect_tools_summary(ctx: &Context, session_id: Option<&str>) -> Vec<Too
     let Some(rt) = ctx.get::<ToolRuntime>("tools") else {
         return Vec::new();
     };
-    let declared: HashSet<String> = rt
-        .list_declared_infos(session_id)
-        .into_iter()
-        .map(|t| t.name)
-        .collect();
-    rt.list_all()
-        .into_iter()
-        .map(|info| {
+    let declared_infos = rt.declared_infos(session_id);
+    let declared: HashSet<&str> = declared_infos.iter().map(|t| t.name.as_str()).collect();
+    let (catalog, ids) = rt.matching_catalog(|_| true);
+    let all = catalog.tools();
+    ids.into_iter()
+        .map(|id| {
+            let info = &all[id];
             let exposure = match info.exposure {
                 ToolExposure::Direct => "direct",
                 ToolExposure::ModelOnly => "model-only",
@@ -101,9 +100,9 @@ pub fn collect_tools_summary(ctx: &Context, session_id: Option<&str>) -> Vec<Too
                 ToolExposure::Hidden => "hidden",
             }
             .to_string();
-            let is_decl = declared.contains(&info.name);
+            let is_decl = declared.contains(info.name.as_str());
             ToolSummaryRow {
-                name: info.name,
+                name: info.name.clone(),
                 exposure,
                 declared: is_decl,
             }
@@ -281,12 +280,9 @@ pub fn collect_trajectory_findings(ctx: &Context, session_id: &str) -> Vec<Strin
     let Some(traj) = ctx.get::<TrajectoryRuntime>("trajectory") else {
         return Vec::new();
     };
-    let Some(report) = traj.inspect(session_id, TimelineMode::Sequence) else {
-        return Vec::new();
-    };
+    let findings = traj.findings_only(session_id);
     let mut seen = HashSet::new();
-    report
-        .findings
+    findings
         .iter()
         .filter(|f| seen.insert((f.severity as u8, f.title.as_str(), f.summary.as_str())))
         .map(|f| format!("[{:?}] {}: {}", f.severity, f.title, f.summary))

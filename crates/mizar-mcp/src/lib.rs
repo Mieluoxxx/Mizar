@@ -252,6 +252,63 @@ impl McpManager {
         })
     }
 
+    /// 仅等待首步真正需要的 MCP 服务就绪；当 `include` 只显式指向具体服务前缀时跳过无关慢服务。
+    pub async fn wait_for_initial_catalog(&self, include: Option<&[String]>) {
+        if !self.needs_initial_catalog(include) {
+            return;
+        }
+        if let Some(patterns) = include {
+            let mut targeted_namespaces: Vec<String> = Vec::new();
+            let mut requires_all = false;
+            for pattern in patterns {
+                let prefix = pattern.split('*').next().unwrap_or(pattern);
+                let matches_global_mcp = (pattern.contains('*') && "mcp__".starts_with(prefix))
+                    || [
+                        "tool_search",
+                        LIST_MCP_RESOURCES_TOOL,
+                        LIST_MCP_RESOURCE_TEMPLATES_TOOL,
+                        READ_MCP_RESOURCE_TOOL,
+                    ]
+                    .iter()
+                    .any(|name| mizar_tools::wildcard_matches(pattern, name));
+                if matches_global_mcp {
+                    requires_all = true;
+                    break;
+                }
+                if let Some(rest) = pattern.strip_prefix("mcp__") {
+                    if let Some((server_part, _)) = rest.split_once("__")
+                        && !server_part.is_empty()
+                        && !server_part.contains('*')
+                    {
+                        let ns = format!("mcp__{server_part}");
+                        if !targeted_namespaces.contains(&ns) {
+                            targeted_namespaces.push(ns);
+                        }
+                    } else {
+                        requires_all = true;
+                        break;
+                    }
+                }
+            }
+            if !requires_all && !targeted_namespaces.is_empty() {
+                let names: Vec<String> = self
+                    .config
+                    .entries
+                    .iter()
+                    .filter(|e| {
+                        e.config.enabled && targeted_namespaces.contains(&mcp_namespace(&e.name))
+                    })
+                    .map(|e| e.name.clone())
+                    .collect();
+                if !names.is_empty() {
+                    self.wait_ready_for(&names).await;
+                }
+                return;
+            }
+        }
+        self.wait_ready().await;
+    }
+
     pub fn statuses(&self) -> Vec<McpServerStatus> {
         let mut list: Vec<McpServerStatus> =
             self.statuses.lock().unwrap().values().cloned().collect();

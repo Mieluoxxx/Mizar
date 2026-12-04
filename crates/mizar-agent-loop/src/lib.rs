@@ -377,13 +377,25 @@ impl Drop for SessionLockGuard {
     }
 }
 
-fn flush_interrupted_assistant(session: &Arc<Session>, assembler: &BlockAssembler) {
-    let partial = assembler.interrupted_blocks();
+fn flush_interrupted_assistant(
+    session: &Arc<Session>,
+    blocks: Vec<ContentBlock>,
+    usage: Option<TokenUsage>,
+) {
+    let partial: Vec<ContentBlock> = blocks
+        .into_iter()
+        .filter(|block| {
+            block
+                .as_text()
+                .or_else(|| block.as_reasoning())
+                .is_some_and(|text| !text.trim().is_empty())
+        })
+        .collect();
     if !partial.is_empty() {
         session.append(SessionEvent::Assistant {
             blocks: partial,
             replay: None,
-            usage: assembler.usage(),
+            usage,
         });
     }
 }
@@ -944,7 +956,7 @@ impl AgentLoop {
             let mut step_retries = 0;
             let mut mid_thinking_retries = 0;
             let mut recovered_overflow = false;
-            let (assembler, text, calls) = 'attempt: loop {
+            let (usage, finish_reason, blocks, replay, text, calls) = 'attempt: loop {
                 let final_attempt = step_retries == retry.max_retries;
                 let mut messages = Vec::with_capacity(history.len() + 1);
                 messages.push(Message::System {
@@ -981,17 +993,21 @@ impl AgentLoop {
                 })
                 .await
                 .err();
-                let text = assembler.text();
-                let calls = assembler.tool_calls();
-                let is_cutoff = error.is_none() && assembler.finish() == FinishReason::MaxTokens;
+                let usage = assembler.usage();
+                let finish_reason = assembler.finish();
+                let response_hints = assembler.response_hints();
+                let (blocks, replay) = assembler.into_parts();
+                let text: String = blocks.iter().filter_map(|b| b.as_text()).collect();
+                let calls: Vec<ToolCall> = blocks.iter().filter_map(|b| b.to_tool_call()).collect();
+                let is_cutoff = error.is_none() && finish_reason == FinishReason::MaxTokens;
                 let short_cutoff =
                     is_cutoff && calls.is_empty() && text.chars().take(200).count() < 200;
-                let implicit_overflow = short_cutoff
-                    && (assembler.blocks().is_empty() || consecutive_short_cutoffs > 0);
+                let implicit_overflow =
+                    short_cutoff && (blocks.is_empty() || consecutive_short_cutoffs > 0);
                 if error.is_none() && !is_cutoff && calls.is_empty() && text.trim().is_empty() {
                     error = Some(
                         LlmError::transport("model returned empty response")
-                            .with_http_hints(assembler.response_hints()),
+                            .with_http_hints(response_hints),
                     );
                 }
                 if let Some(err) = &mut error
@@ -1010,8 +1026,7 @@ impl AgentLoop {
                         Some((err.should_retry, err.retry_after_ms))
                     }
                     None if implicit_overflow => {
-                        let hints = assembler.response_hints();
-                        Some((hints.should_retry, hints.retry_after_ms))
+                        Some((response_hints.should_retry, response_hints.retry_after_ms))
                     }
                     _ => None,
                 };
@@ -1091,9 +1106,9 @@ impl AgentLoop {
                 if let Some(err) = error {
                     if err.code == LlmErrorCode::Cancelled {
                         if cancel.is_cancelled() {
-                            flush_interrupted_assistant(&session, &assembler);
+                            flush_interrupted_assistant(&session, blocks, usage);
                         }
-                        step_guard.finish(StepOutcome::Cancelled, assembler.usage());
+                        step_guard.finish(StepOutcome::Cancelled, usage);
                         turn_guard.set_reason(TurnEndReason::Cancelled);
                     } else {
                         let message = err.to_string();
@@ -1101,7 +1116,7 @@ impl AgentLoop {
                             StepOutcome::Error {
                                 message: message.clone(),
                             },
-                            assembler.usage(),
+                            usage,
                         );
                         turn_guard.set_reason(TurnEndReason::Error { message });
                     }
@@ -1124,13 +1139,11 @@ impl AgentLoop {
                 for (draft, call) in progress.tool_drafts.values().zip(&calls) {
                     step_guard.align_tool_draft_id(draft, &call.id);
                 }
-                break 'attempt (assembler, text, calls);
+                break 'attempt (usage, finish_reason, blocks, replay, text, calls);
             };
-            let usage = assembler.usage();
-            let finish_reason = assembler.finish();
             session.append(SessionEvent::Assistant {
-                blocks: assembler.blocks(),
-                replay: assembler.replay(),
+                blocks,
+                replay,
                 usage,
             });
 

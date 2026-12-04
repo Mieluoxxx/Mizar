@@ -33,7 +33,7 @@ use mizar_session::{Session, SessionContextExt, SessionCreateOptions};
 use mizar_session_title::SessionTitleContextExt;
 use mizar_skills::{SkillLookupOptions, SkillRegistry};
 use mizar_tools::{ToolExposure, ToolRuntime};
-use mizar_trajectory::{TimelineMode, TrajectoryRuntime};
+use mizar_trajectory::TrajectoryRuntime;
 use mizar_tui_ui::app::{AppAction, AppState, NoticeLevel, SessionSelection, UiEvent};
 use mizar_tui_ui::overlay::{ApprovalDecision, SkillPickerItem};
 use mizar_tui_ui::terminal::{
@@ -831,8 +831,8 @@ pub(super) async fn handle_action(
         }
         AppAction::ShowStats => {
             if let Some(traj) = ctx.get::<TrajectoryRuntime>("trajectory") {
-                if let Some(report) = traj.inspect(&app.session_id, TimelineMode::Sequence) {
-                    let s = &report.snapshot.stats;
+                if let Some(summary) = traj.summary(&app.session_id) {
+                    let s = &summary.stats;
                     let interrupted = if s.interrupted_steps > 0 {
                         format!(" | interrupted={}", s.interrupted_steps)
                     } else {
@@ -850,7 +850,7 @@ pub(super) async fn handle_action(
                             s.input_tokens,
                             s.output_tokens,
                             s.ttft_ms.checked_div(s.ttft_steps).unwrap_or(0),
-                            report.findings.len()
+                            summary.findings_count
                         ),
                     );
                 } else {
@@ -866,19 +866,19 @@ pub(super) async fn handle_action(
         }
         AppAction::ShowTools => {
             if let Some(rt) = ctx.get::<ToolRuntime>("tools") {
-                let declared: HashSet<String> = rt
-                    .list_declared(Some(&app.session_id))
-                    .into_iter()
-                    .map(|t| t.name)
-                    .collect();
-                let all = rt.list_all();
+                let declared_infos = rt.declared_infos(Some(&app.session_id));
+                let declared: HashSet<&str> =
+                    declared_infos.iter().map(|t| t.name.as_str()).collect();
+                let (catalog, ids) = rt.matching_catalog(|_| true);
+                let all = catalog.tools();
                 let mut lines = vec![format!(
                     "工具列表（当前会话已声明 {} / 共 {} 个可用）：",
                     declared.len(),
-                    all.len()
+                    ids.len()
                 )];
-                for info in all {
-                    let active_mark = if declared.contains(&info.name) {
+                for id in ids {
+                    let info = &all[id];
+                    let active_mark = if declared.contains(info.name.as_str()) {
                         "●"
                     } else {
                         "○"
