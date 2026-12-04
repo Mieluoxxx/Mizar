@@ -7,12 +7,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use mizar_agent_spine::resolve_default_sessions_dir;
-use serde_json::json;
-use tokio::sync::Notify;
 
 use crate::bridge_plugin::BridgeState;
 use crate::handlers::dispatch_rpc;
-use crate::rpc::{RpcError, RpcPeer};
+use crate::rpc::{RpcError, RpcPeer, rpc_params};
 
 pub use runtime::{BridgeCliConfig, StartedRuntime, start_runtime};
 
@@ -208,7 +206,6 @@ pub async fn run_bridge_cli(args: &[String]) -> Result<(), String> {
     };
 
     let state_slot: Arc<OnceLock<Arc<BridgeState>>> = Arc::new(OnceLock::new());
-    let shutdown = Arc::new(Notify::new());
 
     let dispatch_slot = Arc::clone(&state_slot);
     let (peer, mut reader_handle) = RpcPeer::spawn_stdio(move |method, params| {
@@ -221,44 +218,42 @@ pub async fn run_bridge_cli(args: &[String]) -> Result<(), String> {
         }
     });
 
+    let shutdown = Arc::clone(&peer.shutdown);
     let started = start_runtime(cfg, peer.clone(), Arc::clone(&shutdown)).await?;
     let _ = state_slot.set(Arc::clone(&started.state));
 
-    peer.notify(
+    peer.notify_params(
         "bridge.ready",
-        json!({
-            "protocolVersion": BRIDGE_PROTOCOL_VERSION,
-            "bridgeVersion": bridge_version(),
-            "workspace": started.state.workspace.display().to_string(),
-            "isolated": started.state.isolated,
-            "mockMode": started.state.mock_mode,
-            "activeProvider": started.active_provider,
-            "activeModel": started.active_model,
-        }),
+        rpc_params! {
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            bridge_version: bridge_version(),
+            workspace: started.state.workspace.to_string_lossy(),
+            isolated: started.state.isolated,
+            mock_mode: started.state.mock_mode,
+            active_provider: &started.active_provider,
+            active_model: &started.active_model,
+        },
     );
 
-    tokio::select! {
-        _ = shutdown.notified() => {}
-        _ = &mut reader_handle => {}
-        _ = wait_for_shutdown_signal() => {}
-    }
-    reader_handle.abort();
-
-    // Allow the runtime.shutdown RPC handler to enqueue its response before flushing.
-    tokio::task::yield_now().await;
-    peer.flush().await;
-
-    {
-        let runs = started.state.active_runs.lock().unwrap();
-        for run in runs.values() {
-            run.cancel.cancel();
-        }
-    }
+    let reader_result = tokio::select! {
+        result = &mut reader_handle => Some(result),
+        _ = shutdown.notified() => None,
+        _ = wait_for_shutdown_signal() => None,
+    };
+    peer.stop_reading.cancel();
+    started.state.stop_runs.cancel();
+    let reader_result = match reader_result {
+        Some(result) => result,
+        None => reader_handle.await,
+    };
+    let mut runs = std::mem::take(&mut *started.state.run_tasks.lock().unwrap());
+    while runs.join_next().await.is_some() {}
     if let Some(mcp_fiber) = started.state.mcp_fiber.lock().await.take() {
         mcp_fiber.dispose().await;
     }
     let _ = started.app.fiber().dispose().await;
-    peer.flush().await;
-
-    Ok(())
+    peer.flush_output()
+        .await
+        .map_err(|e| format!("flush stdout: {e}"))?;
+    reader_result.map_err(|e| format!("RPC reader: {e}"))
 }

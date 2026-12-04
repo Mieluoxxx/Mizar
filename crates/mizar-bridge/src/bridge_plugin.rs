@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use cordis::{BoxError, BoxFuture, Cleanup, Context, CordisError, Fiber, Inject, Plugin};
@@ -14,6 +14,7 @@ use mizar_agent_loop::{
 };
 use mizar_compaction::{CompactionEndEvent, EVENT_COMPACTION_END};
 use mizar_llm_types::ImageAttachment;
+use mizar_session::{Session, SessionHeader};
 use mizar_tools::{
     ToolAnnotations, ToolCallContext, ToolDefinition, ToolExecutionMode, ToolExposure,
     ToolNamespace, ToolOutput, ToolsContextExt,
@@ -23,7 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 
-use crate::rpc::{RpcError, RpcPeer};
+use crate::rpc::{RpcError, RpcPeer, rpc_params};
 
 pub const DEFAULT_TOOL_INVOKE_TIMEOUT_SECS: u64 = 120;
 
@@ -44,6 +45,13 @@ pub struct ActiveRun {
     pub cancel: CancellationToken,
 }
 
+struct HistoryVersion {
+    session: Weak<Session>,
+    header: SessionHeader,
+    last_seq: u64,
+    token: String,
+}
+
 pub struct BridgeState {
     pub ctx: Context,
     pub peer: RpcPeer,
@@ -57,7 +65,10 @@ pub struct BridgeState {
     pub prompt_sections: Mutex<HashMap<String, DynamicSectionEntry>>,
     pub active_tool_calls: Mutex<HashMap<String, ToolCallContext>>,
     pub active_runs: Mutex<HashMap<String, ActiveRun>>,
+    pub(crate) run_tasks: Mutex<tokio::task::JoinSet<()>>,
+    pub(crate) stop_runs: CancellationToken,
     pub shutdown: Arc<Notify>,
+    history_versions: Mutex<HashMap<String, HistoryVersion>>,
 }
 
 impl BridgeState {
@@ -86,8 +97,43 @@ impl BridgeState {
             prompt_sections: Mutex::new(HashMap::new()),
             active_tool_calls: Mutex::new(HashMap::new()),
             active_runs: Mutex::new(HashMap::new()),
+            run_tasks: Mutex::default(),
+            stop_runs: CancellationToken::new(),
             shutdown,
+            history_versions: Mutex::default(),
         })
+    }
+
+    pub(crate) fn history_version(
+        &self,
+        session: &Arc<Session>,
+        header: &SessionHeader,
+        last_seq: u64,
+    ) -> Option<String> {
+        let mut versions = self.history_versions.lock().unwrap();
+        let identity = Arc::downgrade(session);
+        if let Some(v) = versions.get(&session.id)
+            && v.session.ptr_eq(&identity)
+            && v.last_seq == last_seq
+            && v.header == *header
+        {
+            return Some(v.token.clone());
+        }
+        // A slower reader must not replace a newer token with a stale header or log position.
+        if session.last_seq() != last_seq || session.header() != *header {
+            return None;
+        }
+        let token = uuid::Uuid::new_v4().to_string();
+        versions.insert(
+            session.id.clone(),
+            HistoryVersion {
+                session: identity,
+                header: header.clone(),
+                last_seq,
+                token: token.clone(),
+            },
+        );
+        Some(token)
     }
 }
 
@@ -197,14 +243,14 @@ pub fn build_dynamic_tool_definition(
                     call_id: call_id.clone(),
                 };
 
-                let rpc_fut = state.peer.request(
+                let rpc_fut = state.peer.request_params(
                     "tool.invoke",
-                    json!({
-                        "callId": call_id,
-                        "sessionId": session_id,
-                        "name": tool_name,
-                        "args": args,
-                    }),
+                    rpc_params! {
+                        call_id: &call_id,
+                        session_id: &session_id,
+                        name: &tool_name,
+                        args: &args,
+                    },
                     timeout,
                 );
 
@@ -317,74 +363,74 @@ fn subscribe_events(ctx: &Context, state: Arc<BridgeState>) -> Result<(), Cordis
     {
         let peer = state.peer.clone();
         ctx.on(EVENT_AGENT_TURN_START, move |ev: &AgentTurnStartEvent| {
-            peer.notify(
+            peer.notify_params(
                 "agent.turn_start",
-                json!({
-                    "sessionId": ev.session.id,
-                    "turn": ev.turn,
-                    "tsMs": ev.ts_ms,
-                }),
+                rpc_params! {
+                    session_id: &ev.session.id,
+                    turn: ev.turn,
+                    ts_ms: ev.ts_ms,
+                },
             );
         })?;
     }
     {
         let peer = state.peer.clone();
         ctx.on(EVENT_AGENT_TURN_END, move |ev: &AgentTurnEndEvent| {
-            peer.notify(
+            peer.notify_params(
                 "agent.turn_end",
-                json!({
-                    "sessionId": ev.session.id,
-                    "turn": ev.turn,
-                    "reason": ev.reason.as_str(),
-                    "tsMs": ev.ts_ms,
-                }),
+                rpc_params! {
+                    session_id: &ev.session.id,
+                    turn: ev.turn,
+                    reason: ev.reason.as_str(),
+                    ts_ms: ev.ts_ms,
+                },
             );
         })?;
     }
     {
         let peer = state.peer.clone();
         ctx.on(EVENT_AGENT_STEP_START, move |ev: &AgentStepStartEvent| {
-            peer.notify(
+            peer.notify_params(
                 "agent.step_start",
-                json!({
-                    "sessionId": ev.session.id,
-                    "turn": ev.turn,
-                    "step": ev.step,
-                    "systemPromptChars": ev.system_prompt_chars,
-                    "toolsCount": ev.tools_count,
-                    "tsMs": ev.ts_ms,
-                }),
+                rpc_params! {
+                    session_id: &ev.session.id,
+                    turn: ev.turn,
+                    step: ev.step,
+                    system_prompt_chars: ev.system_prompt_chars,
+                    tools_count: ev.tools_count,
+                    ts_ms: ev.ts_ms,
+                },
             );
         })?;
     }
     {
         let peer = state.peer.clone();
         ctx.on(EVENT_AGENT_STEP_END, move |ev: &AgentStepEndEvent| {
-            peer.notify(
+            peer.notify_params(
                 "agent.step_end",
-                json!({
-                    "sessionId": ev.session.id,
-                    "turn": ev.turn,
-                    "step": ev.step,
-                    "provider": ev.provider,
-                    "model": ev.model,
-                    "outcome": ev.outcome.as_str(),
-                    "usage": ev.usage,
-                    "tsMs": ev.ts_ms,
-                }),
+                rpc_params! {
+                    session_id: &ev.session.id,
+                    turn: ev.turn,
+                    step: ev.step,
+                    provider: &ev.provider,
+                    model: &ev.model,
+                    outcome: ev.outcome.as_str(),
+                    usage: &ev.usage,
+                    ts_ms: ev.ts_ms,
+                },
             );
         })?;
     }
     {
         let peer = state.peer.clone();
         ctx.on(EVENT_AGENT_TEXT_DELTA, move |ev: &AgentTextDeltaEvent| {
-            peer.notify(
+            peer.notify_params(
                 "agent.text_delta",
-                json!({
-                    "sessionId": ev.session.id,
-                    "text": ev.text,
-                    "tsMs": ev.ts_ms,
-                }),
+                rpc_params! {
+                    session_id: &ev.session.id,
+                    text: &ev.text,
+                    ts_ms: ev.ts_ms,
+                },
             );
         })?;
     }
@@ -393,13 +439,13 @@ fn subscribe_events(ctx: &Context, state: Arc<BridgeState>) -> Result<(), Cordis
         ctx.on(
             EVENT_AGENT_REASONING_DELTA,
             move |ev: &AgentReasoningDeltaEvent| {
-                peer.notify(
+                peer.notify_params(
                     "agent.reasoning_delta",
-                    json!({
-                        "sessionId": ev.session.id,
-                        "text": ev.text,
-                        "tsMs": ev.ts_ms,
-                    }),
+                    rpc_params! {
+                        session_id: &ev.session.id,
+                        text: &ev.text,
+                        ts_ms: ev.ts_ms,
+                    },
                 );
             },
         )?;
@@ -407,95 +453,95 @@ fn subscribe_events(ctx: &Context, state: Arc<BridgeState>) -> Result<(), Cordis
     {
         let peer = state.peer.clone();
         ctx.on(EVENT_AGENT_TOOL_CALL, move |ev: &AgentToolCallEvent| {
-            peer.notify(
+            peer.notify_params(
                 "agent.tool_call",
-                json!({
-                    "sessionId": ev.session.id,
-                    "callId": ev.call.id,
-                    "name": ev.call.name,
-                    "arguments": ev.call.arguments,
-                }),
+                rpc_params! {
+                    session_id: &ev.session.id,
+                    call_id: &ev.call.id,
+                    name: &ev.call.name,
+                    arguments: &ev.call.arguments,
+                },
             );
         })?;
     }
     {
         let peer = state.peer.clone();
         ctx.on(EVENT_AGENT_TOOL_UPDATE, move |ev: &AgentToolUpdateEvent| {
-            peer.notify(
+            peer.notify_params(
                 "agent.tool_update",
-                json!({
-                    "sessionId": ev.session.id,
-                    "toolCallId": ev.tool_call_id,
-                    "name": ev.name,
-                    "preview": ev.preview,
-                    "details": ev.details,
-                }),
+                rpc_params! {
+                    session_id: &ev.session.id,
+                    tool_call_id: &ev.tool_call_id,
+                    name: &ev.name,
+                    preview: &ev.preview,
+                    details: &ev.details,
+                },
             );
         })?;
     }
     {
         let peer = state.peer.clone();
         ctx.on(EVENT_AGENT_TOOL_RESULT, move |ev: &AgentToolResultEvent| {
-            peer.notify(
+            peer.notify_params(
                 "agent.tool_result",
-                json!({
-                    "sessionId": ev.session.id,
-                    "toolCallId": ev.tool_call_id,
-                    "name": ev.name,
-                    "content": ev.content,
-                    "isError": ev.is_error,
-                    "blocked": ev.blocked,
-                    "details": ev.details,
-                }),
+                rpc_params! {
+                    session_id: &ev.session.id,
+                    tool_call_id: &ev.tool_call_id,
+                    name: &ev.name,
+                    content: &ev.content,
+                    is_error: ev.is_error,
+                    blocked: ev.blocked,
+                    details: &ev.details,
+                },
             );
         })?;
     }
     {
         let peer = state.peer.clone();
         ctx.on(EVENT_AGENT_RETRY, move |ev: &AgentRetryEvent| {
-            peer.notify(
+            peer.notify_params(
                 "agent.retry",
-                json!({
-                    "sessionId": ev.session.id,
-                    "turn": ev.turn,
-                    "step": ev.step,
-                    "attempt": ev.attempt,
-                    "maxAttempts": ev.max_attempts,
-                    "delayMs": ev.delay_ms,
-                    "reason": ev.reason,
-                    "resetDraft": ev.reset_draft,
-                    "tsMs": ev.ts_ms,
-                }),
+                rpc_params! {
+                    session_id: &ev.session.id,
+                    turn: ev.turn,
+                    step: ev.step,
+                    attempt: ev.attempt,
+                    max_attempts: ev.max_attempts,
+                    delay_ms: ev.delay_ms,
+                    reason: &ev.reason,
+                    reset_draft: ev.reset_draft,
+                    ts_ms: ev.ts_ms,
+                },
             );
         })?;
     }
     {
         let peer = state.peer.clone();
         ctx.on(EVENT_AGENT_USAGE, move |ev: &AgentUsageEvent| {
-            peer.notify(
+            peer.notify_params(
                 "agent.usage",
-                json!({
-                    "sessionId": ev.session.id,
-                    "usage": ev.usage,
-                }),
+                rpc_params! {
+                    session_id: &ev.session.id,
+                    usage: &ev.usage,
+                },
             );
         })?;
     }
     {
         let peer = state.peer.clone();
         ctx.on(EVENT_COMPACTION_END, move |ev: &CompactionEndEvent| {
-            peer.notify(
+            peer.notify_params(
                 "compaction.end",
-                json!({
-                    "sessionId": ev.session_id,
-                    "trigger": ev.trigger.as_str(),
-                    "outcome": ev.outcome.as_str(),
-                    "tokensBefore": ev.tokens_before,
-                    "tokensAfter": ev.tokens_after,
-                    "firstKeptSeq": ev.first_kept_seq,
-                    "summaryPreview": ev.summary_preview,
-                    "skippedReason": ev.skipped_reason,
-                }),
+                rpc_params! {
+                    session_id: &ev.session_id,
+                    trigger: ev.trigger.as_str(),
+                    outcome: ev.outcome.as_str(),
+                    tokens_before: ev.tokens_before,
+                    tokens_after: ev.tokens_after,
+                    first_kept_seq: ev.first_kept_seq,
+                    summary_preview: &ev.summary_preview,
+                    skipped_reason: &ev.skipped_reason,
+                },
             );
         })?;
     }
