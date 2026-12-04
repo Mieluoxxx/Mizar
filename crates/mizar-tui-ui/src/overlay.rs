@@ -188,7 +188,7 @@ pub enum OverlayKind {
     },
     HistorySearch {
         query: String,
-        matches: Vec<String>,
+        matches: HistoryMatches,
         selected: usize,
     },
     SkillPicker {
@@ -198,6 +198,7 @@ pub enum OverlayKind {
     },
     SessionPicker {
         items: Vec<SessionPickerItem>,
+        matches: SessionMatches,
         query: String,
         selected: usize,
     },
@@ -257,13 +258,69 @@ pub enum OverlayAction {
     },
 }
 
+pub struct SessionMatches {
+    indices: Vec<usize>,
+    cwd_width: usize,
+}
+
+impl SessionMatches {
+    fn new(items: &[SessionPickerItem], query: &str) -> Self {
+        let indices = filter_session_picker_indices(items, query);
+        let cwd_width = indices
+            .iter()
+            .map(|&i| crate::editor::display_width(&items[i].cwd_tail))
+            .max()
+            .unwrap_or(6)
+            .clamp(6, 20);
+        Self { indices, cwd_width }
+    }
+}
+
+pub struct HistoryMatches {
+    history: std::sync::Arc<Vec<String>>,
+    filtered: Option<Vec<usize>>,
+}
+impl HistoryMatches {
+    fn len(&self) -> usize {
+        self.filtered.as_ref().map_or(self.history.len(), Vec::len)
+    }
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn get(&self, row: usize) -> Option<&String> {
+        let i = match &self.filtered {
+            Some(hits) => *hits.get(row)?,
+            None => self.history.len().checked_sub(row + 1)?,
+        };
+        self.history.get(i)
+    }
+    fn filter(&mut self, query: &str) {
+        let q = query.trim().to_ascii_lowercase();
+        self.filtered = Some(
+            self.history
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, h)| q.is_empty() || h.to_ascii_lowercase().contains(&q))
+                .take(10)
+                .map(|(i, _)| i)
+                .collect(),
+        );
+    }
+}
+
+#[derive(Default)]
+struct OverlayGeometry {
+    last_box: Option<Rect>,
+    item_rects: Vec<(usize, Rect)>,
+}
+
 #[derive(Default)]
 pub struct OverlayState {
     pub active: Option<OverlayKind>,
     /// 排队等待处理的工具审批请求，避免后到的审批静默覆盖当前浮层并丢弃 oneshot 响应器。
     pub approval_queue: std::collections::VecDeque<PendingApproval>,
-    pub last_box: Option<Rect>,
-    pub item_rects: Vec<(usize, Rect)>,
+    geometry: OverlayGeometry,
 }
 
 impl OverlayState {
@@ -392,8 +449,11 @@ impl OverlayState {
         });
     }
 
-    pub fn open_history_search(&mut self, history: &[String]) {
-        let matches: Vec<String> = history.iter().rev().cloned().collect();
+    pub fn open_history_search(&mut self, history: std::sync::Arc<Vec<String>>) {
+        let matches = HistoryMatches {
+            history,
+            filtered: None,
+        };
         self.active = Some(OverlayKind::HistorySearch {
             query: String::new(),
             matches,
@@ -411,6 +471,7 @@ impl OverlayState {
 
     pub fn open_session_picker(&mut self, items: Vec<SessionPickerItem>) {
         self.active = Some(OverlayKind::SessionPicker {
+            matches: SessionMatches::new(&items, ""),
             items,
             query: String::new(),
             selected: 0,
@@ -518,12 +579,7 @@ impl OverlayState {
         }
     }
 
-    pub fn handle_key(
-        &mut self,
-        key: KeyEvent,
-        skill_names: &[String],
-        history: &[String],
-    ) -> Option<OverlayAction> {
+    pub fn handle_key(&mut self, key: KeyEvent, skill_names: &[String]) -> Option<OverlayAction> {
         let active = self.active.as_mut()?;
         match active {
             OverlayKind::SlashComplete {
@@ -602,15 +658,10 @@ impl OverlayState {
                 query,
                 selected,
             } => {
+                let q = query.to_ascii_lowercase();
                 let filtered: Vec<&ModelPickerItem> = items
                     .iter()
-                    .filter(|it| {
-                        query.is_empty()
-                            || it
-                                .label
-                                .to_ascii_lowercase()
-                                .contains(&query.to_ascii_lowercase())
-                    })
+                    .filter(|it| query.is_empty() || it.label.to_ascii_lowercase().contains(&q))
                     .collect();
                 match key.code {
                     KeyCode::Esc => Some(OverlayAction::Close),
@@ -700,7 +751,7 @@ impl OverlayState {
                     .or(Some(OverlayAction::Close)),
                 KeyCode::Backspace => {
                     query.pop();
-                    *matches = filter_history(history, query);
+                    matches.filter(query);
                     *selected = 0;
                     Some(OverlayAction::None)
                 }
@@ -712,7 +763,7 @@ impl OverlayState {
                 }
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     query.push(c);
-                    *matches = filter_history(history, query);
+                    matches.filter(query);
                     *selected = 0;
                     Some(OverlayAction::None)
                 }
@@ -723,16 +774,13 @@ impl OverlayState {
                 query,
                 selected,
             } => {
+                let q = query.to_ascii_lowercase();
                 let filtered: Vec<&SkillPickerItem> = items
                     .iter()
                     .filter(|s| {
                         query.is_empty()
-                            || s.name
-                                .to_ascii_lowercase()
-                                .contains(&query.to_ascii_lowercase())
-                            || s.description
-                                .to_ascii_lowercase()
-                                .contains(&query.to_ascii_lowercase())
+                            || s.name.to_ascii_lowercase().contains(&q)
+                            || s.description.to_ascii_lowercase().contains(&q)
                     })
                     .collect();
                 match key.code {
@@ -765,14 +813,16 @@ impl OverlayState {
             }
             OverlayKind::SessionPicker {
                 items,
+                matches,
                 query,
                 selected,
             } => {
-                let filtered = filter_session_picker_indices(items, query);
+                let filtered = &matches.indices;
                 match key.code {
                     KeyCode::Esc => {
                         if !query.is_empty() {
                             query.clear();
+                            *matches = SessionMatches::new(items, query);
                             *selected = 0;
                             Some(OverlayAction::None)
                         } else {
@@ -795,11 +845,13 @@ impl OverlayState {
                         .map(|it| OverlayAction::SelectSession(it.session_id.clone())),
                     KeyCode::Backspace => {
                         query.pop();
+                        *matches = SessionMatches::new(items, query);
                         *selected = 0;
                         Some(OverlayAction::None)
                     }
                     KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                         query.push(c);
+                        *matches = SessionMatches::new(items, query);
                         *selected = 0;
                         Some(OverlayAction::None)
                     }
@@ -1012,7 +1064,7 @@ impl OverlayState {
         let row = mouse.row;
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                for (idx, rect) in &self.item_rects {
+                for (idx, rect) in &self.geometry.item_rects {
                     if col >= rect.x
                         && col < rect.x + rect.width
                         && row >= rect.y
@@ -1045,14 +1097,12 @@ impl OverlayState {
                                 candidate: c.clone(),
                             }),
                             OverlayKind::ModelPicker { items, query, .. } => {
+                                let q = query.to_ascii_lowercase();
                                 let filtered: Vec<&ModelPickerItem> = items
                                     .iter()
                                     .filter(|it| {
                                         query.is_empty()
-                                            || it
-                                                .label
-                                                .to_ascii_lowercase()
-                                                .contains(&query.to_ascii_lowercase())
+                                            || it.label.to_ascii_lowercase().contains(&q)
                                     })
                                     .collect();
                                 filtered.get(idx).map(|it| OverlayAction::SelectModel {
@@ -1072,29 +1122,24 @@ impl OverlayState {
                                 matches.get(idx).cloned().map(OverlayAction::ApplyHistory)
                             }
                             OverlayKind::SkillPicker { items, query, .. } => {
+                                let q = query.to_ascii_lowercase();
                                 let filtered: Vec<&SkillPickerItem> = items
                                     .iter()
                                     .filter(|s| {
                                         query.is_empty()
-                                            || s.name
-                                                .to_ascii_lowercase()
-                                                .contains(&query.to_ascii_lowercase())
-                                            || s.description
-                                                .to_ascii_lowercase()
-                                                .contains(&query.to_ascii_lowercase())
+                                            || s.name.to_ascii_lowercase().contains(&q)
+                                            || s.description.to_ascii_lowercase().contains(&q)
                                     })
                                     .collect();
                                 filtered
                                     .get(idx)
                                     .map(|it| OverlayAction::InsertSkillSlash(it.name.clone()))
                             }
-                            OverlayKind::SessionPicker { items, query, .. } => {
-                                let filtered = filter_session_picker_indices(items, query);
-                                filtered
-                                    .get(idx)
-                                    .and_then(|&item_idx| items.get(item_idx))
-                                    .map(|it| OverlayAction::SelectSession(it.session_id.clone()))
-                            }
+                            OverlayKind::SessionPicker { items, matches, .. } => matches
+                                .indices
+                                .get(idx)
+                                .and_then(|&item_idx| items.get(item_idx))
+                                .map(|it| OverlayAction::SelectSession(it.session_id.clone())),
                             OverlayKind::SessionTree { entries, .. } => {
                                 if let Some(node) = entries.get(idx)
                                     && node.can_fork
@@ -1148,7 +1193,7 @@ impl OverlayState {
                         };
                     }
                 }
-                if let Some(box_r) = self.last_box
+                if let Some(box_r) = self.geometry.last_box
                     && !(col >= box_r.x
                         && col < box_r.x + box_r.width
                         && row >= box_r.y
@@ -1186,17 +1231,6 @@ pub(super) fn filter_slash(skill_names: &[String], query: &str) -> Vec<SlashEntr
         .into_iter()
         .filter(|e| q.is_empty() || e.command.to_ascii_lowercase().contains(&q))
         .take(10)
-        .collect()
-}
-
-fn filter_history(history: &[String], query: &str) -> Vec<String> {
-    let q = query.trim().to_ascii_lowercase();
-    history
-        .iter()
-        .rev()
-        .filter(|h| q.is_empty() || h.to_ascii_lowercase().contains(&q))
-        .take(10)
-        .cloned()
         .collect()
 }
 

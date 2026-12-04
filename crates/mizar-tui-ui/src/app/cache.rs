@@ -1,23 +1,18 @@
-//! 对话流虚拟化渲染双层缓存（行数索引 + LRU 富文本行缓存 + 流式 Markdown 前缀增量缓存）。
+//! 对话流的常驻行高索引、视口富文本缓存与正在追加的 Markdown。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use crate::app::ChatItem;
-use crate::markdown::RenderedLine;
+use crate::emphasis::EmphasisConfig;
+use crate::markdown::{RenderedLine, StreamingMarkdown};
 
-/// 单个消息条目的行级渲染缓存键。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemRenderKey {
-    pub width: usize,
-    pub theme_id: &'static str,
-    pub emphasis_enabled: bool,
-    pub round_caps: bool,
-    pub expanded: bool,
-    pub status_code: u8,
+    pub revision: u64,
+    pub has_reasoning: bool,
     pub reasoning_len: usize,
     pub text_len: usize,
-    pub preview_len: usize,
+    pub folded_lines: usize,
 }
 
 pub const MAX_CACHED_RENDER_ITEMS: usize = 96;
@@ -28,138 +23,173 @@ pub struct CachedItemLines {
     pub lines: Arc<Vec<RenderedLine>>,
 }
 
-#[derive(Debug, Clone)]
-struct CachedItemHeight {
-    key: ItemRenderKey,
-    line_count: usize,
+#[derive(Debug, Default, Clone)]
+pub(crate) struct AssistantRows {
+    pub generation: u64,
+    pub reasoning: StreamingMarkdown,
+    pub body: StreamingMarkdown,
+    pub leading: Vec<RenderedLine>,
+    pub heading: Option<(usize, bool)>,
+    pub blank: RenderedLine,
 }
 
-#[derive(Debug, Clone)]
-struct LruRenderEntry {
-    item: CachedItemLines,
-    last_used: u64,
+impl AssistantRows {
+    fn head_len(&self) -> usize {
+        self.reasoning.len() + self.leading.len()
+    }
+    fn separator(&self) -> usize {
+        usize::from(self.head_len() > 0 && self.body.len() > 0)
+    }
+    pub fn len(&self) -> usize {
+        self.head_len() + self.separator() + self.body.len() + 1
+    }
+    pub fn row(&self, i: usize) -> &RenderedLine {
+        if i < self.reasoning.len() {
+            return self.reasoning.row(i);
+        }
+        if i < self.head_len() {
+            return &self.leading[i - self.reasoning.len()];
+        }
+        let body_start = self.head_len() + self.separator();
+        if i >= body_start && i < body_start + self.body.len() {
+            self.body.row(i - body_start)
+        } else {
+            &self.blank
+        }
+    }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct StreamingMarkdownPrefixCache {
-    pub item_idx: usize,
-    pub width: usize,
-    pub theme_id: &'static str,
-    pub emphasis_enabled: bool,
-    pub round_caps: bool,
-    pub prefix_text: String,
-    pub lines: Vec<RenderedLine>,
-}
-
-/// 对话渲染双层缓存：
-/// - `heights` 仅保存每个条目的渲染行数（轻量常驻），支撑 O(N) 整数扫描与视口裁剪；
-/// - `entries` 用 LRU 上限仅缓存视口工作集附近的完整 `Arc<Vec<RenderedLine>>` 高亮结果。
+/// Fenwick nodes cover the unarchived suffix in Inline mode and all items in Fullscreen.
 #[derive(Debug, Default, Clone)]
 pub struct TranscriptRenderCache {
-    heights: HashMap<usize, CachedItemHeight>,
-    entries: HashMap<usize, LruRenderEntry>,
-    pub(crate) span_scratch: Vec<(usize, usize, ItemRenderKey)>,
-    pub(crate) streaming_prefix: Option<StreamingMarkdownPrefixCache>,
+    heights: HashMap<usize, (ItemRenderKey, usize)>,
+    entries: HashMap<usize, (CachedItemLines, u64)>,
+    pub(crate) stream: Option<AssistantRows>,
+    pub(crate) dirty: BTreeSet<usize>,
+    layout: Option<(usize, usize, EmphasisConfig, bool, bool)>,
+    first: usize,
+    sums: Vec<usize>,
     clock: u64,
 }
 
 impl TranscriptRenderCache {
     pub fn clear(&mut self) {
-        self.heights.clear();
-        self.entries.clear();
-        self.streaming_prefix = None;
+        *self = Self::default();
     }
-
     pub fn len(&self) -> usize {
         self.entries.len()
     }
-
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.heights.is_empty()
+        self.heights.is_empty()
     }
-
     pub fn height_count(&self) -> usize {
         self.heights.len()
     }
+    pub(crate) fn measured_end(&self) -> usize {
+        self.first + self.sums.len()
+    }
 
-    /// 局部失效指定条目（及其相邻工具组），替代全表 `clear()`。
-    pub fn invalidate_item(&mut self, idx: usize) {
-        self.heights.remove(&idx);
-        self.entries.remove(&idx);
-        if self
-            .streaming_prefix
-            .as_ref()
-            .is_some_and(|p| p.item_idx == idx)
-        {
-            self.streaming_prefix = None;
+    pub(crate) fn configure(
+        &mut self,
+        first: usize,
+        width: usize,
+        emphasis: EmphasisConfig,
+        thinking: bool,
+        expanded: bool,
+    ) {
+        let layout = (first, width, emphasis, thinking, expanded);
+        if self.layout != Some(layout) {
+            self.clear();
+            self.first = first;
+            self.layout = Some(layout);
         }
     }
 
-    pub fn invalidate_tool_neighborhood(&mut self, items: &[ChatItem], idx: usize) {
-        self.invalidate_item(idx);
-        // 向前失效同一连续工具组（前驱的 `is_group_end` 可能变化）
-        let mut cur = idx;
-        while cur > 0 {
-            cur -= 1;
-            if matches!(items.get(cur), Some(ChatItem::ToolCall { .. })) {
-                self.invalidate_item(cur);
-            } else {
-                break;
+    pub(crate) fn truncate(&mut self, end: usize) {
+        for i in end.max(self.first)..self.measured_end() {
+            self.heights.remove(&i);
+            self.entries.remove(&i);
+            self.dirty.remove(&i);
+        }
+        self.sums.truncate(end.saturating_sub(self.first));
+        self.stream = None;
+    }
+
+    pub fn invalidate_item(&mut self, idx: usize) {
+        if idx >= self.first && idx < self.measured_end() {
+            self.dirty.insert(idx);
+            self.heights.remove(&idx);
+            self.entries.remove(&idx);
+        }
+    }
+
+    pub(crate) fn top(&self, item: usize) -> usize {
+        let mut i = item.saturating_sub(self.first).min(self.sums.len());
+        let mut sum = 0;
+        while i > 0 {
+            sum += self.sums[i - 1];
+            i &= i - 1;
+        }
+        sum
+    }
+
+    pub(crate) fn item_at(&self, row: usize) -> usize {
+        let (mut i, mut sum) = (0, 0);
+        let mut step = self.sums.len().next_power_of_two();
+        while step > 0 {
+            let next = i + step;
+            if next <= self.sums.len() && self.sums[next - 1] <= row - sum {
+                sum += self.sums[next - 1];
+                i = next;
             }
+            step >>= 1;
         }
-        // 向后失效同一连续工具组（后续卡片可能是 group_end，受当前展开性变化影响）
-        let mut next = idx + 1;
-        while matches!(items.get(next), Some(ChatItem::ToolCall { .. })) {
-            self.invalidate_item(next);
-            next += 1;
-        }
+        self.first + i
     }
 
     pub fn get_height(&self, idx: usize, key: &ItemRenderKey) -> Option<usize> {
         self.heights
             .get(&idx)
-            .filter(|h| &h.key == key)
-            .map(|h| h.line_count)
+            .filter(|(k, _)| k == key)
+            .map(|(_, n)| *n)
+    }
+
+    pub fn record_height_only(&mut self, idx: usize, key: ItemRenderKey, height: usize) {
+        let mut i = idx - self.first + 1;
+        if i == self.sums.len() + 1 {
+            let base = self.first + (i & (i - 1));
+            self.sums.push(self.top(idx) - self.top(base) + height);
+        } else {
+            let old = self.top(idx + 1) - self.top(idx);
+            if height != old {
+                while i <= self.sums.len() {
+                    self.sums[i - 1] = self.sums[i - 1] - old + height;
+                    i += i.isolate_lowest_one();
+                }
+            }
+        }
+        self.heights.insert(idx, (key, height));
     }
 
     pub fn get_lines(&mut self, idx: usize, key: &ItemRenderKey) -> Option<Arc<Vec<RenderedLine>>> {
-        let matched = self.entries.get(&idx).is_some_and(|e| &e.item.key == key);
-        if !matched {
+        let (entry, used) = self.entries.get_mut(&idx)?;
+        if &entry.key != key {
             return None;
         }
         self.clock = self.clock.wrapping_add(1);
-        let stamp = self.clock;
-        let entry = self.entries.get_mut(&idx)?;
-        entry.last_used = stamp;
-        Some(Arc::clone(&entry.item.lines))
-    }
-
-    pub fn record_height_only(&mut self, idx: usize, key: ItemRenderKey, line_count: usize) {
-        self.heights
-            .insert(idx, CachedItemHeight { key, line_count });
+        *used = self.clock;
+        Some(Arc::clone(&entry.lines))
     }
 
     pub fn insert_lines(&mut self, idx: usize, key: ItemRenderKey, lines: Arc<Vec<RenderedLine>>) {
-        self.heights.insert(
-            idx,
-            CachedItemHeight {
-                key: key.clone(),
-                line_count: lines.len(),
-            },
-        );
+        self.record_height_only(idx, key.clone(), lines.len());
         self.clock = self.clock.wrapping_add(1);
-        let stamp = self.clock;
-        self.entries.insert(
-            idx,
-            LruRenderEntry {
-                item: CachedItemLines { key, lines },
-                last_used: stamp,
-            },
-        );
+        self.entries
+            .insert(idx, (CachedItemLines { key, lines }, self.clock));
         if self.entries.len() > MAX_CACHED_RENDER_ITEMS
-            && let Some((&evict_idx, _)) = self.entries.iter().min_by_key(|(_, e)| e.last_used)
+            && let Some((&old, _)) = self.entries.iter().min_by_key(|(_, (_, used))| *used)
         {
-            self.entries.remove(&evict_idx);
+            self.entries.remove(&old);
         }
     }
 }

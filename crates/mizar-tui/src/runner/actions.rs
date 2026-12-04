@@ -22,8 +22,8 @@ use mizar_client::settings::{
     apply_runtime_setting_change, persist_setting_change, toggle_spine_module,
 };
 use mizar_client::workspace::{
-    collect_git_branch_status, collect_mcps_summary, collect_tools_summary,
-    collect_user_skill_names, collect_workspace_panel_snapshot,
+    WorkspacePanelSnapshot, collect_git_branch_status, collect_mcps_summary, collect_tools_summary,
+    collect_workspace_panel_snapshot,
 };
 use mizar_client_core::{HostExtensionFlags, short_id};
 use mizar_instructions::AgentInstructions;
@@ -65,7 +65,127 @@ fn format_clipboard_file_ref(workspace: &Path, path: &Path) -> String {
     }
 }
 
-/// 将读取到的系统/终端剪贴板内容粘贴入输入框（受 `app.features.clipboard` 开关门控）。
+pub(super) enum PastePart {
+    Image(images::ProcessedImage),
+    Text(String),
+    FileRefs(String),
+    Error(String),
+}
+
+type PreparedPaste = Result<Vec<PastePart>, clipboard::ClipboardError>;
+
+fn read_pasted_image(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    const LIMIT: u64 = 32 * 1024 * 1024;
+    // Check before open: clipboard paths can also name directories, FIFOs and devices.
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(16);
+    (&mut file).take(16).read_to_end(&mut bytes).ok()?;
+    images::sniff_image_format(&bytes)?;
+    file.take(LIMIT + 1 - bytes.len() as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= LIMIT).then_some(bytes)
+}
+
+async fn prepare_paste(
+    workspace: std::path::PathBuf,
+    available: usize,
+    content: Result<clipboard::ClipboardContent, clipboard::ClipboardError>,
+) -> PreparedPaste {
+    let content = content?;
+    if let clipboard::ClipboardContent::Text(text) = content {
+        return Ok(vec![PastePart::Text(text)]);
+    }
+    tokio::task::spawn_blocking(move || match content {
+        clipboard::ClipboardContent::Image {
+            bytes,
+            source_label,
+        } => vec![match images::process_image_bytes(&bytes) {
+            Ok(image) => PastePart::Image(image),
+            Err(err) => PastePart::Error(format!("剪贴板图片处理失败（{source_label}）：{err}")),
+        }],
+        clipboard::ClipboardContent::Files(paths) => {
+            let mut refs = Vec::new();
+            let mut parts = Vec::new();
+            let mut images = 0;
+            for path in paths {
+                if let Some(bytes) = read_pasted_image(&path) {
+                    match images::process_image_bytes(&bytes) {
+                        Ok(img) => {
+                            parts.push(PastePart::Image(img));
+                            images += 1;
+                            if images > available {
+                                break;
+                            }
+                        }
+                        Err(err) => parts.push(PastePart::Error(format!(
+                            "图片 `{}` 处理失败：{err}",
+                            path.display()
+                        ))),
+                    }
+                } else {
+                    refs.push(format_clipboard_file_ref(&workspace, &path));
+                }
+            }
+            if !refs.is_empty() {
+                parts.push(PastePart::FileRefs(refs.join(" ")));
+            }
+            parts
+        }
+        clipboard::ClipboardContent::Text(_) => unreachable!(),
+    })
+    .await
+    .map_err(|e| clipboard::ClipboardError::CommandFailed(e.to_string()))
+}
+
+pub(super) fn apply_prepared_paste(app: &mut AppState, result: PreparedPaste) {
+    if !app.features.clipboard {
+        app.set_flash("剪贴板扩展已禁用（disabledPlugins 包含 tui-clipboard）");
+        return;
+    }
+    match result {
+        Err(clipboard::ClipboardError::Empty) => {
+            app.set_flash("剪贴板为空，或没有可粘贴的图片/文本")
+        }
+        Err(err) => {
+            let msg = format!("剪贴板读取失败：{err}");
+            app.set_flash(msg.clone());
+            app.push_notice(NoticeLevel::Warn, msg);
+        }
+        Ok(parts) => {
+            for part in parts {
+                match part {
+                    PastePart::Image(img) => {
+                        app.insert_pasted_image(img.marker_suffix().as_deref(), img.attachment);
+                    }
+                    PastePart::Text(text) => app.handle_paste(&text),
+                    PastePart::FileRefs(refs) => {
+                        if !app.input.is_empty() && !app.input.text().ends_with(char::is_whitespace)
+                        {
+                            app.input.insert_char(' ');
+                        }
+                        app.input.insert_paste(&refs);
+                        app.input.insert_char(' ');
+                        app.sync_input_completion_overlay();
+                    }
+                    PastePart::Error(msg) => {
+                        app.set_flash(msg.clone());
+                        app.push_notice(NoticeLevel::Error, msg);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub async fn apply_clipboard_content(
     app: &mut AppState,
     workspace: &Path,
@@ -75,78 +195,14 @@ pub async fn apply_clipboard_content(
         app.set_flash("剪贴板扩展已禁用（disabledPlugins 包含 tui-clipboard）");
         return;
     }
-    match result {
-        Err(clipboard::ClipboardError::Empty) => {
-            app.set_flash("剪贴板为空，或没有可粘贴的图片/文本");
-        }
-        Err(err) => {
-            let msg = format!("剪贴板读取失败：{err}");
-            app.set_flash(msg.clone());
-            app.push_notice(NoticeLevel::Warn, msg);
-        }
-        Ok(clipboard::ClipboardContent::Text(text)) => {
-            app.handle_paste(&text);
-        }
-        Ok(clipboard::ClipboardContent::Image {
-            bytes,
-            source_label,
-        }) => match images::process_image_bytes(&bytes) {
-            Ok(processed) => {
-                let suffix = processed.marker_suffix();
-                let _ = app.insert_pasted_image(suffix.as_deref(), processed.attachment);
-            }
-            Err(err) => {
-                let msg = format!("剪贴板图片处理失败（{source_label}）：{err}");
-                app.set_flash(msg.clone());
-                app.push_notice(NoticeLevel::Error, msg);
-            }
-        },
-        Ok(clipboard::ClipboardContent::Files(paths)) => {
-            let mut text_refs = Vec::new();
-            for path in paths {
-                let Ok(meta) = tokio::fs::metadata(&path).await else {
-                    text_refs.push(format_clipboard_file_ref(workspace, &path));
-                    continue;
-                };
-                if meta.is_file()
-                    && meta.len() <= 32 * 1024 * 1024
-                    && let Ok(bytes) = tokio::fs::read(&path).await
-                    && images::sniff_image_format(&bytes).is_some()
-                {
-                    match images::process_image_bytes(&bytes) {
-                        Ok(processed) => {
-                            let suffix = processed.marker_suffix();
-                            if app
-                                .insert_pasted_image(suffix.as_deref(), processed.attachment)
-                                .is_none()
-                            {
-                                break;
-                            }
-                        }
-                        Err(err) => {
-                            let msg = format!("图片 `{}` 处理失败：{err}", path.display());
-                            app.set_flash(msg.clone());
-                            app.push_notice(NoticeLevel::Error, msg);
-                        }
-                    }
-                    continue;
-                }
-                text_refs.push(format_clipboard_file_ref(workspace, &path));
-            }
-            if !text_refs.is_empty() {
-                let joined = text_refs.join(" ");
-                let needs_sep =
-                    !app.input.is_empty() && !app.input.text().ends_with(char::is_whitespace);
-                if needs_sep {
-                    app.input.insert_char(' ');
-                }
-                app.input.insert_paste(&joined);
-                app.input.insert_char(' ');
-                app.sync_input_completion_overlay();
-            }
-        }
-    }
+    let available = mizar_llm::MAX_IMAGES_PER_MESSAGE.saturating_sub(app.input.image_count());
+    apply_prepared_paste(
+        app,
+        prepare_paste(workspace.to_owned(), available, result).await,
+    );
 }
+
+pub(super) type PasteJobs = tokio::task::JoinSet<(u64, PreparedPaste)>;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_agent_run(
@@ -273,24 +329,61 @@ pub(super) fn populate_tools_and_mcps(ctx: &Context, app: &mut AppState) {
     if !app.features.side_panel {
         return;
     }
+    app.side_panel
+        .tab_changed(mizar_tui_ui::side_panel::SidePanelTab::Tools);
     app.side_panel_data.tools = collect_tools_summary(ctx, Some(&app.session_id));
     app.side_panel_data.mcps = collect_mcps_summary(ctx);
 }
 
-pub(super) async fn populate_side_panel_data(ctx: &Context, app: &mut AppState) {
-    if !app.features.side_panel || !app.side_panel.open {
-        let (branch, dirty) = collect_git_branch_status(&app.workspace).await;
-        app.git_branch = branch;
-        app.git_dirty = dirty;
-        return;
+pub(super) enum WorkspaceUpdate {
+    Branch(Option<String>, bool),
+    Panel(Box<WorkspacePanelSnapshot>),
+}
+
+impl WorkspaceUpdate {
+    pub(super) async fn collect(
+        ctx: &Context,
+        workspace: &Path,
+        session: &str,
+        open: bool,
+    ) -> Self {
+        if open {
+            Self::Panel(Box::new(
+                collect_workspace_panel_snapshot(ctx, workspace, Some(session)).await,
+            ))
+        } else {
+            let (branch, dirty) = collect_git_branch_status(workspace).await;
+            Self::Branch(branch, dirty)
+        }
     }
-    app.refresh_context_breakdown();
-    app.side_panel_data.files = app.touched_files.clone();
-    let snapshot =
-        collect_workspace_panel_snapshot(ctx, &app.workspace, Some(&app.session_id)).await;
-    app.git_branch = snapshot.git_branch.clone();
-    app.git_dirty = !snapshot.git_changes.is_empty();
-    snapshot.apply_to_side_panel(&mut app.side_panel_data, &app.anomalies);
+
+    pub(super) fn apply(self, app: &mut AppState) {
+        match self {
+            Self::Branch(branch, dirty) => {
+                app.git_branch = branch;
+                app.git_dirty = dirty;
+            }
+            Self::Panel(snapshot) => {
+                app.refresh_context_breakdown();
+                app.git_branch.clone_from(&snapshot.git_branch);
+                app.git_dirty = !snapshot.git_changes.is_empty();
+                snapshot.apply_to_side_panel(&mut app.side_panel_data, &app.anomalies);
+                app.side_panel.changed();
+            }
+        }
+    }
+}
+
+pub(super) async fn populate_side_panel_data(ctx: &Context, app: &mut AppState) {
+    app.workspace_revision = app.workspace_revision.wrapping_add(1);
+    WorkspaceUpdate::collect(
+        ctx,
+        &app.workspace,
+        &app.session_id,
+        app.features.side_panel && app.side_panel.open,
+    )
+    .await
+    .apply(app);
 }
 
 pub(super) async fn apply_module_toggle_setting(
@@ -313,7 +406,7 @@ pub(super) async fn apply_module_toggle_setting(
 
     let outcome = toggle_spine_module(ctx, settings_path, plugin_id, enabled).await;
     if outcome.ok {
-        app.user_skill_names = collect_user_skill_names(ctx, &app.workspace).await;
+        app.skills_revision = app.skills_revision.wrapping_add(1);
         if app.features.side_panel {
             populate_side_panel_data(ctx, app).await;
         }
@@ -410,6 +503,7 @@ pub async fn resume_session_into_app(
     if let Some(resolved) = resolve_selection(&sources, true) {
         app.provider = resolved.provider;
         app.model = resolved.model;
+        app.welcome_revision = app.welcome_revision.wrapping_add(1);
         app.reasoning_effort = resolved.reasoning_effort;
     }
 
@@ -428,6 +522,7 @@ pub(super) async fn handle_action(
     active_session: &mut Arc<Session>,
     terminal: &mut BufferedTerminal,
     term_stream: &mut Option<EventStream>,
+    paste_jobs: &mut PasteJobs,
     active_sid: &Arc<RwLock<String>>,
     loop_tx: &mpsc::UnboundedSender<LoopClientMsg>,
     task_state: &mut RunController,
@@ -443,16 +538,25 @@ pub(super) async fn handle_action(
                 app.set_flash("剪贴板扩展已禁用（disabledPlugins 包含 tui-clipboard）");
                 return;
             }
-            let res = clipboard::read_clipboard_with_osc5522_hook(|| async {
+            if clipboard::native_unreachable() {
                 *term_stream = None;
-                let osc_res = tokio::task::spawn_blocking(clipboard::read_osc5522_from_tty)
-                    .await
-                    .map_err(|e| clipboard::ClipboardError::CommandFailed(e.to_string()))?;
-                *term_stream = Some(EventStream::new());
-                osc_res
-            })
-            .await;
-            apply_clipboard_content(app, &config.workspace, res).await;
+            }
+            let workspace = app.workspace.clone();
+            let generation = app.session_generation;
+            let available =
+                mizar_llm::MAX_IMAGES_PER_MESSAGE.saturating_sub(app.input.image_count());
+            paste_jobs.spawn(async move {
+                let content = clipboard::read_clipboard_with_osc5522_hook(|| async {
+                    tokio::task::spawn_blocking(clipboard::read_osc5522_from_tty)
+                        .await
+                        .map_err(|e| clipboard::ClipboardError::CommandFailed(e.to_string()))?
+                })
+                .await;
+                (
+                    generation,
+                    prepare_paste(workspace, available, content).await,
+                )
+            });
         }
         AppAction::CancelRun => {
             app.overlay.resolve_all_approvals(ApprovalDecision::Deny);
@@ -568,6 +672,7 @@ pub(super) async fn handle_action(
             if let Some(new_title) = title_arg {
                 if active_session.set_title(new_title.clone()) {
                     app.session_title = active_session.header().title;
+                    app.welcome_revision = app.welcome_revision.wrapping_add(1);
                     app.set_flash(format!("✓ 会话标题已重命名为：{new_title}"));
                     app.push_notice(NoticeLevel::Info, format!("会话标题已更新为：{new_title}"));
                 } else {
@@ -936,6 +1041,7 @@ pub(super) async fn handle_action(
         AppAction::ShowOrSwitchModel(target) => {
             if let Ok(llm) = ctx.llm() {
                 app.providers = llm.provider_infos();
+                app.welcome_revision = app.welcome_revision.wrapping_add(1);
             }
             match target {
                 None if app.providers.iter().any(|p| !p.models.is_empty()) => {
@@ -968,6 +1074,7 @@ pub(super) async fn handle_action(
                         app.provider = Some(p);
                     }
                     app.model = Some(next_model);
+                    app.welcome_revision = app.welcome_revision.wrapping_add(1);
                     app.push_notice(
                         NoticeLevel::Info,
                         format!("已切换后续请求模型为：{}", app.active_model_label()),

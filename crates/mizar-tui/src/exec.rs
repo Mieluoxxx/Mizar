@@ -22,7 +22,10 @@ use mizar_client_core::{ClientEvent, HostExtensionFlags, NoticeLevel};
 use mizar_llm::{LlmError, LlmErrorCode, ReasoningEffort};
 use mizar_llm_router::LlmRouter;
 use mizar_mcp::McpManager;
-use mizar_session::{Session, SessionContextExt, SessionListQuery, SessionPersistenceContextExt};
+use mizar_session::{
+    Session, SessionContextExt, SessionEvent, SessionListQuery, SessionPersistenceContextExt,
+    SessionTraceEvent,
+};
 use mizar_tools_coding::CodingToolsPreset;
 use mizar_trajectory::{
     DEFAULT_TOOL_RESULT_SUMMARY_MAX_CHARS, TimelineMode, TraceExportMeta, TrajectoryExport,
@@ -148,16 +151,20 @@ fn single_line(text: &str) -> String {
 
 /// 对错误文本与警告日志进行凭据脱敏：先精确替换已知密钥，再匹配 Bearer / Header / Query 参数与常见 Key 前缀。
 pub fn sanitize_diagnostic_text(input: &str, secrets: &[String]) -> String {
-    let mut out = input.to_string();
+    let mut sorted = secrets.to_vec();
+    sort_secrets(&mut sorted);
+    sanitize_sorted(input, &sorted)
+}
 
-    let mut deduped: Vec<&str> = secrets
-        .iter()
-        .map(|s| s.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .collect();
-    deduped.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    deduped.dedup();
-    for secret in deduped {
+fn sort_secrets(secrets: &mut Vec<String>) {
+    secrets.retain(|s| !s.trim().is_empty());
+    secrets.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secrets.dedup();
+}
+
+fn sanitize_sorted(input: &str, secrets: &[String]) -> String {
+    let mut out = input.to_string();
+    for secret in secrets {
         out = out.replace(secret, "[REDACTED]");
     }
 
@@ -344,7 +351,10 @@ fn redact_prefixed_tokens(input: &str) -> String {
 /// 格式化单行诊断错误，保留 error code / HTTP status / provider message / retry_after_ms，
 /// 并兼容 Harbor `BaseInstalledAgent.ERROR_PATTERNS`（末尾匹配优先 `LastMatchWins`）。
 pub fn format_llm_error_diagnostic(err: &LlmError, secrets: &[String]) -> String {
-    let sanitized_msg = sanitize_diagnostic_text(&err.message, secrets);
+    format_sanitized_llm_error(err, sanitize_diagnostic_text(&err.message, secrets))
+}
+
+fn format_sanitized_llm_error(err: &LlmError, sanitized_msg: String) -> String {
     let lower = sanitized_msg.to_ascii_lowercase();
 
     let mut meta = Vec::new();
@@ -390,15 +400,12 @@ pub fn format_llm_error_diagnostic(err: &LlmError, secrets: &[String]) -> String
     }
 }
 
-fn configure_exec_logger(app: &Context, secrets: Arc<Mutex<Vec<String>>>) {
+fn configure_exec_logger(app: &Context, secrets: Arc<[String]>) {
     app.logger().set_level(LogLevel::Warn);
     app.logger().set_handler(move |rec| {
         if matches!(rec.level, LogLevel::Warn | LogLevel::Error) {
             let line = format!("[{} {}] {}", rec.tag, rec.name, rec.message);
-            eprintln!(
-                "{}",
-                sanitize_diagnostic_text(&line, &secrets.lock().unwrap())
-            );
+            eprintln!("{}", sanitize_sorted(&line, &secrets));
         }
     });
 }
@@ -406,9 +413,11 @@ fn configure_exec_logger(app: &Context, secrets: Arc<Mutex<Vec<String>>>) {
 /// 运行无头一次性任务，返回进程应使用的退出码。
 pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
     let exec_started = std::time::Instant::now();
-    let log_secrets = Arc::new(Mutex::new(env_secrets()));
+    let mut log_secrets = env_secrets();
+    sort_secrets(&mut log_secrets);
     let stream = Arc::new(Mutex::new(ExecStream::default()));
-    let finish = |mut outcome: TurnExitOutcome,
+    let finish = |secrets: &[String],
+                  mut outcome: TurnExitOutcome,
                   app: Option<&Context>,
                   session: Option<(&Session, bool, u64)>,
                   report: Option<&TurnRunReport>,
@@ -431,14 +440,11 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
                 stream.result_fields(session, resumed, duration)
             });
         if let Some(err) = &mut outcome.error {
-            *err = sanitize_diagnostic_text(err, &log_secrets.lock().unwrap());
+            *err = sanitize_sorted(err, secrets);
             eprintln!("error: {err}");
         }
         if let Err(err) = outcome.write_output(cfg.output_format, report, json_meta) {
-            let msg = sanitize_diagnostic_text(
-                &format!("failed to write stdout: {err}"),
-                &log_secrets.lock().unwrap(),
-            );
+            let msg = sanitize_sorted(&format!("failed to write stdout: {err}"), secrets);
             eprintln!("error: {msg}");
             if outcome.exit_code == 0 {
                 outcome = TurnExitOutcome::failure("error", msg);
@@ -459,7 +465,7 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
                 isolated: cfg.isolated,
                 output_format: Some(cfg.output_format.as_str().to_owned()),
             },
-            &log_secrets,
+            secrets,
         );
         code
     };
@@ -467,6 +473,7 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
     if cfg.approve {
         let msg = "--approve is incompatible with non-interactive exec mode (code=invalid_request)";
         return finish(
+            &log_secrets,
             TurnExitOutcome::failure("invalid_request", msg),
             None,
             None,
@@ -479,6 +486,7 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
         if matches!(target, ResumeTarget::Picker) {
             let msg = "--resume requires a session id in non-interactive exec mode (code=invalid_request)";
             return finish(
+                &log_secrets,
                 TurnExitOutcome::failure("invalid_request", msg),
                 None,
                 None,
@@ -490,6 +498,7 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
         if cfg.no_persist || cfg.isolated {
             let msg = "--continue/--resume is incompatible with --no-persist/--isolated (code=invalid_request)";
             return finish(
+                &log_secrets,
                 TurnExitOutcome::failure("invalid_request", msg),
                 None,
                 None,
@@ -506,14 +515,14 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
         load_mizar_config(&cfg.workspace)
     };
     {
-        let mut secrets = log_secrets.lock().unwrap();
-        secrets.extend(
+        log_secrets.extend(
             loaded_cfg
                 .router
                 .providers
                 .values()
                 .filter_map(|r| r.api_key.clone()),
         );
+        sort_secrets(&mut log_secrets);
     }
 
     if let Some(ui) = &loaded_cfg.settings.ui
@@ -522,6 +531,7 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
     {
         let msg = "ui.approvalMode=\"ask\" is incompatible with non-interactive exec mode (code=invalid_request)";
         return finish(
+            &log_secrets,
             TurnExitOutcome::failure("invalid_request", msg),
             None,
             None,
@@ -533,6 +543,7 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
 
     let invalid_config = |err: String| {
         finish(
+            &log_secrets,
             TurnExitOutcome::failure("invalid_request", err),
             None,
             None,
@@ -570,18 +581,15 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
     match resolved_llm.validate_active_route() {
         Ok(maybe_secret) => {
             if let Some(secret) = maybe_secret {
-                let mut s = log_secrets.lock().unwrap();
-                if !s.contains(&secret) {
-                    s.push(secret);
-                }
+                log_secrets.push(secret);
+                sort_secrets(&mut log_secrets);
             }
         }
         Err(err) => {
-            let diag = {
-                let guard = log_secrets.lock().unwrap();
-                format_llm_error_diagnostic(&err, &guard)
-            };
+            let diag =
+                format_sanitized_llm_error(&err, sanitize_sorted(&err.message, &log_secrets));
             return finish(
+                &log_secrets,
                 TurnExitOutcome::failure("invalid_request", diag),
                 None,
                 None,
@@ -645,6 +653,7 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
     if cfg.resume_session.is_some() && !has_sessions_dir {
         let msg = "--continue/--resume requires session persistence directory configuration (code=invalid_request)";
         return finish(
+            &log_secrets,
             TurnExitOutcome::failure("invalid_request", msg),
             None,
             None,
@@ -654,6 +663,7 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
         );
     }
 
+    let log_secrets: Arc<[String]> = log_secrets.into();
     let app = Context::new();
     configure_exec_logger(&app, Arc::clone(&log_secrets));
 
@@ -668,7 +678,7 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
     let retry_secrets = Arc::clone(&log_secrets);
     let _retry_subscription = app
         .on(EVENT_AGENT_RETRY, move |ev: &AgentRetryEvent| {
-            let reason = sanitize_diagnostic_text(&ev.reason, &retry_secrets.lock().unwrap());
+            let reason = sanitize_sorted(&ev.reason, &retry_secrets);
             eprintln!(
                 "[W retry] step={} attempt={}/{} wait={}ms reason={reason}",
                 ev.step, ev.attempt, ev.max_attempts, ev.delay_ms
@@ -688,8 +698,7 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
                         NoticeLevel::Warn => "W",
                         NoticeLevel::Error => "E",
                     };
-                    let guard = mention_secrets.lock().unwrap();
-                    let clean = sanitize_diagnostic_text(&text, &guard);
+                    let clean = sanitize_sorted(&text, &mention_secrets);
                     eprintln!("[{tag} mentions] {clean}");
                 }
             }),
@@ -726,6 +735,7 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
     let complete =
         |outcome, session: Option<(&Session, bool, u64)>, report: Option<&TurnRunReport>| {
             finish(
+                &log_secrets,
                 outcome,
                 Some(&app),
                 session,
@@ -816,13 +826,28 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
                             .await;
                         let duration_ms = turn_started.elapsed().as_millis() as u64;
 
+                        // The turn-end entry precedes run_with_report's flush. Later appends still need a barrier.
                         let flush_error = if has_sessions_dir {
-                            sessions
-                                .flush_async(Some(session.id.clone()))
-                                .await
-                                .err()
-                                .map(|e| e.to_string())
-                                .or_else(|| app.session_persistence().and_then(|b| b.last_error()))
+                            let covered = !matches!(run_res, Err(AgentError::SessionBusy(_)))
+                                && session.with_all_entries(|log| {
+                                    log.last().is_none_or(|entry| {
+                                        matches!(
+                                            entry.event,
+                                            SessionEvent::Trace {
+                                                detail: SessionTraceEvent::TurnEnd { .. }
+                                            }
+                                        )
+                                    })
+                                });
+                            let error = if covered {
+                                None
+                            } else {
+                                session.flush_async().await.err().map(|e| e.to_string())
+                            };
+                            error.or_else(|| {
+                                app.session_persistence()
+                                    .and_then(|backend| backend.last_error())
+                            })
                         } else {
                             None
                         };
@@ -834,8 +859,7 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
                             if outcome.exit_code == 0 {
                                 outcome = TurnExitOutcome::failure("storage", msg);
                             } else {
-                                let clean =
-                                    sanitize_diagnostic_text(&msg, &log_secrets.lock().unwrap());
+                                let clean = sanitize_sorted(&msg, &log_secrets);
                                 eprintln!("[W storage] {clean}");
                             }
                         }
@@ -870,15 +894,14 @@ fn export_exec_trace_best_effort(
     app: Option<&Context>,
     session_id: Option<&str>,
     mut meta: TraceExportMeta,
-    secrets: &Arc<Mutex<Vec<String>>>,
+    secrets: &[String],
 ) {
     let Some(path) = trace_out else {
         return;
     };
 
     if let Some(ref err_msg) = meta.error {
-        let guard = secrets.lock().unwrap();
-        meta.error = Some(sanitize_diagnostic_text(err_msg, &guard));
+        meta.error = Some(sanitize_sorted(err_msg, secrets));
     }
 
     let export = match (app, session_id) {
@@ -898,12 +921,11 @@ fn export_exec_trace_best_effort(
     };
 
     if let Err(err) = write_trace_export_atomic(path, &export) {
-        let guard = secrets.lock().unwrap();
         let message = format!(
             "failed to write trajectory trace to \"{}\": {err}",
             path.display()
         );
-        eprintln!("[W trace] {}", sanitize_diagnostic_text(&message, &guard));
+        eprintln!("[W trace] {}", sanitize_sorted(&message, secrets));
     }
 }
 
@@ -984,7 +1006,7 @@ fn interrupted_exit(
 fn classify_turn_result(
     run_res: &Result<TurnRunReport, AgentError>,
     configured_max_steps: Option<usize>,
-    secrets: &Mutex<Vec<String>>,
+    secrets: &[String],
 ) -> TurnExitOutcome {
     match run_res {
         Ok(report) => match &report.reason {
@@ -1015,7 +1037,7 @@ fn classify_turn_result(
         }
         Err(AgentError::Llm(err)) => TurnExitOutcome::failure(
             "error",
-            format_llm_error_diagnostic(err, &secrets.lock().unwrap()),
+            format_sanitized_llm_error(err, sanitize_sorted(&err.message, secrets)),
         ),
         Err(err) => TurnExitOutcome::failure("error", err.to_string()),
     }

@@ -11,20 +11,33 @@ pub const RAIL_WIDTH: u16 = 2;
 pub const RAIL_MIN_TERMINAL_WIDTH: u16 = 60;
 pub const RAIL_MIN_TURNS: usize = 2;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TimelineTurn {
-    pub item_index: usize,
-    pub top_line: usize,
-    pub preview: String,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct TimelineSnapshot {
-    pub turns: Vec<TimelineTurn>,
+    pub count: usize,
+    targets: Vec<(usize, usize)>,
     pub active_idx: Option<usize>,
     pub pinned_idx: Option<usize>,
     pub up_idx: Option<usize>,
     pub down_idx: Option<usize>,
+}
+
+impl TimelineSnapshot {
+    pub(crate) fn save_targets(
+        &mut self,
+        visible: std::ops::Range<usize>,
+        mut top: impl FnMut(usize) -> usize,
+    ) {
+        self.targets.clear();
+        for i in visible.chain([self.up_idx, self.down_idx].into_iter().flatten()) {
+            self.targets.push((i, top(i)));
+        }
+    }
+
+    pub(crate) fn target(&self, turn: usize) -> Option<usize> {
+        self.targets
+            .iter()
+            .find_map(|&(i, line)| (i == turn).then_some(line))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,48 +58,29 @@ pub enum RailHit {
 }
 
 pub fn build_timeline_snapshot(
-    turns: Vec<TimelineTurn>,
+    turns: &[usize],
+    welcome_height: usize,
     scroll_top: usize,
     max_scroll: usize,
+    first_below: usize,
+    item_top: impl Fn(usize) -> usize,
 ) -> TimelineSnapshot {
     if turns.is_empty() {
         return TimelineSnapshot::default();
     }
-
-    let mut active_idx = 0usize;
-    for (idx, t) in turns.iter().enumerate() {
-        if t.top_line <= scroll_top {
-            active_idx = idx;
-        } else {
-            break;
-        }
-    }
-
-    // 当激活轮次的首行已经滚出视口上方时，启用顶部吸顶轮次提示
-    let pinned_idx = if turns[active_idx].top_line < scroll_top {
-        Some(active_idx)
-    } else {
-        None
-    };
-
-    let up_idx = if let Some(prev) = active_idx.checked_sub(1) {
-        Some(prev)
-    } else if scroll_top > turns[0].top_line {
-        Some(0)
-    } else {
-        None
-    };
-
-    let down_idx = turns
-        .iter()
-        .position(|t| t.top_line > scroll_top && t.top_line <= max_scroll);
-
+    let next = turns.partition_point(|&idx| idx < first_below);
+    let active = next.saturating_sub(1);
+    let pinned = welcome_height + item_top(turns[active]) < scroll_top;
     TimelineSnapshot {
-        turns,
-        active_idx: Some(active_idx),
-        pinned_idx,
-        up_idx,
-        down_idx,
+        count: turns.len(),
+        targets: Vec::new(),
+        active_idx: Some(active),
+        pinned_idx: pinned.then_some(active),
+        up_idx: active.checked_sub(1).or_else(|| pinned.then_some(0)),
+        down_idx: turns
+            .get(next)
+            .filter(|&&idx| welcome_height + item_top(idx) <= max_scroll)
+            .map(|_| next),
     }
 }
 
@@ -95,7 +89,7 @@ pub fn compute_rail_geometry(
     snap: &TimelineSnapshot,
     at_bottom: bool,
 ) -> Option<RailGeometry> {
-    let count = snap.turns.len();
+    let count = snap.count;
     if count < RAIL_MIN_TURNS || area.width < RAIL_WIDTH || area.height < 3 {
         return None;
     }
