@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,6 +20,50 @@ pub struct ModelRouteInfo {
     pub default_cache_retention: Option<CacheRetention>,
 }
 
+/// 一个提供方的不可变模型快照，路由和各协议适配器共享同一目录及索引。
+pub struct ModelCatalog {
+    models: Arc<[ModelInfo]>,
+    by_id: HashMap<String, usize>,
+}
+
+impl ModelCatalog {
+    pub fn new(models: Vec<ModelInfo>) -> Self {
+        let mut by_id = HashMap::with_capacity(models.len());
+        for (index, model) in models.iter().enumerate() {
+            by_id.entry(model.id.clone()).or_insert(index);
+        }
+        Self {
+            models: models.into(),
+            by_id,
+        }
+    }
+
+    pub fn as_slice(&self) -> &[ModelInfo] {
+        &self.models
+    }
+
+    pub fn get(&self, model: &str) -> Option<&ModelInfo> {
+        self.by_id.get(model).map(|&index| &self.models[index])
+    }
+
+    pub fn route(
+        &self,
+        protocol: &str,
+        model: Option<&str>,
+        default_cache_retention: Option<CacheRetention>,
+    ) -> ModelRouteInfo {
+        let info = match model {
+            Some(id) => self.get(id),
+            None => self.models.first(),
+        };
+        ModelRouteInfo {
+            protocol: protocol.to_owned(),
+            model: info.cloned(),
+            default_cache_retention,
+        }
+    }
+}
+
 /// 模型适配器：把统一的 `GenerateOptions` 翻译成具体模型协议的流式输出。
 pub trait LlmAdapter: Send + Sync + 'static {
     fn stream(&self, options: GenerateOptions) -> BoxChunkStream;
@@ -30,6 +75,14 @@ pub trait LlmAdapter: Send + Sync + 'static {
     /// 返回当前路由的协议与静态模型目录信息（可选）。
     fn info(&self) -> Option<ProviderInfo> {
         None
+    }
+
+    fn find_model_info(&self, model: &str) -> Option<ModelInfo> {
+        self.info()?.models.into_iter().find(|m| m.id == model)
+    }
+
+    fn model_supports_images(&self, model: &str) -> Option<bool> {
+        self.find_model_info(model).map(|m| m.supports_images())
     }
 
     fn model_route(&self, model: Option<&str>) -> Option<ModelRouteInfo> {
@@ -152,38 +205,68 @@ impl LlmRuntime {
         removed: &[String],
         upserts: Vec<(String, Arc<dyn LlmAdapter>)>,
     ) {
-        if removed.is_empty() && upserts.is_empty() {
-            return;
-        }
-        let changed = {
-            let mut list = self.adapters.lock().unwrap();
-            let mut dirty = false;
-            if !removed.is_empty() {
-                let before = list.len();
-                list.retain(|e| !removed.iter().any(|r| r == &e.provider));
-                if list.len() != before {
-                    dirty = true;
-                }
-            }
-            for (provider, adapter) in upserts {
-                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                if let Some(entry) = list.iter_mut().find(|e| e.provider == provider) {
-                    entry.id = id;
-                    entry.adapter = adapter;
-                } else {
-                    list.push(AdapterEntry {
-                        id,
-                        provider,
-                        adapter,
-                    });
-                }
-                dirty = true;
-            }
-            dirty
-        };
-        if changed {
+        if self.update_adapters(removed, upserts.iter().map(|(id, a)| (id, a)), true) {
             self.ctx.emit(EVENT_ADAPTERS_UPDATED, ());
         }
+    }
+
+    /// 恢复路由拥有的快照，包括被其他注册者移除或替换的项。调用者在解锁后广播变更。
+    pub fn reconcile_adapters(
+        &self,
+        removed: &[String],
+        desired: &BTreeMap<String, Arc<dyn LlmAdapter>>,
+    ) -> bool {
+        self.update_adapters(removed, desired.iter(), false)
+    }
+
+    fn update_adapters<'a>(
+        &self,
+        removed: &[String],
+        upserts: impl ExactSizeIterator<Item = (&'a String, &'a Arc<dyn LlmAdapter>)> + Clone,
+        renew_registration: bool,
+    ) -> bool {
+        if removed.is_empty() && upserts.len() == 0 {
+            return false;
+        }
+        let mut list = self.adapters.lock().unwrap();
+        let before = list.len();
+        if !removed.is_empty() {
+            let removed: HashSet<_> = removed.iter().map(String::as_str).collect();
+            list.retain(|e| !removed.contains(e.provider.as_str()));
+        }
+        let mut changed = list.len() != before;
+        if upserts.len() == 0 {
+            return changed;
+        }
+        let mut positions: HashMap<_, _> =
+            upserts.clone().map(|(id, _)| (id.as_str(), None)).collect();
+        for (index, entry) in list.iter().enumerate() {
+            if let Some(pos) = positions.get_mut(entry.provider.as_str()) {
+                *pos = Some(index);
+            }
+        }
+        for (provider, adapter) in upserts {
+            let pos = positions
+                .get_mut(provider.as_str())
+                .expect("indexed all upserts");
+            if let Some(i) = *pos {
+                let entry = &mut list[i];
+                if !renew_registration && Arc::ptr_eq(&entry.adapter, adapter) {
+                    continue;
+                }
+                entry.id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                entry.adapter = Arc::clone(adapter);
+            } else {
+                *pos = Some(list.len());
+                list.push(AdapterEntry {
+                    id: self.next_id.fetch_add(1, Ordering::Relaxed),
+                    provider: provider.clone(),
+                    adapter: Arc::clone(adapter),
+                });
+            }
+            changed = true;
+        }
+        changed
     }
 
     /// 显式设置默认 provider（`resolve_adapter(None)` 优先选用）；传 `None` 则恢复按注册序回退。
@@ -228,14 +311,19 @@ impl LlmRuntime {
     }
 
     pub fn provider_infos(&self) -> Vec<ProviderInfo> {
-        self.adapters
+        let snapshot: Vec<_> = self
+            .adapters
             .lock()
             .unwrap()
             .iter()
-            .map(|e| {
-                e.adapter.info().unwrap_or_else(|| ProviderInfo {
-                    id: e.provider.clone(),
-                    name: e.provider.clone(),
+            .map(|e| (e.provider.clone(), Arc::clone(&e.adapter)))
+            .collect();
+        snapshot
+            .into_iter()
+            .map(|(provider, adapter)| {
+                adapter.info().unwrap_or_else(|| ProviderInfo {
+                    id: provider.clone(),
+                    name: provider,
                     protocol: "custom".to_string(),
                     models: Vec::new(),
                 })
@@ -291,13 +379,8 @@ impl LlmRuntime {
             .ok_or_else(LlmError::no_adapter)?;
         if options.supports_images.is_none()
             && let Some(model) = options.model.as_deref().or_else(|| adapter.default_model())
-            && let Some(info) = adapter.info()
         {
-            options.supports_images = info
-                .models
-                .iter()
-                .find(|m| m.id == model)
-                .map(ModelInfo::supports_images);
+            options.supports_images = adapter.model_supports_images(model);
         }
         Ok(adapter)
     }

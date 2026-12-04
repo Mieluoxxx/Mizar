@@ -2,7 +2,6 @@
 //!
 //! 系统提示词不是写死的字符串，而是由多个插件各自贡献「段落」按 `order` 拼起来的。
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use cordis::{BoxFuture, Cleanup, Context, CordisError, Service};
@@ -62,18 +61,31 @@ pub struct SystemPrompt {
     identity: Option<String>,
     personality: Option<String>,
     runtime_protocol: Option<String>,
-    sections: Mutex<HashMap<String, PromptSection>>,
+    sections: Mutex<Arc<[PromptSection]>>,
 }
 
 impl SystemPrompt {
     /// 其他插件调用它贡献一段提示词，返回 `Cleanup` 放入 `ctx.effect` 即可随插件卸载移除。
     pub fn section(self: &Arc<Self>, section: PromptSection) -> Cleanup {
         let id = section.id.clone();
-        self.sections.lock().unwrap().insert(id.clone(), section);
+        {
+            let mut sections = self.sections.lock().unwrap();
+            let mut next: Vec<_> = sections.iter().filter(|s| s.id != id).cloned().collect();
+            next.push(section);
+            next.sort_unstable_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+            *sections = next.into();
+        }
         let weak = Arc::downgrade(self);
         Cleanup::sync(move || {
             if let Some(sp) = weak.upgrade() {
-                sp.sections.lock().unwrap().remove(&id);
+                let mut sections = sp.sections.lock().unwrap();
+                if let Some(pos) = sections.iter().position(|s| s.id == id) {
+                    *sections = sections[..pos]
+                        .iter()
+                        .chain(&sections[pos + 1..])
+                        .cloned()
+                        .collect();
+                }
             }
         })
     }
@@ -84,15 +96,21 @@ impl SystemPrompt {
 
     /// 按会话上下文拼装静态系统提示词（将 `session_id` 透传给需要会话隔离的段落）。
     pub fn build_for_session(&self, session_id: Option<&str>) -> String {
-        let mut sections: Vec<PromptSection> =
-            self.sections.lock().unwrap().values().cloned().collect();
-        sections.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
-        sections
-            .into_iter()
+        let sections = Arc::clone(&self.sections.lock().unwrap());
+        let mut prompt = String::new();
+        for text in sections
+            .iter()
             .filter_map(|s| (s.render)(session_id))
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n")
+            .filter(|s| !s.is_empty())
+        {
+            if prompt.is_empty() {
+                prompt = text;
+            } else {
+                prompt.push_str("\n\n");
+                prompt.push_str(&text);
+            }
+        }
+        prompt
     }
 }
 
@@ -120,7 +138,7 @@ impl Service for SystemPrompt {
             identity,
             personality,
             runtime_protocol,
-            sections: Mutex::new(HashMap::new()),
+            sections: Mutex::default(),
         }))
     }
 

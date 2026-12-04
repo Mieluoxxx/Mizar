@@ -10,7 +10,7 @@
 
 pub mod config;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 pub use config::{
@@ -20,13 +20,13 @@ pub use config::{
 use cordis::{BoxFuture, Cleanup, Context, CordisError, Inject, Service};
 use futures::channel::mpsc;
 use mizar_llm::{
-    BoxChunkStream, GenerateOptions, LlmAdapter, LlmContextExt, LlmError, ModelInfo,
-    ModelRouteInfo, ProviderInfo, SessionAffinityMode, detect_session_affinity_mode,
-    push_session_affinity_headers,
+    BoxChunkStream, EVENT_ADAPTERS_UPDATED, GenerateOptions, LlmAdapter, LlmContextExt, LlmError,
+    ModelCatalog, ModelInfo, ModelRouteInfo, ProviderInfo, SessionAffinityMode,
+    detect_session_affinity_mode, push_session_affinity_headers,
 };
 use mizar_llm_completions::{CompletionsAdapter, CompletionsCompat, CompletionsConfig};
 pub use mizar_llm_http::resolve_credential;
-use mizar_llm_http::{DEFAULT_IDLE_TIMEOUT, expand_pi_value};
+use mizar_llm_http::{DEFAULT_IDLE_TIMEOUT, PiValue, shared_http_client};
 use mizar_llm_messages::{
     DEFAULT_ANTHROPIC_VERSION, DEFAULT_MAX_TOKENS, MessagesAdapter, MessagesConfig,
 };
@@ -46,12 +46,22 @@ pub struct RouterHeaderInput {
 struct UnsupportedApiAdapter {
     provider: String,
     api: String,
-    info: ProviderInfo,
+    display_name: String,
+    models: Arc<ModelCatalog>,
 }
 
 impl LlmAdapter for UnsupportedApiAdapter {
     fn info(&self) -> Option<ProviderInfo> {
-        Some(self.info.clone())
+        Some(ProviderInfo {
+            id: self.provider.clone(),
+            name: self.display_name.clone(),
+            protocol: self.api.clone(),
+            models: self.models.as_slice().to_vec(),
+        })
+    }
+
+    fn model_route(&self, model: Option<&str>) -> Option<ModelRouteInfo> {
+        Some(self.models.route(&self.api, model, None))
     }
 
     fn stream(&self, _options: GenerateOptions) -> BoxChunkStream {
@@ -64,10 +74,12 @@ impl LlmAdapter for UnsupportedApiAdapter {
     }
 }
 
+type CompiledHeaders = Arc<[(String, PiValue)]>;
+
 struct ResolvedModelTarget {
     protocol: ProtocolKind,
     adapter: Arc<dyn LlmAdapter>,
-    headers: BTreeMap<String, String>,
+    headers: CompiledHeaders,
     base_url: Option<String>,
     compat: Option<CompatConfig>,
     model_cfg: RouterModelConfig,
@@ -81,10 +93,10 @@ struct RoutedAdapter {
     default_model: Option<String>,
     base_url: Option<String>,
     compat: Option<CompatConfig>,
-    provider_headers: BTreeMap<String, String>,
-    model_infos: Vec<ModelInfo>,
+    provider_headers: CompiledHeaders,
+    models: Arc<ModelCatalog>,
     inner: Arc<dyn LlmAdapter>,
-    model_routes: BTreeMap<String, ResolvedModelTarget>,
+    model_routes: HashMap<String, ResolvedModelTarget>,
 }
 
 fn error_stream(err: LlmError) -> BoxChunkStream {
@@ -93,23 +105,31 @@ fn error_stream(err: LlmError) -> BoxChunkStream {
     Box::pin(rx)
 }
 
-fn resolve_header_map(
-    provider: &str,
+fn compile_headers(
     base: &BTreeMap<String, String>,
     overlay: Option<&BTreeMap<String, String>>,
+) -> CompiledHeaders {
+    let mut merged: BTreeMap<_, _> = base.iter().collect();
+    if let Some(overlay) = overlay {
+        merged.extend(overlay);
+    }
+    merged
+        .into_iter()
+        .map(|(k, raw)| (k.clone(), PiValue::parse(raw)))
+        .collect()
+}
+
+fn resolve_headers(
+    provider: &str,
+    headers: &CompiledHeaders,
 ) -> Result<Vec<(String, String)>, LlmError> {
-    let mut merged = base.clone();
-    if let Some(extra) = overlay {
-        for (k, v) in extra {
-            merged.insert(k.clone(), v.clone());
-        }
-    }
-    let mut out = Vec::with_capacity(merged.len());
-    for (k, raw_v) in merged {
-        let (val, _) = expand_pi_value(provider, &raw_v)?;
-        out.push((k, val));
-    }
-    Ok(out)
+    headers
+        .iter()
+        .map(|(k, template)| {
+            let (value, _) = template.resolve(provider)?;
+            Ok((k.clone(), value))
+        })
+        .collect()
 }
 
 impl LlmAdapter for RoutedAdapter {
@@ -119,6 +139,14 @@ impl LlmAdapter for RoutedAdapter {
             .and_then(|id| self.model_routes.get(id))
             .map_or(&self.inner, |target| &target.adapter);
         adapter.model_route(model)
+    }
+
+    fn find_model_info(&self, model: &str) -> Option<ModelInfo> {
+        self.models.get(model).cloned()
+    }
+
+    fn model_supports_images(&self, model: &str) -> Option<bool> {
+        self.models.get(model).map(ModelInfo::supports_images)
     }
 
     fn default_model(&self) -> Option<&str> {
@@ -135,7 +163,7 @@ impl LlmAdapter for RoutedAdapter {
                 .clone()
                 .unwrap_or_else(|| self.provider.clone()),
             protocol: self.protocol.as_str().to_string(),
-            models: self.model_infos.clone(),
+            models: self.models.as_slice().to_vec(),
         })
     }
 
@@ -147,15 +175,14 @@ impl LlmAdapter for RoutedAdapter {
         &self,
         extra_headers: &[(String, String)],
     ) -> BoxFuture<'static, Result<Vec<ModelInfo>, LlmError>> {
-        if !self.model_infos.is_empty() {
-            let models = self.model_infos.clone();
+        if !self.models.as_slice().is_empty() {
+            let models = self.models.as_slice().to_vec();
             return Box::pin(async move { Ok(models) });
         }
-        let mut resolved_headers =
-            match resolve_header_map(&self.provider, &self.provider_headers, None) {
-                Ok(h) => h,
-                Err(err) => return Box::pin(async move { Err(err) }),
-            };
+        let mut resolved_headers = match resolve_headers(&self.provider, &self.provider_headers) {
+            Ok(h) => h,
+            Err(err) => return Box::pin(async move { Err(err) }),
+        };
         resolved_headers.extend(extra_headers.iter().cloned());
         let out = self.ctx.waterfall(
             EVENT_ROUTER_HEADERS,
@@ -178,7 +205,7 @@ impl LlmAdapter for RoutedAdapter {
 
         let target = model.as_deref().and_then(|id| self.model_routes.get(id));
 
-        let (protocol, adapter, overlay_headers, target_base_url, target_compat) = match target {
+        let (protocol, adapter, headers, target_base_url, target_compat) = match target {
             Some(t) => {
                 if let Some(effort) = options.reasoning_effort {
                     options.reasoning_effort = t.model_cfg.resolve_thinking_level(effort);
@@ -197,26 +224,25 @@ impl LlmAdapter for RoutedAdapter {
                 }
                 (
                     t.protocol,
-                    Arc::clone(&t.adapter),
-                    Some(&t.headers),
+                    &t.adapter,
+                    &t.headers,
                     t.base_url.as_deref(),
                     t.compat.as_ref(),
                 )
             }
             None => (
                 self.protocol,
-                Arc::clone(&self.inner),
-                None,
+                &self.inner,
+                &self.provider_headers,
                 self.base_url.as_deref(),
                 self.compat.as_ref(),
             ),
         };
 
-        let resolved_headers =
-            match resolve_header_map(&self.provider, &self.provider_headers, overlay_headers) {
-                Ok(h) => h,
-                Err(err) => return error_stream(err),
-            };
+        let resolved_headers = match resolve_headers(&self.provider, headers) {
+            Ok(h) => h,
+            Err(err) => return error_stream(err),
+        };
         if !resolved_headers.is_empty() {
             let mut combined = resolved_headers;
             combined.append(&mut options.headers);
@@ -274,7 +300,7 @@ struct AdapterBuildSpec<'a> {
     compat: Option<&'a CompatConfig>,
     prompt_cache: Option<&'a PromptCacheConfig>,
     supports_max_output_tokens: Option<bool>,
-    models: Vec<ModelInfo>,
+    models: Arc<ModelCatalog>,
 }
 
 fn build_protocol_adapter(spec: AdapterBuildSpec<'_>) -> Arc<dyn LlmAdapter> {
@@ -282,12 +308,8 @@ fn build_protocol_adapter(spec: AdapterBuildSpec<'_>) -> Arc<dyn LlmAdapter> {
         return Arc::new(UnsupportedApiAdapter {
             provider: spec.provider.to_string(),
             api: api.to_string(),
-            info: ProviderInfo {
-                id: spec.provider.to_string(),
-                name: spec.display_name.unwrap_or(spec.provider).to_string(),
-                protocol: api.to_string(),
-                models: spec.models,
-            },
+            display_name: spec.display_name.unwrap_or(spec.provider).to_string(),
+            models: spec.models,
         });
     }
 
@@ -298,22 +320,26 @@ fn build_protocol_adapter(spec: AdapterBuildSpec<'_>) -> Arc<dyn LlmAdapter> {
     match spec.protocol {
         ProtocolKind::OpenaiCompletions => {
             let compat = compat_cfg.to_completions_compat(CompletionsCompat::openai());
-            Arc::new(CompletionsAdapter::new(CompletionsConfig {
-                provider: spec.provider.to_string(),
-                display_name: spec.display_name.map(ToString::to_string),
-                api_key: spec.api_key.map(ToString::to_string),
-                api_key_env: spec.api_key_env.map(ToString::to_string),
-                base_url: spec
-                    .base_url
-                    .unwrap_or("https://api.openai.com/v1")
-                    .to_string(),
-                model: spec.default_model.unwrap_or("gpt-4o").to_string(),
-                compat,
-                headers: Vec::new(),
-                default_cache_retention,
-                models: spec.models,
-                idle_timeout: DEFAULT_IDLE_TIMEOUT,
-            }))
+            Arc::new(CompletionsAdapter::with_model_catalog(
+                CompletionsConfig {
+                    provider: spec.provider.to_string(),
+                    display_name: spec.display_name.map(ToString::to_string),
+                    api_key: spec.api_key.map(ToString::to_string),
+                    api_key_env: spec.api_key_env.map(ToString::to_string),
+                    base_url: spec
+                        .base_url
+                        .unwrap_or("https://api.openai.com/v1")
+                        .to_string(),
+                    model: spec.default_model.unwrap_or("gpt-4o").to_string(),
+                    compat,
+                    headers: Vec::new(),
+                    default_cache_retention,
+                    models: Vec::new(),
+                    idle_timeout: DEFAULT_IDLE_TIMEOUT,
+                },
+                spec.models,
+                shared_http_client(),
+            ))
         }
         ProtocolKind::OpenaiResponses => {
             let supports_max_output = spec
@@ -321,64 +347,76 @@ fn build_protocol_adapter(spec: AdapterBuildSpec<'_>) -> Arc<dyn LlmAdapter> {
                 .and_then(|c| c.supports_max_output_tokens)
                 .or(spec.supports_max_output_tokens)
                 .unwrap_or(true);
-            Arc::new(ResponsesAdapter::new(ResponsesConfig {
+            Arc::new(ResponsesAdapter::with_model_catalog(
+                ResponsesConfig {
+                    provider: spec.provider.to_string(),
+                    display_name: spec.display_name.map(ToString::to_string),
+                    api_key: spec.api_key.map(ToString::to_string),
+                    api_key_env: spec.api_key_env.map(ToString::to_string),
+                    base_url: spec.base_url.map(ToString::to_string),
+                    model: spec.default_model.map(ToString::to_string),
+                    headers: Default::default(),
+                    supports_max_output_tokens: supports_max_output,
+                    supports_developer_role: compat_cfg.supports_developer_role.unwrap_or(true),
+                    use_top_level_instructions: compat_cfg
+                        .use_top_level_instructions
+                        .unwrap_or(false),
+                    supports_strict_mode: compat_cfg.supports_strict_mode.unwrap_or(false),
+                    supports_store: compat_cfg.supports_store.unwrap_or(true),
+                    supports_temperature: compat_cfg.supports_temperature.unwrap_or(true),
+                    supports_reasoning_effort: compat_cfg.supports_reasoning_effort.unwrap_or(true),
+                    supports_prompt_cache_key: compat_cfg.supports_prompt_cache_key.unwrap_or(true),
+                    send_session_affinity_headers: compat_cfg.send_session_affinity_headers,
+                    session_affinity_mode: compat_cfg.parsed_session_affinity_mode(),
+                    supports_long_cache_retention: compat_cfg
+                        .supports_long_cache_retention
+                        .unwrap_or(true),
+                    default_cache_retention,
+                    models: Vec::new(),
+                    idle_timeout: DEFAULT_IDLE_TIMEOUT,
+                },
+                spec.models,
+                shared_http_client(),
+            ))
+        }
+        ProtocolKind::AnthropicMessages => Arc::new(MessagesAdapter::with_model_catalog(
+            MessagesConfig {
                 provider: spec.provider.to_string(),
                 display_name: spec.display_name.map(ToString::to_string),
                 api_key: spec.api_key.map(ToString::to_string),
                 api_key_env: spec.api_key_env.map(ToString::to_string),
-                base_url: spec.base_url.map(ToString::to_string),
-                model: spec.default_model.map(ToString::to_string),
-                headers: Default::default(),
-                supports_max_output_tokens: supports_max_output,
-                supports_developer_role: compat_cfg.supports_developer_role.unwrap_or(true),
-                use_top_level_instructions: compat_cfg.use_top_level_instructions.unwrap_or(false),
-                supports_strict_mode: compat_cfg.supports_strict_mode.unwrap_or(false),
-                supports_store: compat_cfg.supports_store.unwrap_or(true),
-                supports_temperature: compat_cfg.supports_temperature.unwrap_or(true),
-                supports_reasoning_effort: compat_cfg.supports_reasoning_effort.unwrap_or(true),
-                supports_prompt_cache_key: compat_cfg.supports_prompt_cache_key.unwrap_or(true),
-                send_session_affinity_headers: compat_cfg.send_session_affinity_headers,
-                session_affinity_mode: compat_cfg.parsed_session_affinity_mode(),
+                base_url: spec
+                    .base_url
+                    .unwrap_or("https://api.anthropic.com")
+                    .to_string(),
+                model: spec
+                    .default_model
+                    .unwrap_or("claude-sonnet-4-5")
+                    .to_string(),
+                default_max_tokens: spec.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+                anthropic_version: spec
+                    .anthropic_version
+                    .unwrap_or(DEFAULT_ANTHROPIC_VERSION)
+                    .to_string(),
+                use_bearer_auth: spec.use_bearer_auth,
+                force_adaptive_thinking: compat_cfg.force_adaptive_thinking.unwrap_or(false),
+                thinking_budget_tokens: spec.thinking_budget_tokens,
+                supports_cache_control_on_tools: compat_cfg
+                    .supports_cache_control_on_tools
+                    .unwrap_or(true),
                 supports_long_cache_retention: compat_cfg
                     .supports_long_cache_retention
                     .unwrap_or(true),
+                supports_temperature: compat_cfg.supports_temperature.unwrap_or(true),
+                supports_reasoning_effort: compat_cfg.supports_reasoning_effort.unwrap_or(true),
                 default_cache_retention,
-                models: spec.models,
+                headers: Vec::new(),
+                models: Vec::new(),
                 idle_timeout: DEFAULT_IDLE_TIMEOUT,
-            }))
-        }
-        ProtocolKind::AnthropicMessages => Arc::new(MessagesAdapter::new(MessagesConfig {
-            provider: spec.provider.to_string(),
-            display_name: spec.display_name.map(ToString::to_string),
-            api_key: spec.api_key.map(ToString::to_string),
-            api_key_env: spec.api_key_env.map(ToString::to_string),
-            base_url: spec
-                .base_url
-                .unwrap_or("https://api.anthropic.com")
-                .to_string(),
-            model: spec
-                .default_model
-                .unwrap_or("claude-sonnet-4-5")
-                .to_string(),
-            default_max_tokens: spec.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
-            anthropic_version: spec
-                .anthropic_version
-                .unwrap_or(DEFAULT_ANTHROPIC_VERSION)
-                .to_string(),
-            use_bearer_auth: spec.use_bearer_auth,
-            force_adaptive_thinking: compat_cfg.force_adaptive_thinking.unwrap_or(false),
-            thinking_budget_tokens: spec.thinking_budget_tokens,
-            supports_cache_control_on_tools: compat_cfg
-                .supports_cache_control_on_tools
-                .unwrap_or(true),
-            supports_long_cache_retention: compat_cfg.supports_long_cache_retention.unwrap_or(true),
-            supports_temperature: compat_cfg.supports_temperature.unwrap_or(true),
-            supports_reasoning_effort: compat_cfg.supports_reasoning_effort.unwrap_or(true),
-            default_cache_retention,
-            headers: Vec::new(),
-            models: spec.models,
-            idle_timeout: DEFAULT_IDLE_TIMEOUT,
-        })),
+            },
+            spec.models,
+            shared_http_client(),
+        )),
         ProtocolKind::Mock => Arc::new(MockAdapter),
     }
 }
@@ -389,10 +427,12 @@ fn build_routed_adapter(
     route: &ProviderRouteConfig,
 ) -> RoutedAdapter {
     let resolved_models = route.resolved_models();
-    let model_infos: Vec<ModelInfo> = resolved_models
-        .iter()
-        .map(RouterModelConfig::to_model_info)
-        .collect();
+    let models = Arc::new(ModelCatalog::new(
+        resolved_models
+            .iter()
+            .map(RouterModelConfig::to_model_info)
+            .collect(),
+    ));
     let default_model = route.default_model_id();
     let default_model_prompt_cache = default_model
         .as_deref()
@@ -415,10 +455,11 @@ fn build_routed_adapter(
         compat: route.compat.as_ref(),
         prompt_cache: default_model_prompt_cache,
         supports_max_output_tokens: route.supports_max_output_tokens,
-        models: model_infos.clone(),
+        models: Arc::clone(&models),
     });
 
-    let mut model_routes = BTreeMap::new();
+    let provider_headers = compile_headers(&route.headers, None);
+    let mut model_routes = HashMap::with_capacity(resolved_models.len());
     for m in resolved_models {
         let mut unsupported_api = None;
         let model_protocol = match m.api.as_deref() {
@@ -459,11 +500,15 @@ fn build_routed_adapter(
             compat: merged_compat.as_ref(),
             prompt_cache: m.prompt_cache.as_ref(),
             supports_max_output_tokens: route.supports_max_output_tokens,
-            models: model_infos.clone(),
+            models: Arc::clone(&models),
         });
 
         let model_id = m.id.clone();
-        let model_headers = m.headers.clone();
+        let model_headers = if m.headers.is_empty() {
+            Arc::clone(&provider_headers)
+        } else {
+            compile_headers(&route.headers, Some(&m.headers))
+        };
         model_routes.insert(
             model_id,
             ResolvedModelTarget {
@@ -485,8 +530,8 @@ fn build_routed_adapter(
         default_model,
         base_url: route.base_url.clone(),
         compat: route.compat.clone(),
-        provider_headers: route.headers.clone(),
-        model_infos,
+        provider_headers,
+        models,
         inner,
         model_routes,
     }
@@ -494,7 +539,7 @@ fn build_routed_adapter(
 
 struct RouterState {
     config: RouterConfig,
-    active_routes: Vec<String>,
+    active: BTreeMap<String, Arc<dyn LlmAdapter>>,
 }
 
 pub struct LlmRouter {
@@ -507,44 +552,49 @@ impl LlmRouter {
         self.state.lock().unwrap().config.clone()
     }
 
-    /// 原子更新路由表：先在单一锁下计算差量与更新 `config`，解锁后再一次性同步给 `LlmRuntime`（仅触发一次更新事件）。
+    /// 配置与注册表在同一临界区发布，监听器在解锁后可以重入。
     pub fn apply_config(&self, next: RouterConfig) -> Result<(), CordisError> {
         let llm = self.ctx.llm()?;
-
-        let (removed, upserts) = {
+        let changed = {
             let mut state = self.state.lock().unwrap();
-            let removed: Vec<String> = state
-                .active_routes
-                .iter()
-                .filter(|old_key| !next.providers.contains_key(*old_key))
-                .cloned()
-                .collect();
-
-            let mut upserts = Vec::with_capacity(next.providers.len());
-            let mut next_active = Vec::with_capacity(next.providers.len());
+            let mut removed = Vec::new();
+            state.active.retain(|id, _| {
+                let keep = next.providers.contains_key(id);
+                if !keep {
+                    removed.push(id.clone());
+                }
+                keep
+            });
             for (provider, route) in &next.providers {
-                let adapter: Arc<dyn LlmAdapter> =
-                    Arc::new(build_routed_adapter(&self.ctx, provider, route));
-                upserts.push((provider.clone(), adapter));
-                next_active.push(provider.clone());
+                if state.active.contains_key(provider)
+                    && state.config.providers.get(provider) == Some(route)
+                {
+                    continue;
+                }
+                state.active.insert(
+                    provider.clone(),
+                    Arc::new(build_routed_adapter(&self.ctx, provider, route)),
+                );
             }
-
-            state.active_routes = next_active;
+            let changed = llm.reconcile_adapters(&removed, &state.active);
             state.config = next;
-            (removed, upserts)
+            changed
         };
-
-        llm.sync_adapters(&removed, upserts);
+        if changed {
+            self.ctx.emit(EVENT_ADAPTERS_UPDATED, ());
+        }
         Ok(())
     }
 
     pub fn clear(&self) {
-        let keys = {
-            let mut state = self.state.lock().unwrap();
-            std::mem::take(&mut state.active_routes)
-        };
+        let mut state = self.state.lock().unwrap();
+        let keys: Vec<_> = std::mem::take(&mut state.active).into_keys().collect();
         if let Ok(llm) = self.ctx.llm() {
-            llm.sync_adapters(&keys, Vec::new());
+            let changed = llm.reconcile_adapters(&keys, &state.active);
+            drop(state);
+            if changed {
+                self.ctx.emit(EVENT_ADAPTERS_UPDATED, ());
+            }
         }
     }
 }
@@ -569,7 +619,7 @@ impl Service for LlmRouter {
             ctx: ctx.clone(),
             state: Mutex::new(RouterState {
                 config,
-                active_routes: Vec::new(),
+                active: BTreeMap::new(),
             }),
         }))
     }
