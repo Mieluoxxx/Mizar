@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "cordis"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "futures",
  "thiserror 2.0.21",
@@ -540,7 +540,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -800,9 +800,9 @@ dependencies = [
 
 [[package]]
 name = "globset"
-version = "0.4.21"
+version = "0.4.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f98b0d85522dc0a824cfebbc9594ff4a9b289c568bea0370319dfbdf20ccdd2d"
+checksum = "71217a07f20b48b4938c14203b77b610f8a7fa6762c3f75394a10c5f31e5aee0"
 dependencies = [
  "aho-corasick",
  "bstr",
@@ -1091,9 +1091,9 @@ dependencies = [
 
 [[package]]
 name = "ignore"
-version = "0.4.34"
+version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "484be5657551d7868d67587df967fb4fcbe9d266a761cc855aaa148fda0b3cc7"
+checksum = "df0a7d5f105e76bda602bed0a44af048542d3c9af12ec35aaf16f106c6f34270"
 dependencies = [
  "crossbeam-deque",
  "globset",
@@ -1375,7 +1375,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-agent-loop"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "chrono",
  "cordis",
@@ -1393,7 +1393,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-agent-spine"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "cordis",
  "dirs",
@@ -1423,7 +1423,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-bridge"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "cordis",
  "mizar-agent-loop",
@@ -1450,7 +1450,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-client"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "chrono",
  "cordis",
@@ -1476,7 +1476,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-client-core"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "dirs",
  "futures",
@@ -1489,7 +1489,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-codemode"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "cordis",
  "mizar-tool-search",
@@ -1503,7 +1503,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-compaction"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "cordis",
  "mizar-agent-loop",
@@ -1521,9 +1521,9 @@ dependencies = [
 
 [[package]]
 name = "mizar-image"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "image",
  "mizar-llm-types",
  "thiserror 2.0.21",
@@ -1531,7 +1531,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-instructions"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "cordis",
  "dirs",
@@ -1546,7 +1546,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-llm"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "cordis",
  "futures",
@@ -1556,7 +1556,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-llm-completions"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "cordis",
  "futures",
@@ -1569,7 +1569,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-llm-http"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "chrono",
  "futures",
@@ -1582,7 +1582,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-llm-messages"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "cordis",
  "futures",
@@ -1595,7 +1595,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-llm-mock"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "cordis",
  "futures",
@@ -1606,7 +1606,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-llm-responses"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "cordis",
  "futures",
@@ -1619,7 +1619,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-llm-retry"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "futures",
  "mizar-llm",
@@ -1629,7 +1629,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-llm-router"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "cordis",
  "futures",
@@ -1645,7 +1645,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-llm-types"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -1654,9 +1654,9 @@ dependencies = [
 
 [[package]]
 name = "mizar-mcp"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "cordis",
  "dirs",
  "mizar-image",
@@ -1674,7 +1674,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-session"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "cordis",
  "mizar-llm",
@@ -1686,7 +1686,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-session-jsonl"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "chrono",
  "cordis",
@@ -1699,7 +1699,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-session-title"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "chrono",
  "cordis",
@@ -1715,7 +1715,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-skills"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "cordis",
  "dirs",
@@ -1731,14 +1731,14 @@ dependencies = [
 
 [[package]]
 name = "mizar-system-prompt"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "cordis",
 ]
 
 [[package]]
 name = "mizar-tool-fs"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "cordis",
  "mizar-tools",
@@ -1748,7 +1748,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-tool-search"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "cordis",
  "mizar-tools",
@@ -1758,7 +1758,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-tool-time"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "chrono",
  "cordis",
@@ -1768,7 +1768,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-tools"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "cordis",
  "mizar-llm",
@@ -1782,7 +1782,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-tools-coding"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "cordis",
  "dirs",
@@ -1802,7 +1802,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-trajectory"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "cordis",
  "mizar-agent-loop",
@@ -1817,7 +1817,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-trajectory-core"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "mizar-llm-types",
  "serde",
@@ -1826,9 +1826,9 @@ dependencies = [
 
 [[package]]
 name = "mizar-tui"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "cordis",
  "crossterm",
@@ -1861,7 +1861,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-tui-ui"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "crossterm",
  "futures",
@@ -2281,7 +2281,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2617,7 +2617,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3584,7 +3584,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
