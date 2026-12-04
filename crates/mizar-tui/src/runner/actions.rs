@@ -425,6 +425,7 @@ pub(super) async fn apply_host_setting_change(
     ctx: &Context,
     app: &mut AppState,
     terminal: &mut BufferedTerminal,
+    term_stream: &mut Option<EventStream>,
     key: &str,
     value: &str,
 ) {
@@ -443,7 +444,12 @@ pub(super) async fn apply_host_setting_change(
                 app.selection.clear();
                 app.item_cache.clear();
                 let _ = apply_terminal_modes(next_mode, app.mouse_capture_enabled);
-                if let Ok(rebuilt) = create_terminal(next_mode) {
+                let had_stream = next_mode == ScreenMode::Inline && term_stream.take().is_some();
+                let rebuilt = create_terminal(next_mode);
+                if had_stream {
+                    *term_stream = Some(EventStream::new());
+                }
+                if let Ok(rebuilt) = rebuilt {
                     *terminal = rebuilt;
                     if next_mode == ScreenMode::Fullscreen {
                         app.scroll_to_bottom();
@@ -1123,7 +1129,7 @@ pub(super) async fn handle_action(
                 .await;
                 return;
             }
-            apply_host_setting_change(ctx, app, terminal, &key, &value).await;
+            apply_host_setting_change(ctx, app, terminal, term_stream, &key, &value).await;
             if let Err(err) = persist_setting_change(&key, &value) {
                 app.push_notice(
                     NoticeLevel::Warn,
@@ -1199,6 +1205,7 @@ pub(super) async fn handle_action(
             let bin = parts.next().unwrap_or("vi").to_string();
             let extra_args: Vec<String> = parts.map(ToString::to_string).collect();
 
+            let had_stream = term_stream.take().is_some();
             let _ = suspend_for_external_editor();
             let status = std::process::Command::new(&bin)
                 .args(&extra_args)
@@ -1207,6 +1214,9 @@ pub(super) async fn handle_action(
             let _ = resume_after_external_editor(app.screen_mode, app.mouse_capture_enabled);
             if let Ok(rebuilt) = create_terminal(app.screen_mode) {
                 *terminal = rebuilt;
+            }
+            if had_stream {
+                *term_stream = Some(EventStream::new());
             }
 
             match status {
@@ -1244,7 +1254,12 @@ pub(super) async fn handle_action(
             app.selection.clear();
             app.item_cache.clear();
             let _ = apply_terminal_modes(next_mode, app.mouse_capture_enabled);
-            match create_terminal(next_mode) {
+            let had_stream = next_mode == ScreenMode::Inline && term_stream.take().is_some();
+            let rebuilt = create_terminal(next_mode);
+            if had_stream {
+                *term_stream = Some(EventStream::new());
+            }
+            match rebuilt {
                 Ok(rebuilt) => {
                     *terminal = rebuilt;
                     if next_mode == ScreenMode::Fullscreen {

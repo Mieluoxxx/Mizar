@@ -735,8 +735,21 @@ pub async fn run_tui_with_summary(
             let mut approval_version = (app.approval_mode, app.approval_revision);
             while !app.should_quit {
                 needs_redraw |= app.advance_animations(std::time::Instant::now());
-                let more_scrollback = app.screen_mode == ScreenMode::Inline && !app.is_running_activity()
-                    && flush_inline_scrollback(&mut terminal.terminal, &mut app)?;
+                let more_scrollback = if app.screen_mode == ScreenMode::Inline
+                    && !app.is_running_activity()
+                    && app.inline_committed_items < app.items().len()
+                {
+                    // `insert_before` 会经由 `crossterm::cursor::position()` 读取 DSR/CPR；
+                    // 先释放 `EventStream` 避免其后台线程占住 `INTERNAL_EVENT_READER` 导致超时崩溃。
+                    let had_stream = term_stream.take().is_some();
+                    let flush_res = flush_inline_scrollback(&mut terminal.terminal, &mut app);
+                    if had_stream {
+                        term_stream = Some(EventStream::new());
+                    }
+                    flush_res?
+                } else {
+                    false
+                };
                 if needs_redraw && !more_scrollback {
                     terminal.draw_synced(|frame| render(frame, &mut app))?;
                     needs_redraw = false;
