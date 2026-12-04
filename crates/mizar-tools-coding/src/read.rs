@@ -149,56 +149,84 @@ async fn scan_page(
             break;
         }
         let buf = reader.fill_buf().await?;
-        let eof = buf.is_empty();
-        if eof && !unfinished {
-            break;
-        }
-        let lf = buf.iter().position(|&b| b == b'\n');
-        let bytes = &buf[..lf.unwrap_or(buf.len())];
-        if line == 1
-            && position < 512
-            && bytes.iter().take(512 - position as usize).any(|&b| b == 0)
-        {
-            return Err(format!("Cannot read binary file as text: {}", path.display()).into());
-        }
-        let selected = room && line >= offset;
-        if selected {
-            utf8.push(bytes, |text| {
-                for ch in text.chars().take((READ_MAX_LINE_CHARS + 2) - retained) {
-                    prefix.push(ch);
-                    retained += 1;
+        if buf.is_empty() {
+            if unfinished {
+                let selected = room && line >= offset;
+                if selected {
+                    utf8.finish().map_err(invalid)?;
+                    let clean = prefix.strip_suffix('\r').unwrap_or(&prefix);
+                    let (short, capped) = truncate_line(clean, READ_MAX_LINE_CHARS);
+                    page.line_truncated |= capped;
+                    let numbered = format!("{line}\t{short}");
+                    page.bytes += numbered.len() + 1;
+                    page.lines.push(numbered);
                 }
-            })
-            .map_err(invalid)?;
-        }
-        let consumed = bytes.len() + usize::from(lf.is_some());
-        reader.consume(consumed);
-        position += consumed as u64;
-        unfinished = lf.is_none() && !eof;
-        if !unfinished {
-            if selected {
-                utf8.finish().map_err(invalid)?;
-                let clean = prefix.strip_suffix('\r').unwrap_or(&prefix);
-                let (short, capped) = truncate_line(clean, READ_MAX_LINE_CHARS);
-                page.line_truncated |= capped;
-                let numbered = format!("{line}\t{short}");
-                page.bytes += numbered.len() + 1;
-                page.lines.push(numbered);
-                prefix.clear();
-                retained = 0;
+                index.total_lines = line;
+                if cached.is_none()
+                    && line.is_multiple_of(STRIDE)
+                    && index.offsets.len() < MAX_CHECKPOINTS
+                {
+                    index.offsets.push(position);
+                }
             }
-            index.total_lines = line;
-            if cached.is_none()
-                && line.is_multiple_of(STRIDE)
-                && index.offsets.len() < MAX_CHECKPOINTS
-            {
-                index.offsets.push(position);
-            }
-            line += 1;
-        }
-        if eof {
             break;
         }
+
+        // 在同一块读缓冲内同步消费全部完整行，避免按行反复触发 async fill_buf 状态机。
+        let mut cursor = 0usize;
+        while cursor < buf.len() {
+            let room = page.lines.len() < cap && page.bytes <= DEFAULT_MAX_BYTES + 4096;
+            if cached.is_some_and(|idx| !room || offset > idx.total_lines) {
+                break;
+            }
+            let rem = &buf[cursor..];
+            let lf = rem.iter().position(|&b| b == b'\n');
+            let bytes = &rem[..lf.unwrap_or(rem.len())];
+            if line == 1
+                && position < 512
+                && bytes.iter().take(512 - position as usize).any(|&b| b == 0)
+            {
+                return Err(format!("Cannot read binary file as text: {}", path.display()).into());
+            }
+            let selected = room && line >= offset;
+            if selected {
+                utf8.push(bytes, |text| {
+                    for ch in text.chars().take((READ_MAX_LINE_CHARS + 2) - retained) {
+                        prefix.push(ch);
+                        retained += 1;
+                    }
+                })
+                .map_err(invalid)?;
+            }
+            let consumed = bytes.len() + usize::from(lf.is_some());
+            cursor += consumed;
+            position += consumed as u64;
+            if lf.is_some() {
+                unfinished = false;
+                if selected {
+                    utf8.finish().map_err(invalid)?;
+                    let clean = prefix.strip_suffix('\r').unwrap_or(&prefix);
+                    let (short, capped) = truncate_line(clean, READ_MAX_LINE_CHARS);
+                    page.line_truncated |= capped;
+                    let numbered = format!("{line}\t{short}");
+                    page.bytes += numbered.len() + 1;
+                    page.lines.push(numbered);
+                    prefix.clear();
+                    retained = 0;
+                }
+                index.total_lines = line;
+                if cached.is_none()
+                    && line.is_multiple_of(STRIDE)
+                    && index.offsets.len() < MAX_CHECKPOINTS
+                {
+                    index.offsets.push(position);
+                }
+                line += 1;
+            } else {
+                unfinished = true;
+            }
+        }
+        reader.consume(cursor);
     }
     if let Some(known) = cached {
         index.total_lines = known.total_lines;
@@ -305,7 +333,7 @@ pub fn create_read_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
                 let file_meta = file.metadata().await?;
                 let canonical = tokio::fs::canonicalize(&target).await.unwrap_or_else(|_| target.clone());
                 let version = FileVersion::new(&canonical, &file_meta);
-                let mut reader = BufReader::new(file);
+                let mut reader = BufReader::with_capacity(64 * 1024, file);
                 if sniff_image_format(reader.fill_buf().await?).is_some() {
                     return read_image(reader, raw_path, file_meta.len()).await;
                 }
