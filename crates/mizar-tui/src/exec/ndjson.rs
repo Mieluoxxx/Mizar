@@ -12,7 +12,7 @@ use mizar_session::{
 use mizar_trajectory::TraceUsageSummary;
 use serde_json::{Value, json};
 
-use super::{is_secret_key, sanitize_diagnostic_text};
+use super::{is_secret_key, sanitize_sorted};
 
 pub(super) fn now_ms() -> u128 {
     SystemTime::now()
@@ -45,7 +45,7 @@ fn arguments_preview(raw: &str, secrets: &[String]) -> String {
                     redact(item, secrets);
                 }
             }
-            Value::String(text) => *text = sanitize_diagnostic_text(text, secrets),
+            Value::String(text) => *text = sanitize_sorted(text, secrets),
             _ => {}
         }
     }
@@ -53,9 +53,9 @@ fn arguments_preview(raw: &str, secrets: &[String]) -> String {
     let clean = match serde_json::from_str(raw) {
         Ok(mut value) => {
             redact(&mut value, secrets);
-            sanitize_diagnostic_text(&value.to_string(), secrets)
+            sanitize_sorted(&value.to_string(), secrets)
         }
-        Err(_) => sanitize_diagnostic_text(raw, secrets),
+        Err(_) => sanitize_sorted(raw, secrets),
     };
     clean.chars().take(512).collect()
 }
@@ -85,7 +85,7 @@ impl ExecStream {
         }
     }
 
-    fn on_entry(&mut self, entry: &SessionEntry, secrets: &[String]) {
+    fn on_entry(&mut self, entry: &SessionEntry, diagnostic: Option<String>) {
         let ts = entry.ts;
         let detail = match &entry.event {
             SessionEvent::Trace { detail } => detail,
@@ -127,7 +127,6 @@ impl ExecStream {
                 attempt,
                 max_attempts,
                 delay_ms,
-                reason,
                 reset_draft,
                 ..
             } => {
@@ -136,7 +135,7 @@ impl ExecStream {
                     self.step_ttft = None;
                 }
                 json!({"type": "retry", "step": step, "attempt": attempt, "max_attempts": max_attempts,
-                    "delay_ms": delay_ms, "reason": sanitize_diagnostic_text(reason, secrets), "reset_draft": reset_draft})
+                    "delay_ms": delay_ms, "reason": diagnostic, "reset_draft": reset_draft})
             }
             SessionTraceEvent::StepEnd { step, usage, .. } => {
                 let duration = ts.saturating_sub(self.step_start);
@@ -153,13 +152,11 @@ impl ExecStream {
                 step,
                 call_id,
                 name,
-                arguments,
                 ..
             } => {
                 self.tool_calls += 1;
                 self.tool_starts.insert(call_id.clone(), ts);
-                let preview = arguments_preview(arguments, secrets);
-                json!({"type": "tool_call", "step": step, "call_id": call_id, "name": name, "arguments_preview": preview})
+                json!({"type": "tool_call", "step": step, "call_id": call_id, "name": name, "arguments_preview": diagnostic})
             }
             SessionTraceEvent::ToolOutcome {
                 tool_call_id,
@@ -252,17 +249,23 @@ pub(super) fn subscribe(
     app: &Context,
     session_id: &str,
     stream: &Arc<Mutex<ExecStream>>,
-    secrets: &Arc<Mutex<Vec<String>>>,
+    secrets: &Arc<[String]>,
 ) {
     let events = Arc::clone(stream);
     let id = session_id.to_owned();
     let secrets = Arc::clone(secrets);
     app.on(EVENT_SESSION_EVENT, move |ev: &SessionEventPayload| {
         if ev.session.id == id {
-            events
-                .lock()
-                .unwrap()
-                .on_entry(&ev.entry, &secrets.lock().unwrap());
+            let diagnostic = match &ev.entry.event {
+                SessionEvent::Trace {
+                    detail: SessionTraceEvent::ToolCall { arguments, .. },
+                } => Some(arguments_preview(arguments, &secrets)),
+                SessionEvent::Trace {
+                    detail: SessionTraceEvent::StepRetry { reason, .. },
+                } => Some(sanitize_sorted(reason, &secrets)),
+                _ => None,
+            };
+            events.lock().unwrap().on_entry(&ev.entry, diagnostic);
         }
     })
     .expect("active exec context");

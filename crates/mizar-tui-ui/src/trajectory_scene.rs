@@ -16,7 +16,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
-use crate::editor::display_width;
+use crate::editor::char_width;
 use crate::theme::Theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,15 +35,52 @@ pub struct HotspotEntry {
 }
 
 #[derive(Debug, Clone)]
+struct Waveform {
+    glyphs: [Vec<char>; 2],
+    errors: [Vec<bool>; 2],
+}
+impl Waveform {
+    fn new(timeline: Option<&mizar_trajectory_core::TimelineModel>, w: usize) -> Self {
+        let mut lane_rows = [vec![' '; w], vec![' '; w]];
+        let mut lane_err = [vec![false; w], vec![false; w]];
+
+        if let Some(tl) = timeline {
+            let span_total = tl.end.saturating_sub(tl.start).max(1);
+            for sp in &tl.spans {
+                let row = if sp.lane == 2 { 1 } else { 0 };
+                let c0 = (((sp.start.saturating_sub(tl.start)) as f64 / span_total as f64)
+                    * w as f64) as usize;
+                let c1 = (((sp.end.saturating_sub(tl.start)) as f64 / span_total as f64) * w as f64)
+                    .ceil() as usize;
+                for c in c0.min(w - 1)..=c1.min(w - 1) {
+                    lane_rows[row][c] = if sp.lane == 1 { '▆' } else { '▃' };
+                    if sp.is_error {
+                        lane_err[row][c] = true;
+                    }
+                }
+            }
+        }
+
+        Self {
+            glyphs: lane_rows,
+            errors: lane_err,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct TrajectorySceneState {
     pub open: bool,
     pub mode: TimelineMode,
     pub tab: TrajectoryTab,
     pub cursor: usize,
     pub hotspot_cursor: usize,
-    pub query: String,
+    query: String,
     pub search_active: bool,
-    pub report: Option<TrajectoryReport>,
+    report: Option<TrajectoryReport>,
+    filtered: Vec<usize>,
+    hotspots: Vec<HotspotEntry>,
+    waveform: Option<Waveform>,
     pub wave_area: Option<Rect>,
     pub ledger_area: Option<Rect>,
     pub tab_timeline_area: Option<Rect>,
@@ -64,6 +101,9 @@ impl Default for TrajectorySceneState {
             query: String::new(),
             search_active: false,
             report: None,
+            filtered: Vec::new(),
+            hotspots: Vec::new(),
+            waveform: None,
             wave_area: None,
             ledger_area: None,
             tab_timeline_area: None,
@@ -76,7 +116,14 @@ impl Default for TrajectorySceneState {
 }
 
 impl TrajectorySceneState {
-    pub fn filtered_indices(&self) -> Vec<usize> {
+    pub fn set_report(&mut self, report: Option<TrajectoryReport>) {
+        self.report = report;
+        self.waveform = None;
+        self.filtered = self.filter_records();
+        self.hotspots = self.rank_hotspots();
+    }
+
+    fn filter_records(&self) -> Vec<usize> {
         let Some(report) = &self.report else {
             return Vec::new();
         };
@@ -108,7 +155,7 @@ impl TrajectorySceneState {
             .collect()
     }
 
-    pub fn hotspots(&self) -> Vec<HotspotEntry> {
+    fn rank_hotspots(&self) -> Vec<HotspotEntry> {
         let Some(report) = &self.report else {
             return Vec::new();
         };
@@ -165,12 +212,15 @@ impl TrajectorySceneState {
                     return TrajectoryKeyOutcome::Consumed;
                 }
                 KeyCode::Backspace => {
-                    self.query.pop();
+                    if self.query.pop().is_some() {
+                        self.filtered = self.filter_records();
+                    }
                     self.cursor = 0;
                     return TrajectoryKeyOutcome::Consumed;
                 }
                 KeyCode::Char(c) => {
                     self.query.push(c);
+                    self.filtered = self.filter_records();
                     self.cursor = 0;
                     return TrajectoryKeyOutcome::Consumed;
                 }
@@ -210,22 +260,23 @@ impl TrajectorySceneState {
             KeyCode::Down | KeyCode::Char('j') => {
                 match self.tab {
                     TrajectoryTab::Timeline => {
-                        let max = self.filtered_indices().len().saturating_sub(1);
+                        let max = self.filtered.len().saturating_sub(1);
                         self.cursor = (self.cursor + 1).min(max);
                     }
                     TrajectoryTab::Hotspots => {
-                        let max = self.hotspots().len().saturating_sub(1);
+                        let max = self.hotspots.len().saturating_sub(1);
                         self.hotspot_cursor = (self.hotspot_cursor + 1).min(max);
                     }
                 }
                 TrajectoryKeyOutcome::Consumed
             }
             KeyCode::Enter if self.tab == TrajectoryTab::Hotspots => {
-                let spots = self.hotspots();
+                let spots = &self.hotspots;
                 if let Some(spot) = spots.get(self.hotspot_cursor) {
                     let target = spot.first_record_idx;
                     self.tab = TrajectoryTab::Timeline;
                     self.query.clear();
+                    self.filtered = self.filter_records();
                     self.cursor = target;
                 }
                 TrajectoryKeyOutcome::Consumed
@@ -263,7 +314,7 @@ impl TrajectorySceneState {
                 if let Some(wa) = self.wave_area
                     && contains(Some(wa))
                 {
-                    let filtered = self.filtered_indices();
+                    let filtered = &self.filtered;
                     if !filtered.is_empty() && wa.width > 0 {
                         let rel = (col - wa.x) as usize;
                         let target = (rel * filtered.len()) / (wa.width as usize).max(1);
@@ -278,11 +329,11 @@ impl TrajectorySceneState {
                     let clicked_row = (row - la.y) as usize + self.ledger_scroll;
                     match self.tab {
                         TrajectoryTab::Timeline => {
-                            let max = self.filtered_indices().len().saturating_sub(1);
+                            let max = self.filtered.len().saturating_sub(1);
                             self.cursor = clicked_row.min(max);
                         }
                         TrajectoryTab::Hotspots => {
-                            let max = self.hotspots().len().saturating_sub(1);
+                            let max = self.hotspots.len().saturating_sub(1);
                             self.hotspot_cursor = clicked_row.min(max);
                         }
                     }
@@ -297,11 +348,11 @@ impl TrajectorySceneState {
             },
             MouseEventKind::ScrollDown => match self.tab {
                 TrajectoryTab::Timeline => {
-                    let max = self.filtered_indices().len().saturating_sub(1);
+                    let max = self.filtered.len().saturating_sub(1);
                     self.cursor = (self.cursor + 3).min(max);
                 }
                 TrajectoryTab::Hotspots => {
-                    let max = self.hotspots().len().saturating_sub(1);
+                    let max = self.hotspots.len().saturating_sub(1);
                     self.hotspot_cursor = (self.hotspot_cursor + 1).min(max);
                 }
             },
@@ -461,42 +512,28 @@ fn render_waveband(
     };
 
     let w = inner.width as usize;
-    let filtered = state.filtered_indices();
+    let filtered = &state.filtered;
     let cursor_rec_idx = filtered.get(state.cursor).copied();
     let total_records = report.snapshot.records.len().max(1);
     let cursor_col = cursor_rec_idx.map(|i| (i * w) / total_records);
 
-    let mut lane_rows = [vec![' '; w], vec![' '; w]];
-    let mut lane_err = [vec![false; w], vec![false; w]];
-
-    if let Some(tl) = &report.timeline {
-        let span_total = tl.end.saturating_sub(tl.start).max(1);
-        for sp in &tl.spans {
-            let row = if sp.lane == 2 { 1 } else { 0 };
-            let c0 = (((sp.start.saturating_sub(tl.start)) as f64 / span_total as f64) * w as f64)
-                as usize;
-            let c1 = (((sp.end.saturating_sub(tl.start)) as f64 / span_total as f64) * w as f64)
-                .ceil() as usize;
-            for c in c0.min(w - 1)..=c1.min(w - 1) {
-                lane_rows[row][c] = if sp.lane == 1 { '▆' } else { '▃' };
-                if sp.is_error {
-                    lane_err[row][c] = true;
-                }
-            }
-        }
+    let lanes = state
+        .waveform
+        .get_or_insert_with(|| Waveform::new(report.timeline.as_ref(), w));
+    if lanes.glyphs[0].len() != w {
+        *lanes = Waveform::new(report.timeline.as_ref(), w);
     }
-
     let mut lines = Vec::new();
     for r in 0..2 {
         let mut spans = Vec::with_capacity(w);
         for c in 0..w {
-            let ch = lane_rows[r][c];
+            let ch = lanes.glyphs[r][c];
             let is_cur = cursor_col == Some(c);
             let style = if is_cur {
                 Style::default()
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD | Modifier::REVERSED)
-            } else if lane_err[r][c] {
+            } else if lanes.errors[r][c] {
                 Style::default().fg(theme.error)
             } else if ch == '▆' {
                 Style::default().fg(theme.info)
@@ -505,7 +542,14 @@ fn render_waveband(
             } else {
                 Style::default().fg(theme.text_dim)
             };
-            spans.push(Span::styled(ch.to_string(), style));
+            spans.push(Span::styled(
+                match ch {
+                    '▆' => "▆",
+                    '▃' => "▃",
+                    _ => " ",
+                },
+                style,
+            ));
         }
         lines.push(Line::from(spans));
     }
@@ -538,7 +582,7 @@ fn render_ledger_or_hotspots(
     let mut lines = Vec::new();
     match state.tab {
         TrajectoryTab::Timeline => {
-            let filtered = state.filtered_indices();
+            let filtered = &state.filtered;
             if filtered.is_empty() {
                 lines.push(Line::from(Span::styled(
                     "  没有匹配的轨迹记录",
@@ -565,7 +609,7 @@ fn render_ledger_or_hotspots(
             }
         }
         TrajectoryTab::Hotspots => {
-            let spots = state.hotspots();
+            let spots = &state.hotspots;
             if spots.is_empty() {
                 lines.push(Line::from(Span::styled(
                     "  暂无工具或模型耗时数据",
@@ -694,7 +738,7 @@ fn render_inspector(
     let Some(report) = &state.report else {
         return;
     };
-    let filtered = state.filtered_indices();
+    let filtered = &state.filtered;
     let Some(&rec_idx) = filtered.get(state.cursor) else {
         return;
     };
@@ -763,21 +807,32 @@ fn render_hint_bar(frame: &mut Frame<'_>, area: Rect, state: &TrajectorySceneSta
 }
 
 fn clip_text(s: &str, max_w: usize) -> String {
-    let single: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if display_width(&single) <= max_w {
-        return single;
-    }
     let mut out = String::new();
-    let mut w = 0usize;
-    let limit = max_w.saturating_sub(1);
-    for ch in single.chars() {
-        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if w + cw > limit {
-            out.push('…');
-            return out;
+    let mut width = 0;
+    let mut ellipsis_at = None;
+    let mut whitespace = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            whitespace = !out.is_empty();
+            continue;
         }
-        out.push(ch);
-        w += cw;
+        for ch in whitespace
+            .then_some(' ')
+            .into_iter()
+            .chain(std::iter::once(ch))
+        {
+            width += char_width(ch);
+            if width > max_w.saturating_sub(1) {
+                ellipsis_at.get_or_insert(out.len());
+            }
+            if width > max_w {
+                out.truncate(ellipsis_at.unwrap());
+                out.push('…');
+                return out;
+            }
+            out.push(ch);
+        }
+        whitespace = false;
     }
     out
 }

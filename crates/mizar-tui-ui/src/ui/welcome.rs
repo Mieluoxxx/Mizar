@@ -23,6 +23,42 @@ pub(super) struct WelcomeSection {
     pub chip_spans: Vec<WelcomeChipSpan>,
 }
 
+pub(crate) struct WelcomeCache {
+    layout: (
+        usize,
+        usize,
+        u64,
+        Option<mizar_llm_types::ReasoningEffort>,
+        crate::app::ApprovalMode,
+    ),
+    section: std::sync::Arc<WelcomeSection>,
+}
+
+pub(super) fn cached_welcome_section(
+    app: &mut AppState,
+    width: usize,
+    height: usize,
+) -> std::sync::Arc<WelcomeSection> {
+    let layout = (
+        width,
+        height,
+        app.welcome_revision,
+        app.reasoning_effort,
+        app.approval_mode,
+    );
+    if let Some(cache) = &app.welcome
+        && cache.layout == layout
+    {
+        return cache.section.clone();
+    }
+    let section = std::sync::Arc::new(build_welcome_section(app, width, height));
+    app.welcome = Some(WelcomeCache {
+        layout,
+        section: section.clone(),
+    });
+    section
+}
+
 /// 统一构建 Launchpad 欢迎页序言行与快捷芯片相对布局，供全屏对话流与 Inline 原生 scrollback 共用。
 pub(super) fn build_welcome_section(app: &AppState, width: usize, height: usize) -> WelcomeSection {
     let theme = &app.theme;

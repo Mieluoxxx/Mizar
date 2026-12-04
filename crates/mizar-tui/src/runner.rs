@@ -50,7 +50,7 @@ pub use mizar_client::settings::{
     persist_setting_change, persist_setting_change_to, toggle_spine_module,
 };
 
-use actions::{handle_action, populate_side_panel_data};
+use actions::{WorkspaceUpdate, handle_action};
 use terminal_io::{
     create_terminal, flush_inline_scrollback, handle_term_event_dirty, poll_term_event,
     process_loop_ui_msg_dirty,
@@ -405,8 +405,7 @@ pub(super) fn process_loop_ui_msg(
             && let Some(next) = app.dequeue_next()
         {
             if !next.images.is_empty() && !app.active_model_supports_images() {
-                app.input
-                    .replace_draft_from_queue_with_images(&next.text, &next.images);
+                app.input.restore_queued_draft(next.text, next.images);
                 app.reject_unsupported_images_notice();
                 return AppAction::RefreshSidePanelData;
             }
@@ -599,22 +598,10 @@ pub async fn run_tui_with_summary(
             app.overlay.open_session_picker(items);
         }
     }
-    app.user_skill_names = collect_user_skill_names(&ctx, &config.workspace).await;
-    {
-        // 不在启动阶段缓存旧 `Arc<SkillRegistry>`，确保即使启动屏蔽或运行期重挂 `skills` 也能动态感知最新列表
-        let ctx_skills = ctx.clone();
-        let ws_skills = config.workspace.clone();
-        let tx_skills = ui_tx.clone();
-        handles.push(ctx.on_signal(EVENT_SKILLS_CHANGE, move || {
-            let ctx_inner = ctx_skills.clone();
-            let ws = ws_skills.clone();
-            let tx = tx_skills.clone();
-            tokio::spawn(async move {
-                let names = collect_user_skill_names(&ctx_inner, &ws).await;
-                let _ = tx.send(UiEvent::UserSkillsUpdated(names));
-            });
-        })?);
-    }
+    let (skills_changed, mut skill_changes) = tokio::sync::watch::channel(0_u64);
+    handles.push(ctx.on_signal(EVENT_SKILLS_CHANGE, move || {
+        skills_changed.send_modify(|rev| *rev = rev.wrapping_add(1));
+    })?);
     {
         let tx_tools = ui_tx.clone();
         handles.push(ctx.on_signal(EVENT_TOOLS_CHANGE, move || {
@@ -692,8 +679,6 @@ pub async fn run_tui_with_summary(
         );
     }
 
-    populate_side_panel_data(&ctx, &mut app).await;
-
     let mut task_state = RunController::default();
     let loop_res: Result<(), Box<dyn std::error::Error>> = async {
         // 进入终端 raw mode（Fullscreen / Inline 双模支持），并注入 OSC 10/11/4 + DA1 探测到的终端自适应色板
@@ -704,6 +689,20 @@ pub async fn run_tui_with_summary(
         let mut terminal = create_terminal(app.screen_mode)?;
 
         let mut term_stream = Some(EventStream::new());
+        let mut panel_jobs = tokio::task::JoinSet::new();
+        let mut paste_jobs = actions::PasteJobs::new();
+        let mut skill_jobs = tokio::task::JoinSet::new();
+        let mut last_skills = None;
+        {
+            let (workspace, session) = (app.workspace.clone(), app.session_id.clone());
+            let rev = app.workspace_revision;
+            let open = app.features.side_panel && app.side_panel.open;
+            let ctx = ctx.clone();
+            panel_jobs.spawn(async move {
+                let data = WorkspaceUpdate::collect(&ctx, &workspace, &session, open).await;
+                (rev, workspace, session, data)
+            });
+        }
         let mut spinner_tick = tokio::time::interval(Duration::from_millis(90));
         spinner_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut reveal_tick = tokio::time::interval(Duration::from_millis(33));
@@ -733,17 +732,52 @@ pub async fn run_tui_with_summary(
         };
 
         let run_loop_res: Result<(), Box<dyn std::error::Error>> = async {
+            let mut approval_version = (app.approval_mode, app.approval_revision);
             while !app.should_quit {
-                if app.screen_mode == ScreenMode::Inline && !app.is_running_activity() {
-                    flush_inline_scrollback(&mut terminal.terminal, &mut app);
-                }
-                if needs_redraw {
+                needs_redraw |= app.advance_animations(std::time::Instant::now());
+                let more_scrollback = app.screen_mode == ScreenMode::Inline && !app.is_running_activity()
+                    && flush_inline_scrollback(&mut terminal.terminal, &mut app)?;
+                if needs_redraw && !more_scrollback {
                     terminal.draw_synced(|frame| render(frame, &mut app))?;
                     needs_redraw = false;
                 }
 
+                let skills_key = (app.skills_revision, *skill_changes.borrow_and_update());
+                if last_skills != Some(skills_key) {
+                    last_skills = Some(skills_key);
+                    skill_jobs.abort_all();
+                    let ctx = ctx.clone();
+                    let workspace = app.workspace.clone();
+                    let session = app.session_id.clone();
+                    skill_jobs.spawn(async move {
+                        let skills = collect_user_skill_names(&ctx, &workspace).await;
+                        (skills_key, workspace, session, skills)
+                    });
+                }
                 let (action, step_dirty) = tokio::select! {
-                    maybe_term = poll_term_event(term_stream.as_mut()) => {
+                    () = tokio::task::yield_now(), if more_scrollback => (AppAction::None, true),
+                    Some(Ok((rev, ws, sid, data))) = panel_jobs.join_next(), if !panel_jobs.is_empty() => {
+                        let current = rev == app.workspace_revision && ws == app.workspace && sid == app.session_id;
+                        if current { data.apply(&mut app); }
+                        (AppAction::None, current)
+                    }
+                    _ = skill_changes.changed() => (AppAction::None, false),
+                    Some(Ok((key, ws, sid, skills))) = skill_jobs.join_next(), if !skill_jobs.is_empty() => {
+                        let current = key == (app.skills_revision, *skill_changes.borrow()) && ws == app.workspace && sid == app.session_id;
+                        if current { app.user_skill_names = skills; }
+                        (AppAction::None, current)
+                    }
+                    Some(result) = paste_jobs.join_next(), if !paste_jobs.is_empty() => {
+                        if term_stream.is_none() { term_stream = Some(EventStream::new()); }
+                        match result {
+                            Ok((session, paste)) if session == app.session_generation => actions::apply_prepared_paste(&mut app, paste),
+                            Err(err) => actions::apply_prepared_paste(&mut app, Err(crate::clipboard::ClipboardError::CommandFailed(err.to_string()))),
+                            _ => {}
+                        }
+                        (AppAction::None, true)
+                    }
+                    // Queue subsequent keystrokes behind the paste to preserve its insertion point.
+                    maybe_term = poll_term_event(term_stream.as_mut()), if paste_jobs.is_empty() => {
                         match maybe_term {
                             Some(Ok(ev)) => {
                                 let (mut next_action, mut dirty) = handle_term_event_dirty(&mut app, ev);
@@ -862,6 +896,7 @@ pub async fn run_tui_with_summary(
                     &mut active_session,
                     &mut terminal,
                     &mut term_stream,
+                    &mut paste_jobs,
                     &active_sid,
                     &loop_tx,
                     &mut task_state,
@@ -879,13 +914,11 @@ pub async fn run_tui_with_summary(
                     needs_redraw = true;
                 }
 
-                if let Ok(mut guard) = approval_snap.write() {
-                    if guard.mode != app.approval_mode {
-                        guard.mode = app.approval_mode;
-                    }
-                    if guard.always_allowed != app.always_allowed_tools {
-                        guard.always_allowed = app.always_allowed_tools.clone();
-                    }
+                let version = (app.approval_mode, app.approval_revision);
+                if version != approval_version && let Ok(mut guard) = approval_snap.write() {
+                    guard.mode = app.approval_mode;
+                    if version.1 != approval_version.1 { guard.always_allowed.clone_from(&app.always_allowed_tools); }
+                    approval_version = version;
                 }
             }
             Ok(())

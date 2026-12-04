@@ -68,7 +68,8 @@ impl SidePanelTab {
 struct CachedSidePanelLines {
     tab: SidePanelTab,
     inner_w: usize,
-    data: SidePanelData,
+    window: Option<(usize, usize)>,
+    revision: u64,
     theme: Theme,
     lines: Vec<Line<'static>>,
 }
@@ -83,6 +84,7 @@ pub struct SidePanelState {
     pub hovered_divider: bool,
     pub divider_col: Option<u16>,
     pub tab_hit_boxes: Vec<(SidePanelTab, Rect)>,
+    revisions: [u64; 4],
     cached_lines: Option<CachedSidePanelLines>,
 }
 
@@ -97,12 +99,23 @@ impl Default for SidePanelState {
             hovered_divider: false,
             divider_col: None,
             tab_hit_boxes: Vec::new(),
+            revisions: [0; 4],
             cached_lines: None,
         }
     }
 }
 
 impl SidePanelState {
+    pub fn changed(&mut self) {
+        for rev in &mut self.revisions {
+            *rev = rev.wrapping_add(1);
+        }
+    }
+    pub fn tab_changed(&mut self, tab: SidePanelTab) {
+        let rev = &mut self.revisions[tab as usize];
+        *rev = rev.wrapping_add(1);
+    }
+
     /// 计算双栏几何；窄屏时自动隐藏分栏。返回 `(chat_w, divider_x, panel_w)`。
     pub fn split_columns(&self, total_width: u16) -> Option<(u16, u16, u16)> {
         if !self.open || total_width < SIDE_PANEL_MIN_TOTAL_WIDTH {
@@ -251,39 +264,67 @@ pub fn render_side_panel(
     let body_area = Rect::new(area.x + 1, body_y, area.width.saturating_sub(2), body_h);
     let inner_w = body_area.width as usize;
 
+    let count = match state.tab {
+        SidePanelTab::Files => Some(
+            3 + data.files.len().max(1)
+                + data.git_changes.len().max(1)
+                + usize::from(!data.git_diff_stat.trim().is_empty()),
+        ),
+        SidePanelTab::Tools => Some(3 + data.mcps.len().max(1) + data.tools.len()),
+        _ => None,
+    };
+    let window = count.map(|count| {
+        state.scroll = state.scroll.min(count.saturating_sub(usize::from(body_h)));
+        (state.scroll, count.min(state.scroll + usize::from(body_h)))
+    });
+    let revision = state.revisions[state.tab as usize];
     let cache_hit = state.cached_lines.as_ref().is_some_and(|c| {
-        c.tab == state.tab && c.inner_w == inner_w && &c.data == data && &c.theme == theme
+        c.tab == state.tab
+            && c.inner_w == inner_w
+            && c.revision == revision
+            && c.window == window
+            && &c.theme == theme
     });
     if !cache_hit {
         let lines = match state.tab {
             SidePanelTab::Context => {
                 build_context_lines(&data.context, &data.instructions, inner_w, theme)
             }
-            SidePanelTab::Files => build_files_lines(
-                &data.files,
-                &data.git_changes,
-                &data.git_diff_stat,
-                inner_w,
-                theme,
-            ),
-            SidePanelTab::Tools => build_tools_lines(&data.tools, &data.mcps, inner_w, theme),
+            SidePanelTab::Files | SidePanelTab::Tools => {
+                let (start, end) = window.unwrap();
+                (start..end)
+                    .map(|row| {
+                        if state.tab == SidePanelTab::Files {
+                            file_row(data, row, theme)
+                        } else {
+                            tool_row(data, row, theme)
+                        }
+                    })
+                    .collect()
+            }
             SidePanelTab::Stats => build_stats_lines(&data.context, &data.findings, inner_w, theme),
         };
         state.cached_lines = Some(CachedSidePanelLines {
             tab: state.tab,
             inner_w,
-            data: data.clone(),
+            revision,
+            window,
             theme: theme.clone(),
             lines,
         });
     }
 
     let lines = &state.cached_lines.as_ref().unwrap().lines;
-    let max_scroll = lines.len().saturating_sub(body_h as usize);
-    state.scroll = state.scroll.min(max_scroll);
-    let visible_end = (state.scroll + body_h as usize).min(lines.len());
+    let visible = if window.is_some() {
+        lines.as_slice()
+    } else {
+        state.scroll = state
+            .scroll
+            .min(lines.len().saturating_sub(usize::from(body_h)));
+        &lines[state.scroll..(state.scroll + usize::from(body_h)).min(lines.len())]
+    };
     let buf = frame.buffer_mut();
-    for (row_off, line) in lines[state.scroll..visible_end].iter().enumerate() {
+    for (row_off, line) in visible.iter().enumerate() {
         let y = body_area.y + row_off as u16;
         buf.set_line(body_area.x, y, line, body_area.width);
         sel_geom.push_row(
@@ -509,122 +550,102 @@ pub fn unicode_sparkline(values: &[f64], max_bars: usize) -> String {
         .collect()
 }
 
-fn build_files_lines(
-    files: &[FileTouchRow],
-    git_changes: &[FileTouchRow],
-    git_diff_stat: &str,
-    _width: usize,
-    theme: &Theme,
-) -> Vec<Line<'static>> {
-    let mut out = vec![Line::from(Span::styled(
-        format!("会话访问/变更文件 ({})", files.len()),
+fn panel_heading(label: &str, count: usize, theme: &Theme) -> Line<'static> {
+    Line::from(Span::styled(
+        format!("{label} ({count})"),
         Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-    ))];
-    if files.is_empty() {
-        out.push(Line::from(Span::styled(
-            "  暂无文件读取或编辑记录",
-            Style::default().fg(theme.text_dim),
-        )));
-    } else {
-        for f in files {
-            let col = match f.op.as_str() {
-                "edit" | "write" => theme.warning,
-                "read" => theme.info,
-                _ => theme.text_muted,
-            };
-            out.push(Line::from(vec![
-                Span::styled(format!("  [{:<5}] ", f.op), Style::default().fg(col)),
-                Span::styled(f.path.clone(), Style::default().fg(theme.text)),
-            ]));
-        }
-    }
-
-    out.push(Line::default());
-    out.push(Line::from(Span::styled(
-        format!("工作区 Git 状态 ({})", git_changes.len()),
-        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-    )));
-    if !git_diff_stat.trim().is_empty() {
-        out.push(Line::from(Span::styled(
-            format!("  {}", git_diff_stat.trim()),
-            Style::default().fg(theme.text_muted),
-        )));
-    }
-    if git_changes.is_empty() {
-        out.push(Line::from(Span::styled(
-            "  工作区干净 / 非 Git 仓库",
-            Style::default().fg(theme.text_dim),
-        )));
-    } else {
-        for g in git_changes {
-            let col = match g.op.as_str() {
-                "M" | "AM" | "MM" => theme.warning,
-                "A" | "??" => theme.success,
-                "D" => theme.error,
-                _ => theme.info,
-            };
-            out.push(Line::from(vec![
-                Span::styled(format!("  {:<3} ", g.op), Style::default().fg(col)),
-                Span::styled(g.path.clone(), Style::default().fg(theme.text)),
-            ]));
-        }
-    }
-    out
+    ))
 }
 
-fn build_tools_lines(
-    tools: &[ToolSummaryRow],
-    mcps: &[McpSummaryRow],
-    _width: usize,
-    theme: &Theme,
-) -> Vec<Line<'static>> {
-    let mut out = vec![Line::from(Span::styled(
-        format!("MCP 服务 ({})", mcps.len()),
-        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-    ))];
-    if mcps.is_empty() {
-        out.push(Line::from(Span::styled(
-            "  未配置 MCP Server",
-            Style::default().fg(theme.text_dim),
-        )));
-    } else {
-        for m in mcps {
-            out.push(Line::from(vec![
-                Span::styled(
-                    if m.ok { "● " } else { "○ " },
-                    Style::default().fg(if m.ok { theme.success } else { theme.error }),
-                ),
-                Span::styled(
-                    format!("{}: {}", m.name, m.status),
-                    Style::default().fg(theme.text),
-                ),
-            ]));
+fn file_row(data: &SidePanelData, row: usize, theme: &Theme) -> Line<'static> {
+    let git_heading = 2 + data.files.len().max(1);
+    let dim = Style::default().fg(theme.text_dim);
+    if row == 0 {
+        return panel_heading("会话访问/变更文件", data.files.len(), theme);
+    }
+    if row == git_heading - 1 {
+        return Line::default();
+    }
+    if row < git_heading {
+        let Some(f) = data.files.get(row - 1) else {
+            return Line::styled("  暂无文件读取或编辑记录", dim);
+        };
+        let color = match f.op.as_str() {
+            "edit" | "write" => theme.warning,
+            "read" => theme.info,
+            _ => theme.text_muted,
+        };
+        return Line::from(vec![
+            Span::styled(format!("  [{:<5}] ", f.op), Style::default().fg(color)),
+            Span::styled(f.path.clone(), Style::default().fg(theme.text)),
+        ]);
+    }
+    if row == git_heading {
+        return panel_heading("工作区 Git 状态", data.git_changes.len(), theme);
+    }
+    let stat = data.git_diff_stat.trim();
+    let mut i = row - git_heading - 1;
+    if !stat.is_empty() {
+        if i == 0 {
+            return Line::styled(format!("  {stat}"), Style::default().fg(theme.text_muted));
         }
+        i -= 1;
     }
+    let Some(g) = data.git_changes.get(i) else {
+        return Line::styled("  工作区干净 / 非 Git 仓库", dim);
+    };
+    let color = match g.op.as_str() {
+        "M" | "AM" | "MM" => theme.warning,
+        "A" | "??" => theme.success,
+        "D" => theme.error,
+        _ => theme.info,
+    };
+    Line::from(vec![
+        Span::styled(format!("  {:<3} ", g.op), Style::default().fg(color)),
+        Span::styled(g.path.clone(), Style::default().fg(theme.text)),
+    ])
+}
 
-    out.push(Line::default());
-    out.push(Line::from(Span::styled(
-        format!("已注册工具 ({})", tools.len()),
-        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-    )));
-    for t in tools {
-        out.push(Line::from(vec![
-            Span::styled(
-                if t.declared { "● " } else { "○ " },
-                Style::default().fg(if t.declared {
-                    theme.success
-                } else {
-                    theme.text_dim
-                }),
-            ),
-            Span::styled(t.name.clone(), Style::default().fg(theme.text)),
-            Span::styled(
-                format!(" [{}]", t.exposure),
-                Style::default().fg(theme.text_dim),
-            ),
-        ]));
+fn tool_row(data: &SidePanelData, row: usize, theme: &Theme) -> Line<'static> {
+    let tool_heading = 2 + data.mcps.len().max(1);
+    let text = Style::default().fg(theme.text);
+    if row == 0 {
+        return panel_heading("MCP 服务", data.mcps.len(), theme);
     }
-    out
+    if row == tool_heading - 1 {
+        return Line::default();
+    }
+    if row == tool_heading {
+        return panel_heading("已注册工具", data.tools.len(), theme);
+    }
+    if row < tool_heading {
+        let Some(m) = data.mcps.get(row - 1) else {
+            return Line::styled("  未配置 MCP Server", Style::default().fg(theme.text_dim));
+        };
+        return Line::from(vec![
+            Span::styled(
+                if m.ok { "● " } else { "○ " },
+                Style::default().fg(if m.ok { theme.success } else { theme.error }),
+            ),
+            Span::styled(format!("{}: {}", m.name, m.status), text),
+        ]);
+    }
+    let t = &data.tools[row - tool_heading - 1];
+    Line::from(vec![
+        Span::styled(
+            if t.declared { "● " } else { "○ " },
+            Style::default().fg(if t.declared {
+                theme.success
+            } else {
+                theme.text_dim
+            }),
+        ),
+        Span::styled(t.name.clone(), text),
+        Span::styled(
+            format!(" [{}]", t.exposure),
+            Style::default().fg(theme.text_dim),
+        ),
+    ])
 }
 
 fn build_stats_lines(

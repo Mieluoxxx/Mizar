@@ -9,30 +9,12 @@ use crate::app::{
     is_read_only_compact_tool, truncate_display,
 };
 use crate::editor::{char_width, display_width};
-use crate::markdown::{RenderedLine, render_diff_rich, wrap_styled_spans_rich};
+use crate::markdown::{RenderedLine, render_diff_preview, wrap_styled_spans_rich};
 use crate::theme::Theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ToolGroupCtx {
     pub is_group_end: bool,
-}
-
-pub(super) fn tool_extra_len(extra: Option<&ToolExtraMeta>) -> usize {
-    extra.map_or(0, |e| {
-        e.full_content.len()
-            + e.diff_raw.as_ref().map_or(0, String::len)
-            + e.full_args.len()
-            + e.inline_meta.as_ref().map_or(0, String::len)
-    })
-}
-
-pub(super) fn tool_base_status_code(status: ToolState) -> u8 {
-    match status {
-        ToolState::Drafting => 0,
-        ToolState::Running => 1,
-        ToolState::Done => 2,
-        ToolState::Error | ToolState::Blocked => 3,
-    }
 }
 
 pub(super) fn compute_tool_group_ctx(items: &[ChatItem], idx: usize) -> ToolGroupCtx {
@@ -365,6 +347,47 @@ fn push_wrapped_detail_line(
     ));
 }
 
+fn preview_tool_args(
+    name: &str,
+    summary: &str,
+    extra: Option<&ToolExtraMeta>,
+    limit: usize,
+) -> (String, Vec<String>, usize) {
+    if matches!(name, "write" | "codemode")
+        && let Some(raw) = extra
+        && let Ok(serde_json::Value::Object(map)) = serde_json::from_str(&raw.full_args)
+    {
+        let (field, shown): (_, &[&str]) = if name == "write" {
+            ("content", &["path", "content"])
+        } else {
+            ("code", &["code"])
+        };
+        let body = map.get(field).and_then(serde_json::Value::as_str);
+        let headline = if name == "write" {
+            map.get("path")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        } else {
+            body.map(|c| format!("{} lines", c.lines().count().max(1)))
+        };
+        if let Some(headline) = headline {
+            let body = body.unwrap_or_default();
+            let others = map.iter().filter(|(key, _)| !shown.contains(&key.as_str()));
+            let total = body.lines().count() + others.clone().count();
+            let lines = body
+                .lines()
+                .map(str::to_owned)
+                .chain(others.map(|(k, v)| format!("{k}={v}")))
+                .take(limit)
+                .collect();
+            return (headline, lines, total);
+        }
+    }
+    let (head, lines) = format_expanded_tool_args(name, summary, extra);
+    let total = lines.len();
+    (head, lines, total)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_tool_lines(
     name: &str,
@@ -396,7 +419,9 @@ pub(super) fn build_tool_lines(
     }
 
     let body_w = width.saturating_sub(4).max(4);
-    let (expanded_args, extra_arg_lines) = format_expanded_tool_args(name, args_summary, extra);
+    let arg_limit = if name == "write" { 8 } else { 12 };
+    let (expanded_args, extra_arg_lines, total) =
+        preview_tool_args(name, args_summary, extra, arg_limit);
     out.extend(build_expanded_tool_header(&ToolHeaderSpec {
         args: &expanded_args,
         ..header
@@ -411,8 +436,6 @@ pub(super) fn build_tool_lines(
 
     // `write` 在已有彩色 diff 时不再重复展开整段文件内容
     if !extra_arg_lines.is_empty() && !(name == "write" && diff_opt.is_some()) {
-        let arg_limit = if name == "write" { 8 } else { 12 };
-        let total = extra_arg_lines.len();
         for raw in extra_arg_lines.into_iter().take(arg_limit) {
             push_wrapped_detail_line(
                 &mut detail_lines,
@@ -434,9 +457,9 @@ pub(super) fn build_tool_lines(
     let mut body = tool_body(output_preview, extra);
     if let Some(diff) = diff_opt {
         const MAX_DIFF_LINES: usize = 24;
-        let diff_lines = render_diff_rich(diff, body_w, theme);
-        let total_diff = diff_lines.len();
-        detail_lines.extend(diff_lines.into_iter().take(MAX_DIFF_LINES));
+        let preview = render_diff_preview(diff, body_w, theme, MAX_DIFF_LINES);
+        let total_diff = preview.total_visual_rows;
+        detail_lines.extend(preview.lines);
         if total_diff > MAX_DIFF_LINES {
             push_wrapped_detail_line(
                 &mut detail_lines,
@@ -462,8 +485,7 @@ pub(super) fn build_tool_lines(
             theme.text_muted
         };
         let style = Style::default().fg(color);
-        let lines: Vec<&str> = body.lines().collect();
-        let total = lines.len();
+        let total = body.lines().count();
         match kind {
             ToolExpandKind::Command => {
                 let limit = if is_err { 16 } else { 8 };
@@ -475,15 +497,15 @@ pub(super) fn build_tool_lines(
                         body_w,
                     );
                 }
-                let start = total.saturating_sub(limit);
-                for raw in &lines[start..] {
-                    push_wrapped_detail_line(&mut detail_lines, (*raw).to_string(), style, body_w);
+                let tail: Vec<_> = body.lines().rev().take(limit).collect();
+                for raw in tail.into_iter().rev() {
+                    push_wrapped_detail_line(&mut detail_lines, raw.to_string(), style, body_w);
                 }
             }
             ToolExpandKind::ReadOnly => {
                 let limit = if is_err { 16 } else { 6 };
-                for raw in lines.iter().take(limit) {
-                    push_wrapped_detail_line(&mut detail_lines, (*raw).to_string(), style, body_w);
+                for raw in body.lines().take(limit) {
+                    push_wrapped_detail_line(&mut detail_lines, raw.to_string(), style, body_w);
                 }
                 if total > limit {
                     push_wrapped_detail_line(
@@ -496,8 +518,8 @@ pub(super) fn build_tool_lines(
             }
             ToolExpandKind::FileChange | ToolExpandKind::Other => {
                 let limit = if is_err { 16 } else { 10 };
-                for raw in lines.iter().take(limit) {
-                    push_wrapped_detail_line(&mut detail_lines, (*raw).to_string(), style, body_w);
+                for raw in body.lines().take(limit) {
+                    push_wrapped_detail_line(&mut detail_lines, raw.to_string(), style, body_w);
                 }
                 if total > limit {
                     push_wrapped_detail_line(
