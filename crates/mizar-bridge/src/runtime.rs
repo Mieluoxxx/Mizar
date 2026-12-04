@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cordis::{Context, CordisError, Fiber, Service};
+use cordis::{Context, CordisError, Service};
 use mizar_agent_loop::{AgentLoop, AgentLoopConfig};
 use mizar_agent_spine::{
     CliLlmOverride, EnvLlmOverride, load_mizar_config, load_mizar_config_isolated,
@@ -260,22 +260,25 @@ async fn wait_for_core_services(ctx: &Context) -> Result<(), String> {
 
     let mut seen = std::collections::HashSet::new();
     loop {
-        let fibers: Vec<Fiber> = ctx
+        let mut waited = false;
+        for fiber in ctx
             .registry()
             .values()
             .into_iter()
             .flat_map(|rt| rt.fibers())
-            .collect();
-        let mut grew = false;
-        for f in fibers {
-            if let Some(uid) = f.uid()
-                && seen.insert(uid)
+        {
+            let new = fiber.uid().is_some_and(|uid| seen.insert(uid));
+            if new
+                || matches!(
+                    fiber.state(),
+                    cordis::FiberState::Loading | cordis::FiberState::Unloading
+                )
             {
-                grew = true;
+                let _ = fiber.wait_settled().await;
+                waited = true;
             }
-            let _ = f.wait_settled().await;
         }
-        if !grew {
+        if !waited {
             break;
         }
     }

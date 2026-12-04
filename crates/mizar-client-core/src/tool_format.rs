@@ -25,9 +25,13 @@ pub fn format_tokens(count: u64) -> String {
 }
 
 pub fn truncate_display(s: &str, max_cols: usize) -> String {
+    truncate_display_chars(s.chars(), max_cols)
+}
+
+pub fn truncate_display_chars(chars: impl Iterator<Item = char>, max_cols: usize) -> String {
     let mut out = String::new();
     let mut width = 0usize;
-    for ch in s.chars() {
+    for ch in chars {
         let ch = if ch == '\n' || ch == '\r' { ' ' } else { ch };
         let w = UnicodeWidthChar::width(ch).unwrap_or(0);
         if width + w > max_cols.saturating_sub(1) {
@@ -211,28 +215,31 @@ fn plural_unit(count: usize, singular: &str, plural: &str) -> String {
 }
 
 pub fn clean_bash_output_lines(content: &str, keep_error_footer: bool) -> Vec<&str> {
-    content
-        .lines()
-        .map(str::trim_end)
-        .filter(|line| {
-            let t = line.trim();
-            if t.is_empty()
-                || t == "(no output)"
-                || t.starts_with("[Showing lines ")
-                || t.starts_with("[Showing last ")
-            {
-                return false;
-            }
-            if !keep_error_footer
-                && (t == "Command aborted"
-                    || t.starts_with("Command timed out after ")
-                    || t.starts_with("Command exited with code "))
-            {
-                return false;
-            }
-            true
-        })
-        .collect()
+    bash_output_lines(content, keep_error_footer).collect()
+}
+
+fn bash_output_lines(
+    content: &str,
+    keep_error_footer: bool,
+) -> impl DoubleEndedIterator<Item = &str> {
+    content.lines().map(str::trim_end).filter(move |line| {
+        let t = line.trim();
+        if t.is_empty()
+            || t == "(no output)"
+            || t.starts_with("[Showing lines ")
+            || t.starts_with("[Showing last ")
+        {
+            return false;
+        }
+        if !keep_error_footer
+            && (t == "Command aborted"
+                || t.starts_with("Command timed out after ")
+                || t.starts_with("Command exited with code "))
+        {
+            return false;
+        }
+        true
+    })
 }
 
 fn value_inline(val: &Value) -> String {
@@ -379,18 +386,25 @@ pub fn summarize_tool_args(raw: &str) -> String {
     truncate_display(&cleaned, MAX_ARGS_SUMMARY_COLS)
 }
 
-pub fn summarize_live_preview(preview: &str) -> String {
-    let lines: Vec<&str> = preview
+fn preview_tail<'a>(lines: impl DoubleEndedIterator<Item = &'a str>, limit: usize) -> String {
+    let mut tail: Vec<_> = lines
+        .rev()
+        .take(limit)
+        .map(|line| truncate_display(line, MAX_PREVIEW_LINE_COLS))
+        .collect();
+    tail.reverse();
+    tail.join("\n")
+}
+
+fn nonempty_lines(content: &str) -> impl DoubleEndedIterator<Item = &str> {
+    content
         .lines()
         .map(str::trim_end)
-        .filter(|l| !l.trim().is_empty())
-        .collect();
-    let start = lines.len().saturating_sub(2);
-    lines[start..]
-        .iter()
-        .map(|l| truncate_display(l, MAX_PREVIEW_LINE_COLS))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .filter(|line| !line.is_empty())
+}
+
+pub fn summarize_live_preview(preview: &str) -> String {
+    preview_tail(nonempty_lines(preview), 2)
 }
 
 pub fn extract_inline_meta(
@@ -524,9 +538,9 @@ pub fn extract_inline_meta(
             .and_then(Value::as_u64)
             .map(|n| plural_unit(n as usize, "line", "lines")),
         "bash" => {
-            let lines = clean_bash_output_lines(content, false);
-            if lines.len() > 2 {
-                Some(plural_unit(lines.len(), "line", "lines"))
+            let count = bash_output_lines(content, false).count();
+            if count > 2 {
+                Some(plural_unit(count, "line", "lines"))
             } else {
                 None
             }
@@ -556,22 +570,12 @@ pub fn summarize_tool_result(
 ) -> String {
     if is_error {
         if name == "bash" {
-            let lines = clean_bash_output_lines(content, true);
-            let chosen = if lines.is_empty() {
-                content
-                    .lines()
-                    .map(str::trim_end)
-                    .filter(|l| !l.trim().is_empty())
-                    .collect::<Vec<_>>()
+            let tail = preview_tail(bash_output_lines(content, true), 4);
+            return if tail.is_empty() {
+                preview_tail(nonempty_lines(content), 4)
             } else {
-                lines
+                tail
             };
-            let start = chosen.len().saturating_sub(4);
-            return chosen[start..]
-                .iter()
-                .map(|l| truncate_display(l, MAX_PREVIEW_LINE_COLS))
-                .collect::<Vec<_>>()
-                .join("\n");
         }
         return content
             .lines()
@@ -602,15 +606,7 @@ pub fn summarize_tool_result(
             }
             String::new()
         }
-        "bash" => {
-            let lines = clean_bash_output_lines(content, false);
-            let start = lines.len().saturating_sub(2);
-            lines[start..]
-                .iter()
-                .map(|l| truncate_display(l, MAX_PREVIEW_LINE_COLS))
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
+        "bash" => preview_tail(bash_output_lines(content, false), 2),
         "codemode" => {
             let mut out = Vec::new();
             if let Some(calls) = details
