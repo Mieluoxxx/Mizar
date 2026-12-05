@@ -17,7 +17,9 @@ use crate::app::{
 };
 use crate::emphasis::EmphasisConfig;
 use crate::markdown::{
-    RenderedLine, parse_inline_rich, render_markdown_rich, wrap_styled_spans_rich,
+    RenderedLine, extend_rendered_lines_reindexed, extend_rendered_lines_with_base,
+    render_inline_line_rich, render_markdown_rich, wrap_spans_with_bare_links,
+    wrap_styled_spans_rich,
 };
 use crate::reveal::RevealSlot;
 use crate::selection::SelectionPane;
@@ -28,7 +30,7 @@ use crate::timeline_rail::{
     compute_rail_geometry, render_timeline_rail,
 };
 
-/// 将单条已稳定完成的对话项渲染为可推送至 Inline 原生 scrollback 的行序列。
+/// 将单条已稳定完成的对话项渲染为可推送至 Inline 原生 scrollback 的渲染行序列（含超链接元数据）。
 pub fn build_item_lines_for_scrollback(
     item: &ChatItem,
     extra: Option<&ToolExtraMeta>,
@@ -37,9 +39,9 @@ pub fn build_item_lines_for_scrollback(
     emphasis: &EmphasisConfig,
     show_thinking: bool,
     verbose_expanded: bool,
-) -> Vec<Line<'static>> {
+) -> Vec<RenderedLine> {
     let w = width.max(12);
-    let rendered = match item {
+    match item {
         ChatItem::User { text } => build_user_lines(text, w, theme),
         ChatItem::Assistant { reasoning, text } => build_assistant_lines(
             reasoning,
@@ -72,11 +74,10 @@ pub fn build_item_lines_for_scrollback(
             theme,
         ),
         ChatItem::Notice { level, text } => build_notice_lines(*level, text, w, theme, emphasis),
-    };
-    rendered.into_iter().map(|rl| rl.line).collect()
+    }
 }
 
-/// 在完整条目切片上下文中将第 `idx` 条渲染为 Inline scrollback 行序列，保持连续工具卡片分组去空行一致。
+/// 在完整条目切片上下文中将第 `idx` 条渲染为 Inline scrollback 行序列，保持连续工具卡片分组去空行与超链接元数据一致。
 #[allow(clippy::too_many_arguments)]
 pub fn build_item_lines_for_scrollback_at(
     items: &[ChatItem],
@@ -87,12 +88,12 @@ pub fn build_item_lines_for_scrollback_at(
     emphasis: &EmphasisConfig,
     show_thinking: bool,
     verbose_expanded: bool,
-) -> Vec<Line<'static>> {
+) -> Vec<RenderedLine> {
     let Some(item) = items.get(idx) else {
         return Vec::new();
     };
     let w = width.max(12);
-    let rendered = match item {
+    match item {
         ChatItem::User { text } => build_user_lines(text, w, theme),
         ChatItem::Assistant { reasoning, text } => build_assistant_lines(
             reasoning,
@@ -129,8 +130,7 @@ pub fn build_item_lines_for_scrollback_at(
             )
         }
         ChatItem::Notice { level, text } => build_notice_lines(*level, text, w, theme, emphasis),
-    };
-    rendered.into_iter().map(|rl| rl.line).collect()
+    }
 }
 
 fn prepare_item(
@@ -427,6 +427,8 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
                 .and_then(|w| w.lines.get(line_idx))
                 .unwrap_or(&empty_rl);
             let (end, _) = buf.set_line(content_area.x, y, &rl.line, content_area.width);
+            app.link_map
+                .push_line_links(y, content_area.x, content_area.width, 0, &rl.links);
             let col_end = end.max(content_area.x + 1);
             app.selection_geom.push_row(
                 SelectionPane::Chat,
@@ -447,6 +449,10 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
         if item_start >= vis_line_end || row_off >= view_h {
             break;
         }
+        let base_scope = idx
+            .saturating_mul(2)
+            .saturating_add(1)
+            .min(u32::MAX as usize - 1) as u32;
         let rows = prepare_item(app, idx, width_usize, true);
         let stream = app.item_cache.stream.as_ref();
         let count = rows
@@ -455,11 +461,23 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
         let local_start = vis_line_start.saturating_sub(item_start);
         let local_end = count.min(vis_line_end - item_start);
         for i in local_start..local_end {
-            let rl = rows
+            let (rl, is_reasoning_part) = rows
                 .as_ref()
-                .map_or_else(|| stream.unwrap().row(i), |r| &r[i]);
+                .map_or_else(|| stream.unwrap().row_with_part(i), |r| (&r[i], false));
+            let scope_id = if is_reasoning_part {
+                base_scope
+            } else {
+                base_scope.saturating_add(1)
+            };
             let y = content_area.y + row_off as u16;
             let (end, _) = buf.set_line(content_area.x, y, &rl.line, content_area.width);
+            app.link_map.push_line_links(
+                y,
+                content_area.x,
+                content_area.width,
+                scope_id,
+                &rl.links,
+            );
             app.selection_geom.push_row(
                 SelectionPane::Chat,
                 y,
@@ -534,6 +552,7 @@ fn build_user_lines(text: &str, width: usize, theme: &Theme) -> Vec<RenderedLine
         text.split('\n').collect()
     };
 
+    let mut max_link_group = 0u32;
     for (i, line) in raw_lines.iter().enumerate() {
         let pf = if i == 0 {
             Some(prefix_first.clone())
@@ -541,8 +560,9 @@ fn build_user_lines(text: &str, width: usize, theme: &Theme) -> Vec<RenderedLine
             Some(prefix_cont.clone())
         };
         let spans = render_inline_pills(line, user_style, image_pill_style, false);
-        let wrapped = wrap_styled_spans_rich(spans, pf, Some(prefix_cont.clone()), width);
-        out.extend(wrapped);
+        let wrapped =
+            wrap_spans_with_bare_links(spans, pf, Some(prefix_cont.clone()), width, theme);
+        extend_rendered_lines_with_base(&mut out, wrapped, &mut max_link_group);
     }
     out.push(RenderedLine::hard(Line::raw("")));
     out
@@ -576,6 +596,7 @@ fn build_assistant_lines(
                     out.push(RenderedLine {
                         line: Line::from(spans),
                         soft_wrapped: rl.soft_wrapped,
+                        links: rl.links.iter().map(|l| l.shifted(2)).collect(),
                     });
                     emitted_reasoning = true;
                 }
@@ -591,7 +612,10 @@ fn build_assistant_lines(
         if emitted_reasoning {
             out.push(RenderedLine::hard(Line::raw("")));
         }
-        out.extend(render_markdown_rich(vis_text, width, theme, emphasis));
+        extend_rendered_lines_reindexed(
+            &mut out,
+            render_markdown_rich(vis_text, width, theme, emphasis),
+        );
     } else if full_reasoning.is_empty() {
         out.push(waiting_line(theme));
     }
@@ -640,19 +664,24 @@ fn build_notice_lines(
     );
     let cont_span = Span::raw("  ");
     let raw_lines: Vec<&str> = text.split('\n').collect();
+    let mut max_link_group = 0u32;
     for (idx, line) in raw_lines.iter().enumerate() {
-        let spans = parse_inline_rich(line, Style::default().fg(color), theme, emphasis, false);
         let pf = if idx == 0 {
             Some(prefix_span.clone())
         } else {
             Some(cont_span.clone())
         };
-        out.extend(wrap_styled_spans_rich(
-            spans,
+        let rendered = render_inline_line_rich(
+            line,
+            Style::default().fg(color),
             pf,
             Some(cont_span.clone()),
             width,
-        ));
+            theme,
+            emphasis,
+            false,
+        );
+        extend_rendered_lines_with_base(&mut out, rendered, &mut max_link_group);
     }
     out.push(RenderedLine::hard(Line::raw("")));
     out

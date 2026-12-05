@@ -34,8 +34,12 @@ use mizar_session_title::SessionTitleContextExt;
 use mizar_skills::{SkillLookupOptions, SkillRegistry};
 use mizar_tools::{ToolExposure, ToolRuntime};
 use mizar_trajectory::TrajectoryRuntime;
-use mizar_tui_ui::app::{AppAction, AppState, NoticeLevel, SessionSelection, UiEvent};
+use mizar_tui_ui::app::{
+    AppAction, AppState, NoticeLevel, SessionSelection, UiEvent, truncate_display,
+};
+use mizar_tui_ui::hyperlink::{parse_local_file_path, sanitize_link_url};
 use mizar_tui_ui::overlay::{ApprovalDecision, SkillPickerItem};
+use mizar_tui_ui::selection::copy_to_clipboard;
 use mizar_tui_ui::terminal::{
     ScreenMode, apply_terminal_modes, resume_after_external_editor, set_mouse_capture_enabled,
     suspend_for_external_editor,
@@ -425,6 +429,7 @@ pub(super) async fn apply_host_setting_change(
     ctx: &Context,
     app: &mut AppState,
     terminal: &mut BufferedTerminal,
+    term_stream: &mut Option<EventStream>,
     key: &str,
     value: &str,
 ) {
@@ -443,7 +448,12 @@ pub(super) async fn apply_host_setting_change(
                 app.selection.clear();
                 app.item_cache.clear();
                 let _ = apply_terminal_modes(next_mode, app.mouse_capture_enabled);
-                if let Ok(rebuilt) = create_terminal(next_mode) {
+                let had_stream = next_mode == ScreenMode::Inline && term_stream.take().is_some();
+                let rebuilt = create_terminal(next_mode);
+                if had_stream {
+                    *term_stream = Some(EventStream::new());
+                }
+                if let Ok(rebuilt) = rebuilt {
                     *terminal = rebuilt;
                     if next_mode == ScreenMode::Fullscreen {
                         app.scroll_to_bottom();
@@ -1123,7 +1133,7 @@ pub(super) async fn handle_action(
                 .await;
                 return;
             }
-            apply_host_setting_change(ctx, app, terminal, &key, &value).await;
+            apply_host_setting_change(ctx, app, terminal, term_stream, &key, &value).await;
             if let Err(err) = persist_setting_change(&key, &value) {
                 app.push_notice(
                     NoticeLevel::Warn,
@@ -1199,6 +1209,7 @@ pub(super) async fn handle_action(
             let bin = parts.next().unwrap_or("vi").to_string();
             let extra_args: Vec<String> = parts.map(ToString::to_string).collect();
 
+            let had_stream = term_stream.take().is_some();
             let _ = suspend_for_external_editor();
             let status = std::process::Command::new(&bin)
                 .args(&extra_args)
@@ -1207,6 +1218,9 @@ pub(super) async fn handle_action(
             let _ = resume_after_external_editor(app.screen_mode, app.mouse_capture_enabled);
             if let Ok(rebuilt) = create_terminal(app.screen_mode) {
                 *terminal = rebuilt;
+            }
+            if had_stream {
+                *term_stream = Some(EventStream::new());
             }
 
             match status {
@@ -1235,6 +1249,9 @@ pub(super) async fn handle_action(
             }
             let _ = std::fs::remove_file(&tmp_path);
         }
+        AppAction::OpenUrl(raw_url) => {
+            open_external_link(app, &raw_url);
+        }
         AppAction::SwitchScreenMode(next_mode) => {
             if next_mode == app.screen_mode {
                 return;
@@ -1244,7 +1261,12 @@ pub(super) async fn handle_action(
             app.selection.clear();
             app.item_cache.clear();
             let _ = apply_terminal_modes(next_mode, app.mouse_capture_enabled);
-            match create_terminal(next_mode) {
+            let had_stream = next_mode == ScreenMode::Inline && term_stream.take().is_some();
+            let rebuilt = create_terminal(next_mode);
+            if had_stream {
+                *term_stream = Some(EventStream::new());
+            }
+            match rebuilt {
                 Ok(rebuilt) => {
                     *terminal = rebuilt;
                     if next_mode == ScreenMode::Fullscreen {
@@ -1268,4 +1290,78 @@ pub(super) async fn handle_action(
             }
         }
     }
+}
+
+fn open_external_link(app: &mut AppState, raw_url: &str) {
+    let Some(clean_url) = sanitize_link_url(raw_url) else {
+        app.set_flash("⚠ 已阻止打开不受支持的链接协议");
+        return;
+    };
+
+    if clipboard::native_unreachable() {
+        let _ = copy_to_clipboard(&clean_url);
+        app.set_flash("↗ SSH 会话请用终端 Cmd+Click 打开（已复制链接）");
+        return;
+    }
+
+    let launch_target: std::ffi::OsString = if clean_url
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+    {
+        let Some(path) = parse_local_file_path(&clean_url) else {
+            app.set_flash("⚠ 无效的本地文件链接");
+            return;
+        };
+        if !path.exists() {
+            app.set_flash(format!("⚠ 本地文件不存在：{}", path.display()));
+            return;
+        }
+        path.into_os_string()
+    } else {
+        std::ffi::OsString::from(&clean_url)
+    };
+
+    let spawn_res = spawn_system_opener(&launch_target);
+    match spawn_res {
+        Ok(()) => {
+            let short = truncate_display(&clean_url, 64);
+            app.set_flash(format!("↗ 已打开 {short}"));
+        }
+        Err(err) => {
+            let _ = copy_to_clipboard(&clean_url);
+            app.push_notice(
+                NoticeLevel::Warn,
+                format!("打开链接失败（已复制到剪贴板）：{err}"),
+            );
+        }
+    }
+}
+
+fn spawn_system_opener(target: &std::ffi::OsStr) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(target);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", ""]).arg(target);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(target);
+        c
+    };
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
 }

@@ -7,6 +7,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 
 use crate::app::AppState;
+use crate::hyperlink::paint_link_hover_overlay;
 use crate::overlay::{OverlayKind, render_overlay};
 use crate::selection::paint_selection_overlay;
 use crate::side_panel::{render_divider_column, render_side_panel};
@@ -47,6 +48,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
 
     app.selection_geom.clear();
     app.launchpad_hit_rects.clear();
+    app.link_map.clear();
     app.rail_geo = None;
     app.side_panel.divider_col = None;
     app.timeline_snap = TimelineSnapshot::default();
@@ -134,6 +136,15 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
         transcript::render_transcript(frame, transcript_area, app);
     }
 
+    // 校验当前悬停超链接仍在视口内（防止滚动/内容刷新后悬停滞留）
+    if let Some(group_id) = app.hovered_link_group {
+        if !app.overlay.is_open() && app.link_map.has_group(group_id) {
+            paint_link_hover_overlay(frame.buffer_mut(), &app.link_map, group_id, &app.theme);
+        } else {
+            app.hovered_link_group = None;
+        }
+    }
+
     // 5. 渲染排队待发送条
     if queued_area.height > 0 {
         chrome::render_queued_strip(frame, queued_area, app);
@@ -159,13 +170,19 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
         &app.user_skill_names,
         &app.theme,
     );
+    if app.overlay.is_open() {
+        // 浮层遮挡下方对话区时暂停超链接命中与 OSC 8 输出，避免穿透弹窗误点
+        app.link_map.clear();
+        app.hovered_link_group = None;
+    }
 
-    // 9. 应用级高亮选区叠绘 + 快照缓冲供拖拽/双击取词与 Ctrl+C 复制使用
+    // 9. 应用级高亮选区叠绘 + 快照缓冲供拖拽/双击取词、Ctrl+C 复制与 OSC 8 变更格补写使用
     if app.features.selection {
         paint_selection_overlay(frame.buffer_mut(), &app.selection, &app.theme);
         snapshot_buffer(&mut app.last_buffer, frame.buffer_mut());
-    } else {
-        app.last_buffer = None;
+    } else if !app.link_map.is_empty() || app.last_buffer.is_some() {
+        // Inline 模式下仅在存在超链接或上一帧存在超链接（需要为移除的 OSC 8 补写本帧文本）时快照
+        snapshot_buffer(&mut app.last_buffer, frame.buffer_mut());
     }
 }
 

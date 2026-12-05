@@ -28,6 +28,7 @@ use serde_json::Value;
 use crate::editor::TextInput;
 use crate::emphasis::EmphasisConfig;
 use crate::features::TuiFeatures;
+use crate::hyperlink::ScreenLinkMap;
 use crate::mentions::FILE_MENTIONS_SOURCE;
 use crate::overlay::{
     ApprovalDecision, OverlayState, SessionTreeEntry, SettingEntry, WorkspaceFileCache,
@@ -145,6 +146,7 @@ pub enum AppAction {
     OpenSessionTree,
     ForkSessionAtSeq(u64),
     OpenExternalEditor,
+    OpenUrl(String),
     SwitchScreenMode(ScreenMode),
     SetMouseCapture(bool),
     ExportTrajectory(Option<PathBuf>),
@@ -249,6 +251,8 @@ pub struct AppState {
     pub inline_welcome_committed: bool,
     pub mouse_capture_enabled: bool,
     pub launchpad_hit_rects: Vec<(LaunchpadQuickAction, Rect)>,
+    pub link_map: ScreenLinkMap,
+    pub hovered_link_group: Option<u64>,
 
     // 主题、视觉语法与插件开关
     pub theme_preset: ThemePreset,
@@ -356,6 +360,8 @@ impl AppState {
             inline_welcome_committed: false,
             mouse_capture_enabled: true,
             launchpad_hit_rects: Vec::new(),
+            link_map: ScreenLinkMap::default(),
+            hovered_link_group: None,
             theme_preset,
             probed_colors,
             theme,
@@ -427,6 +433,11 @@ impl AppState {
 
     pub fn is_busy(&self) -> bool {
         matches!(self.activity, ActivityState::Agent { .. })
+    }
+
+    pub fn hovered_link_url(&self) -> Option<&str> {
+        let group = self.hovered_link_group?;
+        self.link_map.group_url(group)
     }
 
     pub fn is_bash_running(&self) -> bool {

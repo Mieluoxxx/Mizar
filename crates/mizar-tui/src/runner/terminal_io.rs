@@ -1,26 +1,40 @@
 //! 终端 I/O 与帧渲染节流：同步缓冲输出、双模终端重建、Inline 原生滚屏冲刷与脏帧门控。
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crossterm::event::{Event as TermEvent, EventStream, KeyEventKind, MouseEventKind};
 use futures::StreamExt;
 use mizar_client::events::{LoopClientMsg, RunController};
 use mizar_tui_ui::app::{AppAction, AppState, ChatItem, UiEvent};
+use mizar_tui_ui::hyperlink::ScreenLinkMap;
+use mizar_tui_ui::markdown::RenderedLine;
 use mizar_tui_ui::terminal::{BEGIN_SYNCHRONIZED_OUTPUT, END_SYNCHRONIZED_OUTPUT, ScreenMode};
-use mizar_tui_ui::ui::{build_item_lines_for_scrollback_at, build_welcome_lines_for_scrollback};
-use ratatui::backend::CrosstermBackend;
+use mizar_tui_ui::ui::{
+    build_item_lines_for_scrollback_at, build_welcome_lines_for_scrollback, render,
+};
 use ratatui::{Terminal, TerminalOptions, Viewport};
 
+use super::hyperlink_backend::HyperlinkBackend;
+
+/// 将单帧 `BSU + ratatui 差分序列 + OSC 8 补刷 + ESU` 聚合到本地连续缓冲，避免逐格加锁与多次系统调用。
+#[derive(Clone)]
 pub(super) struct FrameWriter {
-    bytes: Vec<u8>,
+    bytes: Arc<Mutex<Vec<u8>>>,
     defer_flush: Arc<AtomicBool>,
+}
+
+impl FrameWriter {
+    pub(super) fn lock_bytes(&self) -> MutexGuard<'_, Vec<u8>> {
+        self.bytes.lock().unwrap()
+    }
 }
 
 impl Write for FrameWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.bytes.extend_from_slice(buf);
+        self.bytes.lock().unwrap().extend_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -28,34 +42,71 @@ impl Write for FrameWriter {
         if self.defer_flush.load(Ordering::Relaxed) {
             return Ok(());
         }
+        let mut bytes = self.bytes.lock().unwrap();
         let mut out = io::stdout().lock();
-        let result = out.write_all(&self.bytes);
-        self.bytes.clear();
+        let result = if bytes.is_empty() {
+            Ok(())
+        } else {
+            let r = out.write_all(&bytes);
+            bytes.clear();
+            r
+        };
         result?;
         out.flush()
     }
 }
 
 pub(super) struct ManagedTerminal {
-    pub(super) terminal: Terminal<CrosstermBackend<FrameWriter>>,
+    pub(super) terminal: Terminal<HyperlinkBackend>,
     defer_flush: Arc<AtomicBool>,
+    prev_links: Arc<ScreenLinkMap>,
+    inline_scope_seq: u32,
 }
 
 impl ManagedTerminal {
-    pub(super) fn draw_synced<F>(&mut self, render_cb: F) -> io::Result<()>
-    where
-        F: FnOnce(&mut ratatui::Frame<'_>),
-    {
+    pub(super) fn draw_synced(&mut self, app: &mut AppState) -> io::Result<()> {
         self.terminal
             .backend_mut()
+            .writer_mut()
             .write_all(BEGIN_SYNCHRONIZED_OUTPUT.as_bytes())?;
         self.defer_flush.store(true, Ordering::Relaxed);
-        let draw = self.terminal.draw(render_cb).map(|_| ());
+
+        let link_handle = self.terminal.backend().link_state();
+        let prev_links = Arc::clone(&self.prev_links);
+        let mut curr_links = Arc::new(ScreenLinkMap::default());
+        let draw_res = self
+            .terminal
+            .draw(|frame| {
+                render(frame, app);
+                let map = Arc::new(app.link_map.clone());
+                let track_drawn = !map.is_empty() || !prev_links.is_empty();
+                link_handle.begin_screen_frame(Arc::clone(&map), track_drawn);
+                curr_links = map;
+            })
+            .map(|_| ());
+        let patch_res = if draw_res.is_ok() {
+            let res = self.terminal.backend_mut().patch_unchanged_link_cells(
+                app.last_buffer.as_ref(),
+                &self.prev_links,
+                &curr_links,
+            );
+            if !app.features.selection && curr_links.is_empty() {
+                app.last_buffer = None;
+            }
+            self.prev_links = curr_links;
+            res
+        } else {
+            Ok(())
+        };
+
         self.defer_flush.store(false, Ordering::Relaxed);
-        let backend = self.terminal.backend_mut();
-        backend.write_all(END_SYNCHRONIZED_OUTPUT.as_bytes())?;
-        backend.flush()?;
-        draw
+        let writer = self.terminal.backend_mut().writer_mut();
+        let end_res = writer
+            .write_all(END_SYNCHRONIZED_OUTPUT.as_bytes())
+            .and_then(|()| writer.flush());
+        draw_res?;
+        patch_res?;
+        end_res
     }
 }
 
@@ -83,11 +134,19 @@ pub(super) fn handle_term_event_dirty(app: &mut AppState, ev: TermEvent) -> (App
                 if app.trajectory_scene.open {
                     return (AppAction::None, false);
                 }
-                let prev = (app.side_panel.hovered_divider, app.hovered_rail_row);
+                let prev = (
+                    app.side_panel.hovered_divider,
+                    app.hovered_rail_row,
+                    app.hovered_link_group,
+                );
                 let act = app.handle_mouse(mouse);
                 let dirty = act != AppAction::None
                     || app.overlay.is_open()
-                    || (app.side_panel.hovered_divider, app.hovered_rail_row) != prev;
+                    || (
+                        app.side_panel.hovered_divider,
+                        app.hovered_rail_row,
+                        app.hovered_link_group,
+                    ) != prev;
                 return (act, dirty);
             }
             (app.handle_mouse(mouse), true)
@@ -135,9 +194,9 @@ pub(super) fn process_loop_ui_msg_dirty(
 
 pub(super) fn create_terminal(mode: ScreenMode) -> Result<BufferedTerminal, std::io::Error> {
     let defer_flush = Arc::new(AtomicBool::new(false));
-    let backend = CrosstermBackend::new(FrameWriter {
-        bytes: Vec::with_capacity(64 * 1024),
-        defer_flush: defer_flush.clone(),
+    let backend = HyperlinkBackend::new(FrameWriter {
+        bytes: Arc::new(Mutex::new(Vec::with_capacity(64 * 1024))),
+        defer_flush: Arc::clone(&defer_flush),
     });
     let terminal = match mode {
         ScreenMode::Fullscreen => {
@@ -159,39 +218,73 @@ pub(super) fn create_terminal(mode: ScreenMode) -> Result<BufferedTerminal, std:
     Ok(ManagedTerminal {
         terminal,
         defer_flush,
+        prev_links: Arc::new(ScreenLinkMap::default()),
+        inline_scope_seq: 1,
     })
 }
 
-fn insert_scrollback_lines<B: ratatui::backend::Backend>(
-    terminal: &mut Terminal<B>,
-    lines: &[ratatui::text::Line<'static>],
-) -> Result<(), B::Error> {
-    terminal.insert_before(lines.len() as u16, |buf| {
-        for (row, line) in lines.iter().enumerate() {
-            buf.set_line(buf.area.x, buf.area.y + row as u16, line, buf.area.width);
+fn next_inline_scope(managed: &mut ManagedTerminal) -> u32 {
+    let scope_id = managed.inline_scope_seq;
+    managed.inline_scope_seq = managed.inline_scope_seq.wrapping_add(1).max(1);
+    scope_id
+}
+
+fn insert_scrollback_batch(
+    managed: &mut ManagedTerminal,
+    batch: &[(u32, RenderedLine)],
+) -> io::Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let link_handle = managed.terminal.backend().link_state();
+    let rows: VecDeque<_> = batch
+        .iter()
+        .map(|(scope_id, rl)| (*scope_id, rl.links.clone()))
+        .collect();
+    link_handle.set_inline_rows(rows);
+    let res = managed.terminal.insert_before(batch.len() as u16, |buf| {
+        for (row_off, (_, rl)) in batch.iter().enumerate() {
+            buf.set_line(
+                buf.area.x,
+                buf.area.y + row_off as u16,
+                &rl.line,
+                buf.area.width,
+            );
         }
-    })
+    });
+    link_handle.restore_screen_mode();
+    res
 }
 
-pub(super) fn flush_inline_scrollback<B: ratatui::backend::Backend>(
-    terminal: &mut Terminal<B>,
+pub(super) fn flush_inline_scrollback(
+    managed: &mut ManagedTerminal,
     app: &mut AppState,
-) -> Result<bool, B::Error> {
+) -> io::Result<bool> {
     if app.inline_committed_items >= app.items().len() {
         return Ok(false);
     }
-    let size = terminal.size()?;
+    let size = managed.terminal.size()?;
     let width = usize::from(size.width.max(20));
     let batch_size = usize::from(size.height.saturating_sub(2).clamp(4, 24));
+
+    // 首次写入原生 scrollback 时先写入欢迎页序言（含 1 行尾空行），切回全屏再返 Inline 不重复追加
     if !app.inline_welcome_committed {
-        for chunk in build_welcome_lines_for_scrollback(app, width).chunks(batch_size) {
-            insert_scrollback_lines(terminal, chunk)?;
+        let welcome_scope = next_inline_scope(managed);
+        let welcome_lines: Vec<(u32, RenderedLine)> =
+            build_welcome_lines_for_scrollback(app, width)
+                .into_iter()
+                .map(|rl| (welcome_scope, rl))
+                .collect();
+        for chunk in welcome_lines.chunks(batch_size) {
+            insert_scrollback_batch(managed, chunk)?;
         }
         app.inline_welcome_committed = true;
     }
-    let mut batch = Vec::with_capacity(batch_size);
-    let mut emitted = 0;
+
+    let mut batch: Vec<(u32, RenderedLine)> = Vec::with_capacity(batch_size);
+    let mut emitted = 0usize;
     for idx in app.inline_committed_items..app.items().len() {
+        let scope_id = next_inline_scope(managed);
         let lines = build_item_lines_for_scrollback_at(
             app.items(),
             idx,
@@ -202,25 +295,24 @@ pub(super) fn flush_inline_scrollback<B: ratatui::backend::Backend>(
             app.show_thinking,
             app.verbose_expanded,
         );
-        for line in lines {
-            batch.push(line);
+        for rl in lines {
+            batch.push((scope_id, rl));
             if batch.len() == batch_size {
-                insert_scrollback_lines(terminal, &batch)?;
+                insert_scrollback_batch(managed, &batch)?;
                 emitted += batch.len();
                 batch.clear();
-                app.inline_committed_items = idx;
             }
         }
         if emitted >= batch_size * 4 {
             if !batch.is_empty() {
-                insert_scrollback_lines(terminal, &batch)?;
+                insert_scrollback_batch(managed, &batch)?;
             }
             app.inline_committed_items = idx + 1;
             return Ok(app.inline_committed_items < app.items().len());
         }
     }
     if !batch.is_empty() {
-        insert_scrollback_lines(terminal, &batch)?;
+        insert_scrollback_batch(managed, &batch)?;
     }
     app.inline_committed_items = app.items().len();
     Ok(false)

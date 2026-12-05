@@ -43,18 +43,18 @@ impl AssistantRows {
     pub fn len(&self) -> usize {
         self.head_len() + self.separator() + self.body.len() + 1
     }
-    pub fn row(&self, i: usize) -> &RenderedLine {
+    pub fn row_with_part(&self, i: usize) -> (&RenderedLine, bool) {
         if i < self.reasoning.len() {
-            return self.reasoning.row(i);
+            return (self.reasoning.row(i), true);
         }
         if i < self.head_len() {
-            return &self.leading[i - self.reasoning.len()];
+            return (&self.leading[i - self.reasoning.len()], true);
         }
         let body_start = self.head_len() + self.separator();
         if i >= body_start && i < body_start + self.body.len() {
-            self.body.row(i - body_start)
+            (self.body.row(i - body_start), false)
         } else {
-            &self.blank
+            (&self.blank, false)
         }
     }
 }

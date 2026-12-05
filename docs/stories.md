@@ -2,7 +2,7 @@
 
 本仓库不编写 Rust 单元测试或集成测试代码。所有行为回归通过真实环境下的用户故事验收：
 
-- **UI 类故事**：由 Computer Use 在真实终端中启动 `mizar`，直接通过键盘/鼠标与视觉画面验收。
+- **UI 类故事**：由 Computer Use 在真实终端或浏览器中通过键盘/鼠标与视觉画面验收。
 - **CLI / 运行时类故事**：由独立上下文的 Agent 直接编译运行真实 `mizar` 二进制文件，操作真实文件系统与配置进行黑盒验证。
 
 每条故事只约束「前置条件 → 用户操作 → 可观测结果」，不绑定内部 crate 结构或私有实现。
@@ -208,3 +208,24 @@
 | 通过 `tools.register` 注册一个宿主动态工具并启用 `tools.set_session_active`，向本地回放端点（或 mock 会话）发送 `turn.run` 触发该工具调用，在 `tool.invoke` 反向请求到达时由宿主返回工具结果，再中途测试一次 `turn.cancel`。 | 模型调用动态工具时 Mizar 经 stdout 发出 `tool.invoke` 反向 RPC 请求，收到宿主响应后继续推理并连续推送 `agent.*` 流式事件与最终 `turn.completed`；`turn.cancel` 命中在途回合返回 `cancelled: true` 并收敛终止。 |
 | 在空闲态分别通过发送 `runtime.shutdown` RPC、关闭子进程 stdin（EOF）以及发送 `SIGTERM` 终止三个独立 `mizar bridge` 实例。 | `runtime.shutdown` 返回 `{"ok": true}` 后再退出，进程以退出码 0 干净结束；EOF 与 `SIGTERM` 均取消在途任务、释放 MCP/Cordis 资源并在数秒内优雅退出。 |
 | 使用 `@mizar/sdk`（`MizarClient` 与 `mizar-sdk` CLI）连接本地或缓存二进制，注册自定义工具并向带 `U+2028`/`U+2029` 的模型输出或常规会话发起 `runTurnAndWait`，再分别执行正常 `stop()` 与对子进程发送 `SIGKILL` 模拟崩溃。 | `MizarClient.start()` 校验 `protocolVersion` 主版本为 `1`；`agent.text_delta` 中含 `U+2028`/`U+2029` 时 NDJSON 帧不破碎；主动 `stop()` 退出不触发 `onUnexpectedExit`；`SIGKILL` 崩溃时立即触发 `onUnexpectedExit` 并使挂起的 `runTurnAndWait()` 及时 reject。 |
+
+## S17. 文档站昼夜切换（Computer Use）
+
+- **前置条件**：在 `site/` 下构建并启动文档站预览；浏览器未保存本站的手动主题设置。
+- **操作步骤**：
+  1. 在桌面浏览器打开中文首页，确认默认随系统配色，点击右上角日月按钮切换主题。
+  2. 刷新后切到英文文档；缩窄到手机宽度，用键盘聚焦并激活顶部按钮。
+  3. 在页脚选择「跟随系统」，再改变系统配色。
+- **可观测结果**：顶部无需滚动即可切换；按钮图标和可访问名称指向下一种配色。切换结果跨页面与刷新保留，窄屏下不挤压导航；恢复跟随系统后，站点随系统配色变化。
+
+## S18. TUI Markdown 链接渲染、OSC 8 原生超链接与鼠标跳转（Agent + Computer Use）
+
+- **前置条件**：在支持 OSC 8 的真实终端（或 PTY 回放环境）启动本地构建的 `mizar`，准备可回放固定 Markdown 的本地模型端点（含粗体嵌套链接 `**[http://127.0.0.1:9090/ui/](http://127.0.0.1:9090/ui/)**`、`[文档](https://example.com/docs "标题")`、含括号与中文句尾标点的裸 URL、`&lt;https://example.com&gt;`、表格单元格链接、长折行链接、`file:///` 本地文件链接以及危险 scheme `[bad](javascript:alert(1))` / `[unc](file://evil.example/share)`）。
+- **操作步骤**：
+  1. 在 Fullscreen 模式接收上述 Markdown 回复，观察链接渲染样式与跨行折行；把鼠标悬停到不同链接（含跨行链接的两行）及移开。
+  2. 在 Fullscreen 模式下分别尝试拖拽划词复制链接文本、普通左键无拖拽单击链接、`Cmd/Ctrl + 左键` 点击链接；在设置 `SSH_TTY` 模拟远端会话时再次左键点击链接。
+  3. 按 `F3` 切换至 Inline 模式并输出带链接的消息，待消息刷入终端原生 scrollback 后使用终端原生 `Cmd/Ctrl + Click` 测试跳转。
+- **可观测结果**：
+  - 粗体嵌套链接、带 title 链接、表格内链接、尖括号与裸 URL 均以链接色与下划线渲染且不残留原始 `[...](...)` 语法；句尾中文标点与外层右括号不被误吞入链接；危险 scheme 原样降级且不发出任何 OSC 8 控制序列。
+  - Fullscreen 与 Inline 两种模式下输出字节流均包含成对闭合的 `\x1b]8;id=mizar-...;<url>\x1b\\` ... `\x1b]8;;\x1b\\`，跨行链接共享同一 `id` 且鼠标划词复制出的文本不含转义控制字节。
+  - 鼠标悬停时整条链接（含跨行）联动高亮，底部状态栏左侧显示 `↗ <url>` 预览并在移开或滚动后恢复；拖拽选区优先复制文本不误打开浏览器；无拖拽单击或 `Cmd/Ctrl + Click` 触发系统打开器（SSH 会话下改为写入 OSC 52 剪贴板并提示使用终端原生 `Cmd+Click`）。

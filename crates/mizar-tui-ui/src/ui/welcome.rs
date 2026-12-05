@@ -334,11 +334,10 @@ pub(super) fn build_welcome_section(app: &AppState, width: usize, height: usize)
     }
 }
 
-/// 将欢迎页序言构成为可写入 Inline 原生 scrollback 的行序列（末尾附带 1 行空行分隔后续消息）。
-pub fn build_welcome_lines_for_scrollback(app: &AppState, width: usize) -> Vec<Line<'static>> {
-    let section = build_welcome_section(app, width.max(12), usize::MAX);
-    let mut lines: Vec<Line<'static>> = section.lines.into_iter().map(|rl| rl.line).collect();
-    lines.push(Line::raw(""));
+/// 将欢迎页序言构成为可写入 Inline 原生 scrollback 的渲染行序列（末尾附带 1 行空行分隔后续消息）。
+pub fn build_welcome_lines_for_scrollback(app: &AppState, width: usize) -> Vec<RenderedLine> {
+    let mut lines = build_welcome_section(app, width.max(12), usize::MAX).lines;
+    lines.push(RenderedLine::hard(Line::raw("")));
     lines
 }
 
