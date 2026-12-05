@@ -31,13 +31,14 @@ const currentItem = getPageMeta(currentSlug, locale);
       aria-controls="section-nav-body"
       aria-label={`${ui.sidebarToggleAriaPrefix}: ${currentItem?.label ?? ui.brandWordmark}`}
     >
-      <span data-slot="current">[-] {currentItem?.label ?? ui.brandWordmark}</span>
+      <span data-slot="current">{currentItem?.label ?? ui.brandWordmark}</span>
       <svg width="14" height="14" viewBox="0 0 12 12" fill="none" aria-hidden="true">
         <path
           d="M3 4.5L6 7.5L9 4.5"
           stroke="currentColor"
           stroke-width="1.5"
-          stroke-linecap="square"
+          stroke-linecap="round"
+          stroke-linejoin="round"
           vector-effect="non-scaling-stroke"
         />
       </svg>
@@ -60,9 +61,6 @@ const currentItem = getPageMeta(currentSlug, locale);
                         href={docHref(item.slug, locale)}
                         aria-current={isActive ? 'page' : undefined}
                       >
-                        <span data-slot="box" aria-hidden="true">
-                          [<span data-slot="fill"></span>]
-                        </span>
                         <span data-slot="label">{item.label}</span>
                       </a>
                     </li>

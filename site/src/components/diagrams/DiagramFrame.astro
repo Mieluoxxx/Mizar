@@ -28,14 +28,13 @@ const ariaLabel = `${normalizedFig} · ${title}`;
         viewBox="0 0 16 16"
         fill="none"
         stroke="currentColor"
-        stroke-width="1.35"
-        stroke-linecap="square"
+        stroke-width="1.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"
         aria-hidden="true"
       >
-        <rect x="2" y="2" width="12" height="12" />
+        <rect x="2" y="2" width="12" height="12" rx="2" />
         <path d="M5.5 2V14M2 5.5H14" />
-        <rect x="1.25" y="1.25" width="1.5" height="1.5" fill="currentColor" stroke="none" />
-        <rect x="13.25" y="13.25" width="1.5" height="1.5" fill="currentColor" stroke="none" />
       </svg>
       <span class="diagram-fig">{normalizedFig}</span>
       <span class="diagram-title">{title}</span>
@@ -64,33 +63,12 @@ const ariaLabel = `${normalizedFig} · ${title}`;
 <style>
   .mizar-diagram {
     position: relative;
-    margin: 1.5rem 0 1.75rem;
+    margin: 1.5rem 0 1.85rem;
     max-width: min(100%, 52.5rem);
     border: 1px solid var(--border);
-    border-radius: 0;
+    border-radius: 12px;
+    overflow: hidden;
     background: var(--code-body);
-  }
-
-  .mizar-diagram::before,
-  .mizar-diagram::after {
-    content: "";
-    position: absolute;
-    width: 5px;
-    height: 5px;
-    background: var(--bg);
-    border: 1px solid var(--border-strong);
-    pointer-events: none;
-    z-index: 2;
-  }
-
-  .mizar-diagram::before {
-    top: -3px;
-    left: -3px;
-  }
-
-  .mizar-diagram::after {
-    bottom: -3px;
-    right: -3px;
   }
 
   .diagram-head {
@@ -99,20 +77,19 @@ const ariaLabel = `${normalizedFig} · ${title}`;
     justify-content: space-between;
     gap: 0.75rem;
     flex-wrap: wrap;
-    min-height: 2.35rem;
-    padding: 0.45rem 0.9rem;
+    min-block-size: 2.4rem;
+    padding: 0.5rem 1rem;
     background: var(--code-head);
     border-bottom: 1px solid var(--border);
-    font-family: var(--font-mono);
-    font-size: var(--fs-micro);
+    font-family: var(--font-sans);
+    font-size: var(--fs-meta);
     line-height: 1.4;
-    letter-spacing: 0.04em;
   }
 
   .diagram-label {
     display: inline-flex;
     align-items: center;
-    gap: 0.45rem;
+    gap: 0.5rem;
     min-width: 0;
     flex-wrap: wrap;
   }
@@ -123,23 +100,28 @@ const ariaLabel = `${normalizedFig} · ${title}`;
   }
 
   .diagram-fig {
-    font-weight: 700;
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
     color: var(--text-strong);
     white-space: nowrap;
-    padding: 0.05rem 0.38rem;
-    background: var(--grey-3);
-    border: 1px solid var(--border-strong);
+    padding: 0.1rem 0.45rem;
+    border-radius: 6px;
+    background: var(--bg-weak);
+    border: 1px solid var(--border);
   }
 
   .diagram-title {
-    color: var(--text-weak);
+    color: var(--text-strong);
     font-weight: 500;
   }
 
   .diagram-meta {
     flex-shrink: 0;
-    font-size: 11px;
-    letter-spacing: 0.08em;
+    font-family: var(--font-mono);
+    font-size: 0.6875rem;
+    letter-spacing: 0.06em;
     color: var(--text-faint);
     white-space: nowrap;
   }

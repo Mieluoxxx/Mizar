@@ -17,33 +17,21 @@ const githubUrl = getGithubRepoUrl();
       <ul>
         <li>
           <a href={docHref('architecture', locale)}>
-            <span data-slot="box" aria-hidden="true">
-              [<span data-slot="fill"></span>]
-            </span>
             <span>{ui.footerDevLabel}</span>
           </a>
         </li>
         <li>
           <a href={docHref('troubleshooting', locale)}>
-            <span data-slot="box" aria-hidden="true">
-              [<span data-slot="fill"></span>]
-            </span>
             <span>{ui.footerTroubleshootingLabel}</span>
           </a>
         </li>
         <li>
           <a href={githubUrl} target="_blank" rel="noopener">
-            <span data-slot="box" aria-hidden="true">
-              [<span data-slot="fill"></span>]
-            </span>
             <span>GitHub</span>
           </a>
         </li>
         <li>
           <a href={`${githubUrl}/blob/main/LICENSE`} target="_blank" rel="noopener">
-            <span data-slot="box" aria-hidden="true">
-              [<span data-slot="fill"></span>]
-            </span>
             <span>MIT License</span>
           </a>
         </li>
@@ -72,8 +60,8 @@ const githubUrl = getGithubRepoUrl();
           aria-label={ui.themeSystemAria}
           title={ui.themeSystemTitle}
         >
-          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true">
-            <rect x="2" y="2.75" width="12" height="8.5" />
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="2.75" width="12" height="8.5" rx="1.5" />
             <path d="M5.5 14H10.5M8 11.25V14" />
           </svg>
         </button>
@@ -110,9 +98,9 @@ const githubUrl = getGithubRepoUrl();
           aria-label={ui.copyMarkdownAria}
           title={ui.copyMarkdownTitle}
         >
-          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true">
-            <rect x="1.75" y="3.25" width="12.5" height="9.5" />
-            <path d="M4.25 10V6L6.25 8.2L8.25 6V10M11.25 6V10M9.75 8.5L11.25 10L12.75 8.5" stroke-linejoin="miter" />
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="1.75" y="3.25" width="12.5" height="9.5" rx="1.75" />
+            <path d="M4.25 10V6L6.25 8.2L8.25 6V10M11.25 6V10M9.75 8.5L11.25 10L12.75 8.5" />
           </svg>
         </button>
         <span class="visually-hidden" role="status"></span>

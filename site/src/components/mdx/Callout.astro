@@ -14,8 +14,41 @@ const headingText = title || getCalloutDefaultTitle(type, locale);
 ---
 
 <div data-component="callout" data-type={type}>
-  <strong>{headingText}</strong>
-  <div>
+  <div data-slot="callout-head">
+    {
+      type === 'tip' ? (
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="8" cy="8" r="6" />
+          <path d="M5.5 8.2L7.2 9.9L10.7 6.3" />
+        </svg>
+      ) : type === 'caution' || type === 'warning' ? (
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M8 2.2L14.2 13.2H1.8L8 2.2Z" />
+          <path d="M8 6.4V9.2" />
+          <circle cx="8" cy="11.3" r="0.6" fill="currentColor" stroke="none" />
+        </svg>
+      ) : type === 'danger' ? (
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="8" cy="8" r="6" />
+          <path d="M5.8 5.8L10.2 10.2M10.2 5.8L5.8 10.2" />
+        </svg>
+      ) : type === 'important' ? (
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="8" cy="8" r="6" />
+          <path d="M8 5.1V8.4" />
+          <circle cx="8" cy="10.9" r="0.65" fill="currentColor" stroke="none" />
+        </svg>
+      ) : (
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="8" cy="8" r="6" />
+          <path d="M8 7.3V11" />
+          <circle cx="8" cy="5" r="0.65" fill="currentColor" stroke="none" />
+        </svg>
+      )
+    }
+    <strong>{headingText}</strong>
+  </div>
+  <div data-slot="callout-body">
     <slot />
   </div>
 </div>
