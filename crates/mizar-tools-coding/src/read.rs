@@ -15,7 +15,7 @@ use mizar_tools::{ToolAnnotations, ToolDefinition, ToolExecutionMode, ToolOutput
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 
-use crate::path_utils::resolve_read_path;
+use crate::path_utils::resolve_read_path_with_extra;
 
 async fn read_image(
     reader: BufReader<tokio::fs::File>,
@@ -312,9 +312,12 @@ pub fn create_read_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
                     return Err("Operation aborted".into());
                 }
 
-                let target = resolve_read_path(&cwd, raw_path, restrict_to_workspace)
-                    .await
-                    .map_err(|e| -> cordis::BoxError { e.into() })?;
+                let (eff_cwd, eff_restrict, extra_dirs) =
+                    call_ctx.resolve_workspace(&cwd, restrict_to_workspace);
+                let target =
+                    resolve_read_path_with_extra(&eff_cwd, raw_path, eff_restrict, &extra_dirs)
+                        .await
+                        .map_err(|e| -> cordis::BoxError { e.into() })?;
 
                 let meta = tokio::fs::metadata(&target).await.map_err(|e| {
                     if e.kind() == std::io::ErrorKind::NotFound {

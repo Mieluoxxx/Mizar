@@ -6,7 +6,7 @@ use mizar_tools::mutation_queue::with_file_mutation_queue;
 use mizar_tools::{ToolAnnotations, ToolDefinition, ToolExecutionMode, ToolOutput};
 use serde_json::{Value, json};
 
-use crate::path_utils::resolve_to_cwd;
+use crate::path_utils::resolve_to_cwd_with_extra;
 
 pub fn create_write_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefinition {
     ToolDefinition::async_rich_tool(
@@ -35,8 +35,11 @@ pub fn create_write_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefin
                     return Err("Operation aborted".into());
                 }
 
-                let target = resolve_to_cwd(&cwd, &raw_path, restrict_to_workspace)
-                    .map_err(|e| -> cordis::BoxError { e.into() })?;
+                let (eff_cwd, eff_restrict, extra_dirs) =
+                    call_ctx.resolve_workspace(&cwd, restrict_to_workspace);
+                let target =
+                    resolve_to_cwd_with_extra(&eff_cwd, &raw_path, eff_restrict, &extra_dirs)
+                        .map_err(|e| -> cordis::BoxError { e.into() })?;
 
                 let bytes = content.len();
                 let lines = content.lines().count();

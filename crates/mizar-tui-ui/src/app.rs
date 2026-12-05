@@ -80,6 +80,7 @@ pub enum ChatItem {
 pub fn turn_end_program_status(reason: &UiTurnEndReason) -> (ProgramStatusState, &'static str) {
     match reason {
         UiTurnEndReason::Completed => (ProgramStatusState::Done, "Turn completed"),
+        UiTurnEndReason::Yielded => (ProgramStatusState::Idle, "Turn yielded"),
         UiTurnEndReason::Truncated => (ProgramStatusState::Idle, "Output truncated"),
         UiTurnEndReason::MaxSteps => (ProgramStatusState::Idle, "Max steps reached"),
         UiTurnEndReason::Cancelled => (ProgramStatusState::Idle, "Cancelled"),

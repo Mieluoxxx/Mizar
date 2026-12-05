@@ -271,6 +271,16 @@ fn redact_named_secrets(input: &str) -> String {
             continue;
         }
         let key = &input[start..i];
+        // 保留内核生成的 `[secret:<KEY>]` 脱敏占位符，避免二次脱敏破坏变量名提示。
+        if start > 0
+            && bytes[start - 1] == b'['
+            && key == "secret"
+            && bytes.get(i) == Some(&b':')
+            && let Some(rel_end) = input[i + 1..].find(']')
+        {
+            i = i + 1 + rel_end + 1;
+            continue;
+        }
         let rest = input[i..].trim_start_matches(['\"', '\'']).trim_start();
         let Some(value) = rest.strip_prefix([':', '=']).map(str::trim_start) else {
             continue;

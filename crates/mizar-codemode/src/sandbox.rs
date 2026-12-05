@@ -771,5 +771,6 @@ pub(crate) async fn run_script(
         structured_content: structured,
         details: Some(details),
         error: None,
+        yield_turn: false,
     })
 }

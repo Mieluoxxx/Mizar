@@ -101,6 +101,11 @@ pub trait SessionPersistence: Send + Sync + 'static {
 
     fn flush_async(&self, session_id: Option<String>) -> BoxFuture<'static, PersistenceResult<()>>;
 
+    /// 显式释放指定会话在当前进程持有的跨进程写锁（用于空闲会话卸载）。
+    fn release_session_lock(&self, _session_id: &str) -> PersistenceResult<()> {
+        Ok(())
+    }
+
     fn fork_session(
         &self,
         from_session_id: &str,

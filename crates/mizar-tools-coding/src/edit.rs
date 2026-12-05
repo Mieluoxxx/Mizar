@@ -10,7 +10,7 @@ use crate::edit_diff::{
     EditOp, apply_edits_to_normalized_content, detect_line_ending, normalize_to_lf, render_diff,
     strip_bom,
 };
-use crate::path_utils::resolve_to_cwd;
+use crate::path_utils::resolve_to_cwd_with_extra;
 
 fn extract_edit_op(
     obj: &serde_json::Map<String, Value>,
@@ -133,8 +133,11 @@ pub fn create_edit_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
                 }
                 let (raw_path, edits) = prepare_edit_arguments(&args)
                     .map_err(|e| -> cordis::BoxError { e.into() })?;
-                let target = resolve_to_cwd(&cwd, &raw_path, restrict_to_workspace)
-                    .map_err(|e| -> cordis::BoxError { e.into() })?;
+                let (eff_cwd, eff_restrict, extra_dirs) =
+                    call_ctx.resolve_workspace(&cwd, restrict_to_workspace);
+                let target =
+                    resolve_to_cwd_with_extra(&eff_cwd, &raw_path, eff_restrict, &extra_dirs)
+                        .map_err(|e| -> cordis::BoxError { e.into() })?;
                 let edit_count = edits.len();
 
                 let result = with_file_mutation_queue(&target, || async {

@@ -165,12 +165,15 @@ export interface SessionHeader {
   compactedUpToSeq?: number;
 }
 
+export type BridgeToolsMode = "none" | "legacy" | "coding";
+
 export interface BridgeReadyEvent {
   protocolVersion: string;
   bridgeVersion: string;
   workspace: string;
   isolated: boolean;
   mockMode: boolean;
+  toolsMode?: BridgeToolsMode;
   activeProvider: string;
   activeModel: string | null;
 }
@@ -181,6 +184,7 @@ export interface RuntimeInfoResponse {
   workspace: string;
   isolated: boolean;
   mockMode: boolean;
+  toolsMode?: BridgeToolsMode;
   activeProvider: string;
   activeModel: string | null;
   providers: ProviderInfo[];
@@ -188,16 +192,164 @@ export interface RuntimeInfoResponse {
   mcpStatuses: McpServerStatus[];
 }
 
+export interface SessionCreateParams {
+  id?: string;
+  cwd?: string;
+  title?: string;
+  restrictToWorkspace?: boolean;
+  extraDirs?: string[];
+  env?: Record<string, string>;
+  secretEnv?: Record<string, string>;
+}
+
+export interface SessionConfigureParams {
+  sessionId: string;
+  cwd?: string | null;
+  restrictToWorkspace?: boolean | null;
+  extraDirs?: string[];
+  env?: Record<string, string>;
+  secretEnv?: Record<string, string>;
+}
+
+export interface SessionConfigureResponse {
+  sessionId: string;
+  header: SessionHeader;
+  configured: {
+    cwd: string | null;
+    restrictToWorkspace: boolean | null;
+    extraDirs: string[];
+    envKeys: string[];
+    secretEnvKeys: string[];
+  };
+}
+
+export interface SessionAppendNoticeParams {
+  sessionId: string;
+  source: string;
+  text: string;
+  images?: ImageAttachment[];
+}
+
+export interface SessionAppendNoticeResponse {
+  seq: number;
+}
+
+export interface SessionHistoryParams {
+  sessionId: string;
+  ifVersion?: string;
+  beforeSeq?: number;
+  limit?: number;
+}
+
+export interface HistoryMessage {
+  seq: number;
+  ts: number;
+  role: string;
+  content?: string;
+  images?: ImageAttachment[];
+  blocks?: unknown[];
+  replay?: unknown;
+  toolCallId?: string;
+  is_error?: boolean;
+  source?: string;
+  metadata?: unknown;
+  [key: string]: unknown;
+}
+
+export interface SessionHistoryResponse {
+  unchanged?: boolean;
+  header?: SessionHeader;
+  messages?: HistoryMessage[];
+  lastSeq: number;
+  oldestSeq?: number | null;
+  hasMore?: boolean;
+  version?: string;
+}
+
+export interface SessionContextPressureParams {
+  sessionId: string;
+  provider?: string;
+  model?: string;
+}
+
+export interface ContextPressureReport {
+  estimatedTokens: number;
+  contextWindow: number;
+  triggerTokens: number;
+  effectiveWindow: number;
+  ratio: number;
+  compactedUpToSeq: number | null;
+}
+
+export interface CompactionSetConfigParams {
+  autoCompact?: boolean;
+  triggerRatio?: number;
+  keepRecentTokens?: number;
+}
+
+export interface CompactionConfigResponse {
+  autoCompact: boolean;
+  triggerRatio: number;
+  keepRecentTokens: number;
+}
+
+export interface SessionSetToolPolicyParams {
+  sessionId: string;
+  enable?: string[];
+  disable?: string[];
+}
+
+export interface SessionUnloadResponse {
+  unloaded: boolean;
+}
+
+export interface LlmCompleteMessage {
+  role: "system" | "user" | "assistant";
+  content: string;
+  images?: ImageAttachment[];
+}
+
+export interface LlmCompleteParams {
+  provider?: string;
+  model?: string;
+  system?: string;
+  messages: LlmCompleteMessage[];
+  reasoningEffort?: ReasoningEffort;
+  maxTokens?: number;
+  temperature?: number;
+  timeoutMs?: number;
+}
+
+export interface LlmCompleteResponse {
+  text: string;
+  usage: TokenUsage | null;
+  provider: string;
+  model: string | null;
+}
+
 export interface TurnRunParams {
   sessionId: string;
   input: string;
   images?: ImageAttachment[];
+  metadata?: unknown;
   provider?: string;
   model?: string;
   maxSteps?: number;
   maxTokens?: number;
   temperature?: number;
   reasoningEffort?: ReasoningEffort;
+}
+
+export interface TurnSteerParams {
+  sessionId: string;
+  input: string;
+  images?: ImageAttachment[];
+  metadata?: unknown;
+}
+
+export interface TurnSteerResponse {
+  accepted: boolean;
+  reason?: "idle";
 }
 
 export interface TurnRunAck {
@@ -348,6 +500,7 @@ export interface ToolInvokeResult {
   images?: ImageAttachment[];
   structuredContent?: unknown;
   details?: unknown;
+  yieldTurn?: boolean;
 }
 
 export type ToolInvokeHandler = (

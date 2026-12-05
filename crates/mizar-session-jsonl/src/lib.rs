@@ -250,6 +250,16 @@ impl SessionPersistence for JsonlSessionPersistence {
         })
     }
 
+    fn release_session_lock(&self, session_id: &str) -> PersistenceResult<()> {
+        validate_session_id(session_id)?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.send_cmd(WriteCmd::ReleaseLock {
+            session_id: session_id.to_string(),
+            reply: reply_tx,
+        })?;
+        reply_rx.recv().map_err(|_| PersistenceError::Closed)?
+    }
+
     fn fork_session(
         &self,
         from_session_id: &str,

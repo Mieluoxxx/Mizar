@@ -575,7 +575,7 @@ pub fn project_session_view(
         let mut selection_event = None;
         for entry in entries {
             match &entry.event {
-                SessionEvent::User { text, images } => {
+                SessionEvent::User { text, images, .. } => {
                     let display = if !images.is_empty() && !text.contains("[Image #") {
                         if text.is_empty() {
                             format!("[图片 {} 张]", images.len())
@@ -759,7 +759,7 @@ pub fn project_session_tree(session: &Session) -> Vec<SessionTreeEntry> {
         entries
             .iter()
             .filter_map(|entry| match &entry.event {
-                SessionEvent::User { text, images } => {
+                SessionEvent::User { text, images, .. } => {
                     let prefix = if images.is_empty() {
                         String::new()
                     } else {

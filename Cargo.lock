@@ -1426,6 +1426,7 @@ name = "mizar-bridge"
 version = "0.2.8"
 dependencies = [
  "cordis",
+ "futures",
  "mizar-agent-loop",
  "mizar-agent-spine",
  "mizar-codemode",
@@ -1440,6 +1441,7 @@ dependencies = [
  "mizar-system-prompt",
  "mizar-tool-search",
  "mizar-tools",
+ "mizar-tools-coding",
  "mizar-trajectory",
  "serde",
  "serde_json",

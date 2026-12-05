@@ -207,6 +207,7 @@ pub(super) fn render_input_box(
             _ => {
                 let (status_text, status_color) = match &app.last_turn_end_reason {
                     None | Some(UiTurnEndReason::Completed) => ("● 就绪", theme.success),
+                    Some(UiTurnEndReason::Yielded) => ("● 等待响应", theme.accent),
                     Some(UiTurnEndReason::Truncated) => ("⚠ 输出截断", theme.warning),
                     Some(UiTurnEndReason::MaxSteps) => ("⚠ 步数上限", theme.warning),
                     Some(UiTurnEndReason::Cancelled) => ("● 已中断", theme.text_muted),

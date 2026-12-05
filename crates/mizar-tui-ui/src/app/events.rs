@@ -216,7 +216,7 @@ impl AppState {
                 let (program_state, program_msg) = turn_end_program_status(&reason);
                 self.record_program_status(program_state, None, Some(program_msg));
                 match &reason {
-                    UiTurnEndReason::Completed => {}
+                    UiTurnEndReason::Completed | UiTurnEndReason::Yielded => {}
                     UiTurnEndReason::Truncated => {
                         if let Some((step, UiStepOutcome::MaxTokens)) = self.last_step_outcome
                             && step > 0

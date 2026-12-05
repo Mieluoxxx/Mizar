@@ -1,6 +1,8 @@
 //! 会话事件日志的数据模型、头信息与可见性定义。
 
-use mizar_llm::{ContentBlock, ImageAttachment, ReasoningEffort, ReplayEnvelope, TokenUsage};
+use mizar_llm::{
+    ContentBlock, ImageAttachment, Message, ReasoningEffort, ReplayEnvelope, TokenUsage,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -175,6 +177,8 @@ pub enum SessionEvent {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageAttachment>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<Value>,
     },
     /// 插件注入的合成上下文消息（例如重复工具提醒），对模型可见但在轨迹视图中区分归属。
     ContextNotice {
@@ -250,6 +254,7 @@ impl SessionEvent {
         Self::User {
             text: text.into(),
             images: Vec::new(),
+            metadata: None,
         }
     }
 
@@ -257,6 +262,19 @@ impl SessionEvent {
         Self::User {
             text: text.into(),
             images,
+            metadata: None,
+        }
+    }
+
+    pub fn user_with_metadata(
+        text: impl Into<String>,
+        images: Vec<ImageAttachment>,
+        metadata: Option<Value>,
+    ) -> Self {
+        Self::User {
+            text: text.into(),
+            images,
+            metadata,
         }
     }
 
@@ -387,6 +405,14 @@ impl TitleSource {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum CwdPatch {
+    #[default]
+    Keep,
+    Set(String),
+    Clear,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum TitlePatch {
     #[default]
     Keep,
@@ -458,10 +484,32 @@ pub struct SessionCreateOptions {
 
 #[derive(Debug, Clone, Default)]
 pub struct SessionHeaderPatch {
+    pub cwd: CwdPatch,
     pub title: TitlePatch,
     pub title_source: TitleSourcePatch,
     pub updated_at_ms: Option<u128>,
     pub compacted_up_to_seq: Option<u64>,
+}
+
+/// 面向桥接与前端展示的历史消息视图（在模型消息字段上附加 `seq`、`ts`、`source` 与 `metadata`）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryMessage {
+    pub seq: u64,
+    pub ts: u128,
+    #[serde(flatten)]
+    pub message: Message,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HistoryPage {
+    pub messages: Vec<HistoryMessage>,
+    pub oldest_seq: Option<u64>,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, Default)]

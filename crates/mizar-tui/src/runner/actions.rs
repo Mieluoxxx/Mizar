@@ -245,6 +245,7 @@ pub(super) fn spawn_agent_run(
         temperature: None,
         reasoning_effort: app.reasoning_effort,
         images,
+        metadata: None,
     };
     let tx = loop_tx.clone();
     tokio::spawn(async move {

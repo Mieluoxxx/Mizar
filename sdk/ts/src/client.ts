@@ -12,7 +12,11 @@ import type {
   BridgeEventMap,
   BridgeEventName,
   BridgeReadyEvent,
+  BridgeToolsMode,
   CompactReport,
+  CompactionConfigResponse,
+  CompactionSetConfigParams,
+  ContextPressureReport,
   DynamicToolSpec,
   ErrorDiagnostic,
   JsonRpcErrorObject,
@@ -20,17 +24,31 @@ import type {
   JsonRpcNotification,
   JsonRpcRequest,
   JsonRpcResponse,
+  LlmCompleteParams,
+  LlmCompleteResponse,
   McpReloadParams,
   McpServerStatus,
   ProviderInfo,
   RuntimeInfoResponse,
+  SessionAppendNoticeParams,
+  SessionAppendNoticeResponse,
+  SessionConfigureParams,
+  SessionConfigureResponse,
+  SessionContextPressureParams,
+  SessionCreateParams,
   SessionHeader,
+  SessionHistoryParams,
+  SessionHistoryResponse,
+  SessionSetToolPolicyParams,
+  SessionUnloadResponse,
   ToolInvokeHandler,
   ToolInvokeRequest,
   ToolRuntimeInfo,
   TurnCompletedEvent,
   TurnRunAck,
   TurnRunParams,
+  TurnSteerParams,
+  TurnSteerResponse,
   UnexpectedExitInfo,
 } from "./types.js";
 
@@ -67,6 +85,7 @@ export interface MizarClientOptions {
   sessionsDir?: string | "none";
   isolated?: boolean;
   mock?: boolean;
+  toolsMode?: BridgeToolsMode;
   identity?: string;
   identityFile?: string;
   personality?: string;
@@ -180,6 +199,9 @@ export class MizarClient {
     }
     if (this.opts.mock) {
       args.push("--mock");
+    }
+    if (this.opts.toolsMode !== undefined) {
+      args.push("--tools-mode", this.opts.toolsMode);
     }
     if (this.opts.identity !== undefined) {
       args.push("--identity", this.opts.identity);
@@ -469,12 +491,22 @@ export class MizarClient {
     return this.call("router.reload", config);
   }
 
-  createSession(params?: {
-    id?: string;
-    cwd?: string;
-    title?: string;
-  }): Promise<{ sessionId: string; header: SessionHeader }> {
+  llmComplete(params: LlmCompleteParams): Promise<LlmCompleteResponse> {
+    return this.call("llm.complete", params);
+  }
+
+  createSession(
+    params?: SessionCreateParams,
+  ): Promise<{ sessionId: string; header: SessionHeader }> {
     return this.call("session.create", params ?? {});
+  }
+
+  configureSession(params: SessionConfigureParams): Promise<SessionConfigureResponse> {
+    return this.call("session.configure", params);
+  }
+
+  appendNotice(params: SessionAppendNoticeParams): Promise<SessionAppendNoticeResponse> {
+    return this.call("session.append_notice", params);
   }
 
   listSessions(params?: {
@@ -484,12 +516,12 @@ export class MizarClient {
     return this.call("session.list", params ?? {});
   }
 
-  getSessionHistory(sessionId: string): Promise<{
-    header: SessionHeader;
-    messages: unknown[];
-    lastSeq: number;
-  }> {
-    return this.call("session.history", { sessionId });
+  getSessionHistory(
+    sessionIdOrParams: string | SessionHistoryParams,
+  ): Promise<SessionHistoryResponse> {
+    const params =
+      typeof sessionIdOrParams === "string" ? { sessionId: sessionIdOrParams } : sessionIdOrParams;
+    return this.call("session.history", params);
   }
 
   forkSession(params: {
@@ -508,6 +540,22 @@ export class MizarClient {
     model?: string;
   }): Promise<CompactReport> {
     return this.call("session.compact", params);
+  }
+
+  getContextPressure(params: SessionContextPressureParams): Promise<ContextPressureReport> {
+    return this.call("session.context_pressure", params);
+  }
+
+  setCompactionConfig(params: CompactionSetConfigParams): Promise<CompactionConfigResponse> {
+    return this.call("compaction.set_config", params);
+  }
+
+  setSessionToolPolicy(params: SessionSetToolPolicyParams): Promise<{ activeTools: string[] }> {
+    return this.call("session.set_tool_policy", params);
+  }
+
+  unloadSession(sessionId: string): Promise<SessionUnloadResponse> {
+    return this.call("session.unload", { sessionId });
   }
 
   setPromptSection(params: {
@@ -563,6 +611,10 @@ export class MizarClient {
 
   runTurn(params: TurnRunParams): Promise<TurnRunAck> {
     return this.call("turn.run", params);
+  }
+
+  steerTurn(params: TurnSteerParams): Promise<TurnSteerResponse> {
+    return this.call("turn.steer", params);
   }
 
   async runTurnAndWait(params: TurnRunParams): Promise<TurnCompletedEvent> {
