@@ -8,8 +8,8 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthChar;
 
 use super::{
-    OverlayKind, OverlayState, SessionPickerItem, SettingEntry, SettingItemKind, all_efforts,
-    filter_session_picker_indices, filter_setting_indices, filter_slash,
+    OverlayGeometry, OverlayKind, OverlayState, SessionMatches, SessionPickerItem, SettingEntry,
+    SettingItemKind, all_efforts, filter_setting_indices, filter_slash,
 };
 use crate::editor::display_width;
 use crate::theme::{Theme, ThemePreset};
@@ -73,7 +73,7 @@ fn render_settings_modal(
     selected: usize,
     save_path_hint: &str,
     theme: &Theme,
-    state: &mut OverlayState,
+    state: &mut OverlayGeometry,
 ) {
     let filtered = filter_setting_indices(items, query);
     let box_w = full_area.width.saturating_sub(4).clamp(44, 86);
@@ -229,12 +229,14 @@ pub fn render_overlay(
     skill_names: &[String],
     theme: &Theme,
 ) {
-    state.last_box = None;
-    state.item_rects.clear();
+    let geometry = &mut state.geometry;
+    geometry.last_box = None;
+    geometry.item_rects.clear();
     let Some(active) = &state.active else {
         return;
     };
 
+    let state = geometry;
     match active {
         OverlayKind::SlashComplete {
             query, selected, ..
@@ -280,19 +282,22 @@ pub fn render_overlay(
             query,
             selected,
         } => {
-            let filtered: Vec<(String, String)> = items
+            let q = query.to_ascii_lowercase();
+            let filtered: Vec<_> = items
                 .iter()
-                .filter(|it| {
-                    query.is_empty()
-                        || it
-                            .label
-                            .to_ascii_lowercase()
-                            .contains(&query.to_ascii_lowercase())
-                })
-                .map(|it| (it.label.clone(), it.detail.clone()))
+                .filter(|it| query.is_empty() || it.label.to_ascii_lowercase().contains(&q))
                 .collect();
             let title = format!(" 选择模型 [搜索: {query}] ");
-            render_centered_list(frame, full_area, &title, &filtered, *selected, theme, state);
+            render_centered_rows(
+                frame,
+                full_area,
+                &title,
+                filtered.len(),
+                *selected,
+                theme,
+                state,
+                |i| (filtered[i].label.clone(), filtered[i].detail.clone()),
+            );
         }
         OverlayKind::EffortPicker { selected } => {
             let rows: Vec<(String, String)> = all_efforts()
@@ -350,50 +355,55 @@ pub fn render_overlay(
             matches,
             selected,
         } => {
-            let rows: Vec<(String, String)> = matches
-                .iter()
-                .map(|m| (m.replace('\n', " ↵ "), String::new()))
-                .collect();
             let title = format!(" 历史模糊搜索 (Ctrl+R): {query} ");
-            render_centered_list(frame, full_area, &title, &rows, *selected, theme, state);
+            render_centered_rows(
+                frame,
+                full_area,
+                &title,
+                matches.len(),
+                *selected,
+                theme,
+                state,
+                |i| (matches.get(i).unwrap().replace('\n', " ↵ "), String::new()),
+            );
         }
         OverlayKind::SkillPicker {
             items,
             query,
             selected,
         } => {
-            let rows: Vec<(String, String)> = items
+            let q = query.to_ascii_lowercase();
+            let hits: Vec<_> = items
                 .iter()
                 .filter(|s| {
                     query.is_empty()
-                        || s.name
-                            .to_ascii_lowercase()
-                            .contains(&query.to_ascii_lowercase())
-                        || s.description
-                            .to_ascii_lowercase()
-                            .contains(&query.to_ascii_lowercase())
+                        || s.name.to_ascii_lowercase().contains(&q)
+                        || s.description.to_ascii_lowercase().contains(&q)
                 })
-                .map(|s| (format!("/{} [{}]", s.name, s.source), s.description.clone()))
                 .collect();
             let title = format!(" 交互式技能选择器 [过滤: {query}] (Enter 填入) ");
-            render_centered_list(frame, full_area, &title, &rows, *selected, theme, state);
+            render_centered_rows(
+                frame,
+                full_area,
+                &title,
+                hits.len(),
+                *selected,
+                theme,
+                state,
+                |i| {
+                    let s = hits[i];
+                    (format!("/{} [{}]", s.name, s.source), s.description.clone())
+                },
+            );
         }
         OverlayKind::SessionPicker {
             items,
+            matches,
             query,
             selected,
         } => {
-            let items_cloned = items.clone();
-            let query_cloned = query.clone();
-            let sel = *selected;
             render_session_picker(
-                frame,
-                full_area,
-                &items_cloned,
-                &query_cloned,
-                sel,
-                theme,
-                state,
+                frame, full_area, items, matches, query, *selected, theme, state,
             );
         }
         OverlayKind::SessionTree {
@@ -401,24 +411,31 @@ pub fn render_overlay(
             selected,
             pan_x,
         } => {
-            let rows: Vec<(String, String)> = entries
-                .iter()
-                .map(|e| {
-                    let branch = if e.depth == 0 {
-                        format!("#{} {}", e.seq, e.kind_tag)
-                    } else {
-                        format!("  └─ #{} {}", e.seq, e.kind_tag)
-                    };
-                    let shifted: String = e.summary.chars().skip(*pan_x).collect();
-                    let fork_hint = if e.can_fork { " [f 分叉]" } else { "" };
-                    (branch, format!("{shifted}{fork_hint}"))
-                })
-                .collect();
+            let row = |i: usize| {
+                let e = &entries[i];
+                let branch = if e.depth == 0 {
+                    format!("#{} {}", e.seq, e.kind_tag)
+                } else {
+                    format!("  └─ #{} {}", e.seq, e.kind_tag)
+                };
+                let shifted: String = e.summary.chars().skip(*pan_x).collect();
+                let fork_hint = if e.can_fork { " [f 分叉]" } else { "" };
+                (branch, format!("{shifted}{fork_hint}"))
+            };
             let title = format!(
                 " 会话时间线与分支树 (/tree · ↑↓选行 · ←→平移 x={} · Enter/f 分叉) ",
                 *pan_x
             );
-            render_centered_list(frame, full_area, &title, &rows, *selected, theme, state);
+            render_centered_rows(
+                frame,
+                full_area,
+                &title,
+                entries.len(),
+                *selected,
+                theme,
+                state,
+                row,
+            );
         }
         OverlayKind::HelpModal { scroll } => {
             render_help_modal(frame, full_area, *scroll, theme, state);
@@ -429,17 +446,13 @@ pub fn render_overlay(
             selected,
             save_path_hint,
         } => {
-            let items_cloned = items.clone();
-            let query_cloned = query.clone();
-            let sel = *selected;
-            let save_hint = save_path_hint.clone();
             render_settings_modal(
                 frame,
                 full_area,
-                &items_cloned,
-                &query_cloned,
-                sel,
-                &save_hint,
+                items,
+                query,
+                *selected,
+                save_path_hint,
                 theme,
                 state,
             );
@@ -472,7 +485,7 @@ fn render_anchored_list(
     rows: &[(String, String)],
     selected: usize,
     theme: &Theme,
-    state: &mut OverlayState,
+    state: &mut OverlayGeometry,
 ) {
     let box_w = full_area.width.clamp(24, 72);
     render_anchored_list_sized(
@@ -500,13 +513,22 @@ fn render_anchored_list_sized(
     box_w: u16,
     max_rows: usize,
     theme: &Theme,
-    state: &mut OverlayState,
+    state: &mut OverlayGeometry,
 ) {
     let box_h = (rows.len().clamp(1, max_rows) + 2) as u16;
     let y = anchor_area.y.saturating_sub(box_h);
     let x = anchor_area.x.min(full_area.width.saturating_sub(box_w));
     let rect = Rect::new(x, y, box_w, box_h.min(anchor_area.y.max(3)));
-    draw_list_box(frame, rect, title, rows, selected, theme, state);
+    draw_list_box(
+        frame,
+        rect,
+        title,
+        rows.len(),
+        selected,
+        theme,
+        state,
+        |i| rows[i].clone(),
+    );
 }
 
 fn clip_left_path(s: &str, max_cols: usize) -> String {
@@ -528,16 +550,18 @@ fn clip_left_path(s: &str, max_cols: usize) -> String {
     format!("…{tail}")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_session_picker(
     frame: &mut Frame<'_>,
     full_area: Rect,
     items: &[SessionPickerItem],
+    matches: &SessionMatches,
     query: &str,
     selected: usize,
     theme: &Theme,
-    state: &mut OverlayState,
+    state: &mut OverlayGeometry,
 ) {
-    let filtered = filter_session_picker_indices(items, query);
+    let filtered = &matches.indices;
     let box_w = full_area.width.saturating_sub(4).clamp(50, 106);
     let box_h = (filtered.len().clamp(1, 14) + 2) as u16;
     let box_h = box_h.min(full_area.height.saturating_sub(2).max(4));
@@ -546,20 +570,8 @@ fn render_session_picker(
     let rect = Rect::new(x, y, box_w, box_h);
 
     let inner_w = box_w.saturating_sub(2) as usize;
-    let cwd_col_w = filtered
-        .iter()
-        .filter_map(|&idx| items.get(idx))
-        .map(|it| display_width(&it.cwd_tail))
-        .max()
-        .unwrap_or(6)
-        .clamp(6, 20);
+    let cwd_col_w = matches.cwd_width;
     let title_col_w = inner_w.saturating_sub(4 + cwd_col_w + 22).max(16);
-
-    let rows: Vec<(String, String)> = filtered
-        .iter()
-        .filter_map(|&idx| items.get(idx))
-        .map(|it| format_session_picker_row(it, title_col_w, cwd_col_w))
-        .collect();
 
     let title = if query.is_empty() {
         " 恢复会话 (/resume · ↑↓ 选择 · 输入过滤 · Enter 确认 · Esc 取消) ".to_string()
@@ -567,7 +579,16 @@ fn render_session_picker(
         format!(" 恢复会话 [过滤: {query}] (Enter 确认 · Esc 清空) ")
     };
 
-    draw_list_box(frame, rect, &title, &rows, selected, theme, state);
+    draw_list_box(
+        frame,
+        rect,
+        &title,
+        filtered.len(),
+        selected,
+        theme,
+        state,
+        |i| format_session_picker_row(&items[filtered[i]], title_col_w, cwd_col_w),
+    );
 }
 
 fn render_centered_list(
@@ -577,10 +598,33 @@ fn render_centered_list(
     rows: &[(String, String)],
     selected: usize,
     theme: &Theme,
-    state: &mut OverlayState,
+    state: &mut OverlayGeometry,
+) {
+    render_centered_rows(
+        frame,
+        full_area,
+        title,
+        rows.len(),
+        selected,
+        theme,
+        state,
+        |i| rows[i].clone(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_centered_rows(
+    frame: &mut Frame<'_>,
+    full_area: Rect,
+    title: &str,
+    count: usize,
+    selected: usize,
+    theme: &Theme,
+    state: &mut OverlayGeometry,
+    row: impl Fn(usize) -> (String, String),
 ) {
     let box_w = full_area.width.saturating_sub(6).clamp(32, 74);
-    let box_h = (rows.len().clamp(1, 12) + 2) as u16;
+    let box_h = (count.clamp(1, 12) + 2) as u16;
     let box_h = box_h.min(full_area.height.saturating_sub(2).max(4));
     let x = full_area.x + (full_area.width.saturating_sub(box_w)) / 2;
     let y = full_area.y + (full_area.height.saturating_sub(box_h)) / 2;
@@ -588,21 +632,24 @@ fn render_centered_list(
         frame,
         Rect::new(x, y, box_w, box_h),
         title,
-        rows,
+        count,
         selected,
         theme,
         state,
+        row,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_list_box(
     frame: &mut Frame<'_>,
     rect: Rect,
     title: &str,
-    rows: &[(String, String)],
+    count: usize,
     selected: usize,
     theme: &Theme,
-    state: &mut OverlayState,
+    state: &mut OverlayGeometry,
+    row: impl Fn(usize) -> (String, String),
 ) {
     frame.render_widget(Clear, rect);
     let block = Block::default()
@@ -619,7 +666,7 @@ fn draw_list_box(
     frame.render_widget(block, rect);
     state.last_box = Some(rect);
 
-    if rows.is_empty() || inner.height == 0 {
+    if count == 0 || inner.height == 0 {
         frame.render_widget(
             Paragraph::new(Span::styled(
                 "  (无匹配项)",
@@ -630,16 +677,14 @@ fn draw_list_box(
         return;
     }
 
-    let sel = selected.min(rows.len() - 1);
+    let sel = selected.min(count - 1);
     let cap = inner.height as usize;
-    let start = sel
-        .saturating_sub(cap / 2)
-        .min(rows.len().saturating_sub(cap));
-    let end = (start + cap).min(rows.len());
+    let start = sel.saturating_sub(cap / 2).min(count.saturating_sub(cap));
+    let end = (start + cap).min(count);
 
     let mut lines = Vec::new();
-    for (offset, (left, right)) in rows[start..end].iter().enumerate() {
-        let abs = start + offset;
+    for (offset, abs) in (start..end).enumerate() {
+        let (left, right) = row(abs);
         let is_sel = abs == sel;
         let row_rect = Rect::new(inner.x, inner.y + offset as u16, inner.width, 1);
         state.item_rects.push((abs, row_rect));
@@ -670,7 +715,7 @@ fn draw_list_box(
             ),
         ];
         if !right.is_empty() {
-            let used = 2 + display_width(left) + 2;
+            let used = 2 + display_width(&left) + 2;
             if inner.width as usize > used + 4 {
                 spans.push(Span::styled(
                     format!("  {right}"),
@@ -692,7 +737,7 @@ fn render_approval_modal(
     editing_reason: bool,
     deny_reason: &str,
     theme: &Theme,
-    state: &mut OverlayState,
+    state: &mut OverlayGeometry,
 ) {
     let box_w = full_area.width.saturating_sub(6).clamp(40, 82);
     let box_h =
@@ -800,7 +845,7 @@ fn render_help_modal(
     full_area: Rect,
     scroll: usize,
     theme: &Theme,
-    state: &mut OverlayState,
+    state: &mut OverlayGeometry,
 ) {
     let box_w = full_area.width.saturating_sub(6).clamp(40, 80);
     let box_h = full_area.height.saturating_sub(4).clamp(10, 22);

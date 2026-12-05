@@ -5,8 +5,10 @@
 //! 当未挂载 `SessionStore`（如独立的工具级单元测试）时，仍保留轻量内存缓冲作为兜底。
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::File;
+use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cordis::{BoxFuture, Context, CordisError, Service};
@@ -25,9 +27,9 @@ use mizar_tools::{EVENT_TOOLS_RESULT, ToolResultEvent};
 use serde_json::json;
 
 use mizar_trajectory_core::{
-    DetectorConfig, IncrementalDetector, IncrementalFolder, Severity, TimelineMode, TraceEvent,
-    TraceEventKind, TrajectoryFinding, TrajectoryReport, TrajectorySummary, derive_timeline,
-    detect_anomalies, fold_trajectory, preview_chars,
+    DetectorConfig, IncrementalDetector, IncrementalFolder, SessionStats, Severity, TimelineMode,
+    TraceEvent, TraceEventKind, TrajectoryFinding, TrajectoryReport, TrajectorySummary,
+    derive_timeline, detect_anomalies, fold_trajectory, preview_chars,
 };
 
 use crate::export::{TraceExportMeta, TrajectoryExport, build_trajectory_export};
@@ -78,11 +80,42 @@ fn map_to_session_severity(s: Severity) -> TraceSeverity {
     }
 }
 
+enum ProjectedEntry {
+    Event(TraceEvent),
+    BlockedCall(String),
+}
+
+impl ProjectedEntry {
+    fn apply(self, blocked_ids: &mut HashSet<String>) -> Option<TraceEvent> {
+        match self {
+            Self::BlockedCall(id) => {
+                blocked_ids.insert(id);
+                None
+            }
+            Self::Event(mut ev) => {
+                if let TraceEventKind::ToolResult {
+                    tool_call_id,
+                    blocked,
+                    ..
+                } = &mut ev.kind
+                {
+                    *blocked = blocked_ids.remove(tool_call_id);
+                }
+                Some(ev)
+            }
+        }
+    }
+}
+
 fn entry_to_trace_event(
     session_id: &str,
     entry: &SessionEntry,
     blocked_ids: &mut HashSet<String>,
 ) -> Option<TraceEvent> {
+    project_entry(session_id, entry)?.apply(blocked_ids)
+}
+
+fn project_entry(session_id: &str, entry: &SessionEntry) -> Option<ProjectedEntry> {
     let kind = match &entry.event {
         SessionEvent::User { text, .. } => TraceEventKind::UserMessage { text: text.clone() },
         SessionEvent::ContextNotice { source, text, .. } => TraceEventKind::ContextNotice {
@@ -127,7 +160,7 @@ fn entry_to_trace_event(
             name: name.clone(),
             content: content.clone(),
             is_error: *is_error,
-            blocked: blocked_ids.remove(tool_call_id),
+            blocked: false,
         },
         SessionEvent::BashExecution {
             command,
@@ -225,10 +258,7 @@ fn entry_to_trace_event(
                 blocked,
                 duration_ms: _,
             } => {
-                if *blocked {
-                    blocked_ids.insert(tool_call_id.clone());
-                }
-                return None;
+                return blocked.then(|| ProjectedEntry::BlockedCall(tool_call_id.clone()));
             }
             SessionTraceEvent::Anomaly {
                 rule_id,
@@ -254,12 +284,12 @@ fn entry_to_trace_event(
         },
     };
 
-    Some(TraceEvent {
+    Some(ProjectedEntry::Event(TraceEvent {
         seq: entry.seq,
         ts_ms: entry.ts,
         session_id: session_id.to_string(),
         kind,
-    })
+    }))
 }
 
 /// 将任意 `SessionEntry` 切片映射为 `Vec<TraceEvent>`（单源派生，不额外复制底层存储）。
@@ -291,7 +321,8 @@ struct SessionTraceBuffer {
     /// 增量折叠/检测工作区（避免每次 `evaluate_and_emit_new_findings` / `inspect` 从头重扫全会话）。
     inc_mode_managed: bool,
     inc_last_entry_count: usize,
-    inc_last_entry_seq: Option<u64>,
+    managed_session: Weak<Session>,
+    revision: u64,
     inc_event_count: usize,
     inc_blocked_tool_calls: HashSet<String>,
     inc_folder: Option<IncrementalFolder>,
@@ -305,7 +336,8 @@ impl SessionTraceBuffer {
     fn reset_incremental(&mut self, session_id: &str, cfg: &DetectorConfig, managed: bool) {
         self.inc_mode_managed = managed;
         self.inc_last_entry_count = 0;
-        self.inc_last_entry_seq = None;
+        self.managed_session = Weak::new();
+        self.revision += 1;
         self.inc_event_count = 0;
         self.inc_blocked_tool_calls.clear();
         self.inc_folder = Some(IncrementalFolder::new(session_id));
@@ -337,14 +369,16 @@ impl SessionTraceBuffer {
             detector.push_event(ev, folder.records());
             self.inc_event_count += 1;
         }
+        if self.standalone_synced != self.standalone_events.len() {
+            self.revision += 1;
+        }
         self.standalone_synced = self.standalone_events.len();
     }
 
-    fn drain_new_findings(&mut self, cfg: &DetectorConfig) -> Vec<TrajectoryFinding> {
+    fn drain_new_findings(&mut self) -> Vec<TrajectoryFinding> {
         let Some(detector) = self.inc_detector.as_ref() else {
             return Vec::new();
         };
-        let _ = cfg;
         let candidates =
             detector.collect_new_findings(self.settled_event_cursor, self.settled_r06_cursor);
         self.settled_event_cursor = detector.settled_event_len();
@@ -361,20 +395,42 @@ impl SessionTraceBuffer {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct TrajectoryStatsSummary {
+    pub stats: SessionStats,
+    pub event_count: usize,
+    pub findings_count: usize,
+    pub has_errors: bool,
+}
+
+impl TrajectoryStatsSummary {
+    fn for_list(self, session_id: String) -> TrajectorySummary {
+        TrajectorySummary {
+            session_id,
+            event_count: self.event_count,
+            turns: self.stats.turns,
+            steps: self.stats.steps,
+            tool_calls: self.stats.tool_calls,
+            findings_count: self.findings_count,
+            has_errors: self.has_errors,
+        }
+    }
+}
+
+pub type AnomalyFinding = TrajectoryFinding;
+
+struct CachedReport {
+    revision: u64,
+    mode: TimelineMode,
+    report: Arc<TrajectoryReport>,
+}
+
 pub struct TrajectoryRuntime {
     ctx: Context,
     config: TrajectoryConfig,
     buffers: Mutex<HashMap<String, SessionTraceBuffer>>,
-}
-
-enum ManagedDelta {
-    UpToDate,
-    Reset(Vec<SessionEntry>, Option<u64>),
-    Append {
-        start_idx: usize,
-        entries: Vec<SessionEntry>,
-        last_seq: Option<u64>,
-    },
+    reports: Mutex<VecDeque<CachedReport>>,
+    export_files: Mutex<VecDeque<(String, File)>>,
 }
 
 impl TrajectoryRuntime {
@@ -391,95 +447,98 @@ impl TrajectoryRuntime {
     }
 
     /// 以短锁增量同步受 `Session` 管理的轨迹状态，仅复制并折叠新增条目切片。
-    fn sync_managed_session(&self, session: &Session) {
-        let (prev_count, prev_last_seq, need_init) = {
+    fn sync_managed_session(&self, session: &Arc<Session>) {
+        let source = Arc::downgrade(session);
+        let start = {
             let mut buffers = self.buffers.lock().unwrap();
             let buf = buffers.entry(session.id.clone()).or_default();
-            if buf.inc_folder.is_none() || buf.inc_detector.is_none() || !buf.inc_mode_managed {
-                buf.reset_incremental(&session.id, &self.config.detector, true);
-            }
-            (
-                buf.inc_last_entry_count,
-                buf.inc_last_entry_seq,
-                buf.inc_folder.is_none(),
-            )
-        };
-        let _ = need_init;
-
-        let delta = session.with_all_entries(|entries| {
-            let valid_prefix = entries.len() >= prev_count
-                && (prev_count == 0 || entries.get(prev_count - 1).map(|e| e.seq) == prev_last_seq);
-            if valid_prefix {
-                if entries.len() == prev_count {
-                    ManagedDelta::UpToDate
-                } else {
-                    ManagedDelta::Append {
-                        start_idx: prev_count,
-                        entries: entries[prev_count..].to_vec(),
-                        last_seq: entries.last().map(|e| e.seq),
-                    }
+            if !buf.managed_session.ptr_eq(&source) {
+                if buf.inc_mode_managed {
+                    buf.emitted_finding_keys.clear();
                 }
-            } else {
-                ManagedDelta::Reset(entries.to_vec(), entries.last().map(|e| e.seq))
+                buf.reset_incremental(&session.id, &self.config.detector, true);
+                buf.managed_session = source.clone();
             }
-        });
-
-        let (batch_start, batch, target_last_seq, is_reset) = match delta {
-            ManagedDelta::UpToDate => return,
-            ManagedDelta::Reset(all, seq) => (0, all, seq, true),
-            ManagedDelta::Append {
-                start_idx,
-                entries,
-                last_seq,
-            } => (start_idx, entries, last_seq, false),
+            buf.inc_last_entry_count
         };
-
-        let mut buffers = self.buffers.lock().unwrap();
-        let buf = buffers.entry(session.id.clone()).or_default();
-        if is_reset || !buf.inc_mode_managed || buf.inc_folder.is_none() {
-            buf.reset_incremental(&session.id, &self.config.detector, true);
-        }
-        let batch_end = batch_start + batch.len();
-        if buf.inc_last_entry_count >= batch_end || buf.inc_last_entry_count < batch_start {
+        let (end, updates) = session.with_all_entries(|entries| {
+            let updates: Vec<_> = entries[start..]
+                .iter()
+                .enumerate()
+                .filter_map(|(offset, entry)| {
+                    Some((start + offset, project_entry(&session.id, entry)?))
+                })
+                .collect();
+            (entries.len(), updates)
+        });
+        if end == start {
             return;
         }
-        let skip = buf.inc_last_entry_count - batch_start;
-        let SessionTraceBuffer {
-            inc_folder,
-            inc_detector,
-            inc_blocked_tool_calls,
-            inc_event_count,
-            inc_last_entry_count,
-            inc_last_entry_seq,
-            ..
-        } = buf;
-        let folder = inc_folder.as_mut().expect("folder initialized");
-        let detector = inc_detector.as_mut().expect("detector initialized");
-        for entry in &batch[skip..] {
-            if let Some(ev) = entry_to_trace_event(&session.id, entry, inc_blocked_tool_calls) {
-                folder.push_event(&ev);
-                detector.push_event(&ev, folder.records());
-                *inc_event_count += 1;
+        let mut buffers = self.buffers.lock().unwrap();
+        let buf = buffers.get_mut(&session.id).expect("session buffer exists");
+        if !buf.managed_session.ptr_eq(&source) || end <= buf.inc_last_entry_count {
+            return;
+        }
+        let folder = buf.inc_folder.as_mut().expect("folder initialized");
+        let detector = buf.inc_detector.as_mut().expect("detector initialized");
+        for (idx, update) in updates {
+            if idx >= buf.inc_last_entry_count
+                && let Some(event) = update.apply(&mut buf.inc_blocked_tool_calls)
+            {
+                folder.push_event(&event);
+                detector.push_event(&event, folder.records());
+                buf.inc_event_count += 1;
             }
         }
-        *inc_last_entry_count = batch_end;
-        *inc_last_entry_seq = target_last_seq;
+        buf.inc_last_entry_count = end;
+        buf.revision += 1;
+    }
+
+    fn with_synced_buffer<R>(
+        &self,
+        session_id: &str,
+        f: impl FnOnce(&mut SessionTraceBuffer) -> R,
+    ) -> Option<R> {
+        if let Some(session) = self.resolve_session(session_id) {
+            self.sync_managed_session(&session);
+            return self.buffers.lock().unwrap().get_mut(session_id).map(f);
+        }
+        let mut buffers = self.buffers.lock().unwrap();
+        let buf = buffers.get_mut(session_id)?;
+        buf.sync_standalone(session_id, &self.config.detector);
+        Some(f(buf))
     }
 
     fn write_export_line(&self, session_id: &str, event: &TraceEvent) {
-        if let Some(dir) = &self.config.export_dir {
-            let _ = std::fs::create_dir_all(dir);
-            let file_path = dir.join(format!("{session_id}.jsonl"));
-            if let Ok(line) = serde_json::to_string(event) {
-                use std::io::Write;
-                if let Ok(mut file) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(file_path)
-                {
-                    let _ = writeln!(file, "{line}");
-                }
+        let Some(dir) = &self.config.export_dir else {
+            return;
+        };
+        let Ok(mut line) = serde_json::to_vec(event) else {
+            return;
+        };
+        line.push(b'\n');
+        let mut files = self.export_files.lock().unwrap();
+        let mut file = if let Some(pos) = files.iter().position(|(id, _)| id == session_id) {
+            files.remove(pos).unwrap()
+        } else {
+            if std::fs::create_dir_all(dir).is_err() {
+                return;
             }
+            let Ok(file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(format!("{session_id}.jsonl")))
+            else {
+                return;
+            };
+            (session_id.to_owned(), file)
+        };
+        if file.1.write_all(&line).is_ok() {
+            const MAX_OPEN_FILES: usize = 32;
+            if files.len() == MAX_OPEN_FILES {
+                files.pop_front();
+            }
+            files.push_back(file);
         }
     }
 
@@ -519,20 +578,10 @@ impl TrajectoryRuntime {
     }
 
     fn evaluate_and_emit_new_findings(&self, session_id: &str) {
-        let new_findings = if let Some(session) = self.resolve_session(session_id) {
-            self.sync_managed_session(&session);
-            let mut buffers = self.buffers.lock().unwrap();
-            let Some(buf) = buffers.get_mut(session_id) else {
-                return;
-            };
-            buf.drain_new_findings(&self.config.detector)
-        } else {
-            let mut buffers = self.buffers.lock().unwrap();
-            let Some(buf) = buffers.get_mut(session_id) else {
-                return;
-            };
-            buf.sync_standalone(session_id, &self.config.detector);
-            buf.drain_new_findings(&self.config.detector)
+        let Some(new_findings) =
+            self.with_synced_buffer(session_id, SessionTraceBuffer::drain_new_findings)
+        else {
+            return;
         };
         for finding in new_findings {
             self.ctx.emit(
@@ -559,42 +608,94 @@ impl TrajectoryRuntime {
 
     /// 对指定会话（内存激活或 JSONL 持久化历史）做一次完整轨迹折叠、时间轴投影与异常检测。
     pub fn inspect(&self, session_id: &str, mode: TimelineMode) -> Option<TrajectoryReport> {
-        if let Some(session) = self.resolve_session(session_id) {
-            self.sync_managed_session(&session);
-            let (snapshot, findings) = {
-                let buffers = self.buffers.lock().unwrap();
-                let buf = buffers.get(session_id)?;
-                let folder = buf.inc_folder.as_ref()?;
-                let detector = buf.inc_detector.as_ref()?;
-                (
-                    folder.snapshot(),
-                    detector.findings_with_guards(folder.records()),
-                )
-            };
-            let timeline = derive_timeline(&snapshot.records, mode);
-            return Some(TrajectoryReport {
-                snapshot,
-                timeline,
-                findings,
-            });
-        }
+        self.inspect_shared(session_id, mode)
+            .map(|report| (*report).clone())
+    }
 
-        let (snapshot, findings) = {
-            let mut buffers = self.buffers.lock().unwrap();
-            let buf = buffers.get_mut(session_id)?;
-            buf.sync_standalone(session_id, &self.config.detector);
-            let folder = buf.inc_folder.as_ref()?;
-            let detector = buf.inc_detector.as_ref()?;
-            (
-                folder.snapshot(),
-                detector.findings_with_guards(folder.records()),
-            )
+    /// 复用同一版本与时间轴模式的完整报告；引用在下一次记录回填后仍是原版本的快照。
+    pub fn inspect_shared(
+        &self,
+        session_id: &str,
+        mode: TimelineMode,
+    ) -> Option<Arc<TrajectoryReport>> {
+        let snapshot = self.with_synced_buffer(session_id, |buf| {
+            if let Some(cached) = self.reports.lock().unwrap().iter().find(|r| {
+                r.revision == buf.revision
+                    && r.mode == mode
+                    && r.report.snapshot.session_id == session_id
+            }) {
+                return Err(Arc::clone(&cached.report));
+            }
+            let folder = buf.inc_folder.as_ref().expect("folder initialized");
+            let findings = buf
+                .inc_detector
+                .as_ref()
+                .expect("detector initialized")
+                .findings_with_guards(folder.records());
+            Ok((buf.revision, folder.snapshot(), findings))
+        })?;
+        let (revision, snapshot, findings) = match snapshot {
+            Ok(parts) => parts,
+            Err(hit) => return Some(hit),
         };
         let timeline = derive_timeline(&snapshot.records, mode);
-        Some(TrajectoryReport {
+        let report = Arc::new(TrajectoryReport {
             snapshot,
             timeline,
             findings,
+        });
+        let mut reports = self.reports.lock().unwrap();
+        for cached in reports
+            .iter()
+            .filter(|r| r.report.snapshot.session_id == session_id)
+        {
+            if cached.revision > revision {
+                return Some(report);
+            }
+            if cached.revision == revision && cached.mode == mode {
+                return Some(cached.report.clone());
+            }
+        }
+        reports.retain(|r| r.report.snapshot.session_id != session_id || r.revision == revision);
+        const MAX_REPORTS: usize = 8;
+        if reports.len() == MAX_REPORTS {
+            reports.pop_front();
+        }
+        reports.push_back(CachedReport {
+            revision,
+            mode,
+            report: Arc::clone(&report),
+        });
+        Some(report)
+    }
+
+    /// 仅返回当前告警，保留在线守卫去重与尚未闭合的尾链。
+    pub fn findings_only(&self, session_id: &str) -> Vec<AnomalyFinding> {
+        self.with_synced_buffer(session_id, |buf| {
+            let folder = buf.inc_folder.as_ref().expect("folder initialized");
+            buf.inc_detector
+                .as_ref()
+                .expect("detector initialized")
+                .findings_with_guards(folder.records())
+        })
+        .unwrap_or_default()
+    }
+
+    /// 读取整场会话的统计与告警计数。
+    pub fn summary(&self, session_id: &str) -> Option<TrajectoryStatsSummary> {
+        self.with_synced_buffer(session_id, |buf| {
+            let folder = buf.inc_folder.as_ref().expect("folder initialized");
+            let (findings_count, has_errors) = buf
+                .inc_detector
+                .as_ref()
+                .expect("detector initialized")
+                .finding_counts_with_guards(folder.records());
+            TrajectoryStatsSummary {
+                stats: folder.stats().clone(),
+                event_count: buf.inc_event_count,
+                findings_count,
+                has_errors,
+            }
         })
     }
 
@@ -658,27 +759,8 @@ impl TrajectoryRuntime {
                 if !seen.insert(s.id.clone()) {
                     continue;
                 }
-                self.sync_managed_session(&s);
-                let summary_opt = {
-                    let buffers = self.buffers.lock().unwrap();
-                    buffers.get(&s.id).and_then(|buf| {
-                        let folder = buf.inc_folder.as_ref()?;
-                        let detector = buf.inc_detector.as_ref()?;
-                        let findings = detector.findings_with_guards(folder.records());
-                        let stats = folder.stats();
-                        Some(TrajectorySummary {
-                            session_id: s.id.clone(),
-                            event_count: buf.inc_event_count,
-                            turns: stats.turns,
-                            steps: stats.steps,
-                            tool_calls: stats.tool_calls,
-                            findings_count: findings.len(),
-                            has_errors: findings.iter().any(|f| f.severity == Severity::Error),
-                        })
-                    })
-                };
-                if let Some(sum) = summary_opt {
-                    summaries.push(sum);
+                if let Some(summary) = self.summary(&s.id) {
+                    summaries.push(summary.for_list(s.id.clone()));
                 }
             }
         }
@@ -724,24 +806,8 @@ impl TrajectoryRuntime {
                 .collect()
         };
         for id in standalone_ids {
-            let mut buffers = self.buffers.lock().unwrap();
-            if let Some(buf) = buffers.get_mut(&id) {
-                buf.sync_standalone(&id, &self.config.detector);
-                if let (Some(folder), Some(detector)) =
-                    (buf.inc_folder.as_ref(), buf.inc_detector.as_ref())
-                {
-                    let findings = detector.findings_with_guards(folder.records());
-                    let stats = folder.stats();
-                    summaries.push(TrajectorySummary {
-                        session_id: id,
-                        event_count: buf.inc_event_count,
-                        turns: stats.turns,
-                        steps: stats.steps,
-                        tool_calls: stats.tool_calls,
-                        findings_count: findings.len(),
-                        has_errors: findings.iter().any(|f| f.severity == Severity::Error),
-                    });
-                }
+            if let Some(summary) = self.summary(&id) {
+                summaries.push(summary.for_list(id));
             }
         }
 
@@ -821,6 +887,8 @@ impl Service for TrajectoryRuntime {
             ctx: ctx.clone(),
             config,
             buffers: Mutex::new(HashMap::new()),
+            reports: Mutex::new(VecDeque::new()),
+            export_files: Mutex::new(VecDeque::new()),
         }))
     }
 

@@ -63,14 +63,15 @@ fn property_key(name: &str) -> String {
 }
 
 fn union_types(types: Vec<String>) -> String {
+    let mut seen = HashSet::new();
     let mut unique = Vec::new();
-    for ty in types {
-        if !unique.contains(&ty) {
-            unique.push(ty);
+    for ty in &types {
+        if ty == "unknown" {
+            return "unknown".into();
         }
-    }
-    if unique.iter().any(|t| t == "unknown") {
-        return "unknown".to_string();
+        if seen.insert(ty.as_str()) {
+            unique.push(ty.as_str());
+        }
     }
     if unique.is_empty() {
         "never".to_string()

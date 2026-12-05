@@ -73,7 +73,52 @@ struct CatalogState {
 #[derive(Debug, Clone)]
 struct PublishedCatalogRecord {
     seq: u64,
-    state: CatalogState,
+    state: Arc<CatalogState>,
+}
+
+struct CachedView {
+    summaries: std::sync::Weak<Vec<SkillSummary>>,
+    max_desc_len: usize,
+    state: Arc<CatalogState>,
+}
+
+#[derive(Default)]
+struct PublishedCatalogs {
+    sessions: HashMap<String, PublishedCatalogRecord>,
+    views: Vec<CachedView>,
+}
+
+impl PublishedCatalogs {
+    fn view(
+        &mut self,
+        summaries: &Arc<Vec<SkillSummary>>,
+        max_desc_len: usize,
+        complete: bool,
+        read_mode: FileReadMode,
+    ) -> Arc<CatalogState> {
+        self.views.retain(|view| view.summaries.strong_count() != 0);
+        let key = Arc::downgrade(summaries);
+        if let Some(view) = self.views.iter().find(|v| {
+            v.summaries.ptr_eq(&key)
+                && v.max_desc_len == max_desc_len
+                && v.state.incomplete != complete
+                && v.state.read_mode == read_mode
+        }) {
+            return view.state.clone();
+        }
+        let state = Arc::new(build_catalog_state(
+            summaries,
+            max_desc_len,
+            !complete,
+            read_mode,
+        ));
+        self.views.push(CachedView {
+            summaries: key,
+            max_desc_len,
+            state: state.clone(),
+        });
+        state
+    }
 }
 
 fn normalize_catalog_description(raw: &str, max_len: usize) -> String {
@@ -235,10 +280,10 @@ async fn collect_catalog_notice(
     session: &mizar_session::Session,
     lookup: &SkillLookupOptions,
     max_desc_len: usize,
-    published_map: &Mutex<HashMap<String, PublishedCatalogRecord>>,
+    published_map: &Mutex<PublishedCatalogs>,
 ) -> Option<String> {
     let read_mode = ctx.tools().ok().and_then(|rt| {
-        let declared = rt.list_declared(Some(&session.id));
+        let declared = rt.declared_infos(Some(&session.id));
         if declared.iter().any(|t| t.name == "read") {
             Some(FileReadMode::Read)
         } else if declared.iter().any(|t| t.name == "bash") {
@@ -248,13 +293,17 @@ async fn collect_catalog_notice(
         }
     })?;
 
-    let snap = reg.snapshot(lookup.clone()).await;
+    let (summaries, complete) = reg.shared_summaries(lookup).await;
     if lookup.cancel.is_cancelled() {
         return None;
     }
-    let next_state = build_catalog_state(&snap.skills, max_desc_len, !snap.complete, read_mode);
-
-    let prev_record = published_map.lock().unwrap().get(&session.id).cloned();
+    let (prev_record, next_state) = {
+        let mut published = published_map.lock().unwrap();
+        (
+            published.sessions.get(&session.id).cloned(),
+            published.view(&summaries, max_desc_len, complete, read_mode),
+        )
+    };
     let (prev_still_visible, latest_catalog) = session.with_visible_entries(|entries| {
         let still_vis = prev_record.as_ref().is_some_and(|rec| {
             entries.iter().any(|entry| {
@@ -266,12 +315,18 @@ async fn collect_catalog_notice(
                     )
             })
         });
-        let latest = entries.iter().rev().find_map(|entry| match &entry.event {
-            SessionEvent::ContextNotice { source, text, .. } if source == SKILL_CATALOG_SOURCE => {
-                Some((entry.seq, text.clone()))
-            }
-            _ => None,
-        });
+        let latest = (!still_vis)
+            .then(|| {
+                entries.iter().rev().find_map(|entry| match &entry.event {
+                    SessionEvent::ContextNotice { source, text, .. }
+                        if source == SKILL_CATALOG_SOURCE =>
+                    {
+                        Some((entry.seq, text.clone()))
+                    }
+                    _ => None,
+                })
+            })
+            .flatten();
         (still_vis, latest)
     });
 
@@ -287,7 +342,7 @@ async fn collect_catalog_notice(
         let matches_initial = *latest_text == render_catalog_message(&next_state, false);
         let matches_update = *latest_text == render_catalog_message(&next_state, true);
         if matches_initial || matches_update {
-            published_map.lock().unwrap().insert(
+            published_map.lock().unwrap().sessions.insert(
                 session.id.clone(),
                 PublishedCatalogRecord {
                     seq: latest_seq,
@@ -299,7 +354,7 @@ async fn collect_catalog_notice(
     }
 
     let should_emit = match prev_state {
-        Some(ref prev) => *prev != next_state,
+        Some(ref prev) => !Arc::ptr_eq(prev, &next_state) && *prev != next_state,
         None => !next_state.entries.is_empty() || next_state.incomplete,
     };
     if !should_emit {
@@ -308,7 +363,7 @@ async fn collect_catalog_notice(
 
     let is_update = prev_record.is_some() || latest_catalog.is_some();
     let rendered = render_catalog_message(&next_state, is_update);
-    published_map.lock().unwrap().insert(
+    published_map.lock().unwrap().sessions.insert(
         session.id.clone(),
         PublishedCatalogRecord {
             seq: u64::MAX,
@@ -462,8 +517,7 @@ impl Plugin for SkillsPlugin {
 
             // 1）首轮用户消息落盘前通过 `agent/prepare-turn` 按严格顺序注入 `<available_skills>` 与 `/<name>` `<skill_content>`；
             // 2）每步模型请求前兜底检查目录增量（如压后重注）及用户中途 steer 携带的新手势。
-            let published_catalogs: Arc<Mutex<HashMap<String, PublishedCatalogRecord>>> =
-                Arc::new(Mutex::new(HashMap::new()));
+            let published_catalogs = Arc::new(Mutex::new(PublishedCatalogs::default()));
             let processed_gesture_seqs: Arc<Mutex<HashMap<String, u64>>> =
                 Arc::new(Mutex::new(HashMap::new()));
             let prepared_turns: Arc<Mutex<HashMap<String, u64>>> =
@@ -515,7 +569,7 @@ impl Plugin for SkillsPlugin {
                                 if let Some(last_seq) =
                                     session.with_visible_entries(|e| e.last().map(|x| x.seq))
                                     && let Some(rec) =
-                                        published_map.lock().unwrap().get_mut(&session.id)
+                                        published_map.lock().unwrap().sessions.get_mut(&session.id)
                                 {
                                     rec.seq = last_seq;
                                 }
@@ -586,7 +640,7 @@ impl Plugin for SkillsPlugin {
                             if let Some(last_seq) =
                                 session.with_visible_entries(|e| e.last().map(|x| x.seq))
                                 && let Some(rec) =
-                                    published_map.lock().unwrap().get_mut(&session.id)
+                                    published_map.lock().unwrap().sessions.get_mut(&session.id)
                             {
                                 rec.seq = last_seq;
                             }

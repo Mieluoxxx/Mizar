@@ -1,6 +1,8 @@
 //! 终端 I/O 与帧渲染节流：同步缓冲输出、双模终端重建、Inline 原生滚屏冲刷与脏帧门控。
 
-use std::sync::{Arc, Mutex};
+use std::io::{self, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::event::{Event as TermEvent, EventStream, KeyEventKind, MouseEventKind};
 use futures::StreamExt;
@@ -11,76 +13,49 @@ use mizar_tui_ui::ui::{build_item_lines_for_scrollback_at, build_welcome_lines_f
 use ratatui::backend::CrosstermBackend;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 
-/// 把单帧 `BSU + ratatui 差分序列 + ESU` 压进同一个缓冲 Writer 并阻止中间提前 flush，
-/// 让终端整帧通过单次底层 `write()` 系统调用原子落盘，减少切帧闪烁与 syscall 开销。
-pub(super) struct SyncWriterInner<W: std::io::Write> {
-    inner: W,
-    defer_flush: bool,
+pub(super) struct FrameWriter {
+    bytes: Vec<u8>,
+    defer_flush: Arc<AtomicBool>,
 }
 
-impl<W: std::io::Write> SyncWriterInner<W> {
-    pub(super) fn new(inner: W) -> Self {
-        Self {
-            inner,
-            defer_flush: false,
-        }
+impl Write for FrameWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
     }
 
-    pub(super) fn begin_sync_frame(&mut self) -> std::io::Result<()> {
-        self.defer_flush = true;
-        self.inner.write_all(BEGIN_SYNCHRONIZED_OUTPUT.as_bytes())
-    }
-
-    pub(super) fn end_sync_frame(&mut self) -> std::io::Result<()> {
-        self.defer_flush = false;
-        self.inner.write_all(END_SYNCHRONIZED_OUTPUT.as_bytes())?;
-        self.inner.flush()
-    }
-}
-
-impl<W: std::io::Write> std::io::Write for SyncWriterInner<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.inner.write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        if self.defer_flush {
+    fn flush(&mut self) -> io::Result<()> {
+        if self.defer_flush.load(Ordering::Relaxed) {
             return Ok(());
         }
-        self.inner.flush()
-    }
-}
-
-#[derive(Clone)]
-pub(super) struct SharedSyncWriter {
-    inner: Arc<Mutex<SyncWriterInner<std::io::BufWriter<std::io::Stdout>>>>,
-}
-
-impl std::io::Write for SharedSyncWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.inner.lock().unwrap().write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.lock().unwrap().flush()
+        let mut out = io::stdout().lock();
+        let result = out.write_all(&self.bytes);
+        self.bytes.clear();
+        result?;
+        out.flush()
     }
 }
 
 pub(super) struct ManagedTerminal {
-    pub(super) terminal: Terminal<CrosstermBackend<SharedSyncWriter>>,
-    sync: SharedSyncWriter,
+    pub(super) terminal: Terminal<CrosstermBackend<FrameWriter>>,
+    defer_flush: Arc<AtomicBool>,
 }
 
 impl ManagedTerminal {
-    pub(super) fn draw_synced<F>(&mut self, render_cb: F) -> std::io::Result<()>
+    pub(super) fn draw_synced<F>(&mut self, render_cb: F) -> io::Result<()>
     where
         F: FnOnce(&mut ratatui::Frame<'_>),
     {
-        let _ = self.sync.inner.lock().unwrap().begin_sync_frame();
-        let draw_res = self.terminal.draw(render_cb);
-        let end_res = self.sync.inner.lock().unwrap().end_sync_frame();
-        draw_res?;
-        end_res
+        self.terminal
+            .backend_mut()
+            .write_all(BEGIN_SYNCHRONIZED_OUTPUT.as_bytes())?;
+        self.defer_flush.store(true, Ordering::Relaxed);
+        let draw = self.terminal.draw(render_cb).map(|_| ());
+        self.defer_flush.store(false, Ordering::Relaxed);
+        let backend = self.terminal.backend_mut();
+        backend.write_all(END_SYNCHRONIZED_OUTPUT.as_bytes())?;
+        backend.flush()?;
+        draw
     }
 }
 
@@ -105,11 +80,13 @@ pub(super) fn handle_term_event_dirty(app: &mut AppState, ev: TermEvent) -> (App
         }
         TermEvent::Mouse(mouse) => {
             if matches!(mouse.kind, MouseEventKind::Moved) {
+                if app.trajectory_scene.open {
+                    return (AppAction::None, false);
+                }
                 let prev = (app.side_panel.hovered_divider, app.hovered_rail_row);
                 let act = app.handle_mouse(mouse);
                 let dirty = act != AppAction::None
                     || app.overlay.is_open()
-                    || app.trajectory_scene.open
                     || (app.side_panel.hovered_divider, app.hovered_rail_row) != prev;
                 return (act, dirty);
             }
@@ -140,7 +117,7 @@ pub(super) fn process_loop_ui_msg_dirty(
         msg,
         LoopClientMsg::Bus(UiEvent::TextDelta { .. } | UiEvent::ReasoningDelta { .. })
     );
-    let had_assistant = matches!(app.items.last(), Some(ChatItem::Assistant { .. }));
+    let had_assistant = matches!(app.items().last(), Some(ChatItem::Assistant { .. }));
     let prev_reveal_gen = app.reveal.generation();
 
     let action = super::process_loop_ui_msg(app, task_state, msg);
@@ -157,12 +134,11 @@ pub(super) fn process_loop_ui_msg_dirty(
 }
 
 pub(super) fn create_terminal(mode: ScreenMode) -> Result<BufferedTerminal, std::io::Error> {
-    let sync = SharedSyncWriter {
-        inner: Arc::new(Mutex::new(SyncWriterInner::new(
-            std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout()),
-        ))),
-    };
-    let backend = CrosstermBackend::new(sync.clone());
+    let defer_flush = Arc::new(AtomicBool::new(false));
+    let backend = CrosstermBackend::new(FrameWriter {
+        bytes: Vec::with_capacity(64 * 1024),
+        defer_flush: defer_flush.clone(),
+    });
     let terminal = match mode {
         ScreenMode::Fullscreen => {
             let mut t = Terminal::new(backend)?;
@@ -180,53 +156,44 @@ pub(super) fn create_terminal(mode: ScreenMode) -> Result<BufferedTerminal, std:
             )?
         }
     };
-    Ok(ManagedTerminal { terminal, sync })
+    Ok(ManagedTerminal {
+        terminal,
+        defer_flush,
+    })
 }
 
-pub(super) fn insert_scrollback_lines<B: ratatui::backend::Backend>(
+fn insert_scrollback_lines<B: ratatui::backend::Backend>(
     terminal: &mut Terminal<B>,
     lines: &[ratatui::text::Line<'static>],
-    chunk_max: usize,
-) {
-    for chunk in lines.chunks(chunk_max) {
-        let h = chunk.len() as u16;
-        let _ = terminal.insert_before(h, |buf| {
-            for (row_off, line) in chunk.iter().enumerate() {
-                buf.set_line(
-                    buf.area.x,
-                    buf.area.y + row_off as u16,
-                    line,
-                    buf.area.width,
-                );
-            }
-        });
-    }
+) -> Result<(), B::Error> {
+    terminal.insert_before(lines.len() as u16, |buf| {
+        for (row, line) in lines.iter().enumerate() {
+            buf.set_line(buf.area.x, buf.area.y + row as u16, line, buf.area.width);
+        }
+    })
 }
 
 pub(super) fn flush_inline_scrollback<B: ratatui::backend::Backend>(
     terminal: &mut Terminal<B>,
     app: &mut AppState,
-) {
-    if app.inline_committed_items >= app.items.len() {
-        return;
+) -> Result<bool, B::Error> {
+    if app.inline_committed_items >= app.items().len() {
+        return Ok(false);
     }
-    let Ok(size) = terminal.size() else {
-        return;
-    };
-    let width = size.width.max(20) as usize;
-    let chunk_max = size.height.saturating_sub(2).max(4) as usize;
-
-    // 首次写入原生 scrollback 时先写入欢迎页序言（含 1 行尾空行），切回全屏再返 Inline 不重复追加
+    let size = terminal.size()?;
+    let width = usize::from(size.width.max(20));
+    let batch_size = usize::from(size.height.saturating_sub(2).clamp(4, 24));
     if !app.inline_welcome_committed {
-        let welcome_lines = build_welcome_lines_for_scrollback(app, width);
-        insert_scrollback_lines(terminal, &welcome_lines, chunk_max);
+        for chunk in build_welcome_lines_for_scrollback(app, width).chunks(batch_size) {
+            insert_scrollback_lines(terminal, chunk)?;
+        }
         app.inline_welcome_committed = true;
     }
-
-    while app.inline_committed_items < app.items.len() {
-        let idx = app.inline_committed_items;
+    let mut batch = Vec::with_capacity(batch_size);
+    let mut emitted = 0;
+    for idx in app.inline_committed_items..app.items().len() {
         let lines = build_item_lines_for_scrollback_at(
-            &app.items,
+            app.items(),
             idx,
             &app.tool_extras,
             width,
@@ -235,7 +202,26 @@ pub(super) fn flush_inline_scrollback<B: ratatui::backend::Backend>(
             app.show_thinking,
             app.verbose_expanded,
         );
-        insert_scrollback_lines(terminal, &lines, chunk_max);
-        app.inline_committed_items += 1;
+        for line in lines {
+            batch.push(line);
+            if batch.len() == batch_size {
+                insert_scrollback_lines(terminal, &batch)?;
+                emitted += batch.len();
+                batch.clear();
+                app.inline_committed_items = idx;
+            }
+        }
+        if emitted >= batch_size * 4 {
+            if !batch.is_empty() {
+                insert_scrollback_lines(terminal, &batch)?;
+            }
+            app.inline_committed_items = idx + 1;
+            return Ok(app.inline_committed_items < app.items().len());
+        }
     }
+    if !batch.is_empty() {
+        insert_scrollback_lines(terminal, &batch)?;
+    }
+    app.inline_committed_items = app.items().len();
+    Ok(false)
 }

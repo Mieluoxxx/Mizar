@@ -148,7 +148,7 @@ pub struct McpServerStatus {
 struct ConnectedServer {
     entry: LoadedMcpEntry,
     client: Arc<McpClient>,
-    cleanups: Vec<Cleanup>,
+    cleanup: Cleanup,
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -195,6 +195,30 @@ impl McpManager {
         }
     }
 
+    /// Wait until each named, enabled server has either published its tools or failed.
+    pub async fn wait_ready_for(&self, names: &[String]) {
+        loop {
+            let notified = self.ready_notify.notified();
+            if *self.phase.lock().unwrap() != McpManagerPhase::Initializing {
+                return;
+            }
+            let pending = {
+                let statuses = self.statuses.lock().unwrap();
+                self.config.entries.iter().any(|e| {
+                    e.config.enabled
+                        && names.contains(&e.name)
+                        && statuses
+                            .get(&e.name)
+                            .is_none_or(|s| matches!(s.state, McpConnectionState::Connecting))
+                })
+            };
+            if !pending {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     pub fn needs_initial_catalog(&self, include: Option<&[String]>) -> bool {
         let mut enabled = self
             .config
@@ -226,6 +250,63 @@ impl McpManager {
                 && !s.config.uses_exposure(McpExposure::Codemode)
                 && !s.config.uses_exposure(McpExposure::Deferred)
         })
+    }
+
+    /// 仅等待首步真正需要的 MCP 服务就绪；当 `include` 只显式指向具体服务前缀时跳过无关慢服务。
+    pub async fn wait_for_initial_catalog(&self, include: Option<&[String]>) {
+        if !self.needs_initial_catalog(include) {
+            return;
+        }
+        if let Some(patterns) = include {
+            let mut targeted_namespaces: Vec<String> = Vec::new();
+            let mut requires_all = false;
+            for pattern in patterns {
+                let prefix = pattern.split('*').next().unwrap_or(pattern);
+                let matches_global_mcp = (pattern.contains('*') && "mcp__".starts_with(prefix))
+                    || [
+                        "tool_search",
+                        LIST_MCP_RESOURCES_TOOL,
+                        LIST_MCP_RESOURCE_TEMPLATES_TOOL,
+                        READ_MCP_RESOURCE_TOOL,
+                    ]
+                    .iter()
+                    .any(|name| mizar_tools::wildcard_matches(pattern, name));
+                if matches_global_mcp {
+                    requires_all = true;
+                    break;
+                }
+                if let Some(rest) = pattern.strip_prefix("mcp__") {
+                    if let Some((server_part, _)) = rest.split_once("__")
+                        && !server_part.is_empty()
+                        && !server_part.contains('*')
+                    {
+                        let ns = format!("mcp__{server_part}");
+                        if !targeted_namespaces.contains(&ns) {
+                            targeted_namespaces.push(ns);
+                        }
+                    } else {
+                        requires_all = true;
+                        break;
+                    }
+                }
+            }
+            if !requires_all && !targeted_namespaces.is_empty() {
+                let names: Vec<String> = self
+                    .config
+                    .entries
+                    .iter()
+                    .filter(|e| {
+                        e.config.enabled && targeted_namespaces.contains(&mcp_namespace(&e.name))
+                    })
+                    .map(|e| e.name.clone())
+                    .collect();
+                if !names.is_empty() {
+                    self.wait_ready_for(&names).await;
+                }
+                return;
+            }
+        }
+        self.wait_ready().await;
     }
 
     pub fn statuses(&self) -> Vec<McpServerStatus> {
@@ -315,7 +396,7 @@ impl McpManager {
 
     pub async fn connect_configured(&self) {
         let _guard = self.connect_lock.lock().await;
-        if self.is_closing_or_closed() {
+        if *self.phase.lock().unwrap() != McpManagerPhase::Initializing {
             self.ready_notify.notify_waiters();
             return;
         }
@@ -345,22 +426,66 @@ impl McpManager {
             }
         }
 
-        for entry in entries {
-            if self.is_closing_or_closed() {
+        let enabled: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.config.enabled)
+            .collect();
+        let mut pending = tokio::task::JoinSet::new();
+        let mut task_ids = HashMap::new();
+        let mut completed = HashMap::new();
+        let mut launch = 0;
+        let mut commit = 0;
+        loop {
+            while pending.len() < 8 && launch < enabled.len() && !self.connect_cancel.is_cancelled()
+            {
+                let entry = enabled[launch].clone();
+                let workspace = self.workspace.clone();
+                let cancel = self.connect_cancel.clone();
+                let logger = self.logger();
+                let task = pending.spawn(async move {
+                    let client =
+                        McpClient::connect(&entry.name, &entry.config, &workspace, logger, &cancel)
+                            .await?;
+                    let result = tokio::select! {
+                        _ = cancel.cancelled() => Err(transport::McpError::Cancelled),
+                        res = client.list_all_tools(&cancel) => res,
+                    };
+                    match result {
+                        Ok(tools) => Ok((Arc::new(client), tools)),
+                        Err(err) => {
+                            client.close().await;
+                            Err(err)
+                        }
+                    }
+                });
+                task_ids.insert(task.id(), launch);
+                launch += 1;
+            }
+            let Some(joined) = pending.join_next_with_id().await else {
                 break;
-            }
-            if !entry.config.enabled {
-                continue;
-            }
-            if let Err(err) = self.connect_one(entry.clone()).await {
-                if self.is_closing_or_closed() {
-                    break;
+            };
+            let (id, result) = match joined {
+                Ok((id, result)) => (id, result.map_err(|e| e.to_string())),
+                Err(err) => (err.id(), Err(err.to_string())),
+            };
+            completed.insert(task_ids.remove(&id).unwrap(), result);
+            while let Some(result) = completed.remove(&commit) {
+                let entry = enabled[commit];
+                commit += 1;
+                let result = match result {
+                    Ok((client, tools)) => self.publish_server(entry.clone(), client, tools).await,
+                    Err(err) => Err(err),
+                };
+                if let Err(err) = result
+                    && !self.is_closing_or_closed()
+                {
+                    self.logger()
+                        .warn(format!("MCP server `{}` failed: {err}", entry.name));
+                    if let Some(st) = self.statuses.lock().unwrap().get_mut(&entry.name) {
+                        st.state = McpConnectionState::Failed(err);
+                    }
                 }
-                self.logger()
-                    .warn(format!("MCP server `{}` failed: {err}", entry.name));
-                if let Some(st) = self.statuses.lock().unwrap().get_mut(&entry.name) {
-                    st.state = McpConnectionState::Failed(err);
-                }
+                self.ready_notify.notify_waiters();
             }
         }
 
@@ -376,34 +501,24 @@ impl McpManager {
         self.ready_notify.notify_waiters();
     }
 
-    async fn connect_one(&self, entry: LoadedMcpEntry) -> Result<(), String> {
-        let cancel = self.connect_cancel.clone();
-        let client = Arc::new(
-            McpClient::connect(
-                &entry.name,
-                &entry.config,
-                &self.workspace,
-                self.logger(),
-                &cancel,
-            )
-            .await
-            .map_err(|e| e.to_string())?,
-        );
-
-        let remote_tools = match client.list_all_tools(&cancel).await {
-            Ok(tools) => tools,
-            Err(err) => {
-                client.close().await;
-                return Err(err.to_string());
-            }
-        };
-
+    async fn publish_server(
+        &self,
+        entry: LoadedMcpEntry,
+        client: Arc<McpClient>,
+        remote_tools: Vec<McpRemoteTool>,
+    ) -> Result<(), String> {
         if self.is_closing_or_closed() {
             client.close().await;
             return Err("MCP manager closed".to_string());
         }
 
-        let tools_rt = self.ctx.tools().map_err(|e| e.to_string())?;
+        let tools_rt = match self.ctx.tools() {
+            Ok(rt) => rt,
+            Err(e) => {
+                client.close().await;
+                return Err(e.to_string());
+            }
+        };
         let ns_name = mcp_namespace(&entry.name);
         let ns_desc = entry
             .config
@@ -425,27 +540,30 @@ impl McpManager {
             instructions: ns_instructions.clone(),
         };
 
-        let mut cleanups = Vec::new();
         let mut registered_tools = Vec::new();
 
-        for remote in &remote_tools {
+        let tools_count = remote_tools.len();
+        let mut names = Vec::with_capacity(tools_count);
+        let mut defs = Vec::with_capacity(tools_count);
+        for remote in remote_tools {
             let full_name = mcp_tool_name(&entry.name, &remote.name);
-            let mcp_exp = entry.config.resolve_tool_exposure(&remote.name);
-            let exposure: ToolExposure = mcp_exp.into();
-
-            let mut def = make_mcp_tool_def(
-                &full_name,
-                &remote.name,
-                remote,
-                namespace.clone(),
-                exposure,
-                Arc::clone(&client),
+            let exposure = entry.config.resolve_tool_exposure(&remote.name).into();
+            defs.push(
+                make_mcp_tool_def(
+                    &full_name,
+                    remote,
+                    namespace.clone(),
+                    exposure,
+                    client.clone(),
+                )
+                .with_default_active(exposure == ToolExposure::Direct),
             );
-            def.default_active = Some(exposure == ToolExposure::Direct);
-
-            match tools_rt.register(def) {
-                Ok(c) => {
-                    cleanups.push(c);
+            names.push((full_name, exposure));
+        }
+        let (cleanup, outcomes) = tools_rt.register_many(defs).into_group();
+        for ((full_name, exposure), registration) in names.into_iter().zip(outcomes) {
+            match registration {
+                Ok(()) => {
                     registered_tools.push((full_name, exposure));
                 }
                 Err(err) => {
@@ -456,10 +574,19 @@ impl McpManager {
         }
 
         let state = McpConnectionState::Connected {
-            tools_count: remote_tools.len(),
+            tools_count,
             has_resources: client.has_resources,
         };
-        if let Some(st) = self.statuses.lock().unwrap().get_mut(&entry.name) {
+        let server_name = entry.name.clone();
+        self.servers.lock().await.insert(
+            entry.name.clone(),
+            ConnectedServer {
+                entry,
+                client,
+                cleanup,
+            },
+        );
+        if let Some(st) = self.statuses.lock().unwrap().get_mut(&server_name) {
             st.state = state;
             st.registered_tools = registered_tools;
             if st.description.is_none() {
@@ -468,14 +595,6 @@ impl McpManager {
             st.instructions = ns_instructions;
         }
 
-        self.servers.lock().await.insert(
-            entry.name.clone(),
-            ConnectedServer {
-                entry,
-                client,
-                cleanups,
-            },
-        );
         Ok(())
     }
 
@@ -533,9 +652,7 @@ impl McpManager {
         drop(srvs);
 
         for srv in drained {
-            for c in srv.cleanups {
-                run_cleanup(c).await;
-            }
+            run_cleanup(srv.cleanup).await;
             srv.client.close().await;
         }
 
@@ -574,17 +691,15 @@ async fn run_cleanup(c: Cleanup) {
 
 fn make_mcp_tool_def(
     full_name: &str,
-    raw_name: &str,
-    remote: &McpRemoteTool,
+    remote: McpRemoteTool,
     namespace: ToolNamespace,
     exposure: ToolExposure,
     client: Arc<McpClient>,
 ) -> ToolDefinition {
     let params = remote
         .input_schema
-        .clone()
         .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-    let ann = remote.annotations.clone().unwrap_or_default();
+    let ann = remote.annotations.unwrap_or_default();
     let annotations = ToolAnnotations {
         read_only: ann.read_only_hint.unwrap_or(false),
         destructive: ann.destructive_hint.unwrap_or(false),
@@ -596,11 +711,10 @@ fn make_mcp_tool_def(
     } else {
         ToolExecutionMode::Sequential
     };
-    let remote_name = raw_name.to_string();
+    let remote_name = remote.name;
     let desc = remote
         .description
-        .clone()
-        .unwrap_or_else(|| format!("MCP tool `{raw_name}`"));
+        .unwrap_or_else(|| format!("MCP tool `{remote_name}`"));
 
     let mut def =
         ToolDefinition::async_rich_tool(full_name, desc, params, move |args, call_ctx| {
@@ -618,7 +732,7 @@ fn make_mcp_tool_def(
         .with_annotations(annotations)
         .with_namespace(namespace);
 
-    if let Some(out_schema) = remote.output_schema.clone() {
+    if let Some(out_schema) = remote.output_schema {
         def = def.with_output_schema(out_schema);
     }
     def

@@ -1,4 +1,7 @@
+use std::borrow::Borrow;
 use std::collections::HashMap;
+
+use serde_json::Value;
 
 use crate::error::HttpErrorHints;
 use crate::types::{
@@ -6,57 +9,58 @@ use crate::types::{
     ToolCall,
 };
 
-enum OpenBlockBuffer {
-    Text(String),
-    Reasoning(String),
-    ToolCall {
-        id: Option<String>,
-        name: Option<String>,
-        arguments: String,
-    },
-}
-
-impl OpenBlockBuffer {
-    fn from_kind(kind: ContentBlockKind) -> Self {
-        match kind {
-            ContentBlockKind::Text => Self::Text(String::new()),
-            ContentBlockKind::Reasoning => Self::Reasoning(String::new()),
-            ContentBlockKind::ToolCall => Self::ToolCall {
-                id: None,
-                name: None,
-                arguments: String::new(),
-            },
-        }
-    }
-
-    fn kind(&self) -> ContentBlockKind {
-        match self {
-            Self::Text(_) => ContentBlockKind::Text,
-            Self::Reasoning(_) => ContentBlockKind::Reasoning,
-            Self::ToolCall { .. } => ContentBlockKind::ToolCall,
-        }
-    }
-}
-
 enum PartialBlock {
-    Open(OpenBlockBuffer),
+    Open(ContentBlock),
     Closed(ContentBlock),
 }
 
 impl PartialBlock {
-    fn kind(&self) -> ContentBlockKind {
+    fn block(&self) -> &ContentBlock {
         match self {
-            Self::Open(buf) => buf.kind(),
-            Self::Closed(block) => block.kind(),
+            Self::Open(block) | Self::Closed(block) => block,
         }
     }
+
+    fn into_block(self) -> ContentBlock {
+        match self {
+            Self::Open(block) | Self::Closed(block) => block,
+        }
+    }
+}
+
+fn sorted_blocks<B>(blocks: impl Iterator<Item = (usize, B)>) -> Vec<(usize, B)> {
+    let mut blocks: Vec<_> = blocks.collect();
+    blocks.sort_unstable_by_key(|(index, _)| *index);
+    blocks
+}
+
+// 稠密元数据按块的排序位置对齐，稀疏元数据按协议传来的原始索引对齐。
+fn aligned_replay_blocks<B: Borrow<ContentBlock>>(
+    blocks: &[(usize, B)],
+    replay_len: usize,
+    drop_tools: bool,
+    mut get: impl FnMut(usize) -> Value,
+) -> Option<Vec<Value>> {
+    let dense = blocks.len() == replay_len;
+    if !dense && blocks.last().is_none_or(|(index, _)| *index >= replay_len) {
+        return None;
+    }
+    Some(
+        blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, block))| {
+                !drop_tools || block.borrow().kind() != ContentBlockKind::ToolCall
+            })
+            .map(|(pos, (index, _))| get(if dense { pos } else { *index }))
+            .collect(),
+    )
 }
 
 /// 增量流块组装器：把乱序/分片的 `StreamChunk` 组装为有序的 `ContentBlock` 列表与回放状态。
 #[derive(Default)]
 pub struct BlockAssembler {
     partials: HashMap<usize, PartialBlock>,
-    order: Vec<usize>,
     response_hints: HttpErrorHints,
     usage: Option<TokenUsage>,
     finish: Option<FinishReason>,
@@ -75,14 +79,14 @@ impl BlockAssembler {
                 self.ensure(index, kind);
             }
             StreamChunk::TextDelta { index, text } => {
-                if let PartialBlock::Open(OpenBlockBuffer::Text(buf)) =
+                if let PartialBlock::Open(ContentBlock::Text { text: buf }) =
                     self.ensure(index, ContentBlockKind::Text)
                 {
                     buf.push_str(&text);
                 }
             }
             StreamChunk::ReasoningDelta { index, text } => {
-                if let PartialBlock::Open(OpenBlockBuffer::Reasoning(buf)) =
+                if let PartialBlock::Open(ContentBlock::Reasoning { text: buf }) =
                     self.ensure(index, ContentBlockKind::Reasoning)
                 {
                     buf.push_str(&text);
@@ -94,7 +98,7 @@ impl BlockAssembler {
                 name,
                 arguments_delta,
             } => {
-                if let PartialBlock::Open(OpenBlockBuffer::ToolCall {
+                if let PartialBlock::Open(ContentBlock::ToolCall {
                     id: cur_id,
                     name: cur_name,
                     arguments,
@@ -103,12 +107,12 @@ impl BlockAssembler {
                     if let Some(id) = id
                         && !id.is_empty()
                     {
-                        *cur_id = Some(id);
+                        *cur_id = id;
                     }
                     if let Some(name) = name
                         && !name.is_empty()
                     {
-                        *cur_name = Some(name);
+                        *cur_name = name;
                     }
                     arguments.push_str(&arguments_delta);
                 }
@@ -130,146 +134,71 @@ impl BlockAssembler {
     }
 
     fn ensure(&mut self, index: usize, kind: ContentBlockKind) -> &mut PartialBlock {
-        if !self.partials.contains_key(&index) {
-            self.order.push(index);
-            self.partials
-                .insert(index, PartialBlock::Open(OpenBlockBuffer::from_kind(kind)));
-        }
-        self.partials.get_mut(&index).expect("partial inserted")
-    }
-
-    fn finalize_partial(index: usize, partial: &PartialBlock) -> ContentBlock {
-        match partial {
-            PartialBlock::Closed(closed) => closed.clone(),
-            PartialBlock::Open(OpenBlockBuffer::Text(text)) => {
-                ContentBlock::Text { text: text.clone() }
-            }
-            PartialBlock::Open(OpenBlockBuffer::Reasoning(text)) => {
-                ContentBlock::Reasoning { text: text.clone() }
-            }
-            PartialBlock::Open(OpenBlockBuffer::ToolCall {
-                id,
-                name,
-                arguments,
-            }) => ContentBlock::ToolCall {
-                id: id.clone().unwrap_or_else(|| format!("call_{index}")),
-                name: name.clone().unwrap_or_default(),
-                arguments: arguments.clone(),
-            },
-        }
-    }
-
-    fn sorted_indices(&self) -> Vec<usize> {
-        let mut indices = self.order.clone();
-        indices.sort_unstable();
-        indices
-    }
-
-    fn assembled(&self) -> (Vec<ContentBlock>, Option<ReplayEnvelope>) {
-        let sorted_indices = self.sorted_indices();
-        let all: Vec<(usize, ContentBlock)> = sorted_indices
-            .iter()
-            .filter_map(|&idx| {
-                self.partials
-                    .get(&idx)
-                    .map(|p| (idx, Self::finalize_partial(idx, p)))
+        self.partials.entry(index).or_insert_with(|| {
+            PartialBlock::Open(match kind {
+                ContentBlockKind::Text => ContentBlock::Text {
+                    text: String::new(),
+                },
+                ContentBlockKind::Reasoning => ContentBlock::Reasoning {
+                    text: String::new(),
+                },
+                ContentBlockKind::ToolCall => ContentBlock::ToolCall {
+                    id: format!("call_{index}"),
+                    name: String::new(),
+                    arguments: String::new(),
+                },
             })
-            .collect();
+        })
+    }
 
-        // 若因达到 max_tokens 截断，丢弃可能不完整的 tool_call，并同步裁剪 replay.blocks。
-        let drop_tool_calls = matches!(self.finish, Some(FinishReason::MaxTokens));
-        let keep_mask: Vec<bool> = all
-            .iter()
-            .map(|(_, b)| !drop_tool_calls || !matches!(b, ContentBlock::ToolCall { .. }))
-            .collect();
+    fn ordered(&self) -> Vec<(usize, &ContentBlock)> {
+        sorted_blocks(self.partials.iter().map(|(&index, p)| (index, p.block())))
+    }
 
-        let blocks: Vec<ContentBlock> = all
-            .iter()
-            .zip(keep_mask.iter())
-            .filter(|&(_, keep)| *keep)
-            .map(|((_, b), _)| b.clone())
-            .collect();
-
-        let replay = self.replay.as_ref().and_then(|env| {
-            if env.blocks.is_empty() {
-                return Some(env.clone());
-            }
-            let filtered_blocks = if env.blocks.len() == all.len() {
-                env.blocks
-                    .iter()
-                    .zip(keep_mask.iter())
-                    .filter(|&(_, keep)| *keep)
-                    .map(|(v, _)| v.clone())
-                    .collect()
-            } else if all
-                .last()
-                .is_some_and(|(max_idx, _)| *max_idx < env.blocks.len())
-            {
-                all.iter()
-                    .zip(keep_mask.iter())
-                    .filter(|&(_, keep)| *keep)
-                    .map(|((idx, _), _)| env.blocks[*idx].clone())
-                    .collect()
-            } else {
-                return None;
-            };
-            Some(ReplayEnvelope {
-                protocol: env.protocol.clone(),
-                provider: env.provider.clone(),
-                model: env.model.clone(),
-                response: env.response.clone(),
-                blocks: filtered_blocks,
-            })
-        });
-
-        (blocks, replay)
+    fn drop_tools(&self) -> bool {
+        self.finish == Some(FinishReason::MaxTokens)
     }
 
     pub fn blocks(&self) -> Vec<ContentBlock> {
-        self.assembled().0
+        self.ordered()
+            .into_iter()
+            .filter(|(_, block)| !self.drop_tools() || block.kind() != ContentBlockKind::ToolCall)
+            .map(|(_, block)| block.clone())
+            .collect()
     }
 
     /// 中断时仅保留已有非空白文本与思考内容，丢弃尚未派发的工具调用。
     pub fn interrupted_blocks(&self) -> Vec<ContentBlock> {
-        self.sorted_indices()
+        self.ordered()
             .into_iter()
-            .filter_map(|idx| {
-                let p = self.partials.get(&idx)?;
-                if p.kind() == ContentBlockKind::ToolCall {
-                    return None;
-                }
-                let block = Self::finalize_partial(idx, p);
-                let non_empty = match &block {
-                    ContentBlock::Text { text } | ContentBlock::Reasoning { text } => {
-                        !text.trim().is_empty()
-                    }
-                    ContentBlock::ToolCall { .. } => false,
-                };
-                non_empty.then_some(block)
+            .filter_map(|(_, block)| {
+                let text = block.as_text().or_else(|| block.as_reasoning())?;
+                (!text.trim().is_empty()).then(|| block.clone())
             })
             .collect()
     }
 
     pub fn text(&self) -> String {
-        self.blocks()
-            .iter()
-            .filter_map(ContentBlock::as_text)
-            .collect::<Vec<_>>()
-            .join("")
+        self.ordered()
+            .into_iter()
+            .filter_map(|(_, block)| block.as_text())
+            .collect()
     }
 
     pub fn reasoning(&self) -> String {
-        self.blocks()
-            .iter()
-            .filter_map(ContentBlock::as_reasoning)
-            .collect::<Vec<_>>()
-            .join("")
+        self.ordered()
+            .into_iter()
+            .filter_map(|(_, block)| block.as_reasoning())
+            .collect()
     }
 
     pub fn tool_calls(&self) -> Vec<ToolCall> {
-        self.blocks()
-            .iter()
-            .filter_map(ContentBlock::to_tool_call)
+        if self.drop_tools() {
+            return Vec::new();
+        }
+        self.ordered()
+            .into_iter()
+            .filter_map(|(_, block)| block.to_tool_call())
             .collect()
     }
 
@@ -286,11 +215,52 @@ impl BlockAssembler {
     }
 
     pub fn replay(&self) -> Option<ReplayEnvelope> {
-        self.assembled().1
+        let env = self.replay.as_ref()?;
+        if env.blocks.is_empty() {
+            return Some(env.clone());
+        }
+        let blocks = aligned_replay_blocks(
+            &self.ordered(),
+            env.blocks.len(),
+            self.drop_tools(),
+            |index| env.blocks[index].clone(),
+        )?;
+        Some(ReplayEnvelope {
+            protocol: env.protocol.clone(),
+            provider: env.provider.clone(),
+            model: env.model.clone(),
+            response: env.response.clone(),
+            blocks,
+        })
+    }
+
+    /// 按数值索引移交最终内容和对齐后的回放元数据。
+    pub fn into_parts(self) -> (Vec<ContentBlock>, Option<ReplayEnvelope>) {
+        let drop_tools = self.drop_tools();
+        let ordered = sorted_blocks(
+            self.partials
+                .into_iter()
+                .map(|(index, p)| (index, p.into_block())),
+        );
+        let replay = self.replay.and_then(|mut env| {
+            if env.blocks.is_empty() || (!drop_tools && env.blocks.len() == ordered.len()) {
+                return Some(env);
+            }
+            env.blocks = aligned_replay_blocks(&ordered, env.blocks.len(), drop_tools, |index| {
+                env.blocks[index].take()
+            })?;
+            Some(env)
+        });
+        let blocks = ordered
+            .into_iter()
+            .filter(|(_, block)| !drop_tools || block.kind() != ContentBlockKind::ToolCall)
+            .map(|(_, block)| block)
+            .collect();
+        (blocks, replay)
     }
 
     pub fn into_assistant_message(self) -> Message {
-        let (blocks, replay) = self.assembled();
+        let (blocks, replay) = self.into_parts();
         Message::Assistant { blocks, replay }
     }
 }

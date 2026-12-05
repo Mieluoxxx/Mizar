@@ -331,10 +331,11 @@ impl StdioTransport {
 
     async fn close(&self) {
         close_stdio_rpc(&self.rpc, "MCP stdio transport closed");
-        drop(self.writer.lock().await.take());
+        // Killing first also releases a writer blocked on a full stdin pipe.
         if let Some(mut child) = self.child.lock().await.take() {
             let _ = child.kill().await;
         }
+        drop(self.writer.lock().await.take());
     }
 }
 
@@ -527,7 +528,7 @@ impl HttpTransport {
     }
 }
 
-fn parse_rpc_response(msg: Value) -> Result<Value, McpError> {
+fn parse_rpc_response(mut msg: Value) -> Result<Value, McpError> {
     if let Some(err) = msg.get("error") {
         let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32000);
         let message = err
@@ -537,5 +538,8 @@ fn parse_rpc_response(msg: Value) -> Result<Value, McpError> {
             .to_string();
         return Err(McpError::Rpc { code, message });
     }
-    Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+    Ok(msg
+        .get_mut("result")
+        .map(Value::take)
+        .unwrap_or(Value::Null))
 }

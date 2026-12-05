@@ -29,6 +29,8 @@ enum SlotRevealState {
 pub struct RevealController {
     pub enabled: bool,
     slots: HashMap<RevealSlot, SlotRevealState>,
+    // Each Animating slot occurs exactly once, so len() is the pending count.
+    animating: Vec<RevealSlot>,
     generation: u64,
 }
 
@@ -36,8 +38,7 @@ impl RevealController {
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
-            slots: HashMap::new(),
-            generation: 0,
+            ..Self::default()
         }
     }
 
@@ -47,6 +48,7 @@ impl RevealController {
 
     pub fn clear(&mut self) {
         self.slots.clear();
+        self.animating.clear();
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -54,96 +56,73 @@ impl RevealController {
     pub fn remove_item(&mut self, item_idx: usize) {
         let text = self.slots.remove(&RevealSlot::AssistantText(item_idx));
         let reasoning = self.slots.remove(&RevealSlot::AssistantReasoning(item_idx));
+        if matches!(text, Some(SlotRevealState::Animating { .. }))
+            || matches!(reasoning, Some(SlotRevealState::Animating { .. }))
+        {
+            self.animating.retain(|slot| {
+                !matches!(*slot, RevealSlot::AssistantText(i) | RevealSlot::AssistantReasoning(i) if i == item_idx)
+            });
+        }
         if text.is_some() || reasoning.is_some() {
             self.generation = self.generation.wrapping_add(1);
         }
     }
 
     pub fn has_pending(&self) -> bool {
-        self.enabled
-            && self.slots.values().any(|s| {
-                matches!(
-                    s,
-                    SlotRevealState::Animating {
-                        revealed_bytes,
-                        total_bytes
-                    } if revealed_bytes < total_bytes
-                )
-            })
+        self.enabled && !self.animating.is_empty()
     }
 
     /// 注册或更新流式条目长度；若已追平后又收到新文本，从上次已揭示偏移继续平滑推进。
     pub fn observe(&mut self, slot: RevealSlot, total_bytes: usize, active: bool) {
-        if !self.enabled || !active {
-            let changed = if total_bytes > 0 {
-                !matches!(
-                    self.slots.insert(slot, SlotRevealState::Finalized),
-                    Some(SlotRevealState::Finalized) | None
-                )
-            } else {
-                self.slots.remove(&slot).is_some()
+        use SlotRevealState::{Animating, CaughtUp, Finalized};
+        let previous = self.slots.get(&slot).copied();
+        let next = if self.enabled && active {
+            let revealed = match previous {
+                Some(Finalized) => return,
+                Some(Animating { revealed_bytes, .. } | CaughtUp { revealed_bytes }) => {
+                    revealed_bytes
+                }
+                None => 0,
             };
-            if changed {
+            if revealed > total_bytes {
                 self.generation = self.generation.wrapping_add(1);
             }
+            if revealed < total_bytes {
+                Some(Animating {
+                    revealed_bytes: revealed,
+                    total_bytes,
+                })
+            } else {
+                Some(CaughtUp {
+                    revealed_bytes: total_bytes,
+                })
+            }
+        } else {
+            let next = (total_bytes > 0).then_some(Finalized);
+            if previous.is_some() && previous != next {
+                self.generation = self.generation.wrapping_add(1);
+            }
+            next
+        };
+        if previous == next {
             return;
         }
-        match self.slots.get_mut(&slot) {
-            Some(SlotRevealState::Finalized) => {}
-            Some(state @ SlotRevealState::CaughtUp { .. }) => {
-                let SlotRevealState::CaughtUp { revealed_bytes } = *state else {
-                    unreachable!();
-                };
-                let clamped = revealed_bytes.min(total_bytes);
-                if clamped < revealed_bytes {
-                    self.generation = self.generation.wrapping_add(1);
-                }
-                if total_bytes > clamped {
-                    *state = SlotRevealState::Animating {
-                        revealed_bytes: clamped,
-                        total_bytes,
-                    };
-                } else {
-                    *state = SlotRevealState::CaughtUp {
-                        revealed_bytes: clamped,
-                    };
-                }
-            }
-            Some(state @ SlotRevealState::Animating { .. }) => {
-                let SlotRevealState::Animating { revealed_bytes, .. } = *state else {
-                    unreachable!();
-                };
-                let clamped = revealed_bytes.min(total_bytes);
-                if clamped < revealed_bytes {
-                    self.generation = self.generation.wrapping_add(1);
-                }
-                if clamped >= total_bytes {
-                    *state = SlotRevealState::CaughtUp {
-                        revealed_bytes: total_bytes,
-                    };
-                } else {
-                    *state = SlotRevealState::Animating {
-                        revealed_bytes: clamped,
-                        total_bytes,
-                    };
-                }
-            }
-            None => {
-                let init = if total_bytes == 0 {
-                    SlotRevealState::CaughtUp { revealed_bytes: 0 }
-                } else {
-                    SlotRevealState::Animating {
-                        revealed_bytes: 0,
-                        total_bytes,
-                    }
-                };
-                self.slots.insert(slot, init);
-            }
+        match (previous, next) {
+            (Some(Animating { .. }), Some(Animating { .. })) => {}
+            (Some(Animating { .. }), _) => self.animating.retain(|&s| s != slot),
+            (_, Some(Animating { .. })) => self.animating.push(slot),
+            _ => {}
+        }
+        if let Some(state) = next {
+            self.slots.insert(slot, state);
+        } else {
+            self.slots.remove(&slot);
         }
     }
 
     /// 立即对齐所有槽位（例如取消、切换会话或关闭平滑吐字）。
     pub fn snap_all(&mut self) {
+        self.animating.clear();
         let mut changed = false;
         self.slots.retain(|_, state| match *state {
             SlotRevealState::Finalized => true,
@@ -175,42 +154,31 @@ impl RevealController {
 
     /// 推进一帧动画；返回是否有可见进度发生变化。
     pub fn tick(&mut self) -> bool {
-        if !self.enabled || self.slots.is_empty() {
+        if !self.has_pending() {
             return false;
         }
-        let mut changed = false;
-        for state in self.slots.values_mut() {
-            if let SlotRevealState::Animating {
+        self.animating.retain(|slot| {
+            let state = self.slots.get_mut(slot).unwrap();
+            let SlotRevealState::Animating {
                 revealed_bytes,
                 total_bytes,
-            } = *state
-            {
-                if revealed_bytes >= total_bytes {
-                    *state = SlotRevealState::CaughtUp {
-                        revealed_bytes: total_bytes,
-                    };
-                    continue;
-                }
-                let backlog = total_bytes - revealed_bytes;
-                let step = reveal_step(backlog);
-                let next = (revealed_bytes + step).min(total_bytes);
-                changed = true;
-                if next >= total_bytes {
-                    *state = SlotRevealState::CaughtUp {
-                        revealed_bytes: total_bytes,
-                    };
-                } else {
-                    *state = SlotRevealState::Animating {
-                        revealed_bytes: next,
-                        total_bytes,
-                    };
-                }
+            } = state
+            else {
+                unreachable!("active reveal slot must be animating");
+            };
+            let backlog = *total_bytes - *revealed_bytes;
+            *revealed_bytes += reveal_step(backlog).min(backlog);
+            if *revealed_bytes == *total_bytes {
+                *state = SlotRevealState::CaughtUp {
+                    revealed_bytes: *total_bytes,
+                };
+                false
+            } else {
+                true
             }
-        }
-        if changed {
-            self.generation = self.generation.wrapping_add(1);
-        }
-        changed
+        });
+        self.generation = self.generation.wrapping_add(1);
+        true
     }
 
     /// 获取当前帧允许显示的 UTF-8 安全前缀切片。

@@ -442,8 +442,11 @@ impl Fiber {
 
         let rt_for_effect = Arc::clone(&runtime);
         let child_for_effect = Arc::clone(&child);
+        let registry_root = Arc::clone(&root_arc);
         let dispose_handle = parent.fiber().effect("ctx.plugin()", move || {
-            let sn = rt_for_effect.push_fiber(Fiber(Arc::clone(&child_for_effect)));
+            let sn = registry_root
+                .registry
+                .attach(&rt_for_effect, &Fiber(Arc::clone(&child_for_effect)));
             let rt_cleanup = Arc::clone(&rt_for_effect);
             let child_cleanup = Arc::clone(&child_for_effect);
             Ok::<_, CordisError>(Some(Cleanup::async_raw(move || {
@@ -458,12 +461,7 @@ impl Fiber {
                             fiber: Fiber(Arc::clone(&child_cleanup)),
                         },
                     );
-                    if root.registry.has_key(&rt_cleanup.key) {
-                        rt_cleanup.remove_fiber(sn);
-                        if rt_cleanup.is_empty() {
-                            root.registry.delete_by_key(&rt_cleanup.key);
-                        }
-                    }
+                    root.registry.detach(&rt_cleanup, &child_cleanup, sn);
                 }
                 child_cleanup.set_epoch(INACTIVE.to_string());
                 Box::pin(async move {

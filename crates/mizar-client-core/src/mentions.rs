@@ -198,14 +198,13 @@ pub fn extract_mentions(text: &str) -> Vec<MentionToken> {
         // 引号形式：@"my dir/a.ts" 或 @"my dir/a.ts"#L3-5
         if text[at + 1..].starts_with('"') {
             let body_start = at + 2;
-            let line_end = text[body_start..]
-                .find('\n')
-                .map(|p| body_start + p)
-                .unwrap_or(text.len());
-            let Some(close_rel) = text[body_start..line_end].find('"') else {
+            let Some(close_rel) = text[body_start..].find(['"', '\n']) else {
                 continue;
             };
             let close = body_start + close_rel;
+            if text.as_bytes()[close] != b'"' {
+                continue;
+            }
             let quoted = &text[body_start..close];
             let mut end = close + 1;
             let mut line_range: Option<(usize, usize)> = None;
@@ -225,7 +224,7 @@ pub fn extract_mentions(text: &str) -> Vec<MentionToken> {
             }
 
             let key = &text[at..end];
-            if !quoted.is_empty() && seen.insert(key.to_string()) {
+            if !quoted.is_empty() && seen.insert(key) {
                 tokens.push(MentionToken {
                     start: at,
                     end,
@@ -245,7 +244,7 @@ pub fn extract_mentions(text: &str) -> Vec<MentionToken> {
         if raw.is_empty() || raw.starts_with('@') {
             continue;
         }
-        if !seen.insert(raw.to_string()) {
+        if !seen.insert(raw) {
             index = end;
             continue;
         }
@@ -410,59 +409,63 @@ pub fn is_path_like_query(query: &str) -> bool {
         || is_windows_drive
 }
 
-fn subsequence_score_single(needle: &str, haystack: &str) -> Option<i32> {
-    if needle.is_empty() {
-        return Some(0);
+fn word_separator(ch: char) -> bool {
+    matches!(ch, '/' | '\\' | '_' | '-' | '.' | ' ')
+}
+
+#[derive(Default)]
+struct Alignment {
+    score: i32,
+    last: Option<usize>,
+    streak: i32,
+}
+
+impl Alignment {
+    fn matched(&mut self, pos: usize, word_start: bool) {
+        self.score += 16 + if word_start { 22 } else { 0 };
+        if let Some(prev) = self.last {
+            if pos == prev + 1 {
+                self.streak += 1;
+                self.score += 14 + self.streak * 4;
+            } else {
+                self.streak = 0;
+                self.score -= (pos - prev - 1) as i32 * 2;
+            }
+        }
+        self.last = Some(pos);
     }
-    let n_chars: Vec<char> = needle.chars().collect();
-    let h_chars: Vec<char> = haystack.chars().collect();
-    if n_chars.len() > h_chars.len() {
+}
+
+fn subsequence_score_single(needle: &str, haystack: &str) -> Option<i32> {
+    if needle.len() > haystack.len() {
         return None;
     }
-
-    let mut positions = Vec::with_capacity(n_chars.len());
-    let mut h_idx = 0usize;
-    for &nc in &n_chars {
-        let mut found = None;
-        while h_idx < h_chars.len() {
-            if h_chars[h_idx] == nc {
-                found = Some(h_idx);
-                h_idx += 1;
+    let mut chars = haystack.chars().enumerate();
+    let mut word_start = true;
+    let mut greedy = Alignment::default();
+    for wanted in needle.chars() {
+        loop {
+            let (pos, ch) = chars.next()?;
+            let at_boundary = word_start;
+            word_start = word_separator(ch);
+            if ch == wanted {
+                greedy.matched(pos, at_boundary);
                 break;
             }
-            h_idx += 1;
         }
-        positions.push(found?);
     }
-
-    let score_alignment = |pos: &[usize]| -> i32 {
-        let mut score = (pos.len() as i32) * 16;
-        let mut last: Option<usize> = None;
-        let mut streak = 0i32;
-        for &p in pos {
-            if let Some(prev) = last {
-                if p == prev + 1 {
-                    streak += 1;
-                    score += 14 + streak * 4;
-                } else {
-                    streak = 0;
-                    score -= ((p - prev - 1) as i32) * 2;
-                }
-            }
-            if p == 0 || matches!(h_chars[p - 1], '/' | '\\' | '_' | '-' | '.' | ' ') {
-                score += 22;
-            }
-            last = Some(p);
+    let mut best = greedy.score;
+    if let Some(start) = haystack.find(needle) {
+        let mut contiguous = Alignment::default();
+        let mut boundary = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(word_separator);
+        for (pos, ch) in needle.chars().enumerate() {
+            contiguous.matched(pos, boundary);
+            boundary = word_separator(ch);
         }
-        score
-    };
-
-    let mut best = score_alignment(&positions);
-    // 兼顾精确连续子串出现在路径后段（如文件名中）的更高对齐得分
-    if let Some(byte_pos) = haystack.find(needle) {
-        let char_start = haystack[..byte_pos].chars().count();
-        let cont: Vec<usize> = (char_start..char_start + n_chars.len()).collect();
-        best = best.max(score_alignment(&cont) + 40);
+        best = best.max(contiguous.score + 40);
     }
     if haystack == needle {
         best += 400;
@@ -472,6 +475,30 @@ fn subsequence_score_single(needle: &str, haystack: &str) -> Option<i32> {
     Some(best)
 }
 
+pub(crate) fn normalized_score(
+    query: &str,
+    path: &str,
+    name: &str,
+    kind: MentionCandidateKind,
+    depth: i32,
+) -> Option<i32> {
+    let directory = kind == MentionCandidateKind::Directory;
+    if query.is_empty() {
+        return Some(100 + if directory { 20 } else { 0 } - depth * 12 - path.len() as i32);
+    }
+    let path_score = subsequence_score_single(query, path)?;
+    let name_score = if name == path {
+        Some(path_score)
+    } else {
+        subsequence_score_single(query, name)
+    };
+    Some(
+        path_score + name_score.map_or(0, |s| s + 220) + if directory { 15 } else { 0 }
+            - depth * 6
+            - path.len() as i32,
+    )
+}
+
 /// 对候选项（路径 + 末级名）做子序列模糊打分，兼顾前缀、连续命中、词边界、文件名加权与路径深度。
 pub fn fuzzy_subsequence_score(
     query: &str,
@@ -479,30 +506,13 @@ pub fn fuzzy_subsequence_score(
     candidate_name: &str,
     kind: MentionCandidateKind,
 ) -> Option<i32> {
-    let q = query.trim().to_ascii_lowercase();
-    let path_lower = candidate_path.to_ascii_lowercase();
-    let name_lower = candidate_name.to_ascii_lowercase();
-    let depth = candidate_path.trim_end_matches('/').matches('/').count() as i32;
-
-    if q.is_empty() {
-        let dir_bias = if kind == MentionCandidateKind::Directory {
-            20
-        } else {
-            0
-        };
-        return Some(100 + dir_bias - depth * 12 - candidate_path.len() as i32);
-    }
-
-    let path_score = subsequence_score_single(&q, &path_lower)?;
-    let name_bonus = subsequence_score_single(&q, &name_lower)
-        .map(|s| s + 220)
-        .unwrap_or(0);
-    let dir_bonus = if kind == MentionCandidateKind::Directory {
-        15
-    } else {
-        0
-    };
-    Some(path_score + name_bonus + dir_bonus - depth * 6 - candidate_path.len() as i32)
+    normalized_score(
+        &query.trim().to_ascii_lowercase(),
+        &candidate_path.to_ascii_lowercase(),
+        &candidate_name.to_ascii_lowercase(),
+        kind,
+        candidate_path.trim_end_matches('/').matches('/').count() as i32,
+    )
 }
 
 /// 生成插入编辑器的替换文本及从 `token_start` 起算的新光标字节偏移。

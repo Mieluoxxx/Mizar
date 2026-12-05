@@ -215,9 +215,8 @@ fn truncate_body_to_fit(
     );
     let suffix = "\n</project_instructions>";
     let escaped = escape_project_instructions_body(raw_body.trim());
-    let full = format!("{prefix}{escaped}{suffix}");
-    if full.len() <= max_section_bytes {
-        return Some(full);
+    if prefix.len() + escaped.len() + suffix.len() <= max_section_bytes {
+        return Some(format!("{prefix}{escaped}{suffix}"));
     }
 
     let orig_bytes = escaped.len();
@@ -234,14 +233,14 @@ fn truncate_body_to_fit(
 
     let mut lo = 0usize;
     let mut hi = escaped.len();
-    let mut best = String::new();
+    let mut best = None;
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
         let head = truncate_utf8_prefix(&escaped, mid);
         let note = note_template(head.len());
         let total = prefix.len() + head.len() + note.len() + suffix.len();
         if total <= max_section_bytes {
-            best = format!("{prefix}{head}{note}{suffix}");
+            best = Some(head.len());
             lo = mid + 1;
         } else if mid == 0 {
             break;
@@ -249,11 +248,10 @@ fn truncate_body_to_fit(
             hi = mid - 1;
         }
     }
-    if best.is_empty() {
-        Some(minimal)
-    } else {
-        Some(best)
-    }
+    Some(match best {
+        None => minimal,
+        Some(end) => format!("{prefix}{}{}{suffix}", &escaped[..end], note_template(end)),
+    })
 }
 
 fn format_omitted_notice(omitted: &[DiscoveredFile]) -> String {
@@ -290,19 +288,32 @@ fn apply_chain_budget(files: &[DiscoveredFile], budget_bytes: usize) -> ChainBud
         .collect();
 
     // 从最宽泛的头部开始淘汰，尽量保住越靠近当前工作区的指令
-    for drop_count in 0..files.len() {
-        let mut sections = Vec::new();
-        if drop_count > 0 {
-            sections.push(format_omitted_notice(&files[..drop_count]));
-        }
-        sections.extend(rendered[drop_count..].iter().cloned());
-        if joined_sections_bytes(&sections) <= budget_bytes {
+    let mut suffix_bytes = joined_sections_bytes(&rendered);
+    let mut paths_bytes = 0;
+    for (drop_count, section) in rendered.iter().enumerate() {
+        let notice_bytes = if drop_count == 0 {
+            0
+        } else {
+            "[Omitted  ancestor instruction file(s) due to byte budget: ]".len()
+                + drop_count.ilog10() as usize
+                + 1
+                + paths_bytes
+                + 2
+        };
+        if notice_bytes + suffix_bytes <= budget_bytes {
+            let mut sections = Vec::new();
+            if drop_count > 0 {
+                sections.push(format_omitted_notice(&files[..drop_count]));
+            }
+            sections.extend(rendered.into_iter().skip(drop_count));
             return ChainBudgetOutcome {
                 sections,
                 omitted_count: drop_count,
                 truncated_last: false,
             };
         }
+        suffix_bytes = suffix_bytes.saturating_sub(section.len() + 2);
+        paths_bytes += files[drop_count].display_path.len() + if drop_count == 0 { 0 } else { 2 };
     }
 
     // 仅剩最后（最具体）一个文件仍超出预算 -> 按 UTF-8 安全二分截断

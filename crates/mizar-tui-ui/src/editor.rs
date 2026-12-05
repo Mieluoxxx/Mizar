@@ -1,7 +1,9 @@
 //! 支持 Unicode / 中文宽度、词级编辑、原子粘贴块与撤销栈的现代终端编辑器
 //!（融合 `pi` `editor.ts` + `dsh-TUI` `PromptEditor.tsx`）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
+use std::sync::Arc;
 
 use mizar_llm_types::ImageAttachment;
 use unicode_width::UnicodeWidthChar;
@@ -28,8 +30,8 @@ struct UndoEntry {
 #[derive(Debug, Clone)]
 struct PasteEntry {
     token: String,
-    raw: String,
-    image: Option<ImageAttachment>,
+    raw: Arc<str>,
+    image: Option<Arc<ImageAttachment>>,
 }
 
 const PASTE_COLLAPSE_MIN_LINES: usize = 8;
@@ -38,10 +40,92 @@ const MAX_UNDO_STACK: usize = 100;
 
 #[derive(Debug, Clone)]
 struct CachedInputLayout {
-    text: String,
-    cursor: usize,
-    max_width: u16,
-    layout: InputLayout,
+    revision: u64,
+    width: usize,
+    rows: Vec<Range<usize>>,
+}
+
+impl CachedInputLayout {
+    fn new(text: &str, revision: u64, width: usize) -> Self {
+        let mut rows = Vec::new();
+        let (mut start, mut col) = (0, 0);
+        for (i, ch) in text.char_indices() {
+            if ch == '\n' {
+                rows.push(start..i);
+                start = i + 1;
+                col = 0;
+            } else {
+                let w = char_width(ch);
+                if w > 0 && col > 0 && col + w > width {
+                    rows.push(start..i);
+                    start = i;
+                    col = 0;
+                }
+                col += w;
+            }
+        }
+        rows.push(start..text.len());
+        Self {
+            revision,
+            width,
+            rows,
+        }
+    }
+
+    fn view<'a>(&'a self, text: &'a str, cursor: usize) -> InputLayoutView<'a> {
+        let row = self.rows.partition_point(|r| r.end < cursor);
+        let col = display_width(&text[self.rows[row].start..cursor]);
+        let split = col >= self.width;
+        // A full row before a hard newline or EOF acquires a separate cursor row.
+        let extra = split
+            && self
+                .rows
+                .get(row + 1)
+                .is_none_or(|next| next.start != self.rows[row].end);
+        InputLayoutView {
+            text,
+            rows: &self.rows,
+            split: split.then_some((row, cursor)),
+            extra,
+            cursor_row: row + usize::from(split),
+            cursor_col: if split { 0 } else { col as u16 },
+        }
+    }
+}
+
+pub struct InputLayoutView<'a> {
+    text: &'a str,
+    rows: &'a [Range<usize>],
+    split: Option<(usize, usize)>,
+    extra: bool,
+    pub cursor_row: usize,
+    pub cursor_col: u16,
+}
+
+impl<'a> InputLayoutView<'a> {
+    pub fn line_count(&self) -> usize {
+        self.rows.len() + usize::from(self.extra)
+    }
+
+    pub fn line(&self, mut idx: usize) -> Option<&'a str> {
+        if let Some((row, at)) = self.split {
+            if idx == row {
+                return Some(&self.text[self.rows[row].start..at]);
+            }
+            if idx == row + 1 {
+                let end = if self.extra {
+                    self.rows[row].end
+                } else {
+                    self.rows[row + 1].end
+                };
+                return Some(&self.text[at..end]);
+            }
+            if idx > row && self.extra {
+                idx -= 1;
+            }
+        }
+        self.rows.get(idx).map(|r| &self.text[r.clone()])
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -64,13 +148,14 @@ pub struct TextInput {
     text: String,
     /// 当前光标在 `text` 中的 UTF-8 字节偏移。
     cursor: usize,
-    history: Vec<String>,
+    history: Arc<Vec<String>>,
     history_nav: HistoryNavState,
-    undo_stack: Vec<UndoEntry>,
+    undo_stack: VecDeque<UndoEntry>,
     kill_ring: String,
     paste_seq: usize,
     image_seq: usize,
     pastes: HashMap<String, PasteEntry>,
+    text_revision: u64,
     layout_cache: Option<CachedInputLayout>,
 }
 
@@ -91,6 +176,10 @@ impl TextInput {
         self.text.is_empty()
     }
 
+    pub fn history_snapshot(&self) -> Arc<Vec<String>> {
+        Arc::clone(&self.history)
+    }
+
     pub fn history(&self) -> &[String] {
         &self.history
     }
@@ -103,8 +192,8 @@ impl TextInput {
                 .any(|entry| entry.image.is_none() && self.text.contains(&entry.token))
     }
 
-    pub fn active_images(&self) -> Vec<(String, ImageAttachment)> {
-        let mut positioned: Vec<(usize, String, ImageAttachment)> = Vec::new();
+    fn positioned_images(&self) -> Vec<(String, Arc<ImageAttachment>)> {
+        let mut positioned = Vec::new();
         for entry in self.pastes.values() {
             let Some(img) = entry.image.as_ref() else {
                 continue;
@@ -120,16 +209,29 @@ impl TextInput {
             .collect()
     }
 
+    pub fn active_images(&self) -> Vec<(String, ImageAttachment)> {
+        self.positioned_images()
+            .into_iter()
+            .map(|(token, image)| (token, (*image).clone()))
+            .collect()
+    }
+
     pub fn image_count(&self) -> usize {
-        self.active_images().len()
+        self.pastes
+            .values()
+            .filter(|p| p.image.is_some())
+            .map(|p| self.text.matches(&p.token).count())
+            .sum()
     }
 
     pub fn has_images(&self) -> bool {
-        self.image_count() > 0
+        self.pastes
+            .values()
+            .any(|p| p.image.is_some() && self.text.contains(&p.token))
     }
 
     fn push_undo(&mut self) {
-        if let Some(last) = self.undo_stack.last()
+        if let Some(last) = self.undo_stack.back()
             && last.text == self.text
             && last.cursor == self.cursor
             && last.pastes.len() == self.pastes.len()
@@ -139,9 +241,9 @@ impl TextInput {
             return;
         }
         if self.undo_stack.len() >= MAX_UNDO_STACK {
-            self.undo_stack.remove(0);
+            self.undo_stack.pop_front();
         }
-        self.undo_stack.push(UndoEntry {
+        self.undo_stack.push_back(UndoEntry {
             text: self.text.clone(),
             cursor: self.cursor,
             pastes: self.pastes.clone(),
@@ -151,9 +253,10 @@ impl TextInput {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo_stack.pop() else {
+        let Some(prev) = self.undo_stack.pop_back() else {
             return false;
         };
+        self.text_revision = self.text_revision.wrapping_add(1);
         self.text = prev.text;
         self.cursor = prev.cursor.min(self.text.len());
         self.pastes = prev.pastes;
@@ -167,6 +270,7 @@ impl TextInput {
         if !self.text.is_empty() || !self.pastes.is_empty() {
             self.push_undo();
         }
+        self.text_revision = self.text_revision.wrapping_add(1);
         self.text.clear();
         self.cursor = 0;
         self.history_nav = HistoryNavState::Inactive;
@@ -191,6 +295,7 @@ impl TextInput {
             return false;
         }
         self.push_undo();
+        self.text_revision = self.text_revision.wrapping_add(1);
         self.text = self.expand_text();
         self.cursor = self.text.len();
         self.pastes.retain(|_, entry| entry.image.is_some());
@@ -198,20 +303,32 @@ impl TextInput {
     }
 
     pub fn take(&mut self) -> String {
-        self.take_with_images().0
+        let out = self.expand_text();
+        self.reset_draft();
+        out
     }
 
     /// 提取展开后的文本与当前编辑器内按顺序排列的所有有效图片附件，随后清空草稿状态。
     pub fn take_with_images(&mut self) -> (String, Vec<(String, ImageAttachment)>) {
-        let images = self.active_images();
-        let out = self.expand_text();
+        let images = self.positioned_images();
+        let out = self.take();
+        (
+            out,
+            images
+                .into_iter()
+                .map(|(token, image)| (token, Arc::unwrap_or_clone(image)))
+                .collect(),
+        )
+    }
+
+    fn reset_draft(&mut self) {
+        self.text_revision = self.text_revision.wrapping_add(1);
         self.text.clear();
         self.cursor = 0;
         self.history_nav = HistoryNavState::Inactive;
         self.undo_stack.clear();
         self.pastes.clear();
         self.image_seq = 0;
-        (out, images)
     }
 
     pub fn push_history(&mut self, entry: &str) {
@@ -220,12 +337,13 @@ impl TextInput {
             return;
         }
         if self.history.last().map(String::as_str) != Some(trimmed) {
-            self.history.push(trimmed.to_string());
+            Arc::make_mut(&mut self.history).push(trimmed.to_string());
         }
     }
 
     pub fn set_text_end(&mut self, value: &str) {
         self.push_undo();
+        self.text_revision = self.text_revision.wrapping_add(1);
         self.text = value.to_string();
         self.cursor = self.text.len();
         self.history_nav = HistoryNavState::Inactive;
@@ -245,7 +363,12 @@ impl TextInput {
         value: &str,
         images: &[(String, ImageAttachment)],
     ) {
-        self.text = value.to_string();
+        self.restore_queued_draft(value.to_owned(), images.to_vec());
+    }
+
+    pub fn restore_queued_draft(&mut self, text: String, images: Vec<(String, ImageAttachment)>) {
+        self.text_revision = self.text_revision.wrapping_add(1);
+        self.text = text;
         self.cursor = self.text.len();
         self.history_nav = HistoryNavState::Inactive;
         self.undo_stack.clear();
@@ -255,9 +378,9 @@ impl TextInput {
             self.pastes.insert(
                 token.clone(),
                 PasteEntry {
-                    token: token.clone(),
-                    raw: String::new(),
-                    image: Some(image.clone()),
+                    token,
+                    raw: Arc::default(),
+                    image: Some(Arc::new(image)),
                 },
             );
         }
@@ -270,6 +393,7 @@ impl TextInput {
             self.push_undo();
         }
         self.history_nav = HistoryNavState::Inactive;
+        self.text_revision = self.text_revision.wrapping_add(1);
         self.text.insert(self.cursor, normalized);
         self.cursor += normalized.len_utf8();
     }
@@ -281,6 +405,7 @@ impl TextInput {
         self.push_undo();
         self.history_nav = HistoryNavState::Inactive;
         let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+        self.text_revision = self.text_revision.wrapping_add(1);
         self.text.insert_str(self.cursor, &normalized);
         self.cursor += normalized.len();
     }
@@ -303,10 +428,11 @@ impl TextInput {
             token.clone(),
             PasteEntry {
                 token: token.clone(),
-                raw: String::new(),
-                image: Some(image),
+                raw: Arc::default(),
+                image: Some(Arc::new(image)),
             },
         );
+        self.text_revision = self.text_revision.wrapping_add(1);
         self.text.insert_str(self.cursor, &token);
         self.cursor += token.len();
         token
@@ -333,10 +459,11 @@ impl TextInput {
                 token.clone(),
                 PasteEntry {
                     token: token.clone(),
-                    raw: normalized,
+                    raw: normalized.into(),
                     image: None,
                 },
             );
+            self.text_revision = self.text_revision.wrapping_add(1);
             self.text.insert_str(self.cursor, &token);
             self.cursor += token.len();
         } else {
@@ -357,6 +484,7 @@ impl TextInput {
         }
         self.push_undo();
         self.history_nav = HistoryNavState::Inactive;
+        self.text_revision = self.text_revision.wrapping_add(1);
         self.text.replace_range(start..end, replacement);
         self.cursor = start + cursor_offset.min(replacement.len());
     }
@@ -397,11 +525,13 @@ impl TextInput {
         self.push_undo();
         self.history_nav = HistoryNavState::Inactive;
         if let Some((start, end)) = self.paste_span_containing(self.cursor) {
+            self.text_revision = self.text_revision.wrapping_add(1);
             self.text.replace_range(start..end, "");
             self.cursor = start;
             return;
         }
         if let Some((prev_idx, _)) = self.text[..self.cursor].char_indices().next_back() {
+            self.text_revision = self.text_revision.wrapping_add(1);
             self.text.replace_range(prev_idx..self.cursor, "");
             self.cursor = prev_idx;
         }
@@ -414,11 +544,13 @@ impl TextInput {
         self.push_undo();
         self.history_nav = HistoryNavState::Inactive;
         if let Some((start, end)) = self.paste_span_starting_at(self.cursor) {
+            self.text_revision = self.text_revision.wrapping_add(1);
             self.text.replace_range(start..end, "");
             return;
         }
         if let Some(ch) = self.text[self.cursor..].chars().next() {
             let end = self.cursor + ch.len_utf8();
+            self.text_revision = self.text_revision.wrapping_add(1);
             self.text.replace_range(self.cursor..end, "");
         }
     }
@@ -431,6 +563,7 @@ impl TextInput {
         self.history_nav = HistoryNavState::Inactive;
         let target = self.find_word_left();
         self.kill_ring = self.text[target..self.cursor].to_string();
+        self.text_revision = self.text_revision.wrapping_add(1);
         self.text.replace_range(target..self.cursor, "");
         self.cursor = target;
     }
@@ -444,6 +577,7 @@ impl TextInput {
             self.push_undo();
             self.history_nav = HistoryNavState::Inactive;
             self.kill_ring = self.text[line_start..self.cursor].to_string();
+            self.text_revision = self.text_revision.wrapping_add(1);
             self.text.replace_range(line_start..self.cursor, "");
             self.cursor = line_start;
         }
@@ -458,6 +592,7 @@ impl TextInput {
             self.push_undo();
             self.history_nav = HistoryNavState::Inactive;
             self.kill_ring = self.text[self.cursor..line_end].to_string();
+            self.text_revision = self.text_revision.wrapping_add(1);
             self.text.replace_range(self.cursor..line_end, "");
         }
     }
@@ -656,6 +791,7 @@ impl TextInput {
                 *index
             }
         };
+        self.text_revision = self.text_revision.wrapping_add(1);
         self.text = self.history[next_idx].clone();
         self.cursor = self.text.len();
     }
@@ -669,6 +805,7 @@ impl TextInput {
                 if let HistoryNavState::Recalling { index, .. } = &mut self.history_nav {
                     *index = next_idx;
                 }
+                self.text_revision = self.text_revision.wrapping_add(1);
                 self.text = self.history[next_idx].clone();
                 self.cursor = self.text.len();
                 return;
@@ -684,6 +821,7 @@ impl TextInput {
             ..
         } = std::mem::take(&mut self.history_nav)
         {
+            self.text_revision = self.text_revision.wrapping_add(1);
             self.text = draft_text;
             self.cursor = draft_cursor.min(self.text.len());
             self.pastes = draft_pastes;
@@ -723,68 +861,38 @@ impl TextInput {
 
     /// 按终端显示列宽对输入文本折行，并计算物理光标位置 `(row, col)`。
     pub fn layout(&self, max_width: u16) -> InputLayout {
-        let width = max_width.max(1) as usize;
-        let mut lines = Vec::new();
-        let mut current = String::new();
-        let mut col = 0usize;
-        let mut cursor_pos: Option<(u16, u16)> = None;
-
-        for (idx, ch) in self.text.char_indices() {
-            if idx == self.cursor && cursor_pos.is_none() {
-                if col >= width {
-                    lines.push(std::mem::take(&mut current));
-                    col = 0;
-                }
-                cursor_pos = Some((lines.len() as u16, col as u16));
-            }
-
-            if ch == '\n' {
-                lines.push(std::mem::take(&mut current));
-                col = 0;
-                continue;
-            }
-
-            let ch_w = char_width(ch);
-            if ch_w > 0 && col + ch_w > width && col > 0 {
-                lines.push(std::mem::take(&mut current));
-                col = 0;
-            }
-            current.push(ch);
-            col += ch_w;
-        }
-
-        if cursor_pos.is_none() {
-            if col >= width {
-                lines.push(std::mem::take(&mut current));
-                col = 0;
-            }
-            cursor_pos = Some((lines.len() as u16, col as u16));
-        }
-
-        lines.push(current);
-        let (cursor_row, cursor_col) = cursor_pos.unwrap_or((0, 0));
+        let index = CachedInputLayout::new(
+            &self.text,
+            self.text_revision,
+            usize::from(max_width.max(1)),
+        );
+        let view = index.view(&self.text, self.cursor);
         InputLayout {
-            lines,
-            cursor_row,
-            cursor_col,
+            lines: (0..view.line_count())
+                .filter_map(|i| view.line(i).map(str::to_owned))
+                .collect(),
+            cursor_row: view.cursor_row.min(u16::MAX as usize) as u16,
+            cursor_col: view.cursor_col,
         }
     }
 
-    /// 缓存版输入框排版：仅当草稿文本、光标偏移或视口宽度变化时才重新计算换行。
-    pub fn layout_cached(&mut self, max_width: u16) -> &InputLayout {
-        let hit = self.layout_cache.as_ref().is_some_and(|c| {
-            c.max_width == max_width && c.cursor == self.cursor && c.text == self.text
-        });
-        if !hit {
-            let layout = self.layout(max_width);
-            self.layout_cache = Some(CachedInputLayout {
-                text: self.text.clone(),
-                cursor: self.cursor,
-                max_width,
-                layout,
-            });
+    pub fn layout_cached(&mut self, max_width: u16) -> InputLayoutView<'_> {
+        let width = usize::from(max_width.max(1));
+        if self
+            .layout_cache
+            .as_ref()
+            .is_none_or(|c| c.revision != self.text_revision || c.width != width)
+        {
+            self.layout_cache = Some(CachedInputLayout::new(
+                &self.text,
+                self.text_revision,
+                width,
+            ));
         }
-        &self.layout_cache.as_ref().unwrap().layout
+        self.layout_cache
+            .as_ref()
+            .unwrap()
+            .view(&self.text, self.cursor)
     }
 }
 

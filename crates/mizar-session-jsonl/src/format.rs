@@ -8,8 +8,8 @@ use std::path::{Component, Path, PathBuf};
 use chrono::DateTime;
 use mizar_session::{
     LoadedSession, PersistenceError, PersistenceResult, SESSION_FORMAT_VERSION, SessionEntry,
-    SessionEvent, SessionHeader, SessionHeaderPatch, SessionListQuery, TitlePatch, TitleSource,
-    TitleSourcePatch,
+    SessionEvent, SessionHeader, SessionHeaderPatch, SessionListQuery, SessionSelection,
+    TitlePatch, TitleSource, TitleSourcePatch,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -94,9 +94,6 @@ pub fn encode_cwd_bucket(cwd: Option<&str>) -> String {
         return GLOBAL_BUCKET.to_string();
     }
 
-    let hash = sha256_hex(canon.as_bytes());
-    let hash16 = &hash[..16];
-
     let mut sanitized = String::with_capacity(canon.len());
     for ch in canon.chars() {
         if matches!(ch, '/' | '\\' | ':' | '\0') || ch.is_ascii_control() {
@@ -109,7 +106,7 @@ pub fn encode_cwd_bucket(cwd: Option<&str>) -> String {
         sanitized = sanitized.replace("..", "__");
     }
     if sanitized == GLOBAL_BUCKET || sanitized == "." || sanitized.is_empty() {
-        return format!("_cwd-{hash16}");
+        return format!("_cwd-{}", &sha256_hex(canon.as_bytes())[..16]);
     }
 
     if sanitized.len() > MAX_BUCKET_BYTES {
@@ -124,7 +121,7 @@ pub fn encode_cwd_bucket(cwd: Option<&str>) -> String {
         }
         let prefix = sanitized[..end].trim_end_matches('-');
         let prefix = if prefix.is_empty() { "_cwd" } else { prefix };
-        format!("{prefix}-{hash16}")
+        format!("{prefix}-{}", &sha256_hex(canon.as_bytes())[..16])
     } else {
         sanitized
     }
@@ -155,7 +152,7 @@ fn is_utc_stamp(bytes: &[u8]) -> bool {
         && bytes[15] == b'Z'
 }
 
-fn matches_session_file(file_name: &str, target_id: &str) -> bool {
+pub(crate) fn matches_session_file(file_name: &str, target_id: &str) -> bool {
     let Some(stem) = file_name.strip_suffix(".jsonl") else {
         return false;
     };
@@ -292,8 +289,8 @@ struct HeaderPatchLineIn {
     compacted_up_to_seq: Option<u64>,
 }
 
-pub fn serialize_session_header_line(header: &SessionHeader) -> PersistenceResult<String> {
-    let out = SessionLineOut {
+fn session_header_line(header: &SessionHeader) -> SessionLineOut<'_> {
+    SessionLineOut {
         record: "session",
         id: &header.id,
         format_version: header.format_version,
@@ -308,24 +305,65 @@ pub fn serialize_session_header_line(header: &SessionHeader) -> PersistenceResul
         event_count: 0,
         surface_count: 0,
         compacted_up_to_seq: &header.compacted_up_to_seq,
-    };
-    Ok(serde_json::to_string(&out)?)
+    }
+}
+
+pub fn serialize_session_header_line(header: &SessionHeader) -> PersistenceResult<String> {
+    Ok(serde_json::to_string(&session_header_line(header))?)
+}
+
+pub(crate) fn push_header(buf: &mut Vec<u8>, header: &SessionHeader) -> PersistenceResult<()> {
+    serde_json::to_writer(&mut *buf, &session_header_line(header))?;
+    buf.push(b'\n');
+    Ok(())
 }
 
 pub fn serialize_entry_line(entry: &SessionEntry, blobs: &BlobStore) -> PersistenceResult<String> {
     let event = blobs.externalize_event(&entry.event)?;
-    let out = EntryLineOut {
+    Ok(serde_json::to_string(&EntryLineOut {
         record: "entry",
         seq: entry.seq,
         ts: entry.ts,
-        event: event.as_ref(),
-    };
-    Ok(serde_json::to_string(&out)?)
+        event: &event,
+    })?)
+}
+
+pub(crate) fn push_entry(
+    buf: &mut Vec<u8>,
+    entry: &SessionEntry,
+    blobs: &BlobStore,
+) -> PersistenceResult<()> {
+    let event = blobs.externalize_event(&entry.event)?;
+    serde_json::to_writer(
+        &mut *buf,
+        &EntryLineOut {
+            record: "entry",
+            seq: entry.seq,
+            ts: entry.ts,
+            event: &event,
+        },
+    )?;
+    buf.push(b'\n');
+    Ok(())
 }
 
 pub fn serialize_header_patch_line(
     patch: &SessionHeaderPatch,
 ) -> PersistenceResult<Option<String>> {
+    Ok(header_patch_line(patch)
+        .map(|line| serde_json::to_string(&line))
+        .transpose()?)
+}
+
+pub(crate) fn push_patch(buf: &mut Vec<u8>, patch: &SessionHeaderPatch) -> PersistenceResult<()> {
+    if let Some(line) = header_patch_line(patch) {
+        serde_json::to_writer(&mut *buf, &line)?;
+        buf.push(b'\n');
+    }
+    Ok(())
+}
+
+fn header_patch_line(patch: &SessionHeaderPatch) -> Option<HeaderPatchLineOut<'_>> {
     let title = match &patch.title {
         TitlePatch::Keep => None,
         TitlePatch::Set(v) => Some(Some(v.as_str())),
@@ -341,16 +379,15 @@ pub fn serialize_header_patch_line(
         && patch.updated_at_ms.is_none()
         && patch.compacted_up_to_seq.is_none()
     {
-        return Ok(None);
+        return None;
     }
-    let out = HeaderPatchLineOut {
+    Some(HeaderPatchLineOut {
         record: "header-patch",
         title,
         title_source,
         updated_at_ms: patch.updated_at_ms,
         compacted_up_to_seq: patch.compacted_up_to_seq,
-    };
-    Ok(Some(serde_json::to_string(&out)?))
+    })
 }
 
 pub fn apply_header_patch(header: &mut SessionHeader, patch: &SessionHeaderPatch) {
@@ -380,6 +417,22 @@ fn parse_u128_value(val: &Value) -> Option<u128> {
     serde_json::from_value::<u128>(val.clone()).ok()
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum SeqRecord {
+    Entry,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct SeqEnvelope {
+    record: SeqRecord,
+    seq: Option<u64>,
+    #[serde(rename = "event", default)]
+    _event: serde::de::IgnoredAny,
+}
+
 pub fn read_session_seqs(path: &Path) -> PersistenceResult<HashSet<u64>> {
     let file = File::open(path)?;
     let mut reader = BufReader::new(file);
@@ -397,12 +450,23 @@ pub fn read_session_seqs(path: &Path) -> PersistenceResult<HashSet<u64>> {
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
+        let seq = match serde_json::from_str::<SeqEnvelope>(trimmed) {
+            Ok(SeqEnvelope {
+                record: SeqRecord::Entry,
+                seq,
+                ..
+            }) => seq,
+            Ok(_) => None,
+            Err(_) => {
+                // The tolerant reader uses the last value for duplicate envelope keys.
+                serde_json::from_str::<Value>(trimmed).ok().and_then(|row| {
+                    row.get("seq")?
+                        .as_u64()
+                        .filter(|_| row["record"] == "entry")
+                })
+            }
         };
-        if val.get("record").and_then(Value::as_str) == Some("entry")
-            && let Some(seq) = val.get("seq").and_then(Value::as_u64)
-        {
+        if let Some(seq) = seq {
             seqs.insert(seq);
         }
     }
@@ -415,6 +479,58 @@ pub fn read_session_file(
     logger: Option<&cordis::Logger>,
     load_entries: bool,
 ) -> PersistenceResult<Option<LoadedSession>> {
+    Ok(scan_session_file(path, blobs, logger, load_entries, None)?.map(|(loaded, _)| loaded))
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct FileSummary {
+    pub header: SessionHeader,
+    pub latest_selection: Option<(u64, SessionSelection)>,
+    // 旧首行可能声明比实际行数更大的计数，后续追加仍须按两者最大值还原。
+    counted_events: u64,
+    counted_surface: u64,
+}
+
+impl FileSummary {
+    pub fn new(mut header: SessionHeader) -> Self {
+        header.event_count = 0;
+        header.surface_count = 0;
+        Self {
+            header,
+            latest_selection: None,
+            counted_events: 0,
+            counted_surface: 0,
+        }
+    }
+
+    pub fn append(&mut self, entry: &SessionEntry) {
+        self.counted_events += 1;
+        self.counted_surface += u64::from(entry.is_surface());
+        self.header.event_count = self.header.event_count.max(self.counted_events);
+        self.header.surface_count = self.header.surface_count.max(self.counted_surface);
+        self.header.updated_at_ms = self.header.updated_at_ms.max(entry.ts);
+        if let SessionEvent::Compaction { first_kept_seq, .. } = entry.event {
+            self.header.compacted_up_to_seq =
+                self.header.compacted_up_to_seq.max(Some(first_kept_seq));
+        }
+        if let Some(selection) = entry.event.as_selection()
+            && self
+                .latest_selection
+                .as_ref()
+                .is_none_or(|(seq, _)| *seq < entry.seq)
+        {
+            self.latest_selection = Some((entry.seq, selection));
+        }
+    }
+}
+
+pub(crate) fn scan_session_file(
+    path: &Path,
+    blobs: Option<&BlobStore>,
+    logger: Option<&cordis::Logger>,
+    load_entries: bool,
+    up_to_seq: Option<u64>,
+) -> PersistenceResult<Option<(LoadedSession, FileSummary)>> {
     let file = match File::open(path) {
         Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -423,6 +539,8 @@ pub fn read_session_file(
     let mut reader = BufReader::new(file);
     let mut raw_buf = Vec::new();
 
+    let mut blob_cache = HashMap::new();
+    let mut latest_selection = None;
     let mut header: Option<SessionHeader> = None;
     let mut patches: Vec<HeaderPatchLineIn> = Vec::new();
     let mut entries = Vec::new();
@@ -445,6 +563,16 @@ pub fn read_session_file(
         };
         let trimmed = line.trim().trim_start_matches('\u{FEFF}');
         if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(limit) = up_to_seq
+            && let Ok(SeqEnvelope {
+                record: SeqRecord::Entry,
+                seq: Some(seq),
+                ..
+            }) = serde_json::from_str(trimmed)
+            && seq > limit
+        {
             continue;
         }
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
@@ -481,6 +609,9 @@ pub fn read_session_file(
                 let Some(seq) = val.get("seq").and_then(Value::as_u64) else {
                     continue;
                 };
+                if up_to_seq.is_some_and(|limit| seq > limit) {
+                    continue;
+                }
                 max_persisted_seq = Some(max_persisted_seq.map_or(seq, |m| m.max(seq)));
                 let ts = val.get("ts").and_then(parse_u128_value).unwrap_or(0);
                 observed_max_ts = observed_max_ts.max(ts);
@@ -503,9 +634,16 @@ pub fn read_session_file(
                                     .map_or(*first_kept_seq, |p| p.max(*first_kept_seq)),
                             );
                         }
+                        if let Some(selection) = event.as_selection()
+                            && latest_selection
+                                .as_ref()
+                                .is_none_or(|(prev, _)| seq > *prev)
+                        {
+                            latest_selection = Some((seq, selection));
+                        }
                         if load_entries {
                             if let Some(store) = blobs {
-                                store.restore_event(&mut event, logger);
+                                store.resolve_images(&mut event, logger, &mut blob_cache, true);
                             }
                             entries.push(SessionEntry { seq, event, ts });
                         }
@@ -561,12 +699,21 @@ pub fn read_session_file(
         entries.sort_by_key(|e| e.seq);
     }
 
-    Ok(Some(LoadedSession {
-        header,
-        entries,
-        max_persisted_seq,
-        skipped_events,
-    }))
+    let summary = FileSummary {
+        header: header.clone(),
+        latest_selection,
+        counted_events,
+        counted_surface,
+    };
+    Ok(Some((
+        LoadedSession {
+            header,
+            entries,
+            max_persisted_seq,
+            skipped_events,
+        },
+        summary,
+    )))
 }
 
 pub fn find_session_file(
@@ -574,73 +721,9 @@ pub fn find_session_file(
     blobs_dir: &Path,
     session_id: &str,
 ) -> PersistenceResult<Option<PathBuf>> {
-    validate_session_id(session_id)?;
-    if !sessions_dir.exists() {
-        return Ok(None);
-    }
-    let mut best: Option<(u128, PathBuf)> = None;
-    for dir_entry in std::fs::read_dir(sessions_dir)? {
-        let dir_entry = dir_entry?;
-        let bucket_path = dir_entry.path();
-        if bucket_path == blobs_dir || !bucket_path.is_dir() {
-            continue;
-        }
-        for file_entry in std::fs::read_dir(&bucket_path)? {
-            let file_entry = file_entry?;
-            let file_path = file_entry.path();
-            if !file_path.is_file() {
-                continue;
-            }
-            let Some(file_name) = file_path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !matches_session_file(file_name, session_id) {
-                continue;
-            }
-            if let Ok(Some(loaded)) = read_session_file(&file_path, None, None, false)
-                && loaded.header.id == session_id
-            {
-                let ts = loaded.header.updated_at_ms;
-                if best.as_ref().is_none_or(|(prev_ts, _)| ts >= *prev_ts) {
-                    best = Some((ts, file_path));
-                }
-            }
-        }
-    }
-    Ok(best.map(|(_, path)| path))
-}
-
-fn collect_headers_from_bucket(
-    bucket_dir: &Path,
-    by_id: &mut HashMap<String, SessionHeader>,
-) -> PersistenceResult<()> {
-    if !bucket_dir.is_dir() {
-        return Ok(());
-    }
-    for file_entry in std::fs::read_dir(bucket_dir)? {
-        let file_entry = file_entry?;
-        let path = file_entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let is_jsonl = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e == "jsonl");
-        if !is_jsonl {
-            continue;
-        }
-        if let Ok(Some(loaded)) = read_session_file(&path, None, None, false) {
-            let h = loaded.header;
-            match by_id.get(&h.id) {
-                Some(prev) if prev.updated_at_ms > h.updated_at_ms => {}
-                _ => {
-                    by_id.insert(h.id.clone(), h);
-                }
-            }
-        }
-    }
-    Ok(())
+    Ok(crate::index::DirectoryIndex::default()
+        .find(sessions_dir, blobs_dir, session_id)?
+        .map(|(path, _, _)| path))
 }
 
 pub fn list_sessions_in_dir(
@@ -648,45 +731,5 @@ pub fn list_sessions_in_dir(
     blobs_dir: &Path,
     query: &SessionListQuery,
 ) -> PersistenceResult<Vec<SessionHeader>> {
-    if !sessions_dir.exists() {
-        return Ok(Vec::new());
-    }
-    let mut by_id = HashMap::new();
-    if let Some(q_cwd) = &query.cwd {
-        let trimmed = q_cwd.trim();
-        let bucket_dir = if trimmed.is_empty() {
-            sessions_dir.join(GLOBAL_BUCKET)
-        } else {
-            sessions_dir.join(encode_cwd_bucket(Some(trimmed)))
-        };
-        collect_headers_from_bucket(&bucket_dir, &mut by_id)?;
-        let canon_q = canonicalize_cwd(trimmed);
-        by_id.retain(|_, h| {
-            if trimmed.is_empty() {
-                h.cwd.as_deref().is_none_or(|c| c.trim().is_empty())
-            } else {
-                h.cwd.as_deref().map(canonicalize_cwd).as_deref() == Some(canon_q.as_str())
-            }
-        });
-    } else {
-        for dir_entry in std::fs::read_dir(sessions_dir)? {
-            let dir_entry = dir_entry?;
-            let bucket_path = dir_entry.path();
-            if bucket_path == blobs_dir || !bucket_path.is_dir() {
-                continue;
-            }
-            collect_headers_from_bucket(&bucket_path, &mut by_id)?;
-        }
-    }
-
-    let mut headers: Vec<SessionHeader> = by_id.into_values().collect();
-    headers.sort_by(|a, b| {
-        b.updated_at_ms
-            .cmp(&a.updated_at_ms)
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    if let Some(limit) = query.limit {
-        headers.truncate(limit);
-    }
-    Ok(headers)
+    crate::index::DirectoryIndex::default().list(sessions_dir, blobs_dir, query)
 }

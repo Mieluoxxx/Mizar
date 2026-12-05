@@ -6,7 +6,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Local};
 use cordis::Context;
-use mizar_agent_spine::strip_summary_wrapper;
+use mizar_agent_spine::{
+    SettingsConfig, resolve_global_config_dir, resolve_project_config_dir, strip_summary_wrapper,
+};
+use mizar_client_core::tool_format::truncate_display_chars;
 use mizar_client_core::{
     ContextBreakdownSnapshot, NoticeLevel, SessionPickerItem, SessionReplayItem, SessionSelection,
     SessionTreeEntry, SessionViewData, abbreviate_home_path, format_tokens, short_id,
@@ -103,14 +106,38 @@ pub fn to_ui_selection(sel: mizar_session::SessionSelection) -> SessionSelection
     }
 }
 
-/// 取当前工作区最近一个会话记录的选择。
-///
-/// 只在 `settings.json` 未指定模型时使用，且语义为「跨会话沿用上次」而非「跨工作区」，
-/// 因此按 `cwd` 桶定位过滤。
+/// 当前宿主没有传入已加载的配置，只需检查两个 settings 来源，不必重新加载模型目录。
+fn startup_selection_is_explicit(workspace: &Path) -> bool {
+    if std::env::var("MODEL").is_ok_and(|model| !model.trim().is_empty()) {
+        return true;
+    }
+    let mut model = false;
+    let mut effort = false;
+    for dir in
+        std::iter::once(resolve_project_config_dir(workspace)).chain(resolve_global_config_dir())
+    {
+        if let Ok(raw) = std::fs::read_to_string(dir.join("settings.json"))
+            && let Ok(settings) =
+                serde_json::from_str::<SettingsConfig>(raw.strip_prefix('\u{feff}').unwrap_or(&raw))
+        {
+            model |= settings.default_model.is_some();
+            effort |= settings.reasoning_effort.is_some();
+            if model && effort {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 仅在启动选择仍有字段待定时，取当前工作区最近一次会话的选择。
 pub fn latest_workspace_selection(
     sessions: &SessionStore,
     workspace: &Path,
 ) -> Option<mizar_session::SessionSelection> {
+    if startup_selection_is_explicit(workspace) {
+        return None;
+    }
     let latest = sessions
         .list_headers(&SessionListQuery {
             cwd: Some(workspace.display().to_string()),
@@ -544,103 +571,115 @@ pub fn project_session_view(
     let mut saw_usage = false;
     let mut last_prompt_tokens: Option<u64> = None;
     let mut items = Vec::new();
-    for entry in session.all_entries() {
-        match entry.event {
-            SessionEvent::User { text, images } => {
-                let display = if !images.is_empty() && !text.contains("[Image #") {
-                    if text.is_empty() {
-                        format!("[图片 {} 张]", images.len())
+    let selection = session.with_all_entries(|entries| {
+        let mut selection_event = None;
+        for entry in entries {
+            match &entry.event {
+                SessionEvent::User { text, images } => {
+                    let display = if !images.is_empty() && !text.contains("[Image #") {
+                        if text.is_empty() {
+                            format!("[图片 {} 张]", images.len())
+                        } else {
+                            format!("[图片 {} 张]\n{text}", images.len())
+                        }
                     } else {
-                        format!("[图片 {} 张]\n{text}", images.len())
-                    }
-                } else {
-                    text
-                };
-                items.push(SessionReplayItem::User { text: display });
-            }
-            SessionEvent::ContextNotice {
-                source,
-                text,
-                images,
-            } => {
-                let display = if !images.is_empty() && text.is_empty() {
-                    format!("<attached-image count=\"{}\" />", images.len())
-                } else {
-                    text
-                };
-                items.push(SessionReplayItem::ContextNotice {
-                    source,
-                    text: display,
-                });
-            }
-            SessionEvent::Compaction {
-                summary,
-                first_kept_seq,
-                tokens_after,
-                ..
-            } => {
-                if let Some(after) = tokens_after.filter(|&v| v > 0) {
-                    last_prompt_tokens = Some(after);
-                }
-                items.push(SessionReplayItem::Compaction {
-                    summary: strip_summary_wrapper(&summary),
-                    first_kept_seq,
-                });
-            }
-            SessionEvent::Assistant { blocks, usage, .. } => {
-                if let Some(u) = usage {
-                    saw_usage = true;
-                    accumulate_usage(&mut total_usage, &u);
-                    let prompt = u.prompt_tokens();
-                    if prompt > 0 {
-                        last_prompt_tokens = Some(prompt);
-                    }
-                }
-                items.push(SessionReplayItem::Assistant { blocks });
-            }
-            SessionEvent::ToolResult {
-                tool_call_id,
-                content,
-                is_error,
-                ..
-            } => items.push(SessionReplayItem::ToolResult {
-                tool_call_id,
-                content,
-                is_error,
-            }),
-            SessionEvent::BashExecution {
-                command,
-                output,
-                exit_code,
-                cancelled,
-                exclude_from_context,
-            } => items.push(SessionReplayItem::BashExecution {
-                command,
-                output,
-                exit_code,
-                cancelled,
-                exclude_from_context,
-            }),
-            SessionEvent::Trace { detail } => match detail {
-                SessionTraceEvent::TurnNotice { severity, text, .. } => {
-                    let level = match severity {
-                        TraceSeverity::Info => NoticeLevel::Info,
-                        TraceSeverity::Warn => NoticeLevel::Warn,
-                        TraceSeverity::Error => NoticeLevel::Error,
+                        text.clone()
                     };
-                    items.push(SessionReplayItem::Notice { level, text });
+                    items.push(SessionReplayItem::User { text: display });
                 }
-                SessionTraceEvent::TurnEnd { reason, .. } if reason == "truncated" => {
-                    items.push(SessionReplayItem::Notice {
-                        level: NoticeLevel::Warn,
-                        text: "输出因达到 max_tokens 上限被截断，回复可能不完整".to_string(),
+                SessionEvent::ContextNotice {
+                    source,
+                    text,
+                    images,
+                } => {
+                    let display = if !images.is_empty() && text.is_empty() {
+                        format!("<attached-image count=\"{}\" />", images.len())
+                    } else {
+                        text.clone()
+                    };
+                    items.push(SessionReplayItem::ContextNotice {
+                        source: source.clone(),
+                        text: display,
                     });
                 }
-                _ => {}
-            },
-            SessionEvent::ToolResultPrune { .. } | SessionEvent::Selection { .. } => {}
+                SessionEvent::Compaction {
+                    summary,
+                    first_kept_seq,
+                    tokens_after,
+                    ..
+                } => {
+                    if let Some(after) = tokens_after.filter(|&v| v > 0) {
+                        last_prompt_tokens = Some(after);
+                    }
+                    items.push(SessionReplayItem::Compaction {
+                        summary: strip_summary_wrapper(summary),
+                        first_kept_seq: *first_kept_seq,
+                    });
+                }
+                SessionEvent::Assistant { blocks, usage, .. } => {
+                    if let Some(u) = usage {
+                        saw_usage = true;
+                        accumulate_usage(&mut total_usage, u);
+                        let prompt = u.prompt_tokens();
+                        if prompt > 0 {
+                            last_prompt_tokens = Some(prompt);
+                        }
+                    }
+                    items.push(SessionReplayItem::Assistant {
+                        blocks: blocks.clone(),
+                    });
+                }
+                SessionEvent::ToolResult {
+                    tool_call_id,
+                    content,
+                    is_error,
+                    ..
+                } => items.push(SessionReplayItem::ToolResult {
+                    tool_call_id: tool_call_id.clone(),
+                    content: content.clone(),
+                    is_error: *is_error,
+                }),
+                SessionEvent::BashExecution {
+                    command,
+                    output,
+                    exit_code,
+                    cancelled,
+                    exclude_from_context,
+                } => items.push(SessionReplayItem::BashExecution {
+                    command: command.clone(),
+                    output: output.clone(),
+                    exit_code: *exit_code,
+                    cancelled: *cancelled,
+                    exclude_from_context: *exclude_from_context,
+                }),
+                SessionEvent::Trace { detail } => match detail {
+                    SessionTraceEvent::TurnNotice { severity, text, .. } => {
+                        let level = match severity {
+                            TraceSeverity::Info => NoticeLevel::Info,
+                            TraceSeverity::Warn => NoticeLevel::Warn,
+                            TraceSeverity::Error => NoticeLevel::Error,
+                        };
+                        items.push(SessionReplayItem::Notice {
+                            level,
+                            text: text.clone(),
+                        });
+                    }
+                    SessionTraceEvent::TurnEnd { reason, .. } if reason == "truncated" => {
+                        items.push(SessionReplayItem::Notice {
+                            level: NoticeLevel::Warn,
+                            text: "输出因达到 max_tokens 上限被截断，回复可能不完整".to_string(),
+                        });
+                    }
+                    _ => {}
+                },
+                event @ SessionEvent::Selection { .. } => selection_event = Some(event),
+                SessionEvent::ToolResultPrune { .. } => {}
+            }
         }
-    }
+        selection_event
+            .and_then(SessionEvent::as_selection)
+            .map(to_ui_selection)
+    });
     if saw_usage {
         total_usage.total_tokens = Some(total_usage.grand_total());
     }
@@ -649,7 +688,7 @@ pub fn project_session_view(
         session_title: header.title,
         items,
         finish_notice: finish_notice.into(),
-        selection: session.latest_selection().map(to_ui_selection),
+        selection,
         total_usage,
         last_prompt_tokens,
     }
@@ -681,129 +720,144 @@ pub fn project_fork_view(session: &Session, from_seq: u64) -> SessionViewData {
     project_session_view(session, finish_notice)
 }
 
+fn tree_block_chars(block: &ContentBlock) -> Option<impl Iterator<Item = char> + '_> {
+    let (text, call) = match block {
+        ContentBlock::Text { text } => {
+            let text = text.trim_start();
+            if text.is_empty() {
+                return None;
+            }
+            (text, false)
+        }
+        ContentBlock::ToolCall { name, .. } => (name.as_str(), true),
+        ContentBlock::Reasoning { .. } => return None,
+    };
+    // Look ahead only when the display reaches whitespace. Preserve internal whitespace verbatim.
+    let mut next_word = 0;
+    let body = text
+        .char_indices()
+        .take_while(move |&(pos, ch)| {
+            if call || !ch.is_whitespace() || pos < next_word {
+                return true;
+            }
+            let rest = text[pos..].trim_start();
+            next_word = text.len() - rest.len();
+            !rest.is_empty()
+        })
+        .map(|(_, ch)| ch);
+    Some(
+        (if call { "[call:" } else { "" })
+            .chars()
+            .chain(body)
+            .chain(call.then_some(']')),
+    )
+}
+
 /// 将持久化会话日志投影为 `/tree` 覆盖层条目列表（保留 `!` 与 `!!` 归属标识）。
 pub fn project_session_tree(session: &Session) -> Vec<SessionTreeEntry> {
-    session
-        .all_entries()
-        .into_iter()
-        .filter_map(|entry| match entry.event {
-            SessionEvent::User { text, images } => {
-                let prefix = if images.is_empty() {
-                    String::new()
-                } else {
-                    format!("[图×{}] ", images.len())
-                };
-                Some(SessionTreeEntry {
-                    seq: entry.seq,
-                    kind_tag: "USER".to_string(),
-                    summary: format!("{prefix}{}", truncate_display(&text.replace('\n', " "), 64)),
-                    depth: 0,
-                    can_fork: true,
-                })
-            }
-            SessionEvent::ContextNotice { source, text, .. } => Some(SessionTreeEntry {
-                seq: entry.seq,
-                kind_tag: "CTX ".to_string(),
-                summary: format!(
-                    "[{source}] {}",
-                    truncate_display(&text.replace('\n', " "), 60)
-                ),
-                depth: 1,
-                can_fork: false,
-            }),
-            SessionEvent::Assistant { blocks, .. } => {
-                let mut parts = Vec::new();
-                for block in &blocks {
-                    match block {
-                        ContentBlock::Text { text } if !text.trim().is_empty() => {
-                            parts.push(text.trim().replace('\n', " "));
-                        }
-                        ContentBlock::ToolCall { name, .. } => {
-                            parts.push(format!("[call:{name}]"));
-                        }
-                        ContentBlock::Reasoning { .. } | ContentBlock::Text { .. } => {}
-                    }
+    session.with_all_entries(|entries| {
+        entries
+            .iter()
+            .filter_map(|entry| match &entry.event {
+                SessionEvent::User { text, images } => {
+                    let prefix = if images.is_empty() {
+                        String::new()
+                    } else {
+                        format!("[图×{}] ", images.len())
+                    };
+                    Some(SessionTreeEntry {
+                        seq: entry.seq,
+                        kind_tag: "USER".to_string(),
+                        summary: format!("{prefix}{}", truncate_display(text, 64)),
+                        depth: 0,
+                        can_fork: true,
+                    })
                 }
-                let summary = if parts.is_empty() {
-                    "(empty assistant turn)".to_string()
-                } else {
-                    truncate_display(&parts.join(" "), 72)
-                };
-                Some(SessionTreeEntry {
+                SessionEvent::ContextNotice { source, text, .. } => Some(SessionTreeEntry {
                     seq: entry.seq,
-                    kind_tag: "ASST".to_string(),
-                    summary,
+                    kind_tag: "CTX ".to_string(),
+                    summary: format!("[{source}] {}", truncate_display(text, 60)),
+                    depth: 1,
+                    can_fork: false,
+                }),
+                SessionEvent::Assistant { blocks, .. } => {
+                    let chars = blocks
+                        .iter()
+                        .filter_map(tree_block_chars)
+                        .enumerate()
+                        .flat_map(|(i, body)| (i > 0).then_some(' ').into_iter().chain(body));
+                    let summary = truncate_display_chars(chars, 72);
+                    Some(SessionTreeEntry {
+                        seq: entry.seq,
+                        kind_tag: "ASST".to_string(),
+                        summary: if summary.is_empty() {
+                            "(empty assistant turn)".to_string()
+                        } else {
+                            summary
+                        },
+                        depth: 1,
+                        can_fork: true,
+                    })
+                }
+                SessionEvent::ToolResult {
+                    name,
+                    content,
+                    is_error,
+                    ..
+                } => Some(SessionTreeEntry {
+                    seq: entry.seq,
+                    kind_tag: if *is_error { "ERR " } else { "TOOL" }.to_string(),
+                    summary: format!("{name}: {}", truncate_display(content, 60)),
                     depth: 1,
                     can_fork: true,
-                })
-            }
-            SessionEvent::ToolResult {
-                name,
-                content,
-                is_error,
-                ..
-            } => Some(SessionTreeEntry {
-                seq: entry.seq,
-                kind_tag: if is_error { "ERR " } else { "TOOL" }.to_string(),
-                summary: format!(
-                    "{name}: {}",
-                    truncate_display(&content.replace('\n', " "), 60)
-                ),
-                depth: 1,
-                can_fork: true,
-            }),
-            SessionEvent::Compaction {
-                summary,
-                first_kept_seq,
-                ..
-            } => Some(SessionTreeEntry {
-                seq: entry.seq,
-                kind_tag: "COMP".to_string(),
-                summary: format!(
-                    "[keep>={first_kept_seq}] {}",
-                    truncate_display(&summary.replace('\n', " "), 56)
-                ),
-                depth: 0,
-                can_fork: false,
-            }),
-            SessionEvent::BashExecution {
-                command,
-                exit_code,
-                cancelled,
-                exclude_from_context,
-                ..
-            } => {
-                let kind_tag = if exclude_from_context {
-                    "BASH!!"
-                } else {
-                    "BASH! "
-                };
-                let prefix = if exclude_from_context { "!!" } else { "!" };
-                let status_hint = if cancelled {
-                    "[取消] "
-                } else if let Some(code) = exit_code
-                    && code != 0
-                {
-                    "[失败] "
-                } else {
-                    ""
-                };
-                Some(SessionTreeEntry {
+                }),
+                SessionEvent::Compaction {
+                    summary,
+                    first_kept_seq,
+                    ..
+                } => Some(SessionTreeEntry {
                     seq: entry.seq,
-                    kind_tag: kind_tag.to_string(),
-                    summary: format!(
-                        "{prefix} {status_hint}{}",
-                        truncate_display(&command.replace('\n', " "), 60)
-                    ),
+                    kind_tag: "COMP".to_string(),
+                    summary: format!("[keep>={first_kept_seq}] {}", truncate_display(summary, 56)),
                     depth: 0,
-                    can_fork: true,
-                })
-            }
-            SessionEvent::ToolResultPrune { .. }
-            | SessionEvent::Selection { .. }
-            | SessionEvent::Trace { .. } => None,
-        })
-        .collect()
+                    can_fork: false,
+                }),
+                SessionEvent::BashExecution {
+                    command,
+                    exit_code,
+                    cancelled,
+                    exclude_from_context,
+                    ..
+                } => {
+                    let kind_tag = if *exclude_from_context {
+                        "BASH!!"
+                    } else {
+                        "BASH! "
+                    };
+                    let prefix = if *exclude_from_context { "!!" } else { "!" };
+                    let status_hint = if *cancelled {
+                        "[取消] "
+                    } else if let Some(code) = exit_code
+                        && *code != 0
+                    {
+                        "[失败] "
+                    } else {
+                        ""
+                    };
+                    Some(SessionTreeEntry {
+                        seq: entry.seq,
+                        kind_tag: kind_tag.to_string(),
+                        summary: format!("{prefix} {status_hint}{}", truncate_display(command, 60)),
+                        depth: 0,
+                        can_fork: true,
+                    })
+                }
+                SessionEvent::ToolResultPrune { .. }
+                | SessionEvent::Selection { .. }
+                | SessionEvent::Trace { .. } => None,
+            })
+            .collect()
+    })
 }
 
 fn format_cwd_tail(raw: Option<&str>) -> String {

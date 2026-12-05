@@ -12,7 +12,7 @@ use mizar_instructions::AgentInstructions;
 use mizar_mcp::{McpConnectionState, McpManager};
 use mizar_skills::{SkillLookupOptions, SkillRegistry};
 use mizar_tools::{ToolExposure, ToolRuntime};
-use mizar_trajectory::{TimelineMode, TrajectoryRuntime};
+use mizar_trajectory::TrajectoryRuntime;
 use tokio_util::sync::CancellationToken;
 
 /// 工作区与后端服务观测数据的纯数据快照，供各端（TUI / Merak）渲染侧栏或仪表盘。
@@ -42,13 +42,16 @@ impl WorkspacePanelSnapshot {
         panel.tools = self.tools.clone();
         panel.mcps = self.mcps.clone();
 
-        let mut merged = runtime_anomalies.to_vec();
-        for line in &self.findings {
-            if !merged.contains(line) {
-                merged.push(line.clone());
-            }
-        }
-        panel.findings = merged;
+        let mut seen: HashSet<&str> = runtime_anomalies.iter().map(String::as_str).collect();
+        panel.findings = runtime_anomalies
+            .iter()
+            .chain(
+                self.findings
+                    .iter()
+                    .filter(|line| seen.insert(line.as_str())),
+            )
+            .cloned()
+            .collect();
     }
 }
 
@@ -82,14 +85,13 @@ pub fn collect_tools_summary(ctx: &Context, session_id: Option<&str>) -> Vec<Too
     let Some(rt) = ctx.get::<ToolRuntime>("tools") else {
         return Vec::new();
     };
-    let declared: HashSet<String> = rt
-        .list_declared(session_id)
-        .into_iter()
-        .map(|t| t.name)
-        .collect();
-    rt.list_all()
-        .into_iter()
-        .map(|info| {
+    let declared_infos = rt.declared_infos(session_id);
+    let declared: HashSet<&str> = declared_infos.iter().map(|t| t.name.as_str()).collect();
+    let (catalog, ids) = rt.matching_catalog(|_| true);
+    let all = catalog.tools();
+    ids.into_iter()
+        .map(|id| {
+            let info = &all[id];
             let exposure = match info.exposure {
                 ToolExposure::Direct => "direct",
                 ToolExposure::ModelOnly => "model-only",
@@ -98,9 +100,9 @@ pub fn collect_tools_summary(ctx: &Context, session_id: Option<&str>) -> Vec<Too
                 ToolExposure::Hidden => "hidden",
             }
             .to_string();
-            let is_decl = declared.contains(&info.name);
+            let is_decl = declared.contains(info.name.as_str());
             ToolSummaryRow {
-                name: info.name,
+                name: info.name.clone(),
                 exposure,
                 declared: is_decl,
             }
@@ -182,18 +184,29 @@ fn parse_git_branch_header(line: &str) -> Option<String> {
     (!branch.is_empty()).then(|| branch.to_string())
 }
 
+async fn git_output(workspace: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let output = tokio::process::Command::new("git")
+        .args(args)
+        .current_dir(workspace)
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_millis(300), output)
+        .await
+        .ok()?
+        .ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
 /// 带超时采集工作区的分支名、`git status --porcelain`（最多 24 条）与 `git diff --shortstat`。
 pub async fn collect_git_summary(workspace: &Path) -> (Option<String>, Vec<FileTouchRow>, String) {
-    let status_fut = tokio::process::Command::new("git")
-        .args(["status", "--porcelain", "-b"])
-        .current_dir(workspace)
-        .output();
+    let (status, diff) = tokio::join!(
+        git_output(workspace, &["status", "--porcelain", "-b"]),
+        git_output(workspace, &["diff", "--shortstat"])
+    );
     let mut branch = None;
     let mut changes = Vec::new();
-    if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_millis(300), status_fut).await
-        && out.status.success()
-    {
-        let stdout = String::from_utf8_lossy(&out.stdout);
+    if let Some(bytes) = status {
+        let stdout = String::from_utf8_lossy(&bytes);
         let mut lines = stdout.lines().peekable();
         if let Some(first) = lines.peek()
             && first.starts_with("## ")
@@ -220,33 +233,18 @@ pub async fn collect_git_summary(workspace: &Path) -> (Option<String>, Vec<FileT
         }
     }
 
-    let stat_fut = tokio::process::Command::new("git")
-        .arg("diff")
-        .arg("--shortstat")
-        .current_dir(workspace)
-        .output();
-    let mut stat = String::new();
-    if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_millis(300), stat_fut).await
-        && out.status.success()
-    {
-        stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    }
+    let stat = diff
+        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
+        .unwrap_or_default();
     (branch, changes, stat)
 }
 
 /// 轻量采集工作区的当前 Git 分支名与工作区脏状态（供底栏常驻展示）。
 pub async fn collect_git_branch_status(workspace: &Path) -> (Option<String>, bool) {
-    let status_fut = tokio::process::Command::new("git")
-        .args(["status", "--porcelain", "-b"])
-        .current_dir(workspace)
-        .output();
-    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_millis(300), status_fut).await else {
+    let Some(bytes) = git_output(workspace, &["status", "--porcelain", "-b"]).await else {
         return (None, false);
     };
-    if !out.status.success() {
-        return (None, false);
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = String::from_utf8_lossy(&bytes);
     let mut lines = stdout.lines().peekable();
     let branch = if let Some(first) = lines.peek()
         && first.starts_with("## ")
@@ -282,15 +280,11 @@ pub fn collect_trajectory_findings(ctx: &Context, session_id: &str) -> Vec<Strin
     let Some(traj) = ctx.get::<TrajectoryRuntime>("trajectory") else {
         return Vec::new();
     };
-    let Some(report) = traj.inspect(session_id, TimelineMode::Sequence) else {
-        return Vec::new();
-    };
-    let mut findings = Vec::new();
-    for f in report.findings {
-        let line = format!("[{:?}] {}: {}", f.severity, f.title, f.summary);
-        if !findings.contains(&line) {
-            findings.push(line);
-        }
-    }
+    let findings = traj.findings_only(session_id);
+    let mut seen = HashSet::new();
     findings
+        .iter()
+        .filter(|f| seen.insert((f.severity as u8, f.title.as_str(), f.summary.as_str())))
+        .map(|f| format!("[{:?}] {}: {}", f.severity, f.title, f.summary))
+        .collect()
 }

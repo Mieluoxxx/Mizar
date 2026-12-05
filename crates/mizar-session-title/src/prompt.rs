@@ -1,25 +1,30 @@
 //! 会话标题生成的消息抽取（仅提取 User 消息）与 Prompt 构造。
 
 use mizar_llm::Message;
-use mizar_session::{SessionEntry, SessionEvent, derive_session_title};
+use mizar_session::{Session, SessionEntry, SessionEvent, derive_session_title};
 
 const MAX_SINGLE_MSG_CHARS: usize = 400;
 const MAX_TOTAL_USER_CHARS: usize = 2400;
 
 fn clean_user_message_for_title(raw: &str) -> Option<String> {
-    let cleaned_lines: Vec<String> = raw.lines().filter_map(derive_session_title).collect();
-    if cleaned_lines.is_empty() {
-        return None;
+    let mut result = String::new();
+    let mut count = 0;
+    for line in raw.lines().filter_map(derive_session_title) {
+        for ch in (!result.is_empty())
+            .then_some(' ')
+            .into_iter()
+            .chain(line.chars())
+        {
+            if count == MAX_SINGLE_MSG_CHARS {
+                result.pop();
+                result.push('…');
+                return Some(result);
+            }
+            result.push(ch);
+            count += 1;
+        }
     }
-    let joined = cleaned_lines.join(" ");
-    let count = joined.chars().count();
-    if count <= MAX_SINGLE_MSG_CHARS {
-        Some(joined)
-    } else {
-        let mut head: String = joined.chars().take(MAX_SINGLE_MSG_CHARS - 1).collect();
-        head.push('…');
-        Some(head)
-    }
+    (!result.is_empty()).then_some(result)
 }
 
 /// 仅从会话日志中提取干净的 `User` 输入列表，排除助手回复、工具调用/结果及系统提示。
@@ -35,38 +40,58 @@ pub fn extract_user_messages(entries: &[SessionEntry]) -> Vec<String> {
 
 /// 构造标题生成模型请求的 `[System, User]` 消息列表。
 pub fn build_title_messages(user_messages: &[String]) -> Vec<Message> {
-    let mut selected: Vec<String> = Vec::new();
-    let mut used_chars = 0usize;
+    title_prompt(
+        user_messages.first().map(String::as_str),
+        user_messages
+            .iter()
+            .enumerate()
+            .skip(1)
+            .rev()
+            .map(|(i, msg)| (i + 1, msg.clone())),
+    )
+}
 
-    if let Some(first) = user_messages.first() {
-        used_chars += first.chars().count();
+pub(crate) fn session_title_messages(session: &Session) -> Option<Vec<Message>> {
+    let (end, total) = session.title_input_counts();
+    session.with_all_entries(|log| {
+        let mut users = log[..end].iter().filter_map(|entry| match &entry.event {
+            SessionEvent::User { text, .. } => clean_user_message_for_title(text),
+            _ => None,
+        });
+        let first = users.next()?;
+        let tail = (2..=total).rev().zip(users.rev());
+        Some(title_prompt(Some(&first), tail))
+    })
+}
+
+fn title_prompt(first: Option<&str>, tail: impl Iterator<Item = (usize, String)>) -> Vec<Message> {
+    let mut selected = Vec::new();
+    let mut used_chars = 0;
+    if let Some(first) = first {
+        used_chars = first.chars().count();
         selected.push(format!("1. {first}"));
     }
-
-    if user_messages.len() > 1 {
-        let mut tail_items: Vec<(usize, &String)> = Vec::new();
-        for (idx, msg) in user_messages.iter().enumerate().skip(1).rev() {
-            let len = msg.chars().count();
-            if used_chars + len > MAX_TOTAL_USER_CHARS && !tail_items.is_empty() {
-                break;
-            }
-            used_chars += len;
-            tail_items.push((idx + 1, msg));
-            if used_chars >= MAX_TOTAL_USER_CHARS {
-                break;
-            }
+    let mut tail_items = Vec::new();
+    for (idx, msg) in tail {
+        let len = msg.chars().count();
+        if used_chars + len > MAX_TOTAL_USER_CHARS && !tail_items.is_empty() {
+            break;
         }
-        tail_items.reverse();
-        if let Some((first_tail_idx, _)) = tail_items.first()
-            && *first_tail_idx > 2
-        {
-            selected.push("... (earlier turns omitted)".to_string());
-        }
-        for (idx, msg) in tail_items {
-            selected.push(format!("{idx}. {msg}"));
+        used_chars += len;
+        tail_items.push((idx, msg));
+        if used_chars >= MAX_TOTAL_USER_CHARS {
+            break;
         }
     }
-
+    if tail_items.last().is_some_and(|(idx, _)| *idx > 2) {
+        selected.push("... (earlier turns omitted)".to_string());
+    }
+    selected.extend(
+        tail_items
+            .into_iter()
+            .rev()
+            .map(|(idx, msg)| format!("{idx}. {msg}")),
+    );
     let conversation = selected.join("\n");
     let system_prompt = "\
 You name coding-agent terminal sessions from the user's messages.

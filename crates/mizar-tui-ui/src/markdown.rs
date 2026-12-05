@@ -14,7 +14,7 @@ use crate::emphasis::{
 use crate::theme::Theme;
 
 /// 带软换行元信息的渲染行，供选区复制时区分硬换行与折行续行。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RenderedLine {
     pub line: Line<'static>,
     pub soft_wrapped: bool,
@@ -76,46 +76,17 @@ pub fn render_markdown_rich(
         let trimmed = raw_line.trim_start();
 
         // 1. 围栏代码块（``` 或 ~~~）
-        if let Some(fence_ch) = fence_opener(trimmed) {
+        if let Some(fence) = Fence::open(trimmed) {
             tree_rails.clear();
-            let fence_len = trimmed.bytes().take_while(|&b| b == fence_ch as u8).count();
-            let lang = trimmed[fence_len..].trim();
-            let label = if lang.is_empty() {
-                "┌─ code".to_string()
-            } else {
-                format!("┌─ {lang}")
-            };
-            out.extend(wrap_styled_spans_rich(
-                vec![Span::styled(label, dim_style)],
-                None,
-                None,
-                width,
-            ));
+            out.extend(fence.header(width, theme));
             idx += 1;
-            let mut closed = false;
             while idx < lines.len() {
-                let code_line = lines[idx];
-                let ct = code_line.trim_start();
-                let close_len = ct.bytes().take_while(|&b| b == fence_ch as u8).count();
-                if close_len >= fence_len && ct[close_len..].trim().is_empty() {
-                    closed = true;
-                    idx += 1;
+                let (rows, closed) = fence.render_line(lines[idx], width, theme);
+                out.extend(rows);
+                idx += 1;
+                if closed {
                     break;
                 }
-                let prefix = Span::styled("│ ", dim_style);
-                let highlighted = highlight_code_line(code_line, lang, theme);
-                out.extend(wrap_styled_spans_rich(
-                    highlighted,
-                    Some(prefix.clone()),
-                    Some(prefix),
-                    width,
-                ));
-                idx += 1;
-            }
-            if closed {
-                out.push(RenderedLine::hard(Line::from(Span::styled(
-                    "└─", dim_style,
-                ))));
             }
             continue;
         }
@@ -142,22 +113,22 @@ pub fn render_markdown_rich(
 
         // 3. 空行（若处于未闭合的树分支作用域中，按前瞻行决定是否续画竖脊）
         if raw_line.trim().is_empty() {
-            if !tree_rails.is_empty()
-                && let Some(guide) = active_tree_blank_guide(&lines, idx + 1, &tree_rails)
-            {
-                if guide.is_empty() {
-                    out.push(RenderedLine::hard(Line::default()));
-                } else {
-                    out.push(RenderedLine::hard(Line::from(Span::styled(
-                        guide, dim_style,
-                    ))));
-                }
-                idx += 1;
-                continue;
+            let mut end = idx + 1;
+            while end < lines.len() && lines[end].trim().is_empty() {
+                end += 1;
             }
-            tree_rails.clear();
-            out.push(RenderedLine::hard(Line::default()));
-            idx += 1;
+            let guide = (!tree_rails.is_empty())
+                .then(|| active_tree_blank_guide(&lines, end, &tree_rails))
+                .flatten();
+            if guide.is_none() {
+                tree_rails.clear();
+            }
+            let line = match guide {
+                Some(g) if !g.is_empty() => Line::from(Span::styled(g, dim_style)),
+                _ => Line::default(),
+            };
+            out.extend((idx..end).map(|_| RenderedLine::hard(line.clone())));
+            idx = end;
             continue;
         }
 
@@ -630,15 +601,7 @@ fn tree_branch_cont_guide(rails: &[bool], prefix: &str) -> String {
     s
 }
 
-fn active_tree_blank_guide(
-    lines: &[&str],
-    scan_from: usize,
-    tree_rails: &[bool],
-) -> Option<String> {
-    let mut j = scan_from;
-    while j < lines.len() && lines[j].trim().is_empty() {
-        j += 1;
-    }
+fn active_tree_blank_guide(lines: &[&str], j: usize, tree_rails: &[bool]) -> Option<String> {
     let next = lines.get(j)?;
     let next_trimmed = next.trim_start();
     if fence_opener(next_trimmed).is_some()
@@ -688,7 +651,7 @@ fn compute_key_desc_align_run(
     let first_rail_prefix = first_tree.as_ref().map(|t| t.prefix.as_str()).unwrap_or("");
 
     let mut end = start;
-    let mut widths: Vec<usize> = Vec::new();
+    let (mut min_w, mut max_w) = (usize::MAX, 0);
     while end < lines.len() {
         let line = lines[end];
         if line.trim().is_empty() {
@@ -715,28 +678,24 @@ fn compute_key_desc_align_run(
             break;
         };
         let Some((key_raw, tail_raw)) = rest.split_once(" — ") else {
-            widths.clear();
-            break;
+            return (end + 1, None);
         };
         if tail_raw.trim().is_empty() {
-            widths.clear();
-            break;
+            return (end + 1, None);
         }
         let key_spans = parse_inline_rich(key_raw, base_style, theme, emphasis, true);
         let kw = spans_display_width(&key_spans);
         if kw == 0 || kw > 24 {
-            widths.clear();
-            break;
+            return (end + 1, None);
         }
-        widths.push(kw);
+        min_w = min_w.min(kw);
+        max_w = max_w.max(kw);
         end += 1;
     }
 
-    if widths.len() < 2 {
+    if end - start < 2 {
         return (start + 1, None);
     }
-    let min_w = widths.iter().copied().min().unwrap_or(0);
-    let max_w = widths.iter().copied().max().unwrap_or(0);
     let guide_w = if first_is_rail {
         display_width(first_rail_prefix)
     } else if !tree_rails.is_empty() {
@@ -801,13 +760,206 @@ fn fence_opener(trimmed: &str) -> Option<char> {
     }
 }
 
-fn is_horizontal_rule(trimmed: &str) -> bool {
-    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.len() < 3 {
-        return false;
+#[derive(Debug, Clone)]
+struct Fence {
+    marker: u8,
+    len: usize,
+    language: String,
+}
+
+impl Fence {
+    fn open(trimmed: &str) -> Option<Self> {
+        let marker = fence_opener(trimmed)? as u8;
+        let len = trimmed.bytes().take_while(|&b| b == marker).count();
+        Some(Self {
+            marker,
+            len,
+            language: trimmed[len..].trim().to_owned(),
+        })
     }
-    let first = compact.chars().next().unwrap_or(' ');
-    matches!(first, '-' | '*' | '_') && compact.chars().all(|c| c == first)
+
+    fn header(&self, width: usize, theme: &Theme) -> Vec<RenderedLine> {
+        let lang = if self.language.is_empty() {
+            "code"
+        } else {
+            &self.language
+        };
+        wrap_styled_spans_rich(
+            vec![Span::styled(
+                format!("┌─ {lang}"),
+                Style::default().fg(theme.text_dim),
+            )],
+            None,
+            None,
+            width,
+        )
+    }
+
+    fn render_line(&self, line: &str, width: usize, theme: &Theme) -> (Vec<RenderedLine>, bool) {
+        let trimmed = line.trim_start();
+        let n = trimmed.bytes().take_while(|&b| b == self.marker).count();
+        let dim = Style::default().fg(theme.text_dim);
+        if n >= self.len && trimmed[n..].trim().is_empty() {
+            return (
+                vec![RenderedLine::hard(Line::from(Span::styled("└─", dim)))],
+                true,
+            );
+        }
+        let bar = Span::styled("│ ", dim);
+        (
+            wrap_styled_spans_rich(
+                highlight_code_line(line, &self.language, theme),
+                Some(bar.clone()),
+                Some(bar),
+                width,
+            ),
+            false,
+        )
+    }
+}
+
+/// Complete rows are immutable. Only the undecided Markdown block or partial code line is reparsed.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct StreamingMarkdown {
+    scanned: usize,
+    line_start: usize,
+    committed: usize,
+    fence: Option<Fence>,
+    pending_header: Option<std::ops::Range<usize>>,
+    in_table: bool,
+    tree: bool,
+    blocks: Vec<(usize, Box<[RenderedLine]>)>,
+    tail: Vec<RenderedLine>,
+}
+
+impl StreamingMarkdown {
+    pub(crate) fn len(&self) -> usize {
+        self.blocks.last().map_or(0, |b| b.0) + self.tail.len()
+    }
+
+    pub(crate) fn row(&self, row: usize) -> &RenderedLine {
+        let i = self.blocks.partition_point(|(end, _)| *end <= row);
+        let start = i.checked_sub(1).map_or(0, |j| self.blocks[j].0);
+        self.blocks
+            .get(i)
+            .map_or_else(|| &self.tail[row - start], |(_, rows)| &rows[row - start])
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        text: &str,
+        width: usize,
+        theme: &Theme,
+        emphasis: &EmphasisConfig,
+        thinking: bool,
+    ) {
+        if text.len() < self.scanned {
+            *self = Self::default();
+        }
+        if text.len() == self.scanned {
+            return;
+        }
+        let width = width.max(4);
+        let mut rows = Vec::new();
+        let mut safe = self.committed;
+        let old_end = self.scanned;
+        for (offset, _) in text[old_end..].match_indices('\n') {
+            let end = old_end + offset;
+            let start = self.line_start;
+            self.line_start = end + 1;
+            let line = &text[start..end];
+            if let Some(fence) = &self.fence {
+                let (code, closed) = fence.render_line(line, width, theme);
+                rows.extend(code);
+                if closed {
+                    self.fence = None;
+                }
+                self.committed = end + 1;
+                safe = self.committed;
+                continue;
+            }
+            if self.in_table && line.contains('|') {
+                continue;
+            }
+            self.in_table = self
+                .pending_header
+                .take()
+                .is_some_and(|r| is_table_pair(&text[r], line));
+            if self.in_table {
+                self.tree = false;
+                continue;
+            }
+            let trimmed = line.trim_start();
+            if let Some(fence) = Fence::open(trimmed) {
+                if self.committed < start {
+                    rows.extend(render_markdown_rich(
+                        &text[self.committed..start - 1],
+                        width,
+                        theme,
+                        emphasis,
+                    ));
+                }
+                rows.extend(fence.header(width, theme));
+                self.fence = Some(fence);
+                self.tree = false;
+                self.committed = end + 1;
+                safe = self.committed;
+                continue;
+            }
+            self.pending_header = line.contains('|').then_some(start..end);
+            let bullet = strip_unordered_bullet(trimmed).is_some();
+            if line.contains(['├', '└', '│']) {
+                self.tree = true;
+            } else if !trimmed.is_empty()
+                && !bullet
+                && parse_ordered_list(trimmed).is_none()
+                && line.len() - trimmed.len() < 2
+            {
+                self.tree = false;
+            }
+            // A later row can still supply a table delimiter, align a list, or continue tree rails.
+            if self.pending_header.is_none() && !bullet && !self.tree {
+                safe = end + 1;
+            }
+        }
+        if self.committed < safe {
+            rows.extend(render_markdown_rich(
+                &text[self.committed..safe - 1],
+                width,
+                theme,
+                emphasis,
+            ));
+            self.committed = safe;
+        }
+        let tail = &text[self.committed..];
+        self.tail = match &self.fence {
+            Some(fence) => fence.render_line(tail, width, theme).0,
+            None => render_markdown_rich(tail, width, theme, emphasis),
+        };
+        if thinking {
+            for row in rows.iter_mut().chain(&mut self.tail) {
+                for span in &mut row.line.spans {
+                    span.style = span.style.fg(theme.text_dim).add_modifier(Modifier::ITALIC);
+                }
+                row.line
+                    .spans
+                    .insert(0, Span::styled("┆ ", Style::default().fg(theme.text_dim)));
+            }
+        }
+        if !rows.is_empty() {
+            let end = self.blocks.last().map_or(0, |b| b.0) + rows.len();
+            self.blocks.push((end, rows.into_boxed_slice()));
+        }
+        self.scanned = text.len();
+    }
+}
+
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    let mut chars = trimmed.chars().filter(|c| !c.is_whitespace());
+    let Some(first @ ('-' | '*' | '_')) = chars.next() else {
+        return false;
+    };
+    chars.next() == Some(first) && chars.next() == Some(first) && chars.all(|c| c == first)
 }
 
 fn parse_heading_level(line: &str) -> Option<(usize, &str)> {
@@ -1945,231 +2097,131 @@ fn is_kinsoku_no_line_end(ch: char) -> bool {
     )
 }
 
-enum RawToken {
-    Space {
-        pieces: Vec<(String, Style)>,
-        width: usize,
-    },
-    OpenPunct {
-        pieces: Vec<(String, Style)>,
-        width: usize,
-    },
-    ClosePunct {
-        pieces: Vec<(String, Style)>,
-        width: usize,
-    },
-    Atom {
-        pieces: Vec<(String, Style)>,
-        width: usize,
-    },
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenKind {
+    Space,
+    Open,
+    Close,
+    Atom,
 }
 
-enum WrapItem {
-    BreakSpace {
-        pieces: Vec<(String, Style)>,
-        width: usize,
-    },
-    Atom {
-        pieces: Vec<(String, Style)>,
-        width: usize,
-    },
+struct WrapItem {
+    pieces: std::ops::Range<usize>,
+    width: usize,
+    kind: TokenKind,
 }
 
-fn tokenize_spans_for_wrap(spans: Vec<Span<'static>>, avail_w: usize) -> Vec<RawToken> {
-    let mut raw = Vec::new();
-    let mut seen_non_space = false;
-    let mut idx = 0usize;
+type Piece<'a> = (&'a str, Style);
 
-    while idx < spans.len() {
-        // 1. 保持 Powerline 圆角胶囊（`\u{e0b6}` ... `\u{e0b4}`）跨 Span 原子不断开
-        if spans[idx].content.as_ref() == "\u{e0b6}"
-            && let Some(end_idx) = (idx + 1..spans.len().min(idx + 5))
-                .find(|&j| spans[j].content.as_ref() == "\u{e0b4}")
-        {
-            let mut pieces = Vec::with_capacity(end_idx - idx + 1);
-            let mut w = 0usize;
-            for sp in &spans[idx..=end_idx] {
-                w += display_width(&sp.content);
-                pieces.push((sp.content.to_string(), sp.style));
+fn wrap_items<'a>(spans: &'a [Span<'_>], avail_w: usize) -> (Vec<Piece<'a>>, Vec<WrapItem>) {
+    let mut pieces = Vec::new();
+    let mut items: Vec<WrapItem> = Vec::new();
+    let mut emit = |kind, range: std::ops::Range<usize>, width| {
+        if let Some(prev) = items.last_mut() {
+            // Opening punctuation binds to the next atom. Closing punctuation binds backwards.
+            if (prev.kind == TokenKind::Open && kind != TokenKind::Space)
+                || (kind == TokenKind::Close
+                    && prev.kind != TokenKind::Space
+                    && prev.width + width <= avail_w)
+            {
+                prev.pieces.end = range.end;
+                prev.width += width;
+                if kind != TokenKind::Open {
+                    prev.kind = TokenKind::Atom;
+                }
+                return;
             }
+            if prev.kind == TokenKind::Open {
+                prev.kind = TokenKind::Atom;
+            }
+        }
+        items.push(WrapItem {
+            pieces: range,
+            width,
+            kind,
+        });
+    };
+    let mut seen_non_space = false;
+    let mut i = 0;
+    while i < spans.len() {
+        let span = &spans[i];
+        let text = span.content.as_ref();
+        let start_piece = pieces.len();
+        if text == "\u{e0b6}"
+            && let Some(end) =
+                (i + 1..spans.len().min(i + 5)).find(|&j| spans[j].content == "\u{e0b4}")
+        {
+            let mut width = 0;
+            for sp in &spans[i..=end] {
+                pieces.push((sp.content.as_ref(), sp.style));
+                width += display_width(&sp.content);
+            }
+            emit(TokenKind::Atom, start_piece..pieces.len(), width);
             seen_non_space = true;
-            raw.push(RawToken::Atom { pieces, width: w });
-            idx = end_idx + 1;
+            i = end + 1;
             continue;
         }
-
-        let span = &spans[idx];
-        let style = span.style;
-        let text = span.content.as_ref();
-
-        // 2. 短行内代码 / 背景词块尽量保持原子性，避免 `6 000` 或 `ToolRuntime` 被拆散
-        if style.bg.is_some_and(|c| c != Color::Reset)
+        i += 1;
+        if span.style.bg.is_some_and(|c| c != Color::Reset)
             && !text.starts_with(' ')
             && !text.contains('\t')
         {
-            let w = display_width(text);
-            if w > 0 && w <= avail_w.min(28) {
+            let width = display_width(text);
+            if (1..=avail_w.min(28)).contains(&width) {
+                pieces.push((text, span.style));
+                emit(TokenKind::Atom, start_piece..pieces.len(), width);
                 seen_non_space = true;
-                raw.push(RawToken::Atom {
-                    pieces: vec![(text.to_string(), style)],
-                    width: w,
-                });
-                idx += 1;
                 continue;
             }
         }
-
         let mut chars = text.char_indices().peekable();
-        while let Some(&(start_b, ch)) = chars.peek() {
-            if ch == ' ' {
-                let mut end_b = start_b + ch.len_utf8();
-                let mut w = char_width(ch);
-                chars.next();
-                while let Some(&(nb, nch)) = chars.peek() {
-                    if nch != ' ' {
-                        break;
-                    }
-                    end_b = nb + nch.len_utf8();
-                    w += char_width(nch);
-                    chars.next();
+        while let Some((start, ch)) = chars.next() {
+            let mut width = char_width(ch);
+            let kind = if ch == ' ' {
+                while chars.next_if(|&(_, c)| c == ' ').is_some() {
+                    width += 1;
                 }
-                let piece = (text[start_b..end_b].to_string(), style);
                 if seen_non_space {
-                    raw.push(RawToken::Space {
-                        pieces: vec![piece],
-                        width: w,
-                    });
+                    TokenKind::Space
                 } else {
-                    raw.push(RawToken::Atom {
-                        pieces: vec![piece],
-                        width: w,
-                    });
+                    TokenKind::Atom
                 }
-                continue;
-            }
-
-            seen_non_space = true;
-            if is_kinsoku_no_line_end(ch) {
-                chars.next();
-                raw.push(RawToken::OpenPunct {
-                    pieces: vec![(ch.to_string(), style)],
-                    width: char_width(ch),
-                });
-                continue;
-            }
-            if is_kinsoku_no_line_start(ch) {
-                chars.next();
-                raw.push(RawToken::ClosePunct {
-                    pieces: vec![(ch.to_string(), style)],
-                    width: char_width(ch),
-                });
-                continue;
-            }
-            if is_cjk_char(ch) || char_width(ch) >= 2 {
-                chars.next();
-                raw.push(RawToken::Atom {
-                    pieces: vec![(ch.to_string(), style)],
-                    width: char_width(ch),
-                });
-                continue;
-            }
-
-            // 连续 ASCII 单词/标识符/路径块：在非 ASCII 字符、全角标点处结束
-            let mut end_b = start_b + ch.len_utf8();
-            let mut w = char_width(ch);
-            chars.next();
-            while let Some(&(nb, nch)) = chars.peek() {
-                if nch == ' ' || !nch.is_ascii() || is_cjk_char(nch) || char_width(nch) >= 2 {
-                    break;
-                }
-                end_b = nb + nch.len_utf8();
-                w += char_width(nch);
-                chars.next();
-            }
-            raw.push(RawToken::Atom {
-                pieces: vec![(text[start_b..end_b].to_string(), style)],
-                width: w,
-            });
-        }
-
-        idx += 1;
-    }
-
-    raw
-}
-
-fn merge_kinsoku_items(raw: Vec<RawToken>, avail_w: usize) -> Vec<WrapItem> {
-    let mut items: Vec<WrapItem> = Vec::with_capacity(raw.len());
-    let mut pending_open: Vec<(String, Style)> = Vec::new();
-    let mut pending_open_w = 0usize;
-
-    let flush_pending_open =
-        |open: &mut Vec<(String, Style)>, open_w: &mut usize, items: &mut Vec<WrapItem>| {
-            if !open.is_empty() {
-                items.push(WrapItem::Atom {
-                    pieces: std::mem::take(open),
-                    width: std::mem::take(open_w),
-                });
-            }
-        };
-
-    for tok in raw {
-        match tok {
-            RawToken::Space { pieces, width } => {
-                flush_pending_open(&mut pending_open, &mut pending_open_w, &mut items);
-                items.push(WrapItem::BreakSpace { pieces, width });
-            }
-            RawToken::OpenPunct { pieces, width } => {
-                pending_open.extend(pieces);
-                pending_open_w += width;
-            }
-            RawToken::ClosePunct { pieces, width } => {
-                if !pending_open.is_empty() {
-                    pending_open.extend(pieces);
-                    pending_open_w += width;
-                    flush_pending_open(&mut pending_open, &mut pending_open_w, &mut items);
-                } else if let Some(WrapItem::Atom {
-                    pieces: prev_p,
-                    width: prev_w,
-                }) = items.last_mut()
-                    && *prev_w + width <= avail_w
-                {
-                    prev_p.extend(pieces);
-                    *prev_w += width;
+            } else {
+                seen_non_space = true;
+                if is_kinsoku_no_line_end(ch) {
+                    TokenKind::Open
+                } else if is_kinsoku_no_line_start(ch) {
+                    TokenKind::Close
                 } else {
-                    items.push(WrapItem::Atom { pieces, width });
+                    if !is_cjk_char(ch) && width < 2 {
+                        while let Some((_, c)) = chars.next_if(|&(_, c)| c != ' ' && c.is_ascii()) {
+                            width += char_width(c);
+                        }
+                    }
+                    TokenKind::Atom
                 }
-            }
-            RawToken::Atom { mut pieces, width } => {
-                if !pending_open.is_empty() {
-                    let mut merged = std::mem::take(&mut pending_open);
-                    let merged_w = std::mem::take(&mut pending_open_w) + width;
-                    merged.append(&mut pieces);
-                    items.push(WrapItem::Atom {
-                        pieces: merged,
-                        width: merged_w,
-                    });
-                } else {
-                    items.push(WrapItem::Atom { pieces, width });
-                }
-            }
+            };
+            let end = chars.peek().map_or(text.len(), |&(n, _)| n);
+            let slot = pieces.len();
+            pieces.push((&text[start..end], span.style));
+            emit(kind, slot..slot + 1, width);
         }
     }
-
-    flush_pending_open(&mut pending_open, &mut pending_open_w, &mut items);
-    items
+    (pieces, items)
 }
 
-fn push_styled_piece(cur_spans: &mut Vec<Span<'static>>, text: String, style: Style) {
+fn push_styled_piece(cur_spans: &mut Vec<Span<'static>>, text: &str, style: Style) {
     if text.is_empty() {
         return;
     }
     if let Some(last) = cur_spans.last_mut()
         && last.style == style
     {
-        last.content.to_mut().push_str(&text);
+        last.content.to_mut().push_str(text);
     } else {
-        cur_spans.push(Span::styled(text, style));
+        let mut content = String::with_capacity(text.len().max(64));
+        content.push_str(text);
+        cur_spans.push(Span::styled(content, style));
     }
 }
 
@@ -2180,30 +2232,30 @@ fn is_preferred_atom_break(ch: char) -> bool {
     )
 }
 
-fn split_pieces_at_separators(pieces: Vec<(String, Style)>) -> Vec<(Vec<(String, Style)>, usize)> {
-    let mut chunks: Vec<(Vec<(String, Style)>, usize)> = Vec::new();
-    let mut cur_pieces: Vec<(String, Style)> = Vec::new();
-    let mut cur_w = 0usize;
-
-    for (text, style) in pieces {
-        let mut buf = String::new();
-        let mut chars = text.chars().peekable();
-        while let Some(ch) = chars.next() {
-            let cw = char_width(ch);
-            buf.push(ch);
-            cur_w += cw;
-            let next_same_sep = matches!(ch, ':' | '.') && chars.peek() == Some(&ch);
-            if is_preferred_atom_break(ch) && !next_same_sep {
-                cur_pieces.push((std::mem::take(&mut buf), style));
-                chunks.push((std::mem::take(&mut cur_pieces), std::mem::take(&mut cur_w)));
+fn split_pieces_at_separators<'a>(pieces: &[Piece<'a>]) -> Vec<(Vec<Piece<'a>>, usize)> {
+    let mut chunks = Vec::new();
+    let mut part = Vec::new();
+    let mut width = 0;
+    for &(text, style) in pieces {
+        let mut start = 0;
+        let mut chars = text.char_indices().peekable();
+        while let Some((i, ch)) = chars.next() {
+            width += char_width(ch);
+            if is_preferred_atom_break(ch)
+                && !(matches!(ch, ':' | '.') && chars.peek().is_some_and(|&(_, c)| c == ch))
+            {
+                let end = i + ch.len_utf8();
+                part.push((&text[start..end], style));
+                chunks.push((std::mem::take(&mut part), std::mem::take(&mut width)));
+                start = end;
             }
         }
-        if !buf.is_empty() {
-            cur_pieces.push((buf, style));
+        if start < text.len() {
+            part.push((&text[start..], style));
         }
     }
-    if !cur_pieces.is_empty() {
-        chunks.push((cur_pieces, cur_w));
+    if !part.is_empty() {
+        chunks.push((part, width));
     }
     chunks
 }
@@ -2218,15 +2270,14 @@ fn wrap_styled_spans_with_prefixes(
     let cont_prefix_w: usize = prefix_cont.iter().map(|p| display_width(&p.content)).sum();
     let avail_w = width.saturating_sub(cont_prefix_w).max(1);
 
-    let raw = tokenize_spans_for_wrap(spans, avail_w);
-    let items = merge_kinsoku_items(raw, avail_w);
+    let (source, items) = wrap_items(&spans, avail_w);
 
     let mut lines: Vec<RenderedLine> = Vec::new();
     let mut cur_spans: Vec<Span<'static>> = Vec::new();
     let mut cur_col = 0usize;
     let mut is_first_visual_line = true;
     let mut line_has_content = false;
-    let mut pending_space: Vec<(String, Style)> = Vec::new();
+    let mut pending_space: Vec<Piece<'_>> = Vec::new();
     let mut pending_space_w = 0usize;
 
     let push_prefixes =
@@ -2256,23 +2307,40 @@ fn wrap_styled_spans_with_prefixes(
     push_prefixes(&mut cur_spans, &mut cur_col, prefix_first);
 
     for item in items {
-        match item {
-            WrapItem::BreakSpace { pieces, width: sw } => {
-                pending_space.extend(pieces);
-                pending_space_w += sw;
-            }
-            WrapItem::Atom { pieces, width: aw } => {
-                if cur_col + pending_space_w + aw <= width {
-                    for (t, st) in pending_space.drain(..) {
-                        push_styled_piece(&mut cur_spans, t, st);
-                    }
-                    cur_col += std::mem::take(&mut pending_space_w);
-                    for (t, st) in pieces {
-                        push_styled_piece(&mut cur_spans, t, st);
-                    }
-                    cur_col += aw;
-                    line_has_content = true;
-                } else if aw <= avail_w && (line_has_content || cur_col > 0) {
+        let pieces = &source[item.pieces];
+        if item.kind == TokenKind::Space {
+            pending_space.extend_from_slice(pieces);
+            pending_space_w += item.width;
+        } else {
+            let aw = item.width;
+            if cur_col + pending_space_w + aw <= width {
+                for (t, st) in pending_space.drain(..) {
+                    push_styled_piece(&mut cur_spans, t, st);
+                }
+                cur_col += std::mem::take(&mut pending_space_w);
+                for &(t, st) in pieces {
+                    push_styled_piece(&mut cur_spans, t, st);
+                }
+                cur_col += aw;
+                line_has_content = true;
+            } else if aw <= avail_w && (line_has_content || cur_col > 0) {
+                pending_space.clear();
+                pending_space_w = 0;
+                flush_line(
+                    &mut lines,
+                    &mut cur_spans,
+                    &mut cur_col,
+                    &mut is_first_visual_line,
+                    &mut line_has_content,
+                );
+                for &(t, st) in pieces {
+                    push_styled_piece(&mut cur_spans, t, st);
+                }
+                cur_col += aw;
+                line_has_content = true;
+            } else {
+                // 单个原子词块本身超过续行可用宽度：若当前行已有内容先整块换行，再按分隔符/字符安全切分
+                if line_has_content {
                     pending_space.clear();
                     pending_space_w = 0;
                     flush_line(
@@ -2282,16 +2350,26 @@ fn wrap_styled_spans_with_prefixes(
                         &mut is_first_visual_line,
                         &mut line_has_content,
                     );
-                    for (t, st) in pieces {
+                } else if cur_col + pending_space_w <= width {
+                    for (t, st) in pending_space.drain(..) {
                         push_styled_piece(&mut cur_spans, t, st);
                     }
-                    cur_col += aw;
-                    line_has_content = true;
+                    cur_col += std::mem::take(&mut pending_space_w);
                 } else {
-                    // 单个原子词块本身超过续行可用宽度：若当前行已有内容先整块换行，再按分隔符/字符安全切分
-                    if line_has_content {
-                        pending_space.clear();
-                        pending_space_w = 0;
+                    pending_space.clear();
+                    pending_space_w = 0;
+                }
+
+                for (sub_pieces, sub_w) in split_pieces_at_separators(pieces) {
+                    if sub_w <= avail_w && cur_col + sub_w <= width {
+                        for (t, st) in sub_pieces {
+                            push_styled_piece(&mut cur_spans, t, st);
+                        }
+                        cur_col += sub_w;
+                        line_has_content = true;
+                        continue;
+                    }
+                    if sub_w <= avail_w && line_has_content {
                         flush_line(
                             &mut lines,
                             &mut cur_spans,
@@ -2299,64 +2377,32 @@ fn wrap_styled_spans_with_prefixes(
                             &mut is_first_visual_line,
                             &mut line_has_content,
                         );
-                    } else if cur_col + pending_space_w <= width {
-                        for (t, st) in pending_space.drain(..) {
+                        for (t, st) in sub_pieces {
                             push_styled_piece(&mut cur_spans, t, st);
                         }
-                        cur_col += std::mem::take(&mut pending_space_w);
-                    } else {
-                        pending_space.clear();
-                        pending_space_w = 0;
+                        cur_col += sub_w;
+                        line_has_content = true;
+                        continue;
                     }
-
-                    for (sub_pieces, sub_w) in split_pieces_at_separators(pieces) {
-                        if sub_w <= avail_w && cur_col + sub_w <= width {
-                            for (t, st) in sub_pieces {
-                                push_styled_piece(&mut cur_spans, t, st);
+                    for (t, st) in sub_pieces {
+                        let mut start = 0;
+                        for (i, ch) in t.char_indices() {
+                            let cw = char_width(ch);
+                            if cw > 0 && cur_col + cw > width && cur_col > 0 {
+                                push_styled_piece(&mut cur_spans, &t[start..i], st);
+                                start = i;
+                                flush_line(
+                                    &mut lines,
+                                    &mut cur_spans,
+                                    &mut cur_col,
+                                    &mut is_first_visual_line,
+                                    &mut line_has_content,
+                                );
                             }
-                            cur_col += sub_w;
+                            cur_col += cw;
                             line_has_content = true;
-                            continue;
                         }
-                        if sub_w <= avail_w && line_has_content {
-                            flush_line(
-                                &mut lines,
-                                &mut cur_spans,
-                                &mut cur_col,
-                                &mut is_first_visual_line,
-                                &mut line_has_content,
-                            );
-                            for (t, st) in sub_pieces {
-                                push_styled_piece(&mut cur_spans, t, st);
-                            }
-                            cur_col += sub_w;
-                            line_has_content = true;
-                            continue;
-                        }
-                        for (t, st) in sub_pieces {
-                            let mut chunk = String::new();
-                            for ch in t.chars() {
-                                let cw = char_width(ch);
-                                if cw > 0 && cur_col + cw > width && cur_col > 0 {
-                                    push_styled_piece(
-                                        &mut cur_spans,
-                                        std::mem::take(&mut chunk),
-                                        st,
-                                    );
-                                    flush_line(
-                                        &mut lines,
-                                        &mut cur_spans,
-                                        &mut cur_col,
-                                        &mut is_first_visual_line,
-                                        &mut line_has_content,
-                                    );
-                                }
-                                chunk.push(ch);
-                                cur_col += cw;
-                                line_has_content = true;
-                            }
-                            push_styled_piece(&mut cur_spans, chunk, st);
-                        }
+                        push_styled_piece(&mut cur_spans, &t[start..], st);
                     }
                 }
             }
@@ -2378,22 +2424,31 @@ fn wrap_styled_spans_with_prefixes(
 
 /// 使用 `similar` 进行行内词级 Diff 渲染（隔离共同前导缩进，宽屏可切分双栏）。
 pub fn render_diff_rich(diff_text: &str, max_width: usize, theme: &Theme) -> Vec<RenderedLine> {
-    let raw_lines: Vec<&str> = diff_text
+    render_diff_preview(diff_text, max_width, theme, usize::MAX).lines
+}
+
+pub struct DiffPreview {
+    pub lines: Vec<RenderedLine>,
+    pub total_visual_rows: usize,
+}
+
+pub fn render_diff_preview(
+    diff_text: &str,
+    max_width: usize,
+    theme: &Theme,
+    limit: usize,
+) -> DiffPreview {
+    let lines: Vec<_> = diff_text
         .lines()
         .filter(|l| !l.starts_with("--- ") && !l.starts_with("+++ "))
         .collect();
-
-    // 若宽屏且包含可对齐的 +/- 块，使用双栏 Split Diff；否则使用词级高亮 Unified Diff
-    if max_width >= 96 && has_hunk_changes(&raw_lines) {
-        return render_split_diff(&raw_lines, max_width, theme);
+    if max_width >= 96
+        && lines.iter().any(|l| l.starts_with('-'))
+        && lines.iter().any(|l| l.starts_with('+'))
+    {
+        return render_split_diff(&lines, max_width, theme, limit);
     }
-    render_unified_word_diff(&raw_lines, max_width, theme)
-}
-
-fn has_hunk_changes(lines: &[&str]) -> bool {
-    lines
-        .iter()
-        .any(|l| l.starts_with('+') || l.starts_with('-'))
+    render_unified_word_diff(&lines, max_width, theme, limit)
 }
 
 fn expand_tabs(s: &str) -> String {
@@ -2452,8 +2507,21 @@ fn intra_line_word_diff_spans(
     (del_spans, add_spans)
 }
 
-fn render_unified_word_diff(lines: &[&str], max_width: usize, theme: &Theme) -> Vec<RenderedLine> {
-    let mut out = Vec::new();
+fn render_unified_word_diff(
+    lines: &[&str],
+    max_width: usize,
+    theme: &Theme,
+    limit: usize,
+) -> DiffPreview {
+    let mut out = DiffPreview {
+        lines: Vec::new(),
+        total_visual_rows: 0,
+    };
+    let mut append = |rows: Vec<RenderedLine>| {
+        out.total_visual_rows += rows.len();
+        out.lines
+            .extend(rows.into_iter().take(limit - out.lines.len()));
+    };
     let mut i = 0usize;
     while i < lines.len() {
         let line = lines[i];
@@ -2495,13 +2563,13 @@ fn render_unified_word_diff(lines: &[&str], max_width: usize, theme: &Theme) -> 
                         .bg(theme.diff_add_bg)
                         .add_modifier(Modifier::BOLD),
                 );
-                out.extend(wrap_styled_spans_rich(
+                append(wrap_styled_spans_rich(
                     del_spans,
                     Some(del_pref),
                     Some(Span::raw("  ")),
                     max_width,
                 ));
-                out.extend(wrap_styled_spans_rich(
+                append(wrap_styled_spans_rich(
                     add_spans,
                     Some(add_pref),
                     Some(Span::raw("  ")),
@@ -2510,7 +2578,7 @@ fn render_unified_word_diff(lines: &[&str], max_width: usize, theme: &Theme) -> 
             } else {
                 for r in removed {
                     let s = Style::default().fg(theme.diff_del_fg).bg(theme.diff_del_bg);
-                    out.extend(wrap_styled_spans_rich(
+                    append(wrap_styled_spans_rich(
                         vec![Span::styled(format!("- {}", expand_tabs(r)), s)],
                         None,
                         None,
@@ -2519,7 +2587,7 @@ fn render_unified_word_diff(lines: &[&str], max_width: usize, theme: &Theme) -> 
                 }
                 for a in added {
                     let s = Style::default().fg(theme.diff_add_fg).bg(theme.diff_add_bg);
-                    out.extend(wrap_styled_spans_rich(
+                    append(wrap_styled_spans_rich(
                         vec![Span::styled(format!("+ {}", expand_tabs(a)), s)],
                         None,
                         None,
@@ -2533,14 +2601,14 @@ fn render_unified_word_diff(lines: &[&str], max_width: usize, theme: &Theme) -> 
 
         if let Some(added_body) = line.strip_prefix('+') {
             let s = Style::default().fg(theme.diff_add_fg).bg(theme.diff_add_bg);
-            out.extend(wrap_styled_spans_rich(
+            append(wrap_styled_spans_rich(
                 vec![Span::styled(format!("+ {}", expand_tabs(added_body)), s)],
                 None,
                 None,
                 max_width,
             ));
         } else if line.starts_with("@@") {
-            out.extend(wrap_styled_spans_rich(
+            append(wrap_styled_spans_rich(
                 vec![Span::styled(
                     line.to_string(),
                     Style::default().fg(theme.accent),
@@ -2550,7 +2618,7 @@ fn render_unified_word_diff(lines: &[&str], max_width: usize, theme: &Theme) -> 
                 max_width,
             ));
         } else {
-            out.extend(wrap_styled_spans_rich(
+            append(wrap_styled_spans_rich(
                 vec![Span::styled(
                     expand_tabs(line),
                     Style::default().fg(theme.text_muted),
@@ -2566,13 +2634,8 @@ fn render_unified_word_diff(lines: &[&str], max_width: usize, theme: &Theme) -> 
 }
 
 /// 宽屏双栏 Split Diff（对齐 `dsh-TUI` `SplitDiffView.tsx`：纯增删块保留单栏全宽，普通修改左右双栏词级高亮）。
-fn render_split_diff(lines: &[&str], max_width: usize, theme: &Theme) -> Vec<RenderedLine> {
-    let has_del = lines.iter().any(|l| l.starts_with('-'));
-    let has_add = lines.iter().any(|l| l.starts_with('+'));
-    if !(has_del && has_add) {
-        return render_unified_word_diff(lines, max_width, theme);
-    }
-
+fn render_split_diff(lines: &[&str], max_width: usize, theme: &Theme, limit: usize) -> DiffPreview {
+    let mut total_visual_rows = 0;
     let pane_w = (max_width.saturating_sub(3)) / 2;
     let sep = Span::styled(" │ ", Style::default().fg(theme.border));
     let mut out = Vec::new();
@@ -2593,6 +2656,11 @@ fn render_split_diff(lines: &[&str], max_width: usize, theme: &Theme) -> Vec<Ren
     while i < lines.len() {
         let line = lines[i];
         if line.starts_with("@@") {
+            total_visual_rows += 1;
+            if out.len() == limit {
+                i += 1;
+                continue;
+            }
             out.push(RenderedLine::hard(Line::from(Span::styled(
                 truncate_cell(line, max_width),
                 Style::default().fg(theme.accent),
@@ -2601,20 +2669,21 @@ fn render_split_diff(lines: &[&str], max_width: usize, theme: &Theme) -> Vec<Ren
             continue;
         }
         if line.starts_with('-') || line.starts_with('+') {
-            let mut del_lines = Vec::new();
-            let mut add_lines = Vec::new();
+            let start = i;
             while i < lines.len() && lines[i].starts_with('-') {
-                del_lines.push(&lines[i][1..]);
                 i += 1;
             }
+            let middle = i;
             while i < lines.len() && lines[i].starts_with('+') {
-                add_lines.push(&lines[i][1..]);
                 i += 1;
             }
-            let rows = del_lines.len().max(add_lines.len());
-            for r in 0..rows {
-                let left_opt = del_lines.get(r).copied();
-                let right_opt = add_lines.get(r).copied();
+            let dels = &lines[start..middle];
+            let adds = &lines[middle..i];
+            let rows = dels.len().max(adds.len());
+            total_visual_rows += rows;
+            for r in 0..rows.min(limit - out.len()) {
+                let left_opt = dels.get(r).map(|s| &s[1..]);
+                let right_opt = adds.get(r).map(|s| &s[1..]);
                 let (left_spans, left_bg, right_spans, right_bg) = match (left_opt, right_opt) {
                     (Some(l), Some(ri)) => {
                         let (ls, rs) = intra_line_word_diff_spans(l, ri, theme);
@@ -2658,6 +2727,11 @@ fn render_split_diff(lines: &[&str], max_width: usize, theme: &Theme) -> Vec<Ren
             continue;
         }
 
+        total_visual_rows += 1;
+        if out.len() == limit {
+            i += 1;
+            continue;
+        }
         let ctx_text = expand_tabs(line.strip_prefix(' ').unwrap_or(line));
         let left_ctx = vec![Span::styled(
             ctx_text.clone(),
@@ -2674,5 +2748,8 @@ fn render_split_diff(lines: &[&str], max_width: usize, theme: &Theme) -> Vec<Ren
         i += 1;
     }
 
-    out
+    DiffPreview {
+        lines: out,
+        total_visual_rows,
+    }
 }

@@ -14,9 +14,7 @@ use crate::terminal::{ProgramStatusState, emit_terminal_progress};
 
 impl AppState {
     fn tool_call_index(&self, call_id: &str) -> Option<usize> {
-        self.items
-            .iter()
-            .rposition(|item| matches!(item, ChatItem::ToolCall { id, .. } if id == call_id))
+        self.call_indices.get(call_id).copied()
     }
 
     pub(super) fn reserve_tool_call_id(&mut self, call_id: &str) -> Option<usize> {
@@ -29,7 +27,9 @@ impl AppState {
         }
         // 有些端点每步从同一个标识重新计数，历史卡片仍需保留自己的参数和回执。
         if let ChatItem::ToolCall { id, .. } = &mut self.items[idx] {
+            self.call_indices.remove(call_id);
             *id = format!("history:{}:{idx}:{call_id}", self.session_id);
+            self.call_indices.insert(id.clone(), idx);
             if let Some(extra) = self.tool_extras.remove(call_id) {
                 self.tool_extras.insert(id.clone(), extra);
             }
@@ -69,22 +69,22 @@ impl AppState {
             self.items[idx] = card;
             idx
         } else {
-            self.items.push(card);
+            self.push_item(card);
             self.items.len() - 1
         };
         self.draft.first_item.get_or_insert(idx);
-        self.item_cache
-            .invalidate_tool_neighborhood(&self.items, idx);
+        self.update_tool_size(idx);
+        self.item_changed(idx);
     }
 
     fn fail_unfinished_tool_drafts(&mut self) {
         if let Some(start) = self.draft.first_item {
-            for (idx, item) in self.items.iter_mut().enumerate().skip(start) {
-                if let ChatItem::ToolCall { status, .. } = item
+            for idx in start..self.items.len() {
+                if let ChatItem::ToolCall { status, .. } = &mut self.items[idx]
                     && *status == ToolState::Drafting
                 {
                     *status = ToolState::Error;
-                    self.item_cache.invalidate_item(idx);
+                    self.item_changed(idx);
                 }
             }
         }
@@ -122,7 +122,7 @@ impl AppState {
                     exclude_from_context,
                     ..Default::default()
                 });
-            self.items.push(ChatItem::ToolCall {
+            self.push_item(ChatItem::ToolCall {
                 id: call_id.clone(),
                 name: "bash".to_string(),
                 args_summary,
@@ -135,6 +135,7 @@ impl AppState {
         ext.full_content = display;
         ext.inline_meta = Some(inline_meta);
         ext.exclude_from_context = exclude_from_context;
+        self.update_tool_size(idx);
         idx
     }
 
@@ -147,7 +148,7 @@ impl AppState {
             _ => true,
         } && matches!(self.items.last(), Some(ChatItem::Assistant { .. }));
         if !already_open {
-            self.items.push(ChatItem::Assistant {
+            self.push_item(ChatItem::Assistant {
                 reasoning: String::new(),
                 text: String::new(),
             });
@@ -278,15 +279,10 @@ impl AppState {
                 let seconds = delay_ms.div_ceil(1_000);
                 *retry_status = Some(format!("重试 {attempt}/{max_attempts} ({seconds}s)…"));
                 if reset_draft {
+                    *streaming_assistant_open = false;
                     let draft = std::mem::take(&mut self.draft);
                     if let Some(start) = draft.first_item {
-                        for idx in start..self.items.len() {
-                            self.item_cache.invalidate_item(idx);
-                            self.reveal.remove_item(idx);
-                        }
-                        self.items
-                            .extract_if(start.., |item| matches!(item, ChatItem::Assistant { .. }))
-                            .for_each(drop);
+                        self.remove_draft_assistants(start);
                     }
                     if let DraftTtft::Sampled { evicted_ms } = draft.ttft {
                         self.ttft_history.pop();
@@ -295,7 +291,6 @@ impl AppState {
                         }
                         self.last_ttft_ms = self.ttft_history.last().copied();
                     }
-                    *streaming_assistant_open = false;
                     self.tps.reset_open_step(ts_ms);
                     self.refresh_context_breakdown();
                 }
@@ -339,6 +334,9 @@ impl AppState {
                 } else {
                     0
                 };
+                self.context_bytes.reasoning += text.len();
+                self.item_meta[idx].reasoning_newlines +=
+                    text.bytes().filter(|&b| b == b'\n').count();
                 self.reveal
                     .observe(RevealSlot::AssistantReasoning(idx), len, busy);
                 self.tps.on_token_delta(&text, ts_ms);
@@ -352,6 +350,7 @@ impl AppState {
                 } else {
                     0
                 };
+                self.context_bytes.assistant += text.len();
                 self.reveal
                     .observe(RevealSlot::AssistantText(idx), len, busy);
                 self.tps.on_token_delta(&text, ts_ms);
@@ -376,12 +375,13 @@ impl AppState {
                         ..
                     } = &mut self.items[pos]
                 {
+                    self.call_indices.remove(&previous_id);
+                    self.call_indices.insert(call_id.clone(), pos);
                     id.clone_from(&call_id);
                     if let Some(extra) = self.tool_extras.remove(&previous_id) {
                         self.tool_extras.insert(call_id, extra);
                     }
-                    self.item_cache
-                        .invalidate_tool_neighborhood(&self.items, pos);
+                    self.item_changed(pos);
                 }
             }
             UiEvent::ToolCall(call) => {
@@ -391,15 +391,18 @@ impl AppState {
             UiEvent::ToolUpdate {
                 call_id, preview, ..
             } => {
-                if let Some(ext) = self.tool_extras.get_mut(&call_id) {
-                    ext.full_content = preview.clone();
+                let pos = self.tool_call_index(&call_id);
+                if let Some(pos) = pos
+                    && let ChatItem::ToolCall { output_preview, .. } = &mut self.items[pos]
+                {
+                    *output_preview = summarize_live_preview(&preview);
                 }
-                if let Some(pos) = self.tool_call_index(&call_id) {
-                    if let ChatItem::ToolCall { output_preview, .. } = &mut self.items[pos] {
-                        *output_preview = summarize_live_preview(&preview);
-                    }
-                    self.item_cache
-                        .invalidate_tool_neighborhood(&self.items, pos);
+                if let Some(ext) = self.tool_extras.get_mut(&call_id) {
+                    ext.full_content = preview;
+                }
+                if let Some(pos) = pos {
+                    self.update_tool_size(pos);
+                    self.item_changed(pos);
                 }
             }
             UiEvent::ToolResult {
@@ -418,23 +421,22 @@ impl AppState {
                     ToolState::Done
                 };
                 let failed = is_error || blocked;
+                let inline_meta = extract_inline_meta(&name, &content, details.as_ref(), failed);
+                let preview = summarize_tool_result(&name, &content, details.as_ref(), failed);
                 let diff_raw = if !failed && name == "edit" {
-                    details
-                        .as_ref()
-                        .and_then(|d| d.get("diff"))
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string)
+                    details.and_then(|mut d| match d.get_mut("diff")?.take() {
+                        Value::String(diff) => Some(diff),
+                        _ => None,
+                    })
                 } else {
                     None
                 };
-                let inline_meta = extract_inline_meta(&name, &content, details.as_ref(), failed);
                 {
                     let extra = self.tool_extras.entry(call_id.clone()).or_default();
-                    extra.full_content = content.clone();
+                    extra.full_content = content;
                     extra.diff_raw = diff_raw;
                     extra.inline_meta = inline_meta;
                 }
-                let preview = summarize_tool_result(&name, &content, details.as_ref(), failed);
                 let idx = if let Some(pos) = self.tool_call_index(&call_id) {
                     if let ChatItem::ToolCall {
                         status: st,
@@ -447,7 +449,7 @@ impl AppState {
                     }
                     pos
                 } else {
-                    self.items.push(ChatItem::ToolCall {
+                    self.push_item(ChatItem::ToolCall {
                         id: call_id,
                         name,
                         args_summary: String::new(),
@@ -456,8 +458,8 @@ impl AppState {
                     });
                     self.items.len() - 1
                 };
-                self.item_cache
-                    .invalidate_tool_neighborhood(&self.items, idx);
+                self.update_tool_size(idx);
+                self.item_changed(idx);
             }
             UiEvent::Usage(usage) => {
                 self.total_usage.input_tokens = self
@@ -495,6 +497,10 @@ impl AppState {
                 self.refresh_context_breakdown();
             }
             UiEvent::Anomaly(summary) => {
+                self.side_panel_data.findings.truncate(self.anomalies.len());
+                self.side_panel_data.findings.push(summary.clone());
+                self.side_panel
+                    .tab_changed(crate::side_panel::SidePanelTab::Stats);
                 self.anomalies.push(summary.clone());
                 self.push_notice(NoticeLevel::Warn, format!("轨迹告警：{summary}"));
             }
@@ -509,6 +515,7 @@ impl AppState {
             }
             UiEvent::SessionTitleUpdated(title) => {
                 self.session_title = title;
+                self.welcome_revision = self.welcome_revision.wrapping_add(1);
             }
             UiEvent::ToolsUpdated => {}
             UiEvent::Log(record) => {
@@ -582,8 +589,7 @@ impl AppState {
                         )
                     }
                 };
-                self.item_cache
-                    .invalidate_tool_neighborhood(&self.items, idx);
+                self.item_changed(idx);
                 self.refresh_context_breakdown();
             }
             UiEvent::ApprovalRequested {

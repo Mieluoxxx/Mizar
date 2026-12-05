@@ -4,8 +4,9 @@
 //! 同时把解析得到的 `<attached-file ...>`、`<attached-directory ...>` 与图片附件
 //! 以 `SessionEvent::ContextNotice { source: "file-mentions", .. }` 注入本轮模型上下文。
 
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
 use std::fmt;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -20,7 +21,7 @@ use mizar_llm::{ImageAttachment, LlmContextExt, MAX_IMAGES_PER_MESSAGE};
 use mizar_session::SessionEvent;
 use mizar_tools_coding::path_utils::resolve_read_path;
 use tokio::io::AsyncReadExt;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 /// 单文件最大附着字符数（防止误 `@` 大文件挤爆上下文）。
@@ -31,7 +32,8 @@ pub const MENTION_MAX_TOTAL_CHARS: usize = 200_000;
 pub const MENTION_MAX_DIR_ENTRIES: usize = 200;
 /// 单文本文件读取上限（16 MiB），避免超大二进制文件引发内存膨胀。
 const MENTION_MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
-/// 单张待解码 `@` 图片文件读取上限（32 MiB）。
+// Bound concurrent file reads and image decoders across sessions.
+static FILE_READERS: Semaphore = Semaphore::const_new(4);
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MentionExpansionResult {
@@ -142,6 +144,185 @@ fn truncate_chars(text: &str, max_chars: usize) -> (&str, bool) {
     }
 }
 
+#[derive(Default)]
+struct TextPrefix {
+    text: String,
+    chars: usize,
+    truncated: bool,
+}
+
+impl TextPrefix {
+    fn push_str(&mut self, text: &str, cap: usize) {
+        let (prefix, truncated) = truncate_chars(text, cap - self.chars);
+        self.text.push_str(prefix);
+        self.chars += prefix.chars().count();
+        self.truncated |= truncated;
+    }
+
+    fn push(&mut self, ch: char, cap: usize) {
+        if self.chars < cap {
+            self.text.push(ch);
+            self.chars += 1;
+        } else {
+            self.truncated = true;
+        }
+    }
+}
+
+enum FileAttachment {
+    Text {
+        attributes: String,
+        body: TextPrefix,
+    },
+    Image(ImageAttachment),
+    ImageError(String),
+}
+
+fn read_text_attachment(
+    mut reader: impl Read,
+    range: Option<(usize, usize)>,
+    cap: usize,
+    cancel: &CancellationToken,
+) -> Option<FileAttachment> {
+    let mut whole = TextPrefix::default();
+    let mut selected = TextPrefix::default();
+    let mut line = 1;
+    let mut pending_cr = false;
+    let mut buf = [0; 8192];
+    let mut carry = 0;
+    let mut total = 0;
+    let mut first = true;
+    loop {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let n = match reader.read(&mut buf[carry..]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        total += n as u64;
+        if total > MENTION_MAX_READ_BYTES {
+            return None;
+        }
+        let len = carry + n;
+        let mut chunk = match std::str::from_utf8(&buf[..len]) {
+            Ok(text) => text,
+            Err(err) if err.error_len().is_none() => {
+                std::str::from_utf8(&buf[..err.valid_up_to()]).ok()?
+            }
+            Err(_) => return None,
+        };
+        let valid = chunk.len();
+        if first && valid > 0 {
+            chunk = chunk.strip_prefix('\u{feff}').unwrap_or(chunk);
+            first = false;
+        }
+        if range.is_none_or(|(start, _)| line < start) {
+            whole.push_str(chunk, cap);
+        }
+        if let Some((start, end)) = range {
+            for ch in chunk.chars() {
+                if line > end {
+                    break;
+                }
+                if ch == '\n' {
+                    if (start..end).contains(&line) {
+                        selected.push('\n', cap);
+                    }
+                    pending_cr = false;
+                    line += 1;
+                } else if line >= start {
+                    // split('\n') strips one trailing CR, including at EOF or a chunk boundary.
+                    if pending_cr {
+                        selected.push('\r', cap);
+                    }
+                    pending_cr = ch == '\r';
+                    if !pending_cr {
+                        selected.push(ch, cap);
+                    }
+                }
+            }
+        }
+        buf.copy_within(valid..len, 0);
+        carry = len - valid;
+    }
+    if carry != 0 {
+        return None;
+    }
+    let (attributes, body) = match range {
+        Some((start, end)) if start > line => {
+            let plural = if line == 1 { "" } else { "s" };
+            (
+                format!(
+                    " lines=\"{start}-{end}\" note=\"requested lines beyond EOF (file has {line} line{plural}); whole file attached\""
+                ),
+                whole,
+            )
+        }
+        Some((start, end)) => {
+            let end = end.min(line);
+            let label = if start == end {
+                start.to_string()
+            } else {
+                format!("{start}-{end}")
+            };
+            (format!(" lines=\"{label}\""), selected)
+        }
+        None => (String::new(), whole),
+    };
+    Some(FileAttachment::Text { attributes, body })
+}
+
+fn read_file_attachment(
+    path: &Path,
+    range: Option<(usize, usize)>,
+    cap: usize,
+    cancel: &CancellationToken,
+) -> Option<FileAttachment> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut head = Vec::with_capacity(16);
+    Read::by_ref(&mut file)
+        .take(16)
+        .read_to_end(&mut head)
+        .ok()?;
+    let len = file.metadata().ok()?.len();
+    if crate::images::sniff_image_format(&head).is_some() {
+        let limit = mizar_image::MAX_IMAGE_INPUT_BYTES;
+        let too_large = || {
+            Some(FileAttachment::ImageError(
+                "图片文件超过 32 MiB 读取上限".to_string(),
+            ))
+        };
+        if len > limit as u64 {
+            return too_large();
+        }
+        file.take((limit + 1 - head.len()) as u64)
+            .read_to_end(&mut head)
+            .ok()?;
+        if head.len() > limit {
+            return too_large();
+        }
+        if cancel.is_cancelled() {
+            return None;
+        }
+        return Some(match crate::images::process_image_bytes(&head) {
+            Ok(image) => FileAttachment::Image(image.attachment),
+            Err(err) => FileAttachment::ImageError(err.to_string()),
+        });
+    }
+    if len > MENTION_MAX_READ_BYTES {
+        return None;
+    }
+    read_text_attachment(
+        Read::chain(io::Cursor::new(head), file).take(MENTION_MAX_READ_BYTES + 1),
+        range,
+        cap,
+        cancel,
+    )
+}
+
 async fn try_resolve_mention(
     workspace: &Path,
     raw: &str,
@@ -172,12 +353,12 @@ pub async fn mentions_resolve_any_image(
             continue;
         };
         if meta.is_file() {
-            let Ok(mut file) = tokio::fs::File::open(&target).await else {
+            let Ok(file) = tokio::fs::File::open(&target).await else {
                 continue;
             };
-            let mut head = [0u8; 16];
-            if let Ok(n) = file.read(&mut head).await
-                && crate::images::sniff_image_format(&head[..n]).is_some()
+            let mut head = Vec::with_capacity(16);
+            if file.take(16).read_to_end(&mut head).await.is_ok()
+                && crate::images::sniff_image_format(&head).is_some()
             {
                 return true;
             }
@@ -237,95 +418,46 @@ pub async fn expand_text_mentions(
         let shown_attr = escape_xml_attr(&shown_path);
 
         if meta.is_file() {
-            if meta.len() > mizar_image::MAX_IMAGE_INPUT_BYTES as u64 {
-                // 先读 16 字节区分是超大图片还是超大普通文件
-                let is_img_header = match tokio::fs::File::open(&target).await {
-                    Ok(mut f) => {
-                        let mut head = [0u8; 16];
-                        matches!(f.read(&mut head).await, Ok(n) if crate::images::sniff_image_format(&head[..n]).is_some())
-                    }
-                    Err(_) => false,
-                };
-                if is_img_header {
-                    out.errors
-                        .push(format!("{display}（图片文件超过 32 MiB 读取上限）"));
-                } else {
-                    out.missing.push(display);
-                }
-                continue;
-            }
-
-            let Ok(bytes) = tokio::fs::read(&target).await else {
-                out.missing.push(display);
-                continue;
-            };
-
-            // 在 String::from_utf8 之前按魔数识别 PNG/JPEG/WebP/GIF，命中的走图片缩放与重编管线，不再落 <attached-file>
-            if crate::images::sniff_image_format(&bytes).is_some() {
-                match crate::images::process_image_bytes(&bytes) {
-                    Ok(processed) => {
-                        out.images.push(processed.attachment);
-                        out.image_paths.push(shown_path);
-                        out.attached.push(display);
-                    }
-                    Err(err) => {
-                        out.errors.push(format!("{display}（{err}）"));
-                    }
-                }
-                continue;
-            }
-
-            if (bytes.len() as u64) > MENTION_MAX_READ_BYTES {
-                out.missing.push(display);
-                continue;
-            }
-            let Ok(raw_text) = String::from_utf8(bytes) else {
-                out.missing.push(display);
-                continue;
-            };
-            let clean_text = raw_text.strip_prefix('\u{FEFF}').unwrap_or(&raw_text);
-
-            let mut header = format!("<attached-file path=\"{shown_attr}\">");
-            let body_owned: String;
-            let body_slice: &str = if let (Some(start_line), Some(end_line)) =
-                (mention.start_line, mention.end_line)
-                && !literal_fallback
-            {
-                let lines: Vec<&str> = clean_text
-                    .split('\n')
-                    .map(|l| l.strip_suffix('\r').unwrap_or(l))
-                    .collect();
-                if start_line > lines.len() {
-                    header = format!(
-                        "<attached-file path=\"{shown_attr}\" lines=\"{start_line}-{end_line}\" note=\"requested lines beyond EOF (file has {} line{}); whole file attached\">",
-                        lines.len(),
-                        if lines.len() == 1 { "" } else { "s" }
-                    );
-                    clean_text
-                } else {
-                    let clamped_end = end_line.min(lines.len());
-                    let range_attr = if clamped_end == start_line {
-                        format!("{start_line}")
-                    } else {
-                        format!("{start_line}-{clamped_end}")
-                    };
-                    header =
-                        format!("<attached-file path=\"{shown_attr}\" lines=\"{range_attr}\">");
-                    body_owned = lines[start_line - 1..clamped_end].join("\n");
-                    &body_owned
-                }
-            } else {
-                clean_text
-            };
-
             let cap = MENTION_MAX_FILE_CHARS.min(budget);
-            let (clipped, truncated) = truncate_chars(body_slice, cap);
-            let used = clipped.chars().count();
-            budget = budget.saturating_sub(used);
-            let suffix = if truncated { "\n[… truncated]" } else { "" };
-            out.blocks
-                .push(format!("{header}\n{clipped}{suffix}\n</attached-file>"));
-            out.attached.push(display);
+            let range = mention
+                .start_line
+                .zip(mention.end_line)
+                .filter(|_| !literal_fallback);
+            let permit = tokio::select! {
+                _ = cancel.cancelled() => break,
+                permit = FILE_READERS.acquire() => permit.unwrap(),
+            };
+            let token = cancel.clone();
+            let attachment = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                read_file_attachment(&target, range, cap, &token)
+            })
+            .await;
+            if cancel.is_cancelled() {
+                break;
+            }
+            match attachment {
+                Ok(Some(FileAttachment::Text { attributes, body })) => {
+                    budget -= body.chars;
+                    let suffix = if body.truncated {
+                        "\n[… truncated]"
+                    } else {
+                        ""
+                    };
+                    out.blocks.push(format!("<attached-file path=\"{shown_attr}\"{attributes}>\n{}{suffix}\n</attached-file>", body.text));
+                    out.attached.push(display);
+                }
+                Ok(Some(FileAttachment::Image(image))) => {
+                    out.images.push(image);
+                    out.image_paths.push(shown_path);
+                    out.attached.push(display);
+                }
+                Ok(Some(FileAttachment::ImageError(err))) => {
+                    out.errors.push(format!("{display}（{err}）"))
+                }
+                Ok(None) => out.missing.push(display),
+                Err(err) => out.errors.push(format!("{display}（{err}）")),
+            }
             continue;
         }
 
@@ -334,7 +466,8 @@ pub async fn expand_text_mentions(
                 out.missing.push(display);
                 continue;
             };
-            let mut entries = Vec::new();
+            let mut entries = BinaryHeap::with_capacity(MENTION_MAX_DIR_ENTRIES);
+            let mut total = 0;
             while let Ok(Some(entry)) = rd.next_entry().await {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if name == ".git" || name == ".DS_Store" {
@@ -345,12 +478,17 @@ pub async fn expand_text_mentions(
                     .await
                     .map(|ft| ft.is_dir())
                     .unwrap_or(false);
-                entries.push(if is_dir { format!("{name}/") } else { name });
+                let name = if is_dir { format!("{name}/") } else { name };
+                total += 1;
+                if entries.len() < MENTION_MAX_DIR_ENTRIES {
+                    entries.push(name);
+                } else if let Some(mut largest) = entries.peek_mut()
+                    && name < *largest
+                {
+                    *largest = name;
+                }
             }
-            entries.sort();
-            let total = entries.len();
-            let mut listing: Vec<String> =
-                entries.into_iter().take(MENTION_MAX_DIR_ENTRIES).collect();
+            let mut listing = entries.into_sorted_vec();
             if total > MENTION_MAX_DIR_ENTRIES {
                 listing.push(format!("… ({} more)", total - MENTION_MAX_DIR_ENTRIES));
             }

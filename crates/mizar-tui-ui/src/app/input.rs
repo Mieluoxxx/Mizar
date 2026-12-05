@@ -193,6 +193,7 @@ impl AppState {
                     self.overlay.active = None;
                     self.provider = Some(provider);
                     self.model = Some(model);
+                    self.welcome_revision = self.welcome_revision.wrapping_add(1);
                     self.push_notice(
                         NoticeLevel::Info,
                         format!("已切换后续请求模型为：{}", self.active_model_label()),
@@ -340,8 +341,10 @@ impl AppState {
             }
             OverlayAction::ResolveApproval { decision } => {
                 if let Some(OverlayKind::Approval(mut ap)) = self.overlay.active.take() {
-                    if decision == ApprovalDecision::AllowAlwaysForTool {
-                        self.always_allowed_tools.insert(ap.tool_name.clone());
+                    if decision == ApprovalDecision::AllowAlwaysForTool
+                        && self.always_allowed_tools.insert(ap.tool_name.clone())
+                    {
+                        self.approval_revision = self.approval_revision.wrapping_add(1);
                     }
                     if let Some(tx) = ap.responder.take() {
                         let _ = tx.send(decision);
@@ -440,10 +443,7 @@ impl AppState {
         }
 
         // 3. 浮层栈（模态与补全）按键分派
-        if let Some(action) =
-            self.overlay
-                .handle_key(key, &self.user_skill_names, self.input.history())
-        {
+        if let Some(action) = self.overlay.handle_key(key, &self.user_skill_names) {
             return self.apply_overlay_action(action);
         }
 
@@ -494,7 +494,8 @@ impl AppState {
                 return AppAction::None;
             }
             KeyCode::Char('r') if ctrl => {
-                self.overlay.open_history_search(self.input.history());
+                self.overlay
+                    .open_history_search(self.input.history_snapshot());
                 return AppAction::None;
             }
             KeyCode::Char('e') if ctrl => {
@@ -715,11 +716,7 @@ impl AppState {
 
         let col = mouse.column;
         let row = mouse.row;
-        let total_w = self
-            .last_buffer
-            .as_ref()
-            .map(|b| b.area.width)
-            .unwrap_or(120);
+        let total_w = self.last_frame_width;
 
         match mouse.kind {
             MouseEventKind::Moved => {
@@ -763,11 +760,9 @@ impl AppState {
                         RailHit::Down => self.timeline_snap.down_idx,
                         RailHit::Tick(idx) => Some(idx),
                     };
-                    if let Some(idx) = target_idx
-                        && let Some(turn) = self.timeline_snap.turns.get(idx)
-                    {
+                    if let Some(line) = target_idx.and_then(|i| self.timeline_snap.target(i)) {
                         self.auto_scroll = false;
-                        self.scroll_from_top = turn.top_line.min(u16::MAX as usize) as u16;
+                        self.scroll_from_top = line;
                     }
                     return AppAction::None;
                 }
@@ -904,8 +899,7 @@ impl AppState {
                 let item = self.dequeue_prompt(selected)?;
                 if !item.images.is_empty() && !self.active_model_supports_images() {
                     self.queue.clear_selection();
-                    self.input
-                        .replace_draft_from_queue_with_images(&item.text, &item.images);
+                    self.input.restore_queued_draft(item.text, item.images);
                     self.reject_unsupported_images_notice();
                     return Some(AppAction::None);
                 }
@@ -1027,8 +1021,9 @@ impl AppState {
             .and_then(|s| s.split_whitespace().next())
             .is_some_and(|first| is_builtin_slash_cmd(&first.to_ascii_lowercase()));
 
-        if !is_builtin_cmd && self.input.has_images() {
-            if self.input.image_count() > MAX_IMAGES_PER_MESSAGE {
+        let image_count = self.input.image_count();
+        if !is_builtin_cmd && image_count > 0 {
+            if image_count > MAX_IMAGES_PER_MESSAGE {
                 let msg = format!(
                     "单条消息最多附加 {MAX_IMAGES_PER_MESSAGE} 张图片，请先删减多余图片后再发送"
                 );
@@ -1062,21 +1057,20 @@ impl AppState {
             }
         }
 
-        let raw_images: Vec<ImageAttachment> = images.iter().map(|(_, img)| img.clone()).collect();
-        if self.is_busy() {
-            let prompt = trimmed.to_string();
-            if immediate {
-                self.set_flash("⚡ 正在中断当前回合并立即发送…");
-                if raw_images.is_empty() {
-                    return AppAction::SteerPrompt(prompt);
-                }
-                return AppAction::SteerPromptWithImages {
-                    text: prompt,
-                    images: raw_images,
-                };
-            }
-            self.enqueue_prompt_with_images(prompt, images);
+        if self.is_busy() && !immediate {
+            self.enqueue_prompt_with_images(trimmed.to_string(), images);
             return AppAction::None;
+        }
+        let raw_images: Vec<ImageAttachment> = images.into_iter().map(|(_, img)| img).collect();
+        if self.is_busy() {
+            self.set_flash("⚡ 正在中断当前回合并立即发送…");
+            if raw_images.is_empty() {
+                return AppAction::SteerPrompt(trimmed.to_string());
+            }
+            return AppAction::SteerPromptWithImages {
+                text: trimmed.to_string(),
+                images: raw_images,
+            };
         }
 
         self.push_user_message(trimmed);

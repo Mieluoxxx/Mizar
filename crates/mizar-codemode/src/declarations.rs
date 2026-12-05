@@ -46,35 +46,33 @@ struct CatalogEntry {
 }
 
 /// 轮询每个命名空间，保证各个命名空间都能按预算公平展示至少一部分工具。
-fn select_catalog(
-    groups: &[(Option<String>, Vec<CatalogEntry>)],
+fn select_catalog<'a>(
+    groups: impl Iterator<Item = &'a [CatalogEntry]>,
     budget_tokens: usize,
 ) -> Vec<String> {
-    let mut queues: Vec<Vec<&CatalogEntry>> = groups
-        .iter()
-        .map(|(_, entries)| {
+    let mut queues: Vec<_> = groups
+        .map(|entries| {
             let mut sorted: Vec<&CatalogEntry> = entries.iter().collect();
             sorted.sort_by_key(|e| e.cost);
-            sorted
+            sorted.into_iter()
         })
         .collect();
 
     let mut shown = Vec::new();
     let mut remaining = budget_tokens;
     let mut active: Vec<usize> = (0..queues.len())
-        .filter(|&i| !queues[i].is_empty())
+        .filter(|&i| queues[i].len() != 0)
         .collect();
 
     while !active.is_empty() {
         let mut next_active = Vec::new();
         for idx in active {
-            if let Some(next) = queues[idx].first().copied()
+            if let Some(next) = queues[idx].next()
                 && next.cost <= remaining
             {
                 remaining -= next.cost;
                 shown.push(next.name.clone());
-                queues[idx].remove(0);
-                if !queues[idx].is_empty() {
+                if queues[idx].len() != 0 {
                     next_active.push(idx);
                 }
             }
@@ -150,25 +148,12 @@ const saved = load("ticket");
             });
     }
 
-    let group_vec: Vec<(Option<String>, Vec<CatalogEntry>)> = grouped
-        .values()
-        .map(|g| {
-            let clones = g
-                .entries
-                .iter()
-                .map(|e| CatalogEntry {
-                    name: e.name.clone(),
-                    section: e.section.clone(),
-                    cost: e.cost,
-                })
-                .collect();
-            (g.name.clone(), clones)
-        })
-        .collect();
-
-    let shown: HashSet<String> = select_catalog(&group_vec, inline_budget)
-        .into_iter()
-        .collect();
+    let shown: HashSet<String> = select_catalog(
+        grouped.values().map(|g| g.entries.as_slice()),
+        inline_budget,
+    )
+    .into_iter()
+    .collect();
 
     let mut out = vec![intro.to_string(), "Nested tools:".to_string()];
     for g in grouped.values() {

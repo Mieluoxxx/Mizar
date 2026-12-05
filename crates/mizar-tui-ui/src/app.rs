@@ -34,7 +34,9 @@ use crate::overlay::{
 };
 use crate::reveal::RevealController;
 use crate::selection::{SelectionGeometry, SelectionState};
-use crate::side_panel::{ContextBreakdownSnapshot, FileTouchRow, SidePanelData, SidePanelState};
+use crate::side_panel::{
+    ContextBreakdownSnapshot, FileTouchRow, SidePanelData, SidePanelState, SidePanelTab,
+};
 use crate::terminal::{ProgramStatusState, ScreenMode, emit_program_status};
 use crate::theme::{TerminalColors, Theme, ThemePreset};
 use crate::timeline_rail::{RailGeometry, TimelineSnapshot};
@@ -45,7 +47,7 @@ mod cache;
 mod events;
 mod input;
 
-pub(crate) use cache::StreamingMarkdownPrefixCache;
+pub(crate) use cache::AssistantRows;
 pub use cache::{CachedItemLines, ItemRenderKey, MAX_CACHED_RENDER_ITEMS, TranscriptRenderCache};
 
 /// 由后端异步事件与终端外部状态投递给 UI 主循环的消息。
@@ -170,12 +172,41 @@ struct StepDraft {
     ttft: DraftTtft,
 }
 
+#[derive(Default)]
+struct ContextBytes {
+    user: usize,
+    assistant: usize,
+    reasoning: usize,
+    tools: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct ItemMeta {
+    pub generation: u64,
+    pub(crate) revision: u64,
+    pub reasoning_newlines: usize,
+    tool_bytes: usize,
+}
+
+pub const IGNITION_DURATION: Duration = Duration::from_millis(1200);
+
 pub struct AppState {
     pub workspace: PathBuf,
     pub session_id: String,
     pub session_title: Option<String>,
-    pub items: Vec<ChatItem>,
+    pub(crate) items: Vec<ChatItem>,
     draft: StepDraft,
+    next_generation: u64,
+    pub(crate) item_meta: Vec<ItemMeta>,
+    pub(crate) user_items: Vec<usize>,
+    call_indices: HashMap<String, usize>,
+    context_bytes: ContextBytes,
+    pub session_generation: u64,
+    pub workspace_revision: u64,
+    pub skills_revision: u64,
+    pub approval_revision: u64,
+    pub welcome_revision: u64,
+    pub(crate) welcome: Option<crate::ui::WelcomeCache>,
     pub tool_extras: HashMap<String, ToolExtraMeta>,
     pub item_cache: TranscriptRenderCache,
 
@@ -195,10 +226,10 @@ pub struct AppState {
     pub always_allowed_tools: HashSet<String>,
 
     // 滚动与虚拟化状态
-    pub scroll_from_top: u16,
+    pub scroll_from_top: usize,
     pub auto_scroll: bool,
     pub last_viewport_height: u16,
-    pub last_total_lines: u16,
+    pub last_total_lines: usize,
 
     // 用量与性能仪表
     pub total_usage: TokenUsage,
@@ -232,6 +263,7 @@ pub struct AppState {
     pub selection: SelectionState,
     pub selection_geom: SelectionGeometry,
     pub last_buffer: Option<Buffer>,
+    pub last_frame_width: u16,
     pub flash_toast: Option<(String, Instant)>,
 
     // 侧栏、导轨、轨迹场景与浮层栈
@@ -239,7 +271,7 @@ pub struct AppState {
     pub git_dirty: bool,
     pub side_panel: SidePanelState,
     pub side_panel_data: SidePanelData,
-    pub touched_files: Vec<FileTouchRow>,
+    touched_files: HashSet<(String, String)>,
     pub anomalies: Vec<String>,
     pub timeline_snap: TimelineSnapshot,
     pub rail_geo: Option<RailGeometry>,
@@ -279,6 +311,17 @@ impl AppState {
             session_title: None,
             items: Vec::new(),
             draft: StepDraft::default(),
+            next_generation: 0,
+            item_meta: Vec::new(),
+            user_items: Vec::new(),
+            call_indices: HashMap::new(),
+            context_bytes: ContextBytes::default(),
+            session_generation: 0,
+            workspace_revision: 0,
+            skills_revision: 0,
+            approval_revision: 0,
+            welcome_revision: 0,
+            welcome: None,
             tool_extras: HashMap::new(),
             item_cache: TranscriptRenderCache::default(),
             input: TextInput::new(),
@@ -323,6 +366,7 @@ impl AppState {
             selection: SelectionState::default(),
             selection_geom: SelectionGeometry::default(),
             last_buffer: None,
+            last_frame_width: 120,
             flash_toast: None,
             git_branch: None,
             git_dirty: false,
@@ -334,7 +378,7 @@ impl AppState {
                 },
                 ..Default::default()
             },
-            touched_files: Vec::new(),
+            touched_files: HashSet::new(),
             anomalies: Vec::new(),
             timeline_snap: TimelineSnapshot::default(),
             rail_geo: None,
@@ -378,6 +422,7 @@ impl AppState {
             self.hovered_rail_row = None;
         }
         self.item_cache.clear();
+        self.welcome_revision = self.welcome_revision.wrapping_add(1);
     }
 
     pub fn is_busy(&self) -> bool {
@@ -424,7 +469,7 @@ impl AppState {
                 };
             }
         } else if matches!(self.activity, ActivityState::Agent { .. }) {
-            self.activity = ActivityState::Idle;
+            self.set_idle_state();
         }
     }
 
@@ -444,6 +489,7 @@ impl AppState {
 
     pub fn set_idle_state(&mut self) {
         self.activity = ActivityState::Idle;
+        self.reveal.snap_all();
     }
 
     pub(super) fn close_streaming_assistant(&mut self) {
@@ -477,8 +523,9 @@ impl AppState {
                 .and_then(Value::as_str)
         {
             let op = name.to_string();
-            if !self.touched_files.iter().any(|f| f.path == p && f.op == op) {
-                self.touched_files.push(FileTouchRow {
+            if self.touched_files.insert((p.to_owned(), op.clone())) {
+                self.side_panel.tab_changed(SidePanelTab::Files);
+                self.side_panel_data.files.push(FileTouchRow {
                     path: p.to_string(),
                     op,
                 });
@@ -501,12 +548,14 @@ impl AppState {
         self.probed_colors = probed;
         self.theme = Theme::from_preset(self.theme_preset, Some(&self.probed_colors));
         self.item_cache.clear();
+        self.welcome_revision = self.welcome_revision.wrapping_add(1);
     }
 
     pub fn set_theme_preset(&mut self, preset: ThemePreset) {
         self.theme_preset = preset;
         self.theme = Theme::from_preset(preset, Some(&self.probed_colors));
         self.item_cache.clear();
+        self.welcome_revision = self.welcome_revision.wrapping_add(1);
     }
 
     pub fn set_flash(&mut self, msg: impl Into<String>) {
@@ -618,8 +667,116 @@ impl AppState {
         BashInputMode::from_input(self.input.text())
     }
 
+    pub fn items(&self) -> &[ChatItem] {
+        &self.items
+    }
+
+    fn push_item(&mut self, item: ChatItem) {
+        let idx = self.items.len();
+        if let Some(prev) = idx.checked_sub(1) {
+            match &self.items[prev] {
+                ChatItem::Assistant { .. } => {
+                    self.reveal.remove_item(prev);
+                    self.item_changed(prev);
+                }
+                ChatItem::ToolCall { .. } if matches!(item, ChatItem::ToolCall { .. }) => {
+                    self.item_changed(prev)
+                }
+                _ => {}
+            }
+        }
+        self.items.push(item);
+        self.index_item(idx);
+    }
+
+    fn index_item(&mut self, idx: usize) {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let mut meta = ItemMeta {
+            generation: self.next_generation,
+            ..Default::default()
+        };
+        match &self.items[idx] {
+            ChatItem::User { text } => {
+                self.context_bytes.user += text.len();
+                self.user_items.push(idx);
+            }
+            ChatItem::Assistant { reasoning, text } => {
+                self.context_bytes.assistant += text.len();
+                self.context_bytes.reasoning += reasoning.len();
+                meta.reasoning_newlines = reasoning.bytes().filter(|&b| b == b'\n').count();
+            }
+            ChatItem::ToolCall { id, .. } => {
+                self.call_indices.insert(id.clone(), idx);
+            }
+            ChatItem::Notice { .. } => {}
+        }
+        self.item_meta.push(meta);
+        self.update_tool_size(idx);
+    }
+
+    fn item_changed(&mut self, idx: usize) {
+        self.item_meta[idx].revision = self.item_meta[idx].revision.wrapping_add(1);
+        self.item_cache.invalidate_item(idx);
+    }
+
+    fn update_tool_size(&mut self, idx: usize) {
+        if let ChatItem::ToolCall {
+            id,
+            args_summary,
+            output_preview,
+            ..
+        } = &self.items[idx]
+        {
+            let extra = self.tool_extras.get(id);
+            let bytes = if extra.is_some_and(|e| e.exclude_from_context) {
+                0
+            } else {
+                args_summary.len() + extra.map_or(output_preview.len(), |e| e.full_content.len())
+            };
+            self.context_bytes.tools =
+                self.context_bytes.tools - self.item_meta[idx].tool_bytes + bytes;
+            self.item_meta[idx].tool_bytes = bytes;
+        }
+    }
+
+    fn remove_draft_assistants(&mut self, start: usize) {
+        let prev_was_group_end = !matches!(self.items.get(start), Some(ChatItem::ToolCall { .. }));
+        self.item_cache.truncate(start);
+        for (idx, meta) in self.item_meta.drain(start..).enumerate() {
+            let idx = start + idx;
+            self.reveal.remove_item(idx);
+            match &self.items[idx] {
+                ChatItem::Assistant { reasoning, text } => {
+                    self.context_bytes.reasoning -= reasoning.len();
+                    self.context_bytes.assistant -= text.len();
+                }
+                ChatItem::User { text } => self.context_bytes.user -= text.len(),
+                ChatItem::ToolCall { id, .. } => {
+                    self.call_indices.remove(id);
+                    self.context_bytes.tools -= meta.tool_bytes;
+                }
+                ChatItem::Notice { .. } => {}
+            }
+        }
+        self.user_items
+            .truncate(self.user_items.partition_point(|&i| i < start));
+        self.items
+            .extract_if(start.., |item| matches!(item, ChatItem::Assistant { .. }))
+            .for_each(drop);
+        for idx in start..self.items.len() {
+            self.index_item(idx);
+        }
+        if start > 0
+            && matches!(self.items[start - 1], ChatItem::ToolCall { .. })
+            && prev_was_group_end
+                == matches!(self.items.get(start), Some(ChatItem::ToolCall { .. }))
+        {
+            self.item_changed(start - 1);
+        }
+    }
+
     pub fn push_user_message(&mut self, text: &str) {
-        self.items.push(ChatItem::User {
+        self.push_item(ChatItem::User {
             text: text.to_string(),
         });
         self.close_streaming_assistant();
@@ -649,16 +806,13 @@ impl AppState {
                 exclude_from_context,
             },
         );
-        self.items.push(ChatItem::ToolCall {
+        self.push_item(ChatItem::ToolCall {
             id: call_id,
             name: "bash".to_string(),
             args_summary,
             status: ToolState::Running,
             output_preview: String::new(),
         });
-        let idx = self.items.len() - 1;
-        self.item_cache
-            .invalidate_tool_neighborhood(&self.items, idx);
         self.scroll_to_bottom();
     }
 
@@ -679,35 +833,14 @@ impl AppState {
     }
 
     pub fn refresh_context_breakdown(&mut self) {
-        let mut user_chars = 0usize;
-        let mut asst_chars = 0usize;
-        let mut reason_chars = 0usize;
-        let mut tool_chars = 0usize;
-        for item in &self.items {
-            match item {
-                ChatItem::User { text } => user_chars += text.len(),
-                ChatItem::Assistant { reasoning, text } => {
-                    reason_chars += reasoning.len();
-                    asst_chars += text.len();
-                }
-                ChatItem::ToolCall {
-                    id,
-                    args_summary,
-                    output_preview,
-                    ..
-                } => {
-                    let extra = self.tool_extras.get(id);
-                    if extra.is_some_and(|e| e.exclude_from_context) {
-                        continue;
-                    }
-                    let body_len = extra
-                        .map(|e| e.full_content.len())
-                        .unwrap_or(output_preview.len());
-                    tool_chars += args_summary.len() + body_len;
-                }
-                ChatItem::Notice { .. } => {}
-            }
-        }
+        let ContextBytes {
+            user: user_chars,
+            assistant: asst_chars,
+            reasoning: reason_chars,
+            tools: tool_chars,
+        } = self.context_bytes;
+        self.side_panel.tab_changed(SidePanelTab::Context);
+        self.side_panel.tab_changed(SidePanelTab::Stats);
         // ~3.5 chars/token 估算比例，总占用以实测 total_usage 为主
         let est = |chars: usize| -> u64 { (chars as u64).div_ceil(4) };
         let used_est =
@@ -740,12 +873,11 @@ impl AppState {
             total_tokens: self.total_usage.grand_total(),
             last_prompt_tokens: measured,
         };
-        self.side_panel_data.files = self.touched_files.clone();
-        self.side_panel_data.findings = self.anomalies.clone();
+        self.side_panel_data.findings.truncate(self.anomalies.len());
     }
 
     pub fn push_notice(&mut self, level: NoticeLevel, text: impl Into<String>) {
-        self.items.push(ChatItem::Notice {
+        self.push_item(ChatItem::Notice {
             level,
             text: text.into(),
         });
@@ -756,8 +888,19 @@ impl AppState {
         if !self.features.trajectory_view {
             return;
         }
-        self.trajectory_scene.report = report;
+        self.trajectory_scene.set_report(report);
         self.trajectory_scene.open = true;
+    }
+
+    pub fn advance_animations(&mut self, now: Instant) -> bool {
+        if self
+            .effort_ignition_at
+            .is_some_and(|start| now >= start + IGNITION_DURATION)
+        {
+            self.effort_ignition_at = None;
+            return true;
+        }
+        false
     }
 
     fn apply_effort(&mut self, effort: ReasoningEffort, with_notice: bool) {
@@ -816,7 +959,7 @@ impl AppState {
         self.selection.clear();
         let max_scroll = self
             .last_total_lines
-            .saturating_sub(self.last_viewport_height);
+            .saturating_sub(usize::from(self.last_viewport_height));
         if max_scroll == 0 {
             self.auto_scroll = true;
             self.scroll_from_top = 0;
@@ -828,15 +971,15 @@ impl AppState {
             self.scroll_from_top.min(max_scroll)
         };
         self.auto_scroll = false;
-        self.scroll_from_top = cur.saturating_sub(lines);
+        self.scroll_from_top = cur.saturating_sub(usize::from(lines));
     }
 
     pub fn scroll_down(&mut self, lines: u16) {
         self.selection.clear();
         let max_scroll = self
             .last_total_lines
-            .saturating_sub(self.last_viewport_height);
-        let next = self.scroll_from_top.saturating_add(lines);
+            .saturating_sub(usize::from(self.last_viewport_height));
+        let next = self.scroll_from_top.saturating_add(usize::from(lines));
         if next >= max_scroll {
             self.auto_scroll = true;
             self.scroll_from_top = max_scroll;
@@ -850,13 +993,13 @@ impl AppState {
         self.auto_scroll = true;
         self.scroll_from_top = self
             .last_total_lines
-            .saturating_sub(self.last_viewport_height);
+            .saturating_sub(usize::from(self.last_viewport_height));
     }
 
-    pub fn effective_scroll(&mut self, viewport_height: u16, total_lines: u16) -> u16 {
+    pub fn effective_scroll(&mut self, viewport_height: u16, total_lines: usize) -> usize {
         self.last_viewport_height = viewport_height;
         self.last_total_lines = total_lines;
-        let max_scroll = total_lines.saturating_sub(viewport_height);
+        let max_scroll = total_lines.saturating_sub(usize::from(viewport_height));
         if self.auto_scroll {
             self.scroll_from_top = max_scroll;
         } else if max_scroll == 0 {
@@ -881,6 +1024,18 @@ impl AppState {
         self.draft = StepDraft::default();
         self.tool_extras.clear();
         self.item_cache.clear();
+        self.session_generation = self.session_generation.wrapping_add(1);
+        self.workspace_revision = self.workspace_revision.wrapping_add(1);
+        self.skills_revision = self.skills_revision.wrapping_add(1);
+        self.approval_revision = self.approval_revision.wrapping_add(1);
+        self.welcome_revision = self.welcome_revision.wrapping_add(1);
+        self.item_meta.clear();
+        self.user_items.clear();
+        self.call_indices.clear();
+        self.context_bytes = ContextBytes::default();
+        self.side_panel_data.files.clear();
+        self.side_panel_data.findings.clear();
+        self.side_panel.changed();
         self.touched_files.clear();
         self.anomalies.clear();
         self.queue.clear();
@@ -915,28 +1070,29 @@ impl AppState {
         self.reset_for_new_session(view.session_id, view.session_title);
         // 清理 reset 推送的默认欢迎通知，由真实历史替代
         self.items.clear();
+        self.item_meta.clear();
         self.total_usage = view.total_usage;
         self.last_prompt_tokens = view.last_prompt_tokens;
 
         for item in view.items {
             match item {
                 SessionReplayItem::User { text } => {
-                    self.items.push(ChatItem::User { text });
+                    self.push_item(ChatItem::User { text });
                 }
                 SessionReplayItem::ContextNotice { source, text } => {
-                    self.items.push(ChatItem::Notice {
+                    self.push_item(ChatItem::Notice {
                         level: NoticeLevel::Info,
                         text: summarize_context_notice_for_replay(&source, &text),
                     });
                 }
                 SessionReplayItem::Notice { level, text } => {
-                    self.items.push(ChatItem::Notice { level, text });
+                    self.push_item(ChatItem::Notice { level, text });
                 }
                 SessionReplayItem::Compaction {
                     summary,
                     first_kept_seq,
                 } => {
-                    self.items.push(ChatItem::Notice {
+                    self.push_item(ChatItem::Notice {
                         level: NoticeLevel::Info,
                         text: format!("[上下文压缩（保留自 #{first_kept_seq}）]\n{summary}"),
                     });
@@ -962,7 +1118,7 @@ impl AppState {
                         }
                     }
                     if !reasoning.is_empty() || !text.is_empty() {
-                        self.items.push(ChatItem::Assistant { reasoning, text });
+                        self.push_item(ChatItem::Assistant { reasoning, text });
                     }
                     for (id, name, arguments) in calls {
                         self.reserve_tool_call_id(&id);
@@ -978,7 +1134,7 @@ impl AppState {
                                 exclude_from_context: false,
                             },
                         );
-                        self.items.push(ChatItem::ToolCall {
+                        self.push_item(ChatItem::ToolCall {
                             id,
                             name,
                             args_summary,
@@ -993,15 +1149,15 @@ impl AppState {
                     is_error,
                 } => {
                     let mut matched_name = String::new();
-                    if let Some(ChatItem::ToolCall {
-                        name,
-                        status,
-                        output_preview,
-                        ..
-                    }) = self.items.iter_mut().rev().find(|it| match it {
-                        ChatItem::ToolCall { id, .. } => id == &tool_call_id,
-                        _ => false,
-                    }) {
+                    let pos = self.call_indices.get(&tool_call_id).copied();
+                    if let Some(idx) = pos
+                        && let ChatItem::ToolCall {
+                            name,
+                            status,
+                            output_preview,
+                            ..
+                        } = &mut self.items[idx]
+                    {
                         matched_name = name.clone();
                         *status = if is_error {
                             ToolState::Error
@@ -1017,6 +1173,9 @@ impl AppState {
                     let ext = self.tool_extras.entry(tool_call_id).or_default();
                     ext.full_content = content;
                     ext.inline_meta = inline_meta;
+                    if let Some(idx) = pos {
+                        self.update_tool_size(idx);
+                    }
                 }
                 SessionReplayItem::BashExecution {
                     command,
@@ -1107,8 +1266,7 @@ impl AppState {
         let Some((text, images)) = self.queue.retract_by_id(id, &draft_raw, draft_images) else {
             return false;
         };
-        self.input
-            .replace_draft_from_queue_with_images(&text, &images);
+        self.input.restore_queued_draft(text, images);
         if had_draft {
             self.set_flash("已交换：草稿已存入队尾");
         } else {
@@ -1133,8 +1291,7 @@ impl AppState {
             return AppAction::None;
         };
         if !item.images.is_empty() && !self.active_model_supports_images() {
-            self.input
-                .replace_draft_from_queue_with_images(&item.text, &item.images);
+            self.input.restore_queued_draft(item.text, item.images);
             self.reject_unsupported_images_notice();
             return AppAction::None;
         }
@@ -1155,8 +1312,7 @@ impl AppState {
             return AppAction::None;
         };
         if !item.images.is_empty() && !self.active_model_supports_images() {
-            self.input
-                .replace_draft_from_queue_with_images(&item.text, &item.images);
+            self.input.restore_queued_draft(item.text, item.images);
             self.reject_unsupported_images_notice();
             return AppAction::None;
         }

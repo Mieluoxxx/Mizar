@@ -566,22 +566,25 @@ pub async fn wait_for_services(ctx: &Context) -> Result<(), WaitServicesError> {
     // 需迭代直到不再产生新 fiber 且全部落稳（PENDING 态子 fiber 的 inertia 为 false，不会阻塞）。
     let mut seen = std::collections::HashSet::new();
     loop {
-        let fibers: Vec<cordis::Fiber> = ctx
+        let mut waited = false;
+        for fiber in ctx
             .registry()
             .values()
             .into_iter()
             .flat_map(|rt| rt.fibers())
-            .collect();
-        let mut grew = false;
-        for f in fibers {
-            if let Some(uid) = f.uid()
-                && seen.insert(uid)
+        {
+            let new = fiber.uid().is_some_and(|uid| seen.insert(uid));
+            if new
+                || matches!(
+                    fiber.state(),
+                    cordis::FiberState::Loading | cordis::FiberState::Unloading
+                )
             {
-                grew = true;
+                let _ = fiber.wait_settled().await;
+                waited = true;
             }
-            let _ = f.wait_settled().await;
         }
-        if !grew {
+        if !waited {
             break;
         }
     }

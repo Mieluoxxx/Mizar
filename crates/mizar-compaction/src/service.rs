@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::budget::{
     ContextBudget, compute_budget, estimate_message_tokens, estimate_projected_tokens,
-    estimate_session_context_tokens, estimate_text_tokens,
+    estimate_session_context_tokens, estimate_text_tokens, estimate_with_overhead,
 };
 use crate::digest::{build_compaction_digest, plan_compaction_cut};
 use crate::guards::FileGuardTracker;
@@ -124,8 +124,8 @@ impl CompactionRuntime {
         {
             return true;
         }
-        session.with_visible_entries(|entries| {
-            entries.iter().any(|entry| {
+        session.with_visible_and_pruned(|log, visible, _| {
+            visible.iter().map(|&i| &log[i]).any(|entry| {
                 matches!(
                     &entry.event,
                     SessionEvent::Assistant { replay: Some(r), .. }
@@ -177,6 +177,13 @@ impl CompactionRuntime {
         (system_prompt, tools, tools_chars)
     }
 
+    fn estimated_tokens(&self, session: &Session) -> u64 {
+        estimate_with_overhead(session, || {
+            let (prompt, _, chars) = self.current_prompt_and_tools(&session.id);
+            estimate_text_tokens(&prompt) + (chars as u64).div_ceil(4)
+        })
+    }
+
     /// 探测当前会话上下文压力快照（供 TUI 状态栏、`/stats` 与调试面板展示）。
     pub fn inspect_context(
         &self,
@@ -186,8 +193,7 @@ impl CompactionRuntime {
     ) -> ContextPressureReport {
         let cfg = self.config();
         let budget = self.compute_session_budget(provider, model, &cfg);
-        let (sys_prompt, _, tools_chars) = self.current_prompt_and_tools(&session.id);
-        let estimated_tokens = estimate_session_context_tokens(session, &sys_prompt, tools_chars);
+        let estimated_tokens = self.estimated_tokens(session);
         let ratio = (estimated_tokens as f64) / (budget.context_window.max(1) as f64);
         ContextPressureReport {
             estimated_tokens,
@@ -265,8 +271,7 @@ impl CompactionRuntime {
             return;
         }
         let budget = self.compute_session_budget(ev.provider.as_deref(), ev.model.as_deref(), &cfg);
-        let (sys_prompt, _, tools_chars) = self.current_prompt_and_tools(&ev.session.id);
-        let estimated = || estimate_session_context_tokens(&ev.session, &sys_prompt, tools_chars);
+        let estimated = || self.estimated_tokens(&ev.session);
         if estimated() < budget.trigger_tokens {
             return;
         }
@@ -372,14 +377,13 @@ impl CompactionRuntime {
             estimate_text_tokens(&sys_prompt) + (tools_chars as u64).div_ceil(4);
         // 剪枝会使上一次实测用量失效，溢出前后必须用同一套投影估算。
         let history_tokens = |first_kept_seq: Option<u64>| {
-            let pruned = session.pruned_map();
-            session.with_visible_entries(|entries| {
-                let kept = entries.iter().copied().filter(|entry| {
+            session.with_visible_and_pruned(|log, visible, pruned| {
+                let kept = visible.iter().map(|&i| &log[i]).filter(|entry| {
                     first_kept_seq.is_none_or(|seq| {
                         entry.seq >= seq && !matches!(entry.event, SessionEvent::Compaction { .. })
                     })
                 });
-                estimate_projected_tokens(kept, &pruned, 0)
+                estimate_projected_tokens(kept, pruned, 0)
             })
         };
         let current_overhead = || {
@@ -463,20 +467,36 @@ impl CompactionRuntime {
             return without_checkpoint(Err(LlmError::cancelled().into()));
         }
 
-        let last_seq = session.last_seq();
-        let mut visible = session.visible_log();
-        let mut pruned_map = session.pruned_map();
-        // 干净转录也应看到剪枝后的内容，避免把刚移除的输出又塞回摘要请求。
-        for entry in &mut visible {
-            if let SessionEvent::ToolResult {
-                content, images, ..
-            } = &mut entry.event
-                && let Some(notice) = pruned_map.remove(&entry.seq)
-            {
-                *content = notice;
-                images.clear();
-            }
-        }
+        let (last_seq, visible) = session.with_visible_and_pruned(|log, indices, pruned| {
+            let entries: Vec<_> = indices
+                .iter()
+                .map(|&i| {
+                    let entry = &log[i];
+                    if let SessionEvent::ToolResult {
+                        tool_call_id,
+                        name,
+                        is_error,
+                        ..
+                    } = &entry.event
+                        && let Some(notice) = pruned.get(&entry.seq)
+                    {
+                        return mizar_session::SessionEntry {
+                            seq: entry.seq,
+                            ts: entry.ts,
+                            event: SessionEvent::ToolResult {
+                                tool_call_id: tool_call_id.clone(),
+                                name: name.clone(),
+                                is_error: *is_error,
+                                content: notice.clone(),
+                                images: Vec::new(),
+                            },
+                        };
+                    }
+                    entry.clone()
+                })
+                .collect();
+            (log.last().map_or(0, |entry| entry.seq), entries)
+        });
 
         let keep_target = match trigger {
             CompactionTrigger::Manual => (budget.keep_recent_tokens / 2).max(512),
@@ -752,13 +772,12 @@ impl Service for CompactionRuntime {
                             let guards = Arc::clone(&guards);
                             let ctx_ref = c_inner.clone();
                             Box::pin(async move {
-                                let exec = input.exec.clone();
+                                let access = crate::guards::FileAccess::from_execution(&input.exec);
                                 let res = next.call(input).await;
-                                if let Ok(sessions) = ctx_ref.sessions() {
-                                    guards.handle_post_execute(&exec, res, &sessions)
-                                } else {
-                                    res
+                                if !res.is_error && !res.blocked && let Some(access) = access && let Ok(sessions) = ctx_ref.sessions() {
+                                    guards.record_access(access, &sessions);
                                 }
+                                res
                             }) as BoxFuture<'static, ToolResult>
                         },
                     )?;

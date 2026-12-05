@@ -1,18 +1,19 @@
 //! OpenAI Responses 协议适配器（对应 `NamiDSH/packages/llm-responses`）。
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cordis::{BoxError, BoxFuture, Cleanup, Context, Inject, Plugin};
 use futures::channel::mpsc;
 use mizar_llm::{
     BoxChunkStream, CacheRetention, ContentBlock, ContentBlockKind, FinishReason, GenerateOptions,
-    ImageAttachment, LlmAdapter, LlmContextExt, LlmError, LlmErrorCode, Message, ModelInfo,
-    ProviderInfo, ReasoningEffort, ReplayEnvelope, SessionAffinityMode, SseEvent, StreamChunk,
-    TokenUsage, ToolSchema, clamp_openai_prompt_cache_key, classify_inband_error_value,
-    classify_non_json_sse_frame, detect_session_affinity_mode, push_session_affinity_headers,
-    resolve_cache_retention,
+    ImageAttachment, LlmAdapter, LlmContextExt, LlmError, LlmErrorCode, Message, ModelCatalog,
+    ModelInfo, ModelRouteInfo, ProviderInfo, ReasoningEffort, ReplayEnvelope, SessionAffinityMode,
+    SseEvent, StreamChunk, TokenUsage, ToolSchema, clamp_openai_prompt_cache_key,
+    classify_inband_error_value, classify_non_json_sse_frame, detect_session_affinity_mode,
+    push_session_affinity_headers, resolve_cache_retention,
 };
 use mizar_llm_http::{
     DEFAULT_IDLE_TIMEOUT, SseRequest, SseStreamDecoder, discover_models_http, resolve_credential,
@@ -93,11 +94,11 @@ fn to_wire_inner(message: &Message, replay_target: Option<(&str, &str)>) -> Vec<
             tool_call_id,
             images,
             ..
-        } => vec![json!({
-            "type": "function_call_output",
-            "call_id": tool_call_id,
-            "output": input_content(content, images, true),
-        })],
+        } => {
+            let mut item = json!({ "type": "function_call_output", "call_id": tool_call_id });
+            item["output"] = input_content(content, images, true);
+            vec![item]
+        }
         Message::Assistant { blocks, replay } => {
             let block_call_ids: HashSet<&str> = blocks
                 .iter()
@@ -194,9 +195,11 @@ fn to_wire_inner(message: &Message, replay_target: Option<(&str, &str)>) -> Vec<
             }
             items
         }
-        Message::User { content, images } => vec![json!({
-            "type": "message", "role": "user", "content": input_content(content, images, false),
-        })],
+        Message::User { content, images } => {
+            let mut item = json!({ "type": "message", "role": "user" });
+            item["content"] = input_content(content, images, false);
+            vec![item]
+        }
         Message::System { content } => vec![json!({
             "type": "message",
             "role": "developer",
@@ -213,11 +216,12 @@ fn input_content(text: &str, images: &[ImageAttachment], tool_result: bool) -> V
     if tool_result || !text.is_empty() {
         parts.push(json!({"type": "input_text", "text": text}));
     }
-    parts.extend(
-        images
-            .iter()
-            .map(|img| json!({"type": "input_image", "image_url": img.data_url()})),
-    );
+    parts.extend(images.iter().map(|img| {
+        Value::from_iter([
+            ("type", "input_image".into()),
+            ("image_url", Value::String(img.data_url())),
+        ])
+    }));
     Value::Array(parts)
 }
 
@@ -511,8 +515,8 @@ fn make_json_schema_node_strict(schema: &mut Value) -> bool {
             return false;
         }
         if !required_set.contains(key) && !schema_allows_null(prop) {
-            let inner = prop.clone();
-            *prop = json!({ "anyOf": [inner, { "type": "null" }] });
+            let variants = Value::Array(vec![prop.take(), json!({ "type": "null" })]);
+            *prop = Value::from_iter([("anyOf", variants)]);
         }
     }
 
@@ -533,22 +537,43 @@ fn make_strict_json_schema(schema: &Value) -> Option<Value> {
     Some(cloned)
 }
 
-fn convert_responses_tool(tool: &ToolSchema, supports_strict_mode: bool) -> Value {
-    let (parameters, strict) = if supports_strict_mode {
-        match make_strict_json_schema(&tool.parameters) {
-            Some(strict_schema) => (strict_schema, true),
-            None => (tool.parameters.clone(), false),
+// 同一适配器内也可能动态替换工具；以 schema 内容区分，并缓存不支持 strict 的结果。
+#[derive(Default)]
+struct StrictSchemaCache {
+    entries: HashMap<Arc<[u8]>, Option<Value>>,
+    insertion_order: VecDeque<Arc<[u8]>>,
+}
+
+impl StrictSchemaCache {
+    fn convert(&mut self, schema: &Value) -> Option<Value> {
+        const CAPACITY: usize = 256;
+        // Value 的相等性合并了 -0.0 与 0.0，但 strict 转换应保留原有数字的序列化形式。
+        let bytes = serde_json::to_vec(schema).expect("JSON schema is serializable");
+        if let Some(cached) = self.entries.get(bytes.as_slice()) {
+            return cached.clone();
         }
-    } else {
-        (tool.parameters.clone(), false)
-    };
-    json!({
+        let strict = make_strict_json_schema(schema);
+        if self.entries.len() == CAPACITY
+            && let Some(oldest) = self.insertion_order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        let key: Arc<[u8]> = bytes.into();
+        self.insertion_order.push_back(Arc::clone(&key));
+        self.entries.insert(key, strict.clone());
+        strict
+    }
+}
+
+fn convert_responses_tool(tool: &ToolSchema, strict: Option<Value>) -> Value {
+    let mut wire = json!({
         "type": "function",
         "name": tool.name,
         "description": tool.description,
-        "parameters": parameters,
-        "strict": strict,
-    })
+        "strict": strict.is_some(),
+    });
+    wire["parameters"] = strict.unwrap_or_else(|| tool.parameters.clone());
+    wire
 }
 
 fn effort_str(effort: ReasoningEffort) -> Option<&'static str> {
@@ -566,6 +591,15 @@ pub fn build_request_body(
     config: &ResponsesConfig,
     options: &GenerateOptions,
     model: &str,
+) -> Value {
+    build_request_body_with(config, options, model, make_strict_json_schema)
+}
+
+fn build_request_body_with(
+    config: &ResponsesConfig,
+    options: &GenerateOptions,
+    model: &str,
+    mut strict_schema: impl FnMut(&Value) -> Option<Value>,
 ) -> Value {
     let mut sys_parts = Vec::new();
     if let Some(sys) = &options.system
@@ -587,14 +621,17 @@ pub fn build_request_body(
         "system"
     };
 
+    let mut body = json!({ "model": model, "stream": true });
     let mut input: Vec<Value> = Vec::new();
-    if !instructions.is_empty() && !config.use_top_level_instructions {
-        // 对顶层 instructions 不进前缀缓存的路由，内联放在 input[0] 才能稳定命中 Prompt Cache。
-        input.push(json!({
-            "type": "message",
-            "role": instruction_role,
-            "content": instructions,
-        }));
+    if !instructions.is_empty() {
+        if config.use_top_level_instructions {
+            body["instructions"] = Value::String(instructions);
+        } else {
+            // 对顶层 instructions 不进前缀缓存的路由，内联放在 input[0] 才能稳定命中 Prompt Cache。
+            let mut item = json!({ "type": "message", "role": instruction_role });
+            item["content"] = Value::String(instructions);
+            input.push(item);
+        }
     }
     input.extend(
         options
@@ -606,16 +643,9 @@ pub fn build_request_body(
             }),
     );
 
-    let mut body = json!({
-        "model": model,
-        "stream": true,
-        "input": input,
-    });
+    body["input"] = Value::Array(input);
     if config.supports_store {
         body["store"] = json!(false);
-    }
-    if !instructions.is_empty() && config.use_top_level_instructions {
-        body["instructions"] = Value::String(instructions);
     }
     let retention =
         resolve_cache_retention(options.cache_retention.or(config.default_cache_retention));
@@ -656,7 +686,14 @@ pub fn build_request_body(
         let tools: Vec<Value> = options
             .tools
             .iter()
-            .map(|t| convert_responses_tool(t, config.supports_strict_mode))
+            .map(|tool| {
+                let strict = if config.supports_strict_mode {
+                    strict_schema(&tool.parameters)
+                } else {
+                    None
+                };
+                convert_responses_tool(tool, strict)
+            })
             .collect();
         body["tools"] = Value::Array(tools);
     }
@@ -713,37 +750,44 @@ impl ActiveSlot {
 }
 
 struct RecordedOutputItem {
-    item_id: Option<String>,
     output_index: Option<usize>,
     stream_idx: usize,
     item: Value,
 }
 
-fn upsert_recorded_output_item(
-    list: &mut Vec<RecordedOutputItem>,
-    item_id: Option<&str>,
-    output_index: Option<usize>,
-    stream_idx: usize,
-    item: Value,
-) {
-    let clean_id = item_id.filter(|s| !s.is_empty());
-    if let Some(id) = clean_id
-        && let Some(existing) = list
-            .iter_mut()
-            .find(|entry| entry.item_id.as_deref() == Some(id))
-    {
-        existing.item = item;
-        if existing.output_index.is_none() {
-            existing.output_index = output_index;
+#[derive(Default)]
+struct RecordedOutputItems {
+    items: Vec<RecordedOutputItem>,
+    by_id: HashMap<String, usize>,
+}
+
+impl RecordedOutputItems {
+    fn upsert(
+        &mut self,
+        item_id: Option<&str>,
+        output_index: Option<usize>,
+        stream_idx: usize,
+        item: Value,
+    ) {
+        if let Some(id) = item_id.filter(|s| !s.is_empty()) {
+            match self.by_id.entry(id.to_owned()) {
+                Entry::Occupied(pos) => {
+                    let existing = &mut self.items[*pos.get()];
+                    existing.item = item;
+                    existing.output_index = existing.output_index.or(output_index);
+                    return;
+                }
+                Entry::Vacant(pos) => {
+                    pos.insert(self.items.len());
+                }
+            }
         }
-        return;
+        self.items.push(RecordedOutputItem {
+            output_index,
+            stream_idx,
+            item,
+        });
     }
-    list.push(RecordedOutputItem {
-        item_id: clean_id.map(ToString::to_string),
-        output_index,
-        stream_idx,
-        item,
-    });
 }
 
 fn classify_incomplete_finish(reason: Option<&str>) -> FinishReason {
@@ -802,7 +846,7 @@ pub struct ResponsesSseDecoder {
     active_slots: HashMap<SlotKey, ActiveSlot>,
     item_id_to_slot: HashMap<String, SlotKey>,
     completed_items: HashSet<String>,
-    completed_output_items: Vec<RecordedOutputItem>,
+    completed_output_items: RecordedOutputItems,
     has_tool_calls: bool,
     tool_error: Option<LlmError>,
     saw_terminal_response: bool,
@@ -820,7 +864,7 @@ impl ResponsesSseDecoder {
             active_slots: HashMap::new(),
             item_id_to_slot: HashMap::new(),
             completed_items: HashSet::new(),
-            completed_output_items: Vec::new(),
+            completed_output_items: RecordedOutputItems::default(),
             has_tool_calls: false,
             tool_error: None,
             saw_terminal_response: false,
@@ -1382,8 +1426,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                                 }
                             }
                             if let Some(norm) = normalize_reasoning_item(item) {
-                                upsert_recorded_output_item(
-                                    &mut self.completed_output_items,
+                                self.completed_output_items.upsert(
                                     item_id,
                                     slot_output_index,
                                     stream_idx,
@@ -1449,8 +1492,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                                 {
                                     obj.insert("phase".to_string(), json!(p));
                                 }
-                                upsert_recorded_output_item(
-                                    &mut self.completed_output_items,
+                                self.completed_output_items.upsert(
                                     item_id,
                                     slot_output_index,
                                     stream_idx,
@@ -1546,8 +1588,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                             }
                             let norm =
                                 normalize_function_call_item(id_str, &call_id, &name, &arguments);
-                            upsert_recorded_output_item(
-                                &mut self.completed_output_items,
+                            self.completed_output_items.upsert(
                                 (!id_str.is_empty()).then_some(id_str),
                                 slot_output_index,
                                 stream_idx,
@@ -1570,8 +1611,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                                 && let Some(norm) = normalize_reasoning_item(item)
                             {
                                 let stream_idx = self.alloc_index();
-                                upsert_recorded_output_item(
-                                    &mut self.completed_output_items,
+                                self.completed_output_items.upsert(
                                     item.get("id").and_then(Value::as_str),
                                     Some(idx),
                                     stream_idx,
@@ -1674,8 +1714,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                     }],
                 });
                 if let Some(norm) = normalize_message_item(&raw_msg, &text) {
-                    upsert_recorded_output_item(
-                        &mut self.completed_output_items,
+                    self.completed_output_items.upsert(
                         item_id.as_deref(),
                         output_index,
                         stream_idx,
@@ -1694,16 +1733,16 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                 FinishReason::Stop
             });
 
-        self.completed_output_items.sort_by_key(|entry| {
+        let mut recorded = std::mem::take(&mut self.completed_output_items).items;
+        recorded.sort_by_key(|entry| {
             (
                 entry.output_index.unwrap_or(entry.stream_idx),
                 entry.stream_idx,
             )
         });
         let drop_tool_calls = matches!(reason, FinishReason::MaxTokens);
-        let output_items: Vec<Value> = self
-            .completed_output_items
-            .iter()
+        let output_items: Vec<Value> = recorded
+            .into_iter()
             .filter(
                 |entry| match entry.item.get("type").and_then(Value::as_str) {
                     Some("reasoning") => has_encrypted_reasoning(&entry.item),
@@ -1712,7 +1751,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                     _ => false,
                 },
             )
-            .map(|entry| entry.item.clone())
+            .map(|entry| entry.item)
             .collect();
 
         let mut replay_response = json!({ "id": self.response_id });
@@ -1738,6 +1777,8 @@ impl SseStreamDecoder for ResponsesSseDecoder {
 
 pub struct ResponsesAdapter {
     config: ResponsesConfig,
+    strict_schemas: Mutex<StrictSchemaCache>,
+    models: Arc<ModelCatalog>,
     base_url: String,
     model: String,
     client: reqwest::Client,
@@ -1748,7 +1789,18 @@ impl ResponsesAdapter {
         Self::with_client(config, shared_http_client())
     }
 
-    pub fn with_client(config: ResponsesConfig, client: reqwest::Client) -> Self {
+    pub fn with_client(mut config: ResponsesConfig, client: reqwest::Client) -> Self {
+        let models = Arc::new(ModelCatalog::new(std::mem::take(&mut config.models)));
+        Self::with_model_catalog(config, models, client)
+    }
+
+    /// 路由内的各模型目标共享同一快照，目录以 `models` 为准。
+    pub fn with_model_catalog(
+        mut config: ResponsesConfig,
+        models: Arc<ModelCatalog>,
+        client: reqwest::Client,
+    ) -> Self {
+        config.models = Vec::new();
         let base_url = config
             .base_url
             .clone()
@@ -1756,6 +1808,8 @@ impl ResponsesAdapter {
         let model = config.model.clone().unwrap_or_else(|| "gpt-5".to_string());
         Self {
             config,
+            strict_schemas: Mutex::default(),
+            models,
             base_url,
             model,
             client,
@@ -1803,6 +1857,22 @@ impl LlmAdapter for ResponsesAdapter {
         Some(&self.model)
     }
 
+    fn find_model_info(&self, model: &str) -> Option<ModelInfo> {
+        self.models.get(model).cloned()
+    }
+
+    fn model_supports_images(&self, model: &str) -> Option<bool> {
+        self.models.get(model).map(ModelInfo::supports_images)
+    }
+
+    fn model_route(&self, model: Option<&str>) -> Option<ModelRouteInfo> {
+        Some(self.models.route(
+            PROTOCOL_RESPONSES,
+            model.or_else(|| self.default_model()),
+            self.default_cache_retention(),
+        ))
+    }
+
     fn info(&self) -> Option<ProviderInfo> {
         Some(ProviderInfo {
             id: self.config.provider.clone(),
@@ -1812,7 +1882,7 @@ impl LlmAdapter for ResponsesAdapter {
                 .clone()
                 .unwrap_or_else(|| self.config.provider.clone()),
             protocol: PROTOCOL_RESPONSES.to_string(),
-            models: self.config.models.clone(),
+            models: self.models.as_slice().to_vec(),
         })
     }
 
@@ -1824,8 +1894,8 @@ impl LlmAdapter for ResponsesAdapter {
         &self,
         extra_headers: &[(String, String)],
     ) -> BoxFuture<'static, Result<Vec<ModelInfo>, LlmError>> {
-        if !self.config.models.is_empty() {
-            let models = self.config.models.clone();
+        if !self.models.as_slice().is_empty() {
+            let models = self.models.as_slice().to_vec();
             return Box::pin(async move { Ok(models) });
         }
         let api_key = match self.resolve_api_key() {
@@ -1849,7 +1919,9 @@ impl LlmAdapter for ResponsesAdapter {
         };
 
         let model = options.model.clone().unwrap_or_else(|| self.model.clone());
-        let body = build_request_body(&self.config, &options, &model);
+        let body = build_request_body_with(&self.config, &options, &model, |schema| {
+            self.strict_schemas.lock().unwrap().convert(schema)
+        });
         let url = format!("{}/responses", trim_base_url(&self.base_url));
         let headers = self.build_headers(
             api_key.as_deref(),
