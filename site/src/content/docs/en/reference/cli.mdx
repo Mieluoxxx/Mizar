@@ -126,7 +126,7 @@ Each line is a flushed JSON object carrying `type` and `ts_ms`: `session`, `step
 Each GitHub Release also publishes the zero-runtime-dependency `@mizar/sdk` tarball (`mizar-sdk-<tag>.tgz`, source in `sdk/ts/`), providing a strict `\n`-delimited NDJSON parser, typed methods for all 19 RPCs and 14 events, reverse `tool.invoke` callbacks, `onUnexpectedExit`, and SHA-256 verified binary resolution (`mizar-sdk install` / `ensureMizarBinary`):
 
 ```sh title="Install and provision @mizar/sdk"
-pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.2.7/mizar-sdk-v0.2.7.tgz
+pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.2.8/mizar-sdk-v0.2.8.tgz
 pnpm exec mizar-sdk install   # Download and SHA-256 verify matching mizar binary
 ```
 

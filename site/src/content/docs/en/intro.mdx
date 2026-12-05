@@ -8,7 +8,7 @@ order: 1
 Mizar is a Rust terminal AI coding agent built on the **34-crate Cordis microkernel** (`29` runtime/plugin + `5` pure core crates, `mizar` binary). It pairs a streaming inference loop (`stream → tools → append-only JSONL session persistence`) with strict KV-cache prefix stability, offering an interactive dual-viewport TUI workbench, a deterministic headless `exec` runner, and a long-lived stdio JSON-RPC 2.0 `mizar bridge` mode.
 
 <Callout type="info" title="Architecture Alignment">
-  This handbook matches the **34-crate Cordis architecture (v0.2.7)**: `MinimalCoding` 4-tool default (`read`/`bash`/`edit`/`write`), on-demand QuickJS `codemode`, `<available_skills>` `<location>` skill pointers, a lean static English system prompt, startup-static `AGENTS.md` loading, hot-cache-aware tail pruning & `Compaction B-5` guards, tolerant single-session JSONL + SHA-256 blobs, `--trace-out` structured trajectory export, and the `mizar bridge` (JSON-RPC 2.0 v1.0) host bridge.
+  This handbook matches the **34-crate Cordis architecture (v0.2.8)**: `MinimalCoding` 4-tool default (`read`/`bash`/`edit`/`write`), on-demand QuickJS `codemode`, `<available_skills>` `<location>` skill pointers, a lean static English system prompt, startup-static `AGENTS.md` loading, hot-cache-aware tail pruning & `Compaction B-5` guards, tolerant single-session JSONL + SHA-256 blobs, `--trace-out` structured trajectory export, and the `mizar bridge` (JSON-RPC 2.0 v1.0) host bridge.
 </Callout>
 
 ## Installation
@@ -35,7 +35,7 @@ cargo install --locked --path crates/mizar-tui`,
       lang: 'sh',
       code: `mizar update --check      # Check latest release only
 mizar update              # Upgrade to latest stable release
-mizar update -v 0.2.7 -f  # Force-install a specific tag
+mizar update -v 0.2.8 -f  # Force-install a specific tag
 mizar install-tools       # Install/verify managed rg & fd`,
     },
   ]}

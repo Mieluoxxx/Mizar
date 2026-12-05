@@ -8,7 +8,7 @@ order: 1
 Mizar 是基于自研 **Cordis 微内核（34 个 Cargo Crate：29 个运行时/插件 + 5 个纯核心）** 构建的 Rust 终端 AI 编程 Agent，唯一可执行入口为 `mizar`。系统围绕「流式推理 → 并行/串行工具执行 → 只追加 JSONL 会话持久化 → KV Cache 前缀稳定」主循环设计，同时提供交互式双模 TUI 工作台、确定性无头 `exec` 模式以及长驻 stdio JSON-RPC 2.0 桥接模式 `mizar bridge`。
 
 <Callout type="info" title="架构对齐说明">
-  本手册对应当前 **34-Crate Cordis 微内核架构（v0.2.7）**：默认 `MinimalCoding` 4 核心工具、按需激活 QuickJS `codemode`、`<available_skills>` `<location>` 按需读取技能、精简静态英文系统提示词、启动期静态 `AGENTS.md` 加载、热缓存感知尾部剪枝与 `Compaction B-5` 护栏、宽容单会话 JSONL + SHA-256 Blob 持久化、`--trace-out` 结构化轨迹导出，以及 `mizar bridge`（JSON-RPC 2.0 v1.0）长驻宿主桥接。
+  本手册对应当前 **34-Crate Cordis 微内核架构（v0.2.8）**：默认 `MinimalCoding` 4 核心工具、按需激活 QuickJS `codemode`、`<available_skills>` `<location>` 按需读取技能、精简静态英文系统提示词、启动期静态 `AGENTS.md` 加载、热缓存感知尾部剪枝与 `Compaction B-5` 护栏、宽容单会话 JSONL + SHA-256 Blob 持久化、`--trace-out` 结构化轨迹导出，以及 `mizar bridge`（JSON-RPC 2.0 v1.0）长驻宿主桥接。
 </Callout>
 
 ## 安装
@@ -35,7 +35,7 @@ cargo install --locked --path crates/mizar-tui`,
       lang: 'sh',
       code: `mizar update --check      # 仅检查最新版本
 mizar update              # 升级至最新正式版
-mizar update -v 0.2.7 -f  # 强制切换到指定版本
+mizar update -v 0.2.8 -f  # 强制切换到指定版本
 mizar install-tools       # 预装或校验托管 rg 与 fd`,
     },
   ]}
