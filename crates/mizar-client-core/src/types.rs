@@ -144,6 +144,7 @@ pub enum UiAgentStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UiTurnEndReason {
     Completed,
+    Yielded,
     Truncated,
     MaxSteps,
     Cancelled,

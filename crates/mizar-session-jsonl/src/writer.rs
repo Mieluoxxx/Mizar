@@ -59,6 +59,10 @@ pub enum WriteCmd {
         session_id: Option<String>,
         reply: BarrierReply,
     },
+    ReleaseLock {
+        session_id: String,
+        reply: mpsc::SyncSender<PersistenceResult<()>>,
+    },
     Shutdown(mpsc::SyncSender<PersistenceResult<()>>),
 }
 
@@ -483,7 +487,10 @@ fn append_bytes(
 fn stops_batch_collection(cmd: &WriteCmd) -> bool {
     matches!(
         cmd,
-        WriteCmd::Flush { .. } | WriteCmd::ForkSession { .. } | WriteCmd::Shutdown(_)
+        WriteCmd::Flush { .. }
+            | WriteCmd::ReleaseLock { .. }
+            | WriteCmd::ForkSession { .. }
+            | WriteCmd::Shutdown(_)
     )
 }
 
@@ -619,6 +626,21 @@ pub(crate) fn run_indexed_writer(
                         Err(err) => Err(err),
                     };
                     reply.send(res);
+                }
+                WriteCmd::ReleaseLock { session_id, reply } => {
+                    state.leases.remove(&session_id);
+                    state.materialized.remove(&session_id);
+                    let res = match write_res {
+                        Ok(()) => {
+                            if busy_errors.remove(&session_id) {
+                                Err(PersistenceError::SessionBusy(session_id))
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        Err(err) => Err(err),
+                    };
+                    let _ = reply.send(res);
                 }
                 _ => unreachable!("write commands are handled in groups"),
             }

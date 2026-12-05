@@ -3,7 +3,7 @@
 //! Agent 循环本身也只是一个插件。它不知道模型是哪家、有哪些工具，只认四个服务名：
 //! `llm`、`tools`、`sessions`、`systemPrompt`。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -91,6 +91,7 @@ pub enum AgentStatus {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TurnEndReason {
     Completed,
+    Yielded,
     Truncated,
     MaxSteps,
     Cancelled,
@@ -101,6 +102,7 @@ impl TurnEndReason {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Completed => "completed",
+            Self::Yielded => "yielded",
             Self::Truncated => "truncated",
             Self::MaxSteps => "max_steps",
             Self::Cancelled => "cancelled",
@@ -343,6 +345,15 @@ pub struct RunOptions {
     pub temperature: Option<f32>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub images: Vec<ImageAttachment>,
+    pub metadata: Option<Value>,
+}
+
+/// 活跃回合进行中提交的步间插话输入（由 `AgentLoop::steer` 投递）。
+#[derive(Debug, Clone)]
+pub struct SteerInput {
+    pub input: String,
+    pub images: Vec<ImageAttachment>,
+    pub metadata: Option<Value>,
 }
 
 /// 单轮执行收尾报告（供 CLI / 评测精确判定收敛原因与最后一步结果）。
@@ -428,9 +439,47 @@ impl ToDiagnostic for AgentError {
     }
 }
 
+struct ActiveSessionState {
+    accepting_steer: bool,
+    steers: VecDeque<SteerInput>,
+}
+
 struct SessionLockGuard {
-    active_sessions: Arc<Mutex<HashSet<String>>>,
+    active_sessions: Arc<Mutex<HashMap<String, ActiveSessionState>>>,
     session_id: String,
+}
+
+impl SessionLockGuard {
+    fn drain_steers(&self) -> Vec<SteerInput> {
+        let mut active = self.active_sessions.lock().unwrap();
+        active
+            .get_mut(&self.session_id)
+            .map(|st| st.steers.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    /// 原子检查：若存在已接受的 steer 则取出并继续循环；否则立刻关闭 steer 接收窗口（仍保留会话运行锁直至 flush 完成）。
+    fn try_finish_or_drain(&self) -> Option<Vec<SteerInput>> {
+        let mut active = self.active_sessions.lock().unwrap();
+        if let Some(st) = active.get_mut(&self.session_id) {
+            if !st.steers.is_empty() {
+                return Some(st.steers.drain(..).collect());
+            }
+            st.accepting_steer = false;
+        }
+        None
+    }
+
+    fn stop_accepting_steer(&self) {
+        if let Some(st) = self
+            .active_sessions
+            .lock()
+            .unwrap()
+            .get_mut(&self.session_id)
+        {
+            st.accepting_steer = false;
+        }
+    }
 }
 
 impl Drop for SessionLockGuard {
@@ -802,20 +851,40 @@ fn parse_tool_arguments(tool_name: &str, raw_arguments: &str) -> Result<Value, S
 pub struct AgentLoop {
     ctx: Context,
     config: AgentLoopConfig,
-    active_sessions: Arc<Mutex<HashSet<String>>>,
+    active_sessions: Arc<Mutex<HashMap<String, ActiveSessionState>>>,
     short_cutoffs_by_session: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl AgentLoop {
     fn lock_session(&self, session_id: &str) -> Result<SessionLockGuard, AgentError> {
         let mut active = self.active_sessions.lock().unwrap();
-        if !active.insert(session_id.to_string()) {
+        if active.contains_key(session_id) {
             return Err(AgentError::session_busy(session_id));
         }
+        active.insert(
+            session_id.to_string(),
+            ActiveSessionState {
+                accepting_steer: true,
+                steers: VecDeque::new(),
+            },
+        );
         Ok(SessionLockGuard {
             active_sessions: Arc::clone(&self.active_sessions),
             session_id: session_id.to_string(),
         })
+    }
+
+    /// 向正在执行的会话投递步间插话消息；仅当会话活跃且尚未进入收尾阶段时返回 `true`。
+    pub fn steer(&self, session_id: &str, msg: SteerInput) -> bool {
+        let mut active = self.active_sessions.lock().unwrap();
+        let Some(state) = active.get_mut(session_id) else {
+            return false;
+        };
+        if !state.accepting_steer {
+            return false;
+        }
+        state.steers.push_back(msg);
+        true
     }
 
     /// 跑一次：用户输入 → [调模型 → 有工具调用就执行 → 结果写回会话 → 再调模型] → 最终回答。
@@ -851,10 +920,11 @@ impl AgentLoop {
         cancel: CancellationToken,
         options: RunOptions,
     ) -> Result<TurnRunReport, AgentError> {
-        let _session_lock = self.lock_session(&session.id)?;
+        let session_lock = self.lock_session(&session.id)?;
         let res = self
-            .run_turn_locked(Arc::clone(&session), input, cancel, options)
+            .run_turn_locked(Arc::clone(&session), input, cancel, options, &session_lock)
             .await;
+        session_lock.stop_accepting_steer();
         let flush_res = session.flush_async().await;
         let final_res = match (res, flush_res) {
             (Ok(report), Ok(())) => Ok(report),
@@ -878,6 +948,7 @@ impl AgentLoop {
         input: impl Into<String>,
         cancel: CancellationToken,
         options: RunOptions,
+        session_lock: &SessionLockGuard,
     ) -> Result<TurnRunReport, AgentError> {
         let llm = self.ctx.llm()?;
         let tools = self.ctx.tools()?;
@@ -926,7 +997,11 @@ impl AgentLoop {
         if cancel.is_cancelled() {
             return Err(AgentError::Llm(LlmError::cancelled()));
         }
-        session.append(SessionEvent::user_with_images(input_text, options.images));
+        session.append(SessionEvent::user_with_metadata(
+            input_text,
+            options.images,
+            options.metadata,
+        ));
         self.ctx.emit(
             EVENT_AGENT_TURN_INPUT,
             AgentTurnInputEvent {
@@ -1238,6 +1313,26 @@ impl AgentLoop {
             drop(step_guard);
 
             if calls.is_empty() {
+                if let Some(steers) = session_lock.try_finish_or_drain() {
+                    for steer in steers {
+                        session.append(SessionEvent::user_with_metadata(
+                            steer.input,
+                            steer.images,
+                            steer.metadata,
+                        ));
+                        self.ctx.emit(
+                            EVENT_AGENT_TURN_INPUT,
+                            AgentTurnInputEvent {
+                                session: Arc::clone(&session),
+                                turn,
+                                provider: provider.clone(),
+                                model: model.clone(),
+                                ts_ms: now_millis(),
+                            },
+                        );
+                    }
+                    continue;
+                }
                 let reason = if is_truncated {
                     TurnEndReason::Truncated
                 } else {
@@ -1252,6 +1347,7 @@ impl AgentLoop {
                 });
             }
 
+            let mut yielded = false;
             let batches = partition_tool_batches(&tools, calls);
             for (batch_idx, batch) in batches.iter().enumerate() {
                 if cancel.is_cancelled() {
@@ -1386,6 +1482,9 @@ impl AgentLoop {
                     .collect();
 
                 for (call, (result, duration_ms)) in batch.iter().zip(results) {
+                    if result.yield_turn {
+                        yielded = true;
+                    }
                     let extra_contexts = result.additional_contexts.clone();
                     self.ctx.emit(
                         EVENT_AGENT_TOOL_RESULT,
@@ -1416,6 +1515,36 @@ impl AgentLoop {
                         session.append(SessionEvent::context_notice(note.source, note.text));
                     }
                 }
+            }
+
+            if yielded {
+                session_lock.stop_accepting_steer();
+                turn_guard.set_reason(TurnEndReason::Yielded);
+                return Ok(TurnRunReport {
+                    text,
+                    reason: TurnEndReason::Yielded,
+                    last_step_outcome,
+                    steps: steps_executed,
+                });
+            }
+
+            let steers = session_lock.drain_steers();
+            for steer in steers {
+                session.append(SessionEvent::user_with_metadata(
+                    steer.input,
+                    steer.images,
+                    steer.metadata,
+                ));
+                self.ctx.emit(
+                    EVENT_AGENT_TURN_INPUT,
+                    AgentTurnInputEvent {
+                        session: Arc::clone(&session),
+                        turn,
+                        provider: provider.clone(),
+                        model: model.clone(),
+                        ts_ms: now_millis(),
+                    },
+                );
             }
         }
 
@@ -1457,7 +1586,7 @@ impl Service for AgentLoop {
         Ok(Arc::new(Self {
             ctx: ctx.clone(),
             config,
-            active_sessions: Arc::new(Mutex::new(HashSet::new())),
+            active_sessions: Arc::new(Mutex::new(HashMap::new())),
             short_cutoffs_by_session: Arc::new(Mutex::new(HashMap::new())),
         }))
     }

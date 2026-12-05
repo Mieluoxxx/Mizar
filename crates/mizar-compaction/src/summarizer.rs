@@ -220,7 +220,7 @@ fn compact_preview(raw: &str, max_chars: usize) -> String {
 /// 生成保留边界首条消息的角色与内容特征预览（不依赖模型上下文中并不存在的 `seq #N`）。
 fn describe_boundary_entry(entry: &SessionEntry) -> String {
     match &entry.event {
-        SessionEvent::User { text, images } => {
+        SessionEvent::User { text, images, .. } => {
             let preview = compact_preview(text, BOUNDARY_PREVIEW_MAX_CHARS);
             if !preview.is_empty() {
                 format!("User message (\"{preview}\")")
@@ -435,7 +435,7 @@ fn serialize_transcript_with_budget(cut: &CutPlan, budget: usize) -> String {
 
 fn write_transcript_entry(out: &mut Transcript, entry: &SessionEntry) -> fmt::Result {
     match &entry.event {
-        SessionEvent::User { text, images } => {
+        SessionEvent::User { text, images, .. } => {
             writeln!(out, "[seq #{} | User]", entry.seq)?;
             if !images.is_empty() {
                 writeln!(out, "[图片 {} 张]", images.len())?;

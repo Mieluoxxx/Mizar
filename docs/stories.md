@@ -239,3 +239,17 @@
 | 通过 `mizar bridge` 依次触发：(1) 未知 RPC 方法 / 畸形参数；(2) 模型调用畸形 JSON 参数工具、未激活工具与失败动态工具；(3) 上游 LLM 报错导致 `turn.completed(ok: false)`。 | 所有 RPC 报错的 `error.data` 均包含结构化 `ErrorDiagnostic`（`traceId`、`code`、`message`、`retryable`、`hint?`、`context?`），且同一 `traceId` 同步出现在 stderr `bridge.rpc` 日志中；模型侧工具报错 `content` 以 `[ERROR <code> \| trace=<traceId> \| retryable=<bool>]` 开头（框架可自愈错误按需附带 `Hint`），`agent.tool_result.errorDetail` 与 stderr `tools` 日志携带完全相同的 `traceId`；失败回合的 `turn.completed.errorDetail` 与 stderr `bridge.turn` 日志 `traceId` 一致。 |
 | 运行 `mizar exec --json` 触发输入校验错误或上游模型失败（且环境变量含密钥）。 | stdout JSON 终帧同时输出 `error` 与脱敏后的 `error_detail`（含 `traceId`、`code`、`retryable`），stderr 报错行打印相同的 `[<code> \| trace=<traceId>]` 且不泄露密钥。 |
 | 两个并发 `mizar bridge` 进程指向同一 `--sessions-dir`，进程 A 对会话 `s1` 完成写入并保持活跃，进程 B 尝试向 `s1` 写入，随后关闭进程 A 再重试。 | 进程 A 持有 `<sessions_dir>/.locks/s1.lock` OS 内核独占锁期间，进程 B 写入显式报 `persistence.session_busy`（可重试、不毒化写入线程）；进程 A 退出释放内核锁后，进程 B 恢复正常写入。 |
+
+## S20. 多会话隔离、内核脱敏、差量工具策略、步间插话与桥接扩展（Agent）
+
+独立上下文的 Agent 使用本地构建的 `mizar bridge --tools-mode coding` 与可控本地回放 LLM 端点（以及 `@mizar/sdk`）逐项核验多 Bot 宿主核心原语。
+
+| 操作 | 可观测结果 |
+| --- | --- |
+| 调用 `tools.register` 传入 `{ annotations: { readOnlyHint: true } }`（仅提供部分 camelCase 字段）。 | 注册成功不返回 `-32602`，`tools.list` 中对应注解返回 `readOnlyHint: true` 且其余 Hint 默认 `false`。 |
+| 以 `--tools-mode coding` 启动桥接，创建两会话并通过 `session.configure` 分别绑定独立 `cwd`、`restrictToWorkspace: true`、`extraDirs`、`env` 与 `secretEnv`（含 `>= 4` 字符长密钥与 `< 4` 字符短值）；在会话内执行 `bash` / `read` 并触发 `tool.emit_update` 与错误返回，随后热更新 `session.configure`。 | 两会话内置工具各自在独立 `cwd` 运行；`restrictToWorkspace` 拦截越界路径但放行 `extraDirs`；`bash` 子进程可正常读取 `env` / `secretEnv`，但所有工具输出、`structuredContent`、`details`、`agent.tool_update.preview`、`errorDetail` 与磁盘 JSONL 中长密钥均被替换为 `[secret:<KEY>]`，`< 4` 字符短值不被误伤，且 `session.configure` 响应仅回显 `secretEnvKeys` 不回显明文。 |
+| 对会话调用 `session.set_tool_policy({ disable: ["bash", "write"] })`，随后动态 `tools.register` 注册一个新的默认激活工具再查看当前会话工具声明。 | `bash` / `write` 被禁用，但后续热注册的新工具仍自动对当前会话生效，不被旧白名单误盖。 |
+| 会话运行中调用 `session.unload`，回合结束后再次调用 `session.unload`；随后由另一进程写入同会话或在本进程冷读 `session.history`、再发起新 `turn.run`。 | 活跃期间 `session.unload` 返回 `-32006` 拒绝；空闲时返回 `{ unloaded: true }` 并立即释放 OS 内核 `flock` 写锁；卸载后 `session.history` 通过只读冷读返回完整消息且不重新占用内存/写锁；后续 `turn.run` 从磁盘自动恢复历史与持久化 `cwd`。 |
+| 携带 `metadata` 调用 `turn.run`，并调用 `session.append_notice` 追加合成上下文，再使用 `beforeSeq` / `limit` / `ifVersion` 查询 `session.history`。 | `User.metadata` 落盘并在 `session.history` 原样返回但不发给 LLM；`ContextNotice` 携带 `seq` 与 `source`；分页正确返回 `oldestSeq` 与 `hasMore`，未变更时 `ifVersion` 返回 `{ unchanged: true }`。 |
+| 在会话空闲与活跃两种状态下分别调用 `turn.steer`，并在动态工具的 `tool.invoke` 响应中返回 `yieldTurn: true`。 | 空闲时 `turn.steer` 返回 `{ accepted: false, reason: "idle" }`；活跃时返回 `{ accepted: true }` 且在步边界（含纯文本末步收尾前）原子消费绝不丢失；工具返回 `yieldTurn: true` 后写完本步工具结果即以 `reason: "yielded"` 结束回合，不再发送额外模型请求。 |
+| 调用无会话 `llm.complete`、以及 `session.context_pressure` 与 `compaction.set_config`。 | `llm.complete` 返回 `{ text, usage, provider, model }` 且不创建任何会话；`session.context_pressure` 返回准确 token 估算与窗口指标；`compaction.set_config` 热更新全局阈值并立即反映在后续 `session.context_pressure` 中。 |

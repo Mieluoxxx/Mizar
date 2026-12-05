@@ -856,6 +856,12 @@ fn classify_turn_result(
                 error: None,
                 error_detail: None,
             },
+            TurnEndReason::Yielded => TurnExitOutcome {
+                exit_code: 0,
+                termination_reason: "yielded",
+                error: None,
+                error_detail: None,
+            },
             TurnEndReason::MaxSteps => TurnExitOutcome::failure(
                 "max_steps",
                 format!(

@@ -50,6 +50,7 @@ pub fn to_ui_status(status: AgentStatus) -> UiAgentStatus {
 pub fn to_ui_turn_end_reason(reason: TurnEndReason) -> UiTurnEndReason {
     match reason {
         TurnEndReason::Completed => UiTurnEndReason::Completed,
+        TurnEndReason::Yielded => UiTurnEndReason::Yielded,
         TurnEndReason::Truncated => UiTurnEndReason::Truncated,
         TurnEndReason::MaxSteps => UiTurnEndReason::MaxSteps,
         TurnEndReason::Cancelled => UiTurnEndReason::Cancelled,

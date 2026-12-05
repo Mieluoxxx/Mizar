@@ -576,7 +576,7 @@ where
                                 break;
                             }
                             match &entry.event {
-                                SessionEvent::User { text, images } => {
+                                SessionEvent::User { text, images, .. } => {
                                     collected.push((entry.seq, text.clone(), images.len()))
                                 }
                                 SessionEvent::ContextNotice { source, .. }

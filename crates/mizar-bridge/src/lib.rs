@@ -12,7 +12,7 @@ use crate::bridge_plugin::BridgeState;
 use crate::handlers::dispatch_rpc;
 use crate::rpc::{RpcError, RpcPeer, rpc_params};
 
-pub use runtime::{BridgeCliConfig, StartedRuntime, start_runtime};
+pub use runtime::{BridgeCliConfig, BridgeToolsMode, StartedRuntime, start_runtime};
 
 pub const BRIDGE_PROTOCOL_VERSION: &str = "1.0";
 
@@ -69,6 +69,7 @@ Options:
       --sessions-dir <dir|none> JSONL sessions directory, or none/off/memory to disable
       --isolated                Skip personal ~/.mizar config, MCP, skills, and sessions
       --mock                    Force offline mock LLM route
+      --tools-mode <mode>       Built-in tool suite: none (default), legacy, or coding
       --identity <text>         Override system identity prompt
       --identity-file <path>    Read system identity prompt from file
       --personality <text>      Optional system personality prompt section
@@ -85,6 +86,7 @@ fn parse_bridge_cli_args(args: &[String]) -> Result<BridgeCliAction, String> {
     let mut sessions_dir_raw: Option<String> = None;
     let mut isolated = false;
     let mut mock = false;
+    let mut tools_mode = BridgeToolsMode::None;
     let mut identity: Option<String> = None;
     let mut personality: Option<String> = None;
 
@@ -110,6 +112,10 @@ fn parse_bridge_cli_args(args: &[String]) -> Result<BridgeCliAction, String> {
                     return Err("--mock does not take a value".to_string());
                 }
                 mock = true;
+            }
+            "--tools-mode" => {
+                let raw_mode = take_value(flag, inline, &mut iter)?;
+                tools_mode = BridgeToolsMode::parse(&raw_mode)?;
             }
             "--identity" => {
                 identity = Some(take_value(flag, inline, &mut iter)?);
@@ -154,6 +160,7 @@ fn parse_bridge_cli_args(args: &[String]) -> Result<BridgeCliAction, String> {
         sessions_dir,
         isolated,
         mock,
+        tools_mode,
         identity,
         personality,
     }))
@@ -230,6 +237,7 @@ pub async fn run_bridge_cli(args: &[String]) -> Result<(), String> {
             workspace: started.state.workspace.to_string_lossy(),
             isolated: started.state.isolated,
             mock_mode: started.state.mock_mode,
+            tools_mode: started.state.tools_mode.as_str(),
             active_provider: &started.active_provider,
             active_model: &started.active_model,
         },

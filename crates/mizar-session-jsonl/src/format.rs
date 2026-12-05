@@ -7,9 +7,9 @@ use std::path::{Component, Path, PathBuf};
 
 use chrono::DateTime;
 use mizar_session::{
-    LoadedSession, PersistenceError, PersistenceResult, SESSION_FORMAT_VERSION, SessionEntry,
-    SessionEvent, SessionHeader, SessionHeaderPatch, SessionListQuery, SessionSelection,
-    TitlePatch, TitleSource, TitleSourcePatch,
+    CwdPatch, LoadedSession, PersistenceError, PersistenceResult, SESSION_FORMAT_VERSION,
+    SessionEntry, SessionEvent, SessionHeader, SessionHeaderPatch, SessionListQuery,
+    SessionSelection, TitlePatch, TitleSource, TitleSourcePatch,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -269,6 +269,8 @@ struct EntryLineOut<'a> {
 struct HeaderPatchLineOut<'a> {
     record: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    cwd: Option<Option<&'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<Option<&'a str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     title_source: Option<Option<TitleSource>>,
@@ -281,6 +283,8 @@ struct HeaderPatchLineOut<'a> {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct HeaderPatchLineIn {
+    #[serde(deserialize_with = "deserialize_double_option")]
+    cwd: Option<Option<String>>,
     #[serde(deserialize_with = "deserialize_double_option")]
     title: Option<Option<String>>,
     #[serde(deserialize_with = "deserialize_tolerant_title_source_patch")]
@@ -364,6 +368,11 @@ pub(crate) fn push_patch(buf: &mut Vec<u8>, patch: &SessionHeaderPatch) -> Persi
 }
 
 fn header_patch_line(patch: &SessionHeaderPatch) -> Option<HeaderPatchLineOut<'_>> {
+    let cwd = match &patch.cwd {
+        CwdPatch::Keep => None,
+        CwdPatch::Set(v) => Some(Some(v.as_str())),
+        CwdPatch::Clear => Some(None),
+    };
     let title = match &patch.title {
         TitlePatch::Keep => None,
         TitlePatch::Set(v) => Some(Some(v.as_str())),
@@ -374,7 +383,8 @@ fn header_patch_line(patch: &SessionHeaderPatch) -> Option<HeaderPatchLineOut<'_
         TitleSourcePatch::Set(s) => Some(Some(s)),
         TitleSourcePatch::Clear => Some(None),
     };
-    if title.is_none()
+    if cwd.is_none()
+        && title.is_none()
         && title_source.is_none()
         && patch.updated_at_ms.is_none()
         && patch.compacted_up_to_seq.is_none()
@@ -383,6 +393,7 @@ fn header_patch_line(patch: &SessionHeaderPatch) -> Option<HeaderPatchLineOut<'_
     }
     Some(HeaderPatchLineOut {
         record: "header-patch",
+        cwd,
         title,
         title_source,
         updated_at_ms: patch.updated_at_ms,
@@ -391,6 +402,11 @@ fn header_patch_line(patch: &SessionHeaderPatch) -> Option<HeaderPatchLineOut<'_
 }
 
 pub fn apply_header_patch(header: &mut SessionHeader, patch: &SessionHeaderPatch) {
+    match &patch.cwd {
+        CwdPatch::Keep => {}
+        CwdPatch::Set(v) => header.cwd = Some(v.clone()),
+        CwdPatch::Clear => header.cwd = None,
+    }
     match &patch.title {
         TitlePatch::Keep => {}
         TitlePatch::Set(v) => header.title = Some(v.clone()),
@@ -671,6 +687,9 @@ pub(crate) fn scan_session_file(
     };
 
     for patch in patches {
+        if let Some(cwd) = patch.cwd {
+            header.cwd = cwd;
+        }
         if let Some(title) = patch.title {
             header.title = title;
         }

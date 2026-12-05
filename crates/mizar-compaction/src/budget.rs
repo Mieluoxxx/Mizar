@@ -112,7 +112,8 @@ pub fn estimate_message_tokens(msg: &Message) -> u64 {
 pub fn estimate_entry_tokens(entry: &SessionEntry) -> u64 {
     let base = 8u64;
     match &entry.event {
-        SessionEvent::User { text, images } | SessionEvent::ContextNotice { text, images, .. } => {
+        SessionEvent::User { text, images, .. }
+        | SessionEvent::ContextNotice { text, images, .. } => {
             let img_tokens: u64 = images.iter().map(estimate_image_tokens).sum();
             base + estimate_text_tokens(text) + img_tokens
         }

@@ -59,6 +59,7 @@ pub struct BridgeState {
     pub workspace: PathBuf,
     pub isolated: bool,
     pub mock_mode: bool,
+    pub tools_mode: crate::runtime::BridgeToolsMode,
     pub active_provider: String,
     pub active_model: Option<String>,
     pub mcp_fiber: AsyncMutex<Option<Fiber>>,
@@ -81,6 +82,7 @@ impl BridgeState {
         workspace: PathBuf,
         isolated: bool,
         mock_mode: bool,
+        tools_mode: crate::runtime::BridgeToolsMode,
         active_provider: String,
         active_model: Option<String>,
         mcp_fiber: Option<Fiber>,
@@ -93,6 +95,7 @@ impl BridgeState {
             workspace,
             isolated,
             mock_mode,
+            tools_mode,
             active_provider,
             active_model,
             mcp_fiber: AsyncMutex::new(mcp_fiber),
@@ -137,6 +140,10 @@ impl BridgeState {
             },
         );
         Some(token)
+    }
+
+    pub(crate) fn clear_history_version(&self, session_id: &str) {
+        self.history_versions.lock().unwrap().remove(session_id);
     }
 }
 
@@ -193,6 +200,8 @@ struct ToolInvokeResponse {
     structured_content: Option<Value>,
     #[serde(default)]
     details: Option<Value>,
+    #[serde(default)]
+    yield_turn: bool,
 }
 
 struct ActiveToolCallGuard {
@@ -281,6 +290,9 @@ pub fn build_dynamic_tool_definition(
                         }
                         if let Some(details) = parsed.details {
                             out = out.with_details(details);
+                        }
+                        if parsed.yield_turn {
+                            out = out.with_yield_turn(true);
                         }
                         Ok(out)
                     }

@@ -17,10 +17,40 @@ use mizar_mcp::{McpManager, McpPluginConfig};
 use mizar_session::{SERVICE_SESSION_PERSISTENCE, SessionPersistenceHandle};
 use mizar_skills::{SkillRegistry, SkillRegistryConfig, SkillsConfig, SkillsPlugin};
 use mizar_tool_search::{ToolSearchConfig, ToolSearchPlugin};
+use mizar_tools_coding::{CodingToolsConfig, CodingToolsPlugin, CodingToolsPreset};
 use tokio::sync::Notify;
 
 use crate::bridge_plugin::{BridgePlugin, BridgeState};
 use crate::rpc::RpcPeer;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BridgeToolsMode {
+    #[default]
+    None,
+    Legacy,
+    Coding,
+}
+
+impl BridgeToolsMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "legacy" => Ok(Self::Legacy),
+            "coding" => Ok(Self::Coding),
+            other => Err(format!(
+                "invalid --tools-mode \"{other}\": expected none, legacy, or coding"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Legacy => "legacy",
+            Self::Coding => "coding",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct BridgeCliConfig {
@@ -28,6 +58,7 @@ pub struct BridgeCliConfig {
     pub sessions_dir: Option<PathBuf>,
     pub isolated: bool,
     pub mock: bool,
+    pub tools_mode: BridgeToolsMode,
     pub identity: Option<String>,
     pub personality: Option<String>,
 }
@@ -106,7 +137,10 @@ pub async fn start_runtime(
     };
 
     let mut spine_cfg = AgentSpineConfig::new(&workspace);
-    spine_cfg.tools_mode = AgentToolsMode::None;
+    spine_cfg.tools_mode = match cfg.tools_mode {
+        BridgeToolsMode::None | BridgeToolsMode::Coding => AgentToolsMode::None,
+        BridgeToolsMode::Legacy => AgentToolsMode::Legacy,
+    };
     spine_cfg.identity = cfg.identity;
     spine_cfg.personality = cfg.personality;
     spine_cfg.sessions_dir = cfg.sessions_dir.clone();
@@ -119,6 +153,15 @@ pub async fn start_runtime(
 
     app.try_plugin(AgentSpinePlugin, spine_cfg)
         .map_err(|e| format!("failed to mount AgentSpinePlugin: {e}"))?;
+
+    if cfg.tools_mode == BridgeToolsMode::Coding {
+        // 桥接进程自身已独立挂载 ToolSearch / Codemode / Skills / bridge-scope MCP，
+        // 这里仅补挂内置编码工具插件，避免与热重载 MCP 或服务名冲突。
+        let mut coding_cfg = CodingToolsConfig::new(&workspace);
+        coding_cfg.preset = CodingToolsPreset::All;
+        app.try_plugin(CodingToolsPlugin, coding_cfg)
+            .map_err(|e| format!("failed to mount CodingToolsPlugin: {e}"))?;
+    }
 
     app.try_plugin(LlmRouter::plugin(), router_cfg)
         .map_err(|e| format!("failed to mount LlmRouter: {e}"))?;
@@ -162,6 +205,7 @@ pub async fn start_runtime(
         workspace,
         cfg.isolated,
         mock_mode,
+        cfg.tools_mode,
         active_provider.clone(),
         active_model.clone(),
         Some(mcp_fiber),

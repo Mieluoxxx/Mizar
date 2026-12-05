@@ -101,6 +101,15 @@ pub fn resolve_to_cwd(
     raw: &str,
     restrict_to_workspace: bool,
 ) -> Result<PathBuf, String> {
+    resolve_to_cwd_with_extra(cwd, raw, restrict_to_workspace, &[])
+}
+
+pub fn resolve_to_cwd_with_extra(
+    cwd: &Path,
+    raw: &str,
+    restrict_to_workspace: bool,
+    extra_dirs: &[PathBuf],
+) -> Result<PathBuf, String> {
     let abs_cwd = if cwd.is_absolute() {
         cwd.to_path_buf()
     } else {
@@ -118,17 +127,9 @@ pub fn resolve_to_cwd(
     let norm_target = normalize_lexical(&candidate);
 
     if restrict_to_workspace {
-        if !norm_target.starts_with(&norm_root) {
+        let allowed_roots = collect_allowed_roots(&norm_root, extra_dirs);
+        if !is_within_any_root(&allowed_roots, &norm_target) {
             return Err(format!("不允许访问工作区以外的路径：{raw}"));
-        }
-        if let Ok(canon_root) = std::fs::canonicalize(&norm_root) {
-            let resolved = resolve_canonical_target(&norm_target)
-                .map_err(|()| format!("不允许访问工作区以外的路径：{raw}"))?;
-            if let Some(canon_target) = resolved
-                && !canon_target.starts_with(&canon_root)
-            {
-                return Err(format!("不允许访问工作区以外的路径：{raw}"));
-            }
         }
     }
 
@@ -140,7 +141,16 @@ pub async fn resolve_read_path(
     raw: &str,
     restrict_to_workspace: bool,
 ) -> Result<PathBuf, String> {
-    let primary = resolve_to_cwd(cwd, raw, restrict_to_workspace)?;
+    resolve_read_path_with_extra(cwd, raw, restrict_to_workspace, &[]).await
+}
+
+pub async fn resolve_read_path_with_extra(
+    cwd: &Path,
+    raw: &str,
+    restrict_to_workspace: bool,
+    extra_dirs: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let primary = resolve_to_cwd_with_extra(cwd, raw, restrict_to_workspace, extra_dirs)?;
     if tokio::fs::try_exists(&primary).await.unwrap_or(false) {
         return Ok(primary);
     }
@@ -151,8 +161,16 @@ pub async fn resolve_read_path(
         .replace(" PM.", "\u{202F}PM.");
     if am_pm != s {
         let alt = PathBuf::from(&am_pm);
+        let abs_cwd = if cwd.is_absolute() {
+            normalize_lexical(cwd)
+        } else {
+            std::env::current_dir()
+                .map(|c| normalize_lexical(&c.join(cwd)))
+                .unwrap_or_else(|_| normalize_lexical(cwd))
+        };
+        let allowed_roots = collect_allowed_roots(&abs_cwd, extra_dirs);
         if tokio::fs::try_exists(&alt).await.unwrap_or(false)
-            && (!restrict_to_workspace || is_within_root(cwd, &alt))
+            && (!restrict_to_workspace || is_within_any_root(&allowed_roots, &alt))
         {
             return Ok(alt);
         }
@@ -161,25 +179,36 @@ pub async fn resolve_read_path(
     Ok(primary)
 }
 
-fn is_within_root(root: &Path, target: &Path) -> bool {
-    let abs_root = if root.is_absolute() {
-        normalize_lexical(root)
-    } else {
-        std::env::current_dir()
-            .map(|c| normalize_lexical(&c.join(root)))
-            .unwrap_or_else(|_| normalize_lexical(root))
-    };
+fn collect_allowed_roots(norm_root: &Path, extra_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots = Vec::with_capacity(1 + extra_dirs.len());
+    roots.push(norm_root.to_path_buf());
+    for extra in extra_dirs {
+        let expanded = expand_user_path(&extra.to_string_lossy());
+        let resolved = if expanded.is_absolute() {
+            expanded
+        } else {
+            norm_root.join(expanded)
+        };
+        roots.push(normalize_lexical(&resolved));
+    }
+    roots
+}
+
+fn is_within_any_root(roots: &[PathBuf], target: &Path) -> bool {
     let norm_target = normalize_lexical(target);
-    if !norm_target.starts_with(&abs_root) {
-        return false;
-    }
-    if let Ok(canon_root) = std::fs::canonicalize(&abs_root) {
-        match resolve_canonical_target(&norm_target) {
-            Ok(Some(canon_target)) => canon_target.starts_with(&canon_root),
-            Ok(None) => true,
-            Err(()) => false,
+    for root in roots {
+        if !norm_target.starts_with(root) {
+            continue;
         }
-    } else {
-        true
+        if let Ok(canon_root) = std::fs::canonicalize(root) {
+            match resolve_canonical_target(&norm_target) {
+                Ok(Some(canon_target)) if canon_target.starts_with(&canon_root) => return true,
+                Ok(None) => return true,
+                _ => continue,
+            }
+        } else {
+            return true;
+        }
     }
+    false
 }

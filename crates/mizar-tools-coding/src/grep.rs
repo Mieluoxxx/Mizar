@@ -14,7 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 
 use crate::managed_bins::{EnsureBinFn, resolve_managed_bin};
-use crate::path_utils::resolve_to_cwd;
+use crate::path_utils::resolve_to_cwd_with_extra;
 
 const DEFAULT_LIMIT: usize = 100;
 
@@ -163,8 +163,11 @@ pub fn create_grep_tool(
                     return Err("Operation aborted".into());
                 }
 
-                let search_path = resolve_to_cwd(&cwd, raw_path, restrict_to_workspace)
-                    .map_err(|e| -> cordis::BoxError { e.into() })?;
+                let (eff_cwd, eff_restrict, extra_dirs) =
+                    call_ctx.resolve_workspace(&cwd, restrict_to_workspace);
+                let search_path =
+                    resolve_to_cwd_with_extra(&eff_cwd, raw_path, eff_restrict, &extra_dirs)
+                        .map_err(|e| -> cordis::BoxError { e.into() })?;
                 let meta = tokio::fs::metadata(&search_path)
                     .await
                     .map_err(|_| format!("Path not found: {}", search_path.display()))?;

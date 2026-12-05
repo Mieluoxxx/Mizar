@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
-use crate::path_utils::resolve_to_cwd;
+use crate::path_utils::resolve_to_cwd_with_extra;
 
 const DEFAULT_LIMIT: usize = 1000;
 
@@ -230,8 +230,11 @@ pub fn create_find_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
                     return Err("Operation aborted".into());
                 }
 
-                let search_path = resolve_to_cwd(&cwd, raw_path, restrict_to_workspace)
-                    .map_err(|e| -> cordis::BoxError { e.into() })?;
+                let (eff_cwd, eff_restrict, extra_dirs) =
+                    call_ctx.resolve_workspace(&cwd, restrict_to_workspace);
+                let search_path =
+                    resolve_to_cwd_with_extra(&eff_cwd, raw_path, eff_restrict, &extra_dirs)
+                        .map_err(|e| -> cordis::BoxError { e.into() })?;
                 if !tokio::fs::try_exists(&search_path).await.unwrap_or(false) {
                     return Err(format!("Path not found: {}", search_path.display()).into());
                 }

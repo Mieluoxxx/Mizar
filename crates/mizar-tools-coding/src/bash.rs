@@ -328,7 +328,16 @@ pub async fn execute_bash_process<F>(
 where
     F: FnMut(&str) + Send + 'static,
 {
-    run_bash(command, cwd, timeout_secs, cancel, Some(on_preview)).await
+    run_bash(
+        command,
+        cwd,
+        timeout_secs,
+        cancel,
+        Some(on_preview),
+        &[],
+        &[],
+    )
+    .await
 }
 
 async fn run_bash<F: FnMut(&str) + Send>(
@@ -337,6 +346,8 @@ async fn run_bash<F: FnMut(&str) + Send>(
     timeout_secs: Option<f64>,
     cancel: CancellationToken,
     mut on_preview: Option<F>,
+    extra_env: &[(String, String)],
+    redaction_pairs: &[(String, String)],
 ) -> Result<LocalBashResult, String> {
     if let Some(secs) = timeout_secs
         && (!secs.is_finite() || secs <= 0.0)
@@ -373,6 +384,10 @@ async fn run_bash<F: FnMut(&str) + Send>(
     {
         let merged_path = append_path_if_missing(std::env::var_os("PATH").as_deref(), &mizar_bin);
         cmd.env("PATH", merged_path);
+    }
+
+    if !extra_env.is_empty() {
+        cmd.envs(extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     }
 
     #[cfg(unix)]
@@ -522,6 +537,15 @@ async fn run_bash<F: FnMut(&str) + Send>(
     ) = if let Some((path, mut file)) = collector.spill.take() {
         file.flush().await.map_err(|e| e.to_string())?;
         drop(file);
+        if !redaction_pairs.is_empty()
+            && let Ok(full_raw) = tokio::fs::read(&path).await
+        {
+            let sanitized = mizar_tools::redact_secrets_in_str(
+                &String::from_utf8_lossy(&full_raw),
+                redaction_pairs,
+            );
+            let _ = tokio::fs::write(&path, sanitized.as_bytes()).await;
+        }
         let mut bytes = Vec::new();
         tokio::fs::File::open(&path)
             .await
@@ -559,7 +583,14 @@ async fn run_bash<F: FnMut(&str) + Send>(
             BASH_MAX_LINE_BYTES,
         );
         let full_path = if truncation.truncated {
-            let path = write_temp_bytes("mizar-bash-", &collector.in_mem)
+            let bytes_to_save: std::borrow::Cow<'_, [u8]> = if redaction_pairs.is_empty() {
+                std::borrow::Cow::Borrowed(&collector.in_mem)
+            } else {
+                std::borrow::Cow::Owned(
+                    mizar_tools::redact_secrets_in_str(&full_text, redaction_pairs).into_bytes(),
+                )
+            };
+            let path = write_temp_bytes("mizar-bash-", &bytes_to_save)
                 .await
                 .map_err(|e| format!("Failed to save full bash output: {e}"))?;
             Some(path.to_string_lossy().into_owned())
@@ -672,13 +703,18 @@ pub fn create_bash_tool(cwd: PathBuf) -> ToolDefinition {
                 if call_ctx.cancel.is_cancelled() {
                     return Err("Command aborted".into());
                 }
+                let (eff_cwd, _, _) = call_ctx.resolve_workspace(&cwd, false);
+                let extra_env = call_ctx.extra_env();
+                let redaction_pairs = call_ctx.redaction_pairs();
                 let preview = call_ctx.on_update.map(|cb| move |text: &str| cb(mizar_tools::ToolUpdate { preview: text.to_owned(), details: None }));
                 let res = run_bash(
                     &command,
-                    &cwd,
+                    &eff_cwd,
                     Some(effective_timeout),
                     call_ctx.cancel.clone(),
                     preview,
+                    &extra_env,
+                    &redaction_pairs,
                 )
                 .await?;
 

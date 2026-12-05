@@ -17,10 +17,11 @@ use mizar_llm::{ContentBlock, Message, ReasoningEffort};
 use uuid::Uuid;
 
 pub use model::{
-    CompactionDigest, EntryVisibility, LoadedSession, PinnedInput, PrunedToolResult,
-    SESSION_FORMAT_VERSION, SessionCreateOptions, SessionEntry, SessionEvent, SessionHeader,
-    SessionHeaderPatch, SessionListQuery, SessionSelection, SessionTraceEvent, TitlePatch,
-    TitleSource, TitleSourcePatch, TraceSeverity, derive_session_title,
+    CompactionDigest, CwdPatch, EntryVisibility, HistoryMessage, HistoryPage, LoadedSession,
+    PinnedInput, PrunedToolResult, SESSION_FORMAT_VERSION, SessionCreateOptions, SessionEntry,
+    SessionEvent, SessionHeader, SessionHeaderPatch, SessionListQuery, SessionSelection,
+    SessionTraceEvent, TitlePatch, TitleSource, TitleSourcePatch, TraceSeverity,
+    derive_session_title,
 };
 pub use persistence::{
     PersistenceError, PersistenceResult, SERVICE_SESSION_PERSISTENCE, SessionPersistence,
@@ -398,6 +399,11 @@ impl Session {
 
     /// 追加一条事件（`Surface` 或 `LogOnly`），同步写入可选持久化队列，并广播 `session/event`。
     pub fn append(self: &Arc<Self>, event: SessionEvent) {
+        let _ = self.append_returning_seq(event);
+    }
+
+    /// 追加一条事件并返回新分配的单调递增 `seq`。
+    pub fn append_returning_seq(self: &Arc<Self>, event: SessionEvent) -> u64 {
         let persistence = self.ctx.session_persistence();
         let (entry, emitted_title) = {
             let mut inner = self.inner.lock().unwrap();
@@ -428,7 +434,7 @@ impl Session {
                             title: TitlePatch::Set(title.clone()),
                             title_source: TitleSourcePatch::Set(TitleSource::Auto),
                             updated_at_ms: Some(ts),
-                            compacted_up_to_seq: None,
+                            ..SessionHeaderPatch::default()
                         });
                         emitted_title = Some((Some(title), Some(TitleSource::Auto)));
                     }
@@ -442,7 +448,7 @@ impl Session {
                             title: TitlePatch::Set(title.clone()),
                             title_source: TitleSourcePatch::Set(TitleSource::Auto),
                             updated_at_ms: Some(ts),
-                            compacted_up_to_seq: None,
+                            ..SessionHeaderPatch::default()
                         });
                         emitted_title = Some((Some(title), Some(TitleSource::Auto)));
                     }
@@ -455,10 +461,9 @@ impl Session {
                             .map_or(*first_kept_seq, |prev| prev.max(*first_kept_seq)),
                     );
                     title_patch = Some(SessionHeaderPatch {
-                        title: TitlePatch::Keep,
-                        title_source: TitleSourcePatch::Keep,
                         updated_at_ms: Some(ts),
                         compacted_up_to_seq: inner.header.compacted_up_to_seq,
+                        ..SessionHeaderPatch::default()
                     });
                 }
                 _ => {}
@@ -484,6 +489,7 @@ impl Session {
             (entry, emitted_title)
         };
 
+        let seq = entry.seq;
         self.ctx.emit(
             EVENT_SESSION_EVENT,
             SessionEventPayload {
@@ -501,6 +507,38 @@ impl Session {
                 },
             );
         }
+        seq
+    }
+
+    /// 更新并持久化会话工作目录（供按会话隔离工作区的宿主热更新）。
+    pub fn set_cwd(self: &Arc<Self>, cwd: Option<String>) -> bool {
+        let persistence = self.ctx.session_persistence();
+        let ts = now_millis();
+        let mut inner = self.inner.lock().unwrap();
+        if inner.header.cwd == cwd {
+            return false;
+        }
+        inner.header.cwd = cwd.clone();
+        inner.header.updated_at_ms = inner.header.updated_at_ms.max(ts);
+        if let Some(ref backend) = persistence {
+            let cwd_patch = match cwd {
+                Some(path) => CwdPatch::Set(path),
+                None => CwdPatch::Clear,
+            };
+            if let Err(err) = backend.update_header(
+                &self.id,
+                SessionHeaderPatch {
+                    cwd: cwd_patch,
+                    updated_at_ms: Some(ts),
+                    ..SessionHeaderPatch::default()
+                },
+            ) {
+                self.ctx
+                    .logger_named("session")
+                    .warn(format!("持久化更新 cwd 失败 (session={}): {err}", self.id));
+            }
+        }
+        true
     }
 
     /// 设置会话标题（标记为人工设置 `TitleSource::Manual`）。
@@ -539,7 +577,7 @@ impl Session {
                             title: TitlePatch::Set(cleaned.clone()),
                             title_source: TitleSourcePatch::Set(source),
                             updated_at_ms: Some(ts),
-                            compacted_up_to_seq: None,
+                            ..SessionHeaderPatch::default()
                         },
                     )
                 {
@@ -606,7 +644,7 @@ impl Session {
                             title: TitlePatch::Set(cleaned.clone()),
                             title_source: TitleSourcePatch::Set(TitleSource::Auto),
                             updated_at_ms: Some(ts),
-                            compacted_up_to_seq: None,
+                            ..SessionHeaderPatch::default()
                         },
                     )
                 {
@@ -653,7 +691,7 @@ impl Session {
                             title: TitlePatch::Clear,
                             title_source: TitleSourcePatch::Clear,
                             updated_at_ms: Some(ts),
-                            compacted_up_to_seq: None,
+                            ..SessionHeaderPatch::default()
                         },
                     )
                 {
@@ -942,6 +980,168 @@ impl Session {
             project_messages(prefix, &collect_visible_indices(prefix), &replacements)
         })
     }
+    pub fn derive_history_page(
+        &self,
+        before_seq: Option<u64>,
+        limit: Option<usize>,
+    ) -> HistoryPage {
+        self.with_visible_and_pruned(|log, indices, pruned| {
+            project_history_page_from_indices(log, indices, pruned, before_seq, limit)
+        })
+    }
+}
+
+/// 从完整事件切片投影带 `seq`/`ts`/`source`/`metadata` 的历史消息页（可冷读直接调用）。
+pub fn project_history_page(
+    log: &[SessionEntry],
+    before_seq: Option<u64>,
+    limit: Option<usize>,
+) -> HistoryPage {
+    let indices = collect_visible_indices(log);
+    let mut pruned_map = HashMap::new();
+    for entry in log {
+        if let SessionEvent::ToolResultPrune { pruned } = &entry.event {
+            pruned_map.extend(
+                pruned
+                    .iter()
+                    .map(|item| (item.target_seq, item.replacement.clone())),
+            );
+        }
+    }
+    project_history_page_from_indices(log, &indices, &pruned_map, before_seq, limit)
+}
+
+fn project_history_page_from_indices(
+    log: &[SessionEntry],
+    indices: &[usize],
+    pruned_map: &HashMap<u64, String>,
+    before_seq: Option<u64>,
+    limit: Option<usize>,
+) -> HistoryPage {
+    let mut all = Vec::with_capacity(indices.len());
+    for &idx in indices {
+        let entry = &log[idx];
+        if before_seq.is_some_and(|before| entry.seq >= before) {
+            continue;
+        }
+        let Some((message, source, metadata)) = project_entry_for_history(entry, pruned_map) else {
+            continue;
+        };
+        all.push(HistoryMessage {
+            seq: entry.seq,
+            ts: entry.ts,
+            message,
+            source,
+            metadata,
+        });
+    }
+    let has_more = match limit {
+        Some(lim) if all.len() > lim => {
+            all = all.split_off(all.len() - lim);
+            true
+        }
+        _ => false,
+    };
+    let oldest_seq = all.first().map(|m| m.seq);
+    HistoryPage {
+        messages: all,
+        oldest_seq,
+        has_more,
+    }
+}
+
+fn project_entry_for_history(
+    entry: &SessionEntry,
+    pruned_map: &HashMap<u64, String>,
+) -> Option<(Message, Option<String>, Option<serde_json::Value>)> {
+    match &entry.event {
+        SessionEvent::User {
+            text,
+            images,
+            metadata,
+        } => Some((
+            Message::User {
+                content: text.clone(),
+                images: images.clone(),
+            },
+            None,
+            metadata.clone(),
+        )),
+        SessionEvent::ContextNotice {
+            source,
+            text,
+            images,
+        } => Some((
+            Message::User {
+                content: text.clone(),
+                images: images.clone(),
+            },
+            Some(source.clone()),
+            None,
+        )),
+        SessionEvent::Assistant { blocks, replay, .. } => Some((
+            Message::Assistant {
+                blocks: blocks.clone(),
+                replay: replay.clone(),
+            },
+            None,
+            None,
+        )),
+        SessionEvent::ToolResult {
+            tool_call_id,
+            content,
+            is_error,
+            images,
+            ..
+        } => Some((
+            match pruned_map.get(&entry.seq) {
+                Some(notice) => Message::tool(tool_call_id, notice, *is_error),
+                None => Message::tool_with_images(tool_call_id, content, *is_error, images.clone()),
+            },
+            None,
+            None,
+        )),
+        SessionEvent::Compaction {
+            summary, digest, ..
+        } => Some((
+            Message::user(render_compaction_message(summary, digest)),
+            None,
+            None,
+        )),
+        SessionEvent::BashExecution {
+            command,
+            output,
+            exit_code,
+            cancelled,
+            exclude_from_context,
+        } => {
+            if *exclude_from_context {
+                return None;
+            }
+            let mut content = format!("Ran `{command}`\n");
+            if !output.is_empty() {
+                content.push_str("```\n");
+                content.push_str(output);
+                if !output.ends_with('\n') {
+                    content.push('\n');
+                }
+                content.push_str("```");
+            } else {
+                content.push_str("(no output)");
+            }
+            if *cancelled {
+                content.push_str("\n\n(command cancelled)");
+            } else if let Some(code) = exit_code
+                && *code != 0
+            {
+                content.push_str(&format!("\n\nCommand exited with code {code}"));
+            }
+            Some((Message::user(content), None, None))
+        }
+        SessionEvent::ToolResultPrune { .. }
+        | SessionEvent::Selection { .. }
+        | SessionEvent::Trace { .. } => None,
+    }
 }
 
 fn project_messages(
@@ -953,7 +1153,7 @@ fn project_messages(
     for &idx in indices {
         let entry = &log[idx];
         match &entry.event {
-            SessionEvent::User { text, images } => messages.push(Message::User {
+            SessionEvent::User { text, images, .. } => messages.push(Message::User {
                 content: text.clone(),
                 images: images.clone(),
             }),
@@ -1085,6 +1285,25 @@ impl SessionStore {
 
     pub fn contains_in_memory(&self, id: &str) -> bool {
         self.sessions.lock().unwrap().contains_key(id)
+    }
+
+    /// 仅查找已驻留内存的会话，不触发磁盘加载或写锁获取。
+    pub fn get_loaded(&self, id: &str) -> Option<Arc<Session>> {
+        self.sessions.lock().unwrap().get(id).cloned()
+    }
+
+    /// 刷盘并卸载内存中的会话实例，同时释放持久化后端持有的跨进程写锁。
+    /// 调用方须先确认该会话无活跃回合。
+    pub fn unload(&self, id: &str) -> PersistenceResult<bool> {
+        let Some(session) = self.sessions.lock().unwrap().get(id).cloned() else {
+            return Ok(false);
+        };
+        session.flush()?;
+        self.sessions.lock().unwrap().remove(id);
+        if let Some(backend) = self.ctx.session_persistence() {
+            backend.release_session_lock(id)?;
+        }
+        Ok(true)
     }
 
     /// 只读加载或快照指定会话（不写入内存缓存，也不执行悬挂工具调用修复/落盘）。
