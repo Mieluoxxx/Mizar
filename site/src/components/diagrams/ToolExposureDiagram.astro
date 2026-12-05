@@ -83,8 +83,8 @@ const isEn = locale === 'en';
       <circle cx="42" cy="173" r="3.5" fill="var(--link)" />
       <text x="52" y="177" font-size="10.5" font-weight="700" fill="var(--grey-11)">Codemode</text>
       <text x="122" y="177" font-size="9.5" fill="var(--grey-8)">{isEn ? '○ Lazy' : '○ 按需'}</text>
-      <text x="184" y="177" font-size="9.5" font-weight="600" fill="var(--link)">{isEn ? '✓ List' : '✓ 列目'}</text>
-      <text x="238" y="177" font-size="9.5" fill="var(--grey-10)">{isEn ? 'MCP default (3000-char list)' : 'MCP 默认 (3000 字符目录)'}</text>
+      <text x="184" y="177" font-size="9.5" font-weight="600" fill="var(--link)">{isEn ? '✓ Sandbox' : '✓ 沙箱内'}</text>
+      <text x="238" y="177" font-size="9.5" fill="var(--grey-10)">{isEn ? 'MCP default (ALL_TOOLS / search)' : 'MCP 默认 (ALL_TOOLS / 检索)'}</text>
 
       {/* Row 4: Deferred */}
       <rect x="31" y="196" width="376" height="36" fill="var(--grey-3)" stroke="var(--border-strong)" stroke-width="1" />
@@ -219,9 +219,9 @@ const isEn = locale === 'en';
 
       {/* 脚本调度层 */}
       <rect x="461" y="244" width="344" height="58" fill="var(--grey-1)" stroke="var(--border-strong)" stroke-width="1" />
-      <text x="473" y="262" font-size="10" font-weight="700" fill="var(--grey-11)">{isEn ? 'Async JS Orchestrator (inlineBudget=3000)' : '异步 JS 编排体（inlineBudget=3000 字符）'}</text>
+      <text x="473" y="262" font-size="10" font-weight="700" fill="var(--grey-11)">{isEn ? 'Async JS Orchestrator (store · 2000L/50KB)' : '异步 JS 编排体（事务 store · 2000行/50KB）'}</text>
       <text x="473" y="279" font-size="9" fill="var(--link)">await Promise.allSettled([tools.read(), tools.grep()])</text>
-      <text x="473" y="294" font-size="9.5" fill="var(--grey-8)">{isEn ? 'Built-ins: searchTools / describeTool / store / load' : '内建 searchTools() / describeTool() / store() / load()'}</text>
+      <text x="473" y="294" font-size="9.5" fill="var(--grey-8)">{isEn ? 'Built-ins: ALL_TOOLS / searchTools / describeTool / store' : '内建 ALL_TOOLS / searchTools() / describeTool() / store()'}</text>
 
       {/* 大数据留守隔离区 */}
       <rect x="461" y="312" width="344" height="94" fill="var(--code-mark-tint)" stroke="var(--link)" stroke-width="1.2" stroke-dasharray="4 2" />

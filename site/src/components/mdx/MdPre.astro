@@ -32,14 +32,14 @@ const label =
     <span data-slot="code-label">
       {
         isTerminal ? (
-          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" aria-hidden="true">
-            <rect x="1.75" y="2.75" width="12.5" height="10.5" />
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2" />
             <path d="M4.75 6L6.75 8L4.75 10" />
             <path d="M8.75 10.25H11.25" />
           </svg>
         ) : (
-          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" aria-hidden="true">
-            <path d="M3.75 1.75H9.25L12.25 4.75V14.25H3.75Z" />
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3.75 2.75A1 1 0 0 1 4.75 1.75H9.25L12.25 4.75V13.25A1 1 0 0 1 11.25 14.25H4.75A1 1 0 0 1 3.75 13.25Z" />
             <path d="M9.25 1.75V4.75H12.25" />
           </svg>
         )

@@ -53,6 +53,8 @@ export interface UiStrings {
   footerTroubleshootingLabel: string;
   footerStatusTitle: string;
   footerStatusText: string;
+  themeSwitchToLight: string;
+  themeSwitchToDark: string;
   themeGroupAria: string;
   themeSystemAria: string;
   themeSystemTitle: string;
@@ -119,6 +121,8 @@ const UI_STRINGS: Record<Locale, UiStrings> = {
     footerTroubleshootingLabel: '排障指南',
     footerStatusTitle: '会话持久化、树形分叉与 /trace 轨迹分析',
     footerStatusText: 'Session · Trace Ready',
+    themeSwitchToLight: '切换到浅色主题',
+    themeSwitchToDark: '切换到深色主题',
     themeGroupAria: '主题切换',
     themeSystemAria: '跟随系统主题 (System)',
     themeSystemTitle: 'System 主题',
@@ -191,6 +195,8 @@ const UI_STRINGS: Record<Locale, UiStrings> = {
     footerTroubleshootingLabel: 'Troubleshooting',
     footerStatusTitle: 'Session persistence, /tree branching & /trace profiler',
     footerStatusText: 'Session · Trace Ready',
+    themeSwitchToLight: 'Switch to light theme',
+    themeSwitchToDark: 'Switch to dark theme',
     themeGroupAria: 'Theme switcher',
     themeSystemAria: 'System theme',
     themeSystemTitle: 'System theme',
