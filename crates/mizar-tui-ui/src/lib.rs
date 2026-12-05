@@ -6,6 +6,7 @@ pub mod app;
 pub mod editor;
 pub mod emphasis;
 pub mod features;
+pub mod hyperlink;
 pub mod markdown;
 pub mod overlay;
 pub mod selection;

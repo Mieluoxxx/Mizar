@@ -729,8 +729,19 @@ impl AppState {
                         .as_ref()
                         .and_then(|g| hit_test_rail(g, col, row).map(|_| row));
                 }
+                self.hovered_link_group = self.link_map.hit_test(col, row).map(|h| h.group_id);
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                // Cmd/Ctrl + 左键点击命中超链接时直接打开，不启动文本选区
+                if mouse
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+                    && let Some(hit) = self.link_map.hit_test(col, row)
+                {
+                    let url = hit.url.to_string();
+                    self.selection.clear();
+                    return AppAction::OpenUrl(url);
+                }
                 if self.features.side_panel {
                     // 1. 侧栏分割线拖拽
                     if self.side_panel.divider_col == Some(col) {
@@ -839,8 +850,15 @@ impl AppState {
                         };
                     }
                 }
+                // 单击未拖动：检查是否点中超链接
+                if let Some(hit) = self.link_map.hit_test(col, row) {
+                    let url = hit.url.to_string();
+                    self.selection.clear();
+                    return AppAction::OpenUrl(url);
+                }
             }
             MouseEventKind::ScrollUp => {
+                self.hovered_link_group = None;
                 if self.features.side_panel
                     && let Some(sp_rect) = self.selection_geom.side_panel_rect
                     && col >= sp_rect.x
@@ -851,6 +869,7 @@ impl AppState {
                 }
             }
             MouseEventKind::ScrollDown => {
+                self.hovered_link_group = None;
                 if self.features.side_panel
                     && let Some(sp_rect) = self.selection_geom.side_panel_rect
                     && col >= sp_rect.x

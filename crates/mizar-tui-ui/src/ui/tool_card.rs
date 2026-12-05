@@ -545,6 +545,7 @@ pub(super) fn build_tool_lines(
         out.push(RenderedLine {
             line: Line::from(spans),
             soft_wrapped: rl.soft_wrapped,
+            links: rl.links.iter().map(|l| l.shifted(4)).collect(),
         });
     }
 

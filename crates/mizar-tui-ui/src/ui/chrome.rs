@@ -484,6 +484,17 @@ pub(super) fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &mut App
                     .add_modifier(Modifier::BOLD),
             ));
         }
+    } else if let Some(url) = app.hovered_link_url().map(str::to_string) {
+        if left_budget >= 4 {
+            let shown = truncate_display(&url, left_budget.saturating_sub(3));
+            left_spans.push(Span::styled(" ↗ ", Style::default().fg(theme.accent)));
+            left_spans.push(Span::styled(
+                shown,
+                Style::default()
+                    .fg(theme.link)
+                    .add_modifier(Modifier::UNDERLINED),
+            ));
+        }
     } else {
         let mut badges: Vec<(&'static str, ratatui::style::Color)> = Vec::new();
         if app.screen_mode == ScreenMode::Inline {

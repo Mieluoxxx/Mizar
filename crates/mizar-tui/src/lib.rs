@@ -37,8 +37,8 @@ pub use mizar_tui_ui::{
     turn_end_program_status,
 };
 pub use mizar_tui_ui::{
-    app, editor, markdown, overlay, reveal, selection, side_panel, terminal, theme, timeline_rail,
-    trajectory_scene, ui,
+    app, editor, hyperlink, markdown, overlay, reveal, selection, side_panel, terminal, theme,
+    timeline_rail, trajectory_scene, ui,
 };
 pub use runner::{
     ResumeTarget, TuiConfig, TuiEmphasisPlugin, TuiExitSummary, build_session_info_report,
