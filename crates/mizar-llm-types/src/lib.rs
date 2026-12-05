@@ -3,11 +3,16 @@
 //! 本 crate 不依赖 `cordis`、`tokio` 或任何 HTTP/TLS 传输库，供纯 UI 层与核心领域层共用。
 
 pub mod assembler;
+pub mod diagnostic;
 pub mod error;
 pub mod sse;
 pub mod types;
 
 pub use assembler::BlockAssembler;
+pub use diagnostic::{
+    ErrorDiagnostic, ToDiagnostic, env_secret_values, is_secret_key, next_error_trace_id,
+    sanitize_diagnostic_text,
+};
 pub use error::{
     HttpErrorHints, LlmError, LlmErrorCode, classify_inband_error_value,
     classify_non_json_sse_frame, is_context_window_exceeded, is_empty_response_error,

@@ -19,7 +19,7 @@ use mizar_agent_spine::{
 };
 use mizar_client::mentions::{FileMentionsConfig, FileMentionsPlugin};
 use mizar_client_core::{ClientEvent, HostExtensionFlags, NoticeLevel};
-use mizar_llm::{LlmError, LlmErrorCode, ReasoningEffort};
+use mizar_llm::{ErrorDiagnostic, LlmError, LlmErrorCode, ReasoningEffort, ToDiagnostic};
 use mizar_llm_router::LlmRouter;
 use mizar_mcp::McpManager;
 use mizar_session::{
@@ -132,221 +132,7 @@ fn validate_non_blank_prompt(text: String, source: &str) -> Result<String, Strin
     Ok(text)
 }
 
-fn single_line(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut prev_space = false;
-    for ch in text.chars() {
-        if ch.is_whitespace() || ch.is_control() {
-            if !prev_space {
-                out.push(' ');
-            }
-            prev_space = true;
-        } else {
-            out.push(ch);
-            prev_space = false;
-        }
-    }
-    out.trim().to_string()
-}
-
-/// 对错误文本与警告日志进行凭据脱敏：先精确替换已知密钥，再匹配 Bearer / Header / Query 参数与常见 Key 前缀。
-pub fn sanitize_diagnostic_text(input: &str, secrets: &[String]) -> String {
-    let mut sorted = secrets.to_vec();
-    sort_secrets(&mut sorted);
-    sanitize_sorted(input, &sorted)
-}
-
-fn sort_secrets(secrets: &mut Vec<String>) {
-    secrets.retain(|s| !s.trim().is_empty());
-    secrets.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    secrets.dedup();
-}
-
-fn sanitize_sorted(input: &str, secrets: &[String]) -> String {
-    let mut out = input.to_string();
-    for secret in secrets {
-        out = out.replace(secret, "[REDACTED]");
-    }
-
-    out = redact_named_secrets(&single_line(&out));
-    out = redact_bearer_tokens(&out);
-    redact_prefixed_tokens(&out)
-}
-
-fn env_secrets() -> Vec<String> {
-    [
-        "API_KEY",
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "DEEPSEEK_API_KEY",
-        "OPENROUTER_API_KEY",
-    ]
-    .into_iter()
-    .filter_map(|key| std::env::var(key).ok())
-    .collect()
-}
-
-fn is_token_delimiter(b: u8) -> bool {
-    b.is_ascii_whitespace()
-        || matches!(
-            b,
-            b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b'<' | b'>'
-        )
-}
-
-fn is_secret_key(key: &str) -> bool {
-    let normalized = key.to_ascii_lowercase().replace(['-', '_'], "");
-    normalized.ends_with("apikey")
-        || normalized.ends_with("token")
-        || normalized.ends_with("secret")
-        || matches!(
-            normalized.as_str(),
-            "authorization" | "proxyauthorization" | "key" | "password"
-        )
-}
-
-fn redact_named_secrets(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut copied = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        let start = i;
-        while i < bytes.len()
-            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_'))
-        {
-            i += 1;
-        }
-        if start == i {
-            i += 1;
-            continue;
-        }
-        let key = &input[start..i];
-        let rest = input[i..].trim_start_matches(['\"', '\'']).trim_start();
-        let Some(value) = rest.strip_prefix([':', '=']).map(str::trim_start) else {
-            continue;
-        };
-        if !is_secret_key(key) {
-            continue;
-        }
-        let mut pos = input.len() - value.len();
-        let quoted = matches!(bytes.get(pos), Some(b'\"' | b'\''));
-        if quoted {
-            pos += 1;
-        }
-        let mut end = pos;
-        if quoted {
-            let quote = bytes[pos - 1];
-            while end < bytes.len() && bytes[end] != quote {
-                if bytes[end] == b'\\' && end + 1 < bytes.len() {
-                    end += 1;
-                }
-                end += 1;
-            }
-        } else {
-            // 认证方案和凭据之间可以有空格，不能只遮住方案名。
-            if key.to_ascii_lowercase().ends_with("authorization")
-                && let Some((scheme, token)) = value.split_once(' ')
-                && (scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic"))
-            {
-                pos = input.len() - token.trim_start().len();
-                end = pos;
-            }
-            if input[pos..].starts_with("[REDACTED]") {
-                end += "[REDACTED]".len();
-            }
-            while end < bytes.len() && bytes[end] != b'&' && !is_token_delimiter(bytes[end]) {
-                end += 1;
-            }
-        }
-        out.push_str(&input[copied..pos]);
-        out.push_str("[REDACTED]");
-        copied = end;
-        i = end;
-    }
-    out.push_str(&input[copied..]);
-    out
-}
-
-fn redact_bearer_tokens(input: &str) -> String {
-    let lower = input.to_ascii_lowercase();
-    let mut result = String::with_capacity(input.len());
-    let mut cursor = 0usize;
-
-    while let Some(rel) = lower[cursor..].find("bearer ") {
-        let pos = cursor + rel;
-        let boundary_ok = pos == 0 || !input.as_bytes()[pos - 1].is_ascii_alphanumeric();
-        let after_prefix = pos + "bearer ".len();
-        if !boundary_ok {
-            result.push_str(&input[cursor..after_prefix]);
-            cursor = after_prefix;
-            continue;
-        }
-        result.push_str(&input[cursor..after_prefix]);
-        let mut tok_start = after_prefix;
-        while tok_start < input.len() && input.as_bytes()[tok_start] == b' ' {
-            result.push(' ');
-            tok_start += 1;
-        }
-        let mut tok_end = tok_start;
-        let bytes = input.as_bytes();
-        while tok_end < bytes.len() && !is_token_delimiter(bytes[tok_end]) {
-            tok_end += 1;
-        }
-        let tok = &input[tok_start..tok_end];
-        if !tok.is_empty() && !input[tok_start..].starts_with("[REDACTED]") {
-            result.push_str("[REDACTED]");
-        } else {
-            result.push_str(tok);
-        }
-        cursor = tok_end;
-    }
-    result.push_str(&input[cursor..]);
-    result
-}
-
-fn redact_prefixed_tokens(input: &str) -> String {
-    let prefixes = ["sk-", "ghp_", "github_pat_"];
-    let mut result = String::with_capacity(input.len());
-    let mut cursor = 0usize;
-    let bytes = input.as_bytes();
-
-    while cursor < input.len() {
-        let mut next_match: Option<(usize, &str)> = None;
-        for &pat in &prefixes {
-            if let Some(rel) = input[cursor..].find(pat) {
-                let pos = cursor + rel;
-                if next_match.is_none_or(|(best, _)| pos < best) {
-                    next_match = Some((pos, pat));
-                }
-            }
-        }
-        let Some((pos, pat)) = next_match else {
-            result.push_str(&input[cursor..]);
-            break;
-        };
-        let boundary_ok =
-            pos == 0 || (!bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_');
-        let body_start = pos + pat.len();
-        let mut body_end = body_start;
-        while body_end < bytes.len()
-            && (bytes[body_end].is_ascii_alphanumeric()
-                || matches!(bytes[body_end], b'-' | b'_' | b'.'))
-        {
-            body_end += 1;
-        }
-        let body_len = body_end - body_start;
-        if boundary_ok && body_len >= 8 {
-            result.push_str(&input[cursor..pos]);
-            result.push_str("[REDACTED]");
-            cursor = body_end;
-        } else {
-            result.push_str(&input[cursor..body_start]);
-            cursor = body_start;
-        }
-    }
-    result
-}
+pub use mizar_llm::sanitize_diagnostic_text;
 
 /// 格式化单行诊断错误，保留 error code / HTTP status / provider message / retry_after_ms，
 /// 并兼容 Harbor `BaseInstalledAgent.ERROR_PATTERNS`（末尾匹配优先 `LastMatchWins`）。
@@ -405,7 +191,7 @@ fn configure_exec_logger(app: &Context, secrets: Arc<[String]>) {
     app.logger().set_handler(move |rec| {
         if matches!(rec.level, LogLevel::Warn | LogLevel::Error) {
             let line = format!("[{} {}] {}", rec.tag, rec.name, rec.message);
-            eprintln!("{}", sanitize_sorted(&line, &secrets));
+            eprintln!("{}", sanitize_diagnostic_text(&line, &secrets));
         }
     });
 }
@@ -413,8 +199,7 @@ fn configure_exec_logger(app: &Context, secrets: Arc<[String]>) {
 /// 运行无头一次性任务，返回进程应使用的退出码。
 pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
     let exec_started = std::time::Instant::now();
-    let mut log_secrets = env_secrets();
-    sort_secrets(&mut log_secrets);
+    let mut log_secrets = mizar_llm::env_secret_values();
     let stream = Arc::new(Mutex::new(ExecStream::default()));
     let finish = |secrets: &[String],
                   mut outcome: TurnExitOutcome,
@@ -439,12 +224,19 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
                 };
                 stream.result_fields(session, resumed, duration)
             });
+        if let Some(detail) = &mut outcome.error_detail {
+            detail.sanitize_in_place(secrets);
+        }
         if let Some(err) = &mut outcome.error {
-            *err = sanitize_sorted(err, secrets);
-            eprintln!("error: {err}");
+            *err = sanitize_diagnostic_text(err, secrets);
+            if let Some(detail) = &outcome.error_detail {
+                eprintln!("error [{} | trace={}]: {err}", detail.code, detail.trace_id);
+            } else {
+                eprintln!("error: {err}");
+            }
         }
         if let Err(err) = outcome.write_output(cfg.output_format, report, json_meta) {
-            let msg = sanitize_sorted(&format!("failed to write stdout: {err}"), secrets);
+            let msg = sanitize_diagnostic_text(&format!("failed to write stdout: {err}"), secrets);
             eprintln!("error: {msg}");
             if outcome.exit_code == 0 {
                 outcome = TurnExitOutcome::failure("error", msg);
@@ -522,7 +314,6 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
                 .values()
                 .filter_map(|r| r.api_key.clone()),
         );
-        sort_secrets(&mut log_secrets);
     }
 
     if let Some(ui) = &loaded_cfg.settings.ui
@@ -582,12 +373,13 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
         Ok(maybe_secret) => {
             if let Some(secret) = maybe_secret {
                 log_secrets.push(secret);
-                sort_secrets(&mut log_secrets);
             }
         }
         Err(err) => {
-            let diag =
-                format_sanitized_llm_error(&err, sanitize_sorted(&err.message, &log_secrets));
+            let diag = format_sanitized_llm_error(
+                &err,
+                sanitize_diagnostic_text(&err.message, &log_secrets),
+            );
             return finish(
                 &log_secrets,
                 TurnExitOutcome::failure("invalid_request", diag),
@@ -678,7 +470,7 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
     let retry_secrets = Arc::clone(&log_secrets);
     let _retry_subscription = app
         .on(EVENT_AGENT_RETRY, move |ev: &AgentRetryEvent| {
-            let reason = sanitize_sorted(&ev.reason, &retry_secrets);
+            let reason = sanitize_diagnostic_text(&ev.reason, &retry_secrets);
             eprintln!(
                 "[W retry] step={} attempt={}/{} wait={}ms reason={reason}",
                 ev.step, ev.attempt, ev.max_attempts, ev.delay_ms
@@ -698,7 +490,7 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
                         NoticeLevel::Warn => "W",
                         NoticeLevel::Error => "E",
                     };
-                    let clean = sanitize_sorted(&text, &mention_secrets);
+                    let clean = sanitize_diagnostic_text(&text, &mention_secrets);
                     eprintln!("[{tag} mentions] {clean}");
                 }
             }),
@@ -827,8 +619,10 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
                         let duration_ms = turn_started.elapsed().as_millis() as u64;
 
                         // The turn-end entry precedes run_with_report's flush. Later appends still need a barrier.
-                        let flush_error = if has_sessions_dir {
-                            let covered = !matches!(run_res, Err(AgentError::SessionBusy(_)))
+                        let flush_error: Option<(String, ErrorDiagnostic)> = if has_sessions_dir
+                            && !matches!(run_res, Err(AgentError::Persistence { .. }))
+                        {
+                            let covered = !matches!(run_res, Err(AgentError::SessionBusy { .. }))
                                 && session.with_all_entries(|log| {
                                     log.last().is_none_or(|entry| {
                                         matches!(
@@ -842,11 +636,19 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
                             let error = if covered {
                                 None
                             } else {
-                                session.flush_async().await.err().map(|e| e.to_string())
+                                session
+                                    .flush_async()
+                                    .await
+                                    .err()
+                                    .map(|e| (e.to_string(), e.to_diagnostic()))
                             };
                             error.or_else(|| {
                                 app.session_persistence()
                                     .and_then(|backend| backend.last_error())
+                                    .map(|msg| {
+                                        let diag = ErrorDiagnostic::new("exec.storage", &msg);
+                                        (msg, diag)
+                                    })
                             })
                         } else {
                             None
@@ -854,12 +656,13 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
                         let mut outcome = interruption().unwrap_or_else(|| {
                             classify_turn_result(&run_res, configured_max_steps, &log_secrets)
                         });
-                        if let Some(err) = flush_error {
+                        if let Some((err, diag)) = flush_error {
                             let msg = format!("failed to persist session: {err} (code=storage)");
                             if outcome.exit_code == 0 {
-                                outcome = TurnExitOutcome::failure("storage", msg);
+                                outcome =
+                                    TurnExitOutcome::failure_with_diagnostic("storage", msg, diag);
                             } else {
-                                let clean = sanitize_sorted(&msg, &log_secrets);
+                                let clean = sanitize_diagnostic_text(&msg, &log_secrets);
                                 eprintln!("[W storage] {clean}");
                             }
                         }
@@ -887,6 +690,7 @@ struct TurnExitOutcome {
     exit_code: i32,
     termination_reason: &'static str,
     error: Option<String>,
+    error_detail: Option<ErrorDiagnostic>,
 }
 
 fn export_exec_trace_best_effort(
@@ -901,7 +705,7 @@ fn export_exec_trace_best_effort(
     };
 
     if let Some(ref err_msg) = meta.error {
-        meta.error = Some(sanitize_sorted(err_msg, secrets));
+        meta.error = Some(sanitize_diagnostic_text(err_msg, secrets));
     }
 
     let export = match (app, session_id) {
@@ -925,16 +729,32 @@ fn export_exec_trace_best_effort(
             "failed to write trajectory trace to \"{}\": {err}",
             path.display()
         );
-        eprintln!("[W trace] {}", sanitize_sorted(&message, secrets));
+        eprintln!("[W trace] {}", sanitize_diagnostic_text(&message, secrets));
     }
 }
 
 impl TurnExitOutcome {
     fn failure(reason: &'static str, message: impl Into<String>) -> Self {
+        let msg = message.into();
+        let detail = ErrorDiagnostic::new(format!("exec.{reason}"), msg.clone());
+        Self {
+            exit_code: 1,
+            termination_reason: reason,
+            error: Some(msg),
+            error_detail: Some(detail),
+        }
+    }
+
+    fn failure_with_diagnostic(
+        reason: &'static str,
+        message: impl Into<String>,
+        detail: ErrorDiagnostic,
+    ) -> Self {
         Self {
             exit_code: 1,
             termination_reason: reason,
             error: Some(message.into()),
+            error_detail: Some(detail),
         }
     }
 
@@ -956,6 +776,11 @@ impl TurnExitOutcome {
             if let Some(error) = &self.error {
                 payload["error"] = error.as_str().into();
             }
+            if let Some(detail) = &self.error_detail
+                && let Ok(val) = serde_json::to_value(detail)
+            {
+                payload["error_detail"] = val;
+            }
             return write_event(payload, now_ms());
         }
         let mut out = io::stdout().lock();
@@ -970,14 +795,19 @@ impl TurnExitOutcome {
 }
 
 pub fn report_exec_input_error(format: ExecOutputFormat, message: &str) {
-    let msg = sanitize_diagnostic_text(message, &env_secrets());
-    eprintln!("error: {msg}");
-    if let Err(err) =
-        TurnExitOutcome::failure("invalid_request", msg).write_output(format, None, None)
-    {
+    let secrets = mizar_llm::env_secret_values();
+    let msg = sanitize_diagnostic_text(message, &secrets);
+    let outcome = TurnExitOutcome::failure("invalid_request", msg);
+    if let Some(ref diag) = outcome.error_detail {
+        eprintln!(
+            "error [{} | trace={}]: {}",
+            diag.code, diag.trace_id, diag.message
+        );
+    }
+    if let Err(err) = outcome.write_output(format, None, None) {
         eprintln!(
             "error: failed to write stdout: {}",
-            sanitize_diagnostic_text(&err.to_string(), &env_secrets())
+            sanitize_diagnostic_text(&err.to_string(), &secrets)
         );
     }
 }
@@ -989,17 +819,27 @@ fn interrupted_exit(
 ) -> Option<TurnExitOutcome> {
     if timed_out.load(Ordering::SeqCst) {
         let secs = timeout_secs.unwrap_or(0);
+        let msg = format!("execution timed out after {secs}s (code=timeout)");
         return Some(TurnExitOutcome {
             exit_code: 124,
             termination_reason: "timeout",
-            error: Some(format!("execution timed out after {secs}s (code=timeout)")),
+            error: Some(msg.clone()),
+            error_detail: Some(
+                ErrorDiagnostic::new("exec.timeout", msg)
+                    .with_retryable(true)
+                    .with_ctx("timeoutSecs", secs.to_string()),
+            ),
         });
     }
     let sig = signal_code.load(Ordering::SeqCst);
-    (sig != 0).then(|| TurnExitOutcome {
-        exit_code: sig,
-        termination_reason: "cancelled",
-        error: Some("execution interrupted by signal (code=cancelled)".to_owned()),
+    (sig != 0).then(|| {
+        let msg = "execution interrupted by signal (code=cancelled)".to_owned();
+        TurnExitOutcome {
+            exit_code: sig,
+            termination_reason: "cancelled",
+            error: Some(msg.clone()),
+            error_detail: Some(ErrorDiagnostic::new("exec.cancelled", msg)),
+        }
     })
 }
 
@@ -1014,6 +854,7 @@ fn classify_turn_result(
                 exit_code: 0,
                 termination_reason: "completed",
                 error: None,
+                error_detail: None,
             },
             TurnEndReason::MaxSteps => TurnExitOutcome::failure(
                 "max_steps",
@@ -1033,13 +874,25 @@ fn classify_turn_result(
             ),
         },
         Err(AgentError::Llm(err)) if err.code == LlmErrorCode::Cancelled => {
-            TurnExitOutcome::failure("cancelled", "execution cancelled (code=cancelled)")
+            TurnExitOutcome::failure_with_diagnostic(
+                "cancelled",
+                "execution cancelled (code=cancelled)",
+                err.to_diagnostic(),
+            )
         }
-        Err(AgentError::Llm(err)) => TurnExitOutcome::failure(
+        Err(AgentError::Llm(err)) => TurnExitOutcome::failure_with_diagnostic(
             "error",
-            format_sanitized_llm_error(err, sanitize_sorted(&err.message, secrets)),
+            format_sanitized_llm_error(err, sanitize_diagnostic_text(&err.message, secrets)),
+            err.to_diagnostic(),
         ),
-        Err(err) => TurnExitOutcome::failure("error", err.to_string()),
+        Err(err @ AgentError::Persistence { .. }) => TurnExitOutcome::failure_with_diagnostic(
+            "storage",
+            format!("failed to persist session: {err} (code=storage)"),
+            err.to_diagnostic(),
+        ),
+        Err(err) => {
+            TurnExitOutcome::failure_with_diagnostic("error", err.to_string(), err.to_diagnostic())
+        }
     }
 }
 

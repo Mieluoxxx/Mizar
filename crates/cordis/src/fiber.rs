@@ -10,9 +10,9 @@ use std::future::{Future, IntoFuture};
 use std::sync::{Arc, Mutex, Weak};
 
 use futures::future::join_all;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
-use crate::context::{Context, RootContext};
+use crate::context::{Context, RealmMap, RootContext};
 use crate::events::{INTERNAL_PLUGIN, INTERNAL_STATUS, InternalPluginEvent, InternalStatusEvent};
 use crate::reflect::ServiceImpl;
 use crate::registry::{Inject, PluginRuntime, ValidationError};
@@ -83,10 +83,15 @@ impl CordisError {
     }
 
     pub fn code(&self) -> Option<&'static str> {
-        match self {
-            Self::InactiveEffect => Some("INACTIVE_EFFECT"),
-            _ => None,
-        }
+        Some(match self {
+            Self::InactiveEffect => "cordis.inactive_effect",
+            Self::Validation(_) => "cordis.validation",
+            Self::InactiveService(_) => "cordis.inactive_service",
+            Self::MissingInject(_) => "cordis.missing_inject",
+            Self::TypeMismatch { .. } => "cordis.type_mismatch",
+            Self::DuplicateService { .. } => "cordis.duplicate_service",
+            Self::Message(_) => "cordis.internal",
+        })
     }
 
     pub fn name(&self) -> &'static str {
@@ -330,11 +335,15 @@ enum TransitionStep {
 struct FiberMutable {
     uid: Option<u64>,
     state: FiberState,
-    /// 运行期间可见的服务快照：注入的 + 自己提供的。
+    /// 运行期间可见的已注入服务快照（提供者自身的服务独立存在 `provisions`）。
     store: Option<HashMap<String, ServiceImpl>>,
+    /// 已提交绑定的上游注入服务（卸载完毕后逐一从提供者 dependents 移除）。
+    committed: Vec<ServiceImpl>,
+    /// 本 Fiber 通过 `ctx.provide` 提供的服务列表（卸载前先等它们的消费者排空）。
+    provisions: Vec<ServiceImpl>,
     /// 依赖检查的最新结果：服务名 → 当前提供者。
     shadow_store: HashMap<String, ServiceImpl>,
-    /// epoch = 依赖提供者 uid 拼成的串，不齐时为 INACTIVE。
+    /// epoch = 依赖提供者 reg_id 拼成的串，不齐时为 INACTIVE。
     epoch: String,
     config_raw: Arc<dyn Any + Send + Sync>,
     error: Option<CordisError>,
@@ -342,6 +351,8 @@ struct FiberMutable {
     inertia_active: bool,
     disposables: DisposableList<DisposableHandle>,
     self_dispose: Option<DisposableHandle>,
+    /// 注册表条目编号：退场进入 `Disposed` 后再摘除（O-Remove）。
+    registry_serial: Option<u64>,
 }
 
 impl FiberMutable {
@@ -359,13 +370,17 @@ impl FiberMutable {
 }
 
 pub(crate) struct FiberInner {
+    /// 出生时固定的唯一标识（卸载清零 `mutable.uid` 后仍用于从上游 `dependents` 移除）。
+    id: u64,
     pub(crate) root: Weak<RootContext>,
     pub(crate) parent: Option<Weak<FiberInner>>,
     pub(crate) inject: Inject,
     pub(crate) runtime: Option<Arc<PluginRuntime>>,
+    pub(crate) realms: Arc<RealmMap>,
     mutable: Mutex<FiberMutable>,
     inertia_tx: watch::Sender<bool>,
     inertia_rx: watch::Receiver<bool>,
+    release_notify: Notify,
 }
 
 /// Fiber 句柄，代表一个挂载中的插件实例。
@@ -387,14 +402,18 @@ impl Fiber {
     pub(crate) fn new_root(root: Weak<RootContext>) -> Self {
         let (inertia_tx, inertia_rx) = watch::channel(false);
         Self(Arc::new(FiberInner {
+            id: 0,
             root,
             parent: None,
             inject: Inject::default(),
             runtime: None,
+            realms: Arc::new(RealmMap::new()),
             mutable: Mutex::new(FiberMutable {
                 uid: Some(0),
                 state: FiberState::Active,
                 store: Some(HashMap::new()),
+                committed: Vec::new(),
+                provisions: Vec::new(),
                 shadow_store: HashMap::new(),
                 epoch: String::new(),
                 config_raw: Arc::new(()),
@@ -402,9 +421,11 @@ impl Fiber {
                 inertia_active: false,
                 disposables: DisposableList::new(),
                 self_dispose: None,
+                registry_serial: None,
             }),
             inertia_tx,
             inertia_rx,
+            release_notify: Notify::new(),
         }))
     }
 
@@ -420,14 +441,18 @@ impl Fiber {
         let (inertia_tx, inertia_rx) = watch::channel(false);
 
         let child = Arc::new(FiberInner {
+            id: uid,
             root: Arc::downgrade(&root_arc),
             parent: Some(parent.fiber().downgrade()),
             inject,
             runtime: Some(Arc::clone(&runtime)),
+            realms: parent.realms_arc(),
             mutable: Mutex::new(FiberMutable {
                 uid: Some(uid),
                 state: FiberState::Pending,
                 store: None,
+                committed: Vec::new(),
+                provisions: Vec::new(),
                 shadow_store: HashMap::new(),
                 epoch: INACTIVE.to_string(),
                 config_raw: raw_config,
@@ -435,9 +460,11 @@ impl Fiber {
                 inertia_active: false,
                 disposables: DisposableList::new(),
                 self_dispose: None,
+                registry_serial: None,
             }),
             inertia_tx,
             inertia_rx,
+            release_notify: Notify::new(),
         });
 
         let rt_for_effect = Arc::clone(&runtime);
@@ -447,7 +474,7 @@ impl Fiber {
             let sn = registry_root
                 .registry
                 .attach(&rt_for_effect, &Fiber(Arc::clone(&child_for_effect)));
-            let rt_cleanup = Arc::clone(&rt_for_effect);
+            child_for_effect.mutable.lock().unwrap().registry_serial = Some(sn);
             let child_cleanup = Arc::clone(&child_for_effect);
             Ok::<_, CordisError>(Some(Cleanup::async_raw(move || {
                 {
@@ -461,9 +488,39 @@ impl Fiber {
                             fiber: Fiber(Arc::clone(&child_cleanup)),
                         },
                     );
-                    root.registry.detach(&rt_cleanup, &child_cleanup, sn);
                 }
                 child_cleanup.set_epoch(INACTIVE.to_string());
+                // 若子插件卸载时尚未进入 ACTIVE（如 PENDING/FAILED），set_epoch 不会触发转换，
+                // 需显式驱动剩余 disposables 卸载或直接落到 Disposed（对应 vendor/cordis fiber.ts）。
+                let pending_action = {
+                    let mut m = child_cleanup.mutable.lock().unwrap();
+                    if m.inertia_active {
+                        None
+                    } else if !m.disposables.is_empty()
+                        || !m.provisions.is_empty()
+                        || !m.committed.is_empty()
+                    {
+                        m.inertia_active = true;
+                        let _ = child_cleanup.inertia_tx.send(true);
+                        let old = std::mem::replace(&mut m.state, FiberState::Unloading);
+                        Some((old, FiberState::Unloading, true))
+                    } else {
+                        let old = std::mem::replace(&mut m.state, FiberState::Disposed);
+                        Some((old, FiberState::Disposed, false))
+                    }
+                };
+                if let Some((old, new_state, run_unload)) = pending_action {
+                    if new_state == FiberState::Disposed {
+                        child_cleanup.detach_from_registry();
+                    }
+                    child_cleanup.after_state_change(old, new_state);
+                    if run_unload {
+                        let fiber = Arc::clone(&child_cleanup);
+                        tokio::spawn(async move {
+                            fiber.run_transitions(TransitionStep::Unload).await;
+                        });
+                    }
+                }
                 Box::pin(async move {
                     let _ = Fiber(child_cleanup).wait_settled().await;
                 })
@@ -515,14 +572,18 @@ impl Fiber {
             .map(Fiber::from_inner)
     }
 
-    /// 绑定该 Fiber 的 `Context`（无 `Arc` 环，按需构造）。
+    pub fn realm_of(&self, name: &str) -> Option<&str> {
+        self.0.realms.get(name).map(String::as_str)
+    }
+
+    /// 绑定该 Fiber 的 `Context`（无 `Arc` 环，按需构造，保留所属隔离域）。
     pub fn ctx(&self) -> Context {
         let root = self
             .0
             .root
             .upgrade()
             .expect("Cordis RootContext has been dropped");
-        Context::from_parts(root, self.clone())
+        Context::from_parts(root, self.clone(), Arc::clone(&self.0.realms))
     }
 
     /// 插件显示名：向上查找最近的具名插件，否则返回 `"root"`。
@@ -560,16 +621,30 @@ impl Fiber {
             .and_then(|s| s.get(name).cloned())
     }
 
-    pub(crate) fn insert_into_snapshot(&self, name: &str, impl_: ServiceImpl) {
-        if let Some(store) = &mut self.0.mutable.lock().unwrap().store {
-            store.insert(name.to_string(), impl_);
-        }
+    pub(crate) fn add_provision(&self, impl_: ServiceImpl) {
+        self.0.mutable.lock().unwrap().provisions.push(impl_);
     }
 
-    pub(crate) fn remove_from_snapshot(&self, name: &str) {
-        if let Some(store) = &mut self.0.mutable.lock().unwrap().store {
-            store.remove(name);
-        }
+    pub(crate) fn remove_provision(&self, reg_id: u64) {
+        self.0
+            .mutable
+            .lock()
+            .unwrap()
+            .provisions
+            .retain(|p| p.reg_id != reg_id);
+        self.0.release_notify.notify_waiters();
+    }
+
+    pub(crate) fn get_provision(&self, name: &str, realm: Option<&str>) -> Option<ServiceImpl> {
+        self.0
+            .mutable
+            .lock()
+            .unwrap()
+            .provisions
+            .iter()
+            .rev()
+            .find(|p| p.name == name && p.realm.as_deref() == realm)
+            .cloned()
     }
 
     /// 同步注册一个可撤销副作用（对应 `ctx.effect(() => cleanup)`）。
@@ -707,13 +782,18 @@ impl Fiber {
         Ok(handle)
     }
 
-    /// 检查某个依赖现在由谁提供（只认 `ACTIVE` 的提供者）。
+    /// 检查某个依赖现在由谁提供（只认当前隔离域下 `ACTIVE` 的提供者）。
     pub(crate) fn check_impl(&self, name: &str) {
         let Some(root) = self.0.root.upgrade() else {
             return;
         };
-        let impl_opt = root.reflect.get_impl(name, true);
+        let impl_opt = root
+            .reflect
+            .get_impl_in_realm(name, self.realm_of(name), true);
         let mut m = self.0.mutable.lock().unwrap();
+        if m.uid.is_none() {
+            return;
+        }
         if let Some(impl_) = impl_opt {
             m.shadow_store.insert(name.to_string(), impl_);
         } else {
@@ -725,12 +805,15 @@ impl Fiber {
     pub(crate) fn refresh(&self) {
         let epoch = {
             let m = self.0.mutable.lock().unwrap();
+            if m.uid.is_none() {
+                return;
+            }
             let mut buf = String::new();
             let mut missing = false;
             for name in self.0.inject.iter() {
                 if let Some(impl_) = m.shadow_store.get(name) {
                     buf.push(':');
-                    buf.push_str(&impl_.fiber_uid.to_string());
+                    buf.push_str(&impl_.reg_id.to_string());
                 } else {
                     missing = true;
                     break;
@@ -741,15 +824,34 @@ impl Fiber {
         self.0.set_epoch(epoch);
     }
 
-    /// 卸载当前插件（若为根 Fiber，则等价于 `restart()`）。
+    /// 卸载当前插件（若为根 Fiber，则卸载其下所有子插件并清理资源）。
     pub fn dispose(&self) -> BoxFuture<'static, ()> {
         let handle = self.0.mutable.lock().unwrap().self_dispose.clone();
         match handle {
             Some(h) => h.dispose(),
             None => {
                 let this = self.clone();
+                let transition = {
+                    let mut m = self.0.mutable.lock().unwrap();
+                    if m.inertia_active || (m.disposables.is_empty() && m.provisions.is_empty()) {
+                        None
+                    } else {
+                        m.epoch = INACTIVE.to_string();
+                        m.inertia_active = true;
+                        let _ = self.0.inertia_tx.send(true);
+                        let old = std::mem::replace(&mut m.state, FiberState::Unloading);
+                        Some(old)
+                    }
+                };
+                if let Some(old) = transition {
+                    self.0.after_state_change(old, FiberState::Unloading);
+                    let fiber = Arc::clone(&self.0);
+                    tokio::spawn(async move {
+                        fiber.run_transitions(TransitionStep::Unload).await;
+                    });
+                }
                 Box::pin(async move {
-                    let _ = this.restart().await;
+                    let _ = this.wait_settled().await;
                 })
             }
         }
@@ -867,16 +969,64 @@ impl FiberInner {
     }
 
     async fn reload_step(self: &Arc<Self>) -> Option<TransitionStep> {
-        let (old_epoch, raw_config) = {
+        let (old_epoch, raw_config, committed_check) = {
             let mut m = self.mutable.lock().unwrap();
-            m.store = Some(m.shadow_store.clone());
-            (m.epoch.clone(), Arc::clone(&m.config_raw))
+            let epoch = m.epoch.clone();
+            let mut committed = Vec::new();
+            if epoch != INACTIVE {
+                let snapshot = m.shadow_store.clone();
+                committed.reserve(snapshot.len());
+                for impl_ in snapshot.values() {
+                    if impl_.fiber_uid == self.id {
+                        continue;
+                    }
+                    impl_.dependents.add(self.id);
+                    committed.push(impl_.clone());
+                }
+                m.store = Some(snapshot);
+                m.committed = committed.clone();
+            }
+            (epoch, Arc::clone(&m.config_raw), committed)
         };
+
+        // 多线程 TOCTOU 防护：登记 dependents 后复核所绑定的提供者是否仍处于 ACTIVE 且 reg_id 一致，
+        // 避免 check_impl 与提供者卸场交错导致消费者卡住 L-Unload 屏障。
+        let stale_names: Vec<String> = if old_epoch != INACTIVE
+            && !committed_check.is_empty()
+            && let Some(root) = self.root.upgrade()
+        {
+            committed_check
+                .iter()
+                .filter(|impl_| {
+                    !root
+                        .reflect
+                        .get_impl_in_realm(&impl_.name, impl_.realm.as_deref(), true)
+                        .is_some_and(|cur| cur.reg_id == impl_.reg_id)
+                })
+                .map(|impl_| impl_.name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        if !stale_names.is_empty() {
+            let fiber = Fiber(Arc::clone(self));
+            for name in &stale_names {
+                fiber.check_impl(name);
+            }
+            fiber.refresh();
+            let old_state = {
+                let mut m = self.mutable.lock().unwrap();
+                std::mem::replace(&mut m.state, FiberState::Unloading)
+            };
+            self.after_state_change(old_state, FiberState::Unloading);
+            return Some(TransitionStep::Unload);
+        }
 
         // 让出一拍：确保 ctx.plugin() 先返回，再异步执行插件本体
         tokio::task::yield_now().await;
 
-        let still_valid = self.mutable.lock().unwrap().epoch == old_epoch;
+        let still_valid = old_epoch != INACTIVE && self.mutable.lock().unwrap().epoch == old_epoch;
         if still_valid && let Some(runtime) = &self.runtime {
             let ctx = Fiber(Arc::clone(self)).ctx();
             let result = runtime.plugin.validate_and_apply(ctx, raw_config).await;
@@ -893,8 +1043,10 @@ impl FiberInner {
                         root.logger.error(&reason);
                     }
                     let mut m = self.mutable.lock().unwrap();
-                    m.error = Some(reason);
-                    m.epoch = INACTIVE.to_string();
+                    if m.epoch == old_epoch {
+                        m.error = Some(reason);
+                        m.epoch = INACTIVE.to_string();
+                    }
                 }
             }
         }
@@ -913,17 +1065,49 @@ impl FiberInner {
             }
         };
 
+        if new_state == FiberState::Disposed {
+            self.detach_from_registry();
+        }
         self.after_state_change(old_state, new_state);
         next_step
     }
 
     async fn unload_step(self: &Arc<Self>) -> Option<TransitionStep> {
+        // 卸载屏障（L-Unload / vendor/cordis fiber.ts）：先等所有依赖本插件提供服务的消费者卸完，
+        // 再撤销本插件自身 disposables，确保消费者清理时服务底层资源仍然可用。
+        loop {
+            let notified = self.release_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let has_dependents = self
+                .mutable
+                .lock()
+                .unwrap()
+                .provisions
+                .iter()
+                .any(|impl_| !impl_.dependents.is_empty());
+            if !has_dependents {
+                break;
+            }
+            notified.await;
+        }
+
         let disposables = self.mutable.lock().unwrap().disposables.clear();
         let futs = disposables.into_iter().map(|handle| async move {
             tokio::task::yield_now().await;
             handle.dispose().await;
         });
         join_all(futs).await;
+
+        // 释放本 Fiber 绑定的上游依赖，唤醒等待在卸载屏障上的服务提供者。
+        let committed = std::mem::take(&mut self.mutable.lock().unwrap().committed);
+        for impl_ in committed {
+            if impl_.dependents.remove(self.id)
+                && let Some(provider) = impl_.fiber.upgrade()
+            {
+                provider.release_notify.notify_waiters();
+            }
+        }
 
         let (old_state, new_state, next_step) = {
             let mut m = self.mutable.lock().unwrap();
@@ -940,8 +1124,18 @@ impl FiberInner {
             }
         };
 
+        if new_state == FiberState::Disposed {
+            self.detach_from_registry();
+        }
         self.after_state_change(old_state, new_state);
         next_step
+    }
+
+    fn detach_from_registry(&self) {
+        let serial = self.mutable.lock().unwrap().registry_serial.take();
+        if let (Some(sn), Some(rt), Some(root)) = (serial, &self.runtime, self.root.upgrade()) {
+            root.registry.detach(rt, self, sn);
+        }
     }
 
     fn after_state_change(self: &Arc<Self>, old_state: FiberState, new_state: FiberState) {
@@ -963,9 +1157,10 @@ impl FiberInner {
         if old_state != FiberState::Active && new_state != FiberState::Active {
             return;
         }
-        let owned = root.reflect.owned_service_names(self);
-        for name in owned {
-            root.reflect.notify(&[name.as_str()]);
+        let owned = root.reflect.owned_services(self);
+        for (name, realm) in owned {
+            root.reflect
+                .notify_in_realm(&[name.as_str()], realm.as_deref());
         }
     }
 }

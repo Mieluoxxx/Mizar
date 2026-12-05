@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use cordis::{BoxError, BoxFuture, Cleanup, Context, CordisError, Service};
 use mizar_llm::ToolSchema;
-pub use mizar_llm::{ImageAttachment, MAX_IMAGES_PER_MESSAGE};
+pub use mizar_llm::{ErrorDiagnostic, ImageAttachment, MAX_IMAGES_PER_MESSAGE, ToDiagnostic};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -161,6 +161,9 @@ pub struct ToolResult {
     /// 面向 UI 展示的附加细节（例如 diff、exit_code、loaded_tools，不拼进发给模型的纯文本）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
+    /// 结构化可追溯错误诊断（仅失败时存在，与 `content` 中的 `trace=` 同源）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorDiagnostic>,
 }
 
 impl ToolResult {
@@ -173,6 +176,7 @@ impl ToolResult {
             additional_contexts: Vec::new(),
             structured_content: None,
             details: None,
+            error: None,
         }
     }
 
@@ -190,6 +194,23 @@ impl ToolResult {
         }
     }
 
+    pub fn from_diagnostic(diag: ErrorDiagnostic) -> Self {
+        let content = diag.format_for_model();
+        Self {
+            content,
+            is_error: true,
+            error: Some(diag),
+            ..Self::ok(String::new())
+        }
+    }
+
+    pub fn denied_diagnostic(diag: ErrorDiagnostic) -> Self {
+        Self {
+            blocked: true,
+            ..Self::from_diagnostic(diag)
+        }
+    }
+
     pub fn from_output(output: ToolOutput) -> Self {
         Self {
             content: output.content,
@@ -199,6 +220,7 @@ impl ToolResult {
             additional_contexts: Vec::new(),
             structured_content: output.structured_content,
             details: output.details,
+            error: output.error,
         }
     }
 
@@ -241,6 +263,8 @@ pub struct ToolOutput {
     pub is_error: bool,
     pub structured_content: Option<Value>,
     pub details: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorDiagnostic>,
 }
 
 impl ToolOutput {
@@ -255,6 +279,16 @@ impl ToolOutput {
         Self {
             content: content.into(),
             is_error: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn diagnostic(diag: ErrorDiagnostic) -> Self {
+        let content = diag.format_for_model();
+        Self {
+            content,
+            is_error: true,
+            error: Some(diag),
             ..Self::default()
         }
     }
@@ -1345,14 +1379,35 @@ impl ToolRuntime {
             )
             .await;
 
+        let attach_exec_ctx = |diag: ErrorDiagnostic, e: &ToolExecution| -> ErrorDiagnostic {
+            diag.with_ctx("tool", e.name.clone())
+                .with_opt_ctx("sessionId", e.session_id.clone())
+                .with_opt_ctx("callId", (!e.call_id.is_empty()).then(|| e.call_id.clone()))
+        };
+
         let result = if !decision.allow {
-            ToolResult::denied(format!(
-                "已拦截：{} {}",
-                decision.reason.as_deref().unwrap_or("不允许调用"),
-                exec.name
-            ))
+            let reason = decision.reason.as_deref().unwrap_or("policy denied call");
+            let diag = attach_exec_ctx(
+                ErrorDiagnostic::new(
+                    "tool.blocked",
+                    format!("Tool '{}' call blocked: {reason}", exec.name),
+                )
+                .with_hint(
+                    "Do not repeat this blocked call; adjust your approach or ask the user.",
+                ),
+                &exec,
+            );
+            ToolResult::denied_diagnostic(diag)
         } else if is_nested && !self.can_call_nested(exec.session_id.as_deref(), &exec.name) {
-            ToolResult::err(format!("沙箱脚本无权调用工具：{}", exec.name))
+            let diag = attach_exec_ctx(
+                ErrorDiagnostic::new(
+                    "tool.sandbox_forbidden",
+                    format!("Sandbox script is not allowed to call tool '{}'", exec.name),
+                )
+                .with_hint("Only tools with direct or codemode exposure are callable from sandbox scripts."),
+                &exec,
+            );
+            ToolResult::from_diagnostic(diag)
         } else {
             let runtime = Arc::clone(self);
             let cancel_for_exec = cancel.clone();
@@ -1366,13 +1421,26 @@ impl ToolRuntime {
                         let cancel = cancel_for_exec.clone();
                         let on_update = update_for_exec.clone();
                         Box::pin(async move {
+                            let make_not_found = |e: &ToolExecution| {
+                                ToolResult::from_diagnostic(
+                                    ErrorDiagnostic::new(
+                                        "tool.not_found",
+                                        format!("Tool '{}' does not exist or is hidden", e.name),
+                                    )
+                                    .with_hint("Check the declared tool list or call `tool_search` to discover deferred tools.")
+                                    .with_ctx("tool", e.name.clone())
+                                    .with_opt_ctx("sessionId", e.session_id.clone())
+                                    .with_opt_ctx("callId", (!e.call_id.is_empty()).then(|| e.call_id.clone())),
+                                )
+                            };
                             let Some(tool) = runtime.find_tool(&exec.name) else {
-                                return ToolResult::err(format!("没有这个工具：{}", exec.name));
+                                return make_not_found(&exec);
                             };
                             if tool.exposure == ToolExposure::Hidden {
-                                return ToolResult::err(format!("没有这个工具：{}", exec.name));
+                                return make_not_found(&exec);
                             }
                             let args = exec.args.clone();
+                            let exec_for_err = exec.clone();
                             let call_ctx = ToolCallContext {
                                 exec,
                                 cancel,
@@ -1381,7 +1449,22 @@ impl ToolRuntime {
                             };
                             match (tool.execute)(args, call_ctx).await {
                                 Ok(output) => ToolResult::from_output(output),
-                                Err(err) => ToolResult::err(format!("工具出错：{err}")),
+                                Err(err) => {
+                                    let diag = ErrorDiagnostic::new(
+                                        "tool.execution_failed",
+                                        format!("Tool '{}' failed: {err}", exec_for_err.name),
+                                    )
+                                    .with_error_chain(&*err)
+                                    .with_ctx("tool", exec_for_err.name)
+                                    .with_opt_ctx("sessionId", exec_for_err.session_id)
+                                    .with_opt_ctx(
+                                        "callId",
+                                        (!exec_for_err.call_id.is_empty())
+                                            .then_some(exec_for_err.call_id),
+                                    )
+                                    .with_hint("Inspect the error message and adjust arguments before retrying.");
+                                    ToolResult::from_diagnostic(diag)
+                                }
                             }
                         })
                     },
@@ -1400,6 +1483,68 @@ impl ToolRuntime {
                 |input| -> BoxFuture<'static, ToolResult> { Box::pin(async move { input.result }) },
             )
             .await;
+
+        // 统一为所有 `is_error = true` 工具返回补齐定位上下文与可追溯 `trace_id`，
+        // 并在日志中记录同源 `trace_id`，确保模型输出与后台日志一一对应。
+        if result.is_error {
+            if let Some(diag) = result.error.take() {
+                let mut diag = diag;
+                diag.context
+                    .entry("tool".to_string())
+                    .or_insert_with(|| exec.name.clone());
+                if let Some(sid) = &exec.session_id {
+                    diag.context
+                        .entry("sessionId".to_string())
+                        .or_insert_with(|| sid.clone());
+                }
+                if !exec.call_id.is_empty() {
+                    diag.context
+                        .entry("callId".to_string())
+                        .or_insert_with(|| exec.call_id.clone());
+                }
+                result.error = Some(diag);
+            } else {
+                let summary = result
+                    .content
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("tool returned an error")
+                    .chars()
+                    .take(240)
+                    .collect::<String>();
+                let code = if result.blocked {
+                    "tool.blocked"
+                } else {
+                    "tool.returned_error"
+                };
+                let mut diag = attach_exec_ctx(ErrorDiagnostic::new(code, summary), &exec);
+                if result.blocked {
+                    diag = diag.with_hint(
+                        "This tool call was blocked by policy or approval. Explain the block or pick an allowed alternative.",
+                    );
+                }
+                if !result.content.starts_with("[ERROR ") {
+                    let header = format!(
+                        "[ERROR {} | trace={} | retryable={}]",
+                        diag.code, diag.trace_id, diag.retryable
+                    );
+                    let body = if result.content.is_empty() {
+                        header
+                    } else {
+                        format!("{header}\n{}", result.content)
+                    };
+                    result.content = if let Some(hint) = &diag.hint {
+                        format!("{body}\nHint: {hint}")
+                    } else {
+                        body
+                    };
+                }
+                result.error = Some(diag);
+            }
+            if let Some(ref diag) = result.error {
+                self.ctx.logger_named("tools").warn(diag.format_for_log());
+            }
+        }
 
         if result.images.len() > MAX_IMAGES_PER_MESSAGE {
             result.images.truncate(MAX_IMAGES_PER_MESSAGE);

@@ -251,7 +251,8 @@ pub async fn run_bridge_cli(args: &[String]) -> Result<(), String> {
     if let Some(mcp_fiber) = started.state.mcp_fiber.lock().await.take() {
         mcp_fiber.dispose().await;
     }
-    let _ = started.app.fiber().dispose().await;
+    started.bridge_scope.dispose().await;
+    started.app.fiber().dispose().await;
     peer.flush_output()
         .await
         .map_err(|e| format!("flush stdout: {e}"))?;

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
+use mizar_llm_types::{ErrorDiagnostic, env_secret_values};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
@@ -22,36 +23,63 @@ pub struct RpcError {
 }
 
 impl RpcError {
-    pub fn invalid_params(message: impl Into<String>) -> Self {
+    pub fn from_diagnostic(code: i64, diag: ErrorDiagnostic) -> Self {
+        let diag = diag.sanitized(&env_secret_values());
+        let message = diag.message.clone();
+        let data = serde_json::to_value(&diag).ok();
         Self {
-            code: -32602,
-            message: message.into(),
-            data: None,
+            code,
+            message,
+            data,
         }
+    }
+
+    pub fn invalid_params(message: impl Into<String>) -> Self {
+        let diag = ErrorDiagnostic::new("rpc.invalid_params", message)
+            .with_hint("Verify request parameter names and types against the bridge protocol.");
+        Self::from_diagnostic(-32602, diag)
     }
 
     pub fn method_not_found(method: &str) -> Self {
-        Self {
-            code: -32601,
-            message: format!("method not found: {method}"),
-            data: None,
-        }
+        let diag = ErrorDiagnostic::new(
+            "rpc.method_not_found",
+            format!("method not found: {method}"),
+        )
+        .with_ctx("method", method);
+        Self::from_diagnostic(-32601, diag)
     }
 
     pub fn internal(message: impl Into<String>) -> Self {
-        Self {
-            code: -32603,
-            message: message.into(),
-            data: None,
-        }
+        let diag = ErrorDiagnostic::new("rpc.internal", message);
+        Self::from_diagnostic(-32603, diag)
     }
 
     pub fn app(code: i64, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-            data: None,
-        }
+        let err_code = match code {
+            -32001 => "rpc.timeout",
+            -32004 => "rpc.not_found",
+            -32005 => "rpc.tool_error",
+            -32006 => "rpc.busy",
+            _ => "rpc.app_error",
+        };
+        let diag = ErrorDiagnostic::new(err_code, message)
+            .with_retryable(matches!(code, -32001 | -32006))
+            .with_ctx("rpcCode", code.to_string());
+        Self::from_diagnostic(code, diag)
+    }
+
+    pub fn trace_id(&self) -> Option<&str> {
+        self.data
+            .as_ref()
+            .and_then(|v| v.get("traceId"))
+            .and_then(Value::as_str)
+    }
+
+    pub fn diagnostic_code(&self) -> Option<&str> {
+        self.data
+            .as_ref()
+            .and_then(|v| v.get("code"))
+            .and_then(Value::as_str)
     }
 
     pub fn to_json(&self) -> Value {
@@ -282,14 +310,16 @@ impl RpcPeer {
                 let msg = match message {
                     Ok(v) => v,
                     Err(err) => {
-                        read_peer.send_error(
-                            Value::Null,
-                            RpcError {
-                                code: -32700,
-                                message: format!("parse error: {err}"),
-                                data: None,
-                            },
-                        );
+                        let diag = ErrorDiagnostic::new(
+                            "rpc.parse_error",
+                            format!("parse error: {err}"),
+                        )
+                        .with_hint(
+                            "Send one valid JSON-RPC 2.0 object per newline-delimited frame.",
+                        )
+                        .sanitized(&env_secret_values());
+                        eprintln!("[W] bridge.rpc {}", diag.format_for_log());
+                        read_peer.send_error(Value::Null, RpcError::from_diagnostic(-32700, diag));
                         continue;
                     }
                 };

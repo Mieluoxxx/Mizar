@@ -10,12 +10,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cordis::{Context, CordisError, Inject, Service};
 use futures::future::join_all;
 use mizar_llm::{
-    BlockAssembler, ContentBlock, ContentBlockKind, FinishReason, GenerateOptions, ImageAttachment,
-    LlmContextExt, LlmError, LlmErrorCode, Message, ReasoningEffort, StreamChunk, TokenUsage,
-    ToolCall,
+    BlockAssembler, ContentBlock, ContentBlockKind, ErrorDiagnostic, FinishReason, GenerateOptions,
+    ImageAttachment, LlmContextExt, LlmError, LlmErrorCode, Message, ReasoningEffort, StreamChunk,
+    ToDiagnostic, TokenUsage, ToolCall, cordis_error_diagnostic, next_error_trace_id,
 };
 use mizar_llm_retry::{RetryConfig, RetryDecision, collect_attempt, sleep_cancellable};
-use mizar_session::{Session, SessionEvent, SessionTraceEvent, TraceSeverity};
+use mizar_session::{PersistenceError, Session, SessionEvent, SessionTraceEvent, TraceSeverity};
 use mizar_system_prompt::SystemPromptContextExt;
 use mizar_tools::{
     ToolExecution, ToolExecutionMode, ToolResult, ToolRuntime, ToolUpdate, ToolUpdateCallback,
@@ -230,6 +230,7 @@ pub struct AgentToolResultEvent {
     pub is_error: bool,
     pub blocked: bool,
     pub details: Option<Value>,
+    pub error: Option<ErrorDiagnostic>,
 }
 
 #[derive(Clone)]
@@ -355,12 +356,76 @@ pub struct TurnRunReport {
 
 #[derive(Debug, Error)]
 pub enum AgentError {
-    #[error(transparent)]
-    Cordis(#[from] CordisError),
+    #[error("{source}")]
+    Cordis {
+        #[source]
+        source: CordisError,
+        trace_id: String,
+    },
     #[error(transparent)]
     Llm(#[from] LlmError),
-    #[error("session \"{0}\" is already running")]
-    SessionBusy(String),
+    #[error("session \"{session_id}\" is already running")]
+    SessionBusy {
+        session_id: String,
+        trace_id: String,
+    },
+    #[error("{source}")]
+    Persistence {
+        #[source]
+        source: PersistenceError,
+        trace_id: String,
+    },
+}
+
+impl From<CordisError> for AgentError {
+    fn from(source: CordisError) -> Self {
+        Self::Cordis {
+            source,
+            trace_id: next_error_trace_id(),
+        }
+    }
+}
+
+impl From<PersistenceError> for AgentError {
+    fn from(source: PersistenceError) -> Self {
+        Self::Persistence {
+            source,
+            trace_id: next_error_trace_id(),
+        }
+    }
+}
+
+impl AgentError {
+    pub fn session_busy(session_id: impl Into<String>) -> Self {
+        Self::SessionBusy {
+            session_id: session_id.into(),
+            trace_id: next_error_trace_id(),
+        }
+    }
+}
+
+impl ToDiagnostic for AgentError {
+    fn to_diagnostic(&self) -> ErrorDiagnostic {
+        match self {
+            Self::Cordis { source, trace_id } => {
+                cordis_error_diagnostic(source).with_trace_id(trace_id.clone())
+            }
+            Self::Llm(err) => err.to_diagnostic(),
+            Self::SessionBusy {
+                session_id,
+                trace_id,
+            } => ErrorDiagnostic::new("agent.session_busy", self.to_string())
+                .with_trace_id(trace_id.clone())
+                .with_retryable(true)
+                .with_ctx("sessionId", session_id.clone())
+                .with_hint(
+                    "Wait for the active turn on this session to complete or cancel it first.",
+                ),
+            Self::Persistence { source, trace_id } => {
+                source.to_diagnostic().with_trace_id(trace_id.clone())
+            }
+        }
+    }
 }
 
 struct SessionLockGuard {
@@ -745,7 +810,7 @@ impl AgentLoop {
     fn lock_session(&self, session_id: &str) -> Result<SessionLockGuard, AgentError> {
         let mut active = self.active_sessions.lock().unwrap();
         if !active.insert(session_id.to_string()) {
-            return Err(AgentError::SessionBusy(session_id.to_string()));
+            return Err(AgentError::session_busy(session_id));
         }
         Ok(SessionLockGuard {
             active_sessions: Arc::clone(&self.active_sessions),
@@ -790,8 +855,21 @@ impl AgentLoop {
         let res = self
             .run_turn_locked(Arc::clone(&session), input, cancel, options)
             .await;
-        let _ = session.flush_async().await;
-        res
+        let flush_res = session.flush_async().await;
+        let final_res = match (res, flush_res) {
+            (Ok(report), Ok(())) => Ok(report),
+            (Ok(_), Err(err)) => Err(AgentError::from(err)),
+            (Err(err), _) => Err(err),
+        };
+        if let Err(ref err) = final_res {
+            let diag = err
+                .to_diagnostic()
+                .with_ctx("sessionId", session.id.clone());
+            self.ctx
+                .logger_named("agent-loop")
+                .error(diag.format_for_log());
+        }
+        final_res
     }
 
     async fn run_turn_locked(
@@ -1178,7 +1256,14 @@ impl AgentLoop {
             for (batch_idx, batch) in batches.iter().enumerate() {
                 if cancel.is_cancelled() {
                     for pending in batches[batch_idx..].iter().flatten() {
-                        let content = "已取消执行".to_string();
+                        let diag = ErrorDiagnostic::new(
+                            "tool.cancelled",
+                            format!("Tool '{}' execution cancelled", pending.name),
+                        )
+                        .with_ctx("tool", pending.name.clone())
+                        .with_ctx("sessionId", session.id.clone())
+                        .with_ctx("callId", pending.id.clone());
+                        let content = diag.format_for_model();
                         self.ctx.emit(
                             EVENT_AGENT_TOOL_RESULT,
                             AgentToolResultEvent {
@@ -1189,6 +1274,7 @@ impl AgentLoop {
                                 is_error: true,
                                 blocked: false,
                                 details: None,
+                                error: Some(diag),
                             },
                         );
                         session.append(SessionEvent::ToolResult {
@@ -1223,17 +1309,34 @@ impl AgentLoop {
                     );
                     if !declared_names.contains(call.name.as_str()) {
                         // 直调工具必须在当前请求实际公布的 allowlist 内，防止绕过按需暴露直接调用隐藏/未激活工具。
-                        results[idx] = Some((
-                            ToolResult::err(format!("工具未在当前会话允许列表中：{}", call.name)),
-                            0,
-                        ));
+                        let diag = ErrorDiagnostic::new(
+                            "tool.not_allowed",
+                            format!("Tool '{}' is not active in the current session", call.name),
+                        )
+                        .with_hint(
+                            "Call `tool_search` to activate deferred tools, or choose a tool from the active tool list.",
+                        )
+                        .with_ctx("tool", call.name.clone())
+                        .with_ctx("sessionId", session.id.clone())
+                        .with_ctx("callId", call.id.clone());
+                        self.ctx.logger_named("tools").warn(diag.format_for_log());
+                        results[idx] = Some((ToolResult::from_diagnostic(diag), 0));
                         continue;
                     }
                     let args = match parse_tool_arguments(&call.name, &call.arguments) {
                         Ok(args) => args,
                         Err(msg) => {
                             // 畸形工具参数不再吞成 `{}`，直接返回校验错误供模型自我修正重试。
-                            results[idx] = Some((ToolResult::err(msg), 0));
+                            let diag = ErrorDiagnostic::new("tool.invalid_args", msg)
+                                .with_retryable(true)
+                                .with_hint(
+                                    "Fix the JSON arguments to be a valid JSON object matching the tool schema and retry.",
+                                )
+                                .with_ctx("tool", call.name.clone())
+                                .with_ctx("sessionId", session.id.clone())
+                                .with_ctx("callId", call.id.clone());
+                            self.ctx.logger_named("tools").warn(diag.format_for_log());
+                            results[idx] = Some((ToolResult::from_diagnostic(diag), 0));
                             continue;
                         }
                     };
@@ -1294,6 +1397,7 @@ impl AgentLoop {
                             is_error: result.is_error,
                             blocked: result.blocked,
                             details: result.details,
+                            error: result.error,
                         },
                     );
                     session.append_trace(SessionTraceEvent::ToolOutcome {

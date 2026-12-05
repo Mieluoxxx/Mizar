@@ -4,6 +4,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use cordis::{BoxFuture, Context};
+use mizar_llm::{ErrorDiagnostic, ToDiagnostic};
 use thiserror::Error;
 
 use crate::model::{
@@ -23,6 +24,8 @@ pub enum PersistenceError {
     NotFound(String),
     #[error("invalid persistence argument: {0}")]
     InvalidArgument(String),
+    #[error("session \"{0}\" is currently locked by another active writer")]
+    SessionBusy(String),
     #[error("persistence backend is closed")]
     Closed,
     #[error("persistence backend error: {0}")]
@@ -30,6 +33,38 @@ pub enum PersistenceError {
 }
 
 pub type PersistenceResult<T> = Result<T, PersistenceError>;
+
+impl ToDiagnostic for PersistenceError {
+    fn to_diagnostic(&self) -> ErrorDiagnostic {
+        match self {
+            Self::Io(err) => ErrorDiagnostic::new("persistence.io", self.to_string())
+                .with_error_chain(err)
+                .with_hint("Verify disk permissions and free space for the sessions directory."),
+            Self::Serialization(err) => {
+                ErrorDiagnostic::new("persistence.serialization", self.to_string())
+                    .with_error_chain(err)
+            }
+            Self::NotFound(sid) => ErrorDiagnostic::new("persistence.not_found", self.to_string())
+                .with_ctx("sessionId", sid.clone())
+                .with_hint("Check session.list to confirm the session ID exists."),
+            Self::InvalidArgument(msg) => {
+                ErrorDiagnostic::new("persistence.invalid_argument", msg.clone())
+                    .with_hint("Check the session ID format and request arguments.")
+            }
+            Self::SessionBusy(sid) => {
+                ErrorDiagnostic::new("persistence.session_busy", self.to_string())
+                    .with_retryable(true)
+                    .with_ctx("sessionId", sid.clone())
+                    .with_hint(
+                        "Another active writer holds the lock for this session; close the other writer or retry shortly.",
+                    )
+            }
+            Self::Closed => ErrorDiagnostic::new("persistence.closed", self.to_string())
+                .with_hint("Persistence backend has already shut down."),
+            Self::Backend(msg) => ErrorDiagnostic::new("persistence.backend", msg.clone()),
+        }
+    }
+}
 
 /// 会话存储后端需要实现的最小持久化契约。
 ///

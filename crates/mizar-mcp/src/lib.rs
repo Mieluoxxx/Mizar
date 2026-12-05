@@ -858,6 +858,7 @@ async fn format_mcp_tool_result(mut res: Value) -> Result<ToolOutput, BoxError> 
         is_error,
         structured_content: structured,
         details: None,
+        error: None,
     })
 }
 

@@ -17,6 +17,7 @@ use crate::format::{
     scan_session_file, session_file_path,
 };
 use crate::index::{DirectoryIndex, FileStamp};
+use crate::lease::SessionWriteLease;
 
 const MAX_BATCH_COMMANDS: usize = 128;
 
@@ -54,7 +55,10 @@ pub enum WriteCmd {
         new_header: SessionHeader,
         reply: mpsc::SyncSender<PersistenceResult<LoadedSession>>,
     },
-    Flush(BarrierReply),
+    Flush {
+        session_id: Option<String>,
+        reply: BarrierReply,
+    },
     Shutdown(mpsc::SyncSender<PersistenceResult<()>>),
 }
 
@@ -95,9 +99,18 @@ struct WriterState {
     logger: Option<cordis::Logger>,
     pending: HashMap<String, SessionHeader>,
     materialized: HashMap<String, MaterializedSession>,
+    leases: HashMap<String, SessionWriteLease>,
 }
 
 impl WriterState {
+    fn ensure_lease(&mut self, id: &str) -> PersistenceResult<()> {
+        if self.leases.contains_key(id) {
+            return Ok(());
+        }
+        let lease = SessionWriteLease::acquire(&self.sessions_dir, id)?;
+        self.leases.insert(id.to_owned(), lease);
+        Ok(())
+    }
     fn lookup(&mut self, id: &str) -> PersistenceResult<bool> {
         let Some((path, summary, stamp)) =
             self.index
@@ -238,6 +251,7 @@ impl WriterState {
         if existing && buf.len() == 1 {
             return Ok(());
         }
+        self.ensure_lease(id)?;
         let mat = if existing {
             let mat = self.materialized.get_mut(id).unwrap();
             let stamp = append_bytes(&path, buf, mat.stamp)?;
@@ -346,6 +360,12 @@ impl WriterState {
                 "session \"{}\" already exists",
                 fresh_header.id
             )));
+        }
+        if let Err(err) = self.ensure_lease(&fresh_header.id) {
+            return match err {
+                PersistenceError::SessionBusy(_) => ForkOutcome::CallerErr(err),
+                other => ForkOutcome::StorageErr(other),
+            };
         }
         let mut bytes = Vec::new();
         let mut cache = HashMap::new();
@@ -463,7 +483,7 @@ fn append_bytes(
 fn stops_batch_collection(cmd: &WriteCmd) -> bool {
     matches!(
         cmd,
-        WriteCmd::Flush(_) | WriteCmd::ForkSession { .. } | WriteCmd::Shutdown(_)
+        WriteCmd::Flush { .. } | WriteCmd::ForkSession { .. } | WriteCmd::Shutdown(_)
     )
 }
 
@@ -500,8 +520,13 @@ pub(crate) fn run_indexed_writer(
         logger,
         pending: HashMap::new(),
         materialized: HashMap::new(),
+        leases: HashMap::new(),
     };
     let mut sticky_error: Option<String> = None;
+    // 记录自上次针对该会话 flush 以来发生跨进程写锁冲突的会话 ID：
+    // 即使写入批次与后续 `flush(Some(sid))` 不在同一批到达，也绝不会静默吞掉 `SessionBusy`，
+    // 同时不毒化写线程、不影响其他无锁会话与 `list_sessions`（`flush(None)`）。
+    let mut busy_errors: HashSet<String> = HashSet::new();
 
     let mut writes = Vec::with_capacity(MAX_BATCH_COMMANDS);
     while let Ok(first) = rx.recv() {
@@ -527,11 +552,22 @@ pub(crate) fn run_indexed_writer(
             for group in writes.chunk_by(|a, b| {
                 a.append_target().is_some() && a.append_target() == b.append_target()
             }) {
+                // 会话已撞锁后跳过该会话后续写入，直到 Flush/ForkSession 上报清除，
+                // 避免对端回合中途放锁导致前丢后写的半截撕裂日志。
+                if let Some(target) = group[0].append_target()
+                    && busy_errors.contains(target)
+                {
+                    continue;
+                }
                 let res = match &group[0] {
                     WriteCmd::CreateSession(header) => state.apply_create_session(header.clone()),
                     cmd => state.apply_group(cmd.append_target().unwrap(), group, &mut buffer),
                 };
                 if let Err(err) = res {
+                    if let PersistenceError::SessionBusy(ref sid) = err {
+                        busy_errors.insert(sid.clone());
+                        continue;
+                    }
                     let msg = err.to_string();
                     sticky_error = Some(msg.clone());
                     *last_error.lock().unwrap() = Some(msg);
@@ -551,6 +587,9 @@ pub(crate) fn run_indexed_writer(
                     reply,
                 } => {
                     let res = match write_res {
+                        Ok(()) if busy_errors.remove(&from_id) => {
+                            Err(PersistenceError::SessionBusy(from_id))
+                        }
                         Ok(()) => match state.exec_fork(&from_id, up_to_seq, &new_header) {
                             ForkOutcome::Ok(loaded) => Ok(*loaded),
                             ForkOutcome::CallerErr(err) => Err(err),
@@ -569,7 +608,18 @@ pub(crate) fn run_indexed_writer(
                     let _ = reply.send(write_res);
                     break;
                 }
-                WriteCmd::Flush(reply) => reply.send(write_res),
+                WriteCmd::Flush { session_id, reply } => {
+                    let res = match write_res {
+                        Ok(()) => match session_id {
+                            Some(sid) if busy_errors.remove(&sid) => {
+                                Err(PersistenceError::SessionBusy(sid))
+                            }
+                            _ => Ok(()),
+                        },
+                        Err(err) => Err(err),
+                    };
+                    reply.send(res);
+                }
                 _ => unreachable!("write commands are handled in groups"),
             }
         }

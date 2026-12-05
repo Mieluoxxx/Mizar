@@ -1,8 +1,10 @@
 # AGENTS.md
 
-Mizar 是 Rust 编写的终端 AI 编程 Agent（微内核 `cordis` + 多 crate 插件装配）。架构与模块目录按需查 [docs/plugins.md](docs/plugins.md)，本文件只记**全局硬边界与反直觉约束**。
+Mizar 是 Rust 编写的终端 AI 编程 Agent（微内核 `cordis` + 多 crate 插件装配）。设计理论与不变量见 [docs/cordis-paradigm.md](docs/cordis-paradigm.md)（arXiv:2608.25512 释义），架构与模块目录按需查 [docs/plugins.md](docs/plugins.md)，本文件只记**全局硬边界与反直觉约束**。
 
 ## 架构边界
+
+- **坚守 Cordis 范式**：改动 `crates/cordis`、插件生命周期或装配拓扑前先读 [docs/cordis-paradigm.md](docs/cordis-paradigm.md)；禁止重演 `v0.2.2`（拍扁 crate / 删除 `cordis` 退回静态装配）。
 
 - **零异步/运行时边界**：`mizar-client-core`、`mizar-tui-ui`、`mizar-llm-types`、`mizar-trajectory-core`、`mizar-image` 禁止引入 `tokio` / `cordis` / `reqwest` / `rquickjs`。
 - **零终端依赖边界**：`mizar-client`、`mizar-client-core` 与 `mizar-bridge` 禁止引入 `ratatui` / `crossterm` / `mizar-tui-ui`（确保 Merak Desktop 可直嵌与无头桥接零终端依赖）。

@@ -68,10 +68,11 @@ pub struct HttpErrorHints {
     pub ratelimit_limit_zero: bool,
 }
 
-/// 统一的 LLM 错误结构，携带稳定分类码、HTTP 状态码与建议重试等待时间。
+/// 统一的 LLM 错误结构，携带稳定分类码、进程内唯一追溯 ID、HTTP 状态码与建议重试等待时间。
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 #[error("{message}")]
 pub struct LlmError {
+    pub trace_id: String,
     pub code: LlmErrorCode,
     pub message: String,
     pub status: Option<u16>,
@@ -82,6 +83,7 @@ pub struct LlmError {
 impl LlmError {
     pub fn new(code: LlmErrorCode, message: impl Into<String>) -> Self {
         Self {
+            trace_id: crate::diagnostic::next_error_trace_id(),
             code,
             message: message.into(),
             status: None,
@@ -391,4 +393,58 @@ pub fn is_quota_exceeded(lower: &str) -> bool {
         || lower.contains("payment required")
         || lower.contains("billing_hard_limit_reached")
         || lower.contains("billing limit")
+}
+
+impl crate::diagnostic::ToDiagnostic for LlmError {
+    fn to_diagnostic(&self) -> crate::diagnostic::ErrorDiagnostic {
+        let hint = match self.code {
+            LlmErrorCode::NoAdapter => {
+                Some("Configure an LLM provider route before running a turn.")
+            }
+            LlmErrorCode::MissingCredential
+            | LlmErrorCode::InvalidCredential
+            | LlmErrorCode::Auth => {
+                Some("Check the configured API key, base URL, and provider permissions.")
+            }
+            LlmErrorCode::RateLimit => Some("Upstream rate limit hit; wait briefly and retry."),
+            LlmErrorCode::Quota => {
+                Some("Provider account balance or quota is exhausted; top up or switch providers.")
+            }
+            LlmErrorCode::ContextWindowExceeded => Some(
+                "Prompt exceeded the model context window; compact the session or reduce input size.",
+            ),
+            LlmErrorCode::PayloadTooLarge => {
+                Some("Request payload is too large; shrink attached images or prompt content.")
+            }
+            LlmErrorCode::InvalidRequest => Some(
+                "Check model ID, request parameters, and tool schemas for provider compatibility.",
+            ),
+            LlmErrorCode::Timeout | LlmErrorCode::Transport | LlmErrorCode::Server => {
+                Some("Transient upstream failure; retry the request.")
+            }
+            LlmErrorCode::Cancelled => Some("Request was cancelled by the caller."),
+            LlmErrorCode::ContentRefused
+            | LlmErrorCode::EmptyResponse
+            | LlmErrorCode::MalformedResponse
+            | LlmErrorCode::DuplicateProvider
+            | LlmErrorCode::Unknown => None,
+        };
+
+        let mut diag = crate::diagnostic::ErrorDiagnostic::new(
+            format!("llm.{}", self.code.as_str()),
+            self.message.clone(),
+        )
+        .with_trace_id(self.trace_id.clone())
+        .with_retryable(self.is_retryable());
+        if let Some(hint) = hint {
+            diag = diag.with_hint(hint);
+        }
+        if let Some(status) = self.status {
+            diag = diag.with_ctx("httpStatus", status.to_string());
+        }
+        if let Some(ms) = self.retry_after_ms {
+            diag = diag.with_ctx("retryAfterMs", ms.to_string());
+        }
+        diag
+    }
 }

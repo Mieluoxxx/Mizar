@@ -3,6 +3,7 @@
 pub mod blob;
 pub mod format;
 mod index;
+mod lease;
 pub mod writer;
 
 use std::path::{Path, PathBuf};
@@ -228,18 +229,21 @@ impl SessionPersistence for JsonlSessionPersistence {
         })
     }
 
-    fn flush(&self, _session_id: Option<&str>) -> PersistenceResult<()> {
+    fn flush(&self, session_id: Option<&str>) -> PersistenceResult<()> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.send_cmd(WriteCmd::Flush(BarrierReply::Sync(reply_tx)))?;
+        self.send_cmd(WriteCmd::Flush {
+            session_id: session_id.map(str::to_string),
+            reply: BarrierReply::Sync(reply_tx),
+        })?;
         reply_rx.recv().map_err(|_| PersistenceError::Closed)?
     }
 
-    fn flush_async(
-        &self,
-        _session_id: Option<String>,
-    ) -> BoxFuture<'static, PersistenceResult<()>> {
+    fn flush_async(&self, session_id: Option<String>) -> BoxFuture<'static, PersistenceResult<()>> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        let send_res = self.send_cmd(WriteCmd::Flush(BarrierReply::Async(reply_tx)));
+        let send_res = self.send_cmd(WriteCmd::Flush {
+            session_id,
+            reply: BarrierReply::Async(reply_tx),
+        });
         Box::pin(async move {
             send_res?;
             reply_rx.await.map_err(|_| PersistenceError::Closed)?

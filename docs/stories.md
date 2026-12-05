@@ -229,3 +229,13 @@
   - 粗体嵌套链接、带 title 链接、表格内链接、尖括号与裸 URL 均以链接色与下划线渲染且不残留原始 `[...](...)` 语法；句尾中文标点与外层右括号不被误吞入链接；危险 scheme 原样降级且不发出任何 OSC 8 控制序列。
   - Fullscreen 与 Inline 两种模式下输出字节流均包含成对闭合的 `\x1b]8;id=mizar-...;<url>\x1b\\` ... `\x1b]8;;\x1b\\`，跨行链接共享同一 `id` 且鼠标划词复制出的文本不含转义控制字节。
   - 鼠标悬停时整条链接（含跨行）联动高亮，底部状态栏左侧显示 `↗ <url>` 预览并在移开或滚动后恢复；拖拽选区优先复制文本不误打开浏览器；无拖拽单击或 `Cmd/Ctrl + Click` 触发系统打开器（SSH 会话下改为写入 OSC 52 剪贴板并提示使用终端原生 `Cmd+Click`）。
+
+## S19. 全链路可追溯报错（`ErrorDiagnostic` / `traceId`）与跨进程写租约（Agent）
+
+独立上下文的 Agent 使用本地构建的 `mizar bridge` 与 `mizar exec --json` 针对真实报错路径做端到端核验。
+
+| 操作 | 可观测结果 |
+| --- | --- |
+| 通过 `mizar bridge` 依次触发：(1) 未知 RPC 方法 / 畸形参数；(2) 模型调用畸形 JSON 参数工具、未激活工具与失败动态工具；(3) 上游 LLM 报错导致 `turn.completed(ok: false)`。 | 所有 RPC 报错的 `error.data` 均包含结构化 `ErrorDiagnostic`（`traceId`、`code`、`message`、`retryable`、`hint?`、`context?`），且同一 `traceId` 同步出现在 stderr `bridge.rpc` 日志中；模型侧工具报错 `content` 以 `[ERROR <code> \| trace=<traceId> \| retryable=<bool>]` 开头（框架可自愈错误按需附带 `Hint`），`agent.tool_result.errorDetail` 与 stderr `tools` 日志携带完全相同的 `traceId`；失败回合的 `turn.completed.errorDetail` 与 stderr `bridge.turn` 日志 `traceId` 一致。 |
+| 运行 `mizar exec --json` 触发输入校验错误或上游模型失败（且环境变量含密钥）。 | stdout JSON 终帧同时输出 `error` 与脱敏后的 `error_detail`（含 `traceId`、`code`、`retryable`），stderr 报错行打印相同的 `[<code> \| trace=<traceId>]` 且不泄露密钥。 |
+| 两个并发 `mizar bridge` 进程指向同一 `--sessions-dir`，进程 A 对会话 `s1` 完成写入并保持活跃，进程 B 尝试向 `s1` 写入，随后关闭进程 A 再重试。 | 进程 A 持有 `<sessions_dir>/.locks/s1.lock` OS 内核独占锁期间，进程 B 写入显式报 `persistence.session_busy`（可重试、不毒化写入线程）；进程 A 退出释放内核锁后，进程 B 恢复正常写入。 |
