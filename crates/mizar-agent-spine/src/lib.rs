@@ -91,6 +91,7 @@ pub enum AgentToolsMode {
 pub struct AgentSpineConfig {
     /// 文件工具允许访问的根目录。
     pub workspace: PathBuf,
+    pub identity: Option<String>,
     pub personality: Option<String>,
     pub agent: AgentLoopConfig,
     pub tools_mode: AgentToolsMode,
@@ -125,6 +126,7 @@ impl AgentSpineConfig {
 
         Self {
             workspace: workspace.into(),
+            identity: None,
             personality: None,
             agent: AgentLoopConfig::default(),
             tools_mode: default_mode,
@@ -148,6 +150,7 @@ impl AgentSpineConfig {
         let ws = workspace.into();
         Self {
             workspace: ws.clone(),
+            identity: None,
             personality: None,
             agent: AgentLoopConfig::default(),
             tools_mode: AgentToolsMode::Coding {
@@ -259,7 +262,7 @@ impl Plugin for AgentSpinePlugin {
             ctx.try_plugin(
                 SystemPrompt::plugin(),
                 SystemPromptConfig {
-                    identity: None,
+                    identity: config.identity,
                     personality: config.personality,
                     runtime_protocol: Some(DEFAULT_RUNTIME_PROTOCOL.to_string()),
                 },

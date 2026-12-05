@@ -479,6 +479,7 @@ impl FinishReason {
                 retry_after_ms,
                 should_retry,
             } => Some(LlmError {
+                trace_id: crate::diagnostic::next_error_trace_id(),
                 code,
                 message,
                 status,

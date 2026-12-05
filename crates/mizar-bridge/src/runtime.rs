@@ -1,27 +1,22 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use cordis::{Context, CordisError, Service};
-use mizar_agent_loop::{AgentLoop, AgentLoopConfig};
+use cordis::{Context, Fiber, Service};
+use mizar_agent_loop::AgentLoopConfig;
 use mizar_agent_spine::{
-    CliLlmOverride, EnvLlmOverride, load_mizar_config, load_mizar_config_isolated,
+    AgentSpineConfig, AgentSpinePlugin, AgentToolsMode, CliLlmOverride, EnvLlmOverride,
+    load_mizar_config, load_mizar_config_isolated,
 };
 use mizar_codemode::{CodemodeConfig, CodemodePlugin};
-use mizar_compaction::{CompactionConfig, CompactionRuntime};
 use mizar_llm::LlmRuntime;
 use mizar_llm_router::{LlmRouter, ProviderRouteConfig, RouterConfig};
+use mizar_llm_types::{env_secret_values, sanitize_diagnostic_text};
 use mizar_mcp::{McpManager, McpPluginConfig};
-use mizar_session::{SessionContextExt, SessionStore};
-use mizar_session_jsonl::{JsonlPersistenceConfig, JsonlPersistencePlugin};
+use mizar_session::{SERVICE_SESSION_PERSISTENCE, SessionPersistenceHandle};
 use mizar_skills::{SkillRegistry, SkillRegistryConfig, SkillsConfig, SkillsPlugin};
-use mizar_system_prompt::{DEFAULT_RUNTIME_PROTOCOL, SystemPrompt, SystemPromptConfig};
 use mizar_tool_search::{ToolSearchConfig, ToolSearchPlugin};
-use mizar_tools::ToolRuntime;
-use mizar_trajectory::{
-    RepeatGuardConfig, RepeatToolGuardPlugin, TrajectoryConfig, TrajectoryRuntime,
-};
 use tokio::sync::Notify;
 
 use crate::bridge_plugin::{BridgePlugin, BridgeState};
@@ -39,6 +34,7 @@ pub struct BridgeCliConfig {
 
 pub struct StartedRuntime {
     pub app: Context,
+    pub bridge_scope: Fiber,
     pub state: Arc<BridgeState>,
     pub active_provider: String,
     pub active_model: Option<String>,
@@ -58,51 +54,15 @@ pub async fn start_runtime(
     let app = Context::new();
     // Keep stdout exclusive for NDJSON JSON-RPC 2.0 frames.
     app.logger().set_handler(|rec| {
-        eprintln!("[{}] {} {}", rec.tag, rec.name, rec.message);
+        let secrets = env_secret_values();
+        let clean = sanitize_diagnostic_text(&rec.message, &secrets);
+        eprintln!("[{}] {} {}", rec.tag, rec.name, clean);
     });
 
     let workspace = cfg
         .workspace
         .canonicalize()
         .unwrap_or_else(|_| cfg.workspace.clone());
-    let default_cwd = workspace.display().to_string();
-
-    app.try_plugin(LlmRuntime::plugin(), ())
-        .map_err(|e| format!("failed to mount LlmRuntime: {e}"))?;
-
-    if let Some(ref sessions_dir) = cfg.sessions_dir {
-        app.try_plugin(
-            JsonlPersistencePlugin,
-            JsonlPersistenceConfig::new(sessions_dir.clone()),
-        )
-        .map_err(|e| format!("failed to mount JsonlPersistencePlugin: {e}"))?;
-    }
-
-    app.try_plugin(SessionStore::plugin(), ())
-        .map_err(|e| format!("failed to mount SessionStore: {e}"))?;
-    app.try_inject(["sessions"], move |c| {
-        let cwd = default_cwd.clone();
-        async move {
-            if let Ok(sessions) = c.sessions() {
-                sessions.set_default_cwd(Some(cwd));
-            }
-            Ok::<_, CordisError>(())
-        }
-    })
-    .map_err(|e| format!("failed to configure SessionStore default_cwd: {e}"))?;
-
-    app.try_plugin(ToolRuntime::plugin(), ())
-        .map_err(|e| format!("failed to mount ToolRuntime: {e}"))?;
-
-    app.try_plugin(
-        SystemPrompt::plugin(),
-        SystemPromptConfig {
-            identity: cfg.identity.clone(),
-            personality: cfg.personality.clone(),
-            runtime_protocol: Some(DEFAULT_RUNTIME_PROTOCOL.to_string()),
-        },
-    )
-    .map_err(|e| format!("failed to mount SystemPrompt: {e}"))?;
 
     let (router_cfg, active_provider, active_model, mock_mode) = if cfg.mock {
         (
@@ -145,21 +105,23 @@ pub async fn start_runtime(
         }
     };
 
-    app.try_plugin(
-        AgentLoop::plugin(),
-        AgentLoopConfig {
-            provider: Some(active_provider.clone()),
-            model: active_model.clone(),
-            ..AgentLoopConfig::default()
-        },
-    )
-    .map_err(|e| format!("failed to mount AgentLoop: {e}"))?;
+    let mut spine_cfg = AgentSpineConfig::new(&workspace);
+    spine_cfg.tools_mode = AgentToolsMode::None;
+    spine_cfg.identity = cfg.identity;
+    spine_cfg.personality = cfg.personality;
+    spine_cfg.sessions_dir = cfg.sessions_dir.clone();
+    spine_cfg.session_title = None;
+    spine_cfg.agent = AgentLoopConfig {
+        provider: Some(active_provider.clone()),
+        model: active_model.clone(),
+        ..AgentLoopConfig::default()
+    };
+
+    app.try_plugin(AgentSpinePlugin, spine_cfg)
+        .map_err(|e| format!("failed to mount AgentSpinePlugin: {e}"))?;
 
     app.try_plugin(LlmRouter::plugin(), router_cfg)
         .map_err(|e| format!("failed to mount LlmRouter: {e}"))?;
-
-    app.try_plugin(CompactionRuntime::plugin(), CompactionConfig::default())
-        .map_err(|e| format!("failed to mount CompactionRuntime: {e}"))?;
 
     app.try_plugin(ToolSearchPlugin, ToolSearchConfig::default())
         .map_err(|e| format!("failed to mount ToolSearchPlugin: {e}"))?;
@@ -175,6 +137,11 @@ pub async fn start_runtime(
     app.try_plugin(SkillsPlugin, skills_cfg)
         .map_err(|e| format!("failed to mount SkillsPlugin: {e}"))?;
 
+    let bridge_scope = app
+        .try_scope("bridge-connection")
+        .map_err(|e| format!("failed to create bridge scope: {e}"))?;
+    let scope_ctx = bridge_scope.ctx();
+
     let mcp_cfg = McpPluginConfig {
         workspace: workspace.clone(),
         global_config_dir: None,
@@ -184,18 +151,13 @@ pub async fn start_runtime(
         auto_enable_codemode: true,
         background_connect: true,
     };
-    let mcp_fiber = app
+    let mcp_fiber = scope_ctx
         .try_plugin(McpManager::plugin(), mcp_cfg)
         .map_err(|e| format!("failed to mount McpManager: {e}"))?;
 
-    app.try_plugin(TrajectoryRuntime::plugin(), TrajectoryConfig::default())
-        .map_err(|e| format!("failed to mount TrajectoryRuntime: {e}"))?;
-
-    app.try_plugin(RepeatToolGuardPlugin, RepeatGuardConfig::default())
-        .map_err(|e| format!("failed to mount RepeatToolGuardPlugin: {e}"))?;
-
     let state = BridgeState::new(
         app.clone(),
+        scope_ctx.clone(),
         peer,
         workspace,
         cfg.isolated,
@@ -206,15 +168,35 @@ pub async fn start_runtime(
         shutdown,
     );
 
-    app.try_plugin(
-        BridgePlugin {
-            state: Arc::clone(&state),
-        },
-        (),
-    )
-    .map_err(|e| format!("failed to mount BridgePlugin: {e}"))?;
+    scope_ctx
+        .try_plugin(
+            BridgePlugin {
+                state: Arc::clone(&state),
+            },
+            (),
+        )
+        .map_err(|e| format!("failed to mount BridgePlugin: {e}"))?;
 
-    wait_for_core_services(&app).await?;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        app.wait_services_ready(&["agentLoop", "sessions", "llm", "systemPrompt"]),
+    )
+    .await
+    .map_err(|_| "timed out waiting for core services".to_string())?
+    .map_err(|e| format!("core services failed to become ready: {e}"))?;
+    app.wait_all_settled().await;
+
+    if let Some(ref dir) = cfg.sessions_dir
+        && app
+            .get::<SessionPersistenceHandle>(SERVICE_SESSION_PERSISTENCE)
+            .is_none()
+    {
+        app.fiber().dispose().await;
+        return Err(format!(
+            "session persistence failed to initialize for {}",
+            dir.display()
+        ));
+    }
 
     if let Some(llm) = app.get::<LlmRuntime>("llm") {
         llm.set_default_provider(Some(active_provider.clone()));
@@ -222,65 +204,9 @@ pub async fn start_runtime(
 
     Ok(StartedRuntime {
         app,
+        bridge_scope,
         state,
         active_provider,
         active_model,
     })
-}
-
-async fn wait_for_core_services(ctx: &Context) -> Result<(), String> {
-    if ctx.get::<AgentLoop>("agentLoop").is_none()
-        || ctx.get::<SessionStore>("sessions").is_none()
-        || ctx.get::<LlmRuntime>("llm").is_none()
-        || ctx.get::<SystemPrompt>("systemPrompt").is_none()
-    {
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let tx = Arc::new(Mutex::new(Some(tx)));
-        let probe = ctx
-            .try_inject(
-                ["agentLoop", "sessions", "llm", "systemPrompt"],
-                move |_| {
-                    let tx = Arc::clone(&tx);
-                    async move {
-                        if let Some(sender) = tx.lock().unwrap().take() {
-                            let _ = sender.send(());
-                        }
-                        Ok::<_, CordisError>(())
-                    }
-                },
-            )
-            .map_err(|e| format!("probe inject failed: {e}"))?;
-
-        let wait_res = tokio::time::timeout(Duration::from_secs(5), rx).await;
-        probe.dispose().await;
-        wait_res
-            .map_err(|_| "timed out waiting for core services".to_string())?
-            .map_err(|_| "core service probe dropped".to_string())?;
-    }
-
-    let mut seen = std::collections::HashSet::new();
-    loop {
-        let mut waited = false;
-        for fiber in ctx
-            .registry()
-            .values()
-            .into_iter()
-            .flat_map(|rt| rt.fibers())
-        {
-            let new = fiber.uid().is_some_and(|uid| seen.insert(uid));
-            if new
-                || matches!(
-                    fiber.state(),
-                    cordis::FiberState::Loading | cordis::FiberState::Unloading
-                )
-            {
-                let _ = fiber.wait_settled().await;
-                waited = true;
-            }
-        }
-        if !waited {
-            break;
-        }
-    }
-    Ok(())
 }

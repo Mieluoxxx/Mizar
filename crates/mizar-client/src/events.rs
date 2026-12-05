@@ -1,6 +1,6 @@
 //! 客户端事件订阅、后端枚举投影、核心服务就绪等待与活跃任务代次控制器。
 
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use cordis::{Context, CordisError, DisposableHandle, LogLevel, LogRecord};
@@ -22,8 +22,8 @@ use mizar_agent_spine::{
 use mizar_client_core::{
     ClientEvent, UiAgentStatus, UiLogLevel, UiLogRecord, UiStepOutcome, UiTurnEndReason,
 };
-use mizar_llm::{ImageAttachment, LlmRuntime};
-use mizar_session::{EVENT_SESSION_TITLE_UPDATED, SessionStore, SessionTitleUpdatedPayload};
+use mizar_llm::ImageAttachment;
+use mizar_session::{EVENT_SESSION_TITLE_UPDATED, SessionTitleUpdatedPayload};
 use mizar_trajectory::{EVENT_TRAJECTORY_ANOMALY, TrajectoryAnomalyEvent};
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -536,57 +536,18 @@ where
 
 /// 等待 `agentLoop`、`sessions`、`llm` 核心服务以及所有已挂载插件就绪（消除异步挂载竞态）。
 pub async fn wait_for_services(ctx: &Context) -> Result<(), WaitServicesError> {
-    if ctx
-        .get::<mizar_agent_loop::AgentLoop>("agentLoop")
-        .is_none()
-        || ctx.get::<SessionStore>("sessions").is_none()
-        || ctx.get::<LlmRuntime>("llm").is_none()
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        ctx.wait_services_ready(&["agentLoop", "sessions", "llm"]),
+    )
+    .await
     {
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let tx = Arc::new(Mutex::new(Some(tx)));
-        let probe = ctx.try_inject(["agentLoop", "sessions", "llm"], move |_| {
-            let tx = Arc::clone(&tx);
-            async move {
-                if let Some(sender) = tx.lock().unwrap().take() {
-                    let _ = sender.send(());
-                }
-                Ok::<_, CordisError>(())
-            }
-        })?;
-        let wait_res = tokio::time::timeout(Duration::from_secs(5), rx).await;
-        probe.dispose().await;
-        match wait_res {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => return Err(WaitServicesError::ProbeDropped),
-            Err(_) => return Err(WaitServicesError::Timeout),
-        }
+        Ok(Ok(())) => {}
+        Ok(Err(CordisError::InactiveEffect)) => return Err(WaitServicesError::ProbeDropped),
+        Ok(Err(err)) => return Err(WaitServicesError::Cordis(err)),
+        Err(_) => return Err(WaitServicesError::Timeout),
     }
 
-    // 插件在 apply() 内通过 ctx.try_inject 派生的子 fiber 可能在首轮快照之后出现，
-    // 需迭代直到不再产生新 fiber 且全部落稳（PENDING 态子 fiber 的 inertia 为 false，不会阻塞）。
-    let mut seen = std::collections::HashSet::new();
-    loop {
-        let mut waited = false;
-        for fiber in ctx
-            .registry()
-            .values()
-            .into_iter()
-            .flat_map(|rt| rt.fibers())
-        {
-            let new = fiber.uid().is_some_and(|uid| seen.insert(uid));
-            if new
-                || matches!(
-                    fiber.state(),
-                    cordis::FiberState::Loading | cordis::FiberState::Unloading
-                )
-            {
-                let _ = fiber.wait_settled().await;
-                waited = true;
-            }
-        }
-        if !waited {
-            break;
-        }
-    }
+    ctx.wait_all_settled().await;
     Ok(())
 }

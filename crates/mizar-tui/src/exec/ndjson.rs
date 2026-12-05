@@ -12,7 +12,7 @@ use mizar_session::{
 use mizar_trajectory::TraceUsageSummary;
 use serde_json::{Value, json};
 
-use super::{is_secret_key, sanitize_sorted};
+use mizar_llm::{is_secret_key, sanitize_diagnostic_text};
 
 pub(super) fn now_ms() -> u128 {
     SystemTime::now()
@@ -45,7 +45,7 @@ fn arguments_preview(raw: &str, secrets: &[String]) -> String {
                     redact(item, secrets);
                 }
             }
-            Value::String(text) => *text = sanitize_sorted(text, secrets),
+            Value::String(text) => *text = sanitize_diagnostic_text(text, secrets),
             _ => {}
         }
     }
@@ -53,9 +53,9 @@ fn arguments_preview(raw: &str, secrets: &[String]) -> String {
     let clean = match serde_json::from_str(raw) {
         Ok(mut value) => {
             redact(&mut value, secrets);
-            sanitize_sorted(&value.to_string(), secrets)
+            sanitize_diagnostic_text(&value.to_string(), secrets)
         }
-        Err(_) => sanitize_sorted(raw, secrets),
+        Err(_) => sanitize_diagnostic_text(raw, secrets),
     };
     clean.chars().take(512).collect()
 }
@@ -262,7 +262,7 @@ pub(super) fn subscribe(
                 } => Some(arguments_preview(arguments, &secrets)),
                 SessionEvent::Trace {
                     detail: SessionTraceEvent::StepRetry { reason, .. },
-                } => Some(sanitize_sorted(reason, &secrets)),
+                } => Some(sanitize_diagnostic_text(reason, &secrets)),
                 _ => None,
             };
             events.lock().unwrap().on_entry(&ev.entry, diagnostic);

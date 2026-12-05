@@ -13,7 +13,7 @@ use mizar_agent_loop::{
     EVENT_AGENT_TURN_START, EVENT_AGENT_USAGE,
 };
 use mizar_compaction::{CompactionEndEvent, EVENT_COMPACTION_END};
-use mizar_llm_types::ImageAttachment;
+use mizar_llm_types::{ErrorDiagnostic, ImageAttachment, env_secret_values};
 use mizar_session::{Session, SessionHeader};
 use mizar_tools::{
     ToolAnnotations, ToolCallContext, ToolDefinition, ToolExecutionMode, ToolExposure,
@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 
-use crate::rpc::{RpcError, RpcPeer, rpc_params};
+use crate::rpc::{RpcPeer, rpc_params};
 
 pub const DEFAULT_TOOL_INVOKE_TIMEOUT_SECS: u64 = 120;
 
@@ -54,6 +54,7 @@ struct HistoryVersion {
 
 pub struct BridgeState {
     pub ctx: Context,
+    pub scope_ctx: Context,
     pub peer: RpcPeer,
     pub workspace: PathBuf,
     pub isolated: bool,
@@ -75,6 +76,7 @@ impl BridgeState {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         ctx: Context,
+        scope_ctx: Context,
         peer: RpcPeer,
         workspace: PathBuf,
         isolated: bool,
@@ -86,6 +88,7 @@ impl BridgeState {
     ) -> Arc<Self> {
         Arc::new(Self {
             ctx,
+            scope_ctx,
             peer,
             workspace,
             isolated,
@@ -281,7 +284,19 @@ pub fn build_dynamic_tool_definition(
                         }
                         Ok(out)
                     }
-                    Err(RpcError { message, .. }) => Ok(ToolOutput::error(message)),
+                    Err(rpc_err) => {
+                        let diag = ErrorDiagnostic::new(
+                            if rpc_err.code == -32001 {
+                                "bridge.tool_invoke_timeout"
+                            } else {
+                                "bridge.tool_invoke_failed"
+                            },
+                            rpc_err.message,
+                        )
+                        .with_retryable(rpc_err.code == -32001)
+                        .with_ctx("rpcCode", rpc_err.code.to_string());
+                        Ok(ToolOutput::diagnostic(diag))
+                    }
                 }
             }
         },
@@ -482,6 +497,10 @@ fn subscribe_events(ctx: &Context, state: Arc<BridgeState>) -> Result<(), Cordis
     {
         let peer = state.peer.clone();
         ctx.on(EVENT_AGENT_TOOL_RESULT, move |ev: &AgentToolResultEvent| {
+            let error_detail = ev
+                .error
+                .as_ref()
+                .map(|d| d.clone().sanitized(&env_secret_values()));
             peer.notify_params(
                 "agent.tool_result",
                 rpc_params! {
@@ -492,6 +511,7 @@ fn subscribe_events(ctx: &Context, state: Arc<BridgeState>) -> Result<(), Cordis
                     is_error: ev.is_error,
                     blocked: ev.blocked,
                     details: &ev.details,
+                    error_detail: &error_detail,
                 },
             );
         })?;

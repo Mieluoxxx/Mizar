@@ -4,15 +4,18 @@
 //! 每个插件拿到一个绑定了自己 `Fiber` 的子 `Context`。
 
 use std::any::Any;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::events::{AggregateError, EventOptions, EventsService, Next};
-use crate::fiber::{Cleanup, CordisError, DisposableHandle, Fiber};
+use crate::fiber::{Cleanup, CordisError, DisposableHandle, Fiber, FiberState};
 use crate::logger::Logger;
 use crate::reflect::ReflectService;
-use crate::registry::{Inject, IntoPluginReturn, Plugin, RegistryService};
+use crate::registry::{Inject, IntoPluginReturn, Plugin, PluginDef, RegistryService};
 use crate::utils::BoxError;
+
+pub(crate) type RealmMap = BTreeMap<String, String>;
 
 pub(crate) struct RootContext {
     pub(crate) logger: Logger,
@@ -27,6 +30,7 @@ pub(crate) struct RootContext {
 pub struct Context {
     root: Arc<RootContext>,
     fiber: Fiber,
+    realms: Arc<RealmMap>,
 }
 
 impl Default for Context {
@@ -46,15 +50,27 @@ impl Context {
             root_fiber: Fiber::new_root(weak.clone()),
         });
         let fiber = root.root_fiber.clone();
-        Self { root, fiber }
+        Self {
+            root,
+            fiber,
+            realms: Arc::new(BTreeMap::new()),
+        }
     }
 
-    pub(crate) fn from_parts(root: Arc<RootContext>, fiber: Fiber) -> Self {
-        Self { root, fiber }
+    pub(crate) fn from_parts(root: Arc<RootContext>, fiber: Fiber, realms: Arc<RealmMap>) -> Self {
+        Self {
+            root,
+            fiber,
+            realms,
+        }
     }
 
     pub(crate) fn root_arc(&self) -> Arc<RootContext> {
         Arc::clone(&self.root)
+    }
+
+    pub(crate) fn realms_arc(&self) -> Arc<RealmMap> {
+        Arc::clone(&self.realms)
     }
 
     /// 根 `Context`。
@@ -62,6 +78,7 @@ impl Context {
         Self {
             root: Arc::clone(&self.root),
             fiber: self.root.root_fiber.clone(),
+            realms: Arc::new(BTreeMap::new()),
         }
     }
 
@@ -70,6 +87,104 @@ impl Context {
         Self {
             root: Arc::clone(&self.root),
             fiber,
+            realms: Arc::clone(&self.realms),
+        }
+    }
+
+    /// 为指定服务名创建隔离域子上下文（对应 `ctx.isolate(name, realm)`）。
+    pub fn isolate(&self, service_name: impl Into<String>, realm: impl Into<String>) -> Self {
+        let mut next = (*self.realms).clone();
+        next.insert(service_name.into(), realm.into());
+        Self {
+            root: Arc::clone(&self.root),
+            fiber: self.fiber.clone(),
+            realms: Arc::new(next),
+        }
+    }
+
+    /// 查询当前上下文对某服务名的隔离域标签（未隔离时返回 `None`）。
+    pub fn realm_of(&self, service_name: &str) -> Option<&str> {
+        self.realms.get(service_name).map(String::as_str)
+    }
+
+    /// 创建轻量命名子 `Fiber` 作用域，便于在退出时通过 `scope.dispose().await` 整批撤销其下所有订阅与插件。
+    pub fn try_scope(&self, name: impl Into<String>) -> Result<Fiber, CordisError> {
+        self.try_plugin(PluginDef::<()>::sync(name, |_, ()| ()), ())
+    }
+
+    /// 创建轻量命名子 `Fiber` 作用域（不可用时 panic）。
+    pub fn scope(&self, name: impl Into<String>) -> Fiber {
+        self.try_scope(name)
+            .expect("cannot create child scope on inactive context")
+    }
+
+    /// 等待给定服务名列表在当前隔离域下全部进入 `ACTIVE`。
+    pub async fn wait_services_ready(&self, services: &[&str]) -> Result<(), CordisError> {
+        if services.is_empty() {
+            return Ok(());
+        }
+        let all_ready = services.iter().all(|name| {
+            self.root
+                .reflect
+                .get_impl_in_realm(name, self.realm_of(name), true)
+                .is_some()
+        });
+        if all_ready {
+            return Ok(());
+        }
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let tx = Arc::new(Mutex::new(Some(tx)));
+        let deps: Vec<&str> = services.to_vec();
+        let probe = self.try_inject(deps, move |_| {
+            let tx = Arc::clone(&tx);
+            async move {
+                if let Some(sender) = tx.lock().unwrap().take() {
+                    let _ = sender.send(());
+                }
+                Ok::<_, CordisError>(())
+            }
+        })?;
+
+        // 防止外层 `tokio::time::timeout` 取消 future 时探针 Fiber 泄漏留在注册表。
+        struct ProbeGuard(Option<Fiber>);
+        impl Drop for ProbeGuard {
+            fn drop(&mut self) {
+                if let Some(fiber) = self.0.take() {
+                    drop(fiber.dispose());
+                }
+            }
+        }
+        let mut guard = ProbeGuard(Some(probe));
+
+        let res = rx.await.map_err(|_| CordisError::InactiveEffect);
+        if let Some(probe) = guard.0.take() {
+            probe.dispose().await;
+        }
+        res
+    }
+
+    /// 迭代等待注册表中所有处于 `Loading` / `Unloading` 的 Fiber 收敛至稳定态。
+    pub async fn wait_all_settled(&self) {
+        let mut seen = HashSet::new();
+        loop {
+            let mut waited = false;
+            for fiber in self
+                .root
+                .registry
+                .values()
+                .into_iter()
+                .flat_map(|rt| rt.fibers())
+            {
+                let is_new = fiber.uid().is_some_and(|uid| seen.insert(uid));
+                if is_new || matches!(fiber.state(), FiberState::Loading | FiberState::Unloading) {
+                    let _ = fiber.wait_settled().await;
+                    waited = true;
+                }
+            }
+            if !waited {
+                break;
+            }
         }
     }
 
@@ -156,9 +271,11 @@ impl Context {
         self.provide(name, Arc::new(value))
     }
 
-    /// 按名字取服务（无需 `inject`，取不到或未激活返回 `None`）。适合可选依赖。
+    /// 按名字取服务（无需 `inject`，取不到或未激活返回 `None`，遵循当前隔离域）。适合可选依赖。
     pub fn get<T: Send + Sync + 'static>(&self, name: &str) -> Option<Arc<T>> {
-        self.root.reflect.get(name)
+        self.root
+            .reflect
+            .get_in_realm(name, self.realm_of(name), true)
     }
 
     /// 按 `ctx.xxx` 规则读取已注入的服务：

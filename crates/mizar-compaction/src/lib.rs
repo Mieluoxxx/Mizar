@@ -49,6 +49,21 @@ pub enum CompactionError {
     AlreadyRunning(String),
 }
 
+impl mizar_llm::ToDiagnostic for CompactionError {
+    fn to_diagnostic(&self) -> mizar_llm::ErrorDiagnostic {
+        match self {
+            Self::Cordis(err) => mizar_llm::cordis_error_diagnostic(err),
+            Self::Llm(err) => err.to_diagnostic(),
+            Self::AlreadyRunning(sid) => {
+                mizar_llm::ErrorDiagnostic::new("compaction.already_running", self.to_string())
+                    .with_retryable(true)
+                    .with_ctx("sessionId", sid.clone())
+                    .with_hint("Wait for the in-progress compaction on this session to complete.")
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CompactionTrigger {

@@ -4,13 +4,13 @@ use std::sync::{Arc, RwLock};
 use cordis::Service;
 use mizar_agent_loop::{AgentLoopContextExt, RunOptions};
 use mizar_compaction::{CompactionRuntime, ManualCompactOptions};
-use mizar_llm::LlmContextExt;
+use mizar_llm::{LlmContextExt, ToDiagnostic};
 use mizar_llm_router::{LlmRouter, RouterConfig};
-use mizar_llm_types::{ImageAttachment, ReasoningEffort};
+use mizar_llm_types::{ErrorDiagnostic, ImageAttachment, ReasoningEffort, env_secret_values};
 use mizar_mcp::{
     McpConnectionState, McpManager, McpPluginConfig, McpServerConfig, McpServerStatus,
 };
-use mizar_session::{SessionContextExt, SessionCreateOptions, SessionListQuery};
+use mizar_session::{PersistenceError, SessionContextExt, SessionCreateOptions, SessionListQuery};
 use mizar_system_prompt::{PromptSection, SystemPromptContextExt};
 use mizar_tools::ToolsContextExt;
 use serde::Deserialize;
@@ -28,7 +28,8 @@ pub async fn dispatch_rpc(
     method: String,
     params: Value,
 ) -> Result<Value, RpcError> {
-    match method.as_str() {
+    let logger = state.ctx.logger_named("bridge.rpc");
+    let res = match method.as_str() {
         "runtime.info" => handle_runtime_info(state).await,
         "runtime.shutdown" => Ok(json!({ "ok": true })),
         "router.reload" => handle_router_reload(state, params).await,
@@ -59,7 +60,26 @@ pub async fn dispatch_rpc(
         "turn.run" => handle_turn_run(state, params).await,
         "turn.cancel" => handle_turn_cancel(state, params).await,
         _ => Err(RpcError::method_not_found(&method)),
+    };
+    if let Err(ref err) = res {
+        logger.warn(format!(
+            "method={method} rpcCode={} trace={} code={} msg={:?}",
+            err.code,
+            err.trace_id().unwrap_or("-"),
+            err.diagnostic_code().unwrap_or("rpc.error"),
+            err.message,
+        ));
     }
+    res
+}
+
+fn persistence_rpc_error(err: PersistenceError) -> RpcError {
+    let rpc_code = if matches!(err, PersistenceError::SessionBusy(_)) {
+        -32006
+    } else {
+        -32603
+    };
+    RpcError::from_diagnostic(rpc_code, err.to_diagnostic())
 }
 
 fn parse_params<T: for<'de> Deserialize<'de>>(params: Value) -> Result<T, RpcError> {
@@ -217,7 +237,7 @@ async fn handle_session_list(state: Arc<BridgeState>, params: Value) -> Result<V
                 cwd: p.cwd,
                 limit: p.limit,
             })
-            .map_err(|e| RpcError::internal(format!("list sessions failed: {e}")))?;
+            .map_err(persistence_rpc_error)?;
         Ok(json!({ "sessions": headers }))
     })
     .await
@@ -311,7 +331,7 @@ async fn handle_session_fork(state: Arc<BridgeState>, params: Value) -> Result<V
                 fork_seq: None,
             },
         )
-        .map_err(|e| RpcError::internal(format!("fork failed: {e}")))?;
+        .map_err(persistence_rpc_error)?;
     Ok(json!({
         "sessionId": child.id,
         "header": child.header(),
@@ -354,7 +374,7 @@ async fn handle_session_compact(state: Arc<BridgeState>, params: Value) -> Resul
             state.stop_runs.child_token(),
         )
         .await
-        .map_err(|e| RpcError::internal(format!("compact failed: {e}")))?;
+        .map_err(|e| RpcError::from_diagnostic(-32603, e.to_diagnostic()))?;
     Ok(json!({
         "outcome": report.outcome.as_str(),
         "trigger": report.trigger.as_str(),
@@ -624,7 +644,7 @@ async fn handle_mcp_reload(state: Arc<BridgeState>, params: Value) -> Result<Val
     };
 
     let fiber = state
-        .ctx
+        .scope_ctx
         .try_plugin(McpManager::plugin(), cfg)
         .map_err(|e| RpcError::internal(format!("failed to mount McpManager: {e}")))?;
     let _ = fiber.wait_settled().await;
@@ -683,15 +703,18 @@ struct TurnRunParams {
 
 async fn handle_turn_run(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
     let p: TurnRunParams = parse_params(params)?;
+    if state.stop_runs.is_cancelled() {
+        return Err(RpcError::app(-32006, "bridge is shutting down"));
+    }
+    let agent_loop = state
+        .ctx
+        .agent_loop()
+        .map_err(|e| RpcError::internal(format!("agentLoop unavailable: {e}")))?;
     let sessions = state
         .ctx
         .sessions()
         .map_err(|e| RpcError::internal(format!("sessions unavailable: {e}")))?;
     let session = sessions.get_or_create(Some(p.session_id.clone()));
-    let agent_loop = state
-        .ctx
-        .agent_loop()
-        .map_err(|e| RpcError::internal(format!("agentLoop unavailable: {e}")))?;
 
     let run_id = uuid::Uuid::new_v4().to_string();
     let cancel = state.stop_runs.child_token();
@@ -758,13 +781,23 @@ async fn handle_turn_run(state: Arc<BridgeState>, params: Value) -> Result<Value
                 );
             }
             Err(err) => {
+                let diag: ErrorDiagnostic = err
+                    .to_diagnostic()
+                    .with_ctx("sessionId", &sid)
+                    .with_ctx("runId", &run_id)
+                    .sanitized(&env_secret_values());
+                state_task
+                    .ctx
+                    .logger_named("bridge.turn")
+                    .error(diag.format_for_log());
                 state_task.peer.notify_params(
                     "turn.completed",
                     rpc_params! {
                         run_id: &run_id,
                         session_id: &sid,
                         ok: false,
-                        error: err.to_string(),
+                        error: &diag.message,
+                        error_detail: &diag,
                     },
                 );
             }

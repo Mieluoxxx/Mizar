@@ -14,6 +14,7 @@ import type {
   BridgeReadyEvent,
   CompactReport,
   DynamicToolSpec,
+  ErrorDiagnostic,
   JsonRpcErrorObject,
   JsonRpcId,
   JsonRpcNotification,
@@ -33,15 +34,26 @@ import type {
   UnexpectedExitInfo,
 } from "./types.js";
 
+function parseErrorDiagnostic(data: unknown): ErrorDiagnostic | undefined {
+  if (typeof data !== "object" || data === null) return undefined;
+  const record = data as Record<string, unknown>;
+  if (typeof record.traceId !== "string" || typeof record.code !== "string") {
+    return undefined;
+  }
+  return data as ErrorDiagnostic;
+}
+
 export class MizarRpcError extends Error {
   readonly code: number;
   readonly data?: unknown;
+  readonly diagnostic?: ErrorDiagnostic;
 
   constructor(err: JsonRpcErrorObject) {
     super(err.message);
     this.name = "MizarRpcError";
     this.code = err.code;
     this.data = err.data;
+    this.diagnostic = parseErrorDiagnostic(err.data);
   }
 }
 

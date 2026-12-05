@@ -242,7 +242,9 @@ impl DirectoryIndex {
         }
         for item in fs::read_dir(root)? {
             let dir = item?.path();
-            if dir != blobs {
+            if dir != blobs
+                && dir.file_name().and_then(|n| n.to_str()) != Some(crate::lease::LOCKS_DIR_NAME)
+            {
                 self.visit_bucket(&dir, &mut visit)?;
             }
         }

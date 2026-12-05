@@ -13,10 +13,20 @@ export interface JsonRpcNotification {
   params?: unknown;
 }
 
+export interface ErrorDiagnostic {
+  traceId: string;
+  code: string;
+  message: string;
+  retryable: boolean;
+  hint?: string;
+  causes?: string[];
+  context?: Record<string, string>;
+}
+
 export interface JsonRpcErrorObject {
   code: number;
   message: string;
-  data?: unknown;
+  data?: ErrorDiagnostic | unknown;
 }
 
 export interface JsonRpcResponse {
@@ -204,6 +214,7 @@ export interface TurnCompletedEvent {
   lastStepOutcome?: string | null;
   steps?: number;
   error?: string;
+  errorDetail?: ErrorDiagnostic;
 }
 
 export interface AgentTextDeltaEvent {
@@ -241,6 +252,7 @@ export interface AgentToolResultEvent {
   isError: boolean;
   blocked: boolean;
   details: unknown;
+  errorDetail?: ErrorDiagnostic | null;
 }
 
 export interface AgentStepStartEvent {
