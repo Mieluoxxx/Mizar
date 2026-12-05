@@ -507,33 +507,45 @@ fn default_tokio_worker_threads(parallelism: usize) -> usize {
     parallelism.clamp(2, 4)
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    tokio::runtime::Builder::new_multi_thread()
         .worker_threads(default_tokio_worker_threads(workers))
         .enable_all()
-        .build()?;
-    runtime.block_on(async_main())
+        .build()
 }
 
-async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some((cmd, rest)) = raw_args.split_first() {
-        let result = match cmd.as_str() {
-            "bridge" => Some(mizar_bridge::run_bridge_cli(rest).await),
-            "update" => Some(run_update_cli(rest).await),
-            "install-tools" => Some(run_install_tools_cli(rest).await),
-            _ => None,
-        };
-        if let Some(result) = result {
-            if let Err(err) = result {
-                eprintln!("error: {err}");
-                std::process::exit(1);
+    if let Some((cmd, rest)) = raw_args.split_first()
+        && matches!(cmd.as_str(), "bridge" | "update" | "install-tools")
+    {
+        let dispatch = async {
+            match cmd.as_str() {
+                "bridge" => mizar_bridge::run_bridge_cli(rest).await,
+                "update" => run_update_cli(rest).await,
+                _ => run_install_tools_cli(rest).await,
             }
-            return Ok(());
+        };
+        let early = matches!(
+            (cmd.as_str(), rest.first().map(String::as_str)),
+            (
+                "bridge",
+                Some("--protocol-version" | "-V" | "--version" | "-h" | "--help")
+            ) | ("install-tools" | "update", Some("-h" | "--help"))
+        );
+        let result = if early {
+            futures::executor::block_on(dispatch)
+        } else {
+            runtime()?.block_on(dispatch)
+        };
+        if let Err(err) = result {
+            eprintln!("error: {err}");
+            std::process::exit(1);
         }
+        return Ok(());
     }
 
     let mut cli = CliArgs::default();
@@ -554,6 +566,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    runtime()?.block_on(async_main(cli))
+}
+
+async fn async_main(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
     let explicit_workspace = cli.workspace.clone();
     let workspace = cli
         .workspace

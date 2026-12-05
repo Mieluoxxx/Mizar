@@ -202,7 +202,11 @@ enum ReadCandidate {
     },
 }
 
-fn read_candidate_file(path: &Path, max_source_bytes: usize) -> ReadCandidate {
+fn read_candidate_file(
+    path: &Path,
+    max_source_bytes: usize,
+    seen: &HashSet<PathBuf>,
+) -> ReadCandidate {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -227,7 +231,11 @@ fn read_candidate_file(path: &Path, max_source_bytes: usize) -> ReadCandidate {
             max_source_bytes
         ));
     }
-    let raw_bytes = match std::fs::read(path) {
+    let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical(path));
+    if seen.contains(&canonical_path) {
+        return ReadCandidate::MissingOrEmpty;
+    }
+    let raw_bytes = match std::fs::read(&canonical_path) {
         Ok(b) => b,
         Err(err) => {
             return ReadCandidate::SkipWarn(format!(
@@ -254,7 +262,6 @@ fn read_candidate_file(path: &Path, max_source_bytes: usize) -> ReadCandidate {
     if clean.trim().is_empty() {
         return ReadCandidate::MissingOrEmpty;
     }
-    let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical(path));
     let digest = trimmed_instruction_digest(clean);
     let bytes = clean.len();
     ReadCandidate::Loaded {
@@ -283,7 +290,7 @@ fn probe_group(
 ) {
     for filename in probe.filenames {
         let path = probe.dir.join(filename);
-        match read_candidate_file(&path, max_source_bytes) {
+        match read_candidate_file(&path, max_source_bytes, seen_canonical) {
             ReadCandidate::MissingOrEmpty => {}
             ReadCandidate::SkipWarn(msg) => warnings.push(msg),
             ReadCandidate::Loaded {
@@ -292,9 +299,7 @@ fn probe_group(
                 digest,
                 bytes,
             } => {
-                if !seen_canonical.insert(canonical_path.clone()) {
-                    continue;
-                }
+                seen_canonical.insert(canonical_path.clone());
                 if !digest_dedup.insert(digest.clone()) {
                     continue;
                 }

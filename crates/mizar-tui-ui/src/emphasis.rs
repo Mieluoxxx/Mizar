@@ -250,7 +250,7 @@ pub struct ParsedPill {
     pub tone: PillTone,
 }
 
-fn known_words_sorted() -> Vec<&'static str> {
+static KNOWN_WORDS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
     let mut words: Vec<&'static str> = Vec::new();
     for list in [
         ERROR_CORE,
@@ -272,8 +272,8 @@ fn known_words_sorted() -> Vec<&'static str> {
         words.push(k);
     }
     words.sort_by_key(|w| std::cmp::Reverse(w.len()));
-    words
-}
+    words.into_iter().map(str::to_ascii_lowercase).collect()
+});
 
 /// 解析 `[[label]]` 的图标、规范词与语义色调，与 `pi-emphasis` `splitLabel`/`toneOf` 一致。
 pub fn parse_pill(raw_label: &str) -> ParsedPill {
@@ -283,20 +283,12 @@ pub fn parse_pill(raw_label: &str) -> ParsedPill {
         None => collapse_spaces(raw_label.trim()),
     };
     let lower = body.to_ascii_lowercase();
-    let known = known_words_sorted().into_iter().find(|k| {
-        let kl = k.to_ascii_lowercase();
-        lower == kl
-            || (lower.starts_with(&kl)
-                && lower
-                    .as_bytes()
-                    .get(kl.len())
-                    .is_some_and(|b| *b == b' ' || *b == b':'))
+    let known = KNOWN_WORDS.iter().map(String::as_str).find(|k| {
+        lower
+            .strip_prefix(k)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', ':']))
     });
-
-    let canonical = known.and_then(|k| {
-        let kl = k.to_ascii_lowercase();
-        SYNONYMS.iter().find(|(s, _)| *s == kl).map(|(_, c)| *c)
-    });
+    let canonical = known.and_then(|k| SYNONYMS.iter().find(|(s, _)| *s == k).map(|(_, c)| *c));
 
     let key = canonical
         .map(str::to_ascii_lowercase)

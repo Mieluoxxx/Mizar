@@ -1,9 +1,11 @@
 //! `edit` 工具的精确/模糊多 hunk 匹配、BOM 与换行保留、原子重叠检查、紧凑 diff 与近邻预览。
 
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::fmt::{self, Write};
 
-use mizar_tools::truncate::{truncate_head, truncate_line};
-use similar::{ChangeTag, TextDiff};
+use mizar_tools::truncate::truncate_line;
+use similar::{DiffTag, TextDiff};
 use unicode_normalization::UnicodeNormalization;
 
 pub const EDIT_DIFF_MAX_LINES: usize = 80;
@@ -20,10 +22,10 @@ pub struct EditOp {
 }
 
 #[derive(Debug, Clone)]
-pub struct TextReplacement {
+pub struct TextReplacement<T = String> {
     pub match_index: usize,
     pub match_length: usize,
-    pub new_text: String,
+    pub new_text: T,
 }
 
 #[derive(Debug, Clone)]
@@ -115,43 +117,44 @@ fn split_line_spans(content: &str) -> Vec<LineSpan> {
 
 fn get_replacement_line_range(
     lines: &[LineSpan],
-    rep: &TextReplacement,
+    rep: &TextReplacement<impl AsRef<str>>,
 ) -> Result<(usize, usize), String> {
-    let rep_start = rep.match_index;
-    let rep_end = rep.match_index + rep.match_length;
+    let start = lines.partition_point(|line| line.end <= rep.match_index);
+    let end = lines.partition_point(|line| line.end < rep.match_index + rep.match_length);
+    if end >= lines.len() {
+        return Err("Replacement range is outside the base content.".into());
+    }
+    Ok((start, end + 1))
+}
 
-    let Some(start_line) = lines
+fn apply_replacements(
+    content: &str,
+    replacements: &[TextReplacement<impl AsRef<str>>],
+    offset: usize,
+) -> Result<String, String> {
+    let retained = content.len() - replacements.iter().map(|r| r.match_length).sum::<usize>();
+    let size = replacements
         .iter()
-        .position(|line| rep_start >= line.start && rep_start < line.end)
-    else {
-        return Err("Replacement range is outside the base content.".into());
-    };
-
-    let mut end_line = start_line;
-    while end_line < lines.len() && lines[end_line].end < rep_end {
-        end_line += 1;
+        .try_fold(retained, |n, r| n.checked_add(r.new_text.as_ref().len()))
+        .ok_or("Replacement size overflow")?;
+    let mut result = String::new();
+    result.try_reserve_exact(size).map_err(|e| e.to_string())?;
+    let mut cursor = 0;
+    for rep in replacements {
+        let start = rep.match_index - offset;
+        result.push_str(&content[cursor..start]);
+        result.push_str(rep.new_text.as_ref());
+        cursor = start + rep.match_length;
     }
-    if end_line >= lines.len() {
-        return Err("Replacement range is outside the base content.".into());
-    }
-
-    Ok((start_line, end_line + 1))
+    result.push_str(&content[cursor..]);
+    Ok(result)
 }
 
-fn apply_replacements(content: &str, replacements: &[TextReplacement], offset: usize) -> String {
-    let mut result = content.to_string();
-    for rep in replacements.iter().rev() {
-        let idx = rep.match_index - offset;
-        result.replace_range(idx..idx + rep.match_length, &rep.new_text);
-    }
-    result
-}
-
-fn widen_replacements_to_lines(
+fn widen_replacements_to_lines<'a>(
     original_content: &str,
     base_content: &str,
-    replacements: Vec<TextReplacement>,
-) -> Result<Vec<TextReplacement>, String> {
+    replacements: Vec<TextReplacement<Cow<'a, str>>>,
+) -> Result<Vec<TextReplacement<Cow<'a, str>>>, String> {
     let original_lines = split_line_spans(original_content);
     let base_lines = split_line_spans(base_content);
     if original_lines.len() != base_lines.len() {
@@ -161,17 +164,14 @@ fn widen_replacements_to_lines(
         );
     }
 
-    #[derive(Clone)]
-    struct Group {
+    struct Group<'a> {
         start_line: usize,
         end_line: usize,
-        replacements: Vec<TextReplacement>,
+        replacements: Vec<TextReplacement<Cow<'a, str>>>,
     }
 
-    let mut sorted = replacements;
-    sorted.sort_by_key(|r| r.match_index);
     let mut groups: Vec<Group> = Vec::new();
-    for rep in sorted {
+    for rep in replacements {
         let (start_line, end_line) = get_replacement_line_range(&base_lines, &rep)?;
         if let Some(cur) = groups.last_mut()
             && start_line < cur.end_line
@@ -187,7 +187,7 @@ fn widen_replacements_to_lines(
         });
     }
 
-    Ok(groups
+    groups
         .into_iter()
         .map(|g| {
             let base_start = base_lines[g.start_line].start;
@@ -198,14 +198,14 @@ fn widen_replacements_to_lines(
                 &base_content[base_start..base_end],
                 &g.replacements,
                 base_start,
-            );
-            TextReplacement {
+            )?;
+            Ok(TextReplacement {
                 match_index: orig_start,
                 match_length: orig_end - orig_start,
-                new_text: rewritten,
-            }
+                new_text: Cow::Owned(rewritten),
+            })
         })
-        .collect())
+        .collect()
 }
 
 fn extract_tokens(text: &str) -> HashSet<String> {
@@ -365,91 +365,141 @@ pub fn apply_edits_to_normalized_content(
         }
     }
 
-    // 若任意段无法精确命中但可经模糊归一化命中，则整体切换至模糊归一化视图，保持多段定位坐标一致。
-    let mut need_fuzzy = false;
-    for edit in &normalized_edits {
-        if !normalized_content.contains(&edit.old_text) {
-            let fuzzy_content = normalize_for_fuzzy_match(normalized_content);
-            let fuzzy_old = normalize_for_fuzzy_match(&edit.old_text);
-            if !fuzzy_old.is_empty() && fuzzy_content.contains(&fuzzy_old) {
-                need_fuzzy = true;
-                break;
-            }
-        }
-    }
-
-    let fuzzy_view;
-    let search_space = if need_fuzzy {
-        fuzzy_view = normalize_for_fuzzy_match(normalized_content);
-        fuzzy_view.as_str()
-    } else {
-        normalized_content
-    };
-
     #[derive(Clone)]
     struct Matched {
         edit_index: usize,
         match_index: usize,
         match_length: usize,
-        new_text: String,
     }
 
+    // 优先在单遍精确扫描中直接收集命中，全部精确命中时免去第二遍全文匹配；
+    // 若任意段精确未命中但可经模糊归一化命中，则整体切换至模糊归一化视图保持多段坐标一致。
+    let mut fuzzy_view = None;
+    let mut need_fuzzy = false;
     let mut matched: Vec<Matched> = Vec::with_capacity(total);
+    let mut first_exact_err: Option<String> = None;
+
     for (i, edit) in normalized_edits.iter().enumerate() {
-        let needle = if need_fuzzy {
-            normalize_for_fuzzy_match(&edit.old_text)
-        } else {
-            edit.old_text.clone()
-        };
-        if needle.is_empty() {
-            return Err(if total == 1 {
-                format!("oldText must not be empty in {path}.")
-            } else {
-                format!("edits[{i}].oldText must not be empty in {path}.")
-            });
-        }
-
-        let hits: Vec<usize> = search_space
-            .match_indices(&needle)
-            .map(|(idx, _)| idx)
-            .collect();
-
-        if hits.is_empty() {
-            let label = edit_label(i, total);
-            let mut msg = format!(
-                "Could not find {label} in {path}. The oldText must match exactly including whitespace and newlines."
-            );
-            if let Some(preview) = find_closest_snippet(normalized_content, &edit.old_text) {
-                msg.push_str("\n\n");
-                msg.push_str(&preview);
+        let mut hits = normalized_content
+            .match_indices(&edit.old_text)
+            .map(|(idx, _)| idx);
+        let Some(first) = hits.next() else {
+            let fuzzy_content =
+                fuzzy_view.get_or_insert_with(|| normalize_for_fuzzy_match(normalized_content));
+            let fuzzy_old = normalize_for_fuzzy_match(&edit.old_text);
+            if !fuzzy_old.is_empty() && fuzzy_content.contains(&fuzzy_old) {
+                need_fuzzy = true;
+                break;
             }
-            return Err(msg);
+            if first_exact_err.is_none() {
+                let label = edit_label(i, total);
+                let mut msg = format!(
+                    "Could not find {label} in {path}. The oldText must match exactly including whitespace and newlines."
+                );
+                if let Some(preview) = find_closest_snippet(normalized_content, &edit.old_text) {
+                    msg.push_str("\n\n");
+                    msg.push_str(&preview);
+                }
+                first_exact_err = Some(msg);
+            }
+            continue;
+        };
+
+        if first_exact_err.is_some() {
+            continue;
         }
 
-        if hits.len() > 1 && !edit.replace_all {
-            let line_nums: Vec<String> = hits
+        if !edit.replace_all
+            && let Some(second) = hits.next()
+        {
+            let mut first_ten = vec![first, second];
+            first_ten.extend(hits.by_ref().take(8));
+            let count = first_ten.len() + hits.count();
+            let line_nums: Vec<String> = first_ten
                 .iter()
                 .take(10)
-                .map(|&idx| line_number_at(search_space, idx).to_string())
+                .map(|&idx| line_number_at(normalized_content, idx).to_string())
                 .collect();
-            let suffix = if hits.len() > 10 { ", ..." } else { "" };
+            let suffix = if count > 10 { ", ..." } else { "" };
             let label = edit_label(i, total);
-            return Err(format!(
+            first_exact_err = Some(format!(
                 "Found {} occurrences of {label} in {path} (at lines {}{suffix}). Provide more surrounding context to make it unique, or set replaceAll=true.",
-                hits.len(),
+                count,
                 line_nums.join(", ")
             ));
+            continue;
         }
 
-        for idx in hits {
+        for idx in std::iter::once(first).chain(hits) {
             matched.push(Matched {
                 edit_index: i,
                 match_index: idx,
-                match_length: needle.len(),
-                new_text: edit.new_text.clone(),
+                match_length: edit.old_text.len(),
             });
         }
     }
+
+    let search_space = if need_fuzzy {
+        matched.clear();
+        let fuzzy_space = fuzzy_view.as_deref().unwrap();
+        for (i, edit) in normalized_edits.iter().enumerate() {
+            let needle = normalize_for_fuzzy_match(&edit.old_text);
+            if needle.is_empty() {
+                return Err(if total == 1 {
+                    format!("oldText must not be empty in {path}.")
+                } else {
+                    format!("edits[{i}].oldText must not be empty in {path}.")
+                });
+            }
+
+            let mut hits = fuzzy_space.match_indices(&needle).map(|(idx, _)| idx);
+            let Some(first) = hits.next() else {
+                let label = edit_label(i, total);
+                let mut msg = format!(
+                    "Could not find {label} in {path}. The oldText must match exactly including whitespace and newlines."
+                );
+                if let Some(preview) = find_closest_snippet(normalized_content, &edit.old_text) {
+                    msg.push_str("\n\n");
+                    msg.push_str(&preview);
+                }
+                return Err(msg);
+            };
+
+            if !edit.replace_all
+                && let Some(second) = hits.next()
+            {
+                let mut first_ten = vec![first, second];
+                first_ten.extend(hits.by_ref().take(8));
+                let count = first_ten.len() + hits.count();
+                let line_nums: Vec<String> = first_ten
+                    .iter()
+                    .take(10)
+                    .map(|&idx| line_number_at(fuzzy_space, idx).to_string())
+                    .collect();
+                let suffix = if count > 10 { ", ..." } else { "" };
+                let label = edit_label(i, total);
+                return Err(format!(
+                    "Found {} occurrences of {label} in {path} (at lines {}{suffix}). Provide more surrounding context to make it unique, or set replaceAll=true.",
+                    count,
+                    line_nums.join(", ")
+                ));
+            }
+
+            for idx in std::iter::once(first).chain(hits) {
+                matched.push(Matched {
+                    edit_index: i,
+                    match_index: idx,
+                    match_length: needle.len(),
+                });
+            }
+        }
+        fuzzy_space
+    } else {
+        if let Some(err) = first_exact_err {
+            return Err(err);
+        }
+        normalized_content
+    };
 
     matched.sort_by_key(|m| (m.match_index, m.match_length));
     for pair in matched.windows(2) {
@@ -464,12 +514,12 @@ pub fn apply_edits_to_normalized_content(
     }
 
     let replacements_applied = matched.len();
-    let raw_replacements: Vec<TextReplacement> = matched
+    let raw_replacements: Vec<_> = matched
         .into_iter()
         .map(|m| TextReplacement {
             match_index: m.match_index,
             match_length: m.match_length,
-            new_text: m.new_text,
+            new_text: Cow::Borrowed(normalized_edits[m.edit_index].new_text.as_str()),
         })
         .collect();
 
@@ -479,7 +529,7 @@ pub fn apply_edits_to_normalized_content(
         raw_replacements
     };
 
-    let new_content = apply_replacements(normalized_content, &final_replacements, 0);
+    let new_content = apply_replacements(normalized_content, &final_replacements, 0)?;
     if new_content == normalized_content {
         return Err(if total == 1 {
             format!("No changes made to {path}. The replacement produced identical content.")
@@ -502,32 +552,115 @@ pub fn generate_diff(
     new_content: &str,
     context_lines: usize,
 ) -> (String, Option<usize>) {
-    let diff = TextDiff::from_lines(old_content, new_content);
-    let unified = diff
-        .unified_diff()
-        .context_radius(context_lines)
-        .header(path, path)
-        .to_string();
-
-    let mut first_changed_line = None;
-    for change in diff.iter_all_changes() {
-        match change.tag() {
-            ChangeTag::Insert => {
-                first_changed_line = change.new_index().map(|i| i + 1);
-                break;
-            }
-            ChangeTag::Delete => {
-                first_changed_line = change.old_index().map(|i| i + 1);
-                break;
-            }
-            ChangeTag::Equal => {}
-        }
-    }
-
-    (unified, first_changed_line)
+    let (full, line, _) = render_diff(path, old_content, new_content, context_lines);
+    (full, line)
 }
 
-/// 生成给模型看的紧凑限长 diff 片段（单行封顶 + 总行数/字节封顶），避免大改动回显撑爆上下文。
+struct CompactDiff {
+    text: String,
+    shown: usize,
+    total: usize,
+    capped: bool,
+    max_lines: usize,
+    max_bytes: usize,
+}
+
+impl CompactDiff {
+    fn new(max_lines: usize, max_bytes: usize) -> Self {
+        Self {
+            text: String::new(),
+            shown: 0,
+            total: 0,
+            capped: false,
+            max_lines,
+            max_bytes,
+        }
+    }
+    fn line(&mut self, line: &str) {
+        self.total += 1;
+        if self.total != self.shown + 1 || self.shown >= self.max_lines {
+            return;
+        }
+        let (short, capped) = truncate_line(line, DIFF_MAX_LINE_CHARS);
+        if self.text.len() + usize::from(self.shown != 0) + short.len() > self.max_bytes {
+            return;
+        }
+        if self.shown != 0 {
+            self.text.push('\n');
+        }
+        self.text.push_str(&short);
+        self.shown += 1;
+        self.capped |= capped;
+    }
+    fn finish(mut self) -> (String, bool) {
+        if self.shown < self.total {
+            write!(
+                self.text,
+                "\n... [diff truncated, showing {} of {} lines]",
+                self.shown, self.total
+            )
+            .unwrap();
+            self.capped = true;
+        }
+        (self.text, self.capped)
+    }
+}
+
+struct DiffWriter {
+    full: String,
+    start: usize,
+    compact: CompactDiff,
+}
+impl Write for DiffWriter {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let offset = self.full.len();
+        self.full.push_str(text);
+        for (i, _) in text.match_indices('\n') {
+            let line = &self.full[self.start..offset + i];
+            self.compact.line(line.strip_suffix('\r').unwrap_or(line));
+            self.start = offset + i + 1;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn render_diff(
+    path: &str,
+    old: &str,
+    new: &str,
+    context: usize,
+) -> (String, Option<usize>, (String, bool)) {
+    let diff = TextDiff::from_lines(old, new);
+    let first = diff
+        .ops()
+        .iter()
+        .find(|op| op.tag() != DiffTag::Equal)
+        .map(|op| {
+            if op.tag() == DiffTag::Insert {
+                op.new_range().start + 1
+            } else {
+                op.old_range().start + 1
+            }
+        });
+    let mut writer = DiffWriter {
+        full: String::new(),
+        start: 0,
+        compact: CompactDiff::new(EDIT_DIFF_MAX_LINES, EDIT_DIFF_MAX_BYTES),
+    };
+    write!(
+        writer,
+        "{}",
+        diff.unified_diff()
+            .context_radius(context)
+            .header(path, path)
+    )
+    .unwrap();
+    if writer.start < writer.full.len() {
+        writer.compact.line(&writer.full[writer.start..]);
+    }
+    (writer.full, first, writer.compact.finish())
+}
+
 pub fn format_compact_diff(
     unified_diff: &str,
     max_lines: usize,
@@ -536,28 +669,9 @@ pub fn format_compact_diff(
     if unified_diff.trim().is_empty() {
         return (String::new(), false);
     }
-    let mut any_line_capped = false;
-    let capped_lines: Vec<String> = unified_diff
-        .lines()
-        .map(|line| {
-            let (short, hit) = truncate_line(line, DIFF_MAX_LINE_CHARS);
-            if hit {
-                any_line_capped = true;
-            }
-            short
-        })
-        .collect();
-    let total_lines = capped_lines.len();
-    let joined = capped_lines.join("\n");
-    let trunc = truncate_head(&joined, max_lines, max_bytes);
-    if trunc.truncated {
-        let mut out = trunc.content;
-        out.push_str(&format!(
-            "\n... [diff truncated, showing {} of {total_lines} lines]",
-            trunc.output_lines
-        ));
-        (out, true)
-    } else {
-        (trunc.content, any_line_capped)
+    let mut compact = CompactDiff::new(max_lines, max_bytes);
+    for line in unified_diff.lines() {
+        compact.line(line);
     }
+    compact.finish()
 }

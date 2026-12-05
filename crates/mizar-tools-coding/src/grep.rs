@@ -1,5 +1,7 @@
 //! `grep` 工具：基于本地 `rg` (`ripgrep --json`) 执行正则/字面量搜索，遵守 `.gitignore`，截断长行与输出。
 
+use serde::{Deserialize, de::IgnoredAny};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -16,17 +18,40 @@ use crate::path_utils::resolve_to_cwd;
 
 const DEFAULT_LIMIT: usize = 100;
 
-fn decode_rg_field(field: Option<&Value>) -> Option<String> {
-    let obj = field?.as_object()?;
-    if let Some(text) = obj.get("text").and_then(Value::as_str) {
-        return Some(text.to_string());
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RgField<'a> {
+    Text(#[serde(borrow)] Cow<'a, str>),
+    Bytes(#[serde(borrow)] Cow<'a, str>),
+}
+
+impl<'a> RgField<'a> {
+    fn decode(self) -> Option<Cow<'a, str>> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Bytes(encoded) => decode_base64(&encoded)
+                .map(|b| Cow::Owned(String::from_utf8_lossy(&b).into_owned())),
+        }
     }
-    if let Some(b64) = obj.get("bytes").and_then(Value::as_str)
-        && let Some(bytes) = decode_base64(b64)
-    {
-        return Some(String::from_utf8_lossy(&bytes).into_owned());
-    }
-    None
+}
+
+#[derive(Deserialize)]
+struct RgFrame<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    #[serde(borrow)]
+    data: RgData<'a>,
+}
+
+#[derive(Deserialize)]
+struct RgData<'a> {
+    #[serde(borrow)]
+    path: Option<RgField<'a>>,
+    #[serde(borrow)]
+    lines: Option<RgField<'a>>,
+    line_number: Option<usize>,
+    #[serde(rename = "submatches")]
+    _submatches: Option<IgnoredAny>,
 }
 
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
@@ -185,7 +210,7 @@ pub fn create_grep_tool(
                 }
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
+                    .stderr(Stdio::piped()).kill_on_drop(true);
 
                 let mut child = cmd.spawn().map_err(|e| format!("无法执行 {}：{e}，请运行 `mizar install-tools --force rg` 或安装 ripgrep", rg.display()))?;
 
@@ -207,6 +232,7 @@ pub fn create_grep_tool(
                 let mut lines_truncated = false;
                 let mut limit_hit = false;
                 let mut last_file = String::new();
+                let mut rel = String::new();
                 let mut trailing_context_end = 0usize;
                 let mut killed_due_to_limit = false;
                 let mut aborted = false;
@@ -228,95 +254,47 @@ pub fn create_grep_tool(
                     if trimmed.is_empty() {
                         continue;
                     }
-                    let Ok(ev) = serde_json::from_str::<Value>(trimmed) else {
+                    let Ok(RgFrame { kind, data }) = serde_json::from_str(trimmed) else {
                         continue;
                     };
-                    let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
-                    let is_match = ev_type == "match";
-                    if !is_match && ev_type != "context" {
-                        continue;
-                    }
-                    let Some(data) = ev.get("data") else {
+                    let is_match = kind == "match";
+                    if !is_match && kind != "context" { continue; }
+                    let (Some(file), Some(line_num)) = (data.path.and_then(RgField::decode), data.line_number) else {
                         continue;
                     };
-                    let Some(file_raw) = decode_rg_field(data.get("path")) else {
-                        continue;
-                    };
-                    let Some(line_num) = data.get("line_number").and_then(Value::as_u64) else {
-                        continue;
-                    };
-                    let line_num = line_num as usize;
-                    let raw_line_text = decode_rg_field(data.get("lines")).unwrap_or_default();
-                    let clean_line = raw_line_text.trim_end_matches(&['\r', '\n'][..]);
-
-                    let record_line = |file_raw: &str,
-                                       line_num: usize,
-                                       clean_line: &str,
-                                       is_match: bool,
-                                       last_file: &mut String,
-                                       lines_truncated: &mut bool,
-                                       output_lines: &mut Vec<String>,
-                                       output_bytes: &mut usize,
-                                       total_line_count: &mut usize| {
-                        *last_file = file_raw.to_string();
-                        let rel = format_rel_path(file_raw, &search_path, is_dir);
-                        let (short_line, was_trunc) = truncate_line(clean_line, GREP_MAX_LINE_LENGTH);
-                        if was_trunc {
-                            *lines_truncated = true;
-                        }
-                        let formatted = if is_match {
-                            format!("{rel}:{line_num}: {short_line}")
-                        } else {
-                            format!("{rel}-{line_num}- {short_line}")
-                        };
-                        if *output_bytes <= DEFAULT_MAX_BYTES {
-                            output_lines.push(formatted.clone());
-                        }
-                        *output_bytes += formatted.len() + 1;
-                        *total_line_count += 1;
-                    };
-
-                    if !limit_hit {
-                        record_line(
-                            &file_raw,
-                            line_num,
-                            clean_line,
-                            is_match,
-                            &mut last_file,
-                            &mut lines_truncated,
-                            &mut output_lines,
-                            &mut output_bytes,
-                            &mut total_line_count,
-                        );
-                        if is_match {
-                            match_count += 1;
-                            if match_count >= effective_limit {
-                                limit_hit = true;
-                                trailing_context_end = line_num + context_lines;
+                    let in_window = file == last_file && line_num <= trailing_context_end;
+                    if !limit_hit || in_window {
+                        let file_changed = last_file != file;
+                        if file_changed { file.as_ref().clone_into(&mut last_file); }
+                        total_line_count += 1;
+                        let line = data.lines.and_then(RgField::decode).unwrap_or_default();
+                        let clean = line.trim_end_matches(['\r', '\n']);
+                        if output_bytes <= DEFAULT_MAX_BYTES {
+                            if file_changed || rel.is_empty() {
+                                rel = format_rel_path(&file, &search_path, is_dir);
                             }
+                            let (short, capped) = truncate_line(clean, GREP_MAX_LINE_LENGTH);
+                            lines_truncated |= capped;
+                            let sep = if is_match && !limit_hit { ':' } else { '-' };
+                            let formatted = format!("{rel}{sep}{line_num}{sep} {short}");
+                            output_bytes += formatted.len() + 1;
+                            output_lines.push(formatted);
+                        } else if !lines_truncated {
+                            lines_truncated = clean.chars().nth(GREP_MAX_LINE_LENGTH).is_some();
                         }
-                    } else {
-                        let in_window = file_raw == last_file && line_num <= trailing_context_end;
-                        if in_window {
-                            record_line(
-                                &file_raw,
-                                line_num,
-                                clean_line,
-                                false,
-                                &mut last_file,
-                                &mut lines_truncated,
-                                &mut output_lines,
-                                &mut output_bytes,
-                                &mut total_line_count,
-                            );
-                        }
-                        if is_match {
-                            match_limit_reached = true;
-                        }
+                    }
+                    if limit_hit {
+                        match_limit_reached |= is_match;
                         if match_limit_reached && !(in_window && line_num < trailing_context_end) {
                             killed_due_to_limit = true;
                             let _ = child.start_kill();
                             break;
+                        }
+                    } else if is_match {
+                        match_count += 1;
+                        if match_count >= effective_limit {
+                            limit_hit = true;
+                            trailing_context_end = line_num.saturating_add(context_lines);
                         }
                     }
                 }
@@ -348,7 +326,7 @@ pub fn create_grep_tool(
                 if match_limit_reached {
                     notices.push(format!(
                         "{effective_limit} matches limit reached. Use limit={} for more, or refine pattern",
-                        effective_limit * 2
+                        effective_limit.saturating_mul(2)
                     ));
                 }
                 if trunc.truncated || output_bytes > DEFAULT_MAX_BYTES {

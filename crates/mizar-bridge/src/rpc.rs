@@ -1,20 +1,23 @@
 use std::collections::HashMap;
-use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::future::{Future, poll_fn};
+use std::io::{self, BufRead};
+use std::pin::pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
-use std::io::BufRead;
-
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct RpcError {
     pub code: i64,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
 }
 
@@ -52,13 +55,7 @@ impl RpcError {
     }
 
     pub fn to_json(&self) -> Value {
-        let mut obj = serde_json::Map::new();
-        obj.insert("code".to_string(), json!(self.code));
-        obj.insert("message".to_string(), json!(self.message));
-        if let Some(data) = &self.data {
-            obj.insert("data".to_string(), data.clone());
-        }
-        Value::Object(obj)
+        serde_json::to_value(self).expect("RPC error contains only JSON values")
     }
 }
 
@@ -84,9 +81,118 @@ struct IncomingError {
     data: Option<Value>,
 }
 
+const BATCH_BYTES: usize = 64 * 1024;
+const OUTPUT_HIGH_WATER: usize = 1024 * 1024;
+const INPUT_CAPACITY: usize = 32;
+
+// Infer each field's type so event callbacks can serialize borrowed payloads directly.
+macro_rules! rpc_params {
+    ($($field:ident: $value:expr),+ $(,)?) => {{
+        #[allow(non_camel_case_types, reason = "field names also name their inferred types")]
+        mod wire {
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
+            pub(super) struct Params<$($field),+> { $(pub(super) $field: $field),+ }
+        }
+        wire::Params { $($field: $value),+ }
+    }};
+}
+pub(crate) use rpc_params;
+
+#[derive(Serialize)]
+struct RequestFrame<'a, P> {
+    jsonrpc: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+    method: &'a str,
+    params: P,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Reply<'a> {
+    Result(&'a Value),
+    Error(&'a RpcError),
+}
+
+#[derive(Serialize)]
+struct ResponseFrame<'a> {
+    jsonrpc: &'static str,
+    id: &'a Value,
+    #[serde(flatten)]
+    reply: Reply<'a>,
+}
+
+fn encode(frame: impl Serialize) -> serde_json::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    serde_json::to_writer(&mut bytes, &frame)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
 enum WriterCmd {
-    Line(String),
+    Frame { bytes: Vec<u8>, immediate: bool },
     Flush(oneshot::Sender<()>),
+}
+
+#[derive(Default)]
+struct OutputPressure {
+    bytes: AtomicUsize,
+    drained: Notify,
+}
+
+impl OutputPressure {
+    fn sent(&self, bytes: usize) {
+        let before = self.bytes.fetch_sub(bytes, Ordering::AcqRel);
+        if before >= OUTPUT_HIGH_WATER && before - bytes < OUTPUT_HIGH_WATER {
+            self.drained.notify_waiters();
+        }
+    }
+}
+
+async fn write_frames(
+    mut rx: mpsc::UnboundedReceiver<WriterCmd>,
+    pressure: &OutputPressure,
+) -> io::Result<()> {
+    let mut stdout = tokio::io::stdout();
+    let mut next = None;
+    loop {
+        let cmd = match next.take() {
+            Some(cmd) => cmd,
+            None => match rx.recv().await {
+                Some(cmd) => cmd,
+                None => return Ok(()),
+            },
+        };
+        let (mut bytes, immediate) = match cmd {
+            WriterCmd::Frame { bytes, immediate } => (bytes, immediate),
+            WriterCmd::Flush(done) => {
+                stdout.flush().await?;
+                let _ = done.send(());
+                continue;
+            }
+        };
+        if !immediate {
+            while bytes.len() < BATCH_BYTES {
+                match rx.try_recv() {
+                    Ok(WriterCmd::Frame {
+                        bytes: following,
+                        immediate: false,
+                    }) if following.len() <= BATCH_BYTES - bytes.len() => {
+                        bytes.extend_from_slice(&following)
+                    }
+                    Ok(cmd) => {
+                        next = Some(cmd);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        stdout.write_all(&bytes).await?;
+        stdout.flush().await?;
+        pressure.sent(bytes.len());
+    }
 }
 
 type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, RpcError>>>>>;
@@ -94,8 +200,11 @@ type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, RpcErr
 #[derive(Clone)]
 pub struct RpcPeer {
     writer_tx: mpsc::UnboundedSender<WriterCmd>,
+    pressure: Arc<OutputPressure>,
     pending: PendingMap,
     next_id: Arc<AtomicU64>,
+    pub(crate) shutdown: Arc<Notify>,
+    pub(crate) stop_reading: CancellationToken,
 }
 
 impl RpcPeer {
@@ -104,39 +213,27 @@ impl RpcPeer {
         H: Fn(String, Value) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Value, RpcError>> + Send + 'static,
     {
-        let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<WriterCmd>();
+        let (writer_tx, writer_rx) = mpsc::unbounded_channel();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
-
+        let pressure = Arc::new(OutputPressure::default());
+        let writer_pressure = Arc::clone(&pressure);
         tokio::spawn(async move {
-            let mut stdout = tokio::io::stdout();
-            while let Some(cmd) = writer_rx.recv().await {
-                match cmd {
-                    WriterCmd::Line(line) => {
-                        if stdout.write_all(line.as_bytes()).await.is_err() {
-                            break;
-                        }
-                        if stdout.write_all(b"\n").await.is_err() {
-                            break;
-                        }
-                        if stdout.flush().await.is_err() {
-                            break;
-                        }
-                    }
-                    WriterCmd::Flush(done) => {
-                        let _ = stdout.flush().await;
-                        let _ = done.send(());
-                    }
-                }
+            if let Err(err) = write_frames(writer_rx, &writer_pressure).await {
+                eprintln!("[E] mizar-bridge: stdout: {err}");
             }
+            writer_pressure.drained.notify_waiters();
         });
 
         let peer = Self {
             writer_tx,
+            pressure,
             pending: Arc::clone(&pending),
             next_id: Arc::new(AtomicU64::new(1)),
+            shutdown: Arc::default(),
+            stop_reading: CancellationToken::new(),
         };
 
-        let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
+        let (line_tx, mut line_rx) = mpsc::channel(INPUT_CAPACITY);
         // Use a dedicated OS thread instead of tokio::io::stdin() so Runtime::drop
         // does not block forever waiting on a tokio blocking-pool read when the
         // parent process leaves stdin open across runtime.shutdown or SIGTERM.
@@ -151,8 +248,13 @@ impl RpcPeer {
                     match reader.read_until(b'\n', &mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
-                            let line = String::from_utf8_lossy(&buf).into_owned();
-                            if line_tx.send(line).is_err() {
+                            let line = String::from_utf8_lossy(&buf);
+                            let line = line.trim();
+                            if line.is_empty() {
+                                continue;
+                            }
+                            let message = serde_json::from_str::<IncomingEnvelope>(line);
+                            if line_tx.blocking_send(message).is_err() {
                                 break;
                             }
                         }
@@ -166,12 +268,18 @@ impl RpcPeer {
         let read_peer = peer.clone();
         let handler = Arc::new(handler);
         let reader_handle = tokio::spawn(async move {
-            while let Some(line) = line_rx.recv().await {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let msg: IncomingEnvelope = match serde_json::from_str(trimmed) {
+            let mut handlers = tokio::task::JoinSet::new();
+            loop {
+                let message = tokio::select! {
+                    biased;
+                    _ = read_peer.stop_reading.cancelled(), if !line_rx.is_closed() => {
+                        line_rx.close();
+                        continue;
+                    }
+                    message = line_rx.recv() => match message { Some(m) => m, None => break },
+                };
+                while handlers.try_join_next().is_some() {}
+                let msg = match message {
                     Ok(v) => v,
                     Err(err) => {
                         read_peer.send_error(
@@ -188,23 +296,22 @@ impl RpcPeer {
 
                 if let Some(method) = msg.method {
                     let params = msg.params.unwrap_or(Value::Null);
-                    if let Some(req_id) = msg.id {
-                        let peer_for_task = read_peer.clone();
-                        let handler = Arc::clone(&handler);
-                        tokio::spawn(async move {
-                            let res = handler(method, params).await;
-                            match res {
-                                Ok(result) => peer_for_task.send_result(req_id, result),
-                                Err(err) => peer_for_task.send_error(req_id, err),
+                    let peer = read_peer.clone();
+                    let handler = Arc::clone(&handler);
+                    handlers.spawn(async move {
+                        let shutdown = method == "runtime.shutdown";
+                        let result = handler(method, params).await;
+                        let stop = shutdown && result.is_ok();
+                        if let Some(id) = msg.id {
+                            match result {
+                                Ok(result) => peer.send_result(id, result),
+                                Err(err) => peer.send_error(id, err),
                             }
-                        });
-                    } else {
-                        // Incoming notification from client (no response expected).
-                        let handler = Arc::clone(&handler);
-                        tokio::spawn(async move {
-                            let _ = handler(method, params).await;
-                        });
-                    }
+                        }
+                        if stop {
+                            peer.shutdown.notify_one();
+                        }
+                    });
                     continue;
                 }
 
@@ -225,27 +332,106 @@ impl RpcPeer {
                     }
                 }
             }
+            read_peer.shutdown.notify_one();
+            while handlers.join_next().await.is_some() {}
         });
 
         (peer, reader_handle)
     }
 
     pub fn notify(&self, method: &str, params: Value) {
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
-        if let Ok(line) = serde_json::to_string(&payload) {
-            let _ = self.writer_tx.send(WriterCmd::Line(line));
+        self.notify_params(method, &params);
+    }
+
+    pub(crate) fn notify_params(&self, method: &str, params: impl Serialize) {
+        let immediate = matches!(
+            method,
+            "bridge.ready"
+                | "turn.completed"
+                | "agent.turn_end"
+                | "agent.step_end"
+                | "agent.tool_result"
+                | "compaction.end"
+        );
+        if let Ok(bytes) = encode(RequestFrame {
+            jsonrpc: "2.0",
+            id: None,
+            method,
+            params,
+        }) {
+            self.enqueue(bytes, immediate);
+            // Cordis emits synchronously. Hand the worker back to Tokio if a burst fills stdout.
+            if !immediate
+                && self.congested()
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+                && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+            {
+                tokio::task::block_in_place(|| handle.block_on(self.wait_for_output()));
+            }
+        }
+    }
+
+    fn enqueue(&self, bytes: Vec<u8>, immediate: bool) -> bool {
+        let len = bytes.len();
+        self.pressure.bytes.fetch_add(len, Ordering::AcqRel);
+        if self
+            .writer_tx
+            .send(WriterCmd::Frame { bytes, immediate })
+            .is_err()
+        {
+            self.pressure.sent(len);
+            return false;
+        }
+        true
+    }
+
+    fn congested(&self) -> bool {
+        self.pressure.bytes.load(Ordering::Acquire) >= OUTPUT_HIGH_WATER
+            && !self.writer_tx.is_closed()
+    }
+
+    async fn wait_for_output(&self) {
+        loop {
+            let drained = self.pressure.drained.notified();
+            tokio::pin!(drained);
+            drained.as_mut().enable();
+            if !self.congested() {
+                return;
+            }
+            drained.await;
+        }
+    }
+
+    // On single-thread runtimes the producer must yield asynchronously between stream polls.
+    pub(crate) async fn produce<F: Future>(&self, future: F) -> F::Output {
+        let mut future = pin!(future);
+        loop {
+            let result = poll_fn(|cx| {
+                if self.congested() {
+                    Poll::Ready(None)
+                } else {
+                    future.as_mut().poll(cx).map(Some)
+                }
+            })
+            .await;
+            if let Some(result) = result {
+                return result;
+            }
+            self.wait_for_output().await;
         }
     }
 
     pub async fn flush(&self) {
+        let _ = self.flush_output().await;
+    }
+
+    pub(crate) async fn flush_output(&self) -> io::Result<()> {
+        let closed = || io::Error::new(io::ErrorKind::BrokenPipe, "rpc stdout channel closed");
         let (tx, rx) = oneshot::channel();
-        if self.writer_tx.send(WriterCmd::Flush(tx)).is_ok() {
-            let _ = rx.await;
-        }
+        self.writer_tx
+            .send(WriterCmd::Flush(tx))
+            .map_err(|_| closed())?;
+        rx.await.map_err(|_| closed())
     }
 
     pub async fn request(
@@ -254,65 +440,73 @@ impl RpcPeer {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, RpcError> {
+        self.request_params(method, &params, timeout).await
+    }
+
+    pub(crate) async fn request_params(
+        &self,
+        method: &str,
+        params: impl Serialize,
+        timeout: Duration,
+    ) -> Result<Value, RpcError> {
         let id = format!("srv-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let bytes = encode(RequestFrame {
+            jsonrpc: "2.0",
+            id: Some(&id),
+            method,
+            params,
+        })
+        .map_err(|e| RpcError::internal(format!("serialize request failed: {e}")))?;
         let key = format!("s:{id}");
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(key.clone(), tx);
-
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        let line = match serde_json::to_string(&payload) {
-            Ok(s) => s,
-            Err(err) => {
-                self.pending.lock().unwrap().remove(&key);
-                return Err(RpcError::internal(format!(
-                    "serialize request failed: {err}"
-                )));
-            }
+        let _pending = PendingRequest {
+            pending: &self.pending,
+            key,
         };
-
-        if self.writer_tx.send(WriterCmd::Line(line)).is_err() {
-            self.pending.lock().unwrap().remove(&key);
+        if !self.enqueue(bytes, true) {
             return Err(RpcError::internal("rpc stdout channel closed"));
         }
 
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(RpcError::internal("rpc response channel dropped")),
-            Err(_) => {
-                self.pending.lock().unwrap().remove(&key);
-                Err(RpcError::app(
-                    -32001,
-                    format!("reverse rpc `{method}` timed out"),
-                ))
-            }
+            Err(_) => Err(RpcError::app(
+                -32001,
+                format!("reverse rpc `{method}` timed out"),
+            )),
         }
     }
 
     fn send_result(&self, id: Value, result: Value) {
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": result,
-        });
-        if let Ok(line) = serde_json::to_string(&payload) {
-            let _ = self.writer_tx.send(WriterCmd::Line(line));
+        if let Ok(bytes) = encode(ResponseFrame {
+            jsonrpc: "2.0",
+            id: &id,
+            reply: Reply::Result(&result),
+        }) {
+            self.enqueue(bytes, true);
         }
     }
 
     fn send_error(&self, id: Value, err: RpcError) {
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": err.to_json(),
-        });
-        if let Ok(line) = serde_json::to_string(&payload) {
-            let _ = self.writer_tx.send(WriterCmd::Line(line));
+        if let Ok(bytes) = encode(ResponseFrame {
+            jsonrpc: "2.0",
+            id: &id,
+            reply: Reply::Error(&err),
+        }) {
+            self.enqueue(bytes, true);
         }
+    }
+}
+
+struct PendingRequest<'a> {
+    pending: &'a PendingMap,
+    key: String,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap().remove(&self.key);
     }
 }
 

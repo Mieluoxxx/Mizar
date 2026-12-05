@@ -9,9 +9,10 @@ pub mod mutation_queue;
 pub mod truncate;
 pub use truncate::write_temp_bytes;
 
+use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use cordis::{BoxError, BoxFuture, Cleanup, Context, CordisError, Service};
 use mizar_llm::ToolSchema;
@@ -369,9 +370,32 @@ pub struct PostExecuteInput {
 }
 
 #[derive(Debug, Clone)]
-pub struct ToolResultEvent {
+pub struct ToolResultPayload {
     pub exec: ToolExecution,
     pub result: ToolResult,
+}
+
+/// Cordis consumes the event envelope. Listeners borrow the same result as the dispatcher.
+#[derive(Debug, Clone)]
+pub struct ToolResultEvent(Arc<ToolResultPayload>);
+
+impl ToolResultEvent {
+    pub fn new(exec: ToolExecution, result: ToolResult) -> Self {
+        Self(Arc::new(ToolResultPayload { exec, result }))
+    }
+}
+
+impl std::ops::Deref for ToolResultEvent {
+    type Target = ToolResultPayload;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ToolResultEvent {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
 }
 
 /// 已注册工具的只读元数据视图（供 `tool_search`、`codemode`、`prepare_loadout` 与系统提示词读取）。
@@ -391,6 +415,14 @@ pub struct ToolRuntimeInfo {
 }
 
 impl ToolRuntimeInfo {
+    pub fn into_schema(self) -> ToolSchema {
+        ToolSchema {
+            name: self.name,
+            description: self.description,
+            parameters: self.parameters,
+        }
+    }
+
     pub fn to_schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.name.clone(),
@@ -605,9 +637,45 @@ enum SessionToolPolicy {
     Explicit(Vec<String>),
 }
 
+/// Immutable metadata sorted by exposure and name. Derived indexes live
+/// exactly as long as this catalog and can be shared by independent consumers.
+#[derive(Default)]
+pub struct ToolCatalog {
+    tools: Vec<ToolRuntimeInfo>,
+    indexes: Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
+}
+
+impl ToolCatalog {
+    pub fn tools(&self) -> &[ToolRuntimeInfo] {
+        &self.tools
+    }
+
+    pub fn index<T: Any + Send + Sync>(
+        &self,
+        build: impl FnOnce(&[ToolRuntimeInfo]) -> T,
+    ) -> Arc<T> {
+        let slot = self
+            .indexes
+            .lock()
+            .unwrap()
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| Arc::new(OnceLock::<Arc<T>>::new()))
+            .clone()
+            .downcast::<OnceLock<Arc<T>>>()
+            .unwrap();
+        slot.get_or_init(|| Arc::new(build(&self.tools))).clone()
+    }
+}
+
 #[derive(Default)]
 struct ToolState {
-    tools: Vec<ToolDefinition>,
+    tools: Vec<Arc<ToolDefinition>>,
+    by_name: HashMap<String, usize>,
+    catalog_version: u64,
+    policy_version: u64,
+    catalog: Option<Arc<ToolCatalog>>,
+    stable_hooks: HashSet<String>,
+    declarations: HashMap<Option<String>, Arc<Vec<ToolRuntimeInfo>>>,
     /// 显式全局覆盖（例如手动覆盖默认激活或无会话上下文下动态启用）。
     global_active_overrides: HashMap<String, bool>,
     /// 由激活来源撤销，避免工具热重载时丢失仍生效的自动激活配置。
@@ -621,6 +689,36 @@ struct ToolState {
 }
 
 impl ToolState {
+    fn catalog(&mut self) -> Arc<ToolCatalog> {
+        if let Some(catalog) = &self.catalog {
+            return catalog.clone();
+        }
+        let catalog = Arc::new(ToolCatalog {
+            tools: self.tools.iter().map(|t| t.info()).collect(),
+            ..Default::default()
+        });
+        self.catalog = Some(catalog.clone());
+        catalog
+    }
+
+    fn find(&self, name: &str) -> Option<&Arc<ToolDefinition>> {
+        self.by_name.get(name).map(|&i| &self.tools[i])
+    }
+
+    fn catalog_changed(&mut self) {
+        for (i, t) in self.tools.iter().enumerate() {
+            *self.by_name.get_mut(&t.name).unwrap() = i;
+        }
+        self.catalog_version += 1;
+        self.catalog = None;
+        self.declarations.clear();
+    }
+
+    fn policy_changed(&mut self) {
+        self.policy_version += 1;
+        self.declarations.clear();
+    }
+
     fn is_excluded(&self, name: &str) -> bool {
         self.exclude_patterns
             .iter()
@@ -667,12 +765,7 @@ impl ToolState {
         self.is_default_active(tool)
     }
 
-    fn resolve_active_defs(&self, session_id: Option<&str>) -> Vec<ToolDefinition> {
-        let mut by_name: HashMap<&str, &ToolDefinition> = HashMap::with_capacity(self.tools.len());
-        for t in &self.tools {
-            by_name.insert(t.name.as_str(), t);
-        }
-
+    fn resolve_active_defs(&self, session_id: Option<&str>) -> Vec<&ToolDefinition> {
         if let Some(sid) = session_id
             && let Some(SessionToolPolicy::Explicit(explicit)) = self.session_policies.get(sid)
         {
@@ -680,10 +773,10 @@ impl ToolState {
             let mut seen = HashSet::new();
             for name in explicit {
                 if seen.insert(name.as_str())
-                    && let Some(def) = by_name.get(name.as_str())
+                    && let Some(def) = self.find(name)
                     && Self::is_activatable(def, self.is_excluded(name))
                 {
-                    out.push((*def).clone());
+                    out.push(def.as_ref());
                 }
             }
             return out;
@@ -693,7 +786,7 @@ impl ToolState {
         let mut seen = HashSet::new();
         for t in &self.tools {
             if self.is_default_active(t) && seen.insert(t.name.as_str()) {
-                out.push(t.clone());
+                out.push(t.as_ref());
             }
         }
         if let Some(sid) = session_id
@@ -701,36 +794,42 @@ impl ToolState {
         {
             for name in added {
                 if seen.insert(name.as_str())
-                    && let Some(def) = by_name.get(name.as_str())
+                    && let Some(def) = self.find(name)
                     && Self::is_activatable(def, self.is_excluded(name))
                 {
-                    out.push((*def).clone());
+                    out.push(def.as_ref());
                 }
             }
         }
         out
     }
 
-    fn resolve_callable_infos(&self, active_defs: &[ToolDefinition]) -> Vec<ToolRuntimeInfo> {
-        let active_names: HashSet<&str> = active_defs.iter().map(|t| t.name.as_str()).collect();
+    fn callable_ids(&self, active_defs: &[&ToolDefinition]) -> Vec<usize> {
+        let names: HashSet<_> = active_defs.iter().map(|t| t.name.as_str()).collect();
         self.tools
             .iter()
-            .filter(|t| {
-                if self.is_excluded(&t.name) {
-                    return false;
-                }
-                match t.exposure {
-                    ToolExposure::Direct => active_names.contains(t.name.as_str()),
-                    ToolExposure::Codemode | ToolExposure::Deferred => true,
-                    ToolExposure::ModelOnly | ToolExposure::Hidden => false,
-                }
+            .enumerate()
+            .filter(|(_, t)| {
+                !self.is_excluded(&t.name)
+                    && match t.exposure {
+                        ToolExposure::Direct => names.contains(t.name.as_str()),
+                        ToolExposure::Codemode | ToolExposure::Deferred => true,
+                        _ => false,
+                    }
             })
-            .map(ToolDefinition::info)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn resolve_callable_infos(&self, active_defs: &[&ToolDefinition]) -> Vec<ToolRuntimeInfo> {
+        self.callable_ids(active_defs)
+            .into_iter()
+            .map(|i| self.tools[i].info())
             .collect()
     }
 
     fn is_callable_in_sandbox(&self, session_id: Option<&str>, tool_name: &str) -> bool {
-        let Some(tool) = self.tools.iter().find(|t| t.name == tool_name) else {
+        let Some(tool) = self.find(tool_name) else {
             return false;
         };
         if self.is_excluded(tool_name) {
@@ -749,47 +848,173 @@ pub struct ToolRuntime {
     state: Mutex<ToolState>,
 }
 
+/// Results are in input order. A server can revoke its entire batch atomically,
+/// while plugins with independent lifetimes can retain a cleanup per tool.
+pub struct ToolRegistrations {
+    runtime: Weak<ToolRuntime>,
+    outcomes: Vec<Result<String, ToolError>>,
+}
+
+fn remove_on_cleanup(runtime: Weak<ToolRuntime>, names: HashSet<String>) -> Cleanup {
+    Cleanup::sync(move || {
+        if let Some(rt) = runtime.upgrade()
+            && !names.is_empty()
+        {
+            rt.unregister(&names);
+        }
+    })
+}
+
+impl ToolRegistrations {
+    pub fn into_cleanups(self) -> Vec<Result<Cleanup, ToolError>> {
+        self.outcomes
+            .into_iter()
+            .map(|outcome| {
+                outcome.map(|name| remove_on_cleanup(self.runtime.clone(), HashSet::from([name])))
+            })
+            .collect()
+    }
+
+    pub fn into_group(self) -> (Cleanup, Vec<Result<(), ToolError>>) {
+        let mut names = HashSet::new();
+        let outcomes = self
+            .outcomes
+            .into_iter()
+            .map(|outcome| {
+                outcome.map(|name| {
+                    names.insert(name);
+                })
+            })
+            .collect();
+        (remove_on_cleanup(self.runtime, names), outcomes)
+    }
+}
+
 impl ToolRuntime {
     /// 工具插件调用它登记自己。返回的 `Cleanup` 放入 `ctx.effect` 即可随插件自动注销。
     pub fn register(self: &Arc<Self>, tool: ToolDefinition) -> Result<Cleanup, ToolError> {
-        let tool_name = tool.name.clone();
-        {
-            let mut st = self.state.lock().unwrap();
-            if st.tools.iter().any(|t| t.name == tool_name) {
-                return Err(ToolError::DuplicateTool(tool_name));
+        self.register_many([tool]).into_cleanups().pop().unwrap()
+    }
+
+    /// Register a hook whose output depends only on its loadout and immutable configuration.
+    pub fn register_stable_loadout(
+        self: &Arc<Self>,
+        tool: ToolDefinition,
+    ) -> Result<Cleanup, ToolError> {
+        self.register_batch([tool], true)
+            .into_cleanups()
+            .pop()
+            .unwrap()
+    }
+
+    pub fn register_many(
+        self: &Arc<Self>,
+        tools: impl IntoIterator<Item = ToolDefinition>,
+    ) -> ToolRegistrations {
+        self.register_batch(tools, false)
+    }
+
+    fn register_batch(
+        self: &Arc<Self>,
+        tools: impl IntoIterator<Item = ToolDefinition>,
+        stable: bool,
+    ) -> ToolRegistrations {
+        let tools: Vec<_> = tools.into_iter().collect();
+        let mut st = self.state.lock().unwrap();
+        let mut results = Vec::new();
+        let initial_len = st.tools.len();
+        for tool in tools {
+            let name = tool.name.clone();
+            let idx = st.tools.len();
+            if st.by_name.contains_key(&name) {
+                results.push(Err(ToolError::DuplicateTool(name)));
+                continue;
             }
-            st.tools.push(tool);
-            // 并发插件挂载顺序不固定，按暴露层级与工具名归一化以稳定 instructions 与 tools 声明前缀
+            st.by_name.insert(name.clone(), idx);
+            if stable {
+                st.stable_hooks.insert(name.clone());
+            }
+            st.tools.push(Arc::new(tool));
+            results.push(Ok(name));
+        }
+        if st.tools.len() != initial_len {
             st.tools.sort_by(|a, b| {
                 a.exposure
                     .sort_rank()
                     .cmp(&b.exposure.sort_rank())
                     .then_with(|| a.name.cmp(&b.name))
             });
+            st.catalog_changed();
+            drop(st);
+            self.ctx.emit(EVENT_TOOLS_CHANGE, ());
         }
-        self.ctx.emit(EVENT_TOOLS_CHANGE, ());
+        ToolRegistrations {
+            runtime: Arc::downgrade(self),
+            outcomes: results,
+        }
+    }
 
-        let runtime = Arc::downgrade(self);
-        Ok(Cleanup::sync(move || {
-            if let Some(rt) = runtime.upgrade() {
-                {
-                    let mut st = rt.state.lock().unwrap();
-                    if let Some(idx) = st.tools.iter().position(|t| t.name == tool_name) {
-                        st.tools.remove(idx);
-                    }
-                    st.global_active_overrides.remove(&tool_name);
-                    for policy in st.session_policies.values_mut() {
-                        match policy {
-                            SessionToolPolicy::IncrementalAdded(list)
-                            | SessionToolPolicy::Explicit(list) => {
-                                list.retain(|n| n != &tool_name);
-                            }
-                        }
-                    }
+    fn unregister(&self, names: &HashSet<String>) {
+        let mut st = self.state.lock().unwrap();
+        st.tools.retain(|t| !names.contains(&t.name));
+        for name in names {
+            st.by_name.remove(name);
+            st.stable_hooks.remove(name);
+            st.global_active_overrides.remove(name);
+        }
+        for policy in st.session_policies.values_mut() {
+            match policy {
+                SessionToolPolicy::IncrementalAdded(list) | SessionToolPolicy::Explicit(list) => {
+                    list.retain(|n| !names.contains(n))
                 }
-                rt.ctx.emit(EVENT_TOOLS_CHANGE, ());
             }
-        }))
+        }
+        st.catalog_changed();
+        drop(st);
+        self.ctx.emit(EVENT_TOOLS_CHANGE, ());
+    }
+
+    pub fn catalog_version(&self) -> u64 {
+        self.state.lock().unwrap().catalog_version
+    }
+    pub fn policy_version(&self) -> u64 {
+        self.state.lock().unwrap().policy_version
+    }
+
+    pub fn catalog(&self) -> Arc<ToolCatalog> {
+        self.state.lock().unwrap().catalog()
+    }
+
+    pub fn has_matching_tool(&self, matches: impl Fn(&ToolDefinition) -> bool) -> bool {
+        let st = self.state.lock().unwrap();
+        st.tools
+            .iter()
+            .any(|t| !st.is_excluded(&t.name) && matches(t))
+    }
+
+    /// Select unexcluded document IDs from the same generation as the returned catalog.
+    pub fn matching_catalog(
+        &self,
+        matches: impl Fn(&ToolDefinition) -> bool,
+    ) -> (Arc<ToolCatalog>, Vec<usize>) {
+        let mut st = self.state.lock().unwrap();
+        let ids = st
+            .tools
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !st.is_excluded(&t.name) && matches(t))
+            .map(|(i, _)| i)
+            .collect();
+        (st.catalog(), ids)
+    }
+
+    pub fn callable_catalog(
+        &self,
+        session_id: Option<&str>,
+    ) -> (Arc<ToolCatalog>, u64, Vec<usize>) {
+        let mut st = self.state.lock().unwrap();
+        let ids = st.callable_ids(&st.resolve_active_defs(session_id));
+        (st.catalog(), st.policy_version, ids)
     }
 
     /// 配置全局工具选择（白名单模式列表 + 黑名单屏蔽模式列表）。
@@ -799,6 +1024,9 @@ impl ToolRuntime {
             let same = st.include_patterns == include && st.exclude_patterns == exclude;
             st.include_patterns = include;
             st.exclude_patterns = exclude;
+            if !same {
+                st.policy_changed();
+            }
             !same
         };
         if changed {
@@ -810,7 +1038,12 @@ impl ToolRuntime {
     pub fn set_global_active_override(&self, name: &str, active: bool) {
         let changed = {
             let mut st = self.state.lock().unwrap();
-            st.global_active_overrides.insert(name.to_string(), active) != Some(active)
+            let changed =
+                st.global_active_overrides.insert(name.to_string(), active) != Some(active);
+            if changed {
+                st.policy_changed();
+            }
+            changed
         };
         if changed {
             self.ctx.emit(EVENT_TOOLS_CHANGE, ());
@@ -825,6 +1058,9 @@ impl ToolRuntime {
                 Some(v) => st.auto_default_active.insert(name.to_string(), v),
                 None => st.auto_default_active.remove(name),
             };
+            if prev != active {
+                st.policy_changed();
+            }
             prev != active
         };
         if changed {
@@ -837,7 +1073,7 @@ impl ToolRuntime {
         let st = self.state.lock().unwrap();
         st.resolve_active_defs(Some(session_id))
             .into_iter()
-            .map(|t| t.name)
+            .map(|t| t.name.clone())
             .collect()
     }
 
@@ -848,7 +1084,7 @@ impl ToolRuntime {
             let current: Vec<String> = st
                 .resolve_active_defs(Some(session_id))
                 .into_iter()
-                .map(|t| t.name)
+                .map(|t| t.name.clone())
                 .collect();
             let requested: HashSet<&str> = names.iter().map(String::as_str).collect();
             let mut merged: Vec<String> = current
@@ -864,16 +1100,18 @@ impl ToolRuntime {
             let valid: Vec<String> = merged
                 .into_iter()
                 .filter(|n| {
-                    st.tools
-                        .iter()
-                        .find(|t| &t.name == n)
+                    st.find(n)
                         .is_some_and(|t| ToolState::is_activatable(t, st.is_excluded(n)))
                 })
                 .collect();
-            st.session_policies.insert(
-                session_id.to_string(),
-                SessionToolPolicy::Explicit(valid.clone()),
-            );
+            if !matches!(st.session_policies.get(session_id), Some(SessionToolPolicy::Explicit(old)) if *old == valid)
+            {
+                st.session_policies.insert(
+                    session_id.to_string(),
+                    SessionToolPolicy::Explicit(valid.clone()),
+                );
+                st.policy_changed();
+            }
             valid
         };
         self.ctx.emit(EVENT_TOOLS_CHANGE, ());
@@ -887,7 +1125,7 @@ impl ToolRuntime {
             let current_set: HashSet<String> = st
                 .resolve_active_defs(Some(session_id))
                 .into_iter()
-                .map(|t| t.name)
+                .map(|t| t.name.clone())
                 .collect();
             let mut newly_added = Vec::new();
             for name in names {
@@ -895,15 +1133,14 @@ impl ToolRuntime {
                     continue;
                 }
                 let ok = st
-                    .tools
-                    .iter()
-                    .find(|t| &t.name == name)
+                    .find(name)
                     .is_some_and(|t| ToolState::is_activatable(t, st.is_excluded(name)));
                 if ok && !newly_added.contains(name) {
                     newly_added.push(name.clone());
                 }
             }
             if !newly_added.is_empty() {
+                st.policy_changed();
                 let policy = st
                     .session_policies
                     .entry(session_id.to_string())
@@ -928,7 +1165,11 @@ impl ToolRuntime {
     pub fn reset_session_activations(&self, session_id: &str) -> bool {
         let changed = {
             let mut st = self.state.lock().unwrap();
-            st.session_policies.remove(session_id).is_some()
+            let changed = st.session_policies.remove(session_id).is_some();
+            if changed {
+                st.policy_changed();
+            }
+            changed
         };
         if changed {
             self.ctx.emit(EVENT_TOOLS_CHANGE, ());
@@ -943,31 +1184,52 @@ impl ToolRuntime {
 
     /// 给模型看的会话级声明工具清单（执行 `prepare_loadout`、动态替换描述并过滤 `hidden_declarations`）。
     pub fn list_declared(&self, session_id: Option<&str>) -> Vec<ToolSchema> {
-        self.list_declared_infos(session_id)
-            .into_iter()
-            .map(|info| info.to_schema())
-            .collect()
+        match Arc::try_unwrap(self.declared_infos(session_id)) {
+            Ok(infos) => infos
+                .into_iter()
+                .map(ToolRuntimeInfo::into_schema)
+                .collect(),
+            Err(infos) => infos.iter().map(ToolRuntimeInfo::to_schema).collect(),
+        }
     }
 
     pub fn list_declared_infos(&self, session_id: Option<&str>) -> Vec<ToolRuntimeInfo> {
-        let (hooks, loadout) = {
+        Arc::unwrap_or_clone(self.declared_infos(session_id))
+    }
+
+    pub fn declared_infos(&self, session_id: Option<&str>) -> Arc<Vec<ToolRuntimeInfo>> {
+        let key = session_id.map(str::to_owned);
+        let (hooks, loadout, versions, stable) = {
             let st = self.state.lock().unwrap();
-            let active_defs = st.resolve_active_defs(session_id);
-            let declared = active_defs.iter().map(ToolDefinition::info).collect();
-            let hooks: Vec<_> = active_defs
-                .iter()
-                .filter_map(|tool| tool.prepare_loadout.clone())
-                .collect();
-            if hooks.is_empty() {
-                return declared;
+            if let Some(cached) = st.declarations.get(&key) {
+                return cached.clone();
             }
+            let active = st.resolve_active_defs(session_id);
+            let declared = active.iter().map(|t| t.info()).collect();
+            let stable = active
+                .iter()
+                .all(|t| t.prepare_loadout.is_none() || st.stable_hooks.contains(&t.name));
+            let hooks: Vec<_> = active
+                .iter()
+                .filter_map(|t| t.prepare_loadout.clone())
+                .collect();
+            let (callable, registered) = if hooks.is_empty() {
+                (vec![], vec![])
+            } else {
+                (
+                    st.resolve_callable_infos(&active),
+                    st.tools.iter().map(|t| t.info()).collect(),
+                )
+            };
             (
                 hooks,
                 ToolLoadout {
                     declared,
-                    callable: st.resolve_callable_infos(&active_defs),
-                    registered: st.tools.iter().map(ToolDefinition::info).collect(),
+                    callable,
+                    registered,
                 },
+                (st.catalog_version, st.policy_version),
+                stable,
             )
         };
         let mut description_overrides: HashMap<String, String> = HashMap::new();
@@ -984,17 +1246,29 @@ impl ToolRuntime {
             }
         }
 
-        loadout
-            .declared
-            .into_iter()
-            .filter(|info| !hidden.contains(&info.name))
-            .map(|mut info| {
-                if let Some(desc) = description_overrides.remove(&info.name) {
-                    info.description = desc;
+        let infos: Arc<Vec<_>> = Arc::new(
+            loadout
+                .declared
+                .into_iter()
+                .filter(|info| !hidden.contains(&info.name))
+                .map(|mut info| {
+                    if let Some(desc) = description_overrides.remove(&info.name) {
+                        info.description = desc;
+                    }
+                    info
+                })
+                .collect(),
+        );
+        if stable {
+            let mut st = self.state.lock().unwrap();
+            if versions == (st.catalog_version, st.policy_version) {
+                if st.declarations.len() >= 32 {
+                    st.declarations.clear();
                 }
-                info
-            })
-            .collect()
+                st.declarations.insert(key, infos.clone());
+            }
+        }
+        infos
     }
 
     /// 供 `codemode` 沙箱使用的可调用工具列表（包含当前活跃 `Direct` 工具以及所有 `Codemode`/`Deferred` 工具）。
@@ -1010,25 +1284,21 @@ impl ToolRuntime {
         st.tools
             .iter()
             .filter(|t| !st.is_excluded(&t.name))
-            .map(ToolDefinition::info)
+            .map(|t| t.info())
             .collect()
     }
 
     pub fn execution_mode(&self, name: &str) -> ToolExecutionMode {
         let st = self.state.lock().unwrap();
-        st.tools
-            .iter()
-            .find(|t| t.name == name)
-            .map(|t| t.execution_mode)
-            .unwrap_or_default()
+        st.find(name).map(|t| t.execution_mode).unwrap_or_default()
     }
 
-    fn find_tool(&self, name: &str) -> Option<ToolDefinition> {
+    fn find_tool(&self, name: &str) -> Option<Arc<ToolDefinition>> {
         let st = self.state.lock().unwrap();
         if st.is_excluded(name) {
             return None;
         }
-        st.tools.iter().find(|t| t.name == name).cloned()
+        st.find(name).cloned()
     }
 
     pub async fn execute(self: &Arc<Self>, exec: ToolExecution) -> ToolResult {
@@ -1138,14 +1408,12 @@ impl ToolRuntime {
             ));
         }
 
-        self.ctx.emit(
-            EVENT_TOOLS_RESULT,
-            ToolResultEvent {
-                exec,
-                result: result.clone(),
-            },
-        );
-        result
+        let event = ToolResultEvent::new(exec, result);
+        self.ctx.emit(EVENT_TOOLS_RESULT, event.clone());
+        match Arc::try_unwrap(event.0) {
+            Ok(payload) => payload.result,
+            Err(retained) => retained.result.clone(),
+        }
     }
 
     fn can_call_nested(&self, session_id: Option<&str>, name: &str) -> bool {

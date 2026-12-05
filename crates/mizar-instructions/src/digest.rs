@@ -80,15 +80,13 @@ pub fn sha256_hex(data: &[u8]) -> String {
     ];
 
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for block in padded.as_chunks::<64>().0 {
+    let (blocks, tail) = data.as_chunks::<64>();
+    let mut padding = [0u8; 128];
+    let end = if tail.len() < 56 { 64 } else { 128 };
+    padding[..tail.len()].copy_from_slice(tail);
+    padding[tail.len()] = 0x80;
+    padding[end - 8..end].copy_from_slice(&bit_len.to_be_bytes());
+    for block in blocks.iter().chain(padding[..end].as_chunks::<64>().0) {
         let mut w = [0u32; 64];
         for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes(*word);

@@ -672,47 +672,44 @@ pub struct Osc5522Packet {
 
 /// 从终端原始字节缓冲中提取已完整接收的 OSC 5522 报文（支持 ST `\x1b\\` 与 BEL `\x07`）。
 pub fn extract_osc5522_packets(buf: &mut Vec<u8>) -> Vec<Osc5522Packet> {
+    extract_packets_from(buf, &mut 0)
+}
+
+// `scanned` is relative to the unconsumed packet. Retain a final ESC for a split ST.
+fn extract_packets_from(buf: &mut Vec<u8>, scanned: &mut usize) -> Vec<Osc5522Packet> {
     const PREFIX: &[u8] = b"\x1b]5522;";
     let mut packets = Vec::new();
-
+    let mut consumed = 0;
     loop {
-        let Some(start) = buf.windows(PREFIX.len()).position(|w| w == PREFIX) else {
-            // 仅保留末尾可能尚未收完的 prefix 字节，避免无害按键污染后续匹配
-            let keep = buf.len().min(PREFIX.len().saturating_sub(1));
-            let drop_len = buf.len() - keep;
-            if drop_len > 0 {
-                buf.drain(..drop_len);
-            }
+        let remaining = &buf[consumed..];
+        let Some(start) = remaining.windows(PREFIX.len()).position(|w| w == PREFIX) else {
+            consumed += remaining.len().saturating_sub(PREFIX.len() - 1);
+            *scanned = 0;
             break;
         };
-        if start > 0 {
-            buf.drain(..start);
-        }
-
-        let after_prefix = &buf[PREFIX.len()..];
-        let mut end_and_term_len = None;
-        for i in 0..after_prefix.len() {
-            if after_prefix[i] == 0x07 {
-                end_and_term_len = Some((PREFIX.len() + i, 1));
-                break;
+        consumed += start;
+        let body = &buf[consumed + PREFIX.len()..];
+        let mut i = *scanned;
+        let term = loop {
+            match body.get(i) {
+                Some(7) => break Some(1),
+                Some(27) if body.get(i + 1) == Some(&b'\\') => break Some(2),
+                Some(27) if i + 1 == body.len() => break None,
+                None => break None,
+                _ => i += 1,
             }
-            if after_prefix[i] == 0x1B && i + 1 < after_prefix.len() && after_prefix[i + 1] == b'\\'
-            {
-                end_and_term_len = Some((PREFIX.len() + i, 2));
-                break;
-            }
-        }
-        let Some((body_end, term_len)) = end_and_term_len else {
+        };
+        let Some(term) = term else {
+            *scanned = i;
             break;
         };
-
-        let body = String::from_utf8_lossy(&buf[PREFIX.len()..body_end]).into_owned();
-        buf.drain(..body_end + term_len);
-        if let Some(pkt) = parse_osc5522_packet_body(&body) {
+        if let Some(pkt) = parse_osc5522_packet_body(&String::from_utf8_lossy(&body[..i])) {
             packets.push(pkt);
         }
+        consumed += PREFIX.len() + i + term;
+        *scanned = 0;
     }
-
+    buf.drain(..consumed);
     packets
 }
 
@@ -842,6 +839,7 @@ fn collect_osc5522_response(fd: i32, timeout: Duration) -> Result<Vec<u8>, Clipb
 
     let deadline = Instant::now() + timeout;
     let mut raw_buf = Vec::with_capacity(4096);
+    let mut scanned = 0;
     let mut assembled = Vec::new();
     let mut saw_ok = false;
     let mut chunk = [0u8; 4096];
@@ -865,7 +863,7 @@ fn collect_osc5522_response(fd: i32, timeout: Duration) -> Result<Vec<u8>, Clipb
             break;
         }
         raw_buf.extend_from_slice(&chunk[..n as usize]);
-        for pkt in extract_osc5522_packets(&mut raw_buf) {
+        for pkt in extract_packets_from(&mut raw_buf, &mut scanned) {
             match pkt.status.as_deref() {
                 Some("OK") => {
                     saw_ok = true;
@@ -895,6 +893,11 @@ fn collect_osc5522_response(fd: i32, timeout: Duration) -> Result<Vec<u8>, Clipb
                 }
                 None => {}
             }
+        }
+        if raw_buf.len() > OSC5522_MAX_BYTES.div_ceil(3) * 4 + 4096 {
+            return Err(ClipboardError::CommandFailed(
+                "OSC 5522 返回数据超过 32MB 上限".into(),
+            ));
         }
     }
 

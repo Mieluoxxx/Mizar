@@ -20,6 +20,7 @@ mod transcript;
 mod welcome;
 
 pub use transcript::{build_item_lines_for_scrollback, build_item_lines_for_scrollback_at};
+pub(crate) use welcome::WelcomeCache;
 pub use welcome::build_welcome_lines_for_scrollback;
 
 pub(crate) const BRAILLE_SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -39,6 +40,7 @@ fn snapshot_buffer(dst: &mut Option<Buffer>, src: &Buffer) {
 /// 渲染主入口：每帧同步重建选区几何、点击命中矩形、导轨快照与虚实视图。
 pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
     let area = frame.area();
+    app.last_frame_width = area.width;
     if area.width < 4 || area.height < 4 {
         return;
     }
@@ -59,7 +61,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
     // 1. 全屏轨迹分析场景接管整个视口
     if app.features.trajectory_view && app.trajectory_scene.open {
         render_trajectory_scene(frame, area, &mut app.trajectory_scene, &app.theme);
-        snapshot_buffer(&mut app.last_buffer, frame.buffer_mut());
+        app.last_buffer = None;
         return;
     }
 
@@ -88,7 +90,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
 
     // 3. 对话区垂直切分：transcript + queued strip + input + status bar
     let input_inner_w = chat_area.width.saturating_sub(2).max(1);
-    let input_line_count = app.input.layout_cached(input_inner_w).lines.len();
+    let input_line_count = app.input.layout_cached(input_inner_w).line_count();
 
     let status_h = 1u16;
     let avail_h = chat_area.height.saturating_sub(status_h);
@@ -102,7 +104,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
     }
     .min(avail_h.saturating_sub(3));
     let max_input_h = avail_h.saturating_sub(queued_h + 1).max(3).min(avail_h);
-    let input_h = ((input_line_count as u16) + 2).clamp(3, 8).min(max_input_h);
+    let input_h = ((input_line_count + 2).clamp(3, 8) as u16).min(max_input_h);
     let transcript_h = avail_h.saturating_sub(queued_h + input_h);
 
     let transcript_area = Rect::new(chat_area.x, chat_area.y, chat_area.width, transcript_h);
@@ -161,8 +163,10 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
     // 9. 应用级高亮选区叠绘 + 快照缓冲供拖拽/双击取词与 Ctrl+C 复制使用
     if app.features.selection {
         paint_selection_overlay(frame.buffer_mut(), &app.selection, &app.theme);
+        snapshot_buffer(&mut app.last_buffer, frame.buffer_mut());
+    } else {
+        app.last_buffer = None;
     }
-    snapshot_buffer(&mut app.last_buffer, frame.buffer_mut());
 }
 
 pub(super) fn format_effort_label(effort: Option<ReasoningEffort>) -> &'static str {

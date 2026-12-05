@@ -1,6 +1,7 @@
 //! 基于 SHA-256 内容寻址的图片附件外置存储（消除单行 JSONL 体积膨胀与多会话重复副本）。
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -92,15 +93,13 @@ pub fn sha256_hex(data: &[u8]) -> String {
     ];
 
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for block in padded.as_chunks::<64>().0 {
+    let (blocks, remainder) = data.as_chunks::<64>();
+    let mut tail = [0u8; 128];
+    let end = if remainder.len() < 56 { 64 } else { 128 };
+    tail[..remainder.len()].copy_from_slice(remainder);
+    tail[remainder.len()] = 0x80;
+    tail[end - 8..end].copy_from_slice(&bit_len.to_be_bytes());
+    for block in blocks.iter().chain(tail[..end].as_chunks::<64>().0) {
         let mut w = [0u32; 64];
         for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes(*word);
@@ -246,34 +245,49 @@ impl BlobStore {
 
     /// 还原事件中引用外置 Blob 的图片；若对应文件缺失或损坏，仅剔除该图片并告警，不中断会话恢复。
     pub fn restore_event(&self, event: &mut SessionEvent, logger: Option<&cordis::Logger>) {
+        self.resolve_images(event, logger, &mut HashMap::new(), true);
+    }
+
+    pub(crate) fn resolve_images(
+        &self,
+        event: &mut SessionEvent,
+        logger: Option<&cordis::Logger>,
+        cache: &mut HashMap<String, String>,
+        hydrate: bool,
+    ) {
         let Some(images) = event_images_mut(event) else {
             return;
         };
-        let mut idx = 0usize;
-        while idx < images.len() {
-            if let Some(hex_ref) = images[idx].data.strip_prefix(BLOB_REF_PREFIX) {
-                match self.load_base64_hex(hex_ref) {
-                    Ok(data) => {
-                        images[idx].data = data;
-                        idx += 1;
-                    }
-                    Err(reason) => {
-                        let msg = format!(
-                            "图片附件 {}{} 读取失败，已从会话事件中剔除：{reason}",
-                            BLOB_REF_PREFIX, hex_ref
-                        );
-                        if let Some(logger) = logger {
-                            logger.warn(msg);
-                        } else {
-                            eprintln!("[W session-jsonl] {msg}");
+        images.retain_mut(|img| {
+            let Some(hex) = img.data.strip_prefix(BLOB_REF_PREFIX) else {
+                return true;
+            };
+            let key = hex.to_ascii_lowercase();
+            let data = match cache.entry(key) {
+                std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    match self.load_base64_hex(hex) {
+                        Ok(data) => slot.insert(data),
+                        Err(reason) => {
+                            let msg = format!(
+                                "图片附件 {} 读取失败，已从会话事件中剔除：{reason}",
+                                img.data
+                            );
+                            if let Some(logger) = logger {
+                                logger.warn(msg);
+                            } else {
+                                eprintln!("[W session-jsonl] {msg}");
+                            }
+                            return false;
                         }
-                        images.remove(idx);
                     }
                 }
-            } else {
-                idx += 1;
+            };
+            if hydrate {
+                img.data.clone_from(data);
             }
-        }
+            true
+        });
     }
 }
 

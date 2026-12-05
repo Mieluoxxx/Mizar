@@ -27,6 +27,8 @@ pub use persistence::{
     SessionPersistenceContextExt, SessionPersistenceHandle,
 };
 
+pub const ENVIRONMENT_CONTEXT_SOURCE: &str = "environment-context";
+
 pub const EVENT_SESSION_EVENT: &str = "session/event";
 pub const EVENT_SESSION_CREATED: &str = "session/created";
 pub const EVENT_SESSION_LOADED: &str = "session/loaded";
@@ -59,6 +61,76 @@ struct SessionInner {
     header: SessionHeader,
     log: Vec<SessionEntry>,
     min_last_seq: u64,
+    surface_indices: Vec<usize>,
+    latest_compaction: Option<(usize, u64)>,
+    // 与 surface_indices 错开一格，保留尾部前的一格可放检查点，回选边界无需搬动尾部。
+    window_indices: Vec<usize>,
+    window_start: usize,
+    pruned_map: HashMap<u64, String>,
+    latest_selection: Option<SessionSelection>,
+    latest_env_seq: Option<u64>,
+    other_notice_seqs: HashMap<String, u64>,
+    visible_version: u64,
+    title_input_count: usize,
+}
+
+impl SessionInner {
+    fn visible_indices(&self) -> &[usize] {
+        if self.latest_compaction.is_some() {
+            &self.window_indices[self.window_start..]
+        } else {
+            &self.surface_indices
+        }
+    }
+
+    fn set_window(&mut self, start: usize, checkpoint: usize) {
+        if self.window_start > 0 {
+            self.window_indices[self.window_start] = self.surface_indices[self.window_start - 1];
+        }
+        self.window_indices[start] = checkpoint;
+        self.window_start = start;
+    }
+
+    fn push(&mut self, entry: SessionEntry) {
+        let idx = self.log.len();
+        if let SessionEvent::Compaction { first_kept_seq, .. } = entry.event {
+            let start = self
+                .surface_indices
+                .partition_point(|&i| self.log[i].seq < first_kept_seq);
+            self.set_window(start, idx);
+            self.latest_compaction = Some((idx, first_kept_seq));
+            self.visible_version = entry.seq;
+        } else if entry.is_surface() {
+            self.surface_indices.push(idx);
+            self.window_indices.push(idx);
+            if let Some((checkpoint, boundary)) = self.latest_compaction
+                && entry.seq < boundary
+            {
+                self.set_window(self.surface_indices.len(), checkpoint);
+            }
+        }
+        match &entry.event {
+            SessionEvent::ToolResultPrune { pruned } => {
+                self.visible_version = entry.seq;
+                for item in pruned {
+                    self.pruned_map
+                        .insert(item.target_seq, item.replacement.clone());
+                }
+            }
+            SessionEvent::Selection { .. } => self.latest_selection = entry.event.as_selection(),
+            SessionEvent::ContextNotice { source, .. } if source == ENVIRONMENT_CONTEXT_SOURCE => {
+                self.latest_env_seq = Some(entry.seq)
+            }
+            SessionEvent::ContextNotice { source, .. } => {
+                self.other_notice_seqs.insert(source.clone(), entry.seq);
+            }
+            SessionEvent::User { text, .. } if model::session_title_line(text).is_some() => {
+                self.title_input_count += 1
+            }
+            _ => {}
+        }
+        self.log.push(entry);
+    }
 }
 
 pub struct Session {
@@ -124,18 +196,6 @@ fn collect_visible_indices(log: &[SessionEntry]) -> Vec<usize> {
     indices
 }
 
-fn collect_pruned_map(log: &[SessionEntry]) -> HashMap<u64, String> {
-    let mut map = HashMap::new();
-    for entry in log {
-        if let SessionEvent::ToolResultPrune { pruned } = &entry.event {
-            for item in pruned {
-                map.insert(item.target_seq, item.replacement.clone());
-            }
-        }
-    }
-    map
-}
-
 /// 将压缩检查点统一格式化为发给模型的软硬分离上下文块。
 pub fn render_compaction_message(summary: &str, digest: &CompactionDigest) -> String {
     let mut out = String::new();
@@ -184,31 +244,32 @@ pub fn render_compaction_message(summary: &str, digest: &CompactionDigest) -> St
 /// 若存在悬挂工具调用，则自动追加合成的 `TOOL_OUTCOME_UNKNOWN` 错误结果以保持对话协议合法。
 pub fn repair_dangling_tool_calls(loaded: &mut LoadedSession) -> Vec<SessionEntry> {
     let visible = collect_visible_indices(&loaded.entries);
-    let mut pending: Vec<(String, String)> = Vec::new();
-
-    for idx in visible {
+    let mut pending = Vec::new();
+    let mut last_result: HashMap<&str, usize> = HashMap::new();
+    for (pos, idx) in visible.into_iter().enumerate() {
         match &loaded.entries[idx].event {
             SessionEvent::User { .. } | SessionEvent::Compaction { .. } => {
                 pending.clear();
+                last_result.clear();
             }
             SessionEvent::Assistant { blocks, .. } => {
-                for b in blocks {
-                    if let ContentBlock::ToolCall { id, name, .. } = b {
-                        pending.push((id.clone(), name.clone()));
+                for block in blocks {
+                    if let ContentBlock::ToolCall { id, name, .. } = block {
+                        pending.push((pos, id, name));
                     }
                 }
             }
             SessionEvent::ToolResult { tool_call_id, .. } => {
-                pending.retain(|(id, _)| id != tool_call_id);
+                last_result.insert(tool_call_id, pos);
             }
-            SessionEvent::ContextNotice { .. }
-            | SessionEvent::BashExecution { .. }
-            | SessionEvent::ToolResultPrune { .. }
-            | SessionEvent::Selection { .. }
-            | SessionEvent::Trace { .. } => {}
+            _ => {}
         }
     }
-
+    let pending: Vec<_> = pending
+        .into_iter()
+        .filter(|(pos, id, _)| last_result.get(id.as_str()).is_none_or(|last| pos > last))
+        .map(|(_, id, name)| (id.clone(), name.clone()))
+        .collect();
     if pending.is_empty() {
         return Vec::new();
     }
@@ -300,13 +361,27 @@ impl Session {
         };
         let min_last_seq = min_last_seq.max(log.last().map_or(0, |e| e.seq));
         let turn_init = infer_turn_counter(&log);
+        let mut inner = SessionInner {
+            header,
+            min_last_seq,
+            log: Vec::with_capacity(log.len()),
+            surface_indices: Vec::new(),
+            latest_compaction: None,
+            window_indices: vec![0],
+            window_start: 0,
+            pruned_map: HashMap::new(),
+            latest_selection: None,
+            latest_env_seq: None,
+            other_notice_seqs: HashMap::new(),
+            visible_version: 0,
+            title_input_count: 0,
+        };
+        for entry in log {
+            inner.push(entry);
+        }
         Self {
             id,
-            inner: Mutex::new(SessionInner {
-                header,
-                log,
-                min_last_seq,
-            }),
+            inner: Mutex::new(inner),
             turn_counter: AtomicU64::new(turn_init),
             ctx,
         }
@@ -389,7 +464,7 @@ impl Session {
                 _ => {}
             }
 
-            inner.log.push(entry.clone());
+            inner.push(entry.clone());
 
             if let Some(ref backend) = persistence {
                 if let Err(err) = backend.append_events(&self.id, std::slice::from_ref(&entry)) {
@@ -611,7 +686,7 @@ impl Session {
     /// 最新一条 `Selection` 快照（含 `LogOnly`）。
     pub fn latest_selection(&self) -> Option<SessionSelection> {
         let inner = self.inner.lock().unwrap();
-        inner.log.iter().rev().find_map(|e| e.event.as_selection())
+        inner.latest_selection.clone()
     }
 
     /// 记录当前模型与推理强度快照。与最新一条完全相同时不写，避免每轮都追加。
@@ -648,25 +723,24 @@ impl Session {
     ) -> u64 {
         let first_kept_seq = {
             let inner = self.inner.lock().unwrap();
-            let surface_entries: Vec<&SessionEntry> = inner
-                .log
-                .iter()
-                .filter(|e| e.is_surface() && !matches!(e.event, SessionEvent::Compaction { .. }))
-                .collect();
+            let surface_entries = &inner.surface_indices;
             let next_seq = inner.log.last().map_or(1, |e| e.seq + 1);
             if keep_recent_surface == 0 || surface_entries.is_empty() {
                 next_seq
             } else if keep_recent_surface >= surface_entries.len() {
-                surface_entries[0].seq
+                inner.log[surface_entries[0]].seq
             } else {
                 let mut idx = surface_entries.len() - keep_recent_surface;
                 // 避免把 Assistant(ToolCall) 和其后的 ToolResult 从中间切开
                 while idx > 0
-                    && matches!(surface_entries[idx].event, SessionEvent::ToolResult { .. })
+                    && matches!(
+                        inner.log[surface_entries[idx]].event,
+                        SessionEvent::ToolResult { .. }
+                    )
                 {
                     idx -= 1;
                 }
-                surface_entries[idx].seq
+                inner.log[surface_entries[idx]].seq
             }
         };
 
@@ -714,7 +788,7 @@ impl Session {
     /// 返回当前已锁存的所有工具结果剪枝映射（`target_seq -> replacement`）。
     pub fn pruned_map(&self) -> HashMap<u64, String> {
         let inner = self.inner.lock().unwrap();
-        collect_pruned_map(&inner.log)
+        inner.pruned_map.clone()
     }
 
     /// 返回最新一条事件序号（空会话返回 `0`）。
@@ -725,10 +799,48 @@ impl Session {
     /// 若会话发生过压缩，返回最新一条 `Compaction` 条目本身的 `seq` 与 `first_kept_seq`。
     pub fn latest_compaction_boundary(&self) -> Option<(u64, u64)> {
         let inner = self.inner.lock().unwrap();
-        inner.log.iter().rev().find_map(|e| match &e.event {
-            SessionEvent::Compaction { first_kept_seq, .. } => Some((e.seq, *first_kept_seq)),
-            _ => None,
+        inner
+            .latest_compaction
+            .map(|(idx, seq)| (inner.log[idx].seq, seq))
+    }
+
+    pub fn latest_compaction_or_prune_seq(&self) -> u64 {
+        self.inner.lock().unwrap().visible_version
+    }
+
+    pub fn has_visible_context_notice(&self, source: &str) -> bool {
+        let inner = self.inner.lock().unwrap();
+        let latest = if source == ENVIRONMENT_CONTEXT_SOURCE {
+            inner.latest_env_seq
+        } else {
+            inner.other_notice_seqs.get(source).copied()
+        };
+        latest.is_some_and(|seq| {
+            inner
+                .latest_compaction
+                .is_none_or(|(_, boundary)| seq >= boundary)
         })
+    }
+
+    pub fn with_visible_and_pruned<R>(
+        &self,
+        f: impl FnOnce(&[SessionEntry], &[usize], &HashMap<u64, String>) -> R,
+    ) -> R {
+        self.with_visible_projection(|log, visible, pruned, _| f(log, visible, pruned))
+    }
+
+    /// 同一把锁下读取日志、可见窗口、剪枝替换与最近前缀变更序号。
+    pub fn with_visible_projection<R>(
+        &self,
+        f: impl FnOnce(&[SessionEntry], &[usize], &HashMap<u64, String>, u64) -> R,
+    ) -> R {
+        let inner = self.inner.lock().unwrap();
+        f(
+            &inner.log,
+            inner.visible_indices(),
+            &inner.pruned_map,
+            inner.visible_version,
+        )
     }
 
     pub fn flush(&self) -> PersistenceResult<()> {
@@ -762,8 +874,10 @@ impl Session {
     /// 返回经过最新 `Compaction` 折叠后仍留在模型窗口内的表面事件。
     pub fn visible_log(&self) -> Vec<SessionEntry> {
         let inner = self.inner.lock().unwrap();
-        collect_visible_indices(&inner.log)
-            .into_iter()
+        inner
+            .visible_indices()
+            .iter()
+            .copied()
             .map(|i| inner.log[i].clone())
             .collect()
     }
@@ -771,8 +885,10 @@ impl Session {
     /// 零克隆地借用当前可见表面事件切片进行读取检查。
     pub fn with_visible_entries<R>(&self, f: impl FnOnce(&[&SessionEntry]) -> R) -> R {
         let inner = self.inner.lock().unwrap();
-        let refs: Vec<&SessionEntry> = collect_visible_indices(&inner.log)
-            .into_iter()
+        let refs: Vec<&SessionEntry> = inner
+            .visible_indices()
+            .iter()
+            .copied()
             .map(|i| &inner.log[i])
             .collect();
         f(&refs)
@@ -789,87 +905,122 @@ impl Session {
         f(&inner.log)
     }
 
+    /// 返回同一追加日志前缀的长度与有效标题输入数，供首尾摘录保留原始编号。
+    pub fn title_input_counts(&self) -> (usize, usize) {
+        let inner = self.inner.lock().unwrap();
+        (inner.log.len(), inner.title_input_count)
+    }
+
     /// 从日志推导出发给模型的消息列表（自动应用最新 `Compaction` 窗口与 `ToolResultPrune` 剪枝投影并跳过 `LogOnly` 事件）。
     pub fn derive_messages(&self) -> Vec<Message> {
-        let inner = self.inner.lock().unwrap();
-        let indices = collect_visible_indices(&inner.log);
-        let pruned_map = collect_pruned_map(&inner.log);
-        let mut messages = Vec::with_capacity(indices.len());
-        for idx in indices {
-            let entry = &inner.log[idx];
-            match &entry.event {
-                SessionEvent::User { text, images } => messages.push(Message::User {
-                    content: text.clone(),
-                    images: images.clone(),
-                }),
-                SessionEvent::ContextNotice { text, images, .. } => messages.push(Message::User {
-                    content: text.clone(),
-                    images: images.clone(),
-                }),
-                SessionEvent::Assistant { blocks, replay, .. } => {
-                    messages.push(Message::Assistant {
-                        blocks: blocks.clone(),
-                        replay: replay.clone(),
-                    });
-                }
-                SessionEvent::ToolResult {
-                    tool_call_id,
-                    content,
-                    is_error,
-                    images,
-                    ..
-                } => {
-                    messages.push(match pruned_map.get(&entry.seq) {
-                        Some(notice) => Message::tool(tool_call_id, notice, *is_error),
-                        None => Message::tool_with_images(
-                            tool_call_id,
-                            content,
-                            *is_error,
-                            images.clone(),
-                        ),
-                    });
-                }
-                SessionEvent::Compaction {
-                    summary, digest, ..
-                } => {
-                    messages.push(Message::user(render_compaction_message(summary, digest)));
-                }
-                SessionEvent::BashExecution {
-                    command,
-                    output,
-                    exit_code,
-                    cancelled,
-                    exclude_from_context,
-                } => {
-                    if !*exclude_from_context {
-                        let mut content = format!("Ran `{command}`\n");
-                        if !output.is_empty() {
-                            content.push_str("```\n");
-                            content.push_str(output);
-                            if !output.ends_with('\n') {
-                                content.push('\n');
-                            }
-                            content.push_str("```");
-                        } else {
-                            content.push_str("(no output)");
-                        }
-                        if *cancelled {
-                            content.push_str("\n\n(command cancelled)");
-                        } else if let Some(code) = exit_code
-                            && *code != 0
-                        {
-                            content.push_str(&format!("\n\nCommand exited with code {code}"));
-                        }
-                        messages.push(Message::user(content));
-                    }
-                }
-                SessionEvent::ToolResultPrune { .. }
-                | SessionEvent::Selection { .. }
-                | SessionEvent::Trace { .. } => {}
-            }
-        }
-        messages
+        self.derive_messages_snapshot().1
     }
+
+    /// Return a replay cursor with this projection. Later appends cannot alter its log prefix.
+    pub fn derive_messages_snapshot(&self) -> (usize, Vec<Message>) {
+        self.with_visible_and_pruned(|log, indices, pruned| {
+            (log.len(), project_messages(log, indices, pruned))
+        })
+    }
+
+    pub fn derive_messages_at(&self, entry_count: usize) -> Vec<Message> {
+        self.with_visible_and_pruned(|log, indices, pruned| {
+            if entry_count >= log.len() {
+                return project_messages(log, indices, pruned);
+            }
+            let prefix = &log[..entry_count];
+            let mut replacements = HashMap::new();
+            for entry in prefix {
+                if let SessionEvent::ToolResultPrune { pruned } = &entry.event {
+                    replacements.extend(
+                        pruned
+                            .iter()
+                            .map(|item| (item.target_seq, item.replacement.clone())),
+                    );
+                }
+            }
+            project_messages(prefix, &collect_visible_indices(prefix), &replacements)
+        })
+    }
+}
+
+fn project_messages(
+    log: &[SessionEntry],
+    indices: &[usize],
+    pruned_map: &HashMap<u64, String>,
+) -> Vec<Message> {
+    let mut messages = Vec::with_capacity(indices.len());
+    for &idx in indices {
+        let entry = &log[idx];
+        match &entry.event {
+            SessionEvent::User { text, images } => messages.push(Message::User {
+                content: text.clone(),
+                images: images.clone(),
+            }),
+            SessionEvent::ContextNotice { text, images, .. } => messages.push(Message::User {
+                content: text.clone(),
+                images: images.clone(),
+            }),
+            SessionEvent::Assistant { blocks, replay, .. } => {
+                messages.push(Message::Assistant {
+                    blocks: blocks.clone(),
+                    replay: replay.clone(),
+                });
+            }
+            SessionEvent::ToolResult {
+                tool_call_id,
+                content,
+                is_error,
+                images,
+                ..
+            } => {
+                messages.push(match pruned_map.get(&entry.seq) {
+                    Some(notice) => Message::tool(tool_call_id, notice, *is_error),
+                    None => {
+                        Message::tool_with_images(tool_call_id, content, *is_error, images.clone())
+                    }
+                });
+            }
+            SessionEvent::Compaction {
+                summary, digest, ..
+            } => {
+                messages.push(Message::user(render_compaction_message(summary, digest)));
+            }
+            SessionEvent::BashExecution {
+                command,
+                output,
+                exit_code,
+                cancelled,
+                exclude_from_context,
+            } => {
+                if !*exclude_from_context {
+                    let mut content = format!("Ran `{command}`\n");
+                    if !output.is_empty() {
+                        content.push_str("```\n");
+                        content.push_str(output);
+                        if !output.ends_with('\n') {
+                            content.push('\n');
+                        }
+                        content.push_str("```");
+                    } else {
+                        content.push_str("(no output)");
+                    }
+                    if *cancelled {
+                        content.push_str("\n\n(command cancelled)");
+                    } else if let Some(code) = exit_code
+                        && *code != 0
+                    {
+                        content.push_str(&format!("\n\nCommand exited with code {code}"));
+                    }
+                    messages.push(Message::user(content));
+                }
+            }
+            SessionEvent::ToolResultPrune { .. }
+            | SessionEvent::Selection { .. }
+            | SessionEvent::Trace { .. } => {}
+        }
+    }
+    messages
 }
 
 pub struct SessionStore {
@@ -958,11 +1109,14 @@ impl SessionStore {
 
     /// 只读窥视某个会话最后记录的选择：不水合进内存、不触发悬挂工具调用修复（后者会写库）。
     pub fn peek_selection(&self, session_id: &str) -> Option<SessionSelection> {
-        self.inspect_readonly(session_id)?
-            .entries
-            .iter()
-            .rev()
-            .find_map(|entry| entry.event.as_selection())
+        if let Some(session) = self.sessions.lock().unwrap().get(session_id).cloned() {
+            return session.latest_selection();
+        }
+        self.ctx
+            .session_persistence()?
+            .peek_selection(session_id)
+            .ok()
+            .flatten()
     }
 
     /// 优先从内存返回；若内存中不存在且挂载了持久化后端，则自动从后端水合重建（包含悬挂工具调用自愈）。
@@ -1035,9 +1189,14 @@ impl SessionStore {
         up_to_seq: u64,
         opts: SessionCreateOptions,
     ) -> PersistenceResult<Arc<Session>> {
-        let parent = self
-            .get(from_session_id)
-            .ok_or_else(|| PersistenceError::NotFound(from_session_id.to_string()))?;
+        let parent = self.sessions.lock().unwrap().get(from_session_id).cloned();
+        let backend = self.ctx.session_persistence();
+        let parent_header = match (&parent, &backend) {
+            (Some(session), _) => Some(session.header()),
+            (None, Some(backend)) => backend.load_header(from_session_id)?,
+            _ => None,
+        }
+        .ok_or_else(|| PersistenceError::NotFound(from_session_id.to_string()))?;
 
         let new_id = opts.id.unwrap_or_else(|| Uuid::new_v4().to_string());
         if new_id == from_session_id || self.contains_in_memory(&new_id) {
@@ -1046,7 +1205,6 @@ impl SessionStore {
             )));
         }
         let now = now_millis();
-        let parent_header = parent.header();
         let mut new_header = SessionHeader::new(new_id.clone(), now);
         new_header.cwd = opts
             .cwd
@@ -1057,14 +1215,13 @@ impl SessionStore {
         new_header.parent_id = Some(from_session_id.to_string());
         new_header.fork_seq = Some(up_to_seq);
 
-        let mut loaded = if let Some(backend) = self.ctx.session_persistence() {
+        let mut loaded = if let Some(backend) = &backend {
             backend.fork_session(from_session_id, up_to_seq, &new_header)?
         } else {
-            let entries: Vec<SessionEntry> = parent
-                .all_entries()
-                .into_iter()
-                .filter(|e| e.seq <= up_to_seq)
-                .collect();
+            let entries: Vec<SessionEntry> =
+                parent.expect("in-memory parent").with_all_entries(|log| {
+                    log.iter().filter(|e| e.seq <= up_to_seq).cloned().collect()
+                });
             let max_seq = entries.last().map(|e| e.seq);
             LoadedSession {
                 header: new_header,
@@ -1110,7 +1267,15 @@ impl SessionStore {
             }
             chain.push(id.clone());
             depth += 1;
-            cur = self.inspect_readonly(&id).and_then(|s| s.header.parent_id);
+            let session = self.sessions.lock().unwrap().get(&id).cloned();
+            cur = match session {
+                Some(session) => session.header().parent_id,
+                None => self
+                    .ctx
+                    .session_persistence()
+                    .and_then(|p| p.load_header(&id).ok().flatten())
+                    .and_then(|h| h.parent_id),
+            };
         }
         chain
     }

@@ -92,11 +92,11 @@ fn derive_timed(records: &[TrajectoryRecord], compress_idle: bool) -> Option<Tim
     let origin = raw.iter().map(|r| r.start_ms).min()?;
 
     // 压缩空闲模式：如果两个相邻活动区间之间有空隙，把空隙累计扣除（对齐 ui-trajectory `compressIdle`）
-    let mut sorted_idx: Vec<usize> = (0..raw.len()).collect();
-    sorted_idx.sort_by_key(|&i| (raw[i].start_ms, raw[i].end_ms));
+    let idle_before = if compress_idle {
+        let mut sorted_idx: Vec<usize> = (0..raw.len()).collect();
+        sorted_idx.sort_by_key(|&i| (raw[i].start_ms, raw[i].end_ms));
 
-    let mut idle_before = vec![0_u128; raw.len()];
-    if compress_idle {
+        let mut idle_before = vec![0_u128; raw.len()];
         let mut removed_idle: u128 = 0;
         let mut covered_until: Option<u128> = None;
         for idx in sorted_idx {
@@ -110,7 +110,10 @@ fn derive_timed(records: &[TrajectoryRecord], compress_idle: bool) -> Option<Tim
             idle_before[idx] = removed_idle;
             covered_until = Some(covered_until.map_or(e, |cu| cu.max(e)));
         }
-    }
+        idle_before
+    } else {
+        Vec::new()
+    };
 
     let mut spans = Vec::with_capacity(raw.len());
     let mut turn_boundaries = Vec::new();
@@ -118,7 +121,8 @@ fn derive_timed(records: &[TrajectoryRecord], compress_idle: bool) -> Option<Tim
     let mut max_end: u64 = 0;
 
     for (i, item) in raw.iter().enumerate() {
-        let rel_start = (item.start_ms - origin - idle_before[i]) as u64;
+        let rel_start =
+            (item.start_ms - origin - idle_before.get(i).copied().unwrap_or_default()) as u64;
         let dur = item.rec.duration_ms.unwrap_or(0);
         let rel_end = rel_start.saturating_add(dur);
         max_end = max_end.max(rel_end);

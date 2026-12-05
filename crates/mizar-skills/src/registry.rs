@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -22,6 +22,14 @@ const MAX_COLLECT_ATTEMPTS: usize = 2;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+pub enum SkillProviderUpdate {
+    Unchanged,
+    Listed {
+        fingerprint: Option<u64>,
+        observation: SkillProviderObservation,
+    },
+}
+
 pub trait SkillProvider: Send + Sync + 'static {
     fn name(&self) -> &str;
 
@@ -33,6 +41,24 @@ pub trait SkillProvider: Send + Sync + 'static {
         &self,
         options: SkillLookupOptions,
     ) -> BoxFuture<'_, Result<SkillProviderObservation, String>>;
+
+    /// Observe a provider once. A missing observation reuses the previous fingerprint's candidates.
+    fn observe(
+        &self,
+        options: SkillLookupOptions,
+        previous: Option<Option<u64>>,
+    ) -> BoxFuture<'_, Result<SkillProviderUpdate, String>> {
+        Box::pin(async move {
+            let fp = self.fingerprint(&options).await;
+            if previous == Some(fp) {
+                return Ok(SkillProviderUpdate::Unchanged);
+            }
+            Ok(SkillProviderUpdate::Listed {
+                fingerprint: fp,
+                observation: self.list(options).await?,
+            })
+        })
+    }
 
     fn get(
         &self,
@@ -51,7 +77,7 @@ struct RegisteredProvider {
 #[derive(Clone)]
 struct RuntimeEntry {
     id: u64,
-    definition: SkillDefinition,
+    definition: Arc<SkillDefinition>,
 }
 
 #[derive(Clone)]
@@ -61,7 +87,7 @@ struct IndexedCandidate {
     provider_id: u64,
     provider_order: i64,
     local_order: usize,
-    runtime_def: Option<SkillDefinition>,
+    runtime_def: Option<Arc<SkillDefinition>>,
 }
 
 struct CatalogData<P, R> {
@@ -157,10 +183,8 @@ where
         f(&self.data.lock().unwrap().providers)
     }
 
-    fn snapshot_data(&self) -> (u64, Vec<P>, Vec<R>) {
-        let data = self.data.lock().unwrap();
-        let rev = self.revision.load(sync::Ordering::Acquire);
-        (rev, data.providers.clone(), data.runtime_skills.clone())
+    fn snapshot_runtime(&self) -> Vec<R> {
+        self.data.lock().unwrap().runtime_skills.clone()
     }
 
     fn commit_cache(&self, key: K, rev_snapshot: u64, value: V) -> bool {
@@ -188,7 +212,8 @@ where
 #[derive(Clone)]
 struct CachedCollect {
     entries: HashMap<String, IndexedCandidate>,
-    fingerprints: Vec<(u64, Option<u64>)>,
+    providers: HashMap<u64, (Option<u64>, Arc<SkillProviderObservation>)>,
+    summaries: Arc<Vec<SkillSummary>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -199,7 +224,8 @@ pub struct SkillRegistryConfig {
 pub struct SkillRegistry {
     ctx: Context,
     next_id: sync::AtomicU64,
-    catalog: VersionedCatalog<RegisteredProvider, RuntimeEntry, Option<PathBuf>, CachedCollect>,
+    catalog:
+        VersionedCatalog<RegisteredProvider, RuntimeEntry, Option<PathBuf>, Arc<CachedCollect>>,
 }
 
 impl SkillRegistry {
@@ -264,7 +290,7 @@ impl SkillRegistry {
             }
             runtime_skills.push(RuntimeEntry {
                 id,
-                definition: SkillDefinition {
+                definition: Arc::new(SkillDefinition {
                     summary: SkillSummary {
                         path: skill.path,
                         name: skill.name,
@@ -277,7 +303,7 @@ impl SkillRegistry {
                     },
                     content: skill.content,
                     metadata: skill.metadata,
-                },
+                }),
             });
             (true, true)
         });
@@ -311,48 +337,52 @@ impl SkillRegistry {
         self.ctx.emit(EVENT_SKILLS_CHANGE, ());
     }
 
-    async fn is_cache_fresh(
-        &self,
-        cached: &CachedCollect,
-        providers: &[RegisteredProvider],
-        options: &SkillLookupOptions,
-    ) -> bool {
-        if cached.fingerprints.len() != providers.len() {
-            return false;
-        }
-        for (reg, (cached_id, cached_fp)) in providers.iter().zip(&cached.fingerprints) {
-            if reg.id != *cached_id {
-                return false;
-            }
-            let current = reg.provider.fingerprint(options).await;
-            if current != *cached_fp {
-                return false;
-            }
-        }
-        true
-    }
-
-    async fn collect(
-        &self,
-        options: &SkillLookupOptions,
-    ) -> (HashMap<String, IndexedCandidate>, bool) {
-        let mut attempt = 0;
-        loop {
-            let (rev_before, cache_hit) = self.catalog.try_get_cached(&options.cwd);
-            if let Some(cached) = cache_hit {
-                let providers = self.catalog.snapshot_providers();
-                if self.is_cache_fresh(&cached, &providers, options).await
-                    && self.catalog.is_revision_unchanged(rev_before)
+    async fn collect(&self, options: &SkillLookupOptions) -> (Arc<CachedCollect>, bool) {
+        for attempt in 1..=MAX_COLLECT_ATTEMPTS {
+            let (rev, cached) = self.catalog.try_get_cached(&options.cwd);
+            let providers = self.catalog.snapshot_providers();
+            let mut observations = HashMap::new();
+            let mut unchanged = cached.is_some();
+            let mut complete = true;
+            for reg in &providers {
+                let old = cached.as_ref().and_then(|c| c.providers.get(&reg.id));
+                match reg
+                    .provider
+                    .observe(options.clone(), old.map(|(fp, _)| *fp))
+                    .await
                 {
-                    return (cached.entries, true);
+                    Ok(SkillProviderUpdate::Listed {
+                        fingerprint: fp,
+                        observation: obs,
+                    }) => {
+                        complete &= obs.complete;
+                        observations.insert(reg.id, (fp, Arc::new(obs)));
+                        unchanged = false;
+                    }
+                    Ok(SkillProviderUpdate::Unchanged) if old.is_some() => {
+                        observations.insert(reg.id, old.unwrap().clone());
+                    }
+                    result => {
+                        let err = result
+                            .err()
+                            .unwrap_or_else(|| "missing initial observation".into());
+                        self.ctx.logger_named("skills").warn(format!(
+                            "skill provider `{}` skipped: {err}",
+                            reg.provider.name()
+                        ));
+                        complete = false;
+                        unchanged = false;
+                    }
                 }
             }
-
-            let (rev_snapshot, providers, mut rt) = self.catalog.snapshot_data();
-            let mut all_candidates: Vec<IndexedCandidate> = Vec::new();
-            let mut complete = true;
-            let mut fingerprints = Vec::with_capacity(providers.len());
-
+            if unchanged
+                && self.catalog.is_revision_unchanged(rev)
+                && let Some(hit) = cached
+            {
+                return (hit, true);
+            }
+            let mut rt = self.catalog.snapshot_runtime();
+            let mut all_candidates = Vec::new();
             // 运行时注册 skill（rank = 250）
             rt.sort_by(|a, b| a.definition.summary.name.cmp(&b.definition.summary.name));
             for (idx, entry) in rt.into_iter().enumerate() {
@@ -375,38 +405,24 @@ impl SkillRegistry {
 
             // 所有已注册提供方
             for reg in &providers {
-                let fp = reg.provider.fingerprint(options).await;
-                fingerprints.push((reg.id, fp));
-
-                match reg.provider.list(options.clone()).await {
-                    Ok(obs) => {
-                        if !obs.complete {
-                            complete = false;
-                        }
-                        for (idx, candidate) in obs.candidates.into_iter().enumerate() {
-                            if !is_skill_name(&candidate.summary.name)
-                                || candidate.summary.description.is_empty()
-                            {
-                                complete = false;
-                                continue;
-                            }
-                            all_candidates.push(IndexedCandidate {
-                                candidate,
-                                provider: Some(Arc::clone(&reg.provider)),
-                                provider_id: reg.id,
-                                provider_order: reg.order,
-                                local_order: idx,
-                                runtime_def: None,
-                            });
-                        }
-                    }
-                    Err(err) => {
+                let Some((_, obs)) = observations.get(&reg.id) else {
+                    continue;
+                };
+                for (idx, candidate) in obs.candidates.iter().enumerate() {
+                    if !is_skill_name(&candidate.summary.name)
+                        || candidate.summary.description.is_empty()
+                    {
                         complete = false;
-                        self.ctx.logger_named("skills").warn(format!(
-                            "skill provider `{}` skipped: {err}",
-                            reg.provider.name()
-                        ));
+                        continue;
                     }
+                    all_candidates.push(IndexedCandidate {
+                        candidate: candidate.clone(),
+                        provider: Some(reg.provider.clone()),
+                        provider_id: reg.id,
+                        provider_order: reg.order,
+                        local_order: idx,
+                        runtime_def: None,
+                    });
                 }
             }
 
@@ -420,10 +436,9 @@ impl SkillRegistry {
             });
 
             let mut winners = HashMap::new();
-            let mut seen = HashSet::new();
             for entry in all_candidates {
                 let name = entry.candidate.summary.name.clone();
-                if !seen.insert(name.clone()) {
+                if winners.contains_key(&name) {
                     self.ctx.logger_named("skills").warn(format!(
                         "skill \"{name}\" from {} ignored because a higher-priority skill already exists",
                         entry.candidate.summary.source.as_str()
@@ -433,42 +448,43 @@ impl SkillRegistry {
                 winners.insert(name, entry);
             }
 
-            if complete {
-                if !self.catalog.commit_cache(
-                    options.cwd.clone(),
-                    rev_snapshot,
-                    CachedCollect {
-                        entries: winners.clone(),
-                        fingerprints,
-                    },
-                ) {
-                    attempt += 1;
-                    if attempt < MAX_COLLECT_ATTEMPTS {
-                        continue;
-                    }
-                    return (winners, false);
-                }
-                return (winners, true);
+            let mut summaries: Vec<_> = winners
+                .values()
+                .map(|e| e.candidate.summary.clone())
+                .collect();
+            summaries.sort_by(|a, b| a.name.cmp(&b.name));
+            let collected = Arc::new(CachedCollect {
+                entries: winners,
+                providers: observations,
+                summaries: Arc::new(summaries),
+            });
+            let current = if complete {
+                self.catalog
+                    .commit_cache(options.cwd.clone(), rev, collected.clone())
+            } else {
+                self.catalog.is_revision_unchanged(rev)
+            };
+            if current || attempt == MAX_COLLECT_ATTEMPTS {
+                return (collected, complete && current);
             }
-
-            if !self.catalog.is_revision_unchanged(rev_snapshot) {
-                attempt += 1;
-                if attempt < MAX_COLLECT_ATTEMPTS {
-                    continue;
-                }
-                return (winners, false);
-            }
-
-            return (winners, complete);
         }
+        unreachable!()
+    }
+
+    pub(crate) async fn shared_summaries(
+        &self,
+        options: &SkillLookupOptions,
+    ) -> (Arc<Vec<SkillSummary>>, bool) {
+        let (collected, complete) = self.collect(options).await;
+        (collected.summaries.clone(), complete)
     }
 
     pub async fn snapshot(&self, options: SkillLookupOptions) -> SkillCatalogSnapshot {
-        let (entries, complete) = self.collect(&options).await;
-        let mut skills: Vec<SkillSummary> =
-            entries.into_values().map(|e| e.candidate.summary).collect();
-        skills.sort_by(|a, b| a.name.cmp(&b.name));
-        SkillCatalogSnapshot { skills, complete }
+        let (skills, complete) = self.shared_summaries(&options).await;
+        SkillCatalogSnapshot {
+            skills: Arc::unwrap_or_clone(skills),
+            complete,
+        }
     }
 
     pub async fn list(&self, options: SkillLookupOptions) -> Vec<SkillSummary> {
@@ -484,19 +500,19 @@ impl SkillRegistry {
             return Ok(None);
         }
         let (entries, _) = self.collect(&options).await;
-        let Some(matched) = entries.get(name).cloned() else {
+        let Some(matched) = entries.entries.get(name) else {
             return Ok(None);
         };
         if options.cancel.is_cancelled() {
             return Err("skill load cancelled".to_string());
         }
-        if let Some(def) = matched.runtime_def {
-            return Ok(Some(def));
+        if let Some(def) = &matched.runtime_def {
+            return Ok(Some((**def).clone()));
         }
-        let Some(provider) = matched.provider else {
+        let Some(provider) = &matched.provider else {
             return Ok(None);
         };
-        let loaded = provider.get(matched.candidate, options).await?;
+        let loaded = provider.get(matched.candidate.clone(), options).await?;
         let Some(def) = loaded else {
             return Ok(None);
         };

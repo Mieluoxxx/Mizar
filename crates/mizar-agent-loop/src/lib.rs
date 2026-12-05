@@ -46,18 +46,10 @@ pub const EVENT_AGENT_TURN_END: &str = "agent/turn-end";
 pub const EVENT_AGENT_STEP_START: &str = "agent/step-start";
 pub const EVENT_AGENT_STEP_FIRST_TOKEN: &str = "agent/step-first-token";
 pub const EVENT_AGENT_STEP_END: &str = "agent/step-end";
-pub const ENVIRONMENT_CONTEXT_SOURCE: &str = "environment-context";
+pub use mizar_session::ENVIRONMENT_CONTEXT_SOURCE;
 
 fn ensure_environment_context(session: &Arc<Session>) {
-    let already_visible = session.with_visible_entries(|entries| {
-        entries.iter().any(|e| {
-            matches!(
-                &e.event,
-                SessionEvent::ContextNotice { source, .. } if source == ENVIRONMENT_CONTEXT_SOURCE
-            )
-        })
-    });
-    if already_visible {
+    if session.has_visible_context_notice(ENVIRONMENT_CONTEXT_SOURCE) {
         return;
     }
 
@@ -385,13 +377,25 @@ impl Drop for SessionLockGuard {
     }
 }
 
-fn flush_interrupted_assistant(session: &Arc<Session>, assembler: &BlockAssembler) {
-    let partial = assembler.interrupted_blocks();
+fn flush_interrupted_assistant(
+    session: &Arc<Session>,
+    blocks: Vec<ContentBlock>,
+    usage: Option<TokenUsage>,
+) {
+    let partial: Vec<ContentBlock> = blocks
+        .into_iter()
+        .filter(|block| {
+            block
+                .as_text()
+                .or_else(|| block.as_reasoning())
+                .is_some_and(|text| !text.trim().is_empty())
+        })
+        .collect();
     if !partial.is_empty() {
         session.append(SessionEvent::Assistant {
             blocks: partial,
             replay: None,
-            usage: assembler.usage(),
+            usage,
         });
     }
 }
@@ -913,8 +917,8 @@ impl AgentLoop {
                 },
             );
 
-            let prompt_text = system_prompt.build_for_session(Some(&session.id));
-            let tool_list = tools.list_declared(Some(&session.id));
+            let mut prompt_text = system_prompt.build_for_session(Some(&session.id));
+            let mut tool_list = tools.list_declared(Some(&session.id));
             let system_prompt_chars = prompt_text.chars().count();
             let tools_count = tool_list.len();
             session.append_trace(SessionTraceEvent::StepStart {
@@ -945,51 +949,65 @@ impl AgentLoop {
                 usage: None,
             };
 
-            let build_messages = |prompt: &str| {
-                let mut messages = vec![Message::System {
-                    content: prompt.to_string(),
-                }];
-                messages.extend(session.derive_messages());
-                messages
-            };
-            let mut request = GenerateOptions {
-                messages: build_messages(&prompt_text),
-                tools: tool_list,
-                model: model.clone(),
-                provider: provider.clone(),
-                system: None,
-                supports_images: None,
-                max_tokens,
-                temperature,
-                reasoning_effort,
-                headers: Vec::new(),
-                session_id: Some(session.id.clone()),
-                cache_retention: None,
-                cancel: cancel.clone(),
-            };
+            let (mut history_len, mut history) = session.derive_messages_snapshot();
+            let mut declared_names: HashSet<String> =
+                tool_list.iter().map(|t| t.name.clone()).collect();
             let retry = &self.config.retry;
             let mut step_retries = 0;
             let mut mid_thinking_retries = 0;
             let mut recovered_overflow = false;
-            let (assembler, text, calls) = 'attempt: loop {
+            let (usage, finish_reason, blocks, replay, text, calls) = 'attempt: loop {
+                let final_attempt = step_retries == retry.max_retries;
+                let mut messages = Vec::with_capacity(history.len() + 1);
+                messages.push(Message::System {
+                    content: if final_attempt {
+                        std::mem::take(&mut prompt_text)
+                    } else {
+                        prompt_text.clone()
+                    },
+                });
+                messages.append(&mut history);
+                let request = GenerateOptions {
+                    messages,
+                    tools: if final_attempt {
+                        std::mem::take(&mut tool_list)
+                    } else {
+                        tool_list.clone()
+                    },
+                    model: model.clone(),
+                    provider: provider.clone(),
+                    system: None,
+                    supports_images: None,
+                    max_tokens,
+                    temperature,
+                    reasoning_effort,
+                    headers: Vec::new(),
+                    session_id: Some(session.id.clone()),
+                    cache_retention: None,
+                    cancel: cancel.clone(),
+                };
                 let mut assembler = BlockAssembler::new();
                 let mut progress = AttemptProgress::default();
-                let mut error = collect_attempt(&llm, request.clone(), &mut assembler, |chunk| {
+                let mut error = collect_attempt(&llm, request, &mut assembler, |chunk| {
                     step_guard.observe_chunk(chunk, &mut progress);
                 })
                 .await
                 .err();
-                let text = assembler.text();
-                let calls = assembler.tool_calls();
-                let is_cutoff = error.is_none() && assembler.finish() == FinishReason::MaxTokens;
+                let usage = assembler.usage();
+                let finish_reason = assembler.finish();
+                let response_hints = assembler.response_hints();
+                let (blocks, replay) = assembler.into_parts();
+                let text: String = blocks.iter().filter_map(|b| b.as_text()).collect();
+                let calls: Vec<ToolCall> = blocks.iter().filter_map(|b| b.to_tool_call()).collect();
+                let is_cutoff = error.is_none() && finish_reason == FinishReason::MaxTokens;
                 let short_cutoff =
                     is_cutoff && calls.is_empty() && text.chars().take(200).count() < 200;
-                let implicit_overflow = short_cutoff
-                    && (assembler.blocks().is_empty() || consecutive_short_cutoffs > 0);
+                let implicit_overflow =
+                    short_cutoff && (blocks.is_empty() || consecutive_short_cutoffs > 0);
                 if error.is_none() && !is_cutoff && calls.is_empty() && text.trim().is_empty() {
                     error = Some(
                         LlmError::transport("model returned empty response")
-                            .with_http_hints(assembler.response_hints()),
+                            .with_http_hints(response_hints),
                     );
                 }
                 if let Some(err) = &mut error
@@ -1008,8 +1026,7 @@ impl AgentLoop {
                         Some((err.should_retry, err.retry_after_ms))
                     }
                     None if implicit_overflow => {
-                        let hints = assembler.response_hints();
-                        Some((hints.should_retry, hints.retry_after_ms))
+                        Some((response_hints.should_retry, response_hints.retry_after_ms))
                     }
                     _ => None,
                 };
@@ -1054,14 +1071,16 @@ impl AgentLoop {
                         .unwrap()
                         .remove(&session.id);
                     // 压缩会改变可见历史并重置工具激活态，系统提示与声明工具必须同步自同一轮压缩之后刷新。
-                    let refreshed_prompt = system_prompt.build_for_session(Some(&session.id));
-                    request.messages = build_messages(&refreshed_prompt);
-                    request.tools = tools.list_declared(Some(&session.id));
+                    prompt_text = system_prompt.build_for_session(Some(&session.id));
+                    (history_len, history) = session.derive_messages_snapshot();
+                    tool_list = tools.list_declared(Some(&session.id));
+                    declared_names = tool_list.iter().map(|t| t.name.clone()).collect();
                     Some((Duration::ZERO, "context_window_exceeded"))
                 } else if can_replay
                     && let Some(err) = &error
                     && let RetryDecision::Wait(delay) = retry.decide(err, step_retries)
                 {
+                    history = session.derive_messages_at(history_len);
                     Some((delay, err.code.as_str()))
                 } else {
                     None
@@ -1087,9 +1106,9 @@ impl AgentLoop {
                 if let Some(err) = error {
                     if err.code == LlmErrorCode::Cancelled {
                         if cancel.is_cancelled() {
-                            flush_interrupted_assistant(&session, &assembler);
+                            flush_interrupted_assistant(&session, blocks, usage);
                         }
-                        step_guard.finish(StepOutcome::Cancelled, assembler.usage());
+                        step_guard.finish(StepOutcome::Cancelled, usage);
                         turn_guard.set_reason(TurnEndReason::Cancelled);
                     } else {
                         let message = err.to_string();
@@ -1097,7 +1116,7 @@ impl AgentLoop {
                             StepOutcome::Error {
                                 message: message.clone(),
                             },
-                            assembler.usage(),
+                            usage,
                         );
                         turn_guard.set_reason(TurnEndReason::Error { message });
                     }
@@ -1120,13 +1139,11 @@ impl AgentLoop {
                 for (draft, call) in progress.tool_drafts.values().zip(&calls) {
                     step_guard.align_tool_draft_id(draft, &call.id);
                 }
-                break 'attempt (assembler, text, calls);
+                break 'attempt (usage, finish_reason, blocks, replay, text, calls);
             };
-            let usage = assembler.usage();
-            let finish_reason = assembler.finish();
             session.append(SessionEvent::Assistant {
-                blocks: assembler.blocks(),
-                replay: assembler.replay(),
+                blocks,
+                replay,
                 usage,
             });
 
@@ -1157,8 +1174,6 @@ impl AgentLoop {
                 });
             }
 
-            let declared_names: HashSet<&str> =
-                request.tools.iter().map(|t| t.name.as_str()).collect();
             let batches = partition_tool_batches(&tools, calls);
             for (batch_idx, batch) in batches.iter().enumerate() {
                 if cancel.is_cancelled() {

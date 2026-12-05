@@ -1,13 +1,15 @@
 //! 客户端附件与工具回执共用同一套校验和压缩规则，以符合模型的图片输入限制。
 
-use std::io::Cursor;
+mod resize;
+
+use std::borrow::Cow;
+use std::io::{self, Cursor, Write};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::codecs::gif::GifDecoder;
 use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::PngDecoder;
+use image::codecs::png::{PngDecoder, PngEncoder};
 use image::codecs::webp::WebPDecoder;
-use image::imageops::FilterType;
 use image::metadata::Orientation;
 use image::{
     AnimationDecoder, DynamicImage, GenericImageView, ImageDecoder, ImageFormat, ImageReader,
@@ -240,16 +242,47 @@ fn decode_with_metadata(
     }
 }
 
-fn encode_png_bytes(img: &DynamicImage) -> Result<Vec<u8>, ImageProcessError> {
-    let mut buf = Vec::new();
-    img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
-        .map_err(|e| ImageProcessError::EncodeFailed(e.to_string()))?;
-    Ok(buf)
+fn encode_png_bytes(
+    img: &DynamicImage,
+    budget: usize,
+) -> Result<Option<Vec<u8>>, ImageProcessError> {
+    struct Limited {
+        bytes: Vec<u8>,
+        limit: usize,
+        exceeded: bool,
+    }
+    impl Write for Limited {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.len() > self.limit - self.bytes.len() {
+                self.exceeded = true;
+                return Err(io::Error::other("PNG byte budget exceeded"));
+            }
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut out = Limited {
+        bytes: Vec::new(),
+        limit: budget,
+        exceeded: false,
+    };
+    let result = img.write_with_encoder(PngEncoder::new(&mut out));
+    if out.exceeded {
+        return Ok(None);
+    }
+    result.map_err(|e| ImageProcessError::EncodeFailed(e.to_string()))?;
+    Ok(Some(out.bytes))
 }
 
 fn encode_jpeg_bytes(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, ImageProcessError> {
     let rgb = if img.color().has_alpha() {
-        let rgba = img.to_rgba8();
+        let rgba = img
+            .as_rgba8()
+            .map(Cow::Borrowed)
+            .unwrap_or_else(|| Cow::Owned(img.to_rgba8()));
         let (w, h) = rgba.dimensions();
         let mut out = RgbImage::new(w, h);
         for (x, y, px) in rgba.enumerate_pixels() {
@@ -260,9 +293,11 @@ fn encode_jpeg_bytes(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, ImagePr
             let b = ((u16::from(px.0[2]) * a + 255 * inv) / 255) as u8;
             out.put_pixel(x, y, image::Rgb([r, g, b]));
         }
-        out
+        Cow::Owned(out)
     } else {
-        img.to_rgb8()
+        img.as_rgb8()
+            .map(Cow::Borrowed)
+            .unwrap_or_else(|| Cow::Owned(img.to_rgb8()))
     };
     let mut buf = Vec::new();
     let encoder = JpegEncoder::new_with_quality(&mut buf, quality);
@@ -374,15 +409,13 @@ fn process_image_bytes_with_budget(
     let (oriented_w, oriented_h) = img.dimensions();
 
     let (target_w, target_h) = fit_within_edge(oriented_w, oriented_h, MAX_IMAGE_EDGE);
-    let resized = if (target_w, target_h) != (oriented_w, oriented_h) {
-        img.resize_exact(target_w, target_h, FilterType::Lanczos3)
+    let (resized, larger_source) = if (target_w, target_h) == img.dimensions() {
+        (img, None)
     } else {
-        img.clone()
+        (resize::lanczos3(&img, target_w, target_h), Some(img))
     };
 
-    // 优先尝试无损 PNG（终端与代码截图文字锐利且通常小于 5MB base64）
-    let png_bytes = encode_png_bytes(&resized)?;
-    if base64_encoded_len(png_bytes.len()) <= max_base64_bytes {
+    if let Some(png_bytes) = encode_png_bytes(&resized, max_base64_bytes / 4 * 3)? {
         return Ok(ProcessedImage {
             attachment: ImageAttachment::new("image/png", STANDARD.encode(&png_bytes))
                 .with_dimensions(target_w, target_h),
@@ -407,12 +440,14 @@ fn process_image_bytes_with_budget(
 
     let current_longest = target_w.max(target_h);
     let mut last_b64_len = base64_encoded_len(jpg_bytes.len());
+    drop(jpg_bytes);
+    let original = larger_source.unwrap_or(resized);
     for &cap in EDGE_STEP_DOWNS {
         if cap >= current_longest {
             continue;
         }
         let (sw, sh) = fit_within_edge(oriented_w, oriented_h, cap);
-        let stepped = img.resize_exact(sw, sh, FilterType::Lanczos3);
+        let stepped = resize::lanczos3(&original, sw, sh);
         let step_jpg = encode_jpeg_bytes(&stepped, JPEG_QUALITY)?;
         last_b64_len = base64_encoded_len(step_jpg.len());
         if last_b64_len <= max_base64_bytes {

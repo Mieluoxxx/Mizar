@@ -15,13 +15,12 @@ use mizar_system_prompt::{PromptSection, SystemPromptContextExt};
 use mizar_tools::ToolsContextExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio_util::sync::CancellationToken;
 
 use crate::bridge_plugin::{
     ActiveRun, BridgeState, DynamicSectionEntry, RegisterToolParams, SectionContent,
     register_dynamic_tool, run_cleanup, serialize_tool_info, unregister_dynamic_tool,
 };
-use crate::rpc::RpcError;
+use crate::rpc::{RpcError, rpc_params};
 use crate::{BRIDGE_PROTOCOL_VERSION, bridge_version};
 
 pub async fn dispatch_rpc(
@@ -31,23 +30,30 @@ pub async fn dispatch_rpc(
 ) -> Result<Value, RpcError> {
     match method.as_str() {
         "runtime.info" => handle_runtime_info(state).await,
-        "runtime.shutdown" => {
-            state.shutdown.notify_waiters();
-            Ok(json!({ "ok": true }))
-        }
+        "runtime.shutdown" => Ok(json!({ "ok": true })),
         "router.reload" => handle_router_reload(state, params).await,
         "session.create" => handle_session_create(state, params).await,
         "session.list" => handle_session_list(state, params).await,
         "session.history" => handle_session_history(state, params).await,
         "session.fork" => handle_session_fork(state, params).await,
-        "session.compact" => handle_session_compact(state, params).await,
+        "session.compact" => {
+            state
+                .peer
+                .produce(handle_session_compact(Arc::clone(&state), params))
+                .await
+        }
         "prompt.set_section" => handle_prompt_set_section(state, params).await,
         "prompt.remove_section" => handle_prompt_remove_section(state, params).await,
         "tools.register" => handle_tools_register(state, params).await,
         "tools.unregister" => handle_tools_unregister(state, params).await,
         "tools.list" => handle_tools_list(state).await,
         "tools.set_session_active" => handle_tools_set_session_active(state, params).await,
-        "tool.emit_update" => handle_tool_emit_update(state, params).await,
+        "tool.emit_update" => {
+            state
+                .peer
+                .produce(handle_tool_emit_update(Arc::clone(&state), params))
+                .await
+        }
         "mcp.reload" => handle_mcp_reload(state, params).await,
         "mcp.status" => handle_mcp_status(state).await,
         "turn.run" => handle_turn_run(state, params).await,
@@ -186,19 +192,35 @@ struct SessionListParams {
     limit: Option<usize>,
 }
 
+async fn read_session_data(
+    read: impl FnOnce() -> Result<Value, RpcError> + Send + 'static,
+) -> Result<Value, RpcError> {
+    static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let permit = READERS.acquire().await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        read()
+    })
+    .await
+    .map_err(|e| RpcError::internal(format!("read session data failed: {e}")))?
+}
+
 async fn handle_session_list(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
     let p: SessionListParams = parse_params(params)?;
     let sessions = state
         .ctx
         .sessions()
         .map_err(|e| RpcError::internal(format!("sessions unavailable: {e}")))?;
-    let headers = sessions
-        .list_headers(&SessionListQuery {
-            cwd: p.cwd,
-            limit: p.limit,
-        })
-        .map_err(|e| RpcError::internal(format!("list sessions failed: {e}")))?;
-    Ok(json!({ "sessions": headers }))
+    read_session_data(move || {
+        let headers = sessions
+            .list_headers(&SessionListQuery {
+                cwd: p.cwd,
+                limit: p.limit,
+            })
+            .map_err(|e| RpcError::internal(format!("list sessions failed: {e}")))?;
+        Ok(json!({ "sessions": headers }))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -207,20 +229,52 @@ struct SessionIdParams {
     session_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionHistoryParams {
+    session_id: String,
+    // An empty token opts in to receiving a version with the first full snapshot.
+    if_version: Option<String>,
+}
+
 async fn handle_session_history(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
-    let p: SessionIdParams = parse_params(params)?;
+    let p: SessionHistoryParams = parse_params(params)?;
     let sessions = state
         .ctx
         .sessions()
         .map_err(|e| RpcError::internal(format!("sessions unavailable: {e}")))?;
-    let session = sessions
-        .get(&p.session_id)
-        .ok_or_else(|| RpcError::app(-32004, format!("session not found: {}", p.session_id)))?;
-    Ok(json!({
-        "header": session.header(),
-        "messages": session.derive_messages(),
-        "lastSeq": session.last_seq(),
-    }))
+    read_session_data(move || {
+        let session = sessions
+            .get(&p.session_id)
+            .ok_or_else(|| RpcError::app(-32004, format!("session not found: {}", p.session_id)))?;
+        loop {
+            // Session exposes separate locked reads. An append between them invalidates this projection.
+            let seq = session.last_seq();
+            let header = session.header();
+            let version = if p.if_version.is_some() {
+                let Some(token) = state.history_version(&session, &header, seq) else {
+                    continue;
+                };
+                Some(token)
+            } else {
+                None
+            };
+            let unchanged = version.is_some() && version == p.if_version;
+            let messages = (!unchanged).then(|| session.derive_messages());
+            if session.last_seq() != seq {
+                continue;
+            }
+            let Some(messages) = messages else {
+                return Ok(json!({ "unchanged": true, "lastSeq": seq, "version": version }));
+            };
+            let mut result = json!({ "header": header, "messages": messages, "lastSeq": seq });
+            if let Some(version) = version {
+                result["version"] = Value::String(version);
+            }
+            return Ok(result);
+        }
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -297,7 +351,7 @@ async fn handle_session_compact(state: Arc<BridgeState>, params: Value) -> Resul
                 model: p.model,
                 focus: p.focus,
             },
-            CancellationToken::new(),
+            state.stop_runs.child_token(),
         )
         .await
         .map_err(|e| RpcError::internal(format!("compact failed: {e}")))?;
@@ -640,7 +694,7 @@ async fn handle_turn_run(state: Arc<BridgeState>, params: Value) -> Result<Value
         .map_err(|e| RpcError::internal(format!("agentLoop unavailable: {e}")))?;
 
     let run_id = uuid::Uuid::new_v4().to_string();
-    let cancel = CancellationToken::new();
+    let cancel = state.stop_runs.child_token();
 
     {
         let mut runs = state.active_runs.lock().unwrap();
@@ -672,10 +726,13 @@ async fn handle_turn_run(state: Arc<BridgeState>, params: Value) -> Result<Value
     let run_id_ret = run_id.clone();
     let session_id_ret = session.id.clone();
     let state_task = Arc::clone(&state);
-    tokio::spawn(async move {
+    let mut tasks = state.run_tasks.lock().unwrap();
+    while tasks.try_join_next().is_some() {}
+    tasks.spawn(async move {
         let sid = session.id.clone();
-        let res = agent_loop
-            .run_with_report(session, p.input, cancel, opts)
+        let res = state_task
+            .peer
+            .produce(agent_loop.run_with_report(session, p.input, cancel, opts))
             .await;
 
         {
@@ -687,28 +744,28 @@ async fn handle_turn_run(state: Arc<BridgeState>, params: Value) -> Result<Value
 
         match res {
             Ok(report) => {
-                state_task.peer.notify(
+                state_task.peer.notify_params(
                     "turn.completed",
-                    json!({
-                        "runId": run_id,
-                        "sessionId": sid,
-                        "ok": true,
-                        "text": report.text,
-                        "reason": report.reason.as_str(),
-                        "lastStepOutcome": report.last_step_outcome.map(|o| o.as_str()),
-                        "steps": report.steps,
-                    }),
+                    rpc_params! {
+                        run_id: &run_id,
+                        session_id: &sid,
+                        ok: true,
+                        text: &report.text,
+                        reason: report.reason.as_str(),
+                        last_step_outcome: report.last_step_outcome.map(|o| o.as_str()),
+                        steps: report.steps,
+                    },
                 );
             }
             Err(err) => {
-                state_task.peer.notify(
+                state_task.peer.notify_params(
                     "turn.completed",
-                    json!({
-                        "runId": run_id,
-                        "sessionId": sid,
-                        "ok": false,
-                        "error": err.to_string(),
-                    }),
+                    rpc_params! {
+                        run_id: &run_id,
+                        session_id: &sid,
+                        ok: false,
+                        error: err.to_string(),
+                    },
                 );
             }
         }

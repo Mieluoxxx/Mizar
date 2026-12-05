@@ -20,38 +20,34 @@ pub fn create_write_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefin
             },
             "required": ["path", "content"]
         }),
-        move |args, call_ctx| {
+        move |mut args, call_ctx| {
             let cwd = cwd.clone();
             async move {
                 let raw_path = args
                     .get("path")
                     .and_then(Value::as_str)
-                    .ok_or("Missing required parameter: path")?;
-                let content = args
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .ok_or("Missing required parameter: content")?;
+                    .ok_or("Missing required parameter: path")?.to_owned();
+                let Some(Value::String(content)) = args.get_mut("content").map(Value::take) else {
+                    return Err("Missing required parameter: content".into());
+                };
 
                 if call_ctx.cancel.is_cancelled() {
                     return Err("Operation aborted".into());
                 }
 
-                let target = resolve_to_cwd(&cwd, raw_path, restrict_to_workspace)
+                let target = resolve_to_cwd(&cwd, &raw_path, restrict_to_workspace)
                     .map_err(|e| -> cordis::BoxError { e.into() })?;
 
-                let content_owned = content.to_string();
-                let bytes = content_owned.len();
-                let lines = if content_owned.is_empty() {
-                    0
-                } else {
-                    content_owned.lines().count()
-                };
+                let bytes = content.len();
+                let lines = content.lines().count();
 
                 with_file_mutation_queue(&target, || async {
                     if let Some(parent) = target.parent() {
                         tokio::fs::create_dir_all(parent).await?;
                     }
-                    tokio::fs::write(&target, content_owned.as_bytes()).await
+                    let result = tokio::fs::write(&target, content).await;
+                    crate::read::invalidate_index(&target).await;
+                    result
                 })
                 .await?;
 

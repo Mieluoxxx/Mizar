@@ -14,11 +14,12 @@ use std::time::Duration;
 
 use cordis::{BoxError, BoxFuture, Cleanup, Context, Inject, Plugin};
 use futures::channel::mpsc;
+use mizar_llm::sse::Fnv128;
 use mizar_llm::{
     BoxChunkStream, CacheRetention, ContentBlock, ContentBlockKind, FinishReason, GenerateOptions,
-    ImageAttachment, LlmAdapter, LlmContextExt, LlmError, LlmErrorCode, Message, ModelInfo,
-    ProviderInfo, ReasoningEffort, ReplayEnvelope, SseEvent, StreamChunk, TokenUsage,
-    classify_inband_error_value, classify_non_json_sse_frame, prefix_digest,
+    ImageAttachment, LlmAdapter, LlmContextExt, LlmError, LlmErrorCode, Message, ModelCatalog,
+    ModelInfo, ModelRouteInfo, ProviderInfo, ReasoningEffort, ReplayEnvelope, SseEvent,
+    StreamChunk, TokenUsage, classify_inband_error_value, classify_non_json_sse_frame,
     resolve_cache_retention,
 };
 use mizar_llm_http::{
@@ -86,6 +87,10 @@ fn image_block(img: &ImageAttachment) -> Value {
     json!({ "type": "image", "source": { "type": "base64", "media_type": img.media_type, "data": img.data } })
 }
 
+fn wire_message(role: &str, blocks: Vec<Value>) -> Value {
+    Value::from_iter([("role", role.into()), ("content", Value::Array(blocks))])
+}
+
 fn push_user_block(wire_messages: &mut Vec<Value>, block: Value) {
     if let Some(last) = wire_messages.last_mut()
         && last.get("role").and_then(Value::as_str) == Some("user")
@@ -94,10 +99,7 @@ fn push_user_block(wire_messages: &mut Vec<Value>, block: Value) {
         arr.push(block);
         return;
     }
-    wire_messages.push(json!({
-        "role": "user",
-        "content": [block],
-    }));
+    wire_messages.push(wire_message("user", vec![block]));
 }
 
 fn parse_tool_input_json(raw: &str) -> Value {
@@ -126,6 +128,62 @@ fn thinking_budget(effort: ReasoningEffort, override_budget: Option<u32>) -> Opt
         ReasoningEffort::High => 8192,
         ReasoningEffort::XHigh | ReasoningEffort::Max => 16384,
     })
+}
+
+enum ThinkingReplay<'a> {
+    Redacted(&'a str),
+    Signed(&'a str),
+}
+
+fn thinking_replay(meta: &Value) -> Option<ThinkingReplay<'_>> {
+    if meta.get("redacted").and_then(Value::as_bool) == Some(true)
+        && let Some(data) = meta.get("data").and_then(Value::as_str)
+    {
+        return Some(ThinkingReplay::Redacted(data));
+    }
+    meta.get("signature")?
+        .as_str()
+        .filter(|sig| !sig.is_empty())
+        .map(ThinkingReplay::Signed)
+}
+
+struct MessagePrefix<'a> {
+    hash: Fnv128,
+    written: usize,
+    system: &'a str,
+    tools: &'a [Value],
+}
+
+impl<'a> MessagePrefix<'a> {
+    fn new(system: &'a str, tools: &'a [Value]) -> Self {
+        let mut hash = Fnv128::default();
+        // 旧会话摘要使用 serde_json::Map 排序后的顶层键顺序。
+        hash.update(br#"{"messages":["#);
+        Self {
+            hash,
+            written: 0,
+            system,
+            tools,
+        }
+    }
+
+    // 仅在追加 assistant 之前或整批结束时调用，此时最后一个 user/tool 合并块也已封口。
+    fn digest(&mut self, messages: &[Value]) -> String {
+        for message in &messages[self.written..] {
+            if self.written != 0 {
+                self.hash.update(b",");
+            }
+            serde_json::to_writer(&mut self.hash, message).expect("JSON message is serializable");
+            self.written += 1;
+        }
+        let mut full = self.hash;
+        full.update(br#"],"system":"#);
+        serde_json::to_writer(&mut full, self.system).expect("system string is serializable");
+        full.update(br#","tools":"#);
+        serde_json::to_writer(&mut full, self.tools).expect("JSON tools are serializable");
+        full.update(b"}");
+        full.digest()
+    }
 }
 
 /// 构建 Anthropic Messages 请求体，并返回当前请求的前缀摘要（用于后续签名回放校验）。
@@ -162,6 +220,7 @@ pub fn build_request_body(
         .collect();
 
     let mut wire_messages: Vec<Value> = Vec::new();
+    let mut prefix = MessagePrefix::new(&system_text, &wire_tools);
 
     for msg in &options.messages {
         match options.message_for_model(msg).as_ref() {
@@ -205,8 +264,8 @@ pub fn build_request_body(
                 let mut block = json!({
                     "type": "tool_result",
                     "tool_use_id": tool_call_id,
-                    "content": output,
                 });
+                block["content"] = output;
                 if *is_error {
                     block["is_error"] = json!(true);
                 }
@@ -216,43 +275,39 @@ pub fn build_request_body(
                 if blocks.is_empty() {
                     continue;
                 }
-                let prior_digest = prefix_digest(&json!({
-                    "system": &system_text,
-                    "tools": &wire_tools,
-                    "messages": &wire_messages,
-                }));
-
-                let can_replay_thinking = replay.as_ref().is_some_and(|r| {
+                let replay = replay.as_ref().filter(|r| {
+                    let Some(expected) = r.response.get("prefixDigest").and_then(Value::as_str)
+                    else {
+                        return false;
+                    };
                     r.matches(PROTOCOL_MESSAGES, &config.provider, model)
-                        && r.response.get("prefixDigest").and_then(Value::as_str)
-                            == Some(prior_digest.as_str())
                         && r.blocks.len() == blocks.len()
+                        && blocks.iter().zip(&r.blocks).any(|(block, meta)| {
+                            matches!(block, ContentBlock::Reasoning { .. })
+                                && thinking_replay(meta).is_some()
+                        })
+                        && prefix.digest(&wire_messages) == expected
                 });
 
                 let mut assistant_blocks = Vec::new();
                 for (i, block) in blocks.iter().enumerate() {
                     match block {
                         ContentBlock::Reasoning { text } => {
-                            if can_replay_thinking
-                                && let Some(meta) = replay.as_ref().and_then(|r| r.blocks.get(i))
-                            {
-                                if meta.get("redacted").and_then(Value::as_bool) == Some(true)
-                                    && let Some(data) = meta.get("data").and_then(Value::as_str)
-                                {
+                            match replay.and_then(|r| thinking_replay(&r.blocks[i])) {
+                                Some(ThinkingReplay::Redacted(data)) => {
                                     assistant_blocks.push(json!({
                                         "type": "redacted_thinking",
                                         "data": data,
                                     }));
-                                } else if let Some(sig) =
-                                    meta.get("signature").and_then(Value::as_str)
-                                    && !sig.is_empty()
-                                {
+                                }
+                                Some(ThinkingReplay::Signed(sig)) => {
                                     assistant_blocks.push(json!({
                                         "type": "thinking",
                                         "thinking": text,
                                         "signature": sig,
                                     }));
                                 }
+                                None => {}
                             }
                         }
                         ContentBlock::Text { text } => {
@@ -268,12 +323,13 @@ pub fn build_request_body(
                             name,
                             arguments,
                         } => {
-                            assistant_blocks.push(json!({
+                            let mut tool = json!({
                                 "type": "tool_use",
                                 "id": id,
                                 "name": name,
-                                "input": parse_tool_input_json(arguments),
-                            }));
+                            });
+                            tool["input"] = parse_tool_input_json(arguments);
+                            assistant_blocks.push(tool);
                         }
                     }
                 }
@@ -282,19 +338,12 @@ pub fn build_request_body(
                     assistant_blocks.push(json!({ "type": "text", "text": "" }));
                 }
 
-                wire_messages.push(json!({
-                    "role": "assistant",
-                    "content": assistant_blocks,
-                }));
+                wire_messages.push(wire_message("assistant", assistant_blocks));
             }
         }
     }
 
-    let request_prefix_digest = prefix_digest(&json!({
-        "system": &system_text,
-        "tools": &wire_tools,
-        "messages": &wire_messages,
-    }));
+    let request_prefix_digest = prefix.digest(&wire_messages);
 
     // 必须在前后摘要算完之后再注入 cache_control，避免缓存策略差异破坏签名 thinking 回放匹配。
     let retention =
@@ -357,15 +406,15 @@ pub fn build_request_body(
         "model": model,
         "max_tokens": max_tokens,
         "stream": true,
-        "messages": wire_messages,
     });
+    body["messages"] = Value::Array(wire_messages);
     if !system_text.is_empty() {
-        body["system"] = if let Some(ctrl) = &cache_ctrl {
-            json!([{
-                "type": "text",
-                "text": system_text,
-                "cache_control": ctrl,
-            }])
+        body["system"] = if let Some(ctrl) = cache_ctrl {
+            Value::Array(vec![Value::from_iter([
+                ("type", "text".into()),
+                ("text", Value::String(system_text)),
+                ("cache_control", ctrl),
+            ])])
         } else {
             Value::String(system_text)
         };
@@ -932,6 +981,7 @@ impl SseStreamDecoder for MessagesSseDecoder {
 
 pub struct MessagesAdapter {
     config: MessagesConfig,
+    models: Arc<ModelCatalog>,
     client: reqwest::Client,
 }
 
@@ -940,8 +990,23 @@ impl MessagesAdapter {
         Self::with_client(config, shared_http_client())
     }
 
-    pub fn with_client(config: MessagesConfig, client: reqwest::Client) -> Self {
-        Self { config, client }
+    pub fn with_client(mut config: MessagesConfig, client: reqwest::Client) -> Self {
+        let models = Arc::new(ModelCatalog::new(std::mem::take(&mut config.models)));
+        Self::with_model_catalog(config, models, client)
+    }
+
+    /// 路由内的各模型目标共享同一快照，目录以 `models` 为准。
+    pub fn with_model_catalog(
+        mut config: MessagesConfig,
+        models: Arc<ModelCatalog>,
+        client: reqwest::Client,
+    ) -> Self {
+        config.models = Vec::new();
+        Self {
+            config,
+            models,
+            client,
+        }
     }
 
     fn resolve_api_key(&self) -> Result<Option<String>, LlmError> {
@@ -983,6 +1048,22 @@ impl LlmAdapter for MessagesAdapter {
         Some(&self.config.model)
     }
 
+    fn find_model_info(&self, model: &str) -> Option<ModelInfo> {
+        self.models.get(model).cloned()
+    }
+
+    fn model_supports_images(&self, model: &str) -> Option<bool> {
+        self.models.get(model).map(ModelInfo::supports_images)
+    }
+
+    fn model_route(&self, model: Option<&str>) -> Option<ModelRouteInfo> {
+        Some(self.models.route(
+            PROTOCOL_MESSAGES,
+            model.or_else(|| self.default_model()),
+            self.default_cache_retention(),
+        ))
+    }
+
     fn info(&self) -> Option<ProviderInfo> {
         Some(ProviderInfo {
             id: self.config.provider.clone(),
@@ -992,7 +1073,7 @@ impl LlmAdapter for MessagesAdapter {
                 .clone()
                 .unwrap_or_else(|| self.config.provider.clone()),
             protocol: PROTOCOL_MESSAGES.to_string(),
-            models: self.config.models.clone(),
+            models: self.models.as_slice().to_vec(),
         })
     }
 
@@ -1004,8 +1085,8 @@ impl LlmAdapter for MessagesAdapter {
         &self,
         extra_headers: &[(String, String)],
     ) -> BoxFuture<'static, Result<Vec<ModelInfo>, LlmError>> {
-        if !self.config.models.is_empty() {
-            let models = self.config.models.clone();
+        if !self.models.as_slice().is_empty() {
+            let models = self.models.as_slice().to_vec();
             return Box::pin(async move { Ok(models) });
         }
         let api_key = match self.resolve_api_key() {

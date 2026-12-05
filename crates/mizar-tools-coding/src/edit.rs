@@ -7,8 +7,7 @@ use mizar_tools::{ToolAnnotations, ToolDefinition, ToolExecutionMode, ToolOutput
 use serde_json::{Value, json};
 
 use crate::edit_diff::{
-    EDIT_DIFF_MAX_BYTES, EDIT_DIFF_MAX_LINES, EditOp, apply_edits_to_normalized_content,
-    detect_line_ending, format_compact_diff, generate_diff, normalize_to_lf, restore_line_endings,
+    EditOp, apply_edits_to_normalized_content, detect_line_ending, normalize_to_lf, render_diff,
     strip_bom,
 };
 use crate::path_utils::resolve_to_cwd;
@@ -154,19 +153,19 @@ pub fn create_edit_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
                         apply_edits_to_normalized_content(&normalized, &edits, &raw_path)?;
 
                     // 先计算 diff 再落盘，防止生成阶段出错留下半成品状态。
-                    let (diff, first_changed_line) =
-                        generate_diff(&raw_path, &applied.base_content, &applied.new_content, 4);
+                    let (diff, first_changed_line, compact) =
+                        render_diff(&raw_path, &applied.base_content, &applied.new_content, 4);
 
-                    let final_text = format!(
-                        "{bom}{}",
-                        restore_line_endings(&applied.new_content, line_ending)
-                    );
-                    tokio::fs::write(&target, final_text.as_bytes())
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let mut final_text = if line_ending == "\r\n" {
+                        applied.new_content.replace('\n', "\r\n")
+                    } else { applied.new_content };
+                    if !bom.is_empty() { final_text.insert_str(0, bom); }
+                    let write = tokio::fs::write(&target, final_text).await;
+                    crate::read::invalidate_index(&target).await;
+                    write.map_err(|e| e.to_string())?;
 
                     Ok::<_, String>((
-                        diff,
+                        diff, compact,
                         first_changed_line,
                         applied.used_fuzzy_match,
                         applied.replacements_applied,
@@ -175,10 +174,7 @@ pub fn create_edit_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
                 .await
                 .map_err(|e| -> cordis::BoxError { e.into() })?;
 
-                let (diff, first_changed_line, used_fuzzy_match, replacements_applied) = result;
-                let (compact_diff, diff_truncated) =
-                    format_compact_diff(&diff, EDIT_DIFF_MAX_LINES, EDIT_DIFF_MAX_BYTES);
-
+                let (diff, (compact_diff, diff_truncated), first_changed_line, used_fuzzy_match, replacements_applied) = result;
                 let structured = json!({
                     "path": raw_path,
                     "edits_applied": edit_count,
@@ -187,14 +183,14 @@ pub fn create_edit_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
                     "used_fuzzy_match": used_fuzzy_match,
                     "diff_truncated": diff_truncated,
                 });
-                let details = json!({
+                let mut details = json!({
                     "path": raw_path,
                     "edits_applied": edit_count,
                     "replacements_applied": replacements_applied,
                     "first_changed_line": first_changed_line,
                     "used_fuzzy_match": used_fuzzy_match,
-                    "diff": diff,
                 });
+                details["diff"] = Value::String(diff);
 
                 let mut summary = if replacements_applied == edit_count {
                     format!("Successfully replaced {edit_count} block(s) in {raw_path}.")

@@ -218,22 +218,31 @@ impl Plugin for ToolFsPlugin {
                                     .and_then(Value::as_str)
                                     .ok_or("缺少 path 参数")?;
                                 let full = safe_path(&root, req)?;
-                                let meta = tokio::fs::metadata(&full).await?;
-                                let content = tokio::fs::read_to_string(&full).await?;
-                                if meta.len() > max_bytes as u64 {
-                                    // 按字符边界安全截断，避免切在多字节 UTF-8 字符中间
-                                    let mut end = max_bytes.min(content.len());
-                                    while end > 0 && !content.is_char_boundary(end) {
-                                        end -= 1;
-                                    }
-                                    Ok::<_, BoxError>(format!(
-                                        "{}\n…（文件太大，只读了前 {} 字节）",
-                                        &content[..end],
-                                        max_bytes
-                                    ))
-                                } else {
-                                    Ok(content)
-                                }
+                                Ok::<_, BoxError>(
+                                    tokio::task::spawn_blocking(move || {
+                                        let file = std::fs::File::open(full)?;
+                                        let mut prefix = String::new();
+                                        let mut total = 0usize;
+                                        mizar_tools::truncate::visit_utf8(file, |chunk| {
+                                            if total < max_bytes {
+                                                prefix.push_str(
+                                                    mizar_tools::truncate::slice_utf8_head(
+                                                        chunk,
+                                                        max_bytes - total,
+                                                    ),
+                                                );
+                                            }
+                                            total = total.saturating_add(chunk.len());
+                                        })?;
+                                        if total > max_bytes {
+                                            prefix.push_str(&format!(
+                                                "\n…（文件太大，只读了前 {max_bytes} 字节）"
+                                            ));
+                                        }
+                                        Ok::<_, std::io::Error>(prefix)
+                                    })
+                                    .await??,
+                                )
                             }
                         },
                     ),

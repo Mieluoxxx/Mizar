@@ -15,7 +15,7 @@ use crate::selection::SelectionPane;
 use crate::terminal::ScreenMode;
 use crate::theme::{Theme, mix_oklab};
 
-const IGNITION_DURATION_MS: u128 = 1200;
+use crate::app::IGNITION_DURATION;
 
 fn spans_display_width(spans: &[Span<'_>]) -> usize {
     spans.iter().map(|s| display_width(&s.content)).sum()
@@ -26,11 +26,10 @@ pub(super) fn render_queued_strip(frame: &mut Frame<'_>, area: Rect, app: &AppSt
     let items = app.queue.items();
     let count = items.len();
     let selected = app.queue.selected_id();
-    let one_line = |text: &str| text.replace('\n', " ");
 
     let mut lines: Vec<Line<'_>> = Vec::with_capacity(area.height as usize);
     if selected.is_none() {
-        let hint = truncate_display(&one_line(&items[0].text), avail_of(area, 16));
+        let hint = truncate_display(&items[0].text, avail_of(area, 16));
         lines.push(Line::from(vec![
             Span::styled(
                 format!(" ↳ 队列({count}) "),
@@ -70,10 +69,7 @@ pub(super) fn render_queued_strip(frame: &mut Frame<'_>, area: Rect, app: &AppSt
             let is_current = Some(item.id) == selected;
             let marker = if is_current { " ❯ " } else { "   " };
             let prefix = format!("{marker}{}. ", index + 1);
-            let body = truncate_display(
-                &one_line(&item.text),
-                avail_of(area, prefix.chars().count() + 1),
-            );
+            let body = truncate_display(&item.text, avail_of(area, prefix.chars().count() + 1));
             let style = if is_current {
                 Style::default()
                     .fg(theme.accent)
@@ -129,8 +125,8 @@ pub(super) fn render_input_box(
         && let Some(started) = app.effort_ignition_at
     {
         let elapsed_ms = started.elapsed().as_millis();
-        if elapsed_ms < IGNITION_DURATION_MS {
-            let p = elapsed_ms as f64 / IGNITION_DURATION_MS as f64;
+        if elapsed_ms < IGNITION_DURATION.as_millis() {
+            let p = elapsed_ms as f64 / IGNITION_DURATION.as_millis() as f64;
             ignition_progress = Some(p);
             if app.theme.truecolor {
                 let wave = (1.0 - (p * 2.0 - 1.0).abs()).clamp(0.0, 1.0);
@@ -140,8 +136,6 @@ pub(super) fn render_input_box(
                     base_border_color = mix_oklab(a, b, wave).to_color();
                 }
             }
-        } else {
-            app.effort_ignition_at = None;
         }
     }
 
@@ -224,9 +218,10 @@ pub(super) fn render_input_box(
                         .fg(status_color)
                         .add_modifier(Modifier::BOLD),
                 ));
-                if app.input.has_images() {
+                let images = app.input.image_count();
+                if images > 0 {
                     left_spans.push(Span::styled(
-                        format!(" · 已附 {} 图", app.input.image_count()),
+                        format!(" · 已附 {images} 图"),
                         Style::default().fg(theme.text_muted),
                     ));
                 }
@@ -338,7 +333,7 @@ pub(super) fn render_input_box(
     let layout = app.input.layout_cached(inner_w);
     let scroll_y = layout
         .cursor_row
-        .saturating_sub(inner.height.saturating_sub(1));
+        .saturating_sub(usize::from(inner.height.saturating_sub(1)));
     let buf = frame.buffer_mut();
 
     if is_empty {
@@ -352,15 +347,14 @@ pub(super) fn render_input_box(
         );
     } else {
         for row_off in 0..inner.height {
-            let line_idx = (scroll_y + row_off) as usize;
-            let Some(line_str) = layout.lines.get(line_idx) else {
+            let line_idx = scroll_y + usize::from(row_off);
+            let Some(line_str) = layout.line(line_idx) else {
                 break;
             };
             let y = inner.y + row_off;
             let line = render_input_line_with_paste_pills(line_str, theme);
-            buf.set_line(inner.x, y, &line, inner.width);
-            let lw = (display_width(line_str) as u16).min(inner.width);
-            let col_end = inner.x + lw.max(1).min(inner.width);
+            let (end, _) = buf.set_line(inner.x, y, &line, inner.width);
+            let col_end = end.max(inner.x + 1);
             selection_geom.push_row(SelectionPane::Input, y, inner.x, col_end, false);
         }
     }
@@ -368,9 +362,9 @@ pub(super) fn render_input_box(
     // 居中模态浮层打开时不把物理光标抢回到输入框
     if !is_overlay_modal {
         let rel_row = layout.cursor_row.saturating_sub(scroll_y);
-        if rel_row < inner.height {
+        if rel_row < usize::from(inner.height) {
             let cursor_x = inner.x + layout.cursor_col.min(inner.width.saturating_sub(1));
-            let cursor_y = inner.y + rel_row;
+            let cursor_y = inner.y + rel_row as u16;
             frame.set_cursor_position(Position::new(cursor_x, cursor_y));
         }
     }

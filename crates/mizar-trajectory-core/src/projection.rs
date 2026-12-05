@@ -56,18 +56,25 @@ struct PendingToolCall {
 }
 
 fn preview_text(text: &str, max_chars: usize) -> String {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return String::new();
+    let mut out = String::new();
+    let mut count = 0;
+    let mut space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            space = count > 0;
+            continue;
+        }
+        for next in space.then_some(' ').into_iter().chain(std::iter::once(ch)) {
+            if count == max_chars {
+                out.push('…');
+                return out;
+            }
+            out.push(next);
+            count += 1;
+        }
+        space = false;
     }
-    let single_line: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
-    let count = single_line.chars().count();
-    if count <= max_chars {
-        single_line
-    } else {
-        let head: String = single_line.chars().take(max_chars).collect();
-        format!("{head}…")
-    }
+    out
 }
 
 /// 增量轨迹折叠器：每次仅消费新增 `TraceEvent`，避免在长会话评估时重复重扫全量事件历史。

@@ -8,6 +8,7 @@ use thiserror::Error;
 
 use crate::model::{
     LoadedSession, SessionEntry, SessionHeader, SessionHeaderPatch, SessionListQuery,
+    SessionSelection,
 };
 
 pub const SERVICE_SESSION_PERSISTENCE: &str = "sessionPersistence";
@@ -42,6 +43,20 @@ pub trait SessionPersistence: Send + Sync + 'static {
     fn update_header(&self, session_id: &str, patch: SessionHeaderPatch) -> PersistenceResult<()>;
 
     fn load_session(&self, session_id: &str) -> PersistenceResult<Option<LoadedSession>>;
+
+    fn load_header(&self, session_id: &str) -> PersistenceResult<Option<SessionHeader>> {
+        Ok(self.load_session(session_id)?.map(|loaded| loaded.header))
+    }
+
+    fn peek_selection(&self, session_id: &str) -> PersistenceResult<Option<SessionSelection>> {
+        Ok(self.load_session(session_id)?.and_then(|loaded| {
+            loaded
+                .entries
+                .iter()
+                .rev()
+                .find_map(|entry| entry.event.as_selection())
+        }))
+    }
 
     fn list_sessions(&self, query: &SessionListQuery) -> PersistenceResult<Vec<SessionHeader>>;
 

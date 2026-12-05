@@ -185,48 +185,47 @@ pub fn estimate_session_context_tokens(
     system_prompt_text: &str,
     tools_schema_chars: usize,
 ) -> u64 {
-    let visible = session.visible_log();
-    let all = session.all_entries();
-    let pruned_map = session.pruned_map();
+    estimate_with_overhead(session, || {
+        estimate_text_tokens(system_prompt_text) + (tools_schema_chars as u64).div_ceil(4)
+    })
+}
 
-    // 找到最近一次改变前缀形态的边界序号（Compaction 或 ToolResultPrune）
-    let last_mutation_seq = all
-        .iter()
-        .rev()
-        .find_map(|e| match e.event {
-            SessionEvent::Compaction { .. } | SessionEvent::ToolResultPrune { .. } => Some(e.seq),
-            _ => None,
+pub(crate) fn estimate_with_overhead(session: &Session, overhead: impl FnOnce() -> u64) -> u64 {
+    let history = || {
+        session.with_visible_projection(|log, visible, pruned, mutation_seq| {
+            let anchor = visible
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(i, &idx)| (i, &log[idx]))
+                .take_while(|(_, entry)| entry.seq > mutation_seq)
+                .find_map(|(i, entry)| match &entry.event {
+                    SessionEvent::Assistant { usage: Some(u), .. } if u.prompt_tokens() > 0 => {
+                        Some((i, u.prompt_tokens()))
+                    }
+                    _ => None,
+                });
+            let (start, base) = anchor.unwrap_or_default();
+            let kept = visible[start..].iter().map(|&i| &log[i]);
+            let tokens = estimate_projected_tokens(kept, pruned, base);
+            (tokens, anchor.is_some(), log.last().map_or(0, |e| e.seq))
         })
-        .unwrap_or(0);
-
-    // 寻找晚于最新前缀变更的最近有效 Assistant 实测 prompt_tokens()
-    let mut calibrated_anchor: Option<(u64, u64)> = None;
-    for entry in visible.iter().rev() {
-        if entry.seq <= last_mutation_seq {
-            continue;
-        }
-        if let SessionEvent::Assistant { usage: Some(u), .. } = &entry.event {
-            let prompt_tokens = u.prompt_tokens();
-            if prompt_tokens > 0 {
-                calibrated_anchor = Some((entry.seq, prompt_tokens));
-                break;
-            }
-        }
+    };
+    let (tokens, anchored, seq) = history();
+    if anchored {
+        return tokens;
     }
-
-    if let Some((anchor_seq, anchor_input)) = calibrated_anchor {
-        return estimate_projected_tokens(
-            visible.iter().filter(|entry| entry.seq >= anchor_seq),
-            &pruned_map,
-            anchor_input,
-        );
+    // Dynamic prompt and tool hooks may themselves consult or append to the session.
+    let overhead = overhead();
+    if session.last_seq() == seq {
+        return tokens.saturating_add(overhead);
     }
-
-    estimate_projected_tokens(
-        visible.iter(),
-        &pruned_map,
-        estimate_text_tokens(system_prompt_text) + (tools_schema_chars as u64).div_ceil(4),
-    )
+    let (tokens, anchored, _) = history();
+    if anchored {
+        tokens
+    } else {
+        tokens.saturating_add(overhead)
+    }
 }
 
 pub(crate) fn estimate_projected_tokens<'a>(

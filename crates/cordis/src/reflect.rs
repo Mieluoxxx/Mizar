@@ -218,20 +218,16 @@ impl ReflectService {
             return affected;
         };
 
-        let runtimes = root.registry.values();
-        for runtime in runtimes {
-            let fibers = runtime.fibers();
+        let through = root.registry.last_runtime_order();
+        let mut after = 0;
+        while let Some((order, fibers)) = root.registry.next_dependents(names, after, through) {
+            after = order;
             for fiber in fibers {
-                let mut has_update = false;
                 for &name in names {
                     if !fiber.has_inject(name) {
                         continue;
                     }
-                    has_update = true;
                     fiber.check_impl(name);
-                }
-                if !has_update {
-                    continue;
                 }
                 fiber.refresh();
                 affected.push(fiber);
