@@ -17,7 +17,8 @@ Mizar 将每轮用户提示、模型输出、工具参数与返回结果都记�
 - **按 `cwd` 分桶与惰性落盘（`mizar-session-jsonl`）**：默认落盘于 `~/.mizar/sessions`（可通过 `MIZAR_SESSIONS_DIR` 或 `settings.json` 中的 `sessionsDir` 覆写；设为 `none` / `off` / `memory` 或 CLI `--no-persist` 则退化为纯内存会话）。按规范化（`canonicalize`）后的 `cwd` 归入 `<sessions_dir>/<encoded-cwd>/<YYYYMMDDTHHMMSSZ>_<session_id>.jsonl`（无 `cwd` 归入 `_global`，symlink 指向同一真实路径归入同一桶）。采用**惰性落盘**：空会话不会在磁盘生成空 `.jsonl` 文件，直到首次追加非空事件或执行 `fork` 才原子建文件，TUI 空会话退出也不输出无效的 `--resume` 命令。
 - **宽容格式与零版本号拒绝**：记录类型含 `session`、`entry` 与 `header-patch`。读取器按字节逐行扫描，自动剥离 BOM 与空行、安全跳过崩溃导致的半截尾行或未知 `record` / 未知 `event`（同时追踪 `max_persisted_seq`，确保续写 `seq` 严格递增且续写前自动补齐 `\n`），且**不以版本号拒开（容忍 `0` 与更高整数 `formatVersion`）**。
 - **内容寻址图片外置（`blobs/<sha256>`）**：用户、上下文与工具结果中的 base64 图片在落盘前经纯 Rust RFC 6234 SHA-256 计算摘要，原子写入同级 `blobs/<sha256>` 并改以 `"blob:sha256:<hex>"` 引用；恢复时若个别 blob 缺失，仅剔除对应丢失附件并记告警日志，不中断会话载入。
-- **单写者隔离与非静默错误上报**：启动期执行目录可写探针；独立 `mizar-jsonl-writer` 后台线程通过 `mpsc` 顺序追加与 `flush` / `flush_async` 同步屏障保障有序落盘，并暴露 `last_error()`。初始化、运行期或退出 `flush` 失败时，TUI 立即显式弹出 `NoticeLevel::Error` / 闪烁提示并在退出报错，`mizar exec` 则以 `reason="storage"`、退出码 `1` 失败退出（绝不静默丢数据）。
+- **单写者 OS `flock` 写租约与非静默错误上报**：启动期执行目录可写探针；独立 `mizar-jsonl-writer` 后台线程通过 `mpsc` 顺序追加与 `flush` / `flush_async` 同步屏障保障有序落盘，并对每个活跃 `.jsonl` 文件持有 OS 内核非阻塞排他写锁（`flock` / `LockFileEx`），跨进程写同一会话立即以 `persistence.session_busy` 拒绝而不互相踩坏（宿主可在空闲时调用 `session.unload` 刷盘并主动释放锁）。初始化、运行期或退出 `flush` 失败时，TUI 立即显式弹出 `NoticeLevel::Error` / 闪烁提示并在退出报错，`mizar exec` 则以 `reason="storage"`、退出码 `1` 失败退出（绝不静默丢数据）。
+- **结构化 `User.metadata` 与只读冷读**：用户事件支持持久化外部宿主自定义 `metadata`（不混入模型请求体），且 `mizar bridge` 的 `session.history` 支持倒序分页、`ifVersion` 变更协商与未水合会话的只读冷读。
 - **恢复与防丢挂起修复**：使用 `-c` / `--continue` 自动续接当前工作区最近会话，或 `-r` / `--resume [id]` 指定历史会话。若上次进程异常崩溃导致最后一条 `tool_call` 缺少对应的 `tool_result`，恢复重放与 `/tree` 分叉都会自动补齐自愈占位记录，防止严格校验协议报错。
 
 ## `/tree` 树形分叉与自动标题

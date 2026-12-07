@@ -49,6 +49,8 @@ impl Plugin for ExamplePlugin {
 }
 ```
 
+- **Cordis Formal Invariants ([`arXiv:2608.25512`](https://arxiv.org/abs/2608.25512), documented in `docs/cordis-paradigm.md`)**: The microkernel strictly enforces spatiotemporal composability invariants—separate `O-Retire` and `O-Remove` transitions, the two-phase `L-Unload` barrier (stopping new bindings and waiting for all bound consumers to reach `Inactive` before LIFO effect rollback), mid-activation `L-Divert` + TOCTOU guards, `reg_id` commutativity witnesses, plus `isolate` realms and `try_scope`.
+- **Traceable Error Diagnostics (`ErrorDiagnostic`)**: Errors across all layers convert via `ToDiagnostic` into structured diagnostics carrying `traceId`, `code`, `retryable`, `context`, and `hint`, surfaced consistently across TUI, `mizar exec` NDJSON, and `mizar bridge` JSON-RPC responses.
 - **Registered Service Names (always access via `<Name>ContextExt`)**: `llm`, `tools`, `sessions`, `systemPrompt`, `agentLoop`, `skills`, `mcp`, `trajectory`, `compaction`, `spinePlugins` (plus `llmRouter`).
 - **Missing `inject` Pitfall**: Reading a service in `apply` without listing it in `inject()` does **not** panic — Cordis returns `MissingInject` and moves the Fiber to `FAILED`, causing tools to silently disappear.
 - **3-Stage Tool Waterfall**:

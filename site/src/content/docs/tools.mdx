@@ -27,7 +27,7 @@ Mizar 默认只向模型暴露 4 个核心工具以节省上下文；外部 MCP 
 ## 二、外部扩展：MCP 与 Bridge 动态工具
 
 - **MCP 客户端（`mizar-mcp`）**：合并全局 `~/.mizar/mcp.json` 与项目 `.mizar/mcp.json`（支持 **stdio** 与 **Streamable HTTP / SSE**）。远端工具命名为 `mcp__<server>__<tool>`，默认 `Codemode` 暴露；当服务声明支持 resources 时自动以 `Direct` 注册 `list_mcp_resources`、`list_mcp_resource_templates` 与 `read_mcp_resource`。图片回执复用 `mizar-image` 管线（单次最多 `20` 张）。
-- **Bridge 动态工具（`mizar-bridge`）**：在 `mizar bridge` 模式下，外部宿主可通过 JSON-RPC `tools.register` / `tools.unregister` 注册自定义回调工具（经 `tool.invoke` 执行），并用 `tools.set_session_active` 按会话切换活跃集合。
+- **Bridge 动态工具（`mizar-bridge`）**：在 `mizar bridge` 模式下，外部宿主可通过 JSON-RPC `tools.register` / `tools.unregister` 注册自定义回调工具（支持 camelCase `annotations` 缺省字段；经 `tool.invoke` 执行并可返回 `yieldTurn: true` 让出本回合），并通过 `session.set_tool_policy`（差量启用/禁用，不影响热注册新工具）或 `tools.set_session_active` 按会话控制活跃工具集。
 
 接入多个 MCP Server 后远端工具动辄数十上百个，全部放入首轮声明会撑爆上下文并打乱前缀缓存——下面这套按需暴露与沙箱编排机制正是为此而设。
 

@@ -39,6 +39,14 @@ Implemented by `ApprovalGatePlugin` (`mizar-client`) on the `tools/pre-execute` 
   Commands typed directly by you using <code>!</code> or <code>!!</code> in the composer bypass <code>ApprovalGatePlugin</code> and tool allowlists.
 </Callout>
 
+## Axis 3: Multi-Session Isolation, Kernel Secret Redaction & Traceable Diagnostics
+
+Across `mizar bridge`, headless `exec`, and interactive sessions, the core runtime adds data-plane leak protection:
+
+- **Per-Session Workspace & Env Isolation (`session.configure`)**: Independent sessions inside one `mizar bridge` process can each bind distinct `cwd`, `restrictToWorkspace`, `extraDirs`, and `env`; built-in coding tools resolve paths and workspace boundaries dynamically per session.
+- **Kernel-Level `secretEnv` Redaction**: Secrets injected via `session.configure` (`secretEnv`) are forwarded only to that session's subprocesses, **never persisted to JSONL**, and echoed back as key names only (`secretEnvKeys`). `ToolRuntime` centrally scrubs every tool output, streaming `ToolUpdate` preview, and `ErrorDiagnostic` (for values `>= 4` bytes) into `[secret:<KEY>]`.
+- **End-to-End `traceId` Diagnostics & Credential Scrubbing**: `mizar-llm-types::ErrorDiagnostic` assigns a unique `traceId` to every error, propagated consistently across `stderr` logs, `exec --json` results, and `bridge` JSON-RPC `error.data`, always scrubbed via `sanitize_diagnostic_text`.
+
 ## Defense-in-Depth Recipes
 
 | Scenario | Recommended Flags / Config | Effective Guarantee |

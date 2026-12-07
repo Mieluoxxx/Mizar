@@ -39,6 +39,14 @@ Mizar 的权限控制由两条互不正交的防线构成：**路径作用范围
   在工作台输入框以 <code>!</code> 或 <code>!!</code> 开头的本地 Bash 命令属于用户本人显式输入执行，直接绕过 <code>ApprovalGatePlugin</code>，也不受模型工具白名单制约。
 </Callout>
 
+## 轴三：多会话隔离、内核密钥脱敏与全链路诊断
+
+在 `mizar bridge` 与无头/交互全链路中，内核层额外提供数据面防泄露保护：
+
+- **每会话工作区与环境隔离（`session.configure`）**：同一长驻 `mizar bridge` 进程内的不同会话可独立绑定 `cwd`、`restrictToWorkspace`、`extraDirs` 与 `env`，内置编码工具动态按当前会话工作区与路径白名单校验，互不串联。
+- **内核级 `secretEnv` 脱敏**：通过 `session.configure` 注入的 `secretEnv` 仅透传给目标会话子进程，**绝不写入 JSONL 落盘**且 `session.configure` 仅回显键名 `secretEnvKeys`；`ToolRuntime` 在内核层对全部工具返回值、流式 `ToolUpdate` 预览与 `ErrorDiagnostic` 统一将敏感值（长度 `>= 4` 字节）替换为 `[secret:<KEY>]` 占位符。
+- **全链路 `traceId` 错误诊断与凭据清洗**：`mizar-llm-types::ErrorDiagnostic` 为每条错误分配唯一 `traceId`，所有 `stderr` 告警、NDJSON `result` 与 Bridge JSON-RPC `error.data` 均附带可关联 `traceId` 并经过 `sanitize_diagnostic_text` 自动脱敏已加载密钥。
+
 ## 推荐的纵深防御配置组合
 
 | 使用场景 | 推荐命令 / 配置 | 防御效果 |

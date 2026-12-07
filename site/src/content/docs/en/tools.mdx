@@ -27,7 +27,7 @@ By default, Mizar uses the **`MinimalCoding` preset** (`read`, `bash`, `edit`, `
 ## 2. External Extensions: MCP & Bridge Dynamic Tools
 
 - **MCP Client (`mizar-mcp`)**: Merges `~/.mizar/mcp.json` and `<workspace>/.mizar/mcp.json` over **stdio** or **Streamable HTTP / SSE**. Tools register as `mcp__<server>__<tool>` (default `Codemode`); when any server advertises resources, `list_mcp_resources`, `list_mcp_resource_templates`, and `read_mcp_resource` are registered as `Direct`. Returned images flow through `mizar-image` (max `20` per result).
-- **Bridge Dynamic Tools (`mizar-bridge`)**: Under `mizar bridge`, hosts dynamically register/unregister callback tools via JSON-RPC `tools.register` / `tools.unregister` (dispatched via `tool.invoke`) and manage per-session allowlists via `tools.set_session_active`.
+- **Bridge Dynamic Tools (`mizar-bridge`)**: Under `mizar bridge`, hosts dynamically register/unregister callback tools via JSON-RPC `tools.register` / `tools.unregister` (accepting partial camelCase `annotations`; dispatched via `tool.invoke` with optional `yieldTurn: true`) and control per-session availability via `session.set_tool_policy` (delta enable/disable preserving hot-registered tools) or `tools.set_session_active`.
 
 Because external MCP servers can expose dozens or hundreds of tools, pushing all schemas into Turn 0 bloats context and destabilizes prompt prefixes — handled next by tiered exposure and on-demand orchestration.
 

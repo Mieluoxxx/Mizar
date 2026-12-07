@@ -107,6 +107,7 @@ order: 7
 | `--sessions-dir <dir\|none>` | 随 `MIZAR_SESSIONS_DIR` / `~/.mizar/sessions` | JSONL 会话目录；传 `none` / `off` / `memory` 禁用落盘（`--isolated` 未显式指定时默认关闭） |
 | `--isolated` | 布尔标志 | 跳过用户 `~/.mizar` 全局配置、MCP、Skills 与会话存储 |
 | `--mock` | 布尔标志 | 强制使用离线 Mock 模型路由 |
+| `--tools-mode <mode>` | `none`（默认）/ `legacy` / `coding` | 选择内置工具装配模式（`coding` 启用编码四件套、`codemode`、`skills`、`instructions` 等，并支持按会话 `session.configure` 动态工作区） |
 | `--identity <text>` | 字符串 | 覆盖系统身份提示词（缺省使用 `DEFAULT_IDENTITY`） |
 | `--identity-file <path>` | 文件路径 | 从文件读取系统身份提示词 |
 | `--personality <text>` | 字符串 | 可选系统人设提示词段落 |
@@ -116,14 +117,20 @@ order: 7
 
 ### 协议契约与生命周期
 
-- **就绪握手**：初始化完成后主动推送 `bridge.ready` 通知，携带 `protocolVersion: "1.0"`、`bridgeVersion`、`workspace`、`isolated`、`mockMode`、`activeProvider` 与 `activeModel`。
-- **19 个正向 RPC**：涵盖生命周期与路由（`runtime.info` / `runtime.shutdown` / `router.reload`）、会话管理（`session.create` / `session.list` / `session.history` / `session.fork` / `session.compact`）、动态系统提示词（`prompt.set_section` / `prompt.remove_section`）、动态工具管理（`tools.register` / `tools.unregister` / `tools.list` / `tools.set_session_active` / `tool.emit_update`）、MCP 管理（`mcp.reload` / `mcp.status`）以及回合控制（`turn.run` / `turn.cancel`）。
-- **14 个推送事件与反向 `tool.invoke`**：实时推送 `bridge.ready`、`turn.completed`、`compaction.end` 与 11 类 `agent.*` 流式事件；模型调用动态注册的宿主工具时，Mizar 通过同一 stdio 管道向宿主发送 `tool.invoke` 反向 RPC 请求并等待结果（支持超时与取消联动）。
+- **就绪握手**：初始化完成后主动推送 `bridge.ready` 通知，携带 `protocolVersion: "1.0"`、`bridgeVersion`、`workspace`、`isolated`、`mockMode`、`toolsMode`、`activeProvider` 与 `activeModel`。
+- **27 个正向 RPC**：
+  - 生命周期、路由与无会话补全：`runtime.info`、`runtime.shutdown`、`router.reload`、`llm.complete`
+  - 会话管理、隔离与压缩：`session.create`、`session.configure`（每会话 `cwd` / `restrictToWorkspace` / `extraDirs` / `env` / `secretEnv`，仅回显 `secretEnvKeys`）、`session.append_notice`、`session.list`、`session.history`（支持倒序分页 `beforeSeq`/`limit`、`ifVersion` 协商与未水合只读冷读）、`session.fork`、`session.compact`、`session.context_pressure`、`session.set_tool_policy`（差量启用/禁用）、`session.unload`（活跃回合返回 `-32006`，空闲时刷盘并释放 OS `flock` 写锁）、`compaction.set_config`
+  - 动态系统提示词：`prompt.set_section`、`prompt.remove_section`
+  - 动态工具管理：`tools.register`（兼容 camelCase 缺省 `annotations`）、`tools.unregister`、`tools.list`、`tools.set_session_active`、`tool.emit_update`
+  - MCP 管理：`mcp.reload`、`mcp.status`
+  - 回合控制：`turn.run`（支持持久化 `metadata`）、`turn.steer`（步间原子插话，空闲返回 `accepted: false, reason: "idle"`）、`turn.cancel`
+- **14 个推送事件、反向 `tool.invoke` 与统一 `traceId`**：实时推送 `bridge.ready`、`turn.completed`、`compaction.end` 与 11 类 `agent.*` 流式事件；模型调用动态宿主工具时发送反向 `tool.invoke` RPC（支持超时、取消联动与 `yieldTurn: true` 让出回合返回 `reason: "yielded"`）；全部错误响应均携带脱敏后的 `error.data.traceId`。
 - **优雅退出**：收到 `runtime.shutdown` RPC（返回 `{"ok": true}` 并刷新输出后退出）、关闭子进程 `stdin`（EOF）或收到 `SIGTERM` / `SIGINT` 时，自动取消在途回合、关闭 MCP 子进程并释放 Cordis 上下文，返回退出码 `0`。
 
 ### 官方 TypeScript SDK（`@mizar/sdk`）
 
-随 GitHub Releases 一同发布零外部运行时依赖的 `@mizar/sdk`（`mizar-sdk-<tag>.tgz`，源码位于 `sdk/ts/`），封装了严格按 `\n` 字节切分的 NDJSON 解析器、19 个正向 RPC、14 个事件流、反向 `tool.invoke` 回调、`onUnexpectedExit` 崩溃通知与按版本校验 SHA-256 的二进制下载器：
+随 GitHub Releases 一同发布零外部运行时依赖的 `@mizar/sdk`（`mizar-sdk-<tag>.tgz`，源码位于 `sdk/ts/`），封装了严格按 `\n` 字节切分的 NDJSON 解析器、全部 27 个正向 RPC（含 `toolsMode`、`configureSession`、`setSessionToolPolicy`、`steerTurn`、`unloadSession`、`llmComplete`）、14 个事件流、反向 `tool.invoke` 回调、`onUnexpectedExit` 崩溃通知与按版本校验 SHA-256 的二进制下载器：
 
 ```sh title="安装与初始化 @mizar/sdk"
 pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.2.9/mizar-sdk-v0.2.9.tgz
