@@ -8,7 +8,7 @@ order: 1
 Mizar 是基于自研 **Cordis 微内核（34 个 Cargo Crate：29 个运行时/插件 + 5 个纯核心）** 构建的 Rust 终端 AI 编程 Agent，唯一可执行入口为 `mizar`。系统围绕「流式推理 → 并行/串行工具执行 → 只追加 JSONL 会话持久化 → KV Cache 前缀稳定」主循环设计，同时提供交互式双模 TUI 工作台、确定性无头 `exec` 模式以及长驻 stdio JSON-RPC 2.0 桥接模式 `mizar bridge`。
 
 <Callout type="info" title="架构对齐说明">
-  本手册对应当前 **34-Crate Cordis 微内核架构（v0.2.9）**：默认 `MinimalCoding` 4 核心工具、按需激活 QuickJS `codemode`、`<available_skills>` `<location>` 按需读取技能、精简静态英文系统提示词、启动期静态 `AGENTS.md` 加载、热缓存感知尾部剪枝与 `Compaction B-5` 护栏、宽容单会话 JSONL + SHA-256 Blob 持久化、`--trace-out` 结构化轨迹导出，以及 `mizar bridge`（JSON-RPC 2.0 v1.0）长驻宿主桥接。
+  本手册对应当前 **34-Crate Cordis 微内核架构（v0.2.9）**：对齐 Cordis 论文不变量（<code>arXiv:2608.25512</code>）、默认 <code>MinimalCoding</code> 4 核心工具、按需激活 QuickJS <code>codemode</code>（含事务 <code>store()</code> 与失败恢复摘要）、<code>&lt;available_skills&gt;</code> <code>&lt;location&gt;</code> 技能指针、热缓存感知尾部剪枝与 <code>Compaction B-5</code> 护栏、宽容单会话 JSONL + SHA-256 Blob + OS 内核 <code>flock</code> 写租约、Fullscreen/Inline 成对 OSC 8 超链接、全链路 <code>traceId</code> 错误诊断，以及支持多会话隔离、内核密钥脱敏与步间插话的 <code>mizar bridge</code>（JSON-RPC 2.0 v1.0 / 27 RPC）。
 </Callout>
 
 ## 安装
@@ -82,15 +82,16 @@ mizar exec "解释 Cargo.toml 中的工作区结构"`,
   ]}
 />
 
-## 两种运行形态
+## 三种运行形态
 
-| 运行入口 | 适用场景 | 交互能力 | 上下文与持久化 |
+| 运行入口 | 适用场景 | 交互与协议能力 | 上下文与持久化 |
 | :--- | :--- | :--- | :--- |
-| `mizar [OPTIONS]` | 日常研发、多轮重构、代码审查 | Fullscreen / Inline 双视口、`!` / `!!` 本地命令、`--approve` 审批弹窗 | 默认按 `cwd` 分桶惰性写入 `~/.mizar/sessions/`（可用 `--no-persist` 关闭） |
+| `mizar [OPTIONS]` | 日常研发、多轮重构、代码审查 | Fullscreen / Inline 双视口、OSC 8 原生超链接、`!` / `!!` 本地命令、`--approve` 审批弹窗 | 默认按 `cwd` 分桶惰性写入 `~/.mizar/sessions/`（受 OS `flock` 单写者保护，`--no-persist` 关闭） |
 | `mizar exec [OPTIONS] [<prompt>]` | CI 流水线、自动化评测、脚本批处理 | 无交互，支持纯文本或实时刷新的 NDJSON 事件流（`--json`） | 支持 `--isolated`、`--timeout`、`--context-window`、`--trace-out` 与标准退出码 |
+| `mizar bridge [OPTIONS]` | 桌面端、编辑器与自定义多会话宿主（配套 `@mizar/sdk`） | 严格 `\n` 切分 NDJSON JSON-RPC 2.0（v1.0）：27 正向 RPC、14 事件流、反向 `tool.invoke` / `yieldTurn` 与 `turn.steer` | 支持 `--tools-mode`、每会话隔离 `cwd`/`env`、内核 `secretEnv` 脱敏、差量工具策略与空闲 `session.unload` |
 
-<Callout type="tip" title="无显式路由时的报错行为">
-  启动时若既未在环境变量与 <code>~/.mizar/models.json</code> 配置任何提供方，也未指定 <code>--provider mock</code>，Mizar 会返回明确的 <code>NoRouteConfigured</code> 错误，而不会静默发送空密钥请求。
+<Callout type="tip" title="无显式路由时的行为">
+  交互式 <code>mizar</code> 在未配置任何凭据或 <code>~/.mizar/models.json</code> 时会自动回退到内置离线 Mock 演示路由；而无头 <code>mizar exec</code> 则严格返回 <code>NoRouteConfigured</code>，绝不静默发送空密钥请求。
 </Callout>
 
 ## 继续阅读

@@ -15,6 +15,7 @@ Mizar 的终端界面由纯前端状态机 `mizar-tui-ui` 与跨端宿主层 `mi
 ## 双模视口与分栏诊断
 
 - **Fullscreen（默认）**：占用 Alternate Screen，内置虚拟化 Markdown 渲染、词级 Diff、`TimelineRail`（终端宽度 `>= 60` 列且 `>= 2` 轮对话时自动出现，点击圆点直接跳转对应用户轮次）与右侧 `Ctrl+B` 分栏。
+- **Markdown 链接与终端原生 OSC 8 超链接**：支持行内、加粗/斜体嵌套与表格单元格中的 Markdown 链接渲染；链接元数据与 `ratatui::Buffer` 纯可见字符分离（不破坏中文宽字符列宽与划词复制），由 `HyperlinkBackend` 在 Fullscreen 帧差分与 Inline 原生 scrollback 中统一收发成对 `\x1b]8;id=mizar-...;{url}\x1b\\`，支持鼠标 Hover 高亮与点击打开，并严格拦截 `javascript:` 等危险协议。
 - **四态工具圆灯与分级展开卡片**：每条工具调用均展示 4 态圆形状态灯——参数接收中显示灰色空心圈 `○`（`Drafting`），执行中就地转为黄色实心圆 `●`（`Running`），成功为绿色 `●`（`Done`），失败或被拦截为红色 `●`（`Error`/`Blocked`）。默认折叠状态下每张工具卡片严格占 **1 行标题**（零正文预览行）；在 `/settings` 中开启「展开工具详情」（`ui.verboseExpanded`）后按工具类型分级展开——`bash` 保留尾部输出、`read`/`grep` 仅预览头部、`edit`/`write` 优先展示彩色 diff 并抑制冗余回执，每张展开卡片以 `╰` 收口。截断或按 `Esc` 取消时未派发草稿自动收为红灯。
 - **底部四象限状态区**：输入框顶边左显示实时运行状态与瞬时吞吐速率、右显示当前模型 `[思考强度]` 与 `ctx` 占比；最底一行左显示工作区路径与 Git 分支/脏标（以及 `[Inline]` / `[原生选区]` / `[回看中]` 条件徽章或瞬时 Flash 通知，不展示审批徽章），右贴边展示全局快捷键提示。
 - **后台搜索工具自动补齐**：TUI 启动时会在后台并发按需安装 `rg` 与 `fd` 至 `~/.mizar/bin`（直连慢速或停滞自动切换 `ghfast.top` 镜像），`grep` 复用同一次安装过程，也可通过 `mizar install-tools` 提前安装。

@@ -107,6 +107,7 @@ Each line is a flushed JSON object carrying `type` and `ts_ms`: `session`, `step
 | `--sessions-dir <dir\|none>` | `MIZAR_SESSIONS_DIR` / `~/.mizar/sessions` | JSONL sessions directory, or `none` / `off` / `memory` to disable (disabled by default when `--isolated`) |
 | `--isolated` | Boolean flag | Skip user `~/.mizar` global config, MCP, skills, and sessions |
 | `--mock` | Boolean flag | Force offline mock LLM route |
+| `--tools-mode <mode>` | `none` (default) / `legacy` / `coding` | Select built-in tool assembly (`coding` enables the coding toolset, `codemode`, `skills`, `instructions`, and per-session `session.configure` workspaces) |
 | `--identity <text>` | String | Override system identity prompt (defaults to `DEFAULT_IDENTITY`) |
 | `--identity-file <path>` | File path | Read system identity prompt from file |
 | `--personality <text>` | String | Optional system personality prompt section |
@@ -116,14 +117,20 @@ Each line is a flushed JSON object carrying `type` and `ts_ms`: `session`, `step
 
 ### Protocol Contract & Lifecycle
 
-- **Ready Handshake**: Emits a `bridge.ready` notification once initialized, reporting `protocolVersion: "1.0"`, `bridgeVersion`, `workspace`, `isolated`, `mockMode`, `activeProvider`, and `activeModel`.
-- **19 Forward RPCs**: Covers lifecycle & routing (`runtime.info`, `runtime.shutdown`, `router.reload`), sessions (`session.create`, `session.list`, `session.history`, `session.fork`, `session.compact`), dynamic prompts (`prompt.set_section`, `prompt.remove_section`), dynamic tools (`tools.register`, `tools.unregister`, `tools.list`, `tools.set_session_active`, `tool.emit_update`), MCP management (`mcp.reload`, `mcp.status`), and turn control (`turn.run`, `turn.cancel`).
-- **14 Push Notifications & Reverse `tool.invoke`**: Streams `bridge.ready`, `turn.completed`, `compaction.end`, and 11 `agent.*` events; when a dynamically registered host tool is called, Mizar sends a reverse `tool.invoke` RPC request over the same stdio pipe and awaits the host result (propagating timeouts and cancellation).
+- **Ready Handshake**: Emits a `bridge.ready` notification once initialized, reporting `protocolVersion: "1.0"`, `bridgeVersion`, `workspace`, `isolated`, `mockMode`, `toolsMode`, `activeProvider`, and `activeModel`.
+- **27 Forward RPCs**:
+  - Lifecycle, routing & stateless completion: `runtime.info`, `runtime.shutdown`, `router.reload`, `llm.complete`
+  - Sessions, isolation & compaction: `session.create`, `session.configure` (per-session `cwd` / `restrictToWorkspace` / `extraDirs` / `env` / `secretEnv`, echoing `secretEnvKeys` only), `session.append_notice`, `session.list`, `session.history` (reverse pagination `beforeSeq`/`limit`, `ifVersion` negotiation, read-only cold reads), `session.fork`, `session.compact`, `session.context_pressure`, `session.set_tool_policy` (delta enable/disable), `session.unload` (returns `-32006` if active; flushes and releases OS `flock` lease when idle), `compaction.set_config`
+  - Dynamic prompts: `prompt.set_section`, `prompt.remove_section`
+  - Dynamic tools: `tools.register` (partial camelCase `annotations`), `tools.unregister`, `tools.list`, `tools.set_session_active`, `tool.emit_update`
+  - MCP management: `mcp.reload`, `mcp.status`
+  - Turn control: `turn.run` (supports persisted `metadata`), `turn.steer` (atomic mid-turn injection; returns `accepted: false, reason: "idle"` when idle), `turn.cancel`
+- **14 Push Notifications, Reverse `tool.invoke` & `traceId`**: Streams `bridge.ready`, `turn.completed`, `compaction.end`, and 11 `agent.*` events; dynamically registered host tools execute via reverse `tool.invoke` RPC (supporting timeouts, cancellation, and `yieldTurn: true` ending the turn with `reason: "yielded"`); all RPC errors carry scrubbed `error.data.traceId`.
 - **Graceful Shutdown**: Exits cleanly with code `0` on `runtime.shutdown` RPC (flushing `{"ok": true}` first), `stdin` EOF, or `SIGTERM` / `SIGINT`, cancelling active runs and disposing MCP/Cordis resources.
 
 ### Official TypeScript SDK (`@mizar/sdk`)
 
-Each GitHub Release also publishes the zero-runtime-dependency `@mizar/sdk` tarball (`mizar-sdk-<tag>.tgz`, source in `sdk/ts/`), providing a strict `\n`-delimited NDJSON parser, typed methods for all 19 RPCs and 14 events, reverse `tool.invoke` callbacks, `onUnexpectedExit`, and SHA-256 verified binary resolution (`mizar-sdk install` / `ensureMizarBinary`):
+Each GitHub Release also publishes the zero-runtime-dependency `@mizar/sdk` tarball (`mizar-sdk-<tag>.tgz`, source in `sdk/ts/`), providing a strict `\n`-delimited NDJSON parser, typed methods for all 27 RPCs (including `toolsMode`, `configureSession`, `setSessionToolPolicy`, `steerTurn`, `unloadSession`, and `llmComplete`) and 14 events, reverse `tool.invoke` callbacks, `onUnexpectedExit`, and SHA-256 verified binary resolution (`mizar-sdk install` / `ensureMizarBinary`):
 
 ```sh title="Install and provision @mizar/sdk"
 pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.2.9/mizar-sdk-v0.2.9.tgz

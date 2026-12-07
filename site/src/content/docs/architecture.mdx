@@ -49,6 +49,8 @@ impl Plugin for ExamplePlugin {
 }
 ```
 
+- **Cordis 形式化不变量（[`arXiv:2608.25512`](https://arxiv.org/abs/2608.25512)，详见仓库 `docs/cordis-paradigm.md`）**：微内核严格对齐论文的动态时空可组合不变量——`O-Retire` 与 `O-Remove` 两阶段分离、`L-Unload` 卸载屏障（先停供并等待全部绑定消费者退回 `Inactive` 后再 LIFO 撤销效应）、激活中途视图切换 `L-Divert` 与 TOCTOU 防护、基于 `reg_id` 的服务可交换性见证，以及 `isolate` Realm 隔离与 `try_scope` 作用域管理。
+- **统一可追溯错误诊断（`ErrorDiagnostic`）**：全仓各层错误经 `ToDiagnostic` 汇聚为携带 `traceId`、结构化 `code`、`retryable`、`context` 与 `hint` 的统一诊断对象，贯穿 TUI、`mizar exec` NDJSON 与 `mizar bridge` JSON-RPC 响应。
 - **全仓 10+1 服务名（始终使用 `<Name>ContextExt` 扩展方法读取）**：`llm`、`tools`、`sessions`、`systemPrompt`、`agentLoop`、`skills`、`mcp`、`trajectory`、`compaction`、`spinePlugins`（以及路由服务 `llmRouter`）。
 - **漏写 `inject` 坑点**：若插件未在 `inject()` 声明所需服务却在 `apply()` 中调用读取，系统**不会 panic**，而是返回 `MissingInject` 并把该 Fiber 置入 `FAILED` 状态——导致工具静默消失，排查成本远高于 panic。
 - **三段 Tool Waterfall 管线**：

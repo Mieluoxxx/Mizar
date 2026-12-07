@@ -5,7 +5,7 @@
 <h1 align="center">Mizar</h1>
 
 <p align="center">
-  Terminal-native AI coding workbench written in Rust.
+  Terminal-native AI coding agent &amp; embeddable runtime built on the Cordis microkernel in Rust.
 </p>
 
 <p align="center">
@@ -16,12 +16,12 @@
 </p>
 
 <p align="center">
-  <a href="https://mieluoxxx.github.io/Mizar/en/">Docs</a> · <a href="https://mieluoxxx.github.io/Mizar/">中文文档</a> · <a href="https://github.com/Mieluoxxx/Mizar/releases">Releases</a> · <a href="docs/plugins.md">Architecture</a> · <a href="CONTRIBUTING.md">Contributing</a>
+  <a href="https://mieluoxxx.github.io/Mizar/en/">Docs</a> · <a href="https://mieluoxxx.github.io/Mizar/">中文文档</a> · <a href="https://github.com/Mieluoxxx/Mizar/releases">Releases</a> · <a href="docs/plugins.md">Architecture</a> · <a href="docs/cordis-paradigm.md">Cordis Paradigm</a> · <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
 ---
 
-**Mizar** is a Rust workspace (`cordis` plugin microkernel + `mizar-tui`) for heavy command-line coding workflows—featuring Fullscreen/Inline dual viewports, local `!` / `!!` shell execution, hierarchical `AGENTS.md` rules, MCP servers, and an isolated QuickJS orchestration sandbox.
+**Mizar** is a 34-crate Rust workspace built on the [`cordis`](docs/cordis-paradigm.md) plugin microkernel (`arXiv:2608.25512`), delivering a single `mizar` binary that serves three first-class modes: an interactive dual-viewport TUI workbench, a deterministic headless `exec` runner for CI/evals, and a multi-session stdio JSON-RPC 2.0 `bridge` host for external applications.
 
 ### Quick Start
 
@@ -31,30 +31,33 @@ Install the prebuilt binary on macOS (Apple Silicon / Intel) or Linux (`x86_64` 
 curl -fsSL https://raw.githubusercontent.com/Mieluoxxx/Mizar/main/scripts/install.sh | sh
 ```
 
-Once installed, check or upgrade to the latest release anytime with `mizar update` (set `MIZAR_SKIP_VERSION_CHECK=1` to disable startup version checks). Note: the built-in `grep` tool uses `ripgrep` (`rg`) and `bash` can use `fd`—interactive TUI installs both on demand into `~/.mizar/bin`, or run `mizar install-tools`.
+Upgrade anytime with `mizar update` (set `MIZAR_SKIP_VERSION_CHECK=1` or `MIZAR_OFFLINE=1` to disable startup update checks). The built-in `grep` tool uses `ripgrep` (`rg`) and `bash` can use `fd`—interactive TUI installs both on demand into `~/.mizar/bin` (with automatic mirror fallback), or run `mizar install-tools`.
 
 Or build from source (requires **Rust 1.98.0+**, edition 2024, pinned in [`rust-toolchain.toml`](rust-toolchain.toml)):
 
 ```sh
-# Launch offline demo mode (when no API key or models.json is configured)
+# Interactive TUI (falls back to offline mock mode when no API key or models.json is configured)
 cargo run -p mizar-tui --bin mizar
 
-# Or connect directly with an API key
+# Connect directly with an API key
 export DEEPSEEK_API_KEY="sk-..."   # also supports OPENAI_API_KEY / ANTHROPIC_API_KEY
 cargo run -p mizar-tui --bin mizar -- -C /path/to/repo
 
+# Headless single-turn execution with live NDJSON & structured trace export
+mizar exec --json --trace-out trace.json -C /path/to/repo "Summarize workspace layout"
+
 # Or install locally from the workspace
-cargo install --path crates/mizar-tui
+cargo install --locked --path crates/mizar-tui
 ```
 
 ### Highlights
 
-- **Dual-Mode TUI (`F3` / `--inline`)**: Switch seamlessly between a full-screen dashboard and an Inline viewport that preserves terminal scrollback, with `@file#L1-40` mentions, split diagnostics (`Ctrl+B`), and native copy toggle (`F2`).
-- **Local Bash (`!` / `!!`)**: Run `!cmd` to feed command output into the next model turn, or `!!cmd` to run locally with zero token cost.
-- **Rules & Skills**: Hierarchical `AGENTS.md` / `CLAUDE.md` discovery under a `64 KiB` budget plus hot-reloaded `SKILL.md` workflows (`<available_skills>` `<location>` pointers read on demand & `/<name>` gestures).
-- **MCP & Codemode**: Connect Stdio/HTTP MCP servers via `mcp.json`, discover large tool catalogs on demand with `tool_search`, and activate the isolated QuickJS (`rquickjs`) `codemode` sandbox on demand (auto-enabled for MCP `codemode` servers or via `--tools codemode` / `codemode.enabled`).
-- **Providers & Persistence**: OpenAI Completions/Responses, Anthropic Messages, and custom gateways configured via `~/.mizar/models.json` or live `/settings`, backed by tolerant append-only JSONL sessions with SHA-256 image blobs (`/tree` branching, B-5 `/compact`, & `/trace` profiler).
-- **Long-Lived Stdio Bridge (`mizar bridge`)**: Machine-readable NDJSON JSON-RPC 2.0 protocol (v1.0) over stdio with dynamic prompt sections, dynamic host tool registration + reverse `tool.invoke` callbacks, runtime MCP/router reload, and graceful shutdown for external hosts.
+- **Cordis Plugin Microkernel ([`arXiv:2608.25512`](docs/cordis-paradigm.md))**: 34 composable Rust crates with revertible effects, reactive dependency injection, and two-phase unload barriers so plugins, MCP servers, and model routes hot-reload cleanly without restarting the process. Pure core crates stay async-free, while `mizar-client` and `mizar-bridge` stay zero-terminal for direct desktop embedding.
+- **One Runtime, Three Modes (`mizar` / `exec` / `bridge`)**: Switch effortlessly between the interactive TUI workbench (`mizar`), deterministic headless automation (`mizar exec` with live NDJSON, `--trace-out`, and explicit exit codes), and a long-lived JSON-RPC 2.0 v1.0 host (`mizar bridge` + zero-dependency [`@mizar/sdk`](sdk/ts/)).
+- **KV-Cache-First Context Engineering**: Built around strict prompt-prefix stability—a minimal 4-tool default (`read`/`bash`/`edit`/`write`), startup-static `AGENTS.md` / `CLAUDE.md` budgeting (`64 KiB`), on-demand `tool_search` and `<available_skills>` (`SKILL.md`) pointers, hot-cache-aware tail pruning, and `Compaction B-5` with post-compaction stale-write guards.
+- **Isolated QuickJS `codemode` & MCP**: Connect Stdio and Streamable HTTP/SSE MCP servers (including resources) via `mcp.json`, and batch or chain tools in a single turn inside an isolated `rquickjs` sandbox with transactional `store()`/`load()` state and structured failure-recovery receipts.
+- **Multi-Session Isolation & Traceable Reliability**: Tolerant append-only JSONL sessions with SHA-256 image blobs, OS `flock` single-writer leases, `/tree` branching, and end-to-end `traceId` diagnostics with automatic secret scrubbing. In `mizar bridge` v1.0, each session supports isolated `cwd`/`env`, kernel-level `secretEnv` redaction (`[secret:<KEY>]`), delta tool policies, mid-turn `turn.steer`, reverse `tool.invoke` / `yieldTurn`, and idle `session.unload`.
+- **Terminal-Native Workbench & Built-In Profiler**: Fullscreen and scrollback-preserving Inline viewports (`F3` / `--inline`) with paired OSC 8 clickable hyperlinks, `!` / `!!` local Bash (context-injected or zero-token), `@file#L1-40` mentions, OpenAI Completions / Responses / Anthropic Messages adapters, and an interactive `/trace` 3-lane profiler (`Ctrl+T`).
 
 ### Documentation & Development
 
@@ -64,7 +67,7 @@ cargo install --path crates/mizar-tui
   pnpm --dir site install --frozen-lockfile
   pnpm --dir site dev
   ```
-- **Architecture & Crates**: [`docs/plugins.md`](docs/plugins.md) (34 workspace crates built on `cordis`)
+- **Architecture & Theory**: [`docs/plugins.md`](docs/plugins.md) (34 workspace crates) · [`docs/cordis-paradigm.md`](docs/cordis-paradigm.md) (Cordis formal invariants)
 - **TypeScript SDK**: [`sdk/ts/`](sdk/ts/) (`@mizar/sdk`, zero runtime dependencies, bundled as `mizar-sdk-<tag>.tgz` on GitHub Releases)
 - **Contributing**: [`CONTRIBUTING.md`](CONTRIBUTING.md) · **Repository Rules**: [`AGENTS.md`](AGENTS.md)
 

@@ -8,7 +8,7 @@ order: 1
 Mizar is a Rust terminal AI coding agent built on the **34-crate Cordis microkernel** (`29` runtime/plugin + `5` pure core crates, `mizar` binary). It pairs a streaming inference loop (`stream → tools → append-only JSONL session persistence`) with strict KV-cache prefix stability, offering an interactive dual-viewport TUI workbench, a deterministic headless `exec` runner, and a long-lived stdio JSON-RPC 2.0 `mizar bridge` mode.
 
 <Callout type="info" title="Architecture Alignment">
-  This handbook matches the **34-crate Cordis architecture (v0.2.9)**: `MinimalCoding` 4-tool default (`read`/`bash`/`edit`/`write`), on-demand QuickJS `codemode`, `<available_skills>` `<location>` skill pointers, a lean static English system prompt, startup-static `AGENTS.md` loading, hot-cache-aware tail pruning & `Compaction B-5` guards, tolerant single-session JSONL + SHA-256 blobs, `--trace-out` structured trajectory export, and the `mizar bridge` (JSON-RPC 2.0 v1.0) host bridge.
+  This handbook matches the **34-crate Cordis architecture (v0.2.9)**: aligned with Cordis formal invariants (<code>arXiv:2608.25512</code>), <code>MinimalCoding</code> 4-tool default (<code>read</code>/<code>bash</code>/<code>edit</code>/<code>write</code>), on-demand QuickJS <code>codemode</code> (with transactional <code>store()</code> &amp; failure-recovery receipts), <code>&lt;available_skills&gt;</code> <code>&lt;location&gt;</code> pointers, hot-cache-aware tail pruning &amp; <code>Compaction B-5</code> guards, tolerant single-session JSONL + SHA-256 blobs + OS <code>flock</code> write leases, Fullscreen/Inline paired OSC 8 hyperlinks, end-to-end <code>traceId</code> diagnostics, and multi-session <code>mizar bridge</code> (JSON-RPC 2.0 v1.0 / 27 RPCs) with kernel secret redaction and mid-turn <code>turn.steer</code>.
 </Callout>
 
 ## Installation
@@ -82,15 +82,16 @@ mizar exec "Explain workspace layout in Cargo.toml"`,
   ]}
 />
 
-## Execution Modes
+## Three Execution Modes
 
-| Entrypoint | Use Case | Interaction | Persistence |
+| Entrypoint | Use Case | Interaction & Protocol | Persistence |
 | :--- | :--- | :--- | :--- |
-| `mizar [OPTIONS]` | Daily coding, multi-turn refactors, reviews | Fullscreen / Inline viewports, `!` / `!!` local Bash, `--approve` prompts | Lazily persists per-`cwd` JSONL logs under `~/.mizar/sessions/` (`--no-persist` disables) |
+| `mizar [OPTIONS]` | Daily coding, multi-turn refactors, reviews | Fullscreen / Inline viewports, OSC 8 clickable links, `!` / `!!` local Bash, `--approve` prompts | Lazily persists per-`cwd` JSONL logs under `~/.mizar/sessions/` (OS `flock` single-writer lease; `--no-persist` disables) |
 | `mizar exec [OPTIONS] [<prompt>]` | CI pipelines, eval harnesses, batch scripts | Headless single-turn run; outputs text or live-flushed NDJSON (`--json`) to `stdout` | Supports `--isolated`, `--timeout`, `--context-window`, `--trace-out`, and explicit exit codes |
+| `mizar bridge [OPTIONS]` | Desktop apps, editors & multi-session hosts (`@mizar/sdk`) | Strictly `\n`-delimited NDJSON JSON-RPC 2.0 (v1.0): 27 RPCs, 14 events, reverse `tool.invoke` / `yieldTurn`, and `turn.steer` | Supports `--tools-mode`, per-session `cwd`/`env` isolation, kernel `secretEnv` redaction, delta tool policies, and idle `session.unload` |
 
-<Callout type="tip" title="Strict Route Errors When Unconfigured">
-  If no credentials exist in environment variables or <code>~/.mizar/models.json</code> and you do not pass <code>--provider mock</code>, Mizar fails immediately with <code>NoRouteConfigured</code> instead of issuing unauthenticated network requests.
+<Callout type="tip" title="Behavior When No Route Is Configured">
+  Interactive <code>mizar</code> falls back to the built-in offline mock route when no credentials or <code>~/.mizar/models.json</code> exist; headless <code>mizar exec</code> fails strictly with <code>NoRouteConfigured</code> instead of issuing unauthenticated network requests.
 </Callout>
 
 ## Next Steps

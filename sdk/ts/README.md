@@ -25,6 +25,7 @@ await ensureMizarBinary();
 
 const client = new MizarClient({
   workspace: process.cwd(),
+  toolsMode: "coding", // "none" | "legacy" | "coding"
   onUnexpectedExit: ({ code, signal }) => {
     console.error(`mizar bridge exited unexpectedly: code=${code} signal=${signal}`);
   },
@@ -40,6 +41,12 @@ await client.runTurnAndWait({ sessionId, input: "Summarize README.md" });
 off();
 await client.stop();
 ```
+
+## Host Capabilities (`v0.2.9`)
+
+- **27 Forward RPCs & 14 Push Events**: Covers runtime lifecycle, model routing (`reloadRouter`, `llmComplete`), dynamic prompt sections (`setPromptSection` / `removePromptSection`), dynamic host tools (`registerTool` / `unregisterTool` / reverse `setToolInvokeHandler` with `yieldTurn`), and MCP management (`reloadMcp` / `mcpStatus`).
+- **Multi-Session Isolation & Kernel Redaction**: Call `configureSession` per session to isolate `cwd`, `restrictToWorkspace`, `extraDirs`, `env`, and `secretEnv` (scrubbed by `ToolRuntime` into `[secret:<KEY>]` across outputs, stream previews, and diagnostics, never written to disk).
+- **Delta Policies, Mid-Turn Steer & Lifecycle**: Toggle tools incrementally with `setSessionToolPolicy`, inject mid-turn instructions via `steerTurn`, append notices via `appendNotice`, paginate or cold-read history with `getSessionHistory` (`beforeSeq` / `ifVersion`), monitor or tune compaction (`getContextPressure` / `setCompactionConfig`), and flush + release OS `flock` leases on idle sessions with `unloadSession`.
 
 ## Binary Discovery Order
 
