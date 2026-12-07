@@ -165,12 +165,7 @@ impl WriterState {
             existing.created_at_ms = existing.created_at_ms.min(header.created_at_ms);
             existing.updated_at_ms = existing.updated_at_ms.max(header.updated_at_ms);
             existing.compacted_up_to_seq =
-                match (existing.compacted_up_to_seq, header.compacted_up_to_seq) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
-                };
+                existing.compacted_up_to_seq.max(header.compacted_up_to_seq);
         } else {
             self.pending.insert(header.id.clone(), header);
         }
@@ -335,22 +330,20 @@ impl WriterState {
             })
             .max();
 
-        if fresh_header.id == from_id || self.pending.contains_key(&fresh_header.id) {
-            return ForkOutcome::CallerErr(PersistenceError::InvalidArgument(format!(
+        let already_exists = || {
+            ForkOutcome::CallerErr(PersistenceError::InvalidArgument(format!(
                 "session \"{}\" already exists",
                 fresh_header.id
-            )));
+            )))
+        };
+        if fresh_header.id == from_id || self.pending.contains_key(&fresh_header.id) {
+            return already_exists();
         }
         match self
             .index
             .find(&self.sessions_dir, self.blobs.blobs_dir(), &fresh_header.id)
         {
-            Ok(Some(_)) => {
-                return ForkOutcome::CallerErr(PersistenceError::InvalidArgument(format!(
-                    "session \"{}\" already exists",
-                    fresh_header.id
-                )));
-            }
+            Ok(Some(_)) => return already_exists(),
             Ok(None) => {}
             Err(err) => return ForkOutcome::StorageErr(err),
         }
@@ -360,10 +353,7 @@ impl WriterState {
             Err(err) => return ForkOutcome::CallerErr(err),
         };
         if child_path.exists() {
-            return ForkOutcome::CallerErr(PersistenceError::InvalidArgument(format!(
-                "session \"{}\" already exists",
-                fresh_header.id
-            )));
+            return already_exists();
         }
         if let Err(err) = self.ensure_lease(&fresh_header.id) {
             return match err {
@@ -494,6 +484,30 @@ fn stops_batch_collection(cmd: &WriteCmd) -> bool {
     )
 }
 
+fn record_sticky_error(
+    sticky_error: &mut Option<String>,
+    last_error: &Mutex<Option<String>>,
+    err: &PersistenceError,
+) {
+    let msg = err.to_string();
+    *sticky_error = Some(msg.clone());
+    *last_error.lock().unwrap() = Some(msg);
+}
+
+fn resolve_busy(
+    write_res: PersistenceResult<()>,
+    busy_errors: &mut HashSet<String>,
+    session_id: Option<String>,
+) -> PersistenceResult<()> {
+    write_res?;
+    if let Some(sid) = session_id
+        && busy_errors.remove(&sid)
+    {
+        return Err(PersistenceError::SessionBusy(sid));
+    }
+    Ok(())
+}
+
 pub fn run_writer_loop(
     sessions_dir: PathBuf,
     blobs: BlobStore,
@@ -575,9 +589,7 @@ pub(crate) fn run_indexed_writer(
                         busy_errors.insert(sid.clone());
                         continue;
                     }
-                    let msg = err.to_string();
-                    sticky_error = Some(msg.clone());
-                    *last_error.lock().unwrap() = Some(msg);
+                    record_sticky_error(&mut sticky_error, &last_error, &err);
                     batch_res = Err(err);
                     break;
                 }
@@ -593,22 +605,17 @@ pub(crate) fn run_indexed_writer(
                     new_header,
                     reply,
                 } => {
-                    let res = match write_res {
-                        Ok(()) if busy_errors.remove(&from_id) => {
-                            Err(PersistenceError::SessionBusy(from_id))
-                        }
-                        Ok(()) => match state.exec_fork(&from_id, up_to_seq, &new_header) {
-                            ForkOutcome::Ok(loaded) => Ok(*loaded),
-                            ForkOutcome::CallerErr(err) => Err(err),
-                            ForkOutcome::StorageErr(err) => {
-                                let msg = err.to_string();
-                                sticky_error = Some(msg.clone());
-                                *last_error.lock().unwrap() = Some(msg);
-                                Err(err)
-                            }
-                        },
-                        Err(err) => Err(err),
-                    };
+                    let res = resolve_busy(write_res, &mut busy_errors, Some(from_id.clone()))
+                        .and_then(
+                            |()| match state.exec_fork(&from_id, up_to_seq, &new_header) {
+                                ForkOutcome::Ok(loaded) => Ok(*loaded),
+                                ForkOutcome::CallerErr(err) => Err(err),
+                                ForkOutcome::StorageErr(err) => {
+                                    record_sticky_error(&mut sticky_error, &last_error, &err);
+                                    Err(err)
+                                }
+                            },
+                        );
                     let _ = reply.send(res);
                 }
                 WriteCmd::Shutdown(reply) => {
@@ -616,31 +623,12 @@ pub(crate) fn run_indexed_writer(
                     break;
                 }
                 WriteCmd::Flush { session_id, reply } => {
-                    let res = match write_res {
-                        Ok(()) => match session_id {
-                            Some(sid) if busy_errors.remove(&sid) => {
-                                Err(PersistenceError::SessionBusy(sid))
-                            }
-                            _ => Ok(()),
-                        },
-                        Err(err) => Err(err),
-                    };
-                    reply.send(res);
+                    reply.send(resolve_busy(write_res, &mut busy_errors, session_id));
                 }
                 WriteCmd::ReleaseLock { session_id, reply } => {
                     state.leases.remove(&session_id);
                     state.materialized.remove(&session_id);
-                    let res = match write_res {
-                        Ok(()) => {
-                            if busy_errors.remove(&session_id) {
-                                Err(PersistenceError::SessionBusy(session_id))
-                            } else {
-                                Ok(())
-                            }
-                        }
-                        Err(err) => Err(err),
-                    };
-                    let _ = reply.send(res);
+                    let _ = reply.send(resolve_busy(write_res, &mut busy_errors, Some(session_id)));
                 }
                 _ => unreachable!("write commands are handled in groups"),
             }

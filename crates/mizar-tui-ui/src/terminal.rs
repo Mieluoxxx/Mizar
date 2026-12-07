@@ -14,6 +14,7 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 
+use crate::selection::encode_base64;
 use crate::theme::{Rgb8, TerminalColors};
 
 pub const BEGIN_SYNCHRONIZED_OUTPUT: &str = "\x1b[?2026h";
@@ -79,12 +80,18 @@ pub fn format_osc_7501(
             .collect();
         let trimmed = cleaned.trim();
         if !trimmed.is_empty() {
-            let truncated = truncate_utf8_bytes(trimmed, 1024);
-            let b64 = encode_base64_str(truncated.as_bytes());
+            let truncated = &trimmed[..trimmed.floor_char_boundary(1024)];
+            let b64 = encode_base64(truncated.as_bytes());
             parts.push(format!("msg={b64}"));
         }
     }
     format!("\x1b]7501;{}\x1b\\", parts.join(":"))
+}
+
+fn write_stdout_flush(bytes: &[u8]) {
+    let mut out = io::stdout();
+    let _ = out.write_all(bytes);
+    let _ = out.flush();
 }
 
 pub fn emit_program_status(state: ProgramStatusState, kind: Option<&str>, message: Option<&str>) {
@@ -94,10 +101,7 @@ pub fn emit_program_status(state: ProgramStatusState, kind: Option<&str>, messag
     ) {
         return;
     }
-    let seq = format_osc_7501(state, kind, message);
-    let mut out = io::stdout();
-    let _ = out.write_all(seq.as_bytes());
-    let _ = out.flush();
+    write_stdout_flush(format_osc_7501(state, kind, message).as_bytes());
 }
 
 /// 生成 OSC 9;4 终端标签页进度指示（`active=true` 为不确定脉冲，`false` 为清除）。
@@ -107,29 +111,20 @@ pub fn emit_terminal_progress(active: bool) {
     } else {
         "\x1b]9;4;0\x07"
     };
-    let mut out = io::stdout();
-    let _ = out.write_all(seq.as_bytes());
-    let _ = out.flush();
+    write_stdout_flush(seq.as_bytes());
 }
 
 /// 包裹同步输出序列（CSI ? 2026 h / l）以消除流式高刷或 resize 闪烁。
 pub fn write_begin_sync() {
-    let mut out = io::stdout();
-    let _ = out.write_all(BEGIN_SYNCHRONIZED_OUTPUT.as_bytes());
+    let _ = io::stdout().write_all(BEGIN_SYNCHRONIZED_OUTPUT.as_bytes());
 }
 
 pub fn write_end_sync() {
-    let mut out = io::stdout();
-    let _ = out.write_all(END_SYNCHRONIZED_OUTPUT.as_bytes());
-    let _ = out.flush();
+    write_stdout_flush(END_SYNCHRONIZED_OUTPUT.as_bytes());
 }
 
-/// 恢复终端到正常状态，保证异常退出或 panic 后终端仍可使用。
-pub fn restore_terminal() {
-    emit_terminal_progress(false);
-    emit_program_status(ProgramStatusState::Clear, None, None);
+fn leave_terminal_modes(out: &mut io::Stdout) {
     let _ = disable_raw_mode();
-    let mut out = io::stdout();
     let _ = execute!(
         out,
         PopKeyboardEnhancementFlags,
@@ -139,6 +134,14 @@ pub fn restore_terminal() {
         LeaveAlternateScreen,
         crossterm::cursor::Show
     );
+}
+
+/// 恢复终端到正常状态，保证异常退出或 panic 后终端仍可使用。
+pub fn restore_terminal() {
+    emit_terminal_progress(false);
+    emit_program_status(ProgramStatusState::Clear, None, None);
+    let mut out = io::stdout();
+    leave_terminal_modes(&mut out);
     let _ = out.write_all(DISABLE_COLOR_SCHEME_NOTIFY.as_bytes());
     let _ = out.flush();
 }
@@ -357,17 +360,8 @@ pub fn set_mouse_capture_enabled(enabled: bool) -> io::Result<()> {
 }
 
 pub fn suspend_for_external_editor() -> io::Result<()> {
-    let _ = disable_raw_mode();
     let mut out = io::stdout();
-    let _ = execute!(
-        out,
-        PopKeyboardEnhancementFlags,
-        DisableFocusChange,
-        DisableMouseCapture,
-        DisableBracketedPaste,
-        LeaveAlternateScreen,
-        crossterm::cursor::Show
-    );
+    leave_terminal_modes(&mut out);
     out.flush()
 }
 
@@ -380,39 +374,4 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         restore_terminal();
     }
-}
-
-fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
-fn encode_base64_str(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((triple >> 6) & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(triple & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
 }

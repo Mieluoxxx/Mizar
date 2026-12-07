@@ -9,14 +9,14 @@ use mizar_agent_spine::{
     AgentSpineConfig, AgentSpinePlugin, AgentToolsMode, CliLlmOverride, EnvLlmOverride,
     load_mizar_config, load_mizar_config_isolated,
 };
-use mizar_codemode::{CodemodeConfig, CodemodePlugin};
+use mizar_codemode::CodemodePlugin;
 use mizar_llm::LlmRuntime;
 use mizar_llm_router::{LlmRouter, ProviderRouteConfig, RouterConfig};
 use mizar_llm_types::{env_secret_values, sanitize_diagnostic_text};
 use mizar_mcp::{McpManager, McpPluginConfig};
 use mizar_session::{SERVICE_SESSION_PERSISTENCE, SessionPersistenceHandle};
-use mizar_skills::{SkillRegistry, SkillRegistryConfig, SkillsConfig, SkillsPlugin};
-use mizar_tool_search::{ToolSearchConfig, ToolSearchPlugin};
+use mizar_skills::{SkillRegistry, SkillsConfig, SkillsPlugin};
+use mizar_tool_search::ToolSearchPlugin;
 use mizar_tools_coding::{CodingToolsConfig, CodingToolsPlugin, CodingToolsPreset};
 use tokio::sync::Notify;
 
@@ -71,10 +71,25 @@ pub struct StartedRuntime {
     pub active_model: Option<String>,
 }
 
-fn mock_router_config() -> RouterConfig {
+fn mock_route() -> (RouterConfig, String, Option<String>, bool) {
     let mut providers = BTreeMap::new();
     providers.insert("mock".to_string(), ProviderRouteConfig::mock());
-    RouterConfig { providers }
+    (
+        RouterConfig { providers },
+        "mock".to_string(),
+        Some("mock-v1".to_string()),
+        true,
+    )
+}
+
+fn mount_plugin<P: cordis::Plugin>(
+    ctx: &Context,
+    name: &str,
+    plugin: P,
+    cfg: P::Config,
+) -> Result<Fiber, String> {
+    ctx.try_plugin(plugin, cfg)
+        .map_err(|e| format!("failed to mount {name}: {e}"))
 }
 
 pub async fn start_runtime(
@@ -96,27 +111,14 @@ pub async fn start_runtime(
         .unwrap_or_else(|_| cfg.workspace.clone());
 
     let (router_cfg, active_provider, active_model, mock_mode) = if cfg.mock {
-        (
-            mock_router_config(),
-            "mock".to_string(),
-            Some("mock-v1".to_string()),
-            true,
-        )
+        mock_route()
     } else {
         let loaded = if cfg.isolated {
             load_mizar_config_isolated(&workspace)
         } else {
             load_mizar_config(&workspace)
         };
-        let env_override = EnvLlmOverride::from_env(&CliLlmOverride {
-            provider: None,
-            model: None,
-            protocol: None,
-            base_url: None,
-            reasoning_effort: None,
-            context_window: None,
-        })
-        .unwrap_or_else(|_| EnvLlmOverride::from_lookup(|_| None).expect("empty env lookup"));
+        let env_override = EnvLlmOverride::from_env(&CliLlmOverride::default()).unwrap_or_default();
 
         if let Some(resolved) = loaded.resolve_llm_router_with_env(env_override) {
             (
@@ -127,12 +129,7 @@ pub async fn start_runtime(
             )
         } else {
             eprintln!("[W] mizar-bridge: no LLM route configured, falling back to offline mock");
-            (
-                mock_router_config(),
-                "mock".to_string(),
-                Some("mock-v1".to_string()),
-                true,
-            )
+            mock_route()
         }
     };
 
@@ -151,34 +148,34 @@ pub async fn start_runtime(
         ..AgentLoopConfig::default()
     };
 
-    app.try_plugin(AgentSpinePlugin, spine_cfg)
-        .map_err(|e| format!("failed to mount AgentSpinePlugin: {e}"))?;
+    mount_plugin(&app, "AgentSpinePlugin", AgentSpinePlugin, spine_cfg)?;
 
     if cfg.tools_mode == BridgeToolsMode::Coding {
         // 桥接进程自身已独立挂载 ToolSearch / Codemode / Skills / bridge-scope MCP，
         // 这里仅补挂内置编码工具插件，避免与热重载 MCP 或服务名冲突。
         let mut coding_cfg = CodingToolsConfig::new(&workspace);
         coding_cfg.preset = CodingToolsPreset::All;
-        app.try_plugin(CodingToolsPlugin, coding_cfg)
-            .map_err(|e| format!("failed to mount CodingToolsPlugin: {e}"))?;
+        mount_plugin(&app, "CodingToolsPlugin", CodingToolsPlugin, coding_cfg)?;
     }
 
-    app.try_plugin(LlmRouter::plugin(), router_cfg)
-        .map_err(|e| format!("failed to mount LlmRouter: {e}"))?;
-
-    app.try_plugin(ToolSearchPlugin, ToolSearchConfig::default())
-        .map_err(|e| format!("failed to mount ToolSearchPlugin: {e}"))?;
-
-    app.try_plugin(CodemodePlugin, CodemodeConfig::default())
-        .map_err(|e| format!("failed to mount CodemodePlugin: {e}"))?;
-
-    app.try_plugin(SkillRegistry::plugin(), SkillRegistryConfig::default())
-        .map_err(|e| format!("failed to mount SkillRegistry: {e}"))?;
+    mount_plugin(&app, "LlmRouter", LlmRouter::plugin(), router_cfg)?;
+    mount_plugin(
+        &app,
+        "ToolSearchPlugin",
+        ToolSearchPlugin,
+        Default::default(),
+    )?;
+    mount_plugin(&app, "CodemodePlugin", CodemodePlugin, Default::default())?;
+    mount_plugin(
+        &app,
+        "SkillRegistry",
+        SkillRegistry::plugin(),
+        Default::default(),
+    )?;
 
     let mut skills_cfg = SkillsConfig::new(&workspace);
     skills_cfg.include_user_roots = !cfg.isolated;
-    app.try_plugin(SkillsPlugin, skills_cfg)
-        .map_err(|e| format!("failed to mount SkillsPlugin: {e}"))?;
+    mount_plugin(&app, "SkillsPlugin", SkillsPlugin, skills_cfg)?;
 
     let bridge_scope = app
         .try_scope("bridge-connection")
@@ -194,9 +191,7 @@ pub async fn start_runtime(
         auto_enable_codemode: true,
         background_connect: true,
     };
-    let mcp_fiber = scope_ctx
-        .try_plugin(McpManager::plugin(), mcp_cfg)
-        .map_err(|e| format!("failed to mount McpManager: {e}"))?;
+    let mcp_fiber = mount_plugin(&scope_ctx, "McpManager", McpManager::plugin(), mcp_cfg)?;
 
     let state = BridgeState::new(
         app.clone(),
@@ -212,14 +207,14 @@ pub async fn start_runtime(
         shutdown,
     );
 
-    scope_ctx
-        .try_plugin(
-            BridgePlugin {
-                state: Arc::clone(&state),
-            },
-            (),
-        )
-        .map_err(|e| format!("failed to mount BridgePlugin: {e}"))?;
+    mount_plugin(
+        &scope_ctx,
+        "BridgePlugin",
+        BridgePlugin {
+            state: Arc::clone(&state),
+        },
+        (),
+    )?;
 
     tokio::time::timeout(
         Duration::from_secs(5),

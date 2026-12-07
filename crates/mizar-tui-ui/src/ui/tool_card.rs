@@ -8,7 +8,7 @@ use crate::app::{
     extract_inline_meta, format_diff_stat, format_expanded_tool_args, is_path_arg_tool,
     is_read_only_compact_tool, truncate_display,
 };
-use crate::editor::{char_width, display_width};
+use crate::editor::{display_width, truncate_left_display};
 use crate::markdown::{RenderedLine, render_diff_preview, wrap_styled_spans_rich};
 use crate::theme::Theme;
 
@@ -30,35 +30,6 @@ fn tool_status_glyph(status: ToolState, theme: &Theme) -> (&'static str, Color) 
         ToolState::Done => ("●", theme.success),
         ToolState::Error | ToolState::Blocked => ("●", theme.error),
     }
-}
-
-fn truncate_tail_display(s: &str, max_cols: usize) -> String {
-    if display_width(s) <= max_cols {
-        return s.to_string();
-    }
-    if max_cols == 0 {
-        return String::new();
-    }
-    if max_cols == 1 {
-        return "…".to_string();
-    }
-    let budget = max_cols - 1;
-    let mut rev_chars = Vec::new();
-    let mut used = 0usize;
-    for ch in s.chars().rev() {
-        let w = char_width(ch);
-        if used + w > budget {
-            break;
-        }
-        used += w;
-        rev_chars.push(ch);
-    }
-    let mut out = String::with_capacity(max_cols);
-    out.push('…');
-    for ch in rev_chars.into_iter().rev() {
-        out.push(ch);
-    }
-    out
 }
 
 /// 对文件路径优先保留根目录/家目录前缀与尾部文件名（如 `~/…/crates/mizar-tui-ui/src/ui.rs`）。
@@ -92,7 +63,7 @@ fn truncate_path_middle(path: &str, max_cols: usize) -> String {
         if display_width(last) > tail_budget {
             let prefix_w = display_width(prefix);
             let avail = max_cols.saturating_sub(prefix_w);
-            return format!("{prefix}{}", truncate_tail_display(last, avail));
+            return format!("{prefix}{}", truncate_left_display(last, avail));
         }
 
         let mut kept: Vec<&str> = vec![last];
@@ -164,44 +135,32 @@ fn resolve_inline_meta(
         if trimmed.is_empty() {
             return None;
         }
+        let plural = |n: usize, singular: &str, plural: &str| -> String {
+            if n == 1 {
+                format!("1 {singular}")
+            } else {
+                format!("{n} {plural}")
+            }
+        };
         return match name {
             "get_time" if !trimmed.contains('\n') => Some(trimmed.to_string()),
-            "find" => {
-                if trimmed.starts_with("No files found") {
-                    Some("0 files".to_string())
-                } else {
-                    let n = full_text.lines().filter(|l| !l.trim().is_empty()).count();
-                    Some(if n == 1 {
-                        "1 file".to_string()
-                    } else {
-                        format!("{n} files")
-                    })
-                }
-            }
-            "list_dir" | "ls" => {
-                if trimmed == "（空目录）" {
-                    Some("empty".to_string())
-                } else {
-                    let n = full_text.lines().filter(|l| !l.trim().is_empty()).count();
-                    Some(if n == 1 {
-                        "1 item".to_string()
-                    } else {
-                        format!("{n} items")
-                    })
-                }
-            }
-            _ => {
-                if trimmed == "(empty file)" {
-                    Some("empty".to_string())
-                } else {
-                    let n = full_text.lines().count();
-                    Some(if n == 1 {
-                        "1 line".to_string()
-                    } else {
-                        format!("{n} lines")
-                    })
-                }
-            }
+            "find" => Some(if trimmed.starts_with("No files found") {
+                "0 files".to_string()
+            } else {
+                let n = full_text.lines().filter(|l| !l.trim().is_empty()).count();
+                plural(n, "file", "files")
+            }),
+            "list_dir" | "ls" => Some(if trimmed == "（空目录）" {
+                "empty".to_string()
+            } else {
+                let n = full_text.lines().filter(|l| !l.trim().is_empty()).count();
+                plural(n, "item", "items")
+            }),
+            _ => Some(if trimmed == "(empty file)" {
+                "empty".to_string()
+            } else {
+                plural(full_text.lines().count(), "line", "lines")
+            }),
         };
     }
 
@@ -502,22 +461,14 @@ pub(super) fn build_tool_lines(
                     push_wrapped_detail_line(&mut detail_lines, raw.to_string(), style, body_w);
                 }
             }
-            ToolExpandKind::ReadOnly => {
-                let limit = if is_err { 16 } else { 6 };
-                for raw in body.lines().take(limit) {
-                    push_wrapped_detail_line(&mut detail_lines, raw.to_string(), style, body_w);
-                }
-                if total > limit {
-                    push_wrapped_detail_line(
-                        &mut detail_lines,
-                        format!("⋯ 其余 {} 行已折叠", total - limit),
-                        Style::default().fg(theme.text_dim),
-                        body_w,
-                    );
-                }
-            }
-            ToolExpandKind::FileChange | ToolExpandKind::Other => {
-                let limit = if is_err { 16 } else { 10 };
+            ToolExpandKind::ReadOnly | ToolExpandKind::FileChange | ToolExpandKind::Other => {
+                let limit = if is_err {
+                    16
+                } else if kind == ToolExpandKind::ReadOnly {
+                    6
+                } else {
+                    10
+                };
                 for raw in body.lines().take(limit) {
                     push_wrapped_detail_line(&mut detail_lines, raw.to_string(), style, body_w);
                 }

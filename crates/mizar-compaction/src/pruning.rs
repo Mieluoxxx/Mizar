@@ -12,11 +12,10 @@
 //! 3. **Append-only 持久化**：只追加 `SessionEvent::ToolResultPrune`，绝不原地改写历史条目，保证 `--resume` 与 `fork` 前缀字节一致。
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use mizar_llm::ContentBlock;
+use mizar_llm::{ContentBlock, normalize_lexical, now_millis};
 use mizar_session::{PrunedToolResult, Session, SessionEntry, SessionEvent, SessionTraceEvent};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -24,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 use crate::budget::{
     estimate_entry_tokens_with_pruned, estimate_text_tokens, estimate_tool_output_tokens,
 };
+use crate::guards::extract_raw_path;
 
 pub const SUPERSEDED_NOTICE: &str = "[Superseded by a newer read of this file]";
 pub const USELESS_NOTICE: &str = "[Uneventful result elided]";
@@ -98,13 +98,6 @@ struct Candidate {
     tokens_saved: u64,
 }
 
-fn now_millis() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-}
-
 fn idle_flush_due(entries: &[SessionEntry], opts: &TailPruneOptions) -> bool {
     // 新一轮用户输入和插件通知尚未发给模型，不能据此把已闲置的缓存重新算热。
     let last = entries
@@ -138,29 +131,6 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                    out.pop();
-                } else if !matches!(
-                    out.components().next_back(),
-                    Some(Component::RootDir | Component::Prefix(_))
-                ) {
-                    out.push(Component::ParentDir);
-                }
-            }
-            Component::Normal(s) => out.push(s),
-        }
-    }
-    out
-}
-
 fn normalize_read_key_path(workspace: Option<&str>, raw_path: &str) -> String {
     let trimmed = raw_path.trim();
     let without_at = trimmed.strip_prefix('@').unwrap_or(trimmed);
@@ -184,14 +154,6 @@ fn normalize_read_key_path(workspace: Option<&str>, raw_path: &str) -> String {
     normalize_lexical(&canon).to_string_lossy().into_owned()
 }
 
-fn extract_read_raw_path(args: &Value) -> Option<&str> {
-    args.get("path")
-        .or_else(|| args.get("file_path"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
 fn is_skill_path(raw_path: &str) -> bool {
     let trimmed = raw_path.trim();
     if trimmed
@@ -209,7 +171,7 @@ fn is_skill_path(raw_path: &str) -> bool {
 fn is_protected_tool_result(tool_name: &str, args: Option<&Value>) -> bool {
     if tool_name == "read"
         && let Some(args) = args
-        && let Some(raw_path) = extract_read_raw_path(args)
+        && let Some(raw_path) = extract_raw_path(args)
     {
         return is_skill_path(raw_path);
     }
@@ -221,7 +183,7 @@ fn parse_read_key(
     args: &Value,
     paths: &mut HashMap<String, String>,
 ) -> Option<ReadKey> {
-    let raw_path = extract_read_raw_path(args)?;
+    let raw_path = extract_raw_path(args)?;
     if raw_path.contains("://") {
         return None;
     }

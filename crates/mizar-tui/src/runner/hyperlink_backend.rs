@@ -52,25 +52,26 @@ pub(super) struct LinkEmitHandle {
 }
 
 impl LinkEmitHandle {
-    pub(super) fn begin_screen_frame(&self, link_map: Arc<ScreenLinkMap>, track_drawn: bool) {
+    fn reset_mode(&self, mode: LinkEmitMode, track_drawn: bool) {
         let mut guard = self.inner.lock().unwrap();
         guard.drawn_cells.clear();
         guard.track_drawn = track_drawn;
-        guard.mode = LinkEmitMode::Screen(link_map);
+        guard.mode = mode;
+    }
+
+    pub(super) fn begin_screen_frame(&self, link_map: Arc<ScreenLinkMap>, track_drawn: bool) {
+        self.reset_mode(LinkEmitMode::Screen(link_map), track_drawn);
     }
 
     pub(super) fn set_inline_rows(&self, rows: VecDeque<(u32, Vec<LineLink>)>) {
-        let mut guard = self.inner.lock().unwrap();
-        guard.drawn_cells.clear();
-        guard.track_drawn = false;
-        guard.mode = LinkEmitMode::InlineRows(rows);
+        self.reset_mode(LinkEmitMode::InlineRows(rows), false);
     }
 
     pub(super) fn restore_screen_mode(&self) {
-        let mut guard = self.inner.lock().unwrap();
-        guard.drawn_cells.clear();
-        guard.track_drawn = false;
-        guard.mode = LinkEmitMode::Screen(Arc::new(ScreenLinkMap::default()));
+        self.reset_mode(
+            LinkEmitMode::Screen(Arc::new(ScreenLinkMap::default())),
+            false,
+        );
     }
 }
 
@@ -363,33 +364,22 @@ fn queue_modifier_diff<W: Write>(writer: &mut W, from: Modifier, to: Modifier) -
         queue!(writer, SetAttribute(CrosstermAttribute::NoHidden))?;
     }
 
+    const ADDED_ATTRS: &[(Modifier, CrosstermAttribute)] = &[
+        (Modifier::REVERSED, CrosstermAttribute::Reverse),
+        (Modifier::BOLD, CrosstermAttribute::Bold),
+        (Modifier::ITALIC, CrosstermAttribute::Italic),
+        (Modifier::UNDERLINED, CrosstermAttribute::Underlined),
+        (Modifier::DIM, CrosstermAttribute::Dim),
+        (Modifier::CROSSED_OUT, CrosstermAttribute::CrossedOut),
+        (Modifier::SLOW_BLINK, CrosstermAttribute::SlowBlink),
+        (Modifier::RAPID_BLINK, CrosstermAttribute::RapidBlink),
+        (Modifier::HIDDEN, CrosstermAttribute::Hidden),
+    ];
     let added = to - from;
-    if added.contains(Modifier::REVERSED) {
-        queue!(writer, SetAttribute(CrosstermAttribute::Reverse))?;
-    }
-    if added.contains(Modifier::BOLD) {
-        queue!(writer, SetAttribute(CrosstermAttribute::Bold))?;
-    }
-    if added.contains(Modifier::ITALIC) {
-        queue!(writer, SetAttribute(CrosstermAttribute::Italic))?;
-    }
-    if added.contains(Modifier::UNDERLINED) {
-        queue!(writer, SetAttribute(CrosstermAttribute::Underlined))?;
-    }
-    if added.contains(Modifier::DIM) {
-        queue!(writer, SetAttribute(CrosstermAttribute::Dim))?;
-    }
-    if added.contains(Modifier::CROSSED_OUT) {
-        queue!(writer, SetAttribute(CrosstermAttribute::CrossedOut))?;
-    }
-    if added.contains(Modifier::SLOW_BLINK) {
-        queue!(writer, SetAttribute(CrosstermAttribute::SlowBlink))?;
-    }
-    if added.contains(Modifier::RAPID_BLINK) {
-        queue!(writer, SetAttribute(CrosstermAttribute::RapidBlink))?;
-    }
-    if added.contains(Modifier::HIDDEN) {
-        queue!(writer, SetAttribute(CrosstermAttribute::Hidden))?;
+    for &(flag, attr) in ADDED_ATTRS {
+        if added.contains(flag) {
+            queue!(writer, SetAttribute(attr))?;
+        }
     }
     Ok(())
 }

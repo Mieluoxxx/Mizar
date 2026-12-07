@@ -9,7 +9,6 @@ use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use cordis::{BoxFuture, Context, CordisError, Service};
 use mizar_agent_loop::{
@@ -18,6 +17,7 @@ use mizar_agent_loop::{
     EVENT_AGENT_STEP_END, EVENT_AGENT_STEP_FIRST_TOKEN, EVENT_AGENT_STEP_START,
     EVENT_AGENT_TOOL_CALL, EVENT_AGENT_TURN_END, EVENT_AGENT_TURN_START,
 };
+use mizar_llm::now_millis;
 use mizar_session::{
     EVENT_SESSION_CREATED, EVENT_SESSION_EVENT, Session, SessionCreatedPayload, SessionEntry,
     SessionEvent, SessionEventPayload, SessionListQuery, SessionPersistenceContextExt,
@@ -29,7 +29,7 @@ use serde_json::json;
 use mizar_trajectory_core::{
     DetectorConfig, IncrementalDetector, IncrementalFolder, SessionStats, Severity, TimelineMode,
     TraceEvent, TraceEventKind, TrajectoryFinding, TrajectoryReport, TrajectorySummary,
-    derive_timeline, detect_anomalies, fold_trajectory, preview_chars,
+    derive_timeline, fold_trajectory, preview_chars,
 };
 
 use crate::export::{TraceExportMeta, TrajectoryExport, build_trajectory_export};
@@ -55,13 +55,6 @@ pub struct TrajectoryConfig {
     pub detector: DetectorConfig,
     /// 可选：将每条轨迹事件实时追加写入 `{export_dir}/{session_id}.jsonl`。
     pub export_dir: Option<PathBuf>,
-}
-
-fn now_millis() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
 }
 
 fn map_from_session_severity(s: TraceSeverity) -> Severity {
@@ -131,16 +124,8 @@ fn project_entry(session_id: &str, entry: &SessionEntry) -> Option<ProjectedEntr
             text: format!("[上下文压缩（保留自 #{first_kept_seq}）] {summary}"),
         },
         SessionEvent::Assistant { blocks, usage, .. } => {
-            let text: String = blocks
-                .iter()
-                .filter_map(|b| b.as_text())
-                .collect::<Vec<_>>()
-                .join("");
-            let reasoning: String = blocks
-                .iter()
-                .filter_map(|b| b.as_reasoning())
-                .collect::<Vec<_>>()
-                .join("");
+            let text: String = blocks.iter().filter_map(|b| b.as_text()).collect();
+            let reasoning: String = blocks.iter().filter_map(|b| b.as_reasoning()).collect();
             let tool_calls = blocks.iter().filter_map(|b| b.to_tool_call()).collect();
             TraceEventKind::AssistantMessage {
                 text,
@@ -577,6 +562,19 @@ impl TrajectoryRuntime {
         event
     }
 
+    fn record_if_standalone(&self, session_id: &str, ts_ms: u128, kind: TraceEventKind) {
+        if !self.session_in_memory(session_id) {
+            self.record_standalone_event(session_id, ts_ms, kind);
+        }
+    }
+
+    fn set_cursor(&self, session_id: &str, turn: u64, step: usize) {
+        let mut buffers = self.buffers.lock().unwrap();
+        let buf = buffers.entry(session_id.to_string()).or_default();
+        buf.current_turn = turn;
+        buf.current_step = step;
+    }
+
     fn evaluate_and_emit_new_findings(&self, session_id: &str) {
         let Some(new_findings) =
             self.with_synced_buffer(session_id, SessionTraceBuffer::drain_new_findings)
@@ -708,39 +706,11 @@ impl TrajectoryRuntime {
     ) -> TrajectoryReport {
         let snapshot = fold_trajectory(session_id, events);
         let timeline = derive_timeline(&snapshot.records, mode);
-        let mut findings = detect_anomalies(events, &snapshot, &self.config.detector);
-
-        // 将在线守卫直接记入轨迹的 Anomaly 事件并入报告（避免与 R01 重复输出同一 seq）
-        let existing_r01_seqs: HashSet<Option<u64>> = findings
-            .iter()
-            .filter(|f| f.rule_id == "R01_REPEAT_TOOL_CALL")
-            .map(|f| f.seq)
-            .collect();
+        let mut detector = IncrementalDetector::new(self.config.detector.clone());
         for ev in events {
-            if let TraceEventKind::Anomaly {
-                rule_id,
-                severity,
-                turn,
-                step,
-                summary,
-                evidence,
-            } = &ev.kind
-            {
-                if rule_id == "GUARD_REPEAT_TOOL" && existing_r01_seqs.contains(&Some(ev.seq)) {
-                    continue;
-                }
-                findings.push(TrajectoryFinding {
-                    rule_id: rule_id.clone(),
-                    severity: *severity,
-                    title: format!("守卫告警 ({rule_id})"),
-                    summary: summary.clone(),
-                    turn: *turn,
-                    step: *step,
-                    seq: Some(ev.seq),
-                    evidence: evidence.clone(),
-                });
-            }
+            detector.push_event(ev, &snapshot.records);
         }
+        let findings = detector.findings_with_guards(&snapshot.records);
 
         TrajectoryReport {
             snapshot,
@@ -778,18 +748,22 @@ impl TrajectoryRuntime {
                 }
                 if let Ok(Some(loaded)) = backend.load_session(&h.id) {
                     let events = trace_events_from_entries(&h.id, &loaded.entries);
-                    let report = self.inspect_events(&h.id, &events, TimelineMode::Sequence);
-                    let has_errors = report
-                        .findings
-                        .iter()
-                        .any(|f| f.severity == Severity::Error);
+                    let mut folder = IncrementalFolder::new(&h.id);
+                    let mut detector = IncrementalDetector::new(self.config.detector.clone());
+                    for ev in &events {
+                        folder.push_event(ev);
+                        detector.push_event(ev, folder.records());
+                    }
+                    let (findings_count, has_errors) =
+                        detector.finding_counts_with_guards(folder.records());
+                    let stats = folder.stats();
                     summaries.push(TrajectorySummary {
                         session_id: h.id,
                         event_count: events.len(),
-                        turns: report.snapshot.stats.turns,
-                        steps: report.snapshot.stats.steps,
-                        tool_calls: report.snapshot.stats.tool_calls,
-                        findings_count: report.findings.len(),
+                        turns: stats.turns,
+                        steps: stats.steps,
+                        tool_calls: stats.tool_calls,
+                        findings_count,
                         has_errors,
                     });
                 }
@@ -841,18 +815,16 @@ impl TrajectoryRuntime {
         meta: TraceExportMeta,
         max_result_chars: usize,
     ) -> TrajectoryExport {
-        if let Some(session) = self.resolve_session(session_id) {
-            let Some(report) = self.inspect(session_id, mode) else {
-                return TrajectoryExport::empty(session_id, meta);
-            };
+        let session = self.resolve_session(session_id);
+        let Some(report) = self.inspect(session_id, mode) else {
+            return TrajectoryExport::empty(session_id, meta);
+        };
+        if let Some(session) = session {
             return session.with_all_entries(|entries| {
                 build_trajectory_export(report, Some(entries), meta, max_result_chars)
             });
         }
-        if let Some(report) = self.inspect(session_id, mode) {
-            return build_trajectory_export(report, None, meta, max_result_chars);
-        }
-        TrajectoryExport::empty(session_id, meta)
+        build_trajectory_export(report, None, meta, max_result_chars)
     }
 
     /// 解析 JSONL 文本为 `Vec<TraceEvent>`，供离线检验使用。
@@ -904,108 +876,86 @@ impl Service for TrajectoryRuntime {
 
             let rt_turn_start = Arc::clone(&rt);
             ctx.on(EVENT_AGENT_TURN_START, move |ev: &AgentTurnStartEvent| {
-                {
-                    let mut buffers = rt_turn_start.buffers.lock().unwrap();
-                    let buf = buffers.entry(ev.session.id.clone()).or_default();
-                    buf.current_turn = ev.turn;
-                    buf.current_step = 0;
-                }
-                if !rt_turn_start.session_in_memory(&ev.session.id) {
-                    rt_turn_start.record_standalone_event(
-                        &ev.session.id,
-                        ev.ts_ms,
-                        TraceEventKind::TurnStart { turn: ev.turn },
-                    );
-                }
+                rt_turn_start.set_cursor(&ev.session.id, ev.turn, 0);
+                rt_turn_start.record_if_standalone(
+                    &ev.session.id,
+                    ev.ts_ms,
+                    TraceEventKind::TurnStart { turn: ev.turn },
+                );
             })?;
 
             let rt_turn_end = Arc::clone(&rt);
             ctx.on(EVENT_AGENT_TURN_END, move |ev: &AgentTurnEndEvent| {
-                if !rt_turn_end.session_in_memory(&ev.session.id) {
-                    rt_turn_end.record_standalone_event(
-                        &ev.session.id,
-                        ev.ts_ms,
-                        TraceEventKind::TurnEnd {
-                            turn: ev.turn,
-                            reason: ev.reason.as_str().to_string(),
-                        },
-                    );
-                }
+                rt_turn_end.record_if_standalone(
+                    &ev.session.id,
+                    ev.ts_ms,
+                    TraceEventKind::TurnEnd {
+                        turn: ev.turn,
+                        reason: ev.reason.as_str().to_string(),
+                    },
+                );
                 rt_turn_end.evaluate_and_emit_new_findings(&ev.session.id);
             })?;
 
             let rt_step_start = Arc::clone(&rt);
             ctx.on(EVENT_AGENT_STEP_START, move |ev: &AgentStepStartEvent| {
-                {
-                    let mut buffers = rt_step_start.buffers.lock().unwrap();
-                    let buf = buffers.entry(ev.session.id.clone()).or_default();
-                    buf.current_turn = ev.turn;
-                    buf.current_step = ev.step;
-                }
-                if !rt_step_start.session_in_memory(&ev.session.id) {
-                    rt_step_start.record_standalone_event(
-                        &ev.session.id,
-                        ev.ts_ms,
-                        TraceEventKind::StepStart {
-                            turn: ev.turn,
-                            step: ev.step,
-                            system_prompt_chars: ev.system_prompt_chars,
-                            tools_count: ev.tools_count,
-                        },
-                    );
-                }
+                rt_step_start.set_cursor(&ev.session.id, ev.turn, ev.step);
+                rt_step_start.record_if_standalone(
+                    &ev.session.id,
+                    ev.ts_ms,
+                    TraceEventKind::StepStart {
+                        turn: ev.turn,
+                        step: ev.step,
+                        system_prompt_chars: ev.system_prompt_chars,
+                        tools_count: ev.tools_count,
+                    },
+                );
             })?;
 
             let rt_ft = Arc::clone(&rt);
             ctx.on(
                 EVENT_AGENT_STEP_FIRST_TOKEN,
                 move |ev: &AgentStepFirstTokenEvent| {
-                    if !rt_ft.session_in_memory(&ev.session.id) {
-                        rt_ft.record_standalone_event(
-                            &ev.session.id,
-                            ev.ts_ms,
-                            TraceEventKind::FirstToken {
-                                turn: ev.turn,
-                                step: ev.step,
-                            },
-                        );
-                    }
+                    rt_ft.record_if_standalone(
+                        &ev.session.id,
+                        ev.ts_ms,
+                        TraceEventKind::FirstToken {
+                            turn: ev.turn,
+                            step: ev.step,
+                        },
+                    );
                 },
             )?;
 
             let rt_retry = Arc::clone(&rt);
             ctx.on(EVENT_AGENT_RETRY, move |ev: &AgentRetryEvent| {
-                if !rt_retry.session_in_memory(&ev.session.id) {
-                    rt_retry.record_standalone_event(
-                        &ev.session.id,
-                        ev.ts_ms,
-                        TraceEventKind::StepRetry {
-                            turn: ev.turn,
-                            step: ev.step,
-                            attempt: ev.attempt,
-                            max_attempts: ev.max_attempts,
-                            delay_ms: ev.delay_ms,
-                            reason: ev.reason.clone(),
-                            reset_draft: ev.reset_draft,
-                        },
-                    );
-                }
+                rt_retry.record_if_standalone(
+                    &ev.session.id,
+                    ev.ts_ms,
+                    TraceEventKind::StepRetry {
+                        turn: ev.turn,
+                        step: ev.step,
+                        attempt: ev.attempt,
+                        max_attempts: ev.max_attempts,
+                        delay_ms: ev.delay_ms,
+                        reason: ev.reason.clone(),
+                        reset_draft: ev.reset_draft,
+                    },
+                );
             })?;
 
             let rt_step_end = Arc::clone(&rt);
             ctx.on(EVENT_AGENT_STEP_END, move |ev: &AgentStepEndEvent| {
-                if !rt_step_end.session_in_memory(&ev.session.id) {
-                    rt_step_end.record_standalone_event(
-                        &ev.session.id,
-                        ev.ts_ms,
-                        TraceEventKind::StepEnd {
-                            turn: ev.turn,
-                            step: ev.step,
-                            outcome: ev.outcome.as_str().to_string(),
-                            usage: ev.usage,
-                        },
-                    );
-                }
+                rt_step_end.record_if_standalone(
+                    &ev.session.id,
+                    ev.ts_ms,
+                    TraceEventKind::StepEnd {
+                        turn: ev.turn,
+                        step: ev.step,
+                        outcome: ev.outcome.as_str().to_string(),
+                        usage: ev.usage,
+                    },
+                );
                 rt_step_end.evaluate_and_emit_new_findings(&ev.session.id);
             })?;
 

@@ -184,9 +184,13 @@ impl LlmRuntime {
 
     /// 显式移除指定路由适配器。
     pub fn remove_adapter(&self, provider: &str) -> bool {
+        self.remove_adapter_if(|e| e.provider == provider)
+    }
+
+    fn remove_adapter_if(&self, pred: impl Fn(&AdapterEntry) -> bool) -> bool {
         let removed = {
             let mut list = self.adapters.lock().unwrap();
-            if let Some(idx) = list.iter().position(|e| e.provider == provider) {
+            if let Some(idx) = list.iter().position(pred) {
                 list.remove(idx);
                 true
             } else {
@@ -282,21 +286,7 @@ impl LlmRuntime {
         let runtime = Arc::downgrade(self);
         Cleanup::sync(move || {
             if let Some(rt) = runtime.upgrade() {
-                let removed = {
-                    let mut list = rt.adapters.lock().unwrap();
-                    if let Some(idx) = list
-                        .iter()
-                        .position(|e| e.id == id && e.provider == provider)
-                    {
-                        list.remove(idx);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if removed {
-                    rt.ctx.emit(EVENT_ADAPTERS_UPDATED, ());
-                }
+                rt.remove_adapter_if(|e| e.id == id && e.provider == provider);
             }
         })
     }

@@ -7,9 +7,8 @@
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use mizar_llm::TokenUsage;
+use mizar_llm::{TokenUsage, now_millis};
 use mizar_session::{SessionEntry, SessionEvent, SessionTraceEvent};
 use mizar_trajectory_core::{
     RecordKind, SessionStats, TrajectoryReport, TrajectorySnapshot, preview_chars,
@@ -22,13 +21,6 @@ pub const TRAJECTORY_EXPORT_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_TOOL_RESULT_SUMMARY_MAX_CHARS: usize = 512;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn now_millis() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-}
 
 /// 导出元信息（由执行宿主在退出前传入）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -150,6 +142,22 @@ pub struct TraceCompactionEvent {
     pub summary_preview: Option<String>,
 }
 
+impl TraceCompactionEvent {
+    fn new(seq: u64, ts_ms: u128, kind: &str) -> Self {
+        Self {
+            seq,
+            ts_ms,
+            kind: kind.to_string(),
+            trigger: None,
+            status: None,
+            first_kept_seq: None,
+            tokens_before: None,
+            tokens_after: None,
+            summary_preview: None,
+        }
+    }
+}
+
 /// 面向无头评测与排障导出的完整 `trajectory.json` 顶层结构。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrajectoryExport {
@@ -178,13 +186,11 @@ pub struct TrajectoryExport {
 }
 
 impl TrajectoryExport {
-    /// 构造未生成会话或早退场景下的空结构化导出，确保任何失败路径都能完整落盘。
-    pub fn empty(session_id: impl Into<String>, meta: TraceExportMeta) -> Self {
-        let session_id = session_id.into();
+    fn from_meta(session_id: String, meta: TraceExportMeta, report: TrajectoryReport) -> Self {
         Self {
             schema_version: TRAJECTORY_EXPORT_SCHEMA_VERSION,
             exported_at_ms: now_millis(),
-            session_id: session_id.clone(),
+            session_id,
             exit_code: meta.exit_code,
             termination_reason: meta.termination_reason,
             error: meta.error,
@@ -199,17 +205,24 @@ impl TrajectoryExport {
             tool_calls: Vec::new(),
             tool_results: Vec::new(),
             compactions: Vec::new(),
-            report: TrajectoryReport {
-                snapshot: TrajectorySnapshot {
-                    session_id,
-                    stats: SessionStats::default(),
-                    turns: Vec::new(),
-                    records: Vec::new(),
-                },
-                timeline: None,
-                findings: Vec::new(),
-            },
+            report,
         }
+    }
+
+    /// 构造未生成会话或早退场景下的空结构化导出，确保任何失败路径都能完整落盘。
+    pub fn empty(session_id: impl Into<String>, meta: TraceExportMeta) -> Self {
+        let session_id = session_id.into();
+        let report = TrajectoryReport {
+            snapshot: TrajectorySnapshot {
+                session_id: session_id.clone(),
+                stats: SessionStats::default(),
+                turns: Vec::new(),
+                records: Vec::new(),
+            },
+            timeline: None,
+            findings: Vec::new(),
+        };
+        Self::from_meta(session_id, meta, report)
     }
 }
 
@@ -238,17 +251,9 @@ pub fn extract_compaction_events_from_entries(
             SessionEvent::Trace {
                 detail: SessionTraceEvent::CompactionStart { trigger },
             } => {
-                events.push(TraceCompactionEvent {
-                    seq: entry.seq,
-                    ts_ms: entry.ts,
-                    kind: "start".to_string(),
-                    trigger: Some(trigger.clone()),
-                    status: None,
-                    first_kept_seq: None,
-                    tokens_before: None,
-                    tokens_after: None,
-                    summary_preview: None,
-                });
+                let mut ev = TraceCompactionEvent::new(entry.seq, entry.ts, "start");
+                ev.trigger = Some(trigger.clone());
+                events.push(ev);
             }
             SessionEvent::Compaction {
                 summary,
@@ -257,17 +262,13 @@ pub fn extract_compaction_events_from_entries(
                 tokens_after,
                 ..
             } => {
-                events.push(TraceCompactionEvent {
-                    seq: entry.seq,
-                    ts_ms: entry.ts,
-                    kind: "checkpoint".to_string(),
-                    trigger: None,
-                    status: Some("compacted".to_string()),
-                    first_kept_seq: Some(*first_kept_seq),
-                    tokens_before: *tokens_before,
-                    tokens_after: *tokens_after,
-                    summary_preview: Some(preview_chars(summary, max_summary_chars)),
-                });
+                let mut ev = TraceCompactionEvent::new(entry.seq, entry.ts, "checkpoint");
+                ev.status = Some("compacted".to_string());
+                ev.first_kept_seq = Some(*first_kept_seq);
+                ev.tokens_before = *tokens_before;
+                ev.tokens_after = *tokens_after;
+                ev.summary_preview = Some(preview_chars(summary, max_summary_chars));
+                events.push(ev);
             }
             SessionEvent::Trace {
                 detail:
@@ -278,17 +279,12 @@ pub fn extract_compaction_events_from_entries(
                         tokens_after,
                     },
             } => {
-                events.push(TraceCompactionEvent {
-                    seq: entry.seq,
-                    ts_ms: entry.ts,
-                    kind: "end".to_string(),
-                    trigger: None,
-                    status: Some(status.clone()),
-                    first_kept_seq: *first_kept_seq,
-                    tokens_before: *tokens_before,
-                    tokens_after: *tokens_after,
-                    summary_preview: None,
-                });
+                let mut ev = TraceCompactionEvent::new(entry.seq, entry.ts, "end");
+                ev.status = Some(status.clone());
+                ev.first_kept_seq = *first_kept_seq;
+                ev.tokens_before = *tokens_before;
+                ev.tokens_after = *tokens_after;
+                events.push(ev);
             }
             _ => {}
         }
@@ -416,43 +412,31 @@ pub fn build_trajectory_export(
             .filter(|rec| {
                 rec.kind == RecordKind::Context && rec.source.as_deref() == Some("compaction")
             })
-            .map(|rec| TraceCompactionEvent {
-                seq: rec.seq,
-                ts_ms: rec.started_at_ms.unwrap_or(0),
-                kind: "checkpoint".to_string(),
-                trigger: None,
-                status: Some("compacted".to_string()),
-                first_kept_seq: None,
-                tokens_before: None,
-                tokens_after: None,
-                summary_preview: rec
+            .map(|rec| {
+                let mut ev = TraceCompactionEvent::new(
+                    rec.seq,
+                    rec.started_at_ms.unwrap_or(0),
+                    "checkpoint",
+                );
+                ev.status = Some("compacted".to_string());
+                ev.summary_preview = rec
                     .input_detail
                     .as_deref()
-                    .map(|s| preview_chars(s, max_result_chars)),
+                    .map(|s| preview_chars(s, max_result_chars));
+                ev
             })
             .collect()
     };
 
-    TrajectoryExport {
-        schema_version: TRAJECTORY_EXPORT_SCHEMA_VERSION,
-        exported_at_ms: now_millis(),
-        session_id: report.snapshot.session_id.clone(),
-        exit_code: meta.exit_code,
-        termination_reason: meta.termination_reason,
-        error: meta.error,
-        duration_ms: meta.duration_ms,
-        ttft_ms,
-        provider: meta.provider,
-        model: meta.model,
-        isolated: meta.isolated,
-        output_format: meta.output_format,
-        usage: total_usage,
-        turns,
-        tool_calls,
-        tool_results,
-        compactions,
-        report,
-    }
+    let session_id = report.snapshot.session_id.clone();
+    let mut export = TrajectoryExport::from_meta(session_id, meta, report);
+    export.ttft_ms = ttft_ms;
+    export.usage = total_usage;
+    export.turns = turns;
+    export.tool_calls = tool_calls;
+    export.tool_results = tool_results;
+    export.compactions = compactions;
+    export
 }
 
 /// 自动创建父目录并以同目录临时文件 + rename 原子写入 `trajectory.json`。

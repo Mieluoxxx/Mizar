@@ -94,11 +94,7 @@ impl HostExtensionFlags {
     pub fn from_disabled_plugins(ids: &[String]) -> Self {
         let mut flags = Self::default();
         for raw in ids {
-            let id = raw.trim();
-            if id.is_empty() {
-                continue;
-            }
-            match id {
+            match raw.trim() {
                 PLUGIN_FILE_MENTIONS => flags.file_mentions = false,
                 PLUGIN_LOCAL_BASH => flags.local_bash = false,
                 PLUGIN_APPROVAL_GATE => flags.approval_gate = false,

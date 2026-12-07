@@ -17,7 +17,10 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use cordis::{BoxError, BoxFuture, Cleanup, Context, CordisError, Service};
 use mizar_llm::ToolSchema;
-pub use mizar_llm::{ErrorDiagnostic, ImageAttachment, MAX_IMAGES_PER_MESSAGE, ToDiagnostic};
+pub use mizar_llm::{
+    ErrorDiagnostic, ImageAttachment, MAX_IMAGES_PER_MESSAGE, ToDiagnostic, escape_xml_attr,
+    normalize_lexical, now_millis, sha256_hex, wildcard_matches,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -147,17 +150,13 @@ pub struct ToolContextNote {
     pub text: String,
 }
 
-fn is_false(v: &bool) -> bool {
-    !*v
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolResult {
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageAttachment>,
     pub is_error: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_contexts: Vec<ToolContextNote>,
@@ -398,16 +397,20 @@ impl SessionToolConfig {
     }
 }
 
-pub fn redact_secrets_in_str(text: &str, pairs: &[(String, String)]) -> String {
+fn redact_in_place(text: &mut String, pairs: &[(String, String)]) {
     if pairs.is_empty() || text.is_empty() {
-        return text.to_string();
+        return;
     }
-    let mut out = text.to_string();
     for (secret, placeholder) in pairs {
-        if out.contains(secret.as_str()) {
-            out = out.replace(secret.as_str(), placeholder);
+        if text.contains(secret.as_str()) {
+            *text = text.replace(secret.as_str(), placeholder);
         }
     }
+}
+
+pub fn redact_secrets_in_str(text: &str, pairs: &[(String, String)]) -> String {
+    let mut out = text.to_string();
+    redact_in_place(&mut out, pairs);
     out
 }
 
@@ -416,13 +419,7 @@ pub fn redact_secrets_in_value(value: &mut Value, pairs: &[(String, String)]) {
         return;
     }
     match value {
-        Value::String(text) => {
-            for (secret, placeholder) in pairs {
-                if text.contains(secret.as_str()) {
-                    *text = text.replace(secret.as_str(), placeholder);
-                }
-            }
-        }
+        Value::String(text) => redact_in_place(text, pairs),
         Value::Array(items) => {
             for item in items {
                 redact_secrets_in_value(item, pairs);
@@ -441,15 +438,15 @@ pub fn redact_secrets_in_diagnostic(diag: &mut ErrorDiagnostic, pairs: &[(String
     if pairs.is_empty() {
         return;
     }
-    diag.message = redact_secrets_in_str(&diag.message, pairs);
+    redact_in_place(&mut diag.message, pairs);
     if let Some(hint) = &mut diag.hint {
-        *hint = redact_secrets_in_str(hint, pairs);
+        redact_in_place(hint, pairs);
     }
     for cause in &mut diag.causes {
-        *cause = redact_secrets_in_str(cause, pairs);
+        redact_in_place(cause, pairs);
     }
     for val in diag.context.values_mut() {
-        *val = redact_secrets_in_str(val, pairs);
+        redact_in_place(val, pairs);
     }
 }
 
@@ -776,35 +773,52 @@ impl ToolDefinition {
     }
 }
 
-/// 通配符模式匹配（支持 `*` 通配任意字符）。
-pub fn wildcard_matches(pattern: &str, candidate: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.len() == 1 {
-        return pattern == candidate;
-    }
-    let mut rest = candidate;
-    for (idx, part) in parts.iter().enumerate() {
-        if part.is_empty() {
+/// 向上追溯至最近已存在祖先并解析真实规范路径（支持尚不存在的尾路径及悬空/循环符号链接）。
+pub fn resolve_canonical_target(target: &Path) -> std::io::Result<Option<PathBuf>> {
+    let mut cur = target.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut hops = 0usize;
+
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(&cur) {
+            let mut rebuilt = canon;
+            for seg in tail.iter().rev() {
+                rebuilt.push(seg);
+            }
+            return Ok(Some(normalize_lexical(&rebuilt)));
+        }
+
+        if let Ok(meta) = std::fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            if hops >= 40 {
+                return Err(std::io::Error::other("too many symlink levels"));
+            }
+            let link_target = std::fs::read_link(&cur)?;
+            let base = cur.parent().unwrap_or_else(|| Path::new("/"));
+            let mut next = if link_target.is_absolute() {
+                link_target
+            } else {
+                base.join(link_target)
+            };
+            for seg in tail.iter().rev() {
+                next.push(seg);
+            }
+            cur = normalize_lexical(&next);
+            tail.clear();
+            hops += 1;
             continue;
         }
-        if idx == 0 {
-            if let Some(after) = rest.strip_prefix(part) {
-                rest = after;
-            } else {
-                return false;
-            }
-        } else if idx == parts.len() - 1 && !pattern.ends_with('*') {
-            return rest.ends_with(part);
-        } else if let Some(pos) = rest.find(part) {
-            rest = &rest[pos + part.len()..];
-        } else {
-            return false;
-        }
+
+        let Some(name) = cur.file_name() else {
+            return Ok(None);
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return Ok(None);
+        };
+        cur = parent.to_path_buf();
     }
-    true
 }
 
 /// 单个会话的工具激活策略：与「默认继承 + 增量激活」、「显式指定工具集」或「差量启用/禁用」互斥。
@@ -912,6 +926,11 @@ impl ToolState {
         !excluded && tool.exposure != ToolExposure::Hidden
     }
 
+    fn is_activatable_name(&self, name: &str) -> bool {
+        self.find(name)
+            .is_some_and(|t| Self::is_activatable(t, self.is_excluded(name)))
+    }
+
     fn is_default_active(&self, tool: &ToolDefinition) -> bool {
         if !Self::is_activatable(tool, self.is_excluded(&tool.name)) {
             return false;
@@ -955,65 +974,57 @@ impl ToolState {
         self.is_default_active(tool)
     }
 
+    fn push_named_defs<'a>(
+        &'a self,
+        names: &'a [String],
+        seen: &mut HashSet<&'a str>,
+        out: &mut Vec<&'a ToolDefinition>,
+    ) {
+        for name in names {
+            if seen.insert(name.as_str())
+                && let Some(def) = self.find(name)
+                && Self::is_activatable(def, self.is_excluded(name))
+            {
+                out.push(def.as_ref());
+            }
+        }
+    }
+
     fn resolve_active_defs(&self, session_id: Option<&str>) -> Vec<&ToolDefinition> {
-        if let Some(sid) = session_id
-            && let Some(SessionToolPolicy::Explicit(explicit)) = self.session_policies.get(sid)
-        {
-            let mut out = Vec::new();
-            let mut seen = HashSet::new();
-            for name in explicit {
-                if seen.insert(name.as_str())
-                    && let Some(def) = self.find(name)
-                    && Self::is_activatable(def, self.is_excluded(name))
-                {
-                    out.push(def.as_ref());
-                }
-            }
-            return out;
-        }
-
-        if let Some(sid) = session_id
-            && let Some(SessionToolPolicy::Delta { enable, disable }) =
-                self.session_policies.get(sid)
-        {
-            let mut out = Vec::new();
-            let mut seen = HashSet::new();
-            for t in &self.tools {
-                if !disable.contains(&t.name)
-                    && self.is_default_active(t)
-                    && seen.insert(t.name.as_str())
-                {
-                    out.push(t.as_ref());
-                }
-            }
-            for t in &self.tools {
-                if enable.contains(&t.name)
-                    && !disable.contains(&t.name)
-                    && seen.insert(t.name.as_str())
-                    && Self::is_activatable(t, self.is_excluded(&t.name))
-                {
-                    out.push(t.as_ref());
-                }
-            }
-            return out;
-        }
-
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        for t in &self.tools {
-            if self.is_default_active(t) && seen.insert(t.name.as_str()) {
-                out.push(t.as_ref());
+        let policy = session_id.and_then(|sid| self.session_policies.get(sid));
+        match policy {
+            Some(SessionToolPolicy::Explicit(explicit)) => {
+                self.push_named_defs(explicit, &mut seen, &mut out);
             }
-        }
-        if let Some(sid) = session_id
-            && let Some(SessionToolPolicy::IncrementalAdded(added)) = self.session_policies.get(sid)
-        {
-            for name in added {
-                if seen.insert(name.as_str())
-                    && let Some(def) = self.find(name)
-                    && Self::is_activatable(def, self.is_excluded(name))
-                {
-                    out.push(def.as_ref());
+            Some(SessionToolPolicy::Delta { enable, disable }) => {
+                for t in &self.tools {
+                    if !disable.contains(&t.name)
+                        && self.is_default_active(t)
+                        && seen.insert(t.name.as_str())
+                    {
+                        out.push(t.as_ref());
+                    }
+                }
+                for t in &self.tools {
+                    if enable.contains(&t.name)
+                        && !disable.contains(&t.name)
+                        && seen.insert(t.name.as_str())
+                        && Self::is_activatable(t, self.is_excluded(&t.name))
+                    {
+                        out.push(t.as_ref());
+                    }
+                }
+            }
+            other => {
+                for t in &self.tools {
+                    if self.is_default_active(t) && seen.insert(t.name.as_str()) {
+                        out.push(t.as_ref());
+                    }
+                }
+                if let Some(SessionToolPolicy::IncrementalAdded(added)) = other {
+                    self.push_named_defs(added, &mut seen, &mut out);
                 }
             }
         }
@@ -1244,29 +1255,10 @@ impl ToolRuntime {
         (st.catalog(), st.policy_version, ids)
     }
 
-    /// 配置全局工具选择（白名单模式列表 + 黑名单屏蔽模式列表）。
-    pub fn set_tool_selection(&self, include: Option<Vec<String>>, exclude: Vec<String>) {
+    fn update_policy(&self, f: impl FnOnce(&mut ToolState) -> bool) -> bool {
         let changed = {
             let mut st = self.state.lock().unwrap();
-            let same = st.include_patterns == include && st.exclude_patterns == exclude;
-            st.include_patterns = include;
-            st.exclude_patterns = exclude;
-            if !same {
-                st.policy_changed();
-            }
-            !same
-        };
-        if changed {
-            self.ctx.emit(EVENT_TOOLS_CHANGE, ());
-        }
-    }
-
-    /// 全局覆盖某个工具的激活状态（优先级高于 `include_patterns` 与 `auto_default_active`）。
-    pub fn set_global_active_override(&self, name: &str, active: bool) {
-        let changed = {
-            let mut st = self.state.lock().unwrap();
-            let changed =
-                st.global_active_overrides.insert(name.to_string(), active) != Some(active);
+            let changed = f(&mut st);
             if changed {
                 st.policy_changed();
             }
@@ -1275,24 +1267,35 @@ impl ToolRuntime {
         if changed {
             self.ctx.emit(EVENT_TOOLS_CHANGE, ());
         }
+        changed
+    }
+
+    /// 配置全局工具选择（白名单模式列表 + 黑名单屏蔽模式列表）。
+    pub fn set_tool_selection(&self, include: Option<Vec<String>>, exclude: Vec<String>) {
+        self.update_policy(|st| {
+            let changed = st.include_patterns != include || st.exclude_patterns != exclude;
+            st.include_patterns = include;
+            st.exclude_patterns = exclude;
+            changed
+        });
+    }
+
+    /// 全局覆盖某个工具的激活状态（优先级高于 `include_patterns` 与 `auto_default_active`）。
+    pub fn set_global_active_override(&self, name: &str, active: bool) {
+        self.update_policy(|st| {
+            st.global_active_overrides.insert(name.to_string(), active) != Some(active)
+        });
     }
 
     /// 更新插件的按需自动默认启用状态（不绕过显式 `include_patterns` 白名单）。
     pub fn set_auto_default_active(&self, name: &str, active: Option<bool>) {
-        let changed = {
-            let mut st = self.state.lock().unwrap();
+        self.update_policy(|st| {
             let prev = match active {
                 Some(v) => st.auto_default_active.insert(name.to_string(), v),
                 None => st.auto_default_active.remove(name),
             };
-            if prev != active {
-                st.policy_changed();
-            }
             prev != active
-        };
-        if changed {
-            self.ctx.emit(EVENT_TOOLS_CHANGE, ());
-        }
+        });
     }
 
     /// 获取某会话当前激活的工具名列表（含默认激活工具与动态激活工具）。
@@ -1326,10 +1329,7 @@ impl ToolRuntime {
             }
             let valid: Vec<String> = merged
                 .into_iter()
-                .filter(|n| {
-                    st.find(n)
-                        .is_some_and(|t| ToolState::is_activatable(t, st.is_excluded(n)))
-                })
+                .filter(|n| st.is_activatable_name(n))
                 .collect();
             if !matches!(st.session_policies.get(session_id), Some(SessionToolPolicy::Explicit(old)) if *old == valid)
             {
@@ -1449,10 +1449,7 @@ impl ToolRuntime {
                 if current_set.contains(name) {
                     continue;
                 }
-                let ok = st
-                    .find(name)
-                    .is_some_and(|t| ToolState::is_activatable(t, st.is_excluded(name)));
-                if ok && !newly_added.contains(name) {
+                if st.is_activatable_name(name) && !newly_added.contains(name) {
                     newly_added.push(name.clone());
                 }
             }
@@ -1486,18 +1483,7 @@ impl ToolRuntime {
     /// 重置指定会话的动态激活/显式工具集（常用于上下文压缩边界清理旧阶段按需激活的延迟工具）。
     /// 返回是否实际清除了会话级状态。
     pub fn reset_session_activations(&self, session_id: &str) -> bool {
-        let changed = {
-            let mut st = self.state.lock().unwrap();
-            let changed = st.session_policies.remove(session_id).is_some();
-            if changed {
-                st.policy_changed();
-            }
-            changed
-        };
-        if changed {
-            self.ctx.emit(EVENT_TOOLS_CHANGE, ());
-        }
-        changed
+        self.update_policy(|st| st.session_policies.remove(session_id).is_some())
     }
 
     /// 给模型看的工具清单（无特定会话上下文时返回默认声明集）。
@@ -1671,7 +1657,7 @@ impl ToolRuntime {
             Some(cb) if !redaction_pairs.is_empty() => {
                 let pairs = Arc::clone(&redaction_pairs);
                 Some(Arc::new(move |mut upd: ToolUpdate| {
-                    upd.preview = redact_secrets_in_str(&upd.preview, &pairs);
+                    redact_in_place(&mut upd.preview, &pairs);
                     if let Some(details) = &mut upd.details {
                         redact_secrets_in_value(details, &pairs);
                     }
@@ -1690,12 +1676,6 @@ impl ToolRuntime {
                 },
             )
             .await;
-
-        let attach_exec_ctx = |diag: ErrorDiagnostic, e: &ToolExecution| -> ErrorDiagnostic {
-            diag.with_ctx("tool", e.name.clone())
-                .with_opt_ctx("sessionId", e.session_id.clone())
-                .with_opt_ctx("callId", (!e.call_id.is_empty()).then(|| e.call_id.clone()))
-        };
 
         let result = if !decision.allow {
             let reason = decision.reason.as_deref().unwrap_or("policy denied call");
@@ -1735,24 +1715,19 @@ impl ToolRuntime {
                         let on_update = update_for_exec.clone();
                         let session_config = session_cfg_for_exec.clone();
                         Box::pin(async move {
-                            let make_not_found = |e: &ToolExecution| {
-                                ToolResult::from_diagnostic(
+                            let Some(tool) = runtime
+                                .find_tool(&exec.name)
+                                .filter(|t| t.exposure != ToolExposure::Hidden)
+                            else {
+                                return ToolResult::from_diagnostic(attach_exec_ctx(
                                     ErrorDiagnostic::new(
                                         "tool.not_found",
-                                        format!("Tool '{}' does not exist or is hidden", e.name),
+                                        format!("Tool '{}' does not exist or is hidden", exec.name),
                                     )
-                                    .with_hint("Check the declared tool list or call `tool_search` to discover deferred tools.")
-                                    .with_ctx("tool", e.name.clone())
-                                    .with_opt_ctx("sessionId", e.session_id.clone())
-                                    .with_opt_ctx("callId", (!e.call_id.is_empty()).then(|| e.call_id.clone())),
-                                )
+                                    .with_hint("Check the declared tool list or call `tool_search` to discover deferred tools."),
+                                    &exec,
+                                ));
                             };
-                            let Some(tool) = runtime.find_tool(&exec.name) else {
-                                return make_not_found(&exec);
-                            };
-                            if tool.exposure == ToolExposure::Hidden {
-                                return make_not_found(&exec);
-                            }
                             let args = exec.args.clone();
                             let exec_for_err = exec.clone();
                             let call_ctx = ToolCallContext {
@@ -1765,19 +1740,15 @@ impl ToolRuntime {
                             match (tool.execute)(args, call_ctx).await {
                                 Ok(output) => ToolResult::from_output(output),
                                 Err(err) => {
-                                    let diag = ErrorDiagnostic::new(
-                                        "tool.execution_failed",
-                                        format!("Tool '{}' failed: {err}", exec_for_err.name),
-                                    )
-                                    .with_error_chain(&*err)
-                                    .with_ctx("tool", exec_for_err.name)
-                                    .with_opt_ctx("sessionId", exec_for_err.session_id)
-                                    .with_opt_ctx(
-                                        "callId",
-                                        (!exec_for_err.call_id.is_empty())
-                                            .then_some(exec_for_err.call_id),
-                                    )
-                                    .with_hint("Inspect the error message and adjust arguments before retrying.");
+                                    let diag = attach_exec_ctx(
+                                        ErrorDiagnostic::new(
+                                            "tool.execution_failed",
+                                            format!("Tool '{}' failed: {err}", exec_for_err.name),
+                                        )
+                                        .with_error_chain(&*err)
+                                        .with_hint("Inspect the error message and adjust arguments before retrying."),
+                                        &exec_for_err,
+                                    );
                                     ToolResult::from_diagnostic(diag)
                                 }
                             }
@@ -1861,7 +1832,7 @@ impl ToolRuntime {
         // 在日志落盘、事件分发与返回模型前统一执行会话级受控密钥脱敏，
         // 避免任意内置工具、MCP 或动态工具泄漏明文凭证。
         if !redaction_pairs.is_empty() {
-            result.content = redact_secrets_in_str(&result.content, &redaction_pairs);
+            redact_in_place(&mut result.content, &redaction_pairs);
             if let Some(details) = &mut result.details {
                 redact_secrets_in_value(details, &redaction_pairs);
             }
@@ -1869,7 +1840,7 @@ impl ToolRuntime {
                 redact_secrets_in_value(structured, &redaction_pairs);
             }
             for note in &mut result.additional_contexts {
-                note.text = redact_secrets_in_str(&note.text, &redaction_pairs);
+                redact_in_place(&mut note.text, &redaction_pairs);
             }
             if let Some(diag) = &mut result.error {
                 redact_secrets_in_diagnostic(diag, &redaction_pairs);
@@ -1901,6 +1872,15 @@ impl ToolRuntime {
         let st = self.state.lock().unwrap();
         st.is_callable_in_sandbox(session_id, name)
     }
+}
+
+fn attach_exec_ctx(diag: ErrorDiagnostic, exec: &ToolExecution) -> ErrorDiagnostic {
+    diag.with_ctx("tool", exec.name.clone())
+        .with_opt_ctx("sessionId", exec.session_id.clone())
+        .with_opt_ctx(
+            "callId",
+            (!exec.call_id.is_empty()).then(|| exec.call_id.clone()),
+        )
 }
 
 impl Service for ToolRuntime {

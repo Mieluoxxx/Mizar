@@ -197,41 +197,48 @@ async fn git_output(workspace: &Path, args: &[&str]) -> Option<Vec<u8>> {
     out.status.success().then_some(out.stdout)
 }
 
+fn split_git_status_header(stdout: &str) -> (Option<String>, std::str::Lines<'_>) {
+    let mut lines = stdout.lines();
+    let branch = if stdout.starts_with("## ") {
+        lines.next().and_then(parse_git_branch_header)
+    } else {
+        None
+    };
+    (branch, lines)
+}
+
 /// 带超时采集工作区的分支名、`git status --porcelain`（最多 24 条）与 `git diff --shortstat`。
 pub async fn collect_git_summary(workspace: &Path) -> (Option<String>, Vec<FileTouchRow>, String) {
     let (status, diff) = tokio::join!(
         git_output(workspace, &["status", "--porcelain", "-b"]),
         git_output(workspace, &["diff", "--shortstat"])
     );
-    let mut branch = None;
-    let mut changes = Vec::new();
-    if let Some(bytes) = status {
-        let stdout = String::from_utf8_lossy(&bytes);
-        let mut lines = stdout.lines().peekable();
-        if let Some(first) = lines.peek()
-            && first.starts_with("## ")
-        {
-            branch = parse_git_branch_header(first);
-            lines.next();
-        }
-        for line in lines.filter(|l| !l.is_empty()).take(24) {
-            if line.len() < 4 {
-                continue;
-            }
-            let code = line[..2].trim();
-            let path = line[3..].trim().to_string();
-            if !path.is_empty() {
-                changes.push(FileTouchRow {
-                    path,
-                    op: if code.is_empty() {
-                        "?".to_string()
-                    } else {
-                        code.to_string()
-                    },
-                });
-            }
-        }
-    }
+    let (branch, changes) = status.map_or_else(
+        || (None, Vec::new()),
+        |bytes| {
+            let stdout = String::from_utf8_lossy(&bytes);
+            let (branch, lines) = split_git_status_header(&stdout);
+            let changes = lines
+                .filter(|l| !l.is_empty())
+                .take(24)
+                .filter_map(|line| {
+                    if line.len() < 4 {
+                        return None;
+                    }
+                    let path = line[3..].trim();
+                    if path.is_empty() {
+                        return None;
+                    }
+                    let code = line[..2].trim();
+                    Some(FileTouchRow {
+                        path: path.to_string(),
+                        op: if code.is_empty() { "?" } else { code }.to_string(),
+                    })
+                })
+                .collect();
+            (branch, changes)
+        },
+    );
 
     let stat = diff
         .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
@@ -245,18 +252,8 @@ pub async fn collect_git_branch_status(workspace: &Path) -> (Option<String>, boo
         return (None, false);
     };
     let stdout = String::from_utf8_lossy(&bytes);
-    let mut lines = stdout.lines().peekable();
-    let branch = if let Some(first) = lines.peek()
-        && first.starts_with("## ")
-    {
-        let parsed = parse_git_branch_header(first);
-        lines.next();
-        parsed
-    } else {
-        None
-    };
-    let dirty = lines.any(|l| !l.trim().is_empty());
-    (branch, dirty)
+    let (branch, mut lines) = split_git_status_header(&stdout);
+    (branch, lines.any(|l| !l.trim().is_empty()))
 }
 
 /// 列举当前工作区下可由用户通过 `/<skill>` 直接调用的技能名称列表。

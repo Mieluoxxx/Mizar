@@ -157,7 +157,7 @@ impl LlmError {
             error_code.unwrap_or_default()
         )
         .to_ascii_lowercase();
-        let contains = |patterns: &[&str]| patterns.iter().any(|pattern| lower.contains(pattern));
+        let contains = |patterns: &[&str]| contains_any(&lower, patterns);
         let code = if matches!(status, Some(401 | 403))
             || contains(&[
                 "authentication_error",
@@ -348,10 +348,17 @@ pub fn classify_non_json_sse_frame(raw: &str) -> Option<LlmError> {
     (status.is_some() || err.code.is_retryable()).then_some(err)
 }
 
+fn contains_any(text: &str, patterns: &[&str]) -> bool {
+    patterns.iter().any(|pattern| text.contains(pattern))
+}
+
 pub fn is_empty_response_error(lower: &str) -> bool {
-    lower.contains("cannot both be empty")
-        || lower.contains("must contain either output text or tool calls")
-        || lower.contains("empty response from model")
+    const PATTERNS: &[&str] = &[
+        "cannot both be empty",
+        "must contain either output text or tool calls",
+        "empty response from model",
+    ];
+    contains_any(lower, PATTERNS)
 }
 
 pub fn is_context_window_exceeded(lower: &str) -> bool {
@@ -363,36 +370,36 @@ pub fn is_context_window_exceeded(lower: &str) -> bool {
         "unauthorized",
         "tokens per minute",
     ];
-    if NON_OVERFLOW_PATTERNS
-        .iter()
-        .any(|pattern| lower.contains(pattern))
-    {
-        return false;
-    }
-    lower.contains("context_length_exceeded")
-        || lower.contains("context_window_exceeded")
-        || lower.contains("context length exceeded")
-        || lower.contains("context window exceeded")
-        || lower.contains("exceeds the context window")
-        || lower.contains("exceeds the model's context window")
-        || lower.contains("maximum context length")
-        || lower.contains("exceeds the maximum number of tokens")
-        || lower.contains("prompt is too long")
-        || lower.contains("input is too long")
-        || lower.contains("too many input tokens")
+    const OVERFLOW_PATTERNS: &[&str] = &[
+        "context_length_exceeded",
+        "context_window_exceeded",
+        "context length exceeded",
+        "context window exceeded",
+        "exceeds the context window",
+        "exceeds the model's context window",
+        "maximum context length",
+        "exceeds the maximum number of tokens",
+        "prompt is too long",
+        "input is too long",
+        "too many input tokens",
+    ];
+    !contains_any(lower, NON_OVERFLOW_PATTERNS) && contains_any(lower, OVERFLOW_PATTERNS)
 }
 
 pub fn is_quota_exceeded(lower: &str) -> bool {
-    lower.contains("insufficient_quota")
-        || lower.contains("insufficient quota")
-        || lower.contains("insufficient balance")
-        || lower.contains("quota exceeded")
-        || lower.contains("exceeded your current quota")
-        || lower.contains("out of credits")
-        || lower.contains("credit balance is too low")
-        || lower.contains("payment required")
-        || lower.contains("billing_hard_limit_reached")
-        || lower.contains("billing limit")
+    const PATTERNS: &[&str] = &[
+        "insufficient_quota",
+        "insufficient quota",
+        "insufficient balance",
+        "quota exceeded",
+        "exceeded your current quota",
+        "out of credits",
+        "credit balance is too low",
+        "payment required",
+        "billing_hard_limit_reached",
+        "billing limit",
+    ];
+    contains_any(lower, PATTERNS)
 }
 
 impl crate::diagnostic::ToDiagnostic for LlmError {
@@ -435,15 +442,11 @@ impl crate::diagnostic::ToDiagnostic for LlmError {
             self.message.clone(),
         )
         .with_trace_id(self.trace_id.clone())
-        .with_retryable(self.is_retryable());
+        .with_retryable(self.is_retryable())
+        .with_opt_ctx("httpStatus", self.status.map(|s| s.to_string()))
+        .with_opt_ctx("retryAfterMs", self.retry_after_ms.map(|ms| ms.to_string()));
         if let Some(hint) = hint {
             diag = diag.with_hint(hint);
-        }
-        if let Some(status) = self.status {
-            diag = diag.with_ctx("httpStatus", status.to_string());
-        }
-        if let Some(ms) = self.retry_after_ms {
-            diag = diag.with_ctx("retryAfterMs", ms.to_string());
         }
         diag
     }

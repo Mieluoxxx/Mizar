@@ -90,6 +90,10 @@ fn should_skip_entry_name(name: &str) -> bool {
     name.starts_with('.') || name == "node_modules"
 }
 
+fn canonical_or_raw(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// 判断目标路径是否可能命中任一潜在技能路径（根下 `<name>.md` 或任意非隐藏子目录 `<dir>/.../SKILL.md`）。
 pub fn is_potential_skill_path(root: &Path, target: &Path) -> bool {
     let Ok(rel) = target.strip_prefix(root) else {
@@ -165,27 +169,31 @@ impl FilesystemSkillProvider {
     fn resolve_roots(&self, cwd: Option<&Path>) -> Vec<SkillRoot> {
         let mut roots = Vec::new();
         let mut seen_paths = HashSet::new();
+        let mut push_root =
+            |path: PathBuf, source: SkillSource, rank: u32, skip: Option<&PathBuf>| {
+                let key = canonical_or_raw(&path);
+                if skip == Some(&key) {
+                    return;
+                }
+                if seen_paths.insert(key) {
+                    roots.push(SkillRoot { path, source, rank });
+                }
+            };
 
-        let excluded_user_key = self
+        let agents_skills_dir = self
             .config
             .include_default_roots
             .then(|| {
                 resolve_agents_home(self.config.agents_home.as_deref()).map(|h| h.join("skills"))
             })
-            .flatten()
-            .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
-        let user_agents_dir = (self.config.include_default_roots && self.config.include_user_roots)
-            .then(|| {
-                resolve_agents_home(self.config.agents_home.as_deref()).map(|h| h.join("skills"))
-            })
             .flatten();
-        let user_agents_key = excluded_user_key;
+        let user_agents_key = agents_skills_dir.as_deref().map(canonical_or_raw);
 
         let effective_cwd = cwd.or(self.default_cwd.as_deref());
         if self.config.include_default_roots
             && let Some(dir) = effective_cwd
         {
-            let abs_cwd = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            let abs_cwd = canonical_or_raw(dir);
             let project_root = find_project_root(&abs_cwd);
             let mut candidates = Vec::new();
             if abs_cwd != project_root {
@@ -193,40 +201,23 @@ impl FilesystemSkillProvider {
             }
             candidates.push(project_root.join(".agents").join("skills"));
             for path in candidates {
-                let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                if user_agents_key.as_ref() == Some(&key) {
-                    continue;
-                }
-                if seen_paths.insert(key) {
-                    roots.push(SkillRoot {
-                        path,
-                        source: SkillSource::ProjectAgents,
-                        rank: PROJECT_AGENTS_RANK,
-                    });
-                }
+                push_root(
+                    path,
+                    SkillSource::ProjectAgents,
+                    PROJECT_AGENTS_RANK,
+                    user_agents_key.as_ref(),
+                );
             }
         }
 
         for dir in &self.config.custom_skill_dirs {
-            let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
-            if seen_paths.insert(key) {
-                roots.push(SkillRoot {
-                    path: dir.clone(),
-                    source: SkillSource::Custom,
-                    rank: CUSTOM_RANK,
-                });
-            }
+            push_root(dir.clone(), SkillSource::Custom, CUSTOM_RANK, None);
         }
 
-        if let Some(path) = user_agents_dir {
-            let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            if seen_paths.insert(key) {
-                roots.push(SkillRoot {
-                    path,
-                    source: SkillSource::UserAgents,
-                    rank: USER_AGENTS_RANK,
-                });
-            }
+        if self.config.include_user_roots
+            && let Some(path) = agents_skills_dir
+        {
+            push_root(path, SkillSource::UserAgents, USER_AGENTS_RANK, None);
         }
 
         let bundled = self.config.bundled_skill_dir.clone().or_else(|| {
@@ -238,25 +229,37 @@ impl FilesystemSkillProvider {
                 .map(PathBuf::from)
         });
         if let Some(bundled_dir) = bundled {
-            let key = std::fs::canonicalize(&bundled_dir).unwrap_or_else(|_| bundled_dir.clone());
-            if seen_paths.insert(key) {
-                roots.push(SkillRoot {
-                    path: bundled_dir,
-                    source: SkillSource::Bundled,
-                    rank: BUNDLED_SKILL_RANK,
-                });
-            }
+            push_root(bundled_dir, SkillSource::Bundled, BUNDLED_SKILL_RANK, None);
         }
 
         roots
     }
 
+    fn build_summary(
+        &self,
+        canonical: PathBuf,
+        parsed: &ParsedSkillFile,
+        locator: &LocalLocator,
+    ) -> SkillSummary {
+        SkillSummary {
+            path: Some(canonical),
+            name: parsed.name.clone(),
+            description: parsed.description.clone(),
+            when_to_use: parsed.when_to_use.clone(),
+            invocation: parsed.invocation,
+            source: locator.source.clone(),
+            provider: self.config.provider_name.clone(),
+            resource_base: Some(SkillResourceBase::Directory {
+                path: locator.directory.clone(),
+            }),
+        }
+    }
+
     pub fn matches_mutation_path(&self, target: &Path, cwd: Option<&Path>) -> bool {
-        let abs_target = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
-        self.resolve_roots(cwd).into_iter().any(|root| {
-            let root_abs = std::fs::canonicalize(&root.path).unwrap_or(root.path);
-            is_potential_skill_path(&root_abs, &abs_target)
-        })
+        let abs_target = canonical_or_raw(target);
+        self.resolve_roots(cwd)
+            .into_iter()
+            .any(|root| is_potential_skill_path(&canonical_or_raw(&root.path), &abs_target))
     }
 }
 
@@ -278,7 +281,7 @@ fn scan_root_skill_files(
         if cancel.is_cancelled() {
             return Err("skill discovery cancelled".into());
         }
-        let canonical_dir = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        let canonical_dir = canonical_or_raw(&dir);
         if !visited_dirs.insert(canonical_dir) {
             continue;
         }
@@ -438,18 +441,7 @@ impl FilesystemSkillProvider {
                 Ok((parsed, stable)) => {
                     complete &= stable;
                     candidates.push(SkillCandidate {
-                        summary: SkillSummary {
-                            path: Some(file.canonical),
-                            name: parsed.name.clone(),
-                            description: parsed.description.clone(),
-                            when_to_use: parsed.when_to_use.clone(),
-                            invocation: parsed.invocation,
-                            source: file.locator.source.clone(),
-                            provider: self.config.provider_name.clone(),
-                            resource_base: Some(SkillResourceBase::Directory {
-                                path: file.locator.directory.clone(),
-                            }),
-                        },
+                        summary: self.build_summary(file.canonical, &parsed, &file.locator),
                         rank: file.rank,
                         locator: Arc::new(file.locator),
                         metadata: parsed.metadata.clone(),
@@ -565,18 +557,7 @@ impl SkillProvider for FilesystemSkillProvider {
                 return Ok(None);
             };
             Ok(Some(SkillDefinition {
-                summary: SkillSummary {
-                    path: Some(canonical),
-                    name: parsed.name,
-                    description: parsed.description,
-                    when_to_use: parsed.when_to_use,
-                    invocation: parsed.invocation,
-                    source: locator.source.clone(),
-                    provider: self.config.provider_name.clone(),
-                    resource_base: Some(SkillResourceBase::Directory {
-                        path: locator.directory.clone(),
-                    }),
-                },
+                summary: self.build_summary(canonical, &parsed, locator),
                 content: parsed.body,
                 metadata: parsed.metadata,
             }))

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use cordis::{BoxFuture, Cleanup, Context, CordisError, Inject, Service, ServicePlugin};
 use mizar_agent_loop::{AgentTurnInputEvent, EVENT_AGENT_TURN_INPUT};
-use mizar_llm::{GenerateOptions, LlmContextExt, LlmError, ReasoningEffort};
+use mizar_llm::{GenerateOptions, LlmContextExt, LlmError, LlmRuntime, ReasoningEffort};
 use mizar_llm_retry::{RetryConfig, collect_with_retry};
 use mizar_session::{Session, SessionContextExt, TitleSource};
 use thiserror::Error;
@@ -109,16 +109,19 @@ impl SessionTitleRuntime {
         })
     }
 
+    fn require_llm(&self) -> Result<Arc<LlmRuntime>, SessionTitleError> {
+        self.ctx
+            .llm()
+            .map_err(|err| SessionTitleError::LlmUnavailable(err.to_string()))
+    }
+
     fn resolve_route(
         &self,
         cfg: &SessionTitleConfig,
         fallback_provider: Option<&str>,
         fallback_model: Option<&str>,
     ) -> Result<(Option<String>, Option<String>), SessionTitleError> {
-        let llm = self
-            .ctx
-            .llm()
-            .map_err(|err| SessionTitleError::LlmUnavailable(err.to_string()))?;
+        let llm = self.require_llm()?;
 
         let (provider, model) = if cfg.provider.is_some() || cfg.model.is_some() {
             (cfg.provider.clone(), cfg.model.clone())
@@ -167,44 +170,39 @@ impl SessionTitleRuntime {
             return;
         }
 
-        let in_flight_guard = match self.try_lock_session(&session.id) {
-            Ok(guard) => guard,
-            Err(_) => return,
+        let Ok(in_flight_guard) = self.try_lock_session(&session.id) else {
+            return;
         };
-
         let Ok((provider, model)) =
             self.resolve_route(&cfg, ev.provider.as_deref(), ev.model.as_deref())
         else {
-            drop(in_flight_guard);
             return;
         };
-
         let Some(messages) = session_title_messages(&session) else {
             return;
         };
-
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            drop(in_flight_guard);
             return;
         };
 
         let expected_title = header.title.clone();
+        // 先释放 `states` 锁再允许 `in_flight_guard` 退出析构，避免嵌套持锁。
         let prev_triggered_turn = {
             let mut states = self.states.lock().unwrap();
             let st = states.entry(session.id.clone()).or_default();
-            if st.last_triggered_turn == Some(ev.turn) {
-                drop(in_flight_guard);
-                return;
-            }
-            if let Some(last_auto) = &st.last_auto_title
-                && header.title.as_deref() != Some(last_auto.as_str())
+            if st.last_triggered_turn == Some(ev.turn)
+                || st
+                    .last_auto_title
+                    .as_deref()
+                    .is_some_and(|last_auto| header.title.as_deref() != Some(last_auto))
             {
-                drop(in_flight_guard);
-                return;
+                None
+            } else {
+                Some(st.last_triggered_turn.replace(ev.turn))
             }
-            let prev = st.last_triggered_turn;
-            st.last_triggered_turn = Some(ev.turn);
-            prev
+        };
+        let Some(prev_triggered_turn) = prev_triggered_turn else {
+            return;
         };
 
         let rt = Arc::clone(self);
@@ -295,10 +293,7 @@ impl SessionTitleRuntime {
         if params.cancel.is_cancelled() {
             return Err(SessionTitleError::Llm(LlmError::cancelled()));
         }
-        let llm = self
-            .ctx
-            .llm()
-            .map_err(|err| SessionTitleError::LlmUnavailable(err.to_string()))?;
+        let llm = self.require_llm()?;
 
         let opts = GenerateOptions {
             messages: params.messages,

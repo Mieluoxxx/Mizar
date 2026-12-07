@@ -94,14 +94,16 @@ pub fn encode_cwd_bucket(cwd: Option<&str>) -> String {
         return GLOBAL_BUCKET.to_string();
     }
 
-    let mut sanitized = String::with_capacity(canon.len());
-    for ch in canon.chars() {
-        if matches!(ch, '/' | '\\' | ':' | '\0') || ch.is_ascii_control() {
-            sanitized.push('-');
-        } else {
-            sanitized.push(ch);
-        }
-    }
+    let mut sanitized: String = canon
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '/' | '\\' | ':' | '\0') || ch.is_ascii_control() {
+                '-'
+            } else {
+                ch
+            }
+        })
+        .collect();
     while sanitized.contains("..") {
         sanitized = sanitized.replace("..", "__");
     }
@@ -312,14 +314,18 @@ fn session_header_line(header: &SessionHeader) -> SessionLineOut<'_> {
     }
 }
 
+fn push_json_line<T: Serialize>(buf: &mut Vec<u8>, value: &T) -> PersistenceResult<()> {
+    serde_json::to_writer(&mut *buf, value)?;
+    buf.push(b'\n');
+    Ok(())
+}
+
 pub fn serialize_session_header_line(header: &SessionHeader) -> PersistenceResult<String> {
     Ok(serde_json::to_string(&session_header_line(header))?)
 }
 
 pub(crate) fn push_header(buf: &mut Vec<u8>, header: &SessionHeader) -> PersistenceResult<()> {
-    serde_json::to_writer(&mut *buf, &session_header_line(header))?;
-    buf.push(b'\n');
-    Ok(())
+    push_json_line(buf, &session_header_line(header))
 }
 
 pub fn serialize_entry_line(entry: &SessionEntry, blobs: &BlobStore) -> PersistenceResult<String> {
@@ -338,17 +344,15 @@ pub(crate) fn push_entry(
     blobs: &BlobStore,
 ) -> PersistenceResult<()> {
     let event = blobs.externalize_event(&entry.event)?;
-    serde_json::to_writer(
-        &mut *buf,
+    push_json_line(
+        buf,
         &EntryLineOut {
             record: "entry",
             seq: entry.seq,
             ts: entry.ts,
             event: &event,
         },
-    )?;
-    buf.push(b'\n');
-    Ok(())
+    )
 }
 
 pub fn serialize_header_patch_line(
@@ -361,8 +365,7 @@ pub fn serialize_header_patch_line(
 
 pub(crate) fn push_patch(buf: &mut Vec<u8>, patch: &SessionHeaderPatch) -> PersistenceResult<()> {
     if let Some(line) = header_patch_line(patch) {
-        serde_json::to_writer(&mut *buf, &line)?;
-        buf.push(b'\n');
+        push_json_line(buf, &line)?;
     }
     Ok(())
 }
@@ -420,10 +423,7 @@ pub fn apply_header_patch(header: &mut SessionHeader, patch: &SessionHeaderPatch
     if let Some(ts) = patch.updated_at_ms {
         header.updated_at_ms = header.updated_at_ms.max(ts);
     }
-    if let Some(seq) = patch.compacted_up_to_seq {
-        header.compacted_up_to_seq =
-            Some(header.compacted_up_to_seq.map_or(seq, |prev| prev.max(seq)));
-    }
+    header.compacted_up_to_seq = header.compacted_up_to_seq.max(patch.compacted_up_to_seq);
 }
 
 fn parse_u128_value(val: &Value) -> Option<u128> {
@@ -449,13 +449,12 @@ struct SeqEnvelope {
     _event: serde::de::IgnoredAny,
 }
 
-pub fn read_session_seqs(path: &Path) -> PersistenceResult<HashSet<u64>> {
-    let file = File::open(path)?;
+fn for_each_jsonl_line(file: File, mut visit: impl FnMut(&str)) -> std::io::Result<()> {
     let mut reader = BufReader::new(file);
     let mut raw_buf = Vec::new();
-    let mut seqs = HashSet::new();
     loop {
         raw_buf.clear();
+        // 按字节读行，避免崩溃截断的半个 UTF-8 序列中断整文件恢复
         if reader.read_until(b'\n', &mut raw_buf)? == 0 {
             break;
         }
@@ -463,9 +462,17 @@ pub fn read_session_seqs(path: &Path) -> PersistenceResult<HashSet<u64>> {
             continue;
         };
         let trimmed = line.trim().trim_start_matches('\u{FEFF}');
-        if trimmed.is_empty() {
-            continue;
+        if !trimmed.is_empty() {
+            visit(trimmed);
         }
+    }
+    Ok(())
+}
+
+pub fn read_session_seqs(path: &Path) -> PersistenceResult<HashSet<u64>> {
+    let file = File::open(path)?;
+    let mut seqs = HashSet::new();
+    for_each_jsonl_line(file, |trimmed| {
         let seq = match serde_json::from_str::<SeqEnvelope>(trimmed) {
             Ok(SeqEnvelope {
                 record: SeqRecord::Entry,
@@ -485,7 +492,7 @@ pub fn read_session_seqs(path: &Path) -> PersistenceResult<HashSet<u64>> {
         if let Some(seq) = seq {
             seqs.insert(seq);
         }
-    }
+    })?;
     Ok(seqs)
 }
 
@@ -552,8 +559,6 @@ pub(crate) fn scan_session_file(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    let mut reader = BufReader::new(file);
-    let mut raw_buf = Vec::new();
 
     let mut blob_cache = HashMap::new();
     let mut latest_selection = None;
@@ -568,19 +573,7 @@ pub(crate) fn scan_session_file(
     let mut observed_max_ts = 0u128;
     let mut observed_compacted: Option<u64> = None;
 
-    loop {
-        raw_buf.clear();
-        // 按字节读行，避免崩溃截断的半个 UTF-8 序列中断整文件恢复
-        if reader.read_until(b'\n', &mut raw_buf)? == 0 {
-            break;
-        }
-        let Ok(line) = std::str::from_utf8(&raw_buf) else {
-            continue;
-        };
-        let trimmed = line.trim().trim_start_matches('\u{FEFF}');
-        if trimmed.is_empty() {
-            continue;
-        }
+    for_each_jsonl_line(file, |trimmed| {
         if let Some(limit) = up_to_seq
             && let Ok(SeqEnvelope {
                 record: SeqRecord::Entry,
@@ -589,13 +582,13 @@ pub(crate) fn scan_session_file(
             }) = serde_json::from_str(trimmed)
             && seq > limit
         {
-            continue;
+            return;
         }
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
+            return;
         };
         let Some(record) = val.get("record").and_then(Value::as_str) else {
-            continue;
+            return;
         };
 
         match record {
@@ -623,16 +616,16 @@ pub(crate) fn scan_session_file(
             }
             "entry" => {
                 let Some(seq) = val.get("seq").and_then(Value::as_u64) else {
-                    continue;
+                    return;
                 };
                 if up_to_seq.is_some_and(|limit| seq > limit) {
-                    continue;
+                    return;
                 }
-                max_persisted_seq = Some(max_persisted_seq.map_or(seq, |m| m.max(seq)));
+                max_persisted_seq = max_persisted_seq.max(Some(seq));
                 let ts = val.get("ts").and_then(parse_u128_value).unwrap_or(0);
                 observed_max_ts = observed_max_ts.max(ts);
                 if !seen_seqs.insert(seq) {
-                    continue;
+                    return;
                 }
                 let ev_val = match val {
                     Value::Object(mut map) => map.remove("event"),
@@ -645,10 +638,7 @@ pub(crate) fn scan_session_file(
                             counted_surface += 1;
                         }
                         if let SessionEvent::Compaction { first_kept_seq, .. } = &event {
-                            observed_compacted = Some(
-                                observed_compacted
-                                    .map_or(*first_kept_seq, |p| p.max(*first_kept_seq)),
-                            );
+                            observed_compacted = observed_compacted.max(Some(*first_kept_seq));
                         }
                         if let Some(selection) = event.as_selection()
                             && latest_selection
@@ -680,7 +670,7 @@ pub(crate) fn scan_session_file(
             }
             _ => {}
         }
-    }
+    })?;
 
     let Some(mut header) = header else {
         return Ok(None);
@@ -699,20 +689,13 @@ pub(crate) fn scan_session_file(
         if let Some(ts) = patch.updated_at_ms {
             observed_max_ts = observed_max_ts.max(ts);
         }
-        if let Some(seq) = patch.compacted_up_to_seq {
-            observed_compacted = Some(observed_compacted.map_or(seq, |p| p.max(seq)));
-        }
+        observed_compacted = observed_compacted.max(patch.compacted_up_to_seq);
     }
 
     header.updated_at_ms = header.updated_at_ms.max(observed_max_ts);
     header.event_count = header.event_count.max(counted_events);
     header.surface_count = header.surface_count.max(counted_surface);
-    header.compacted_up_to_seq = match (header.compacted_up_to_seq, observed_compacted) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
+    header.compacted_up_to_seq = header.compacted_up_to_seq.max(observed_compacted);
 
     if load_entries {
         entries.sort_by_key(|e| e.seq);

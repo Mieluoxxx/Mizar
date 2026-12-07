@@ -51,27 +51,15 @@ pub fn release_base_url() -> String {
         .unwrap_or_else(|| DEFAULT_RELEASE_REPO_URL.to_string())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum PreId {
     Num(u64),
     Str(String),
 }
 
-impl Ord for PreId {
-    fn cmp(&self, other: &Self) -> Ordering {
-        match (self, other) {
-            (Self::Num(a), Self::Num(b)) => a.cmp(b),
-            (Self::Num(_), Self::Str(_)) => Ordering::Less,
-            (Self::Str(_), Self::Num(_)) => Ordering::Greater,
-            (Self::Str(a), Self::Str(b)) => a.cmp(b),
-        }
-    }
-}
-
-impl PartialOrd for PreId {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
+fn strip_v_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed)
 }
 
 /// 轻量 SemVer 2.0.0 版本号，用于精确比较正式版与预发布标签（`v0.1.0` > `v0.1.0-alpha.1`）。
@@ -85,15 +73,10 @@ pub struct SemVer {
 
 impl SemVer {
     pub fn parse(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim();
-        let without_v = trimmed
-            .strip_prefix('v')
-            .or_else(|| trimmed.strip_prefix('V'))
-            .unwrap_or(trimmed);
+        let without_v = strip_v_prefix(raw);
         let without_build = without_v
             .split_once('+')
-            .map(|(core, _)| core)
-            .unwrap_or(without_v);
+            .map_or(without_v, |(core, _)| core);
         let (core, pre_str) = match without_build.split_once('-') {
             Some((c, p)) if !p.is_empty() => (c, Some(p)),
             Some(_) => return None,
@@ -108,19 +91,21 @@ impl SemVer {
             return None;
         }
 
-        let mut pre = Vec::new();
-        if let Some(p) = pre_str {
-            for seg in p.split('.') {
-                if seg.is_empty() {
-                    return None;
-                }
-                if seg.bytes().all(|b| b.is_ascii_digit()) {
-                    pre.push(PreId::Num(seg.parse().ok()?));
-                } else {
-                    pre.push(PreId::Str(seg.to_string()));
-                }
-            }
-        }
+        let pre = match pre_str {
+            Some(p) => p
+                .split('.')
+                .map(|seg| {
+                    if seg.is_empty() {
+                        None
+                    } else if seg.bytes().all(|b| b.is_ascii_digit()) {
+                        seg.parse().ok().map(PreId::Num)
+                    } else {
+                        Some(PreId::Str(seg.to_string()))
+                    }
+                })
+                .collect::<Option<Vec<_>>>()?,
+            None => Vec::new(),
+        };
 
         Some(Self {
             major,
@@ -160,12 +145,7 @@ impl PartialOrd for SemVer {
 }
 
 pub fn normalize_tag(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let stripped = trimmed
-        .strip_prefix('v')
-        .or_else(|| trimmed.strip_prefix('V'))
-        .unwrap_or(trimmed);
-    format!("v{stripped}")
+    format!("v{}", strip_v_prefix(raw))
 }
 
 pub fn is_newer_version(candidate: &str, current: &str) -> bool {
@@ -214,15 +194,11 @@ pub async fn fetch_latest_tag(
         .map_err(|e| format!("请求最新版本失败：{e}"))?;
 
     if resp.status().is_redirection() {
-        if let Some(loc) = resp
+        return Ok(resp
             .headers()
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok())
-            && let Some(tag) = extract_tag_from_location_or_url(loc)
-        {
-            return Ok(Some(tag));
-        }
-        return Ok(None);
+            .and_then(extract_tag_from_location_or_url));
     }
 
     if resp.status().is_success() {
@@ -303,56 +279,27 @@ where
 }
 
 pub fn detect_release_target() -> Result<&'static str, String> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        Ok("aarch64-apple-darwin")
-    }
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    {
-        Ok("x86_64-apple-darwin")
-    }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        Ok("x86_64-unknown-linux-gnu")
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        Ok("aarch64-unknown-linux-gnu")
-    }
-    #[cfg(not(any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "macos", target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "aarch64"),
-    )))]
-    {
-        Err(
+    match (env::consts::OS, env::consts::ARCH) {
+        ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
+        ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
+        ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
+        ("linux", "aarch64") => Ok("aarch64-unknown-linux-gnu"),
+        _ => Err(
             "当前操作系统或架构暂不支持自动更新，请从 GitHub Releases 手动下载或源码编译"
                 .to_string(),
-        )
+        ),
     }
 }
 
 pub fn parse_checksum_for_asset(checksums: &str, asset_name: &str) -> Option<String> {
-    for line in checksums.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut parts = trimmed.split_whitespace();
-        let Some(hash) = parts.next() else {
-            continue;
-        };
-        let Some(file_part) = parts.next() else {
-            continue;
-        };
+    checksums.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let file_part = parts.next()?;
         let cleaned = file_part.trim_start_matches('*').trim_start_matches("./");
-        if cleaned == asset_name && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Some(hash.to_ascii_lowercase());
-        }
-    }
-    None
+        (cleaned == asset_name && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| hash.to_ascii_lowercase())
+    })
 }
 
 pub fn verify_archive_sha256(
@@ -508,11 +455,11 @@ pub fn stage_and_replace_binary(
 
 fn read_version_on_path() -> Option<String> {
     let out = Command::new("mizar").arg("--version").output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if text.is_empty() { None } else { Some(text) }
+    let text = out
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())?;
+    (!text.is_empty()).then_some(text)
 }
 
 async fn download_bytes(
@@ -560,28 +507,15 @@ pub async fn run_update_with_base_and_exe(
     };
 
     let current = current_version();
+    let current_ver = current.trim_start_matches('v');
     let has_newer = is_newer_version(&target_tag, current);
 
-    if opts.check_only {
-        if has_newer {
-            println!(
-                "发现新版本 {target_tag}（当前 v{}），运行 `mizar update` 更新",
-                current.trim_start_matches('v')
-            );
+    if opts.check_only || (!opts.force && !has_newer) {
+        if opts.check_only && has_newer {
+            println!("发现新版本 {target_tag}（当前 v{current_ver}），运行 `mizar update` 更新");
         } else {
-            println!(
-                "mizar 已是最新版本（当前 v{}，远端 {target_tag}）",
-                current.trim_start_matches('v')
-            );
+            println!("mizar 已是最新版本（当前 v{current_ver}，远端 {target_tag}）");
         }
-        return Ok(());
-    }
-
-    if !opts.force && !has_newer {
-        println!(
-            "mizar 已是最新版本（当前 v{}，远端 {target_tag}）",
-            current.trim_start_matches('v')
-        );
         return Ok(());
     }
 
@@ -601,10 +535,7 @@ pub async fn run_update_with_base_and_exe(
     let archive_url = format!("{base}/releases/download/{target_tag}/{archive_name}");
 
     if std::io::stdout().is_terminal() {
-        println!(
-            "正在更新 mizar：v{} -> {target_tag} ({target_triple})...",
-            current.trim_start_matches('v')
-        );
+        println!("正在更新 mizar：v{current_ver} -> {target_tag} ({target_triple})...");
     }
 
     let checksums_bytes = download_bytes(&client, &checksums_url, "checksums.txt").await?;
@@ -621,8 +552,7 @@ pub async fn run_update_with_base_and_exe(
     )?;
 
     println!(
-        "已将 mizar 从 v{} 更新至 {target_tag}（{}，校验输出：{reported}）",
-        current.trim_start_matches('v'),
+        "已将 mizar 从 v{current_ver} 更新至 {target_tag}（{}，校验输出：{reported}）",
         canonical_exe.display()
     );
 

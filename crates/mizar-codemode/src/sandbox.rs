@@ -163,44 +163,47 @@ impl NestedCallOutcome {
     }
 }
 
+fn format_outcome_counts(
+    outcomes: impl Iterator<Item = NestedCallOutcome>,
+    order: [NestedCallOutcome; 3],
+) -> String {
+    let mut counts = [0usize; 3];
+    for outcome in outcomes {
+        counts[outcome as usize] += 1;
+    }
+    order
+        .into_iter()
+        .filter_map(|outcome| {
+            let n = counts[outcome as usize];
+            (n > 0).then(|| format!("{n} {}", outcome.label()))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn format_failure_nested_summary(calls: &[CodemodeNestedCall]) -> String {
     if calls.is_empty() {
         return "Nested calls: 0 started".to_string();
     }
-
-    let mut succeeded = 0usize;
-    let mut failed = 0usize;
-    let mut unconfirmed = 0usize;
-    for call in calls {
-        match NestedCallOutcome::from_status(&call.status) {
-            NestedCallOutcome::Succeeded => succeeded += 1,
-            NestedCallOutcome::Failed => failed += 1,
-            NestedCallOutcome::Unconfirmed => unconfirmed += 1,
-        }
-    }
-
-    let mut counts = Vec::new();
-    if succeeded > 0 {
-        counts.push(format!("{succeeded} returned successfully"));
-    }
-    if failed > 0 {
-        counts.push(format!("{failed} returned error"));
-    }
-    if unconfirmed > 0 {
-        counts.push(format!("{unconfirmed} unconfirmed"));
-    }
-
-    let mut lines = vec![format!(
-        "Nested calls: {} started, {}",
-        calls.len(),
-        counts.join(", ")
-    )];
 
     let mut prioritized: Vec<(NestedCallOutcome, usize, &CodemodeNestedCall)> = calls
         .iter()
         .enumerate()
         .map(|(idx, call)| (NestedCallOutcome::from_status(&call.status), idx, call))
         .collect();
+    let header_counts = format_outcome_counts(
+        prioritized.iter().map(|(o, _, _)| *o),
+        [
+            NestedCallOutcome::Succeeded,
+            NestedCallOutcome::Failed,
+            NestedCallOutcome::Unconfirmed,
+        ],
+    );
+    let mut lines = vec![format!(
+        "Nested calls: {} started, {header_counts}",
+        calls.len()
+    )];
+
     prioritized.sort_by_key(|(outcome, idx, _)| (*outcome, *idx));
 
     for (outcome, _, call) in prioritized.iter().take(MAX_FAILURE_NESTED_DETAILS) {
@@ -214,30 +217,17 @@ fn format_failure_nested_summary(calls: &[CodemodeNestedCall]) -> String {
 
     if prioritized.len() > MAX_FAILURE_NESTED_DETAILS {
         let omitted = &prioritized[MAX_FAILURE_NESTED_DETAILS..];
-        let mut omitted_ok = 0usize;
-        let mut omitted_err = 0usize;
-        let mut omitted_unconfirmed = 0usize;
-        for (outcome, _, _) in omitted {
-            match outcome {
-                NestedCallOutcome::Succeeded => omitted_ok += 1,
-                NestedCallOutcome::Failed => omitted_err += 1,
-                NestedCallOutcome::Unconfirmed => omitted_unconfirmed += 1,
-            }
-        }
-        let mut omitted_parts = Vec::new();
-        if omitted_unconfirmed > 0 {
-            omitted_parts.push(format!("{omitted_unconfirmed} unconfirmed"));
-        }
-        if omitted_err > 0 {
-            omitted_parts.push(format!("{omitted_err} returned error"));
-        }
-        if omitted_ok > 0 {
-            omitted_parts.push(format!("{omitted_ok} returned successfully"));
-        }
+        let omitted_counts = format_outcome_counts(
+            omitted.iter().map(|(o, _, _)| *o),
+            [
+                NestedCallOutcome::Unconfirmed,
+                NestedCallOutcome::Failed,
+                NestedCallOutcome::Succeeded,
+            ],
+        );
         lines.push(format!(
-            "  ... ({} more omitted: {})",
-            omitted.len(),
-            omitted_parts.join(", ")
+            "  ... ({} more omitted: {omitted_counts})",
+            omitted.len()
         ));
     }
 
@@ -472,12 +462,10 @@ pub(crate) async fn run_script(
                 .set(
                     "__host_log",
                     Func::from(move |kind: String, text: String| {
-                        let line = if kind == "warn" {
-                            format!("[warn] {text}")
-                        } else if kind == "error" {
-                            format!("[error] {text}")
-                        } else {
-                            text
+                        let line = match kind.as_str() {
+                            "warn" => format!("[warn] {text}"),
+                            "error" => format!("[error] {text}"),
+                            _ => text,
                         };
                         logs_cb.lock().unwrap().push(line);
                     }),
@@ -637,13 +625,7 @@ pub(crate) async fn run_script(
                 .catch(&ctx)
                 .map_err(|e| format!("{e}"))?;
 
-            let ret_str = if awaited.is_null() || awaited.is_undefined() {
-                None
-            } else if let Some(s) = awaited.as_string() {
-                s.to_string().ok()
-            } else {
-                None
-            };
+            let ret_str = awaited.as_string().and_then(|s| s.to_string().ok());
             Ok(ret_str)
         }));
         tokio::select! {
@@ -728,16 +710,12 @@ pub(crate) async fn run_script(
             "Session store: previous values retained. This run's staged writes were discarded.";
         let calls_summary = format_failure_nested_summary(&calls_snapshot);
         sections.push(format!("{store_line}\n{calls_summary}"));
-        let mut full_err_to_append = None;
         if let Some(err) = &error_msg {
             let (bounded_err, err_truncated) = bound_failure_error_section(err);
             sections.push(format!("Script error:\n{bounded_err}"));
             if err_truncated {
-                full_err_to_append = Some(err.as_str());
+                suffix = Some(format!("Full script error:\n{err}"));
             }
-        }
-        if let Some(full_err) = full_err_to_append {
-            suffix = Some(format!("Full script error:\n{full_err}"));
         }
     } else {
         sections.push("Script completed".to_string());

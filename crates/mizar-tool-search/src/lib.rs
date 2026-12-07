@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use cordis::{BoxError, BoxFuture, Cleanup, Context, Inject, Plugin};
 use mizar_tools::{
     EVENT_TOOLS_CHANGE, ToolAnnotations, ToolCatalog, ToolDefinition, ToolExecutionMode,
-    ToolExposure, ToolOutput, ToolRuntime, ToolRuntimeInfo, ToolsContextExt,
+    ToolExposure, ToolNamespace, ToolOutput, ToolRuntime, ToolRuntimeInfo, ToolsContextExt,
 };
 use serde_json::{Value, json};
 
@@ -40,48 +40,29 @@ pub fn is_searchable_exposure(exposure: ToolExposure) -> bool {
     matches!(exposure, ToolExposure::Codemode | ToolExposure::Deferred)
 }
 
+fn is_mcp_identity(name: &str, namespace: Option<&ToolNamespace>) -> bool {
+    name.starts_with("mcp__") || namespace.is_some_and(|ns| ns.name.starts_with("mcp__"))
+}
+
 pub fn is_external_mcp_tool(info: &ToolRuntimeInfo) -> bool {
-    info.name.starts_with("mcp__")
-        || info
-            .namespace
-            .as_ref()
-            .is_some_and(|ns| ns.name.starts_with("mcp__"))
+    is_mcp_identity(&info.name, info.namespace.as_ref())
 }
 
 pub fn is_searchable_tool(info: &ToolRuntimeInfo) -> bool {
     is_searchable_exposure(info.exposure) && is_external_mcp_tool(info)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AutoEnableState {
-    Inactive,
-    Active,
-}
-
 fn searchable_definition(tool: &ToolDefinition) -> bool {
-    is_searchable_exposure(tool.exposure)
-        && (tool.name.starts_with("mcp__")
-            || tool
-                .namespace
-                .as_ref()
-                .is_some_and(|ns| ns.name.starts_with("mcp__")))
+    is_searchable_exposure(tool.exposure) && is_mcp_identity(&tool.name, tool.namespace.as_ref())
 }
 
-fn sync_auto_enable(tools: &ToolRuntime, state: &Mutex<AutoEnableState>) {
+fn sync_auto_enable(tools: &ToolRuntime, active: &Mutex<bool>) {
     let has_searchable = tools.has_matching_tool(searchable_definition);
-    let next = if has_searchable {
-        AutoEnableState::Active
-    } else {
-        AutoEnableState::Inactive
-    };
     let changed = {
-        let mut cur = state.lock().unwrap();
-        if *cur == next {
-            false
-        } else {
-            *cur = next;
-            true
-        }
+        let mut cur = active.lock().unwrap();
+        let changed = *cur != has_searchable;
+        *cur = has_searchable;
+        changed
     };
     if changed {
         tools.set_auto_default_active(TOOL_SEARCH_TOOL_NAME, Some(has_searchable));
@@ -231,7 +212,7 @@ impl Plugin for ToolSearchPlugin {
 
             let mut handles = vec![reg];
             if config.auto_enable {
-                let last_state = Arc::new(Mutex::new(AutoEnableState::Inactive));
+                let last_state = Arc::new(Mutex::new(false));
                 sync_auto_enable(&tools, &last_state);
                 let tools_sub = Arc::clone(&tools);
                 let last_sub = Arc::clone(&last_state);

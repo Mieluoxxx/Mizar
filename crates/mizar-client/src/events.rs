@@ -149,9 +149,7 @@ impl RunController {
     }
 
     pub fn start(&mut self, session_id: String, kind: ActiveTaskKind) -> (u64, CancellationToken) {
-        if let Some(prev) = self.active.take() {
-            prev.cancel.cancel();
-        }
+        self.abort_for_session_switch();
         self.next_run_id = self.next_run_id.wrapping_add(1).max(1);
         let run_id = self.next_run_id;
         let cancel = CancellationToken::new();
@@ -168,16 +166,8 @@ impl RunController {
 
     pub fn cancel_active(&mut self, steer: Option<PendingPrompt>) {
         if let Some(task) = self.active.as_mut() {
-            match steer {
-                Some(prompt) => {
-                    task.pending_steer = Some(prompt);
-                    task.user_cancelled = false;
-                }
-                None => {
-                    task.pending_steer = None;
-                    task.user_cancelled = true;
-                }
-            }
+            task.user_cancelled = steer.is_none();
+            task.pending_steer = steer;
             task.cancel.cancel();
         }
     }
@@ -221,17 +211,10 @@ impl RunController {
                 user_cancelled: false,
             });
         };
-        if let Some(rid) = run_id
-            && cur.run_id != rid
+        if run_id.is_some_and(|rid| cur.run_id != rid)
+            || msg_session_id.is_some_and(|sid| sid != cur.session_id || sid != current_session_id)
+            || cur.kind != expected_kind
         {
-            return None;
-        }
-        if let Some(sid) = msg_session_id
-            && (sid != cur.session_id || sid != current_session_id)
-        {
-            return None;
-        }
-        if cur.kind != expected_kind {
             return None;
         }
         self.active.take()
@@ -249,6 +232,31 @@ pub fn subscribe_session_events(
     })
 }
 
+struct SessionForwarder<'a, F> {
+    ctx: &'a Context,
+    active_session: Arc<RwLock<String>>,
+    send: F,
+    handles: Vec<DisposableHandle>,
+}
+
+impl<F: Fn(ClientEvent) + Clone + Send + Sync + 'static> SessionForwarder<'_, F> {
+    fn on<E: 'static>(
+        &mut self,
+        event: &str,
+        session_id: fn(&E) -> &str,
+        map: impl Fn(&E) -> ClientEvent + Send + Sync + 'static,
+    ) -> Result<(), CordisError> {
+        let active = Arc::clone(&self.active_session);
+        let send = self.send.clone();
+        self.handles.push(self.ctx.on(event, move |ev: &E| {
+            if *active.read().unwrap() == session_id(ev) {
+                send(map(ev));
+            }
+        })?);
+        Ok(())
+    }
+}
+
 /// 订阅当前会话相关的 Agent、压缩、轨迹与标题事件，并通过自定义闭包投递。
 pub fn subscribe_session_events_into<F>(
     ctx: &Context,
@@ -258,281 +266,168 @@ pub fn subscribe_session_events_into<F>(
 where
     F: Fn(ClientEvent) + Clone + Send + Sync + 'static,
 {
-    let mut handles = Vec::new();
-    let is_current = move |sid: &str| *session_id_rx.read().unwrap() == sid;
+    let mut sub = SessionForwarder {
+        ctx,
+        active_session: session_id_rx,
+        send,
+        handles: Vec::with_capacity(20),
+    };
 
-    {
-        let send = send.clone();
-        let check = is_current.clone();
-        handles.push(ctx.on(EVENT_AGENT_STATUS, move |ev: &AgentStatusEvent| {
-            if check(&ev.session.id) {
-                send(ClientEvent::Status(to_ui_status(ev.status)));
-            }
-        })?);
-    }
-    {
-        let send = send.clone();
-        let check = is_current.clone();
-        handles.push(
-            ctx.on(EVENT_AGENT_TURN_START, move |ev: &AgentTurnStartEvent| {
-                if check(&ev.session.id) {
-                    send(ClientEvent::TurnStart { turn: ev.turn });
-                }
-            })?,
-        );
-    }
-    {
-        let send = send.clone();
-        let check = is_current.clone();
-        handles.push(ctx.on(EVENT_AGENT_TURN_END, move |ev: &AgentTurnEndEvent| {
-            if check(&ev.session.id) {
-                send(ClientEvent::TurnEnd {
-                    reason: to_ui_turn_end_reason(ev.reason.clone()),
-                });
-            }
-        })?);
-    }
-    {
-        let send = send.clone();
-        let check = is_current.clone();
-        handles.push(
-            ctx.on(EVENT_AGENT_STEP_START, move |ev: &AgentStepStartEvent| {
-                if check(&ev.session.id) {
-                    send(ClientEvent::StepStart { ts_ms: ev.ts_ms });
-                }
-            })?,
-        );
-    }
-    {
-        let send = send.clone();
-        let check = is_current.clone();
-        handles.push(ctx.on(EVENT_AGENT_RETRY, move |ev: &AgentRetryEvent| {
-            if check(&ev.session.id) {
-                send(ClientEvent::StepRetrying {
-                    step: ev.step,
-                    attempt: ev.attempt,
-                    max_attempts: ev.max_attempts,
-                    delay_ms: ev.delay_ms,
-                    reason: ev.reason.clone(),
-                    reset_draft: ev.reset_draft,
-                    ts_ms: ev.ts_ms,
-                });
-            }
-        })?);
-    }
-    {
-        let send = send.clone();
-        let check = is_current.clone();
-        handles.push(ctx.on(
-            EVENT_AGENT_STEP_FIRST_TOKEN,
-            move |ev: &AgentStepFirstTokenEvent| {
-                if check(&ev.session.id) {
-                    send(ClientEvent::FirstToken { ts_ms: ev.ts_ms });
-                }
-            },
-        )?);
-    }
-    {
-        let send = send.clone();
-        let check = is_current.clone();
-        handles.push(ctx.on(EVENT_AGENT_STEP_END, move |ev: &AgentStepEndEvent| {
-            if check(&ev.session.id) {
-                send(ClientEvent::StepEnd {
-                    step: ev.step,
-                    ts_ms: ev.ts_ms,
-                    outcome: to_ui_step_outcome(&ev.outcome),
-                    usage: ev.usage,
-                });
-            }
-        })?);
-    }
-    {
-        let send = send.clone();
-        let check = is_current.clone();
-        handles.push(
-            ctx.on(EVENT_AGENT_TEXT_DELTA, move |ev: &AgentTextDeltaEvent| {
-                if check(&ev.session.id) {
-                    send(ClientEvent::TextDelta {
-                        text: ev.text.clone(),
-                        ts_ms: ev.ts_ms,
-                    });
-                }
-            })?,
-        );
-    }
-    {
-        let send = send.clone();
-        let check = is_current.clone();
-        handles.push(ctx.on(
-            EVENT_AGENT_REASONING_DELTA,
-            move |ev: &AgentReasoningDeltaEvent| {
-                if check(&ev.session.id) {
-                    send(ClientEvent::ReasoningDelta {
-                        text: ev.text.clone(),
-                        ts_ms: ev.ts_ms,
-                    });
-                }
-            },
-        )?);
-    }
-    {
-        let send = send.clone();
-        let check = is_current.clone();
-        handles.push(ctx.on(
-            EVENT_AGENT_TOOL_CALL_DRAFT,
-            move |ev: &AgentToolCallDraftEvent| {
-                if check(&ev.session.id) {
-                    send(ClientEvent::ToolCallDraft {
-                        call_id: ev.call_id.clone(),
-                        name: ev.name.clone(),
-                        arguments_delta: ev.arguments_delta.clone(),
-                        ts_ms: ev.ts_ms,
-                    });
-                }
-            },
-        )?);
-    }
-    {
-        let send = send.clone();
-        let check = is_current.clone();
-        handles.push(ctx.on(
-            EVENT_AGENT_TOOL_CALL_DRAFT_ID,
-            move |ev: &AgentToolCallDraftIdEvent| {
-                if check(&ev.session.id) {
-                    send(ClientEvent::ToolCallDraftId {
-                        previous_id: ev.previous_id.clone(),
-                        call_id: ev.call_id.clone(),
-                    });
-                }
-            },
-        )?);
-    }
-    {
-        let send = send.clone();
-        let check = is_current.clone();
-        handles.push(
-            ctx.on(EVENT_AGENT_TOOL_CALL, move |ev: &AgentToolCallEvent| {
-                if check(&ev.session.id) {
-                    send(ClientEvent::ToolCall(ev.call.clone()));
-                }
-            })?,
-        );
-    }
-    {
-        let send = send.clone();
-        let check = is_current.clone();
-        handles.push(
-            ctx.on(EVENT_AGENT_TOOL_UPDATE, move |ev: &AgentToolUpdateEvent| {
-                if check(&ev.session.id) {
-                    send(ClientEvent::ToolUpdate {
-                        call_id: ev.tool_call_id.clone(),
-                        name: ev.name.clone(),
-                        preview: ev.preview.clone(),
-                    });
-                }
-            })?,
-        );
-    }
-    {
-        let send = send.clone();
-        let check = is_current.clone();
-        handles.push(
-            ctx.on(EVENT_AGENT_TOOL_RESULT, move |ev: &AgentToolResultEvent| {
-                if check(&ev.session.id) {
-                    send(ClientEvent::ToolResult {
-                        call_id: ev.tool_call_id.clone(),
-                        name: ev.name.clone(),
-                        content: ev.content.clone(),
-                        is_error: ev.is_error,
-                        blocked: ev.blocked,
-                        details: ev.details.clone(),
-                    });
-                }
-            })?,
-        );
-    }
-    {
-        let send = send.clone();
-        let check = is_current.clone();
-        handles.push(ctx.on(EVENT_AGENT_USAGE, move |ev: &AgentUsageEvent| {
-            if check(&ev.session.id) {
-                send(ClientEvent::Usage(ev.usage));
-            }
-        })?);
-    }
-    {
-        let send = send.clone();
-        let check = is_current.clone();
-        handles.push(ctx.on(
-            EVENT_TRAJECTORY_ANOMALY,
-            move |ev: &TrajectoryAnomalyEvent| {
-                if check(&ev.session_id) {
-                    send(ClientEvent::Anomaly(ev.finding.summary.clone()));
-                }
-            },
-        )?);
-    }
-    {
-        let send = send.clone();
-        let check = is_current.clone();
-        handles.push(
-            ctx.on(EVENT_COMPACTION_START, move |ev: &CompactionStartEvent| {
-                if check(&ev.session_id) {
-                    send(ClientEvent::CompactionStarted {
-                        trigger: ev.trigger.as_str().to_string(),
-                    });
-                }
-            })?,
-        );
-    }
-    {
-        let send = send.clone();
-        let check = is_current.clone();
-        handles.push(ctx.on(
-            EVENT_COMPACTION_PROGRESS,
-            move |ev: &CompactionProgressEvent| {
-                if check(&ev.session_id) {
-                    send(ClientEvent::CompactionProgress {
-                        stage: ev.stage.clone(),
-                        delta_chars: ev.delta_chars,
-                    });
-                }
-            },
-        )?);
-    }
-    {
-        let send = send.clone();
-        let check = is_current.clone();
-        handles.push(
-            ctx.on(EVENT_COMPACTION_END, move |ev: &CompactionEndEvent| {
-                if check(&ev.session_id) {
-                    send(ClientEvent::CompactionFinished {
-                        outcome: ev.outcome.as_str().to_string(),
-                        tokens_before: Some(ev.tokens_before),
-                        tokens_after: Some(ev.tokens_after),
-                        first_kept_seq: ev.first_kept_seq,
-                        summary_preview: ev.summary_preview.clone(),
-                        message: ev.skipped_reason.clone(),
-                        is_manual: ev.trigger == CompactionTrigger::Manual,
-                    });
-                }
-            })?,
-        );
-    }
-    {
-        let send = send;
-        let check = is_current;
-        handles.push(ctx.on(
-            EVENT_SESSION_TITLE_UPDATED,
-            move |ev: &SessionTitleUpdatedPayload| {
-                if check(&ev.session.id) {
-                    send(ClientEvent::SessionTitleUpdated(ev.title.clone()));
-                }
-            },
-        )?);
-    }
+    sub.on(
+        EVENT_AGENT_STATUS,
+        |ev: &AgentStatusEvent| &ev.session.id,
+        |ev| ClientEvent::Status(to_ui_status(ev.status)),
+    )?;
+    sub.on(
+        EVENT_AGENT_TURN_START,
+        |ev: &AgentTurnStartEvent| &ev.session.id,
+        |ev| ClientEvent::TurnStart { turn: ev.turn },
+    )?;
+    sub.on(
+        EVENT_AGENT_TURN_END,
+        |ev: &AgentTurnEndEvent| &ev.session.id,
+        |ev| ClientEvent::TurnEnd {
+            reason: to_ui_turn_end_reason(ev.reason.clone()),
+        },
+    )?;
+    sub.on(
+        EVENT_AGENT_STEP_START,
+        |ev: &AgentStepStartEvent| &ev.session.id,
+        |ev| ClientEvent::StepStart { ts_ms: ev.ts_ms },
+    )?;
+    sub.on(
+        EVENT_AGENT_RETRY,
+        |ev: &AgentRetryEvent| &ev.session.id,
+        |ev| ClientEvent::StepRetrying {
+            step: ev.step,
+            attempt: ev.attempt,
+            max_attempts: ev.max_attempts,
+            delay_ms: ev.delay_ms,
+            reason: ev.reason.clone(),
+            reset_draft: ev.reset_draft,
+            ts_ms: ev.ts_ms,
+        },
+    )?;
+    sub.on(
+        EVENT_AGENT_STEP_FIRST_TOKEN,
+        |ev: &AgentStepFirstTokenEvent| &ev.session.id,
+        |ev| ClientEvent::FirstToken { ts_ms: ev.ts_ms },
+    )?;
+    sub.on(
+        EVENT_AGENT_STEP_END,
+        |ev: &AgentStepEndEvent| &ev.session.id,
+        |ev| ClientEvent::StepEnd {
+            step: ev.step,
+            ts_ms: ev.ts_ms,
+            outcome: to_ui_step_outcome(&ev.outcome),
+            usage: ev.usage,
+        },
+    )?;
+    sub.on(
+        EVENT_AGENT_TEXT_DELTA,
+        |ev: &AgentTextDeltaEvent| &ev.session.id,
+        |ev| ClientEvent::TextDelta {
+            text: ev.text.clone(),
+            ts_ms: ev.ts_ms,
+        },
+    )?;
+    sub.on(
+        EVENT_AGENT_REASONING_DELTA,
+        |ev: &AgentReasoningDeltaEvent| &ev.session.id,
+        |ev| ClientEvent::ReasoningDelta {
+            text: ev.text.clone(),
+            ts_ms: ev.ts_ms,
+        },
+    )?;
+    sub.on(
+        EVENT_AGENT_TOOL_CALL_DRAFT,
+        |ev: &AgentToolCallDraftEvent| &ev.session.id,
+        |ev| ClientEvent::ToolCallDraft {
+            call_id: ev.call_id.clone(),
+            name: ev.name.clone(),
+            arguments_delta: ev.arguments_delta.clone(),
+            ts_ms: ev.ts_ms,
+        },
+    )?;
+    sub.on(
+        EVENT_AGENT_TOOL_CALL_DRAFT_ID,
+        |ev: &AgentToolCallDraftIdEvent| &ev.session.id,
+        |ev| ClientEvent::ToolCallDraftId {
+            previous_id: ev.previous_id.clone(),
+            call_id: ev.call_id.clone(),
+        },
+    )?;
+    sub.on(
+        EVENT_AGENT_TOOL_CALL,
+        |ev: &AgentToolCallEvent| &ev.session.id,
+        |ev| ClientEvent::ToolCall(ev.call.clone()),
+    )?;
+    sub.on(
+        EVENT_AGENT_TOOL_UPDATE,
+        |ev: &AgentToolUpdateEvent| &ev.session.id,
+        |ev| ClientEvent::ToolUpdate {
+            call_id: ev.tool_call_id.clone(),
+            name: ev.name.clone(),
+            preview: ev.preview.clone(),
+        },
+    )?;
+    sub.on(
+        EVENT_AGENT_TOOL_RESULT,
+        |ev: &AgentToolResultEvent| &ev.session.id,
+        |ev| ClientEvent::ToolResult {
+            call_id: ev.tool_call_id.clone(),
+            name: ev.name.clone(),
+            content: ev.content.clone(),
+            is_error: ev.is_error,
+            blocked: ev.blocked,
+            details: ev.details.clone(),
+        },
+    )?;
+    sub.on(
+        EVENT_AGENT_USAGE,
+        |ev: &AgentUsageEvent| &ev.session.id,
+        |ev| ClientEvent::Usage(ev.usage),
+    )?;
+    sub.on(
+        EVENT_TRAJECTORY_ANOMALY,
+        |ev: &TrajectoryAnomalyEvent| &ev.session_id,
+        |ev| ClientEvent::Anomaly(ev.finding.summary.clone()),
+    )?;
+    sub.on(
+        EVENT_COMPACTION_START,
+        |ev: &CompactionStartEvent| &ev.session_id,
+        |ev| ClientEvent::CompactionStarted {
+            trigger: ev.trigger.as_str().to_string(),
+        },
+    )?;
+    sub.on(
+        EVENT_COMPACTION_PROGRESS,
+        |ev: &CompactionProgressEvent| &ev.session_id,
+        |ev| ClientEvent::CompactionProgress {
+            stage: ev.stage.clone(),
+            delta_chars: ev.delta_chars,
+        },
+    )?;
+    sub.on(
+        EVENT_COMPACTION_END,
+        |ev: &CompactionEndEvent| &ev.session_id,
+        |ev| ClientEvent::CompactionFinished {
+            outcome: ev.outcome.as_str().to_string(),
+            tokens_before: Some(ev.tokens_before),
+            tokens_after: Some(ev.tokens_after),
+            first_kept_seq: ev.first_kept_seq,
+            summary_preview: ev.summary_preview.clone(),
+            message: ev.skipped_reason.clone(),
+            is_manual: ev.trigger == CompactionTrigger::Manual,
+        },
+    )?;
+    sub.on(
+        EVENT_SESSION_TITLE_UPDATED,
+        |ev: &SessionTitleUpdatedPayload| &ev.session.id,
+        |ev| ClientEvent::SessionTitleUpdated(ev.title.clone()),
+    )?;
 
-    Ok(handles)
+    Ok(sub.handles)
 }
 
 /// 等待 `agentLoop`、`sessions`、`llm` 核心服务以及所有已挂载插件就绪（消除异步挂载竞态）。

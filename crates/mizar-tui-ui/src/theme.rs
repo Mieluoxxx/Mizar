@@ -465,6 +465,10 @@ pub fn env_prefers_light() -> Option<bool> {
     Some(matches!(bg, 7 | 15))
 }
 
+const fn rgb(r: u8, g: u8, b: u8) -> Color {
+    Color::Rgb(r, g, b)
+}
+
 impl Theme {
     pub fn from_preset(preset: ThemePreset, probed: Option<&TerminalColors>) -> Self {
         let truecolor = detect_truecolor_support();
@@ -494,180 +498,136 @@ impl Theme {
 
     /// 雾蓝深色（`dsh-TUI` Gentle Mist Blue Dark）。
     pub fn mist_dark() -> Self {
-        let bg = Rgb8::new(22, 26, 34);
         let accent = Rgb8::new(125, 161, 222); // #7da1de
-        let text = Rgb8::new(232, 236, 242);
         Self {
             id: "mist-dark",
             is_light: false,
             truecolor: true,
-            panel_bg: Rgb8::new(28, 33, 43).to_color(),
-            card_bg: Rgb8::new(30, 36, 46).to_color(),
-            card_bg_alt: Rgb8::new(36, 43, 56).to_color(),
-            user_bg: Rgb8::new(38, 46, 61).to_color(),
-            selection_bg: Rgb8::new(62, 95, 150).to_color(),
-            selection_fg: Rgb8::new(250, 252, 255).to_color(),
-            text: text.to_color(),
-            text_muted: Rgb8::new(150, 160, 178).to_color(),
-            text_dim: Rgb8::new(98, 108, 124).to_color(),
+            panel_bg: rgb(28, 33, 43),
+            card_bg: rgb(30, 36, 46),
+            card_bg_alt: rgb(36, 43, 56),
+            user_bg: rgb(38, 46, 61),
+            selection_bg: rgb(62, 95, 150),
+            selection_fg: rgb(250, 252, 255),
+            text: rgb(232, 236, 242),
+            text_muted: rgb(150, 160, 178),
+            text_dim: rgb(98, 108, 124),
             accent: accent.to_color(),
-            accent_soft: mix_oklab(accent, bg, 0.35).to_color(),
-            link: Rgb8::new(116, 178, 247).to_color(),
-            border: Rgb8::new(62, 72, 92).to_color(),
+            accent_soft: mix_oklab(accent, Rgb8::new(22, 26, 34), 0.35).to_color(),
+            link: rgb(116, 178, 247),
+            border: rgb(62, 72, 92),
             border_focus: accent.to_color(),
-            border_busy: Rgb8::new(230, 180, 90).to_color(),
-            border_plan: Rgb8::new(136, 192, 160).to_color(),
-            success: Rgb8::new(126, 211, 148).to_color(),
-            warning: Rgb8::new(240, 192, 96).to_color(),
-            error: Rgb8::new(242, 118, 130).to_color(),
-            info: Rgb8::new(125, 161, 222).to_color(),
-            magenta: Rgb8::new(196, 152, 238).to_color(),
-            diff_add_fg: Rgb8::new(138, 222, 156).to_color(),
-            diff_add_bg: Rgb8::new(26, 48, 35).to_color(),
-            diff_add_word_bg: Rgb8::new(45, 92, 62).to_color(),
-            diff_del_fg: Rgb8::new(242, 132, 142).to_color(),
-            diff_del_bg: Rgb8::new(56, 29, 34).to_color(),
-            diff_del_word_bg: Rgb8::new(108, 46, 54).to_color(),
-            code_fg: Rgb8::new(165, 214, 255).to_color(),
-            code_bg: Rgb8::new(34, 40, 52).to_color(),
-            syntax_keyword: Rgb8::new(138, 173, 244).to_color(),
-            syntax_string: Rgb8::new(166, 218, 149).to_color(),
-            syntax_comment: Rgb8::new(110, 118, 136).to_color(),
-            syntax_number: Rgb8::new(245, 169, 127).to_color(),
-            syntax_type: Rgb8::new(238, 212, 159).to_color(),
+            border_busy: rgb(230, 180, 90),
+            border_plan: rgb(136, 192, 160),
+            success: rgb(126, 211, 148),
+            warning: rgb(240, 192, 96),
+            error: rgb(242, 118, 130),
+            info: accent.to_color(),
+            magenta: rgb(196, 152, 238),
+            diff_add_fg: rgb(138, 222, 156),
+            diff_add_bg: rgb(26, 48, 35),
+            diff_add_word_bg: rgb(45, 92, 62),
+            diff_del_fg: rgb(242, 132, 142),
+            diff_del_bg: rgb(56, 29, 34),
+            diff_del_word_bg: rgb(108, 46, 54),
+            code_fg: rgb(165, 214, 255),
+            code_bg: rgb(34, 40, 52),
+            syntax_keyword: rgb(138, 173, 244),
+            syntax_string: rgb(166, 218, 149),
+            syntax_comment: rgb(110, 118, 136),
+            syntax_number: rgb(245, 169, 127),
+            syntax_type: rgb(238, 212, 159),
             context_segments: [
-                Rgb8::new(136, 152, 178).to_color(),
-                Rgb8::new(125, 161, 222).to_color(),
-                Rgb8::new(126, 211, 148).to_color(),
-                Rgb8::new(196, 152, 238).to_color(),
-                Rgb8::new(240, 192, 96).to_color(),
+                rgb(136, 152, 178),
+                rgb(125, 161, 222),
+                rgb(126, 211, 148),
+                rgb(196, 152, 238),
+                rgb(240, 192, 96),
             ],
-            context_free: Rgb8::new(42, 48, 60).to_color(),
-            pill_success: (
-                Rgb8::new(142, 228, 164).to_color(),
-                Rgb8::new(31, 62, 42).to_color(),
-            ),
-            pill_error: (
-                Rgb8::new(252, 142, 152).to_color(),
-                Rgb8::new(74, 31, 38).to_color(),
-            ),
-            pill_warning: (
-                Rgb8::new(248, 206, 114).to_color(),
-                Rgb8::new(72, 56, 26).to_color(),
-            ),
-            pill_danger: (
-                Rgb8::new(255, 245, 245).to_color(),
-                Rgb8::new(178, 44, 58).to_color(),
-            ),
-            pill_mode: (
-                Rgb8::new(238, 252, 255).to_color(),
-                Rgb8::new(34, 110, 134).to_color(),
-            ),
-            pill_owner: (
-                Rgb8::new(240, 247, 255).to_color(),
-                Rgb8::new(48, 92, 168).to_color(),
-            ),
-            pill_neutral: (
-                Rgb8::new(208, 218, 234).to_color(),
-                Rgb8::new(48, 56, 72).to_color(),
-            ),
+            context_free: rgb(42, 48, 60),
+            pill_success: (rgb(142, 228, 164), rgb(31, 62, 42)),
+            pill_error: (rgb(252, 142, 152), rgb(74, 31, 38)),
+            pill_warning: (rgb(248, 206, 114), rgb(72, 56, 26)),
+            pill_danger: (rgb(255, 245, 245), rgb(178, 44, 58)),
+            pill_mode: (rgb(238, 252, 255), rgb(34, 110, 134)),
+            pill_owner: (rgb(240, 247, 255), rgb(48, 92, 168)),
+            pill_neutral: (rgb(208, 218, 234), rgb(48, 56, 72)),
             effort_colors: [
-                Rgb8::new(110, 118, 134).to_color(),
-                Rgb8::new(128, 156, 196).to_color(),
-                Rgb8::new(125, 161, 222).to_color(),
-                Rgb8::new(146, 152, 235).to_color(),
-                Rgb8::new(186, 144, 238).to_color(),
-                Rgb8::new(228, 132, 202).to_color(),
-                Rgb8::new(244, 118, 128).to_color(),
+                rgb(110, 118, 134),
+                rgb(128, 156, 196),
+                rgb(125, 161, 222),
+                rgb(146, 152, 235),
+                rgb(186, 144, 238),
+                rgb(228, 132, 202),
+                rgb(244, 118, 128),
             ],
         }
     }
 
     /// 雾蓝浅色（`dsh-TUI` Gentle Mist Blue Light）。
     pub fn mist_light() -> Self {
-        let accent = Rgb8::new(58, 102, 178);
+        let accent = rgb(58, 102, 178);
         Self {
             id: "mist-light",
             is_light: true,
             truecolor: true,
-            panel_bg: Rgb8::new(245, 247, 251).to_color(),
-            card_bg: Rgb8::new(240, 244, 250).to_color(),
-            card_bg_alt: Rgb8::new(233, 238, 247).to_color(),
-            user_bg: Rgb8::new(228, 236, 249).to_color(),
-            selection_bg: Rgb8::new(184, 208, 244).to_color(),
-            selection_fg: Rgb8::new(24, 30, 42).to_color(),
-            text: Rgb8::new(52, 57, 69).to_color(), // #343945
-            text_muted: Rgb8::new(104, 114, 132).to_color(),
-            text_dim: Rgb8::new(148, 156, 172).to_color(),
-            accent: accent.to_color(),
-            accent_soft: Rgb8::new(106, 144, 206).to_color(),
-            link: Rgb8::new(36, 98, 188).to_color(),
-            border: Rgb8::new(204, 212, 226).to_color(),
-            border_focus: accent.to_color(),
-            border_busy: Rgb8::new(196, 128, 28).to_color(),
-            border_plan: Rgb8::new(52, 138, 96).to_color(),
-            success: Rgb8::new(34, 134, 72).to_color(),
-            warning: Rgb8::new(184, 118, 14).to_color(),
-            error: Rgb8::new(196, 48, 66).to_color(),
-            info: accent.to_color(),
-            magenta: Rgb8::new(136, 68, 188).to_color(),
-            diff_add_fg: Rgb8::new(26, 118, 62).to_color(),
-            diff_add_bg: Rgb8::new(230, 247, 236).to_color(),
-            diff_add_word_bg: Rgb8::new(188, 232, 202).to_color(),
-            diff_del_fg: Rgb8::new(184, 42, 58).to_color(),
-            diff_del_bg: Rgb8::new(252, 234, 236).to_color(),
-            diff_del_word_bg: Rgb8::new(244, 194, 200).to_color(),
-            code_fg: Rgb8::new(40, 88, 160).to_color(),
-            code_bg: Rgb8::new(236, 240, 248).to_color(),
-            syntax_keyword: Rgb8::new(44, 88, 172).to_color(),
-            syntax_string: Rgb8::new(38, 128, 72).to_color(),
-            syntax_comment: Rgb8::new(136, 144, 160).to_color(),
-            syntax_number: Rgb8::new(186, 92, 24).to_color(),
-            syntax_type: Rgb8::new(136, 86, 168).to_color(),
+            panel_bg: rgb(245, 247, 251),
+            card_bg: rgb(240, 244, 250),
+            card_bg_alt: rgb(233, 238, 247),
+            user_bg: rgb(228, 236, 249),
+            selection_bg: rgb(184, 208, 244),
+            selection_fg: rgb(24, 30, 42),
+            text: rgb(52, 57, 69), // #343945
+            text_muted: rgb(104, 114, 132),
+            text_dim: rgb(148, 156, 172),
+            accent,
+            accent_soft: rgb(106, 144, 206),
+            link: rgb(36, 98, 188),
+            border: rgb(204, 212, 226),
+            border_focus: accent,
+            border_busy: rgb(196, 128, 28),
+            border_plan: rgb(52, 138, 96),
+            success: rgb(34, 134, 72),
+            warning: rgb(184, 118, 14),
+            error: rgb(196, 48, 66),
+            info: accent,
+            magenta: rgb(136, 68, 188),
+            diff_add_fg: rgb(26, 118, 62),
+            diff_add_bg: rgb(230, 247, 236),
+            diff_add_word_bg: rgb(188, 232, 202),
+            diff_del_fg: rgb(184, 42, 58),
+            diff_del_bg: rgb(252, 234, 236),
+            diff_del_word_bg: rgb(244, 194, 200),
+            code_fg: rgb(40, 88, 160),
+            code_bg: rgb(236, 240, 248),
+            syntax_keyword: rgb(44, 88, 172),
+            syntax_string: rgb(38, 128, 72),
+            syntax_comment: rgb(136, 144, 160),
+            syntax_number: rgb(186, 92, 24),
+            syntax_type: rgb(136, 86, 168),
             context_segments: [
-                Rgb8::new(112, 126, 148).to_color(),
-                Rgb8::new(66, 114, 194).to_color(),
-                Rgb8::new(46, 152, 92).to_color(),
-                Rgb8::new(146, 82, 198).to_color(),
-                Rgb8::new(204, 134, 28).to_color(),
+                rgb(112, 126, 148),
+                rgb(66, 114, 194),
+                rgb(46, 152, 92),
+                rgb(146, 82, 198),
+                rgb(204, 134, 28),
             ],
-            context_free: Rgb8::new(224, 229, 238).to_color(),
-            pill_success: (
-                Rgb8::new(22, 108, 54).to_color(),
-                Rgb8::new(214, 242, 224).to_color(),
-            ),
-            pill_error: (
-                Rgb8::new(178, 34, 52).to_color(),
-                Rgb8::new(250, 222, 226).to_color(),
-            ),
-            pill_warning: (
-                Rgb8::new(148, 92, 10).to_color(),
-                Rgb8::new(252, 238, 204).to_color(),
-            ),
-            pill_danger: (
-                Rgb8::new(255, 255, 255).to_color(),
-                Rgb8::new(192, 42, 58).to_color(),
-            ),
-            pill_mode: (
-                Rgb8::new(255, 255, 255).to_color(),
-                Rgb8::new(28, 124, 148).to_color(),
-            ),
-            pill_owner: (
-                Rgb8::new(255, 255, 255).to_color(),
-                Rgb8::new(48, 96, 178).to_color(),
-            ),
-            pill_neutral: (
-                Rgb8::new(56, 66, 84).to_color(),
-                Rgb8::new(226, 232, 242).to_color(),
-            ),
+            context_free: rgb(224, 229, 238),
+            pill_success: (rgb(22, 108, 54), rgb(214, 242, 224)),
+            pill_error: (rgb(178, 34, 52), rgb(250, 222, 226)),
+            pill_warning: (rgb(148, 92, 10), rgb(252, 238, 204)),
+            pill_danger: (rgb(255, 255, 255), rgb(192, 42, 58)),
+            pill_mode: (rgb(255, 255, 255), rgb(28, 124, 148)),
+            pill_owner: (rgb(255, 255, 255), rgb(48, 96, 178)),
+            pill_neutral: (rgb(56, 66, 84), rgb(226, 232, 242)),
             effort_colors: [
-                Rgb8::new(142, 148, 162).to_color(),
-                Rgb8::new(88, 124, 168).to_color(),
-                Rgb8::new(58, 102, 178).to_color(),
-                Rgb8::new(98, 96, 192).to_color(),
-                Rgb8::new(142, 72, 194).to_color(),
-                Rgb8::new(186, 56, 152).to_color(),
-                Rgb8::new(196, 44, 62).to_color(),
+                rgb(142, 148, 162),
+                rgb(88, 124, 168),
+                rgb(58, 102, 178),
+                rgb(98, 96, 192),
+                rgb(142, 72, 194),
+                rgb(186, 56, 152),
+                rgb(196, 44, 62),
             ],
         }
     }
@@ -676,15 +636,15 @@ impl Theme {
     pub fn sakura_dark() -> Self {
         let mut t = Self::mist_dark();
         t.id = "sakura-dark";
-        let accent = Rgb8::new(236, 156, 184);
-        t.accent = accent.to_color();
-        t.accent_soft = Rgb8::new(182, 120, 146).to_color();
-        t.border_focus = accent.to_color();
-        t.link = Rgb8::new(244, 174, 198).to_color();
-        t.user_bg = Rgb8::new(46, 36, 44).to_color();
-        t.card_bg = Rgb8::new(34, 29, 36).to_color();
-        t.card_bg_alt = Rgb8::new(42, 36, 44).to_color();
-        t.selection_bg = Rgb8::new(138, 78, 102).to_color();
+        let accent = rgb(236, 156, 184);
+        t.accent = accent;
+        t.accent_soft = rgb(182, 120, 146);
+        t.border_focus = accent;
+        t.link = rgb(244, 174, 198);
+        t.user_bg = rgb(46, 36, 44);
+        t.card_bg = rgb(34, 29, 36);
+        t.card_bg_alt = rgb(42, 36, 44);
+        t.selection_bg = rgb(138, 78, 102);
         t
     }
 
@@ -727,30 +687,24 @@ impl Theme {
             (l_bg + 0.52).clamp(0.64, 0.82)
         };
 
-        let (h_blue, s_blue) = hue_sat(4, 232.0, 0.68);
-        let (h_green, s_green) = hue_sat(2, 158.0, 0.72);
-        let (h_red, s_red) = hue_sat(1, 20.0, 0.84);
-        let (h_yellow, s_yellow) = hue_sat(3, 82.0, 0.85);
-        let (h_magenta, s_magenta) = hue_sat(5, 295.0, 0.62);
-        let (h_cyan, s_cyan) = hue_sat(6, 202.0, 0.72);
-
-        let accent = okhsl_to_rgb(h_blue, s_blue, target_accent_l);
-        let success = okhsl_to_rgb(h_green, s_green, target_accent_l);
-        let error = okhsl_to_rgb(h_red, s_red, target_accent_l);
-        let warning = okhsl_to_rgb(h_yellow, s_yellow, target_accent_l);
-        let magenta = okhsl_to_rgb(h_magenta, s_magenta, target_accent_l);
-        let cyan = okhsl_to_rgb(h_cyan, s_cyan, target_accent_l);
+        let synth = |slot, h, s| {
+            let (hh, ss) = hue_sat(slot, h, s);
+            okhsl_to_rgb(hh, ss, target_accent_l)
+        };
+        let (h_blue, _) = hue_sat(4, 232.0, 0.68);
+        let accent = synth(4, 232.0, 0.68);
+        let success = synth(2, 158.0, 0.72);
+        let error = synth(1, 20.0, 0.84);
+        let warning = synth(3, 82.0, 0.85);
+        let magenta = synth(5, 295.0, 0.62);
+        let cyan = synth(6, 202.0, 0.72);
 
         let text = colors
             .foreground
             .unwrap_or_else(|| okhsl_to_rgb(h_blue, 0.06, target_fg_l));
-        let text_muted = mix_oklab(text, bg, 0.38);
-        let text_dim = mix_oklab(text, bg, 0.58);
-        let panel_bg = mix_oklab(bg, text, if is_light { 0.04 } else { 0.05 });
-        let card_bg = mix_oklab(bg, text, if is_light { 0.07 } else { 0.08 });
-        let card_bg_alt = mix_oklab(bg, text, if is_light { 0.11 } else { 0.12 });
-        let user_bg = mix_oklab(bg, accent, if is_light { 0.14 } else { 0.18 });
-        let border = mix_oklab(bg, text, if is_light { 0.22 } else { 0.24 });
+        let mix_bg = |other: Rgb8, amt: f64| mix_oklab(bg, other, amt).to_color();
+        let step = |light_amt, dark_amt| if is_light { light_amt } else { dark_amt };
+        let card_bg_alt = mix_bg(text, step(0.11, 0.12));
 
         let mut base = if is_light {
             Self::mist_light()
@@ -759,19 +713,19 @@ impl Theme {
         };
         base.id = "system";
         base.is_light = is_light;
-        base.panel_bg = panel_bg.to_color();
-        base.card_bg = card_bg.to_color();
-        base.card_bg_alt = card_bg_alt.to_color();
-        base.user_bg = user_bg.to_color();
-        base.selection_bg = mix_oklab(bg, accent, 0.38).to_color();
+        base.panel_bg = mix_bg(text, step(0.04, 0.05));
+        base.card_bg = mix_bg(text, step(0.07, 0.08));
+        base.card_bg_alt = card_bg_alt;
+        base.user_bg = mix_bg(accent, step(0.14, 0.18));
+        base.selection_bg = mix_bg(accent, 0.38);
         base.selection_fg = text.to_color();
         base.text = text.to_color();
-        base.text_muted = text_muted.to_color();
-        base.text_dim = text_dim.to_color();
+        base.text_muted = mix_oklab(text, bg, 0.38).to_color();
+        base.text_dim = mix_oklab(text, bg, 0.58).to_color();
         base.accent = accent.to_color();
         base.accent_soft = mix_oklab(accent, bg, 0.35).to_color();
         base.link = cyan.to_color();
-        base.border = border.to_color();
+        base.border = mix_bg(text, step(0.22, 0.24));
         base.border_focus = accent.to_color();
         base.border_busy = warning.to_color();
         base.border_plan = success.to_color();
@@ -781,15 +735,15 @@ impl Theme {
         base.info = accent.to_color();
         base.magenta = magenta.to_color();
         base.diff_add_fg = success.to_color();
-        base.diff_add_bg = mix_oklab(bg, success, 0.14).to_color();
-        base.diff_add_word_bg = mix_oklab(bg, success, 0.32).to_color();
+        base.diff_add_bg = mix_bg(success, 0.14);
+        base.diff_add_word_bg = mix_bg(success, 0.32);
         base.diff_del_fg = error.to_color();
-        base.diff_del_bg = mix_oklab(bg, error, 0.14).to_color();
-        base.diff_del_word_bg = mix_oklab(bg, error, 0.32).to_color();
-        base.pill_success = (success.to_color(), mix_oklab(bg, success, 0.20).to_color());
-        base.pill_error = (error.to_color(), mix_oklab(bg, error, 0.20).to_color());
-        base.pill_warning = (warning.to_color(), mix_oklab(bg, warning, 0.20).to_color());
-        base.pill_neutral = (text.to_color(), card_bg_alt.to_color());
+        base.diff_del_bg = mix_bg(error, 0.14);
+        base.diff_del_word_bg = mix_bg(error, 0.32);
+        base.pill_success = (success.to_color(), mix_bg(success, 0.20));
+        base.pill_error = (error.to_color(), mix_bg(error, 0.20));
+        base.pill_warning = (warning.to_color(), mix_bg(warning, 0.20));
+        base.pill_neutral = (text.to_color(), card_bg_alt);
         base
     }
 

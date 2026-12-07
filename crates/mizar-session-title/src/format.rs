@@ -174,16 +174,13 @@ pub fn parse_model_ref(raw: &str) -> Option<(Option<String>, String)> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Some((provider, model)) = trimmed.split_once('/') {
-        let p = provider.trim();
-        let m = model.trim();
-        if !p.is_empty() && !m.is_empty() {
-            return Some((Some(p.to_string()), m.to_string()));
-        }
-        if !m.is_empty() {
-            return Some((None, m.to_string()));
-        }
+    let Some((provider, model)) = trimmed.split_once('/') else {
+        return Some((None, trimmed.to_string()));
+    };
+    let m = model.trim();
+    if m.is_empty() {
         return None;
     }
-    Some((None, trimmed.to_string()))
+    let p = provider.trim();
+    Some(((!p.is_empty()).then(|| p.to_string()), m.to_string()))
 }

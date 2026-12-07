@@ -66,7 +66,7 @@ use mizar_tools_coding::{CodingToolsConfig, CodingToolsPreset, EnsureBinFn};
 #[cfg(feature = "trajectory")]
 use mizar_trajectory::{RepeatGuardConfig, TrajectoryConfig};
 
-use plugins::{ModuleSpec, SpineModuleMeta};
+use plugins::ModuleSpec;
 
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
@@ -148,31 +148,17 @@ impl AgentSpineConfig {
     #[cfg(feature = "coding")]
     pub fn coding(workspace: impl Into<PathBuf>) -> Self {
         let ws = workspace.into();
+        let tools_mode = AgentToolsMode::Coding {
+            coding: CodingToolsConfig::new(&ws),
+            tool_search: ToolSearchConfig::default(),
+            codemode: CodemodeConfig::default(),
+            mcp: McpPluginConfig::new(&ws),
+            skills: SkillsConfig::new(&ws),
+            instructions: InstructionsConfig::new(&ws),
+        };
         Self {
-            workspace: ws.clone(),
-            identity: None,
-            personality: None,
-            agent: AgentLoopConfig::default(),
-            tools_mode: AgentToolsMode::Coding {
-                coding: CodingToolsConfig::new(&ws),
-                tool_search: ToolSearchConfig::default(),
-                codemode: CodemodeConfig::default(),
-                mcp: McpPluginConfig::new(&ws),
-                skills: SkillsConfig::new(&ws),
-                instructions: InstructionsConfig::new(&ws),
-            },
-            include_tools: None,
-            exclude_tools: Vec::new(),
-            #[cfg(feature = "trajectory")]
-            trajectory: Some(TrajectoryConfig::default()),
-            #[cfg(feature = "trajectory")]
-            repeat_guard: Some(RepeatGuardConfig::default()),
-            #[cfg(feature = "compaction")]
-            compaction: Some(CompactionConfig::default()),
-            #[cfg(feature = "session-title")]
-            session_title: Some(SessionTitleConfig::default()),
-            sessions_dir: None,
-            disabled_plugins: Vec::new(),
+            tools_mode,
+            ..Self::new(ws)
         }
     }
 
@@ -279,22 +265,14 @@ impl Plugin for AgentSpinePlugin {
                 )),
                 allow(unused_mut)
             )]
-            let mut specs: Vec<(SpineModuleMeta, ModuleSpec)> = Vec::new();
+            let mut specs: Vec<ModuleSpec> = Vec::new();
 
             // 在 `instructions` / `skills` 之前装配 `compaction`：
             // 使同一次 `agent/pre-step` 中先完成压缩推进 `compacted_up_to_seq`，
             // 随后指令与技能立即可见新压缩边界并当步完成重注/激活。
             #[cfg(feature = "compaction")]
             if let Some(compaction_cfg) = config.compaction {
-                specs.push((
-                    SpineModuleMeta {
-                        id: "compaction".to_string(),
-                        label: "上下文压缩".to_string(),
-                        description: "缓存感知尾部剪枝、结构化检查点摘要与压后写文件守卫"
-                            .to_string(),
-                    },
-                    ModuleSpec::Compaction(compaction_cfg),
-                ));
+                specs.push(ModuleSpec::Compaction(compaction_cfg));
             }
 
             match config.tools_mode {
@@ -303,23 +281,10 @@ impl Plugin for AgentSpinePlugin {
                 }
                 #[cfg(feature = "legacy")]
                 AgentToolsMode::Legacy => {
-                    specs.push((
-                        SpineModuleMeta {
-                            id: "tool-time".to_string(),
-                            label: "时间工具".to_string(),
-                            description: "提供只读当前时间查询工具 (get_time)".to_string(),
-                        },
+                    specs.extend([
                         ModuleSpec::ToolTime,
-                    ));
-                    specs.push((
-                        SpineModuleMeta {
-                            id: "tool-fs".to_string(),
-                            label: "只读文件工具".to_string(),
-                            description: "提供工作区只读列表与读文件工具 (list_dir / read_file)"
-                                .to_string(),
-                        },
                         ModuleSpec::ToolFs(ToolFsConfig::new(config.workspace)),
-                    ));
+                    ]);
                 }
                 #[cfg(feature = "coding")]
                 AgentToolsMode::Coding {
@@ -330,93 +295,29 @@ impl Plugin for AgentSpinePlugin {
                     skills,
                     instructions,
                 } => {
-                    specs.push((
-                        SpineModuleMeta {
-                            id: "tools-coding".to_string(),
-                            label: "基础编程工具".to_string(),
-                            description: "提供 read / bash / edit / write / grep / find 编程工具"
-                                .to_string(),
-                        },
+                    specs.extend([
                         ModuleSpec::ToolsCoding(coding),
-                    ));
-                    specs.push((
-                        SpineModuleMeta {
-                            id: "tool-search".to_string(),
-                            label: "延迟工具检索".to_string(),
-                            description: "按需检索与激活延迟工具及 MCP 工具 (tool_search)"
-                                .to_string(),
-                        },
                         ModuleSpec::ToolSearch(tool_search),
-                    ));
-                    specs.push((
-                        SpineModuleMeta {
-                            id: "codemode".to_string(),
-                            label: "脚本执行沙箱".to_string(),
-                            description: "按需通过 QuickJS 沙箱编排工具调用".to_string(),
-                        },
                         ModuleSpec::Codemode(codemode),
-                    ));
-                    specs.push((
-                        SpineModuleMeta {
-                            id: "mcp".to_string(),
-                            label: "MCP 客户端".to_string(),
-                            description: "连接外部 MCP 服务器并暴露其工具与提示词".to_string(),
-                        },
                         ModuleSpec::Mcp(mcp),
-                    ));
-                    specs.push((
-                        SpineModuleMeta {
-                            id: "skills".to_string(),
-                            label: "技能加载器".to_string(),
-                            description: "发现并按需激活全局与项目级 Skill 扩展".to_string(),
-                        },
                         ModuleSpec::Skills(skills),
-                    ));
-                    specs.push((
-                        SpineModuleMeta {
-                            id: "instructions".to_string(),
-                            label: "项目指令".to_string(),
-                            description: "自动发现并注入 AGENTS.md / CLAUDE.md 指令规范"
-                                .to_string(),
-                        },
                         ModuleSpec::Instructions(instructions),
-                    ));
+                    ]);
                 }
             }
 
             #[cfg(feature = "session-title")]
             if let Some(st_cfg) = config.session_title {
-                specs.push((
-                    SpineModuleMeta {
-                        id: "session-title".to_string(),
-                        label: "会话标题".to_string(),
-                        description: "后台基于用户输入生成与维护会话标题".to_string(),
-                    },
-                    ModuleSpec::SessionTitle(st_cfg),
-                ));
+                specs.push(ModuleSpec::SessionTitle(st_cfg));
             }
 
             #[cfg(feature = "trajectory")]
             {
                 if let Some(traj_cfg) = config.trajectory {
-                    specs.push((
-                        SpineModuleMeta {
-                            id: "trajectory".to_string(),
-                            label: "轨迹采集".to_string(),
-                            description: "记录模型/工具执行轨迹并生成异常与状态投影".to_string(),
-                        },
-                        ModuleSpec::Trajectory(traj_cfg),
-                    ));
+                    specs.push(ModuleSpec::Trajectory(traj_cfg));
                 }
                 if let Some(guard_cfg) = config.repeat_guard {
-                    specs.push((
-                        SpineModuleMeta {
-                            id: "repeat-guard".to_string(),
-                            label: "重复调用守卫".to_string(),
-                            description: "拦截连续重复的失败工具调用，防止死循环".to_string(),
-                        },
-                        ModuleSpec::RepeatGuard(guard_cfg),
-                    ));
+                    specs.push(ModuleSpec::RepeatGuard(guard_cfg));
                 }
             }
 

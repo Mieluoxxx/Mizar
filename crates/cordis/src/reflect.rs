@@ -159,13 +159,7 @@ impl ReflectService {
             let impl_ = self
                 .get_impl_in_realm(name, target_realm, false)
                 .ok_or_else(|| CordisError::MissingInject(name.to_string()))?;
-            return impl_
-                .value
-                .downcast::<T>()
-                .map_err(|_| CordisError::TypeMismatch {
-                    name: name.to_string(),
-                    expected: std::any::type_name::<T>(),
-                });
+            return downcast_service(impl_, name);
         }
 
         let mut current = Some(ctx.fiber().clone());
@@ -175,13 +169,7 @@ impl ReflectService {
                     .then(|| fiber.get_from_snapshot(name))
                     .flatten()
             }) {
-                return impl_
-                    .value
-                    .downcast::<T>()
-                    .map_err(|_| CordisError::TypeMismatch {
-                        name: name.to_string(),
-                        expected: std::any::type_name::<T>(),
-                    });
+                return downcast_service(impl_, name);
             }
             if fiber.has_inject(name) && fiber.realm_of(name) == target_realm {
                 return Err(CordisError::InactiveService(name.to_string()));
@@ -336,4 +324,17 @@ impl ReflectService {
     pub fn notify(&self, names: &[&str]) -> Vec<Fiber> {
         self.notify_in_realm(names, None)
     }
+}
+
+fn downcast_service<T: Send + Sync + 'static>(
+    impl_: ServiceImpl,
+    name: &str,
+) -> Result<Arc<T>, CordisError> {
+    impl_
+        .value
+        .downcast::<T>()
+        .map_err(|_| CordisError::TypeMismatch {
+            name: name.to_string(),
+            expected: std::any::type_name::<T>(),
+        })
 }

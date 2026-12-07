@@ -296,14 +296,6 @@ pub fn sanitize_link_url(raw: &str) -> Option<String> {
         }
         "file" => {
             // 仅允许本地 file:/// 或 file://localhost/，阻断远程 authority/UNC 凭据泄漏。
-            let after_slashes = rest.strip_prefix("//")?;
-            let is_local = after_slashes.starts_with('/')
-                || after_slashes
-                    .get(..10)
-                    .is_some_and(|p| p.eq_ignore_ascii_case("localhost/"));
-            if !is_local {
-                return None;
-            }
             parse_local_file_path(&encoded)?;
             Some(encoded)
         }

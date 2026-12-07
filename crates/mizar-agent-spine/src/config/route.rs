@@ -105,6 +105,91 @@ fn apply_cli_overrides_to_route(
 }
 
 #[cfg(feature = "router")]
+fn route_for_protocol(proto: ProtocolKind, api_key_env: &str) -> ProviderRouteConfig {
+    match proto {
+        ProtocolKind::AnthropicMessages => ProviderRouteConfig::anthropic_messages(api_key_env),
+        ProtocolKind::OpenaiResponses => ProviderRouteConfig::openai_responses(api_key_env),
+        ProtocolKind::OpenaiCompletions | ProtocolKind::Mock => {
+            ProviderRouteConfig::openai_completions(api_key_env)
+        }
+    }
+}
+
+#[cfg(feature = "router")]
+fn route_for_env_hint(hint: EnvProviderKind) -> ProviderRouteConfig {
+    match hint {
+        EnvProviderKind::Anthropic => ProviderRouteConfig::anthropic_messages("ANTHROPIC_API_KEY"),
+        EnvProviderKind::Deepseek => ProviderRouteConfig::deepseek_completions("DEEPSEEK_API_KEY"),
+        EnvProviderKind::Openai => ProviderRouteConfig::openai_completions("OPENAI_API_KEY"),
+    }
+}
+
+#[cfg(feature = "router")]
+fn select_configured_provider(
+    router: &RouterConfig,
+    default_provider: Option<&str>,
+    target_model: Option<&str>,
+) -> Option<String> {
+    default_provider
+        .filter(|name| router.providers.contains_key(*name))
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            let target = target_model?;
+            router
+                .providers
+                .iter()
+                .find(|(_, r)| r.models.iter().any(|m| m.id == target))
+                .map(|(k, _)| k.clone())
+        })
+        .or_else(|| {
+            router
+                .providers
+                .contains_key("default")
+                .then(|| "default".to_string())
+        })
+        .or_else(|| router.providers.keys().next().cloned())
+}
+
+#[cfg(feature = "router")]
+fn resolve_required_model(
+    provider: &str,
+    explicit_model: Option<String>,
+    route: &ProviderRouteConfig,
+) -> Result<String, LlmRouteError> {
+    explicit_model
+        .or_else(|| route.default_model_id())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| LlmRouteError::MissingModel {
+            provider: provider.to_string(),
+        })
+}
+
+#[cfg(feature = "router")]
+fn finalize_configured_route(
+    mut router: RouterConfig,
+    provider: String,
+    explicit_model: Option<String>,
+    effective_protocol: Option<ProtocolKind>,
+    effective_base_url: Option<&str>,
+    explicit_api_key: Option<&str>,
+) -> Result<ResolvedLlmRouter, LlmRouteError> {
+    let route = router.providers.get_mut(&provider).unwrap();
+    let active_model = resolve_required_model(&provider, explicit_model, route)?;
+    apply_cli_overrides_to_route(
+        route,
+        effective_protocol,
+        effective_base_url,
+        &active_model,
+        explicit_api_key,
+    );
+    Ok(ResolvedLlmRouter {
+        router,
+        active_provider: provider,
+        active_model: Some(active_model),
+    })
+}
+
+#[cfg(feature = "router")]
 fn build_adhoc_provider_route(
     provider: &str,
     is_builtin: bool,
@@ -113,40 +198,28 @@ fn build_adhoc_provider_route(
 ) -> ProviderRouteConfig {
     let lower = provider.trim().to_ascii_lowercase();
     if is_builtin {
-        let mut route = match lower.as_str() {
-            "anthropic" => {
-                let mut r = ProviderRouteConfig::anthropic_messages("ANTHROPIC_API_KEY");
-                r.api_key = env
-                    .explicit_api_key
-                    .clone()
-                    .or_else(|| env.anthropic_api_key.clone());
-                r
-            }
-            "deepseek" => {
-                let mut r = ProviderRouteConfig::deepseek_completions("DEEPSEEK_API_KEY");
-                r.api_key = env
-                    .explicit_api_key
-                    .clone()
-                    .or_else(|| env.deepseek_api_key.clone());
-                r
-            }
-            "openai-responses" => {
-                let mut r = ProviderRouteConfig::openai_responses("OPENAI_API_KEY");
-                r.api_key = env
-                    .explicit_api_key
-                    .clone()
-                    .or_else(|| env.openai_api_key.clone());
-                r
-            }
-            _ => {
-                let mut r = ProviderRouteConfig::openai_completions("OPENAI_API_KEY");
-                r.api_key = env
-                    .explicit_api_key
-                    .clone()
-                    .or_else(|| env.openai_api_key.clone());
-                r
-            }
+        let (mut route, provider_key) = match lower.as_str() {
+            "anthropic" => (
+                ProviderRouteConfig::anthropic_messages("ANTHROPIC_API_KEY"),
+                &env.anthropic_api_key,
+            ),
+            "deepseek" => (
+                ProviderRouteConfig::deepseek_completions("DEEPSEEK_API_KEY"),
+                &env.deepseek_api_key,
+            ),
+            "openai-responses" => (
+                ProviderRouteConfig::openai_responses("OPENAI_API_KEY"),
+                &env.openai_api_key,
+            ),
+            _ => (
+                ProviderRouteConfig::openai_completions("OPENAI_API_KEY"),
+                &env.openai_api_key,
+            ),
         };
+        route.api_key = env
+            .explicit_api_key
+            .clone()
+            .or_else(|| provider_key.clone());
         if let Some(proto) = effective_protocol {
             route.protocol = proto;
             if proto == ProtocolKind::AnthropicMessages && route.anthropic_version.is_none() {
@@ -161,13 +234,7 @@ fn build_adhoc_provider_route(
     }
 
     let proto = effective_protocol.unwrap_or(ProtocolKind::OpenaiCompletions);
-    let mut route = match proto {
-        ProtocolKind::AnthropicMessages => ProviderRouteConfig::anthropic_messages("API_KEY"),
-        ProtocolKind::OpenaiResponses => ProviderRouteConfig::openai_responses("API_KEY"),
-        ProtocolKind::OpenaiCompletions | ProtocolKind::Mock => {
-            ProviderRouteConfig::openai_completions("API_KEY")
-        }
-    };
+    let mut route = route_for_protocol(proto, "API_KEY");
     route.api_key = env
         .explicit_api_key
         .clone()
@@ -247,24 +314,16 @@ fn build_unnamed_route(
         return Ok(route);
     }
 
-    match env.provider_hint {
-        Some(EnvProviderKind::Anthropic) => {
-            let mut r = ProviderRouteConfig::anthropic_messages("ANTHROPIC_API_KEY");
-            r.api_key = env.anthropic_api_key.clone();
-            Ok(r)
-        }
-        Some(EnvProviderKind::Deepseek) => {
-            let mut r = ProviderRouteConfig::deepseek_completions("DEEPSEEK_API_KEY");
-            r.api_key = env.deepseek_api_key.clone();
-            Ok(r)
-        }
-        Some(EnvProviderKind::Openai) => {
-            let mut r = ProviderRouteConfig::openai_completions("OPENAI_API_KEY");
-            r.api_key = env.openai_api_key.clone();
-            Ok(r)
-        }
-        None => Err(LlmRouteError::NoRouteConfigured),
-    }
+    let Some(hint) = env.provider_hint else {
+        return Err(LlmRouteError::NoRouteConfigured);
+    };
+    let mut route = route_for_env_hint(hint);
+    route.api_key = match hint {
+        EnvProviderKind::Anthropic => env.anthropic_api_key.clone(),
+        EnvProviderKind::Deepseek => env.deepseek_api_key.clone(),
+        EnvProviderKind::Openai => env.openai_api_key.clone(),
+    };
+    Ok(route)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -413,13 +472,12 @@ impl LoadedMizarConfig {
             })
         };
 
-        let effective_protocol = match cli.protocol.as_deref() {
-            Some(raw) => Some(parse_cli_protocol(raw)?),
-            None => match env.protocol.as_deref() {
-                Some(raw) => Some(parse_cli_protocol(raw)?),
-                None => None,
-            },
-        };
+        let effective_protocol = cli
+            .protocol
+            .as_deref()
+            .or(env.protocol.as_deref())
+            .map(parse_cli_protocol)
+            .transpose()?;
         let effective_base_url = clean(cli.base_url).or_else(|| clean(env.base_url.clone()));
         let explicit_model = clean(cli.model)
             .or_else(|| clean(env.model.clone()))
@@ -433,25 +491,14 @@ impl LoadedMizarConfig {
                 return Err(LlmRouteError::UnknownProvider(raw_provider));
             }
             if router.providers.contains_key(&prov) {
-                let route = router.providers.get_mut(&prov).unwrap();
-                let active_model = explicit_model
-                    .or_else(|| route.default_model_id())
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| LlmRouteError::MissingModel {
-                        provider: prov.clone(),
-                    })?;
-                apply_cli_overrides_to_route(
-                    route,
+                return finalize_configured_route(
+                    router,
+                    prov,
+                    explicit_model,
                     effective_protocol,
                     effective_base_url.as_deref(),
-                    &active_model,
                     env.explicit_api_key.as_deref(),
                 );
-                return Ok(ResolvedLlmRouter {
-                    router,
-                    active_provider: prov,
-                    active_model: Some(active_model),
-                });
             }
 
             let is_builtin = is_builtin_provider(&prov);
@@ -468,12 +515,7 @@ impl LoadedMizarConfig {
             if !is_builtin {
                 route.model = None;
             }
-            let active_model = explicit_model
-                .or_else(|| route.default_model_id())
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| LlmRouteError::MissingModel {
-                    provider: prov.clone(),
-                })?;
+            let active_model = resolve_required_model(&prov, explicit_model, &route)?;
             route.model = Some(active_model.clone());
             router.providers.insert(prov.clone(), route);
             return Ok(ResolvedLlmRouter {
@@ -502,12 +544,7 @@ impl LoadedMizarConfig {
                 route.base_url = Some(url);
                 route.model = None;
             }
-            let active_model = explicit_model
-                .or_else(|| route.default_model_id())
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| LlmRouteError::MissingModel {
-                    provider: "default".to_string(),
-                })?;
+            let active_model = resolve_required_model("default", explicit_model, &route)?;
             route.model = Some(active_model.clone());
             router.providers.insert("default".to_string(), route);
             return Ok(ResolvedLlmRouter {
@@ -517,48 +554,21 @@ impl LoadedMizarConfig {
             });
         }
 
-        let active_provider = self
-            .settings
-            .default_provider
-            .as_ref()
-            .filter(|name| router.providers.contains_key(*name))
-            .cloned()
-            .or_else(|| {
-                let target_model = explicit_model.as_deref()?;
-                router
-                    .providers
-                    .iter()
-                    .find(|(_, r)| r.models.iter().any(|m| m.id == target_model))
-                    .map(|(k, _)| k.clone())
-            })
-            .or_else(|| {
-                router
-                    .providers
-                    .contains_key("default")
-                    .then(|| "default".to_string())
-            })
-            .or_else(|| router.providers.keys().next().cloned())
-            .ok_or(LlmRouteError::NoRouteConfigured)?;
+        let active_provider = select_configured_provider(
+            &router,
+            self.settings.default_provider.as_deref(),
+            explicit_model.as_deref(),
+        )
+        .ok_or(LlmRouteError::NoRouteConfigured)?;
 
-        let route = router.providers.get_mut(&active_provider).unwrap();
-        let active_model = explicit_model
-            .or_else(|| route.default_model_id())
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| LlmRouteError::MissingModel {
-                provider: active_provider.clone(),
-            })?;
-        apply_cli_overrides_to_route(
-            route,
-            effective_protocol,
-            effective_base_url.as_deref(),
-            &active_model,
-            env.explicit_api_key.as_deref(),
-        );
-        Ok(ResolvedLlmRouter {
+        finalize_configured_route(
             router,
             active_provider,
-            active_model: Some(active_model),
-        })
+            explicit_model,
+            effective_protocol,
+            effective_base_url.as_deref(),
+            env.explicit_api_key.as_deref(),
+        )
     }
 
     pub fn resolve_llm_router_with_env(&self, env: EnvLlmOverride) -> Option<ResolvedLlmRouter> {
@@ -589,18 +599,10 @@ impl LoadedMizarConfig {
                     },
                 }
             } else {
-                match env_hint {
-                    Some(EnvProviderKind::Anthropic) => {
-                        ProviderRouteConfig::anthropic_messages("ANTHROPIC_API_KEY")
-                    }
-                    Some(EnvProviderKind::Deepseek) => {
-                        ProviderRouteConfig::deepseek_completions("DEEPSEEK_API_KEY")
-                    }
-                    Some(EnvProviderKind::Openai) => {
-                        ProviderRouteConfig::openai_completions("OPENAI_API_KEY")
-                    }
-                    None => ProviderRouteConfig::openai_completions("API_KEY"),
-                }
+                env_hint.map_or_else(
+                    || ProviderRouteConfig::openai_completions("API_KEY"),
+                    route_for_env_hint,
+                )
             };
             route.api_key = fallback_key;
             if let Some(url) = env.base_url {
@@ -624,30 +626,15 @@ impl LoadedMizarConfig {
             return None;
         }
 
-        let active_provider = self
-            .settings
-            .default_provider
-            .as_ref()
-            .filter(|name| router.providers.contains_key(*name))
-            .cloned()
-            .or_else(|| {
-                let target_model = env
-                    .model
-                    .as_deref()
-                    .or(self.settings.default_model.as_deref())?;
-                router
-                    .providers
-                    .iter()
-                    .find(|(_, r)| r.models.iter().any(|m| m.id == target_model))
-                    .map(|(k, _)| k.clone())
-            })
-            .or_else(|| {
-                router
-                    .providers
-                    .contains_key("default")
-                    .then(|| "default".to_string())
-            })
-            .or_else(|| router.providers.keys().next().cloned())?;
+        let target_model = env
+            .model
+            .as_deref()
+            .or(self.settings.default_model.as_deref());
+        let active_provider = select_configured_provider(
+            &router,
+            self.settings.default_provider.as_deref(),
+            target_model,
+        )?;
 
         let mut active_model = env
             .model

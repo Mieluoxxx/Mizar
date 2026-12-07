@@ -355,13 +355,47 @@ pub fn apply_edits_to_normalized_content(
         .collect();
 
     let total = normalized_edits.len();
+    let empty_err = |i: usize| {
+        if total == 1 {
+            format!("oldText must not be empty in {path}.")
+        } else {
+            format!("edits[{i}].oldText must not be empty in {path}.")
+        }
+    };
+    let not_found_err = |i: usize, old_text: &str| {
+        let label = edit_label(i, total);
+        let mut msg = format!(
+            "Could not find {label} in {path}. The oldText must match exactly including whitespace and newlines."
+        );
+        if let Some(preview) = find_closest_snippet(normalized_content, old_text) {
+            msg.push_str("\n\n");
+            msg.push_str(&preview);
+        }
+        msg
+    };
+    let multi_err = |i: usize,
+                     haystack: &str,
+                     first: usize,
+                     second: usize,
+                     mut rest: std::str::MatchIndices<'_, &str>| {
+        let mut first_ten = vec![first, second];
+        first_ten.extend(rest.by_ref().take(8).map(|(idx, _)| idx));
+        let count = first_ten.len() + rest.count();
+        let line_nums: Vec<String> = first_ten
+            .iter()
+            .map(|&idx| line_number_at(haystack, idx).to_string())
+            .collect();
+        let suffix = if count > 10 { ", ..." } else { "" };
+        format!(
+            "Found {count} occurrences of {} in {path} (at lines {}{suffix}). Provide more surrounding context to make it unique, or set replaceAll=true.",
+            edit_label(i, total),
+            line_nums.join(", ")
+        )
+    };
+
     for (i, edit) in normalized_edits.iter().enumerate() {
         if edit.old_text.is_empty() {
-            return Err(if total == 1 {
-                format!("oldText must not be empty in {path}.")
-            } else {
-                format!("edits[{i}].oldText must not be empty in {path}.")
-            });
+            return Err(empty_err(i));
         }
     }
 
@@ -380,10 +414,8 @@ pub fn apply_edits_to_normalized_content(
     let mut first_exact_err: Option<String> = None;
 
     for (i, edit) in normalized_edits.iter().enumerate() {
-        let mut hits = normalized_content
-            .match_indices(&edit.old_text)
-            .map(|(idx, _)| idx);
-        let Some(first) = hits.next() else {
+        let mut hits = normalized_content.match_indices(edit.old_text.as_str());
+        let Some((first, _)) = hits.next() else {
             let fuzzy_content =
                 fuzzy_view.get_or_insert_with(|| normalize_for_fuzzy_match(normalized_content));
             let fuzzy_old = normalize_for_fuzzy_match(&edit.old_text);
@@ -392,15 +424,7 @@ pub fn apply_edits_to_normalized_content(
                 break;
             }
             if first_exact_err.is_none() {
-                let label = edit_label(i, total);
-                let mut msg = format!(
-                    "Could not find {label} in {path}. The oldText must match exactly including whitespace and newlines."
-                );
-                if let Some(preview) = find_closest_snippet(normalized_content, &edit.old_text) {
-                    msg.push_str("\n\n");
-                    msg.push_str(&preview);
-                }
-                first_exact_err = Some(msg);
+                first_exact_err = Some(not_found_err(i, &edit.old_text));
             }
             continue;
         };
@@ -410,27 +434,13 @@ pub fn apply_edits_to_normalized_content(
         }
 
         if !edit.replace_all
-            && let Some(second) = hits.next()
+            && let Some((second, _)) = hits.next()
         {
-            let mut first_ten = vec![first, second];
-            first_ten.extend(hits.by_ref().take(8));
-            let count = first_ten.len() + hits.count();
-            let line_nums: Vec<String> = first_ten
-                .iter()
-                .take(10)
-                .map(|&idx| line_number_at(normalized_content, idx).to_string())
-                .collect();
-            let suffix = if count > 10 { ", ..." } else { "" };
-            let label = edit_label(i, total);
-            first_exact_err = Some(format!(
-                "Found {} occurrences of {label} in {path} (at lines {}{suffix}). Provide more surrounding context to make it unique, or set replaceAll=true.",
-                count,
-                line_nums.join(", ")
-            ));
+            first_exact_err = Some(multi_err(i, normalized_content, first, second, hits));
             continue;
         }
 
-        for idx in std::iter::once(first).chain(hits) {
+        for idx in std::iter::once(first).chain(hits.map(|(idx, _)| idx)) {
             matched.push(Matched {
                 edit_index: i,
                 match_index: idx,
@@ -445,47 +455,21 @@ pub fn apply_edits_to_normalized_content(
         for (i, edit) in normalized_edits.iter().enumerate() {
             let needle = normalize_for_fuzzy_match(&edit.old_text);
             if needle.is_empty() {
-                return Err(if total == 1 {
-                    format!("oldText must not be empty in {path}.")
-                } else {
-                    format!("edits[{i}].oldText must not be empty in {path}.")
-                });
+                return Err(empty_err(i));
             }
 
-            let mut hits = fuzzy_space.match_indices(&needle).map(|(idx, _)| idx);
-            let Some(first) = hits.next() else {
-                let label = edit_label(i, total);
-                let mut msg = format!(
-                    "Could not find {label} in {path}. The oldText must match exactly including whitespace and newlines."
-                );
-                if let Some(preview) = find_closest_snippet(normalized_content, &edit.old_text) {
-                    msg.push_str("\n\n");
-                    msg.push_str(&preview);
-                }
-                return Err(msg);
+            let mut hits = fuzzy_space.match_indices(needle.as_str());
+            let Some((first, _)) = hits.next() else {
+                return Err(not_found_err(i, &edit.old_text));
             };
 
             if !edit.replace_all
-                && let Some(second) = hits.next()
+                && let Some((second, _)) = hits.next()
             {
-                let mut first_ten = vec![first, second];
-                first_ten.extend(hits.by_ref().take(8));
-                let count = first_ten.len() + hits.count();
-                let line_nums: Vec<String> = first_ten
-                    .iter()
-                    .take(10)
-                    .map(|&idx| line_number_at(fuzzy_space, idx).to_string())
-                    .collect();
-                let suffix = if count > 10 { ", ..." } else { "" };
-                let label = edit_label(i, total);
-                return Err(format!(
-                    "Found {} occurrences of {label} in {path} (at lines {}{suffix}). Provide more surrounding context to make it unique, or set replaceAll=true.",
-                    count,
-                    line_nums.join(", ")
-                ));
+                return Err(multi_err(i, fuzzy_space, first, second, hits));
             }
 
-            for idx in std::iter::once(first).chain(hits) {
+            for idx in std::iter::once(first).chain(hits.map(|(idx, _)| idx)) {
                 matched.push(Matched {
                     edit_index: i,
                     match_index: idx,

@@ -269,12 +269,7 @@ impl EventsService {
         let event_name = name.to_string();
         let event_name_in = event_name.clone();
         let mut current: DynNextFn = Box::new(move |boxed: DynAnySend| {
-            let typed = *boxed.downcast::<I>().unwrap_or_else(|_| {
-                panic!(
-                    "waterfall input type mismatch on \"{event_name_in}\": expected {}",
-                    std::any::type_name::<I>()
-                )
-            });
+            let typed = downcast_waterfall::<I>(boxed, "input", &event_name_in);
             Box::new(inner(typed))
         });
 
@@ -284,13 +279,7 @@ impl EventsService {
             current = Box::new(move |boxed: DynAnySend| cb(boxed, next));
         }
 
-        let out = current(Box::new(input));
-        *out.downcast::<O>().unwrap_or_else(|_| {
-            panic!(
-                "waterfall output type mismatch on \"{event_name}\": expected {}",
-                std::any::type_name::<O>()
-            )
-        })
+        downcast_waterfall::<O>(current(Box::new(input)), "output", &event_name)
     }
 
     /// 注册监听（通过 `ctx.fiber().effect(...)` 记账，插件卸载时自动取消）。
@@ -317,15 +306,16 @@ impl EventsService {
                     priority: options.priority,
                     kind,
                 };
-                let insert_idx = if options.prepend {
-                    list.iter()
-                        .position(|e| e.priority >= options.priority)
-                        .unwrap_or(list.len())
-                } else {
-                    list.iter()
-                        .position(|e| e.priority > options.priority)
-                        .unwrap_or(list.len())
-                };
+                let insert_idx = list
+                    .iter()
+                    .position(|e| {
+                        if options.prepend {
+                            e.priority >= options.priority
+                        } else {
+                            e.priority > options.priority
+                        }
+                    })
+                    .unwrap_or(list.len());
                 list.insert(insert_idx, entry);
                 hooks.insert(name.clone(), list.into());
                 if name == INTERNAL_DISPATCH {
@@ -470,25 +460,22 @@ impl EventsService {
         let name_str = name.into();
         let event_name = name_str.clone();
         let cb: WaterfallFn = Arc::new(move |boxed: DynAnySend, next_fn: DynNextFn| {
-            let typed_in = *boxed.downcast::<I>().unwrap_or_else(|_| {
-                panic!(
-                    "waterfall listener input type mismatch on \"{event_name}\": expected {}",
-                    std::any::type_name::<I>()
-                )
-            });
+            let typed_in = downcast_waterfall::<I>(boxed, "listener input", &event_name);
             let event_name_inner = event_name.clone();
             let typed_next = Next::new(move |i: I| {
-                let out_any = next_fn(Box::new(i));
-                *out_any.downcast::<O>().unwrap_or_else(|_| {
-                    panic!(
-                        "waterfall listener output type mismatch on \"{event_name_inner}\": expected {}",
-                        std::any::type_name::<O>()
-                    )
-                })
+                downcast_waterfall::<O>(next_fn(Box::new(i)), "listener output", &event_name_inner)
             });
-            let out = listener(typed_in, typed_next);
-            Box::new(out)
+            Box::new(listener(typed_in, typed_next))
         });
         self.register_hook(ctx, name_str, options, HookKind::Waterfall(cb))
     }
+}
+
+fn downcast_waterfall<T: 'static>(boxed: DynAnySend, role: &str, event_name: &str) -> T {
+    *boxed.downcast::<T>().unwrap_or_else(|_| {
+        panic!(
+            "waterfall {role} type mismatch on \"{event_name}\": expected {}",
+            std::any::type_name::<T>()
+        )
+    })
 }

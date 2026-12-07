@@ -414,6 +414,10 @@ pub fn pill_matches_label(pill_raw: &str, label: &str) -> bool {
         || stem == pill_raw.trim().to_ascii_lowercase()
 }
 
+fn lookup_icon(table: &[(&str, &'static str)], key: &str) -> Option<&'static str> {
+    table.iter().find(|(k, _)| *k == key).map(|(_, ic)| *ic)
+}
+
 /// 给已知标题或行首加粗标签补充图标（例如 `Finding:` -> ` Finding:`）。
 pub fn decorate_label_with_icon(label: &str, cfg: &EmphasisConfig) -> String {
     if !cfg.enabled || !cfg.icons || starts_with_pua_glyph(label).is_some() {
@@ -421,25 +425,13 @@ pub fn decorate_label_with_icon(label: &str, cfg: &EmphasisConfig) -> String {
     }
     let trimmed = label.trim_end();
     let word = trimmed.trim_end_matches(':').trim().to_ascii_lowercase();
-    let icon = LABEL_ICONS
-        .iter()
-        .find(|(k, _)| *k == word)
-        .map(|(_, ic)| *ic)
+    let icon = lookup_icon(LABEL_ICONS, &word)
+        .or_else(|| lookup_icon(PILL_ICONS, &word))
         .or_else(|| {
-            PILL_ICONS
-                .iter()
-                .find(|(k, _)| *k == word)
-                .map(|(_, ic)| *ic)
-        })
-        .or_else(|| {
-            if trimmed.ends_with(':') {
-                ACTION_ICONS
-                    .iter()
-                    .find(|(k, _)| *k == word)
-                    .map(|(_, ic)| *ic)
-            } else {
-                None
-            }
+            trimmed
+                .ends_with(':')
+                .then(|| lookup_icon(ACTION_ICONS, &word))
+                .flatten()
         });
     match icon {
         Some(ic) => format!("{ic} {label}"),
@@ -452,11 +444,10 @@ pub fn decorate_action_lead_in(bold_inner: &str, cfg: &EmphasisConfig) -> String
     if !cfg.enabled || !cfg.icons || starts_with_pua_glyph(bold_inner).is_some() {
         return bold_inner.to_string();
     }
-    if let Some(stem) = bold_inner.strip_suffix(':') {
-        let lower = stem.trim().to_ascii_lowercase();
-        if let Some((_, ic)) = ACTION_ICONS.iter().find(|(k, _)| *k == lower) {
-            return format!("{ic} {bold_inner}");
-        }
+    if let Some(stem) = bold_inner.strip_suffix(':')
+        && let Some(ic) = lookup_icon(ACTION_ICONS, &stem.trim().to_ascii_lowercase())
+    {
+        return format!("{ic} {bold_inner}");
     }
     bold_inner.to_string()
 }

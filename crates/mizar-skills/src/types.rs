@@ -153,12 +153,7 @@ pub struct SkillProviderObservation {
     pub complete: bool,
 }
 
-pub fn escape_xml_attr(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-}
+pub use mizar_llm::escape_xml_attr;
 
 pub fn escape_xml_text(value: &str) -> String {
     value

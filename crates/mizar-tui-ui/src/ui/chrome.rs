@@ -11,15 +11,12 @@ use crate::app::{
     ActivityState, AppState, BashInputMode, UiTurnEndReason, abbreviate_home_path, truncate_display,
 };
 use crate::editor::display_width;
+use crate::markdown::spans_display_width;
 use crate::selection::SelectionPane;
 use crate::terminal::ScreenMode;
 use crate::theme::{Theme, mix_oklab};
 
 use crate::app::IGNITION_DURATION;
-
-fn spans_display_width(spans: &[Span<'_>]) -> usize {
-    spans.iter().map(|s| display_width(&s.content)).sum()
-}
 
 pub(super) fn render_queued_strip(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     let theme = &app.theme;
@@ -258,30 +255,25 @@ pub(super) fn render_input_box(
     let full_fixed_w = 2 + display_width(&effort_part) + display_width(&full_ctx);
     let short_fixed_w = 2 + display_width(&effort_part) + display_width(&short_ctx);
 
-    let mut right_spans: Vec<Span<'static>> = Vec::new();
-    if avail_right >= full_fixed_w + 6 {
-        let model_shown = truncate_display(&model_label, (avail_right - full_fixed_w).min(28));
-        right_spans.push(Span::styled(
-            format!(" {model_shown}"),
-            Style::default().fg(theme.accent),
-        ));
-        right_spans.push(Span::styled(effort_part, Style::default().fg(effort_col)));
-        right_spans.push(Span::styled(
-            format!("{full_ctx} "),
-            Style::default().fg(ctx_color),
-        ));
+    let chosen_right = if avail_right >= full_fixed_w + 6 {
+        Some((full_ctx, full_fixed_w, 28))
     } else if avail_right >= short_fixed_w + 6 {
-        let model_shown = truncate_display(&model_label, (avail_right - short_fixed_w).min(24));
-        right_spans.push(Span::styled(
-            format!(" {model_shown}"),
-            Style::default().fg(theme.accent),
-        ));
-        right_spans.push(Span::styled(effort_part, Style::default().fg(effort_col)));
-        right_spans.push(Span::styled(
-            format!("{short_ctx} "),
-            Style::default().fg(ctx_color),
-        ));
-    }
+        Some((short_ctx, short_fixed_w, 24))
+    } else {
+        None
+    };
+    let right_spans: Vec<Span<'static>> = match chosen_right {
+        Some((ctx_part, fixed_w, max_model_w)) => {
+            let model_shown =
+                truncate_display(&model_label, (avail_right - fixed_w).min(max_model_w));
+            vec![
+                Span::styled(format!(" {model_shown}"), Style::default().fg(theme.accent)),
+                Span::styled(effort_part, Style::default().fg(effort_col)),
+                Span::styled(format!("{ctx_part} "), Style::default().fg(ctx_color)),
+            ]
+        }
+        None => Vec::new(),
+    };
 
     let mut block = Block::default()
         .borders(Borders::ALL)
@@ -303,22 +295,15 @@ pub(super) fn render_input_box(
         let travel = area.width.saturating_sub(2);
         let head = ((p * (travel as f64 + span_len as f64)) as u16).min(travel);
         let buf = frame.buffer_mut();
+        let hi_style = Style::default()
+            .fg(app.theme.text)
+            .add_modifier(Modifier::BOLD);
+        let by = area.y + area.height - 1;
         for dx in 0..span_len {
             let pos = head.saturating_sub(dx);
             if pos >= 1 && pos < area.width.saturating_sub(1) {
-                let x = area.x + pos;
-                buf[(x, area.y)].set_style(
-                    Style::default()
-                        .fg(app.theme.text)
-                        .add_modifier(Modifier::BOLD),
-                );
-                let by = area.y + area.height - 1;
-                let mirror_x = area.x + area.width - 1 - pos;
-                buf[(mirror_x, by)].set_style(
-                    Style::default()
-                        .fg(app.theme.text)
-                        .add_modifier(Modifier::BOLD),
-                );
+                buf[(area.x + pos, area.y)].set_style(hi_style);
+                buf[(area.x + area.width - 1 - pos, by)].set_style(hi_style);
             }
         }
     }

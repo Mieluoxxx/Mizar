@@ -46,6 +46,23 @@ impl GenerateOptions {
             _ => Cow::Borrowed(message),
         }
     }
+
+    pub fn joined_system(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(sys) = &self.system
+            && !sys.is_empty()
+        {
+            parts.push(sys.as_str());
+        }
+        for message in &self.messages {
+            if let Message::System { content } = message
+                && !content.is_empty()
+            {
+                parts.push(content.as_str());
+            }
+        }
+        parts.join("\n\n")
+    }
 }
 
 fn parse_cache_retention_str(raw: &str) -> Option<CacheRetention> {

@@ -114,34 +114,59 @@ impl IncrementalFolder {
         &self.stats
     }
 
+    fn ensure_turn(&mut self, turn: u64, started_at_ms: Option<u128>) -> &mut TrajectoryTurn {
+        self.turns_map
+            .entry(turn)
+            .or_insert_with(|| TrajectoryTurn {
+                turn,
+                started_at_ms,
+                ended_at_ms: None,
+                duration_ms: None,
+                reason: None,
+                steps: Vec::new(),
+            })
+    }
+
+    fn push_record(
+        &mut self,
+        ev: &TraceEvent,
+        kind: RecordKind,
+        label: String,
+        source: impl Into<String>,
+    ) -> &mut TrajectoryRecord {
+        let index = self.records.len() + 1;
+        self.records.push(TrajectoryRecord {
+            index,
+            seq: ev.seq,
+            turn: self.current_turn,
+            step: self.current_step,
+            kind,
+            label,
+            source: Some(source.into()),
+            input_detail: None,
+            output_detail: None,
+            reasoning_detail: None,
+            call_id: None,
+            tool_name: None,
+            started_at_ms: Some(ev.ts_ms),
+            duration_ms: None,
+            ttft_ms: None,
+            is_error: false,
+            blocked: false,
+            usage: None,
+        });
+        self.records.last_mut().unwrap()
+    }
+
     pub fn push_event(&mut self, ev: &TraceEvent) {
         match &ev.kind {
             TraceEventKind::TurnStart { turn } => {
                 self.current_turn = Some(*turn);
                 self.current_step = None;
-                self.turns_map
-                    .entry(*turn)
-                    .or_insert_with(|| TrajectoryTurn {
-                        turn: *turn,
-                        started_at_ms: Some(ev.ts_ms),
-                        ended_at_ms: None,
-                        duration_ms: None,
-                        reason: None,
-                        steps: Vec::new(),
-                    });
+                self.ensure_turn(*turn, Some(ev.ts_ms));
             }
             TraceEventKind::TurnEnd { turn, reason } => {
-                let entry = self
-                    .turns_map
-                    .entry(*turn)
-                    .or_insert_with(|| TrajectoryTurn {
-                        turn: *turn,
-                        started_at_ms: None,
-                        ended_at_ms: None,
-                        duration_ms: None,
-                        reason: None,
-                        steps: Vec::new(),
-                    });
+                let entry = self.ensure_turn(*turn, None);
                 entry.ended_at_ms = Some(ev.ts_ms);
                 entry.reason = Some(reason.clone());
                 if let Some(start) = entry.started_at_ms {
@@ -159,17 +184,7 @@ impl IncrementalFolder {
             } => {
                 self.current_turn = Some(*turn);
                 self.current_step = Some(*step);
-                let turn_entry = self
-                    .turns_map
-                    .entry(*turn)
-                    .or_insert_with(|| TrajectoryTurn {
-                        turn: *turn,
-                        started_at_ms: Some(ev.ts_ms),
-                        ended_at_ms: None,
-                        duration_ms: None,
-                        reason: None,
-                        steps: Vec::new(),
-                    });
+                let turn_entry = self.ensure_turn(*turn, Some(ev.ts_ms));
                 let step_vec_idx = turn_entry.steps.len();
                 turn_entry.steps.push(TrajectoryStep {
                     step: *step,
@@ -256,55 +271,21 @@ impl IncrementalFolder {
             }
             TraceEventKind::UserMessage { text } => {
                 let preview = preview_text(text, 80);
-                let index = self.records.len() + 1;
-                self.records.push(TrajectoryRecord {
-                    index,
-                    seq: ev.seq,
-                    turn: self.current_turn,
-                    step: None,
-                    kind: RecordKind::User,
-                    label: if preview.is_empty() {
-                        "用户消息".to_string()
-                    } else {
-                        preview
-                    },
-                    source: Some("user".to_string()),
-                    input_detail: Some(text.clone()),
-                    output_detail: None,
-                    reasoning_detail: None,
-                    call_id: None,
-                    tool_name: None,
-                    started_at_ms: Some(ev.ts_ms),
-                    duration_ms: Some(0),
-                    ttft_ms: None,
-                    is_error: false,
-                    blocked: false,
-                    usage: None,
-                });
+                let label = if preview.is_empty() {
+                    "用户消息".to_string()
+                } else {
+                    preview
+                };
+                let rec = self.push_record(ev, RecordKind::User, label, "user");
+                rec.step = None;
+                rec.input_detail = Some(text.clone());
+                rec.duration_ms = Some(0);
             }
             TraceEventKind::ContextNotice { source, text } => {
-                let preview = preview_text(text, 80);
-                let index = self.records.len() + 1;
-                self.records.push(TrajectoryRecord {
-                    index,
-                    seq: ev.seq,
-                    turn: self.current_turn,
-                    step: self.current_step,
-                    kind: RecordKind::Context,
-                    label: format!("[{source}] {preview}"),
-                    source: Some(source.clone()),
-                    input_detail: Some(text.clone()),
-                    output_detail: None,
-                    reasoning_detail: None,
-                    call_id: None,
-                    tool_name: None,
-                    started_at_ms: Some(ev.ts_ms),
-                    duration_ms: Some(0),
-                    ttft_ms: None,
-                    is_error: false,
-                    blocked: false,
-                    usage: None,
-                });
+                let label = format!("[{source}] {}", preview_text(text, 80));
+                let rec = self.push_record(ev, RecordKind::Context, label, source.clone());
+                rec.input_detail = Some(text.clone());
+                rec.duration_ms = Some(0);
             }
             TraceEventKind::AssistantMessage {
                 text,
@@ -348,35 +329,25 @@ impl IncrementalFolder {
                     "助手空回复".to_string()
                 };
 
-                let index = self.records.len() + 1;
-                self.records.push(TrajectoryRecord {
-                    index,
-                    seq: ev.seq,
-                    turn: self
-                        .open_step
-                        .as_ref()
-                        .map(|o| o.turn)
-                        .or(self.current_turn),
-                    step: self
-                        .open_step
-                        .as_ref()
-                        .map(|o| o.step)
-                        .or(self.current_step),
-                    kind: RecordKind::Assistant,
-                    label,
-                    source: Some("assistant".to_string()),
-                    input_detail: None,
-                    output_detail: (!text.is_empty()).then(|| text.clone()),
-                    reasoning_detail: (!reasoning.is_empty()).then(|| reasoning.clone()),
-                    call_id: None,
-                    tool_name: None,
-                    started_at_ms,
-                    duration_ms,
-                    ttft_ms,
-                    is_error: false,
-                    blocked: false,
-                    usage: *usage,
-                });
+                let turn = self
+                    .open_step
+                    .as_ref()
+                    .map(|o| o.turn)
+                    .or(self.current_turn);
+                let step = self
+                    .open_step
+                    .as_ref()
+                    .map(|o| o.step)
+                    .or(self.current_step);
+                let rec = self.push_record(ev, RecordKind::Assistant, label, "assistant");
+                rec.turn = turn;
+                rec.step = step;
+                rec.output_detail = (!text.is_empty()).then(|| text.clone());
+                rec.reasoning_detail = (!reasoning.is_empty()).then(|| reasoning.clone());
+                rec.started_at_ms = started_at_ms;
+                rec.duration_ms = duration_ms;
+                rec.ttft_ms = ttft_ms;
+                rec.usage = *usage;
             }
             TraceEventKind::ToolCall {
                 turn,
@@ -386,7 +357,6 @@ impl IncrementalFolder {
                 arguments,
             } => {
                 self.stats.tool_calls += 1;
-                let index = self.records.len() + 1;
                 let rec_idx = self.records.len();
                 let preview = preview_text(arguments, 60);
                 let label = if preview.is_empty() || preview == "{}" {
@@ -394,27 +364,13 @@ impl IncrementalFolder {
                 } else {
                     format!("{name} {preview}")
                 };
-                self.records.push(TrajectoryRecord {
-                    index,
-                    seq: ev.seq,
-                    turn: Some(*turn),
-                    step: Some(*step),
-                    kind: RecordKind::Tool,
-                    label,
-                    source: Some("tool".to_string()),
-                    input_detail: Some(arguments.clone()),
-                    output_detail: None,
-                    reasoning_detail: None,
-                    call_id: Some(call_id.clone()),
-                    tool_name: Some(name.clone()),
-                    started_at_ms: Some(ev.ts_ms),
-                    // 未落定的调用不编造耗时
-                    duration_ms: None,
-                    ttft_ms: None,
-                    is_error: false,
-                    blocked: false,
-                    usage: None,
-                });
+                // 未落定的调用不编造耗时（duration_ms 保持 None）
+                let rec = self.push_record(ev, RecordKind::Tool, label, "tool");
+                rec.turn = Some(*turn);
+                rec.step = Some(*step);
+                rec.input_detail = Some(arguments.clone());
+                rec.call_id = Some(call_id.clone());
+                rec.tool_name = Some(name.clone());
                 self.pending_calls.insert(
                     call_id.clone(),
                     PendingToolCall {
@@ -446,27 +402,12 @@ impl IncrementalFolder {
                         rec.blocked = *blocked;
                     }
                 } else {
-                    let index = self.records.len() + 1;
-                    self.records.push(TrajectoryRecord {
-                        index,
-                        seq: ev.seq,
-                        turn: self.current_turn,
-                        step: self.current_step,
-                        kind: RecordKind::Tool,
-                        label: name.clone(),
-                        source: Some("tool".to_string()),
-                        input_detail: None,
-                        output_detail: Some(content.clone()),
-                        reasoning_detail: None,
-                        call_id: Some(tool_call_id.clone()),
-                        tool_name: Some(name.clone()),
-                        started_at_ms: Some(ev.ts_ms),
-                        duration_ms: None,
-                        ttft_ms: None,
-                        is_error: *is_error,
-                        blocked: *blocked,
-                        usage: None,
-                    });
+                    let rec = self.push_record(ev, RecordKind::Tool, name.clone(), "tool");
+                    rec.output_detail = Some(content.clone());
+                    rec.call_id = Some(tool_call_id.clone());
+                    rec.tool_name = Some(name.clone());
+                    rec.is_error = *is_error;
+                    rec.blocked = *blocked;
                 }
             }
             TraceEventKind::Anomaly {
@@ -477,27 +418,16 @@ impl IncrementalFolder {
                 summary,
                 evidence,
             } => {
-                let index = self.records.len() + 1;
-                self.records.push(TrajectoryRecord {
-                    index,
-                    seq: ev.seq,
-                    turn: (*turn).or(self.current_turn),
-                    step: (*step).or(self.current_step),
-                    kind: RecordKind::Anomaly,
-                    label: format!("[{rule_id}] {summary}"),
-                    source: Some(rule_id.clone()),
-                    input_detail: None,
-                    output_detail: Some(serde_json::to_string_pretty(evidence).unwrap_or_default()),
-                    reasoning_detail: None,
-                    call_id: None,
-                    tool_name: None,
-                    started_at_ms: Some(ev.ts_ms),
-                    duration_ms: Some(0),
-                    ttft_ms: None,
-                    is_error: *severity == Severity::Error,
-                    blocked: false,
-                    usage: None,
-                });
+                let label = format!("[{rule_id}] {summary}");
+                let turn_val = (*turn).or(self.current_turn);
+                let step_val = (*step).or(self.current_step);
+                let rec = self.push_record(ev, RecordKind::Anomaly, label, rule_id.clone());
+                rec.turn = turn_val;
+                rec.step = step_val;
+                rec.output_detail =
+                    Some(serde_json::to_string_pretty(evidence).unwrap_or_default());
+                rec.duration_ms = Some(0);
+                rec.is_error = *severity == Severity::Error;
             }
         }
     }

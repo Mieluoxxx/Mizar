@@ -18,7 +18,6 @@ pub use config::{
     ProtocolKind, ProviderRouteConfig, RouterConfig, RouterModelConfig, parse_protocol_api,
 };
 use cordis::{BoxFuture, Cleanup, Context, CordisError, Inject, Service};
-use futures::channel::mpsc;
 use mizar_llm::{
     BoxChunkStream, EVENT_ADAPTERS_UPDATED, GenerateOptions, LlmAdapter, LlmContextExt, LlmError,
     ModelCatalog, ModelInfo, ModelRouteInfo, ProviderInfo, SessionAffinityMode,
@@ -26,7 +25,7 @@ use mizar_llm::{
 };
 use mizar_llm_completions::{CompletionsAdapter, CompletionsCompat, CompletionsConfig};
 pub use mizar_llm_http::resolve_credential;
-use mizar_llm_http::{DEFAULT_IDLE_TIMEOUT, PiValue, shared_http_client};
+use mizar_llm_http::{PiValue, error_chunk_stream, provider_info, shared_http_client};
 use mizar_llm_messages::{
     DEFAULT_ANTHROPIC_VERSION, DEFAULT_MAX_TOKENS, MessagesAdapter, MessagesConfig,
 };
@@ -52,12 +51,12 @@ struct UnsupportedApiAdapter {
 
 impl LlmAdapter for UnsupportedApiAdapter {
     fn info(&self) -> Option<ProviderInfo> {
-        Some(ProviderInfo {
-            id: self.provider.clone(),
-            name: self.display_name.clone(),
-            protocol: self.api.clone(),
-            models: self.models.as_slice().to_vec(),
-        })
+        Some(provider_info(
+            &self.provider,
+            Some(&self.display_name),
+            &self.api,
+            &self.models,
+        ))
     }
 
     fn model_route(&self, model: Option<&str>) -> Option<ModelRouteInfo> {
@@ -65,12 +64,10 @@ impl LlmAdapter for UnsupportedApiAdapter {
     }
 
     fn stream(&self, _options: GenerateOptions) -> BoxChunkStream {
-        let (tx, rx) = mpsc::unbounded();
-        let _ = tx.unbounded_send(Err(LlmError::invalid_request(format!(
+        error_chunk_stream(LlmError::invalid_request(format!(
             "unsupported api \"{}\" on provider \"{}\"",
             self.api, self.provider
-        ))));
-        Box::pin(rx)
+        )))
     }
 }
 
@@ -97,12 +94,6 @@ struct RoutedAdapter {
     models: Arc<ModelCatalog>,
     inner: Arc<dyn LlmAdapter>,
     model_routes: HashMap<String, ResolvedModelTarget>,
-}
-
-fn error_stream(err: LlmError) -> BoxChunkStream {
-    let (tx, rx) = mpsc::unbounded();
-    let _ = tx.unbounded_send(Err(err));
-    Box::pin(rx)
 }
 
 fn compile_headers(
@@ -132,6 +123,28 @@ fn resolve_headers(
         .collect()
 }
 
+impl RoutedAdapter {
+    fn apply_header_waterfall(
+        &self,
+        protocol: ProtocolKind,
+        model: Option<String>,
+        headers: Vec<(String, String)>,
+    ) -> Vec<(String, String)> {
+        self.ctx
+            .waterfall(
+                EVENT_ROUTER_HEADERS,
+                RouterHeaderInput {
+                    provider: self.provider.clone(),
+                    protocol,
+                    model,
+                    headers,
+                },
+                |input| input,
+            )
+            .headers
+    }
+}
+
 impl LlmAdapter for RoutedAdapter {
     fn model_route(&self, model: Option<&str>) -> Option<ModelRouteInfo> {
         let model = model.or(self.default_model.as_deref());
@@ -156,15 +169,12 @@ impl LlmAdapter for RoutedAdapter {
     }
 
     fn info(&self) -> Option<ProviderInfo> {
-        Some(ProviderInfo {
-            id: self.provider.clone(),
-            name: self
-                .display_name
-                .clone()
-                .unwrap_or_else(|| self.provider.clone()),
-            protocol: self.protocol.as_str().to_string(),
-            models: self.models.as_slice().to_vec(),
-        })
+        Some(provider_info(
+            &self.provider,
+            self.display_name.as_deref(),
+            self.protocol.as_str(),
+            &self.models,
+        ))
     }
 
     fn discover_models(&self) -> BoxFuture<'static, Result<Vec<ModelInfo>, LlmError>> {
@@ -184,17 +194,8 @@ impl LlmAdapter for RoutedAdapter {
             Err(err) => return Box::pin(async move { Err(err) }),
         };
         resolved_headers.extend(extra_headers.iter().cloned());
-        let out = self.ctx.waterfall(
-            EVENT_ROUTER_HEADERS,
-            RouterHeaderInput {
-                provider: self.provider.clone(),
-                protocol: self.protocol,
-                model: None,
-                headers: resolved_headers,
-            },
-            |input| input,
-        );
-        self.inner.discover_models_with_headers(&out.headers)
+        let headers = self.apply_header_waterfall(self.protocol, None, resolved_headers);
+        self.inner.discover_models_with_headers(&headers)
     }
 
     fn stream(&self, mut options: GenerateOptions) -> BoxChunkStream {
@@ -241,7 +242,7 @@ impl LlmAdapter for RoutedAdapter {
 
         let resolved_headers = match resolve_headers(&self.provider, headers) {
             Ok(h) => h,
-            Err(err) => return error_stream(err),
+            Err(err) => return error_chunk_stream(err),
         };
         if !resolved_headers.is_empty() {
             let mut combined = resolved_headers;
@@ -269,46 +270,36 @@ impl LlmAdapter for RoutedAdapter {
             );
         }
 
-        let out = self.ctx.waterfall(
-            EVENT_ROUTER_HEADERS,
-            RouterHeaderInput {
-                provider: self.provider.clone(),
-                protocol,
-                model,
-                headers: std::mem::take(&mut options.headers),
-            },
-            |input| input,
-        );
-        options.headers = out.headers;
+        let headers = std::mem::take(&mut options.headers);
+        options.headers = self.apply_header_waterfall(protocol, model, headers);
         adapter.stream(options)
     }
 }
 
 struct AdapterBuildSpec<'a> {
     provider: &'a str,
-    display_name: Option<&'a str>,
+    route: &'a ProviderRouteConfig,
     protocol: ProtocolKind,
     unsupported_api: Option<&'a str>,
     base_url: Option<&'a str>,
-    api_key: Option<&'a str>,
-    api_key_env: Option<&'a str>,
     default_model: Option<&'a str>,
     max_tokens: Option<u32>,
-    anthropic_version: Option<&'a str>,
-    use_bearer_auth: bool,
-    thinking_budget_tokens: Option<u32>,
     compat: Option<&'a CompatConfig>,
     prompt_cache: Option<&'a PromptCacheConfig>,
-    supports_max_output_tokens: Option<bool>,
     models: Arc<ModelCatalog>,
 }
 
 fn build_protocol_adapter(spec: AdapterBuildSpec<'_>) -> Arc<dyn LlmAdapter> {
+    let route = spec.route;
     if let Some(api) = spec.unsupported_api {
         return Arc::new(UnsupportedApiAdapter {
             provider: spec.provider.to_string(),
             api: api.to_string(),
-            display_name: spec.display_name.unwrap_or(spec.provider).to_string(),
+            display_name: route
+                .display_name
+                .as_deref()
+                .unwrap_or(spec.provider)
+                .to_string(),
             models: spec.models,
         });
     }
@@ -323,19 +314,17 @@ fn build_protocol_adapter(spec: AdapterBuildSpec<'_>) -> Arc<dyn LlmAdapter> {
             Arc::new(CompletionsAdapter::with_model_catalog(
                 CompletionsConfig {
                     provider: spec.provider.to_string(),
-                    display_name: spec.display_name.map(ToString::to_string),
-                    api_key: spec.api_key.map(ToString::to_string),
-                    api_key_env: spec.api_key_env.map(ToString::to_string),
+                    display_name: route.display_name.clone(),
+                    api_key: route.api_key.clone(),
+                    api_key_env: route.api_key_env.clone(),
                     base_url: spec
                         .base_url
                         .unwrap_or("https://api.openai.com/v1")
                         .to_string(),
                     model: spec.default_model.unwrap_or("gpt-4o").to_string(),
                     compat,
-                    headers: Vec::new(),
                     default_cache_retention,
-                    models: Vec::new(),
-                    idle_timeout: DEFAULT_IDLE_TIMEOUT,
+                    ..CompletionsConfig::default()
                 },
                 spec.models,
                 shared_http_client(),
@@ -345,17 +334,16 @@ fn build_protocol_adapter(spec: AdapterBuildSpec<'_>) -> Arc<dyn LlmAdapter> {
             let supports_max_output = spec
                 .compat
                 .and_then(|c| c.supports_max_output_tokens)
-                .or(spec.supports_max_output_tokens)
+                .or(route.supports_max_output_tokens)
                 .unwrap_or(true);
             Arc::new(ResponsesAdapter::with_model_catalog(
                 ResponsesConfig {
                     provider: spec.provider.to_string(),
-                    display_name: spec.display_name.map(ToString::to_string),
-                    api_key: spec.api_key.map(ToString::to_string),
-                    api_key_env: spec.api_key_env.map(ToString::to_string),
+                    display_name: route.display_name.clone(),
+                    api_key: route.api_key.clone(),
+                    api_key_env: route.api_key_env.clone(),
                     base_url: spec.base_url.map(ToString::to_string),
                     model: spec.default_model.map(ToString::to_string),
-                    headers: Default::default(),
                     supports_max_output_tokens: supports_max_output,
                     supports_developer_role: compat_cfg.supports_developer_role.unwrap_or(true),
                     use_top_level_instructions: compat_cfg
@@ -372,8 +360,7 @@ fn build_protocol_adapter(spec: AdapterBuildSpec<'_>) -> Arc<dyn LlmAdapter> {
                         .supports_long_cache_retention
                         .unwrap_or(true),
                     default_cache_retention,
-                    models: Vec::new(),
-                    idle_timeout: DEFAULT_IDLE_TIMEOUT,
+                    ..ResponsesConfig::default()
                 },
                 spec.models,
                 shared_http_client(),
@@ -382,9 +369,9 @@ fn build_protocol_adapter(spec: AdapterBuildSpec<'_>) -> Arc<dyn LlmAdapter> {
         ProtocolKind::AnthropicMessages => Arc::new(MessagesAdapter::with_model_catalog(
             MessagesConfig {
                 provider: spec.provider.to_string(),
-                display_name: spec.display_name.map(ToString::to_string),
-                api_key: spec.api_key.map(ToString::to_string),
-                api_key_env: spec.api_key_env.map(ToString::to_string),
+                display_name: route.display_name.clone(),
+                api_key: route.api_key.clone(),
+                api_key_env: route.api_key_env.clone(),
                 base_url: spec
                     .base_url
                     .unwrap_or("https://api.anthropic.com")
@@ -394,13 +381,14 @@ fn build_protocol_adapter(spec: AdapterBuildSpec<'_>) -> Arc<dyn LlmAdapter> {
                     .unwrap_or("claude-sonnet-4-5")
                     .to_string(),
                 default_max_tokens: spec.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
-                anthropic_version: spec
+                anthropic_version: route
                     .anthropic_version
+                    .as_deref()
                     .unwrap_or(DEFAULT_ANTHROPIC_VERSION)
                     .to_string(),
-                use_bearer_auth: spec.use_bearer_auth,
+                use_bearer_auth: route.use_bearer_auth,
                 force_adaptive_thinking: compat_cfg.force_adaptive_thinking.unwrap_or(false),
-                thinking_budget_tokens: spec.thinking_budget_tokens,
+                thinking_budget_tokens: route.thinking_budget_tokens,
                 supports_cache_control_on_tools: compat_cfg
                     .supports_cache_control_on_tools
                     .unwrap_or(true),
@@ -410,9 +398,7 @@ fn build_protocol_adapter(spec: AdapterBuildSpec<'_>) -> Arc<dyn LlmAdapter> {
                 supports_temperature: compat_cfg.supports_temperature.unwrap_or(true),
                 supports_reasoning_effort: compat_cfg.supports_reasoning_effort.unwrap_or(true),
                 default_cache_retention,
-                headers: Vec::new(),
-                models: Vec::new(),
-                idle_timeout: DEFAULT_IDLE_TIMEOUT,
+                ..MessagesConfig::default()
             },
             spec.models,
             shared_http_client(),
@@ -441,39 +427,26 @@ fn build_routed_adapter(
 
     let inner = build_protocol_adapter(AdapterBuildSpec {
         provider,
-        display_name: route.display_name.as_deref(),
+        route,
         protocol: route.protocol,
         unsupported_api: route.unsupported_api.as_deref(),
         base_url: route.base_url.as_deref(),
-        api_key: route.api_key.as_deref(),
-        api_key_env: route.api_key_env.as_deref(),
         default_model: default_model.as_deref(),
         max_tokens: route.max_tokens,
-        anthropic_version: route.anthropic_version.as_deref(),
-        use_bearer_auth: route.use_bearer_auth,
-        thinking_budget_tokens: route.thinking_budget_tokens,
         compat: route.compat.as_ref(),
         prompt_cache: default_model_prompt_cache,
-        supports_max_output_tokens: route.supports_max_output_tokens,
         models: Arc::clone(&models),
     });
 
     let provider_headers = compile_headers(&route.headers, None);
     let mut model_routes = HashMap::with_capacity(resolved_models.len());
     for m in resolved_models {
-        let mut unsupported_api = None;
-        let model_protocol = match m.api.as_deref() {
+        let (model_protocol, unsupported_api) = match m.api.as_deref() {
             Some(raw_api) => match parse_protocol_api(raw_api) {
-                Ok(p) => p,
-                Err(unknown) => {
-                    unsupported_api = Some(unknown);
-                    route.protocol
-                }
+                Ok(p) => (p, None),
+                Err(unknown) => (route.protocol, Some(unknown)),
             },
-            None => {
-                unsupported_api = route.unsupported_api.clone();
-                route.protocol
-            }
+            None => (route.protocol, route.unsupported_api.clone()),
         };
 
         let merged_compat = match (&route.compat, &m.compat) {
@@ -486,20 +459,14 @@ fn build_routed_adapter(
 
         let model_adapter = build_protocol_adapter(AdapterBuildSpec {
             provider,
-            display_name: route.display_name.as_deref(),
+            route,
             protocol: model_protocol,
             unsupported_api: unsupported_api.as_deref(),
             base_url: resolved_base_url.as_deref(),
-            api_key: route.api_key.as_deref(),
-            api_key_env: route.api_key_env.as_deref(),
             default_model: Some(&m.id),
             max_tokens: m.max_tokens.or(route.max_tokens),
-            anthropic_version: route.anthropic_version.as_deref(),
-            use_bearer_auth: route.use_bearer_auth,
-            thinking_budget_tokens: route.thinking_budget_tokens,
             compat: merged_compat.as_ref(),
             prompt_cache: m.prompt_cache.as_ref(),
-            supports_max_output_tokens: route.supports_max_output_tokens,
             models: Arc::clone(&models),
         });
 

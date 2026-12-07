@@ -5,20 +5,22 @@ use std::time::Duration;
 
 use cordis::Service;
 use futures::StreamExt;
-use mizar_agent_loop::{AgentLoopContextExt, RunOptions, SteerInput};
+use mizar_agent_loop::{AgentLoop, AgentLoopContextExt, RunOptions, SteerInput};
 use mizar_compaction::{CompactionRuntime, ManualCompactOptions};
-use mizar_llm::{BlockAssembler, GenerateOptions, LlmContextExt, Message, ToDiagnostic};
+use mizar_llm::{
+    BlockAssembler, GenerateOptions, LlmContextExt, Message, ProviderInfo, ToDiagnostic,
+};
 use mizar_llm_router::{LlmRouter, RouterConfig};
 use mizar_llm_types::{ErrorDiagnostic, ImageAttachment, ReasoningEffort, env_secret_values};
 use mizar_mcp::{
     McpConnectionState, McpManager, McpPluginConfig, McpServerConfig, McpServerStatus,
 };
 use mizar_session::{
-    PersistenceError, SessionContextExt, SessionCreateOptions, SessionEvent, SessionListQuery,
-    project_history_page,
+    HistoryPage, PersistenceError, Session, SessionContextExt, SessionCreateOptions, SessionEvent,
+    SessionHeader, SessionListQuery, SessionStore, project_history_page,
 };
 use mizar_system_prompt::{PromptSection, SystemPromptContextExt};
-use mizar_tools::ToolsContextExt;
+use mizar_tools::{SessionToolConfig, ToolRuntime, ToolsContextExt};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
@@ -102,6 +104,102 @@ fn parse_params<T: for<'de> Deserialize<'de>>(params: Value) -> Result<T, RpcErr
         .map_err(|e| RpcError::invalid_params(format!("invalid params: {e}")))
 }
 
+fn sessions_service(state: &BridgeState) -> Result<Arc<SessionStore>, RpcError> {
+    state
+        .ctx
+        .sessions()
+        .map_err(|e| RpcError::internal(format!("sessions unavailable: {e}")))
+}
+
+fn require_session(sessions: &SessionStore, session_id: &str) -> Result<Arc<Session>, RpcError> {
+    sessions
+        .get(session_id)
+        .ok_or_else(|| RpcError::app(-32004, format!("session not found: {session_id}")))
+}
+
+fn tools_service(state: &BridgeState) -> Result<Arc<ToolRuntime>, RpcError> {
+    state
+        .ctx
+        .tools()
+        .map_err(|e| RpcError::internal(format!("tools unavailable: {e}")))
+}
+
+fn compaction_service(state: &BridgeState) -> Result<Arc<CompactionRuntime>, RpcError> {
+    state
+        .ctx
+        .get::<CompactionRuntime>("compaction")
+        .ok_or_else(|| RpcError::internal("compaction service unavailable"))
+}
+
+fn agent_loop_service(state: &BridgeState) -> Result<Arc<AgentLoop>, RpcError> {
+    state
+        .ctx
+        .agent_loop()
+        .map_err(|e| RpcError::internal(format!("agentLoop unavailable: {e}")))
+}
+
+fn provider_infos(state: &BridgeState) -> Vec<ProviderInfo> {
+    state
+        .ctx
+        .llm()
+        .map(|llm| llm.provider_infos())
+        .unwrap_or_default()
+}
+
+fn collect_mcp_statuses(state: &BridgeState) -> Vec<Value> {
+    state
+        .ctx
+        .get::<McpManager>("mcp")
+        .map(|m| m.statuses().into_iter().map(serialize_mcp_status).collect())
+        .unwrap_or_default()
+}
+
+fn apply_common_tool_config(
+    cfg: &mut SessionToolConfig,
+    extra_dirs: Option<Vec<String>>,
+    env: Option<HashMap<String, String>>,
+    secret_env: Option<HashMap<String, String>>,
+) {
+    if let Some(extra_dirs) = extra_dirs {
+        cfg.extra_dirs = extra_dirs.into_iter().map(PathBuf::from).collect();
+    }
+    if let Some(env) = env {
+        cfg.env = env;
+    }
+    if let Some(secret_env) = secret_env {
+        cfg.secret_env = secret_env;
+    }
+}
+
+fn sorted_keys(map: &HashMap<String, String>) -> Vec<&str> {
+    let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    keys
+}
+
+fn unchanged_history_response(last_seq: u64, version: Option<String>) -> Value {
+    json!({ "unchanged": true, "lastSeq": last_seq, "version": version })
+}
+
+fn history_page_response(
+    header: SessionHeader,
+    page: HistoryPage,
+    last_seq: u64,
+    version: Option<String>,
+) -> Value {
+    let mut result = json!({
+        "header": header,
+        "messages": page.messages,
+        "lastSeq": last_seq,
+        "oldestSeq": page.oldest_seq,
+        "hasMore": page.has_more,
+    });
+    if let Some(version) = version {
+        result["version"] = Value::String(version);
+    }
+    result
+}
+
 fn serialize_mcp_status(s: McpServerStatus) -> Value {
     let (state, tools_count, has_resources, error) = match s.state {
         McpConnectionState::Connecting => ("connecting", None, None, None),
@@ -130,11 +228,7 @@ fn serialize_mcp_status(s: McpServerStatus) -> Value {
 }
 
 async fn handle_runtime_info(state: Arc<BridgeState>) -> Result<Value, RpcError> {
-    let providers = state
-        .ctx
-        .llm()
-        .map(|llm| llm.provider_infos())
-        .unwrap_or_default();
+    let providers = provider_infos(&state);
     let tools = state
         .ctx
         .tools()
@@ -145,16 +239,7 @@ async fn handle_runtime_info(state: Arc<BridgeState>) -> Result<Value, RpcError>
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let mcp_statuses = state
-        .ctx
-        .get::<McpManager>("mcp")
-        .map(|m| {
-            m.statuses()
-                .into_iter()
-                .map(serialize_mcp_status)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let mcp_statuses = collect_mcp_statuses(&state);
 
     Ok(json!({
         "protocolVersion": BRIDGE_PROTOCOL_VERSION,
@@ -180,12 +265,7 @@ async fn handle_router_reload(state: Arc<BridgeState>, params: Value) -> Result<
     router
         .apply_config(cfg)
         .map_err(|e| RpcError::internal(format!("router reload failed: {e}")))?;
-    let providers = state
-        .ctx
-        .llm()
-        .map(|llm| llm.provider_infos())
-        .unwrap_or_default();
-    Ok(json!({ "providers": providers }))
+    Ok(json!({ "providers": provider_infos(&state) }))
 }
 
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -316,17 +396,10 @@ async fn handle_llm_complete(state: Arc<BridgeState>, params: Value) -> Result<V
         collect_fut.await
     };
 
-    let assembler = match collected {
-        Ok(asm) => asm,
-        Err(err) => {
-            let diag = err.to_diagnostic().sanitized(&env_secret_values());
-            return Err(RpcError::from_diagnostic(-32603, diag));
-        }
-    };
+    let assembler = collected.map_err(|e| RpcError::from_diagnostic(-32603, e.to_diagnostic()))?;
 
     if let Some(err) = assembler.finish().into_error() {
-        let diag = err.to_diagnostic().sanitized(&env_secret_values());
-        return Err(RpcError::from_diagnostic(-32603, diag));
+        return Err(RpcError::from_diagnostic(-32603, err.to_diagnostic()));
     }
 
     Ok(json!({
@@ -358,10 +431,7 @@ struct SessionCreateParams {
 
 async fn handle_session_create(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
     let p: SessionCreateParams = parse_params(params)?;
-    let sessions = state
-        .ctx
-        .sessions()
-        .map_err(|e| RpcError::internal(format!("sessions unavailable: {e}")))?;
+    let sessions = sessions_service(&state)?;
     let session = sessions.create_with(SessionCreateOptions {
         id: p.id,
         cwd: p.cwd.clone(),
@@ -382,15 +452,7 @@ async fn handle_session_create(state: Arc<BridgeState>, params: Value) -> Result
             if let Some(restrict) = p.restrict_to_workspace {
                 cfg.restrict_to_workspace = Some(restrict);
             }
-            if let Some(extra_dirs) = p.extra_dirs {
-                cfg.extra_dirs = extra_dirs.into_iter().map(PathBuf::from).collect();
-            }
-            if let Some(env) = p.env {
-                cfg.env = env;
-            }
-            if let Some(secret_env) = p.secret_env {
-                cfg.secret_env = secret_env;
-            }
+            apply_common_tool_config(cfg, p.extra_dirs, p.env, p.secret_env);
         });
     }
     Ok(json!({
@@ -420,17 +482,9 @@ async fn handle_session_configure(
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: SessionConfigureParams = parse_params(params)?;
-    let sessions = state
-        .ctx
-        .sessions()
-        .map_err(|e| RpcError::internal(format!("sessions unavailable: {e}")))?;
-    let tools = state
-        .ctx
-        .tools()
-        .map_err(|e| RpcError::internal(format!("tools unavailable: {e}")))?;
-    let session = sessions
-        .get(&p.session_id)
-        .ok_or_else(|| RpcError::app(-32004, format!("session not found: {}", p.session_id)))?;
+    let sessions = sessions_service(&state)?;
+    let tools = tools_service(&state)?;
+    let session = require_session(&sessions, &p.session_id)?;
 
     if let Some(ref new_cwd) = p.cwd {
         session.set_cwd(new_cwd.clone());
@@ -448,21 +502,8 @@ async fn handle_session_configure(
         if let Some(restrict) = p.restrict_to_workspace {
             cfg.restrict_to_workspace = restrict;
         }
-        if let Some(extra_dirs) = p.extra_dirs {
-            cfg.extra_dirs = extra_dirs.into_iter().map(PathBuf::from).collect();
-        }
-        if let Some(env) = p.env {
-            cfg.env = env;
-        }
-        if let Some(secret_env) = p.secret_env {
-            cfg.secret_env = secret_env;
-        }
+        apply_common_tool_config(cfg, p.extra_dirs, p.env, p.secret_env);
     });
-
-    let mut env_keys: Vec<&str> = updated.env.keys().map(String::as_str).collect();
-    env_keys.sort_unstable();
-    let mut secret_env_keys: Vec<&str> = updated.secret_env.keys().map(String::as_str).collect();
-    secret_env_keys.sort_unstable();
 
     Ok(json!({
         "sessionId": session.id,
@@ -471,8 +512,8 @@ async fn handle_session_configure(
             "cwd": updated.cwd.as_ref().map(|p| p.display().to_string()),
             "restrictToWorkspace": updated.restrict_to_workspace,
             "extraDirs": updated.extra_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
-            "envKeys": env_keys,
-            "secretEnvKeys": secret_env_keys,
+            "envKeys": sorted_keys(&updated.env),
+            "secretEnvKeys": sorted_keys(&updated.secret_env),
         }
     }))
 }
@@ -496,13 +537,8 @@ async fn handle_session_append_notice(
     if source.is_empty() {
         return Err(RpcError::invalid_params("source must not be empty"));
     }
-    let sessions = state
-        .ctx
-        .sessions()
-        .map_err(|e| RpcError::internal(format!("sessions unavailable: {e}")))?;
-    let session = sessions
-        .get(&p.session_id)
-        .ok_or_else(|| RpcError::app(-32004, format!("session not found: {}", p.session_id)))?;
+    let sessions = sessions_service(&state)?;
+    let session = require_session(&sessions, &p.session_id)?;
     let seq = session.append_returning_seq(SessionEvent::ContextNotice {
         source,
         text: p.text,
@@ -535,10 +571,7 @@ async fn read_session_data(
 
 async fn handle_session_list(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
     let p: SessionListParams = parse_params(params)?;
-    let sessions = state
-        .ctx
-        .sessions()
-        .map_err(|e| RpcError::internal(format!("sessions unavailable: {e}")))?;
+    let sessions = sessions_service(&state)?;
     read_session_data(move || {
         let headers = sessions
             .list_headers(&SessionListQuery {
@@ -572,10 +605,7 @@ struct SessionHistoryParams {
 
 async fn handle_session_history(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
     let p: SessionHistoryParams = parse_params(params)?;
-    let sessions = state
-        .ctx
-        .sessions()
-        .map_err(|e| RpcError::internal(format!("sessions unavailable: {e}")))?;
+    let sessions = sessions_service(&state)?;
     read_session_data(move || {
         let is_paginated = p.before_seq.is_some() || p.limit.is_some();
         if let Some(session) = sessions.get_loaded(&p.session_id) {
@@ -596,20 +626,10 @@ async fn handle_session_history(state: Arc<BridgeState>, params: Value) -> Resul
                 if session.last_seq() != seq {
                     continue;
                 }
-                let Some(page) = page else {
-                    return Ok(json!({ "unchanged": true, "lastSeq": seq, "version": version }));
-                };
-                let mut result = json!({
-                    "header": header,
-                    "messages": page.messages,
-                    "lastSeq": seq,
-                    "oldestSeq": page.oldest_seq,
-                    "hasMore": page.has_more,
+                return Ok(match page {
+                    Some(page) => history_page_response(header, page, seq, version),
+                    None => unchanged_history_response(seq, version),
                 });
-                if let Some(version) = version {
-                    result["version"] = Value::String(version);
-                }
-                return Ok(result);
             }
         }
 
@@ -634,20 +654,10 @@ async fn handle_session_history(state: Arc<BridgeState>, params: Value) -> Resul
             None
         };
         if version.is_some() && version == p.if_version {
-            return Ok(json!({ "unchanged": true, "lastSeq": seq, "version": version }));
+            return Ok(unchanged_history_response(seq, version));
         }
         let page = project_history_page(&loaded.entries, p.before_seq, p.limit);
-        let mut result = json!({
-            "header": loaded.header,
-            "messages": page.messages,
-            "lastSeq": seq,
-            "oldestSeq": page.oldest_seq,
-            "hasMore": page.has_more,
-        });
-        if let Some(version) = version {
-            result["version"] = Value::String(version);
-        }
-        Ok(result)
+        Ok(history_page_response(loaded.header, page, seq, version))
     })
     .await
 }
@@ -666,13 +676,8 @@ struct SessionForkParams {
 
 async fn handle_session_fork(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
     let p: SessionForkParams = parse_params(params)?;
-    let sessions = state
-        .ctx
-        .sessions()
-        .map_err(|e| RpcError::internal(format!("sessions unavailable: {e}")))?;
-    let parent = sessions
-        .get(&p.session_id)
-        .ok_or_else(|| RpcError::app(-32004, format!("session not found: {}", p.session_id)))?;
+    let sessions = sessions_service(&state)?;
+    let parent = require_session(&sessions, &p.session_id)?;
     let seq = p.at_seq.unwrap_or_else(|| parent.last_seq());
     let child = sessions
         .fork(
@@ -707,17 +712,9 @@ struct SessionCompactParams {
 
 async fn handle_session_compact(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
     let p: SessionCompactParams = parse_params(params)?;
-    let sessions = state
-        .ctx
-        .sessions()
-        .map_err(|e| RpcError::internal(format!("sessions unavailable: {e}")))?;
-    let session = sessions
-        .get(&p.session_id)
-        .ok_or_else(|| RpcError::app(-32004, format!("session not found: {}", p.session_id)))?;
-    let compaction = state
-        .ctx
-        .get::<CompactionRuntime>("compaction")
-        .ok_or_else(|| RpcError::internal("compaction service unavailable"))?;
+    let sessions = sessions_service(&state)?;
+    let session = require_session(&sessions, &p.session_id)?;
+    let compaction = compaction_service(&state)?;
     let report = compaction
         .compact_now(
             session,
@@ -756,17 +753,9 @@ async fn handle_session_context_pressure(
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: SessionContextPressureParams = parse_params(params)?;
-    let sessions = state
-        .ctx
-        .sessions()
-        .map_err(|e| RpcError::internal(format!("sessions unavailable: {e}")))?;
-    let compaction = state
-        .ctx
-        .get::<CompactionRuntime>("compaction")
-        .ok_or_else(|| RpcError::internal("compaction service unavailable"))?;
-    let session = sessions
-        .get(&p.session_id)
-        .ok_or_else(|| RpcError::app(-32004, format!("session not found: {}", p.session_id)))?;
+    let sessions = sessions_service(&state)?;
+    let compaction = compaction_service(&state)?;
+    let session = require_session(&sessions, &p.session_id)?;
     let provider = p.provider.as_deref().or(Some(&state.active_provider));
     let model = p.model.as_deref().or(state.active_model.as_deref());
     let report = compaction.inspect_context(&session, provider, model);
@@ -803,10 +792,7 @@ async fn handle_compaction_set_config(
             "triggerRatio must be a finite number in (0, 1]",
         ));
     }
-    let compaction = state
-        .ctx
-        .get::<CompactionRuntime>("compaction")
-        .ok_or_else(|| RpcError::internal("compaction service unavailable"))?;
+    let compaction = compaction_service(&state)?;
     compaction.update_config(|cfg| {
         if let Some(auto_compact) = p.auto_compact {
             cfg.auto_compact = auto_compact;
@@ -841,10 +827,7 @@ async fn handle_session_set_tool_policy(
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: SessionSetToolPolicyParams = parse_params(params)?;
-    let tools = state
-        .ctx
-        .tools()
-        .map_err(|e| RpcError::internal(format!("tools unavailable: {e}")))?;
+    let tools = tools_service(&state)?;
     let active =
         tools.set_session_tool_policy(&p.session_id, p.enable.as_deref(), p.disable.as_deref());
     Ok(json!({ "activeTools": active }))
@@ -866,10 +849,7 @@ async fn handle_session_unload(state: Arc<BridgeState>, params: Value) -> Result
             ),
         ));
     }
-    let sessions = state
-        .ctx
-        .sessions()
-        .map_err(|e| RpcError::internal(format!("sessions unavailable: {e}")))?;
+    let sessions = sessions_service(&state)?;
     let tools = state.ctx.tools().ok();
     let state_bg = Arc::clone(&state);
     let sid = p.session_id.clone();
@@ -910,51 +890,25 @@ async fn handle_prompt_set_section(
 
     let old_cleanup = {
         let mut map = state.prompt_sections.lock().unwrap();
-        if let Some(entry) = map.get(&p.id) {
-            let order_changed = entry.content.read().unwrap().order != order;
-            if !order_changed {
-                let mut content = entry.content.write().unwrap();
-                match p.session_id {
-                    Some(sid) => {
-                        content.per_session.insert(sid, p.content);
-                    }
-                    None => {
-                        content.global = Some(p.content);
-                    }
-                }
-                return Ok(json!({ "ok": true }));
-            }
+        if let Some(entry) = map.get(&p.id)
+            && entry.content.read().unwrap().order == order
+        {
+            entry.content.write().unwrap().set(p.session_id, p.content);
+            return Ok(json!({ "ok": true }));
         }
 
         let prev = map.remove(&p.id);
-        let shared = if let Some(ref prev_entry) = prev {
-            let cloned = {
-                let g = prev_entry.content.read().unwrap();
-                SectionContent {
-                    order,
-                    global: g.global.clone(),
-                    per_session: g.per_session.clone(),
-                }
-            };
-            Arc::new(RwLock::new(cloned))
-        } else {
-            Arc::new(RwLock::new(SectionContent {
+        let mut next = prev.as_ref().map_or_else(SectionContent::default, |entry| {
+            let g = entry.content.read().unwrap();
+            SectionContent {
                 order,
-                ..Default::default()
-            }))
-        };
-
-        {
-            let mut content = shared.write().unwrap();
-            match p.session_id {
-                Some(sid) => {
-                    content.per_session.insert(sid, p.content);
-                }
-                None => {
-                    content.global = Some(p.content);
-                }
+                global: g.global.clone(),
+                per_session: g.per_session.clone(),
             }
-        }
+        });
+        next.order = order;
+        next.set(p.session_id, p.content);
+        let shared = Arc::new(RwLock::new(next));
 
         let reader = Arc::clone(&shared);
         let cleanup = sp.section(PromptSection::new_for_session(
@@ -1054,10 +1008,7 @@ async fn handle_tools_unregister(
 }
 
 async fn handle_tools_list(state: Arc<BridgeState>) -> Result<Value, RpcError> {
-    let tools = state
-        .ctx
-        .tools()
-        .map_err(|e| RpcError::internal(format!("tools unavailable: {e}")))?;
+    let tools = tools_service(&state)?;
     let list: Vec<Value> = tools.list_all().iter().map(serialize_tool_info).collect();
     Ok(json!({ "tools": list }))
 }
@@ -1074,10 +1025,7 @@ async fn handle_tools_set_session_active(
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: SetSessionActiveToolsParams = parse_params(params)?;
-    let tools = state
-        .ctx
-        .tools()
-        .map_err(|e| RpcError::internal(format!("tools unavailable: {e}")))?;
+    let tools = tools_service(&state)?;
     let active = tools.set_active_tools(&p.session_id, &p.names);
     Ok(json!({ "activeTools": active }))
 }
@@ -1152,32 +1100,13 @@ async fn handle_mcp_reload(state: Arc<BridgeState>, params: Value) -> Result<Val
         mgr.wait_ready().await;
     }
 
-    let statuses = state
-        .ctx
-        .get::<McpManager>("mcp")
-        .map(|m| {
-            m.statuses()
-                .into_iter()
-                .map(serialize_mcp_status)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let statuses = collect_mcp_statuses(&state);
     *guard = Some(fiber);
     Ok(json!({ "statuses": statuses }))
 }
 
 async fn handle_mcp_status(state: Arc<BridgeState>) -> Result<Value, RpcError> {
-    let statuses = state
-        .ctx
-        .get::<McpManager>("mcp")
-        .map(|m| {
-            m.statuses()
-                .into_iter()
-                .map(serialize_mcp_status)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    Ok(json!({ "statuses": statuses }))
+    Ok(json!({ "statuses": collect_mcp_statuses(&state) }))
 }
 
 #[derive(Deserialize)]
@@ -1208,14 +1137,8 @@ async fn handle_turn_run(state: Arc<BridgeState>, params: Value) -> Result<Value
     if state.stop_runs.is_cancelled() {
         return Err(RpcError::app(-32006, "bridge is shutting down"));
     }
-    let agent_loop = state
-        .ctx
-        .agent_loop()
-        .map_err(|e| RpcError::internal(format!("agentLoop unavailable: {e}")))?;
-    let sessions = state
-        .ctx
-        .sessions()
-        .map_err(|e| RpcError::internal(format!("sessions unavailable: {e}")))?;
+    let agent_loop = agent_loop_service(&state)?;
+    let sessions = sessions_service(&state)?;
     let session = sessions.get_or_create(Some(p.session_id.clone()));
     // 卸载后再唤醒时，若内存工具配置已释放但磁盘头信息存有 cwd，自动同步回 ToolRuntime。
     if let Some(header_cwd) = session.header().cwd
@@ -1343,10 +1266,7 @@ struct TurnSteerParams {
 
 async fn handle_turn_steer(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
     let p: TurnSteerParams = parse_params(params)?;
-    let agent_loop = state
-        .ctx
-        .agent_loop()
-        .map_err(|e| RpcError::internal(format!("agentLoop unavailable: {e}")))?;
+    let agent_loop = agent_loop_service(&state)?;
     let accepted = agent_loop.steer(
         &p.session_id,
         SteerInput {

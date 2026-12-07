@@ -105,13 +105,9 @@ fn read_json_file<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>
 
 #[cfg(feature = "router")]
 fn expand_route(mut route: ProviderRouteConfig) -> ProviderRouteConfig {
-    if let Some(url) = route.base_url {
-        route.base_url = Some(expand_env_vars(&url));
-    }
+    route.base_url = route.base_url.map(|url| expand_env_vars(&url));
     for m in &mut route.models {
-        if let Some(url) = m.base_url.take() {
-            m.base_url = Some(expand_env_vars(&url));
-        }
+        m.base_url = m.base_url.take().map(|url| expand_env_vars(&url));
     }
     route
 }
@@ -174,82 +170,62 @@ pub fn load_mizar_config_with_global(
     out
 }
 
+fn apply_opt_clone<T: Clone>(dst: &mut Option<T>, src: &Option<T>) {
+    if let Some(v) = src {
+        *dst = Some(v.clone());
+    }
+}
+
+#[cfg(any(feature = "compaction", feature = "session-title", feature = "coding"))]
+fn apply_if_some<T>(dst: &mut T, src: Option<T>) {
+    if let Some(v) = src {
+        *dst = v;
+    }
+}
+
 impl LoadedMizarConfig {
     pub fn apply_to_spine(&self, spine: &mut AgentSpineConfig) {
-        if let Some(personality) = &self.settings.personality {
-            spine.personality = Some(personality.clone());
-        }
-        if let Some(provider) = &self.settings.default_provider {
-            spine.agent.provider = Some(provider.clone());
-        }
-        if let Some(model) = &self.settings.default_model {
-            spine.agent.model = Some(model.clone());
-        }
+        apply_opt_clone(&mut spine.personality, &self.settings.personality);
+        apply_opt_clone(&mut spine.agent.provider, &self.settings.default_provider);
+        apply_opt_clone(&mut spine.agent.model, &self.settings.default_model);
         if let Some(max_steps) = self.settings.max_steps {
-            spine.agent.max_steps = match max_steps {
-                0 => None,
-                n => Some(n),
-            };
+            spine.agent.max_steps = (max_steps > 0).then_some(max_steps);
         }
-        if let Some(effort) = self.settings.reasoning_effort {
-            spine.agent.reasoning_effort = Some(effort);
-        }
-        if let Some(tools) = &self.settings.tools {
-            spine.include_tools = Some(tools.clone());
-        }
-        for pat in &self.settings.exclude_tools {
-            if !spine.exclude_tools.contains(pat) {
-                spine.exclude_tools.push(pat.clone());
-            }
-        }
+        apply_opt_clone(
+            &mut spine.agent.reasoning_effort,
+            &self.settings.reasoning_effort,
+        );
+        apply_opt_clone(&mut spine.include_tools, &self.settings.tools);
+        settings::push_unique(
+            &mut spine.exclude_tools,
+            self.settings.exclude_tools.iter().cloned(),
+        );
         if !self.settings.disabled_plugins.is_empty() {
             let mut merged = std::mem::take(&mut spine.disabled_plugins);
             merged.extend(self.settings.disabled_plugins.iter().cloned());
             spine.disabled_plugins = normalize_disabled_plugins(merged);
         }
-        if let Some(sessions_dir) = &self.settings.sessions_dir {
-            spine.sessions_dir = Some(sessions_dir.clone());
-        }
+        apply_opt_clone(&mut spine.sessions_dir, &self.settings.sessions_dir);
 
         #[cfg(feature = "compaction")]
+        if let Some(comp) = &self.settings.compaction
+            && let Some(dst) = spine.compaction.as_mut()
         {
-            if let Some(comp) = &self.settings.compaction
-                && let Some(dst) = spine.compaction.as_mut()
-            {
-                if let Some(v) = comp.enabled {
-                    dst.enabled = v;
-                }
-                if let Some(v) = comp.auto_compact {
-                    dst.auto_compact = v;
-                }
-                if let Some(v) = comp.default_context_window {
-                    dst.default_context_window = v;
-                }
-                if let Some(v) = comp.max_context_tokens {
-                    dst.max_context_tokens = Some(v);
-                }
-                if let Some(v) = comp.trigger_ratio {
-                    dst.trigger_ratio = v;
-                }
-                if let Some(v) = comp.keep_recent_tokens {
-                    dst.keep_recent_tokens = v;
-                }
-                if let Some(v) = comp.supersede_reads {
-                    dst.supersede_reads = v;
-                }
-                if let Some(v) = comp.drop_useless {
-                    dst.drop_useless = v;
-                }
-            }
+            apply_if_some(&mut dst.enabled, comp.enabled);
+            apply_if_some(&mut dst.auto_compact, comp.auto_compact);
+            apply_if_some(&mut dst.default_context_window, comp.default_context_window);
+            apply_opt_clone(&mut dst.max_context_tokens, &comp.max_context_tokens);
+            apply_if_some(&mut dst.trigger_ratio, comp.trigger_ratio);
+            apply_if_some(&mut dst.keep_recent_tokens, comp.keep_recent_tokens);
+            apply_if_some(&mut dst.supersede_reads, comp.supersede_reads);
+            apply_if_some(&mut dst.drop_useless, comp.drop_useless);
         }
 
         #[cfg(feature = "session-title")]
         if let Some(st) = &self.settings.session_title
             && let Some(dst) = spine.session_title.as_mut()
         {
-            if let Some(v) = st.enabled {
-                dst.enabled = v;
-            }
+            apply_if_some(&mut dst.enabled, st.enabled);
             if let Some(model_raw) = &st.model {
                 if let Some((provider, model)) = mizar_session_title::parse_model_ref(model_raw) {
                     dst.provider = provider;
@@ -280,40 +256,30 @@ impl LoadedMizarConfig {
             instructions.mizar_home = self.global_dir.clone();
             instructions.include_default_global = !self.isolated;
             if let Some(inst) = &self.settings.instructions {
-                if let Some(v) = inst.enabled {
-                    instructions.enabled = v;
-                }
-                if let Some(cands) = &inst.candidates {
-                    instructions.candidates = cands.clone();
-                }
-                if let Some(local) = &inst.local_candidates {
-                    instructions.local_candidates = local.clone();
-                }
-                if let Some(markers) = &inst.project_root_markers {
-                    instructions.project_root_markers = markers.clone();
-                }
-                if let Some(v) = inst.max_bytes {
-                    instructions.max_bytes = v;
-                }
-                if let Some(v) = inst.max_source_bytes {
-                    instructions.max_source_bytes = v;
-                }
+                apply_if_some(&mut instructions.enabled, inst.enabled);
+                apply_if_some(&mut instructions.candidates, inst.candidates.clone());
+                apply_if_some(
+                    &mut instructions.local_candidates,
+                    inst.local_candidates.clone(),
+                );
+                apply_if_some(
+                    &mut instructions.project_root_markers,
+                    inst.project_root_markers.clone(),
+                );
+                apply_if_some(&mut instructions.max_bytes, inst.max_bytes);
+                apply_if_some(&mut instructions.max_source_bytes, inst.max_source_bytes);
             }
             if let Some(sk) = &self.settings.skills {
-                if let Some(v) = sk.enabled {
-                    skills.enabled = v;
-                }
-                for dir in &sk.custom_dirs {
-                    if !skills.custom_skill_dirs.contains(dir) {
-                        skills.custom_skill_dirs.push(dir.clone());
-                    }
-                }
-                if sk.bundled_dir.is_some() {
-                    skills.bundled_skill_dir = sk.bundled_dir.clone();
-                }
-                if let Some(max_len) = sk.catalog_description_max_length {
-                    skills.catalog_description_max_length = max_len;
-                }
+                apply_if_some(&mut skills.enabled, sk.enabled);
+                settings::push_unique(
+                    &mut skills.custom_skill_dirs,
+                    sk.custom_dirs.iter().cloned(),
+                );
+                apply_opt_clone(&mut skills.bundled_skill_dir, &sk.bundled_dir);
+                apply_if_some(
+                    &mut skills.catalog_description_max_length,
+                    sk.catalog_description_max_length,
+                );
             }
             if let Some(preset_str) = &self.settings.tools_preset {
                 coding.preset = match preset_str.trim().to_ascii_lowercase().as_str() {
@@ -323,30 +289,19 @@ impl LoadedMizarConfig {
                     _ => coding.preset,
                 };
             }
-            if let Some(restrict) = self.settings.restrict_to_workspace {
-                coding.restrict_to_workspace = restrict;
-            }
+            apply_if_some(
+                &mut coding.restrict_to_workspace,
+                self.settings.restrict_to_workspace,
+            );
             if let Some(cm) = &self.settings.codemode {
-                if cm.enabled.is_some() {
-                    codemode.enabled = cm.enabled;
-                }
-                if let Some(v) = cm.only_mode {
-                    codemode.only_mode = v;
-                }
-                if let Some(v) = cm.inline_budget {
-                    codemode.inline_budget = v;
-                }
-                if let Some(v) = cm.timeout_ms {
-                    codemode.timeout_ms = v;
-                }
+                apply_opt_clone(&mut codemode.enabled, &cm.enabled);
+                apply_if_some(&mut codemode.only_mode, cm.only_mode);
+                apply_if_some(&mut codemode.inline_budget, cm.inline_budget);
+                apply_if_some(&mut codemode.timeout_ms, cm.timeout_ms);
             }
             if let Some(ts) = &self.settings.tool_search {
-                if let Some(v) = ts.auto_enable {
-                    tool_search.auto_enable = v;
-                }
-                if let Some(v) = ts.default_limit {
-                    tool_search.default_limit = v;
-                }
+                apply_if_some(&mut tool_search.auto_enable, ts.auto_enable);
+                apply_if_some(&mut tool_search.default_limit, ts.default_limit);
             }
         }
     }

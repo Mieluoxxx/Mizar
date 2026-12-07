@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use cordis::{BoxFuture, Context, CordisError, Service};
 use mizar_system_prompt::{PromptSection, SystemPrompt};
+use mizar_tools::escape_xml_attr;
 
 pub use config::{
     AGENT_INSTRUCTIONS_SECTION_ID, DEFAULT_MAX_BYTES, DEFAULT_MAX_SOURCE_BYTES,
@@ -158,13 +159,6 @@ impl InstructionsContextExt for Context {
     fn agent_instructions(&self) -> Result<Arc<AgentInstructions>, CordisError> {
         self.service::<AgentInstructions>("agentInstructions")
     }
-}
-
-fn escape_xml_attr(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
 }
 
 fn escape_project_instructions_body(text: &str) -> String {

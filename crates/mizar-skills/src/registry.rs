@@ -2,14 +2,12 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 use cordis::{BoxFuture as CordisBoxFuture, Cleanup, Context, CordisError, Service};
-
-mod sync {
-    pub(super) use std::sync::Mutex;
-    pub(super) use std::sync::atomic::{AtomicU64, Ordering};
-}
 
 use crate::types::{
     RUNTIME_SKILL_RANK, SkillCandidate, SkillCatalogSnapshot, SkillDefinition, SkillLookupOptions,
@@ -105,9 +103,9 @@ struct CachedEntry<V> {
 /// 并在释放 `data` 锁后于 `cache` 锁内仅淘汰旧版本缓存，防止跨锁撕裂与陈旧快照写回。
 struct VersionedCatalog<P, R, K, V> {
     cache_max: usize,
-    revision: sync::AtomicU64,
-    data: sync::Mutex<CatalogData<P, R>>,
-    cache: sync::Mutex<HashMap<K, CachedEntry<V>>>,
+    revision: AtomicU64,
+    data: Mutex<CatalogData<P, R>>,
+    cache: Mutex<HashMap<K, CachedEntry<V>>>,
 }
 
 impl<P, R, K, V> VersionedCatalog<P, R, K, V>
@@ -118,18 +116,14 @@ where
     V: Clone,
 {
     fn new(cache_max: usize) -> Self {
-        Self::with_initial_data(cache_max, Vec::new(), Vec::new())
-    }
-
-    fn with_initial_data(cache_max: usize, providers: Vec<P>, runtime_skills: Vec<R>) -> Self {
         Self {
             cache_max: cache_max.max(1),
-            revision: sync::AtomicU64::new(1),
-            data: sync::Mutex::new(CatalogData {
-                providers,
-                runtime_skills,
+            revision: AtomicU64::new(1),
+            data: Mutex::new(CatalogData {
+                providers: Vec::new(),
+                runtime_skills: Vec::new(),
             }),
-            cache: sync::Mutex::new(HashMap::new()),
+            cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -139,7 +133,7 @@ where
             let guard = &mut *data;
             let (res, changed) = f(&mut guard.providers, &mut guard.runtime_skills);
             let new_rev = if changed {
-                Some(self.revision.fetch_add(1, sync::Ordering::Release) + 1)
+                Some(self.revision.fetch_add(1, Ordering::Release) + 1)
             } else {
                 None
             };
@@ -157,13 +151,13 @@ where
 
     fn invalidate(&self) {
         let mut cache = self.cache.lock().unwrap();
-        self.revision.fetch_add(1, sync::Ordering::Release);
+        self.revision.fetch_add(1, Ordering::Release);
         cache.clear();
     }
 
     fn try_get_cached(&self, key: &K) -> (u64, Option<V>) {
         let cache = self.cache.lock().unwrap();
-        let rev = self.revision.load(sync::Ordering::Acquire);
+        let rev = self.revision.load(Ordering::Acquire);
         let hit = cache
             .get(key)
             .filter(|entry| entry.revision == rev)
@@ -172,7 +166,7 @@ where
     }
 
     fn is_revision_unchanged(&self, rev_before: u64) -> bool {
-        self.revision.load(sync::Ordering::Acquire) == rev_before
+        self.revision.load(Ordering::Acquire) == rev_before
     }
 
     fn snapshot_providers(&self) -> Vec<P> {
@@ -189,7 +183,7 @@ where
 
     fn commit_cache(&self, key: K, rev_snapshot: u64, value: V) -> bool {
         let mut cache = self.cache.lock().unwrap();
-        if self.revision.load(sync::Ordering::Acquire) != rev_snapshot {
+        if self.revision.load(Ordering::Acquire) != rev_snapshot {
             return false;
         }
         if !cache.contains_key(&key)
@@ -223,7 +217,7 @@ pub struct SkillRegistryConfig {
 
 pub struct SkillRegistry {
     ctx: Context,
-    next_id: sync::AtomicU64,
+    next_id: AtomicU64,
     catalog:
         VersionedCatalog<RegisteredProvider, RuntimeEntry, Option<PathBuf>, Arc<CachedCollect>>,
 }
@@ -237,7 +231,7 @@ impl SkillRegistry {
         if name == "runtime" {
             return Err("\"runtime\" is reserved for runtime skill registrations".to_string());
         }
-        let id = self.next_id.fetch_add(1, sync::Ordering::Relaxed);
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (res, changed) = self.catalog.mutate_data(|providers, _| {
             if providers.iter().any(|p| p.provider.name() == name) {
                 return (
@@ -279,7 +273,7 @@ impl SkillRegistry {
         if skill.description.trim().is_empty() {
             return Err(format!("skill \"{}\" requires a description", skill.name));
         }
-        let id = self.next_id.fetch_add(1, sync::Ordering::Relaxed);
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let skill_name = skill.name.clone();
         let (inserted, changed) = self.catalog.mutate_data(|_, runtime_skills| {
             if runtime_skills
@@ -547,7 +541,7 @@ impl Service for SkillRegistry {
             .max(1);
         Ok(Arc::new(Self {
             ctx: ctx.clone(),
-            next_id: sync::AtomicU64::new(1),
+            next_id: AtomicU64::new(1),
             catalog: VersionedCatalog::new(cache_max),
         }))
     }

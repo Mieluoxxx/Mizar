@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use mizar_tools::truncate::{
     BASH_MAX_BYTES, BASH_MAX_LINE_BYTES, BASH_MAX_LINES, TruncatedBy, create_temp_output_file,
-    format_size, slice_utf8_head, slice_utf8_tail, truncate_head_tail, truncate_line_bytes,
-    write_temp_bytes,
+    format_size, join_head_tail_lines, slice_utf8_head, slice_utf8_tail, truncate_head_tail,
+    truncate_line_bytes, write_temp_bytes,
 };
 use mizar_tools::{ToolAnnotations, ToolDefinition, ToolExecutionMode, ToolOutput};
 use serde_json::{Value, json};
@@ -87,6 +87,7 @@ pub fn kill_process_tree(child: &mut tokio::process::Child) {
 }
 
 /// 有界输出收集器：<= 64KB 留存内存，超出立即转流式落盘防 OOM，同时维护首/尾 32KB 滑动窗口实现 O(1) 预览。
+#[derive(Default)]
 struct OutputCollector {
     in_mem: Vec<u8>,
     head_buf: Vec<u8>,
@@ -99,19 +100,6 @@ struct OutputCollector {
 }
 
 impl OutputCollector {
-    fn new() -> Self {
-        Self {
-            in_mem: Vec::new(),
-            head_buf: Vec::new(),
-            tail_buf: Vec::new(),
-            spill: None,
-            spill_error: None,
-            total_bytes: 0,
-            total_newlines: 0,
-            last_byte: None,
-        }
-    }
-
     async fn push(&mut self, chunk: &[u8]) {
         if chunk.is_empty() {
             return;
@@ -207,9 +195,9 @@ fn format_spilled_head_tail(
         Some(pos) => &head_str[..pos],
         None => head_str.as_ref(),
     };
-    let head_lines_raw: Vec<(String, bool)> = head_complete
+    let head_lines: Vec<String> = head_complete
         .split('\n')
-        .map(|l| truncate_line_bytes(l, BASH_MAX_LINE_BYTES))
+        .map(|l| truncate_line_bytes(l, BASH_MAX_LINE_BYTES).0)
         .collect();
 
     let tail_slice = if tail_buf.len() > TAIL_CAPTURE_CAP {
@@ -224,71 +212,51 @@ fn format_spilled_head_tail(
         Some(pos) => &tail_trimmed[pos + 1..],
         None => tail_trimmed,
     };
-    let tail_lines_raw: Vec<(String, bool)> = tail_complete
+    let tail_lines: Vec<String> = tail_complete
         .split('\n')
-        .map(|l| truncate_line_bytes(l, BASH_MAX_LINE_BYTES))
+        .map(|l| truncate_line_bytes(l, BASH_MAX_LINE_BYTES).0)
         .collect();
 
-    let head_line_budget = (BASH_MAX_LINES * 2 / 5).max(1);
-    let tail_line_budget = BASH_MAX_LINES.saturating_sub(head_line_budget).max(1);
-    const MARKER_RESERVE: usize = 96;
-    let usable_bytes = BASH_MAX_BYTES.saturating_sub(MARKER_RESERVE);
-    let head_byte_budget = (usable_bytes * 2 / 5).max(1);
-    let tail_byte_budget = usable_bytes.saturating_sub(head_byte_budget).max(1);
-
-    let mut head_selected: Vec<String> = Vec::new();
-    let mut head_bytes = 0usize;
-    let mut stopped_by_bytes = false;
-    for (line, _) in &head_lines_raw {
-        if head_selected.len() >= head_line_budget {
-            break;
-        }
-        let add = line.len() + usize::from(!head_selected.is_empty());
-        if head_bytes + add > head_byte_budget {
-            if head_selected.is_empty() {
-                head_selected.push(slice_utf8_head(line, head_byte_budget).to_string());
-            }
-            stopped_by_bytes = true;
-            break;
-        }
-        head_selected.push(line.clone());
-        head_bytes += add;
-    }
-
-    let mut tail_selected: Vec<String> = Vec::new();
-    let mut tail_bytes = 0usize;
-    for (line, _) in tail_lines_raw.iter().rev() {
-        if tail_selected.len() >= tail_line_budget {
-            break;
-        }
-        let add = line.len() + usize::from(!tail_selected.is_empty());
-        if tail_bytes + add > tail_byte_budget {
-            if tail_selected.is_empty() {
-                tail_selected.push(slice_utf8_tail(line, tail_byte_budget).to_string());
-            }
-            stopped_by_bytes = true;
-            break;
-        }
-        tail_selected.push(line.clone());
-        tail_bytes += add;
-    }
-    tail_selected.reverse();
-
-    let kept = head_selected.len() + tail_selected.len();
-    let omitted = total_lines.saturating_sub(kept);
-    let mut parts = Vec::with_capacity(kept + 1);
-    parts.extend(head_selected);
-    if omitted > 0 {
-        parts.push(format!("... [{omitted} lines omitted] ..."));
-    }
-    parts.extend(tail_selected);
-    let joined = parts.join("\n");
-    let trunc_by = if stopped_by_bytes && kept < BASH_MAX_LINES {
-        Some(TruncatedBy::Bytes)
-    } else {
-        Some(TruncatedBy::Lines)
-    };
+    let (joined, _, _, omitted, trunc_by) = join_head_tail_lines(
+        &head_lines,
+        Some(&tail_lines),
+        total_lines,
+        BASH_MAX_LINES,
+        BASH_MAX_BYTES,
+    );
     (joined, omitted, trunc_by)
+}
+
+async fn read_pipe_opt<R: tokio::io::AsyncRead + Unpin>(
+    pipe: &mut Option<R>,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    match pipe.as_mut() {
+        Some(s) => s.read(buf).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn ingest_pipe_chunk<F: FnMut(&str)>(
+    res: std::io::Result<usize>,
+    buf: &[u8],
+    eof: &mut bool,
+    collector: &mut OutputCollector,
+    on_preview: &mut Option<F>,
+    last_update: &mut Instant,
+) {
+    match res {
+        Ok(0) | Err(_) => *eof = true,
+        Ok(n) => {
+            collector.push(&buf[..n]).await;
+            if let Some(preview) = on_preview
+                && last_update.elapsed() >= BASH_UPDATE_THROTTLE
+            {
+                *last_update = Instant::now();
+                preview(&collector.preview_tail());
+            }
+        }
+    }
 }
 
 /// 本地 shell 命令执行结果。
@@ -401,7 +369,7 @@ async fn run_bash<F: FnMut(&str) + Send>(
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
 
-    let mut collector = OutputCollector::new();
+    let mut collector = OutputCollector::default();
     let mut out_buf = [0u8; 4096];
     let mut err_buf = [0u8; 4096];
     let mut out_eof = stdout.is_none();
@@ -457,39 +425,11 @@ async fn run_bash<F: FnMut(&str) + Send>(
                     .as_mut()
                     .reset(tokio::time::Instant::now() + POST_EXIT_DRAIN_GRACE);
             }
-            res = async {
-                match stdout.as_mut() {
-                    Some(s) => s.read(&mut out_buf).await,
-                    None => std::future::pending().await,
-                }
-            }, if !out_eof => {
-                match res {
-                    Ok(0) | Err(_) => out_eof = true,
-                    Ok(n) => {
-                        collector.push(&out_buf[..n]).await;
-                        if let Some(preview) = &mut on_preview && last_update.elapsed() >= BASH_UPDATE_THROTTLE {
-                            last_update = Instant::now();
-                            preview(&collector.preview_tail());
-                        }
-                    }
-                }
+            res = read_pipe_opt(&mut stdout, &mut out_buf), if !out_eof => {
+                ingest_pipe_chunk(res, &out_buf, &mut out_eof, &mut collector, &mut on_preview, &mut last_update).await;
             }
-            res = async {
-                match stderr.as_mut() {
-                    Some(s) => s.read(&mut err_buf).await,
-                    None => std::future::pending().await,
-                }
-            }, if !err_eof => {
-                match res {
-                    Ok(0) | Err(_) => err_eof = true,
-                    Ok(n) => {
-                        collector.push(&err_buf[..n]).await;
-                        if let Some(preview) = &mut on_preview && last_update.elapsed() >= BASH_UPDATE_THROTTLE {
-                            last_update = Instant::now();
-                            preview(&collector.preview_tail());
-                        }
-                    }
-                }
+            res = read_pipe_opt(&mut stderr, &mut err_buf), if !err_eof => {
+                ingest_pipe_chunk(res, &err_buf, &mut err_eof, &mut collector, &mut on_preview, &mut last_update).await;
             }
         }
     }

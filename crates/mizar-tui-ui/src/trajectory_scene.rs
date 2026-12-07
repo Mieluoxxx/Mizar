@@ -17,6 +17,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use crate::editor::char_width;
+use crate::selection::rect_contains;
 use crate::theme::Theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,6 +199,21 @@ impl TrajectorySceneState {
         };
     }
 
+    fn step_active_cursor(&mut self, timeline_delta: isize, hotspot_delta: isize) {
+        let (cursor, len, delta) = match self.tab {
+            TrajectoryTab::Timeline => (&mut self.cursor, self.filtered.len(), timeline_delta),
+            TrajectoryTab::Hotspots => {
+                (&mut self.hotspot_cursor, self.hotspots.len(), hotspot_delta)
+            }
+        };
+        if delta < 0 {
+            *cursor = cursor.saturating_sub(delta.unsigned_abs());
+        } else {
+            let max = len.saturating_sub(1);
+            *cursor = cursor.saturating_add(delta as usize).min(max);
+        }
+    }
+
     /// 返回 `true` 表示请求从后端刷新 `TrajectoryReport`（例如切换投影模式后）。
     pub fn handle_key(&mut self, key: KeyEvent) -> TrajectoryKeyOutcome {
         if self.search_active {
@@ -249,25 +265,11 @@ impl TrajectorySceneState {
                 TrajectoryKeyOutcome::Consumed
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                match self.tab {
-                    TrajectoryTab::Timeline => self.cursor = self.cursor.saturating_sub(1),
-                    TrajectoryTab::Hotspots => {
-                        self.hotspot_cursor = self.hotspot_cursor.saturating_sub(1)
-                    }
-                }
+                self.step_active_cursor(-1, -1);
                 TrajectoryKeyOutcome::Consumed
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                match self.tab {
-                    TrajectoryTab::Timeline => {
-                        let max = self.filtered.len().saturating_sub(1);
-                        self.cursor = (self.cursor + 1).min(max);
-                    }
-                    TrajectoryTab::Hotspots => {
-                        let max = self.hotspots.len().saturating_sub(1);
-                        self.hotspot_cursor = (self.hotspot_cursor + 1).min(max);
-                    }
-                }
+                self.step_active_cursor(1, 1);
                 TrajectoryKeyOutcome::Consumed
             }
             KeyCode::Enter if self.tab == TrajectoryTab::Hotspots => {
@@ -288,11 +290,7 @@ impl TrajectorySceneState {
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> TrajectoryKeyOutcome {
         let col = mouse.column;
         let row = mouse.row;
-        let contains = |r: Option<Rect>| -> bool {
-            r.is_some_and(|a| {
-                col >= a.x && col < a.x + a.width && row >= a.y && row < a.y + a.height
-            })
-        };
+        let contains = |r: Option<Rect>| r.is_some_and(|a| rect_contains(a, col, row));
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if contains(self.close_area) {
@@ -340,22 +338,8 @@ impl TrajectorySceneState {
                     return TrajectoryKeyOutcome::Consumed;
                 }
             }
-            MouseEventKind::ScrollUp => match self.tab {
-                TrajectoryTab::Timeline => self.cursor = self.cursor.saturating_sub(3),
-                TrajectoryTab::Hotspots => {
-                    self.hotspot_cursor = self.hotspot_cursor.saturating_sub(1)
-                }
-            },
-            MouseEventKind::ScrollDown => match self.tab {
-                TrajectoryTab::Timeline => {
-                    let max = self.filtered.len().saturating_sub(1);
-                    self.cursor = (self.cursor + 3).min(max);
-                }
-                TrajectoryTab::Hotspots => {
-                    let max = self.hotspots.len().saturating_sub(1);
-                    self.hotspot_cursor = (self.hotspot_cursor + 1).min(max);
-                }
-            },
+            MouseEventKind::ScrollUp => self.step_active_cursor(-3, -1),
+            MouseEventKind::ScrollDown => self.step_active_cursor(3, 1),
             _ => {}
         }
         TrajectoryKeyOutcome::Consumed
@@ -410,20 +394,17 @@ fn render_header(
         TimelineMode::Sequence => "事件序列 (Sequence)",
         TimelineMode::Actual => "真实墙钟 (Actual)",
     };
-    let tl_style = if state.tab == TrajectoryTab::Timeline {
-        Style::default()
-            .fg(theme.accent)
-            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-    } else {
-        Style::default().fg(theme.text_muted)
+    let tab_style = |active: bool| {
+        if active {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            Style::default().fg(theme.text_muted)
+        }
     };
-    let hs_style = if state.tab == TrajectoryTab::Hotspots {
-        Style::default()
-            .fg(theme.accent)
-            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-    } else {
-        Style::default().fg(theme.text_muted)
-    };
+    let tl_style = tab_style(state.tab == TrajectoryTab::Timeline);
+    let hs_style = tab_style(state.tab == TrajectoryTab::Hotspots);
 
     let stats_str = state
         .report
@@ -556,6 +537,16 @@ fn render_waveband(
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn sync_ledger_scroll(cursor: &mut usize, scroll: &mut usize, len: usize, height: usize) -> usize {
+    *cursor = (*cursor).min(len - 1);
+    if *cursor < *scroll {
+        *scroll = *cursor;
+    } else if *cursor >= *scroll + height {
+        *scroll = *cursor + 1 - height;
+    }
+    (*scroll + height).min(len)
+}
+
 fn render_ledger_or_hotspots(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -589,13 +580,12 @@ fn render_ledger_or_hotspots(
                     Style::default().fg(theme.text_muted),
                 )));
             } else {
-                state.cursor = state.cursor.min(filtered.len() - 1);
-                if state.cursor < state.ledger_scroll {
-                    state.ledger_scroll = state.cursor;
-                } else if state.cursor >= state.ledger_scroll + height {
-                    state.ledger_scroll = state.cursor + 1 - height;
-                }
-                let end = (state.ledger_scroll + height).min(filtered.len());
+                let end = sync_ledger_scroll(
+                    &mut state.cursor,
+                    &mut state.ledger_scroll,
+                    filtered.len(),
+                    height,
+                );
                 for (vis_idx, &rec_idx) in filtered[state.ledger_scroll..end].iter().enumerate() {
                     let abs = state.ledger_scroll + vis_idx;
                     let rec = &report.snapshot.records[rec_idx];
@@ -616,13 +606,12 @@ fn render_ledger_or_hotspots(
                     Style::default().fg(theme.text_muted),
                 )));
             } else {
-                state.hotspot_cursor = state.hotspot_cursor.min(spots.len() - 1);
-                if state.hotspot_cursor < state.ledger_scroll {
-                    state.ledger_scroll = state.hotspot_cursor;
-                } else if state.hotspot_cursor >= state.ledger_scroll + height {
-                    state.ledger_scroll = state.hotspot_cursor + 1 - height;
-                }
-                let end = (state.ledger_scroll + height).min(spots.len());
+                let end = sync_ledger_scroll(
+                    &mut state.hotspot_cursor,
+                    &mut state.ledger_scroll,
+                    spots.len(),
+                    height,
+                );
                 for (vis_idx, spot) in spots[state.ledger_scroll..end].iter().enumerate() {
                     let abs = state.ledger_scroll + vis_idx;
                     let selected = abs == state.hotspot_cursor;

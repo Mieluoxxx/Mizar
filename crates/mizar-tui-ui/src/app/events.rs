@@ -178,15 +178,9 @@ impl AppState {
             *retry_status = None;
         }
         match event {
-            UiEvent::Status(status) => match status {
-                UiAgentStatus::Busy => self.set_busy_state(true),
-                UiAgentStatus::Idle => {
-                    if matches!(self.activity, ActivityState::Agent { .. }) {
-                        self.activity = ActivityState::Idle;
-                        self.reveal.snap_all();
-                    }
-                }
-            },
+            UiEvent::Status(status) => {
+                self.set_busy_state(matches!(status, UiAgentStatus::Busy));
+            }
             UiEvent::TurnStart { .. } => {
                 let preserved_compaction = match &mut self.activity {
                     ActivityState::Agent {
@@ -556,7 +550,7 @@ impl AppState {
                 if matches!(self.activity, ActivityState::LocalBash) {
                     self.activity = ActivityState::Idle;
                 }
-                let idx = match output {
+                let (display, status, inline_meta) = match output {
                     Ok(out) => {
                         let status = if out.cancelled {
                             ToolState::Blocked
@@ -565,30 +559,24 @@ impl AppState {
                         } else {
                             ToolState::Done
                         };
-                        let inline_meta =
+                        let meta =
                             bash_inline_meta(exclude_from_context, out.exit_code, out.cancelled);
-                        self.apply_local_bash_completion(
-                            call_id,
-                            &command,
-                            exclude_from_context,
-                            out.display,
-                            status,
-                            inline_meta,
-                        )
+                        (out.display, status, meta)
                     }
-                    Err(err) => {
-                        let inline_meta =
-                            format!("{} · 失败", bash_scope_label(exclude_from_context));
-                        self.apply_local_bash_completion(
-                            call_id,
-                            &command,
-                            exclude_from_context,
-                            err,
-                            ToolState::Error,
-                            inline_meta,
-                        )
-                    }
+                    Err(err) => (
+                        err,
+                        ToolState::Error,
+                        format!("{} · 失败", bash_scope_label(exclude_from_context)),
+                    ),
                 };
+                let idx = self.apply_local_bash_completion(
+                    call_id,
+                    &command,
+                    exclude_from_context,
+                    display,
+                    status,
+                    inline_meta,
+                );
                 self.item_changed(idx);
                 self.refresh_context_breakdown();
             }
@@ -616,14 +604,8 @@ impl AppState {
                     "overflow" => "溢出恢复压缩中…",
                     "cold-cache" => "冷缓存整理中…",
                     _ => "上下文压缩中…",
-                }
-                .to_string();
-                match &mut self.activity {
-                    ActivityState::Agent {
-                        compaction_status, ..
-                    } => *compaction_status = Some(label),
-                    _ => self.activity = ActivityState::Compacting { status: label },
-                }
+                };
+                self.set_compacting_state(label);
             }
             UiEvent::CompactionProgress { stage, delta_chars } => {
                 let status = match stage.as_str() {
@@ -633,12 +615,7 @@ impl AppState {
                     "summary" => format!("压缩中 · 摘要 {delta_chars} 字"),
                     other => format!("压缩中 · {other}"),
                 };
-                match &mut self.activity {
-                    ActivityState::Agent {
-                        compaction_status, ..
-                    } => *compaction_status = Some(status),
-                    _ => self.activity = ActivityState::Compacting { status },
-                }
+                self.set_compacting_state(status);
             }
             UiEvent::CompactionFinished {
                 outcome,

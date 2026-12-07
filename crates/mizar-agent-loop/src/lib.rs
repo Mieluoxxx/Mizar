@@ -5,14 +5,14 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use cordis::{Context, CordisError, Inject, Service};
 use futures::future::join_all;
 use mizar_llm::{
     BlockAssembler, ContentBlock, ContentBlockKind, ErrorDiagnostic, FinishReason, GenerateOptions,
     ImageAttachment, LlmContextExt, LlmError, LlmErrorCode, Message, ReasoningEffort, StreamChunk,
-    ToDiagnostic, TokenUsage, ToolCall, cordis_error_diagnostic, next_error_trace_id,
+    ToDiagnostic, TokenUsage, ToolCall, cordis_error_diagnostic, next_error_trace_id, now_millis,
 };
 use mizar_llm_retry::{RetryConfig, RetryDecision, collect_attempt, sleep_cancellable};
 use mizar_session::{PersistenceError, Session, SessionEvent, SessionTraceEvent, TraceSeverity};
@@ -53,32 +53,27 @@ fn ensure_environment_context(session: &Arc<Session>) {
         return;
     }
 
-    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let date = chrono::Local::now().format("%Y-%m-%d");
     let cwd = session
         .header()
         .cwd
-        .map(|raw| raw.replace('\\', "/"))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| raw.replace('\\', "/"));
 
-    let mut lines = Vec::with_capacity(4);
-    lines.push("<environment_context>".to_string());
-    if let Some(cwd) = cwd {
-        lines.push(format!("<cwd>{cwd}</cwd>"));
-    }
-    lines.push(format!("<current_date>{date}</current_date>"));
-    lines.push("</environment_context>".to_string());
+    let text = match cwd {
+        Some(cwd) => format!(
+            "<environment_context>\n<cwd>{cwd}</cwd>\n<current_date>{date}</current_date>\n</environment_context>"
+        ),
+        None => format!(
+            "<environment_context>\n<current_date>{date}</current_date>\n</environment_context>"
+        ),
+    };
     session.append(SessionEvent::context_notice(
         ENVIRONMENT_CONTEXT_SOURCE,
-        lines.join("\n"),
+        text,
     ));
-}
-
-fn now_millis() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -848,6 +843,18 @@ fn parse_tool_arguments(tool_name: &str, raw_arguments: &str) -> Result<Value, S
     }
 }
 
+fn tool_call_diagnostic(
+    code: &'static str,
+    message: impl Into<String>,
+    session_id: &str,
+    call: &ToolCall,
+) -> ErrorDiagnostic {
+    ErrorDiagnostic::new(code, message)
+        .with_ctx("tool", call.name.clone())
+        .with_ctx("sessionId", session_id.to_owned())
+        .with_ctx("callId", call.id.clone())
+}
+
 pub struct AgentLoop {
     ctx: Context,
     config: AgentLoopConfig,
@@ -997,19 +1004,15 @@ impl AgentLoop {
         if cancel.is_cancelled() {
             return Err(AgentError::Llm(LlmError::cancelled()));
         }
-        session.append(SessionEvent::user_with_metadata(
-            input_text,
-            options.images,
-            options.metadata,
-        ));
-        self.ctx.emit(
-            EVENT_AGENT_TURN_INPUT,
-            AgentTurnInputEvent {
-                session: Arc::clone(&session),
-                turn,
-                provider: provider.clone(),
-                model: model.clone(),
-                ts_ms: now_millis(),
+        self.record_turn_input(
+            &session,
+            turn,
+            &provider,
+            &model,
+            SteerInput {
+                input: input_text,
+                images: options.images,
+                metadata: options.metadata,
             },
         );
         self.ctx.emit(
@@ -1219,10 +1222,7 @@ impl AgentLoop {
                     recovered_overflow = true;
                     overflow_recoveries_this_turn += 1;
                     consecutive_short_cutoffs = 0;
-                    self.short_cutoffs_by_session
-                        .lock()
-                        .unwrap()
-                        .remove(&session.id);
+                    self.set_short_cutoffs(&session.id, 0);
                     // 压缩会改变可见历史并重置工具激活态，系统提示与声明工具必须同步自同一轮压缩之后刷新。
                     prompt_text = system_prompt.build_for_session(Some(&session.id));
                     (history_len, history) = session.derive_messages_snapshot();
@@ -1275,19 +1275,12 @@ impl AgentLoop {
                     }
                     return Err(err.into());
                 }
-                if short_cutoff {
-                    consecutive_short_cutoffs += 1;
-                    self.short_cutoffs_by_session
-                        .lock()
-                        .unwrap()
-                        .insert(session.id.clone(), consecutive_short_cutoffs);
+                consecutive_short_cutoffs = if short_cutoff {
+                    consecutive_short_cutoffs + 1
                 } else {
-                    consecutive_short_cutoffs = 0;
-                    self.short_cutoffs_by_session
-                        .lock()
-                        .unwrap()
-                        .remove(&session.id);
-                }
+                    0
+                };
+                self.set_short_cutoffs(&session.id, consecutive_short_cutoffs);
                 // 只有增量而没有闭块的协议会由组装器补全标识，调用顺序与块索引一致。
                 for (draft, call) in progress.tool_drafts.values().zip(&calls) {
                     step_guard.align_tool_draft_id(draft, &call.id);
@@ -1315,21 +1308,7 @@ impl AgentLoop {
             if calls.is_empty() {
                 if let Some(steers) = session_lock.try_finish_or_drain() {
                     for steer in steers {
-                        session.append(SessionEvent::user_with_metadata(
-                            steer.input,
-                            steer.images,
-                            steer.metadata,
-                        ));
-                        self.ctx.emit(
-                            EVENT_AGENT_TURN_INPUT,
-                            AgentTurnInputEvent {
-                                session: Arc::clone(&session),
-                                turn,
-                                provider: provider.clone(),
-                                model: model.clone(),
-                                ts_ms: now_millis(),
-                            },
-                        );
+                        self.record_turn_input(&session, turn, &provider, &model, steer);
                     }
                     continue;
                 }
@@ -1351,170 +1330,21 @@ impl AgentLoop {
             let batches = partition_tool_batches(&tools, calls);
             for (batch_idx, batch) in batches.iter().enumerate() {
                 if cancel.is_cancelled() {
-                    for pending in batches[batch_idx..].iter().flatten() {
-                        let diag = ErrorDiagnostic::new(
-                            "tool.cancelled",
-                            format!("Tool '{}' execution cancelled", pending.name),
-                        )
-                        .with_ctx("tool", pending.name.clone())
-                        .with_ctx("sessionId", session.id.clone())
-                        .with_ctx("callId", pending.id.clone());
-                        let content = diag.format_for_model();
-                        self.ctx.emit(
-                            EVENT_AGENT_TOOL_RESULT,
-                            AgentToolResultEvent {
-                                session: Arc::clone(&session),
-                                tool_call_id: pending.id.clone(),
-                                name: pending.name.clone(),
-                                content: content.clone(),
-                                is_error: true,
-                                blocked: false,
-                                details: None,
-                                error: Some(diag),
-                            },
-                        );
-                        session.append(SessionEvent::ToolResult {
-                            tool_call_id: pending.id.clone(),
-                            name: pending.name.clone(),
-                            content,
-                            images: Vec::new(),
-                            is_error: true,
-                        });
-                    }
+                    self.cancel_pending_tool_calls(&session, &batches[batch_idx..]);
                     turn_guard.set_reason(TurnEndReason::Cancelled);
                     return Err(AgentError::Llm(LlmError::cancelled()));
                 }
-
-                let mut results: Vec<Option<(ToolResult, u64)>> = vec![None; batch.len()];
-                let mut futs = Vec::new();
-                let mut fut_indices = Vec::new();
-                for (idx, call) in batch.iter().enumerate() {
-                    session.append_trace(SessionTraceEvent::ToolCall {
+                yielded |= self
+                    .execute_tool_batch(
+                        &session,
+                        &tools,
+                        &declared_names,
+                        batch,
                         turn,
                         step,
-                        call_id: call.id.clone(),
-                        name: call.name.clone(),
-                        arguments: call.arguments.clone(),
-                    });
-                    self.ctx.emit(
-                        EVENT_AGENT_TOOL_CALL,
-                        AgentToolCallEvent {
-                            session: Arc::clone(&session),
-                            call: call.clone(),
-                        },
-                    );
-                    if !declared_names.contains(call.name.as_str()) {
-                        // 直调工具必须在当前请求实际公布的 allowlist 内，防止绕过按需暴露直接调用隐藏/未激活工具。
-                        let diag = ErrorDiagnostic::new(
-                            "tool.not_allowed",
-                            format!("Tool '{}' is not active in the current session", call.name),
-                        )
-                        .with_hint(
-                            "Call `tool_search` to activate deferred tools, or choose a tool from the active tool list.",
-                        )
-                        .with_ctx("tool", call.name.clone())
-                        .with_ctx("sessionId", session.id.clone())
-                        .with_ctx("callId", call.id.clone());
-                        self.ctx.logger_named("tools").warn(diag.format_for_log());
-                        results[idx] = Some((ToolResult::from_diagnostic(diag), 0));
-                        continue;
-                    }
-                    let args = match parse_tool_arguments(&call.name, &call.arguments) {
-                        Ok(args) => args,
-                        Err(msg) => {
-                            // 畸形工具参数不再吞成 `{}`，直接返回校验错误供模型自我修正重试。
-                            let diag = ErrorDiagnostic::new("tool.invalid_args", msg)
-                                .with_retryable(true)
-                                .with_hint(
-                                    "Fix the JSON arguments to be a valid JSON object matching the tool schema and retry.",
-                                )
-                                .with_ctx("tool", call.name.clone())
-                                .with_ctx("sessionId", session.id.clone())
-                                .with_ctx("callId", call.id.clone());
-                            self.ctx.logger_named("tools").warn(diag.format_for_log());
-                            results[idx] = Some((ToolResult::from_diagnostic(diag), 0));
-                            continue;
-                        }
-                    };
-                    let update_ctx = self.ctx.clone();
-                    let update_session = Arc::clone(&session);
-                    let call_id_for_upd = call.id.clone();
-                    let call_name_for_upd = call.name.clone();
-                    let on_update: ToolUpdateCallback = Arc::new(move |upd: ToolUpdate| {
-                        update_ctx.emit(
-                            EVENT_AGENT_TOOL_UPDATE,
-                            AgentToolUpdateEvent {
-                                session: Arc::clone(&update_session),
-                                tool_call_id: call_id_for_upd.clone(),
-                                name: call_name_for_upd.clone(),
-                                preview: upd.preview,
-                                details: upd.details,
-                            },
-                        );
-                    });
-                    let runtime = Arc::clone(&tools);
-                    let exec =
-                        ToolExecution::new(call.name.clone(), args, Some(session.id.clone()))
-                            .with_call_id(call.id.clone());
-                    let call_cancel = cancel.clone();
-                    fut_indices.push(idx);
-                    futs.push(async move {
-                        let started = Instant::now();
-                        let res = runtime
-                            .execute_with(exec, call_cancel, Some(on_update))
-                            .await;
-                        let duration_ms = started.elapsed().as_millis() as u64;
-                        (res, duration_ms)
-                    });
-                }
-
-                if futs.len() == 1 {
-                    let idx = fut_indices[0];
-                    results[idx] = Some(futs.into_iter().next().unwrap().await);
-                } else if !futs.is_empty() {
-                    for (idx, res) in fut_indices.into_iter().zip(join_all(futs).await) {
-                        results[idx] = Some(res);
-                    }
-                }
-                let results: Vec<(ToolResult, u64)> = results
-                    .into_iter()
-                    .map(|r| r.expect("tool result populated"))
-                    .collect();
-
-                for (call, (result, duration_ms)) in batch.iter().zip(results) {
-                    if result.yield_turn {
-                        yielded = true;
-                    }
-                    let extra_contexts = result.additional_contexts.clone();
-                    self.ctx.emit(
-                        EVENT_AGENT_TOOL_RESULT,
-                        AgentToolResultEvent {
-                            session: Arc::clone(&session),
-                            tool_call_id: call.id.clone(),
-                            name: call.name.clone(),
-                            content: result.content.clone(),
-                            is_error: result.is_error,
-                            blocked: result.blocked,
-                            details: result.details,
-                            error: result.error,
-                        },
-                    );
-                    session.append_trace(SessionTraceEvent::ToolOutcome {
-                        tool_call_id: call.id.clone(),
-                        blocked: result.blocked,
-                        duration_ms: Some(duration_ms),
-                    });
-                    session.append(SessionEvent::ToolResult {
-                        tool_call_id: call.id.clone(),
-                        name: call.name.clone(),
-                        content: result.content,
-                        images: result.images,
-                        is_error: result.is_error,
-                    });
-                    for note in extra_contexts {
-                        session.append(SessionEvent::context_notice(note.source, note.text));
-                    }
-                }
+                        &cancel,
+                    )
+                    .await;
             }
 
             if yielded {
@@ -1528,23 +1358,8 @@ impl AgentLoop {
                 });
             }
 
-            let steers = session_lock.drain_steers();
-            for steer in steers {
-                session.append(SessionEvent::user_with_metadata(
-                    steer.input,
-                    steer.images,
-                    steer.metadata,
-                ));
-                self.ctx.emit(
-                    EVENT_AGENT_TURN_INPUT,
-                    AgentTurnInputEvent {
-                        session: Arc::clone(&session),
-                        turn,
-                        provider: provider.clone(),
-                        model: model.clone(),
-                        ts_ms: now_millis(),
-                    },
-                );
+            for steer in session_lock.drain_steers() {
+                self.record_turn_input(&session, turn, &provider, &model, steer);
             }
         }
 
@@ -1564,6 +1379,197 @@ impl AgentLoop {
             last_step_outcome,
             steps: steps_executed,
         })
+    }
+
+    fn set_short_cutoffs(&self, session_id: &str, count: usize) {
+        let mut map = self.short_cutoffs_by_session.lock().unwrap();
+        if count == 0 {
+            map.remove(session_id);
+        } else {
+            map.insert(session_id.to_owned(), count);
+        }
+    }
+
+    fn record_turn_input(
+        &self,
+        session: &Arc<Session>,
+        turn: u64,
+        provider: &Option<String>,
+        model: &Option<String>,
+        input: SteerInput,
+    ) {
+        session.append(SessionEvent::user_with_metadata(
+            input.input,
+            input.images,
+            input.metadata,
+        ));
+        self.ctx.emit(
+            EVENT_AGENT_TURN_INPUT,
+            AgentTurnInputEvent {
+                session: Arc::clone(session),
+                turn,
+                provider: provider.clone(),
+                model: model.clone(),
+                ts_ms: now_millis(),
+            },
+        );
+    }
+
+    fn record_tool_result(
+        &self,
+        session: &Arc<Session>,
+        call: &ToolCall,
+        result: ToolResult,
+        duration_ms: Option<u64>,
+    ) {
+        self.ctx.emit(
+            EVENT_AGENT_TOOL_RESULT,
+            AgentToolResultEvent {
+                session: Arc::clone(session),
+                tool_call_id: call.id.clone(),
+                name: call.name.clone(),
+                content: result.content.clone(),
+                is_error: result.is_error,
+                blocked: result.blocked,
+                details: result.details,
+                error: result.error,
+            },
+        );
+        if let Some(duration_ms) = duration_ms {
+            session.append_trace(SessionTraceEvent::ToolOutcome {
+                tool_call_id: call.id.clone(),
+                blocked: result.blocked,
+                duration_ms: Some(duration_ms),
+            });
+        }
+        session.append(SessionEvent::ToolResult {
+            tool_call_id: call.id.clone(),
+            name: call.name.clone(),
+            content: result.content,
+            images: result.images,
+            is_error: result.is_error,
+        });
+        for note in result.additional_contexts {
+            session.append(SessionEvent::context_notice(note.source, note.text));
+        }
+    }
+
+    fn cancel_pending_tool_calls(&self, session: &Arc<Session>, batches: &[Vec<ToolCall>]) {
+        for pending in batches.iter().flatten() {
+            let diag = tool_call_diagnostic(
+                "tool.cancelled",
+                format!("Tool '{}' execution cancelled", pending.name),
+                &session.id,
+                pending,
+            );
+            self.record_tool_result(session, pending, ToolResult::from_diagnostic(diag), None);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_tool_batch(
+        &self,
+        session: &Arc<Session>,
+        tools: &Arc<ToolRuntime>,
+        declared_names: &HashSet<String>,
+        batch: &[ToolCall],
+        turn: u64,
+        step: usize,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let mut results: Vec<Option<(ToolResult, u64)>> = vec![None; batch.len()];
+        let mut futs = Vec::new();
+        let mut fut_indices = Vec::new();
+
+        for (idx, call) in batch.iter().enumerate() {
+            session.append_trace(SessionTraceEvent::ToolCall {
+                turn,
+                step,
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+            });
+            self.ctx.emit(
+                EVENT_AGENT_TOOL_CALL,
+                AgentToolCallEvent {
+                    session: Arc::clone(session),
+                    call: call.clone(),
+                },
+            );
+            let args = if !declared_names.contains(call.name.as_str()) {
+                // 直调工具必须在当前请求实际公布的 allowlist 内，防止绕过按需暴露直接调用隐藏/未激活工具。
+                Err(tool_call_diagnostic(
+                    "tool.not_allowed",
+                    format!("Tool '{}' is not active in the current session", call.name),
+                    &session.id,
+                    call,
+                )
+                .with_hint(
+                    "Call `tool_search` to activate deferred tools, or choose a tool from the active tool list.",
+                ))
+            } else {
+                parse_tool_arguments(&call.name, &call.arguments).map_err(|msg| {
+                    // 畸形工具参数不再吞成 `{}`，直接返回校验错误供模型自我修正重试。
+                    tool_call_diagnostic("tool.invalid_args", msg, &session.id, call)
+                        .with_retryable(true)
+                        .with_hint(
+                            "Fix the JSON arguments to be a valid JSON object matching the tool schema and retry.",
+                        )
+                })
+            };
+            let args = match args {
+                Ok(args) => args,
+                Err(diag) => {
+                    self.ctx.logger_named("tools").warn(diag.format_for_log());
+                    results[idx] = Some((ToolResult::from_diagnostic(diag), 0));
+                    continue;
+                }
+            };
+            let update_ctx = self.ctx.clone();
+            let update_session = Arc::clone(session);
+            let call_id_for_upd = call.id.clone();
+            let call_name_for_upd = call.name.clone();
+            let on_update: ToolUpdateCallback = Arc::new(move |upd: ToolUpdate| {
+                update_ctx.emit(
+                    EVENT_AGENT_TOOL_UPDATE,
+                    AgentToolUpdateEvent {
+                        session: Arc::clone(&update_session),
+                        tool_call_id: call_id_for_upd.clone(),
+                        name: call_name_for_upd.clone(),
+                        preview: upd.preview,
+                        details: upd.details,
+                    },
+                );
+            });
+            let runtime = Arc::clone(tools);
+            let exec = ToolExecution::new(call.name.clone(), args, Some(session.id.clone()))
+                .with_call_id(call.id.clone());
+            let call_cancel = cancel.clone();
+            fut_indices.push(idx);
+            futs.push(async move {
+                let started = Instant::now();
+                let res = runtime
+                    .execute_with(exec, call_cancel, Some(on_update))
+                    .await;
+                (res, started.elapsed().as_millis() as u64)
+            });
+        }
+
+        if futs.len() == 1 {
+            results[fut_indices[0]] = Some(futs.into_iter().next().unwrap().await);
+        } else if !futs.is_empty() {
+            for (idx, res) in fut_indices.into_iter().zip(join_all(futs).await) {
+                results[idx] = Some(res);
+            }
+        }
+
+        let mut yielded = false;
+        for (call, slot) in batch.iter().zip(results) {
+            let (result, duration_ms) = slot.expect("tool result populated");
+            yielded |= result.yield_turn;
+            self.record_tool_result(session, call, result, Some(duration_ms));
+        }
+        yielded
     }
 }
 

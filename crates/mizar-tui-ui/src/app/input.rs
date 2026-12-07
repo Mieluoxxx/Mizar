@@ -12,9 +12,10 @@ use super::{
     AppAction, AppState, ApprovalMode, BashInputMode, LaunchpadQuickAction, NoticeLevel,
     PendingSettingsModelPick,
 };
+use crate::editor::TextInput;
 use crate::mentions::format_mention_replacement;
 use crate::overlay::{ApprovalDecision, OverlayAction, OverlayKind, SettingItemKind};
-use crate::selection::{copy_to_clipboard, extract_selected_text};
+use crate::selection::{copy_to_clipboard, extract_selected_text, rect_contains};
 use crate::terminal::{ProgramStatusState, ScreenMode};
 use crate::theme::ThemePreset;
 use crate::timeline_rail::{RailHit, hit_test_rail};
@@ -90,6 +91,49 @@ impl AppState {
         }
     }
 
+    fn restore_settings_modal(&mut self, pending: PendingSettingsModelPick) {
+        self.overlay.active = Some(OverlayKind::SettingsModal {
+            items: pending.items,
+            query: pending.query,
+            selected: pending.selected,
+            save_path_hint: pending.save_path_hint,
+        });
+    }
+
+    fn edit_input(&mut self, op: impl FnOnce(&mut TextInput)) -> AppAction {
+        op(&mut self.input);
+        self.sync_input_completion_overlay();
+        AppAction::None
+    }
+
+    fn copy_active_selection(&mut self) -> bool {
+        let Some(buf) = &self.last_buffer else {
+            return false;
+        };
+        let Some(copied) = extract_selected_text(buf, &self.selection, &self.selection_geom) else {
+            return false;
+        };
+        let _ = copy_to_clipboard(&copied);
+        self.set_flash(format!("✓ 已复制 {} 字符", copied.chars().count()));
+        true
+    }
+
+    fn toggle_side_panel(&mut self, clear_selection: bool) -> AppAction {
+        if !self.features.side_panel {
+            return AppAction::None;
+        }
+        self.side_panel.open = !self.side_panel.open;
+        if clear_selection {
+            self.selection.clear();
+        }
+        self.item_cache.clear();
+        if self.side_panel.open {
+            AppAction::RefreshSidePanelData
+        } else {
+            AppAction::None
+        }
+    }
+
     fn apply_overlay_action(&mut self, action: OverlayAction) -> AppAction {
         let out = match action {
             OverlayAction::None => AppAction::None,
@@ -103,12 +147,7 @@ impl AppState {
                         }
                         OverlayKind::ModelPicker { .. } => {
                             if let Some(pending) = self.pending_settings_model_pick.take() {
-                                self.overlay.active = Some(OverlayKind::SettingsModal {
-                                    items: pending.items,
-                                    query: pending.query,
-                                    selected: pending.selected,
-                                    save_path_hint: pending.save_path_hint,
-                                });
+                                self.restore_settings_modal(pending);
                             }
                         }
                         _ => {}
@@ -178,15 +217,11 @@ impl AppState {
                         *p_slot = next_p;
                         *m_slot = next_m;
                     }
-                    self.overlay.active = Some(OverlayKind::SettingsModal {
-                        items: pending.items,
-                        query: pending.query,
-                        selected: pending.selected,
-                        save_path_hint: pending.save_path_hint,
-                    });
-                    self.set_flash(format!("✓ 已更新 {} = {flash_val}", pending.setting_key));
+                    let setting_key = pending.setting_key.clone();
+                    self.restore_settings_modal(pending);
+                    self.set_flash(format!("✓ 已更新 {setting_key} = {flash_val}"));
                     AppAction::ApplySetting {
-                        key: pending.setting_key,
+                        key: setting_key,
                         value: raw_val,
                     }
                 } else {
@@ -393,15 +428,8 @@ impl AppState {
         // 模态弹窗则先关闭/拒绝；
         // 非空输入优先由单次 Ctrl+C 清空（含补全浮层与运行中草稿）；否则走中断或双击退出
         if matches!(key.code, KeyCode::Char('c')) && ctrl {
-            if self.features.selection
-                && self.selection.is_active()
-                && let Some(buf) = &self.last_buffer
-                && let Some(copied) =
-                    extract_selected_text(buf, &self.selection, &self.selection_geom)
+            if self.features.selection && self.selection.is_active() && self.copy_active_selection()
             {
-                let _ = copy_to_clipboard(&copied);
-                let chars = copied.chars().count();
-                self.set_flash(format!("✓ 已复制 {chars} 字符"));
                 return AppAction::None;
             }
             // 选择器打开时 Ctrl+C 只收起选择器，不能误触成 CancelRun / 退出。
@@ -481,18 +509,7 @@ impl AppState {
                 self.set_flash(format!("思考过程已{state}"));
                 return AppAction::None;
             }
-            KeyCode::Char('b') if ctrl => {
-                if !self.features.side_panel {
-                    return AppAction::None;
-                }
-                self.side_panel.open = !self.side_panel.open;
-                self.selection.clear();
-                self.item_cache.clear();
-                if self.side_panel.open {
-                    return AppAction::RefreshSidePanelData;
-                }
-                return AppAction::None;
-            }
+            KeyCode::Char('b') if ctrl => return self.toggle_side_panel(true),
             KeyCode::Char('r') if ctrl => {
                 self.overlay
                     .open_history_search(self.input.history_snapshot());
@@ -505,9 +522,9 @@ impl AppState {
                 return AppAction::None;
             }
             KeyCode::Char('z') if ctrl => {
-                self.input.undo();
-                self.sync_input_completion_overlay();
-                return AppAction::None;
+                return self.edit_input(|inp| {
+                    inp.undo();
+                });
             }
             KeyCode::Char('y') if ctrl => {
                 if self.input.yank() {
@@ -532,19 +549,9 @@ impl AppState {
                 };
                 return AppAction::SwitchScreenMode(next);
             }
-            KeyCode::Char('w') if ctrl => {
-                self.input.delete_word_backward();
-                self.sync_input_completion_overlay();
-                return AppAction::None;
-            }
-            KeyCode::Char('k') if ctrl => {
-                self.input.delete_to_line_end();
-                self.sync_input_completion_overlay();
-                return AppAction::None;
-            }
-            KeyCode::Char('l') if ctrl => {
-                return self.open_model_selector();
-            }
+            KeyCode::Char('w') if ctrl => return self.edit_input(TextInput::delete_word_backward),
+            KeyCode::Char('k') if ctrl => return self.edit_input(TextInput::delete_to_line_end),
+            KeyCode::Char('l') if ctrl => return self.open_model_selector(),
             KeyCode::Char('v' | 'V') if ctrl && !alt => {
                 if !self.features.clipboard {
                     self.set_flash("剪贴板扩展已禁用");
@@ -561,8 +568,7 @@ impl AppState {
                     return AppAction::CancelRun;
                 }
                 if !self.input.is_empty() {
-                    self.input.clear();
-                    self.sync_input_completion_overlay();
+                    return self.edit_input(TextInput::clear);
                 }
                 return AppAction::None;
             }
@@ -574,12 +580,12 @@ impl AppState {
                 self.scroll_up(self.page_step());
                 return AppAction::None;
             }
-            KeyCode::PageDown => {
-                self.scroll_down(self.page_step());
-                return AppAction::None;
-            }
             KeyCode::Char('u') if ctrl => {
                 self.scroll_up(self.page_step());
+                return AppAction::None;
+            }
+            KeyCode::PageDown => {
+                self.scroll_down(self.page_step());
                 return AppAction::None;
             }
             KeyCode::Tab if !ctrl && !alt => {
@@ -605,36 +611,12 @@ impl AppState {
                 return AppAction::None;
             }
             KeyCode::Enter => return self.prepare_submit(false),
-            KeyCode::Backspace => {
-                self.input.backspace();
-                self.sync_input_completion_overlay();
-                return AppAction::None;
-            }
-            KeyCode::Delete => {
-                self.input.delete();
-                self.sync_input_completion_overlay();
-                return AppAction::None;
-            }
-            KeyCode::Left if alt || ctrl => {
-                self.input.move_word_left();
-                self.sync_input_completion_overlay();
-                return AppAction::None;
-            }
-            KeyCode::Right if alt || ctrl => {
-                self.input.move_word_right();
-                self.sync_input_completion_overlay();
-                return AppAction::None;
-            }
-            KeyCode::Left => {
-                self.input.move_left();
-                self.sync_input_completion_overlay();
-                return AppAction::None;
-            }
-            KeyCode::Right => {
-                self.input.move_right();
-                self.sync_input_completion_overlay();
-                return AppAction::None;
-            }
+            KeyCode::Backspace => return self.edit_input(TextInput::backspace),
+            KeyCode::Delete => return self.edit_input(TextInput::delete),
+            KeyCode::Left if alt || ctrl => return self.edit_input(TextInput::move_word_left),
+            KeyCode::Right if alt || ctrl => return self.edit_input(TextInput::move_word_right),
+            KeyCode::Left => return self.edit_input(TextInput::move_left),
+            KeyCode::Right => return self.edit_input(TextInput::move_right),
             KeyCode::Up if alt && !ctrl && !shift => {
                 // Alt+↑：一步把队尾撤回输入框直接编辑，不用先进选择器再按 ⏎。
                 // 草稿非空时与草稿交换（草稿进队尾），不会丢字。
@@ -649,9 +631,7 @@ impl AppState {
                     self.retract_queued(last);
                     return AppAction::None;
                 }
-                self.input.move_up();
-                self.sync_input_completion_overlay();
-                return AppAction::None;
+                return self.edit_input(TextInput::move_up);
             }
             KeyCode::Up => {
                 // 草稿空且队列非空时，↑ 进入队列选择器（优先于历史回溯）。
@@ -662,15 +642,9 @@ impl AppState {
                 {
                     return AppAction::None;
                 }
-                self.input.move_up();
-                self.sync_input_completion_overlay();
-                return AppAction::None;
+                return self.edit_input(TextInput::move_up);
             }
-            KeyCode::Down => {
-                self.input.move_down();
-                self.sync_input_completion_overlay();
-                return AppAction::None;
-            }
+            KeyCode::Down => return self.edit_input(TextInput::move_down),
             KeyCode::Home if ctrl => {
                 self.auto_scroll = false;
                 self.scroll_from_top = 0;
@@ -680,20 +654,10 @@ impl AppState {
                 self.scroll_to_bottom();
                 return AppAction::None;
             }
-            KeyCode::Home => {
-                self.input.move_home();
-                self.sync_input_completion_overlay();
-                return AppAction::None;
-            }
-            KeyCode::End => {
-                self.input.move_end();
-                self.sync_input_completion_overlay();
-                return AppAction::None;
-            }
+            KeyCode::Home => return self.edit_input(TextInput::move_home),
+            KeyCode::End => return self.edit_input(TextInput::move_end),
             KeyCode::Char(ch) if !ctrl && !alt => {
-                self.input.insert_char(ch);
-                self.sync_input_completion_overlay();
-                return AppAction::None;
+                return self.edit_input(|inp| inp.insert_char(ch));
             }
             _ => {}
         }
@@ -749,16 +713,15 @@ impl AppState {
                         return AppAction::None;
                     }
                     // 2. 侧栏页签点击
-                    for (tab, rect) in &self.side_panel.tab_hit_boxes {
-                        if col >= rect.x
-                            && col < rect.x + rect.width
-                            && row >= rect.y
-                            && row < rect.y + rect.height
-                        {
-                            self.side_panel.tab = *tab;
-                            self.side_panel.scroll = 0;
-                            return AppAction::RefreshSidePanelData;
-                        }
+                    if let Some(&(tab, _)) = self
+                        .side_panel
+                        .tab_hit_boxes
+                        .iter()
+                        .find(|(_, rect)| rect_contains(*rect, col, row))
+                    {
+                        self.side_panel.tab = tab;
+                        self.side_panel.scroll = 0;
+                        return AppAction::RefreshSidePanelData;
                     }
                 }
                 // 3. 时间轴导轨点击跳转
@@ -802,53 +765,32 @@ impl AppState {
                     self.side_panel.dragging_divider = false;
                     return AppAction::None;
                 }
-                if self.features.selection {
-                    let had_drag_selection = self.selection.finish_release();
-                    if had_drag_selection {
-                        if let Some(buf) = &self.last_buffer
-                            && let Some(text) =
-                                extract_selected_text(buf, &self.selection, &self.selection_geom)
-                        {
-                            let _ = copy_to_clipboard(&text);
-                            self.set_flash(format!("✓ 已复制 {} 字符", text.chars().count()));
-                        }
-                        return AppAction::None;
-                    }
+                if self.features.selection && self.selection.finish_release() {
+                    let _ = self.copy_active_selection();
+                    return AppAction::None;
                 }
                 // 单击未拖动：检查是否点中 Launchpad 快捷入口
-                for (qa, rect) in &self.launchpad_hit_rects {
-                    if col >= rect.x
-                        && col < rect.x + rect.width
-                        && row >= rect.y
-                        && row < rect.y + rect.height
-                    {
-                        return match qa.clone() {
-                            LaunchpadQuickAction::ModelPicker => self.open_model_selector(),
-                            LaunchpadQuickAction::ThemePicker => {
-                                self.overlay.open_theme_picker(self.theme_preset);
-                                AppAction::None
+                if let Some(qa) = self
+                    .launchpad_hit_rects
+                    .iter()
+                    .find(|(_, rect)| rect_contains(*rect, col, row))
+                    .map(|(qa, _)| qa.clone())
+                {
+                    return match qa {
+                        LaunchpadQuickAction::ModelPicker => self.open_model_selector(),
+                        LaunchpadQuickAction::ThemePicker => {
+                            self.overlay.open_theme_picker(self.theme_preset);
+                            AppAction::None
+                        }
+                        LaunchpadQuickAction::SkillPicker => AppAction::OpenSkillPicker,
+                        LaunchpadQuickAction::TrajectoryScene => {
+                            if !self.features.trajectory_view {
+                                return AppAction::None;
                             }
-                            LaunchpadQuickAction::SkillPicker => AppAction::OpenSkillPicker,
-                            LaunchpadQuickAction::TrajectoryScene => {
-                                if !self.features.trajectory_view {
-                                    return AppAction::None;
-                                }
-                                AppAction::OpenTrajectoryScene(self.trajectory_scene.mode)
-                            }
-                            LaunchpadQuickAction::ToggleSidePanel => {
-                                if !self.features.side_panel {
-                                    return AppAction::None;
-                                }
-                                self.side_panel.open = !self.side_panel.open;
-                                self.item_cache.clear();
-                                if self.side_panel.open {
-                                    AppAction::RefreshSidePanelData
-                                } else {
-                                    AppAction::None
-                                }
-                            }
-                        };
-                    }
+                            AppAction::OpenTrajectoryScene(self.trajectory_scene.mode)
+                        }
+                        LaunchpadQuickAction::ToggleSidePanel => self.toggle_side_panel(false),
+                    };
                 }
                 // 单击未拖动：检查是否点中超链接
                 if let Some(hit) = self.link_map.hit_test(col, row) {
@@ -857,26 +799,23 @@ impl AppState {
                     return AppAction::OpenUrl(url);
                 }
             }
-            MouseEventKind::ScrollUp => {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 self.hovered_link_group = None;
-                if self.features.side_panel
-                    && let Some(sp_rect) = self.selection_geom.side_panel_rect
-                    && col >= sp_rect.x
-                {
-                    self.side_panel.scroll = self.side_panel.scroll.saturating_sub(2);
-                } else {
-                    self.scroll_up(3);
-                }
-            }
-            MouseEventKind::ScrollDown => {
-                self.hovered_link_group = None;
-                if self.features.side_panel
-                    && let Some(sp_rect) = self.selection_geom.side_panel_rect
-                    && col >= sp_rect.x
-                {
-                    self.side_panel.scroll = self.side_panel.scroll.saturating_add(2);
-                } else {
-                    self.scroll_down(3);
+                let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
+                let in_side = self.features.side_panel
+                    && self
+                        .selection_geom
+                        .side_panel_rect
+                        .is_some_and(|r| col >= r.x);
+                match (in_side, up) {
+                    (true, true) => {
+                        self.side_panel.scroll = self.side_panel.scroll.saturating_sub(2)
+                    }
+                    (true, false) => {
+                        self.side_panel.scroll = self.side_panel.scroll.saturating_add(2)
+                    }
+                    (false, true) => self.scroll_up(3),
+                    (false, false) => self.scroll_down(3),
                 }
             }
             _ => {}
@@ -918,19 +857,8 @@ impl AppState {
                 let item = self.dequeue_prompt(selected)?;
                 if !item.images.is_empty() && !self.active_model_supports_images() {
                     self.queue.clear_selection();
-                    self.input.restore_queued_draft(item.text, item.images);
-                    self.reject_unsupported_images_notice();
-                    return Some(AppAction::None);
                 }
-                self.set_flash("⚡ 已撤回队列项并立即发送…");
-                if item.images.is_empty() {
-                    Some(AppAction::SteerPrompt(item.text))
-                } else {
-                    Some(AppAction::SteerPromptWithImages {
-                        text: item.text,
-                        images: item.images.into_iter().map(|(_, img)| img).collect(),
-                    })
-                }
+                Some(self.dispatch_queued_item(item, true, Some("⚡ 已撤回队列项并立即发送…")))
             }
             KeyCode::Enter if !shift => {
                 self.retract_queued(selected);
@@ -1083,24 +1011,11 @@ impl AppState {
         let raw_images: Vec<ImageAttachment> = images.into_iter().map(|(_, img)| img).collect();
         if self.is_busy() {
             self.set_flash("⚡ 正在中断当前回合并立即发送…");
-            if raw_images.is_empty() {
-                return AppAction::SteerPrompt(trimmed.to_string());
-            }
-            return AppAction::SteerPromptWithImages {
-                text: trimmed.to_string(),
-                images: raw_images,
-            };
+            return Self::prompt_action(trimmed.to_string(), raw_images, true);
         }
 
         self.push_user_message(trimmed);
-        if raw_images.is_empty() {
-            AppAction::SubmitPrompt(trimmed.to_string())
-        } else {
-            AppAction::SubmitPromptWithImages {
-                text: trimmed.to_string(),
-                images: raw_images,
-            }
-        }
+        Self::prompt_action(trimmed.to_string(), raw_images, false)
     }
 
     fn handle_slash_command(&mut self, cmd_line: &str) -> AppAction {
@@ -1159,19 +1074,7 @@ impl AppState {
                 }
                 AppAction::OpenTrajectoryScene(self.trajectory_scene.mode)
             }
-            "panel" => {
-                if !self.features.side_panel {
-                    return AppAction::None;
-                }
-                self.side_panel.open = !self.side_panel.open;
-                self.selection.clear();
-                self.item_cache.clear();
-                if self.side_panel.open {
-                    AppAction::RefreshSidePanelData
-                } else {
-                    AppAction::None
-                }
-            }
+            "panel" => self.toggle_side_panel(true),
             "theme" => match arg {
                 None => {
                     self.overlay.open_theme_picker(self.theme_preset);

@@ -142,7 +142,7 @@ pub struct StdioTransport {
     next_id: AtomicI64,
     rpc: Arc<Mutex<StdioRpcState>>,
     writer: AsyncMutex<Option<tokio::process::ChildStdin>>,
-    child: AsyncMutex<Option<Child>>,
+    child: Mutex<Option<Child>>,
 }
 
 impl StdioTransport {
@@ -243,7 +243,7 @@ impl StdioTransport {
             next_id: AtomicI64::new(1),
             rpc,
             writer: AsyncMutex::new(Some(stdin)),
-            child: AsyncMutex::new(Some(child)),
+            child: Mutex::new(Some(child)),
         })
     }
 
@@ -281,14 +281,7 @@ impl StdioTransport {
         let (tx, rx) = oneshot::channel();
         self.rpc.lock().unwrap().insert_pending(id, tx)?;
 
-        let mut req = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-        });
-        if let Some(p) = params {
-            req.as_object_mut().unwrap().insert("params".into(), p);
-        }
+        let req = rpc_payload(Some(id), method, params);
 
         if let Err(err) = self.write_line(&req).await {
             let _ = self.rpc.lock().unwrap().take_pending(id);
@@ -319,20 +312,15 @@ impl StdioTransport {
     }
 
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
-        let mut msg = json!({
-            "jsonrpc": "2.0",
-            "method": method,
-        });
-        if let Some(p) = params {
-            msg.as_object_mut().unwrap().insert("params".into(), p);
-        }
+        let msg = rpc_payload(None, method, params);
         self.write_line(&msg).await
     }
 
     async fn close(&self) {
         close_stdio_rpc(&self.rpc, "MCP stdio transport closed");
         // Killing first also releases a writer blocked on a full stdin pipe.
-        if let Some(mut child) = self.child.lock().await.take() {
+        let child = self.child.lock().unwrap().take();
+        if let Some(mut child) = child {
             let _ = child.kill().await;
         }
         drop(self.writer.lock().await.take());
@@ -378,14 +366,7 @@ impl HttpTransport {
         cancel: &CancellationToken,
     ) -> Result<Value, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let mut body = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-        });
-        if let Some(p) = params {
-            body.as_object_mut().unwrap().insert("params".into(), p);
-        }
+        let body = rpc_payload(Some(id), method, params);
         self.post_json(&body, Some(id), timeout, cancel)
             .await?
             .ok_or_else(|| {
@@ -394,13 +375,7 @@ impl HttpTransport {
     }
 
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
-        let mut body = json!({
-            "jsonrpc": "2.0",
-            "method": method,
-        });
-        if let Some(p) = params {
-            body.as_object_mut().unwrap().insert("params".into(), p);
-        }
+        let body = rpc_payload(None, method, params);
         let _ = self
             .post_json(
                 &body,
@@ -526,6 +501,19 @@ impl HttpTransport {
             res = fut => res,
         }
     }
+}
+
+fn rpc_payload(id: Option<i64>, method: &str, params: Option<Value>) -> Value {
+    let mut obj = serde_json::Map::with_capacity(4);
+    obj.insert("jsonrpc".into(), Value::String("2.0".into()));
+    if let Some(id) = id {
+        obj.insert("id".into(), Value::from(id));
+    }
+    obj.insert("method".into(), Value::String(method.into()));
+    if let Some(p) = params {
+        obj.insert("params".into(), p);
+    }
+    Value::Object(obj)
 }
 
 fn parse_rpc_response(mut msg: Value) -> Result<Value, McpError> {

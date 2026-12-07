@@ -198,10 +198,61 @@ fn take_value<I>(flag: &str, inline: Option<String>, args: &mut I) -> Result<Str
 where
     I: Iterator<Item = String>,
 {
-    match inline {
-        Some(v) => Ok(v),
-        None => args.next().ok_or_else(|| format!("缺少 {flag} 的参数值")),
+    inline.map_or_else(
+        || args.next().ok_or_else(|| format!("缺少 {flag} 的参数值")),
+        Ok,
+    )
+}
+
+fn reject_inline(flag: &str, inline: Option<String>) -> Result<(), String> {
+    if inline.is_some() {
+        return Err(format!("参数 {flag} 不接受值"));
     }
+    Ok(())
+}
+
+fn take_non_empty<I>(
+    flag: &str,
+    inline: Option<String>,
+    args: &mut I,
+    empty_err: &str,
+) -> Result<String, String>
+where
+    I: Iterator<Item = String>,
+{
+    let val = take_value(flag, inline, args)?;
+    if val.trim().is_empty() {
+        return Err(empty_err.to_string());
+    }
+    Ok(val)
+}
+
+fn take_positive<T, I>(
+    flag: &str,
+    inline: Option<String>,
+    args: &mut I,
+    unit: &str,
+) -> Result<T, String>
+where
+    T: std::str::FromStr + PartialEq + From<u8>,
+    I: Iterator<Item = String>,
+{
+    let val = take_value(flag, inline, args)?;
+    let parsed = val
+        .trim()
+        .parse::<T>()
+        .map_err(|_| format!("无效的 {flag} {unit}：{val}"))?;
+    if parsed == T::from(0) {
+        return Err(format!("{flag} 必须大于等于 1"));
+    }
+    Ok(parsed)
+}
+
+fn parse_csv_items(raw: &str) -> impl Iterator<Item = String> + '_ {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
 }
 
 fn parse_cli_reasoning_effort(raw: &str) -> Result<ReasoningEffort, String> {
@@ -273,170 +324,94 @@ fn parse_cli_args<I: Iterator<Item = String>>(
         let (flag, inline) = split_flag_value(&raw_arg);
         match flag {
             "--workspace" | "-C" => {
-                let val = take_value(flag, inline, args)?;
-                out.workspace = Some(PathBuf::from(val));
+                out.workspace = Some(PathBuf::from(take_value(flag, inline, args)?));
             }
             "--minimal" => {
-                if inline.is_some() {
-                    return Err(format!("参数 {flag} 不接受值"));
-                }
+                reject_inline(flag, inline)?;
                 out.preset = Some(CodingToolsPreset::MinimalCoding);
             }
             "--read-only" => {
-                if inline.is_some() {
-                    return Err(format!("参数 {flag} 不接受值"));
-                }
+                reject_inline(flag, inline)?;
                 out.preset = Some(CodingToolsPreset::ReadOnly);
             }
             "--tools" | "-t" => {
                 let val = take_value(flag, inline, args)?;
-                let list: Vec<String> = val
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .collect();
-                out.include_tools = Some(list);
+                out.include_tools = Some(parse_csv_items(&val).collect());
             }
             "--exclude-tools" | "-xt" => {
                 let val = take_value(flag, inline, args)?;
-                out.exclude_tools.extend(
-                    val.split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string),
-                );
+                out.exclude_tools.extend(parse_csv_items(&val));
             }
             "--inline" => {
-                if inline.is_some() {
-                    return Err(format!("参数 {flag} 不接受值"));
-                }
+                reject_inline(flag, inline)?;
                 out.inline = true;
             }
             "--approve" => {
-                if inline.is_some() {
-                    return Err(format!("参数 {flag} 不接受值"));
-                }
+                reject_inline(flag, inline)?;
                 out.approve = true;
             }
             "--no-persist" => {
-                if inline.is_some() {
-                    return Err(format!("参数 {flag} 不接受值"));
-                }
+                reject_inline(flag, inline)?;
                 out.no_persist = true;
             }
             "--no-instructions" => {
-                if inline.is_some() {
-                    return Err(format!("参数 {flag} 不接受值"));
-                }
+                reject_inline(flag, inline)?;
                 out.no_instructions = true;
             }
             "--continue" | "-c" => {
-                if inline.is_some() {
-                    return Err(format!("参数 {flag} 不接受值"));
-                }
+                reject_inline(flag, inline)?;
                 out.resume_session = Some(ResumeTarget::LatestInWorkspace);
             }
             "--resume" | "-r" => {
-                if let Some(val) = inline {
-                    let trimmed = val.trim();
-                    out.resume_session = if trimmed.is_empty() {
-                        Some(ResumeTarget::Picker)
-                    } else {
-                        Some(ResumeTarget::Id(trimmed.to_string()))
-                    };
-                } else if args.peek().is_some_and(|next| !next.starts_with('-')) {
-                    let val = args.next().unwrap();
-                    let trimmed = val.trim();
-                    out.resume_session = if trimmed.is_empty() {
-                        Some(ResumeTarget::Picker)
-                    } else {
-                        Some(ResumeTarget::Id(trimmed.to_string()))
-                    };
-                } else {
-                    out.resume_session = Some(ResumeTarget::Picker);
-                }
+                let val = inline.or_else(|| args.next_if(|next| !next.starts_with('-')));
+                out.resume_session = Some(match val.as_deref().map(str::trim) {
+                    Some(id) if !id.is_empty() => ResumeTarget::Id(id.to_string()),
+                    _ => ResumeTarget::Picker,
+                });
             }
             "--theme" => {
                 let val = take_value(flag, inline, args)?;
                 out.theme = ThemePreset::parse(&val);
             }
             "--isolated" => {
-                if inline.is_some() {
-                    return Err(format!("参数 {flag} 不接受值"));
-                }
+                reject_inline(flag, inline)?;
                 out.isolated = true;
             }
             "--prompt" | "-p" => {
                 if out.prompt.is_some() {
                     return Err("重复指定了 -p / --prompt 参数".to_string());
                 }
-                let val = take_value(flag, inline, args)?;
-                out.prompt = Some(val);
+                out.prompt = Some(take_value(flag, inline, args)?);
             }
             "--prompt-file" => {
                 if out.prompt_file.is_some() {
                     return Err("重复指定了 --prompt-file 参数".to_string());
                 }
-                let val = take_value(flag, inline, args)?;
-                if val.trim().is_empty() {
-                    return Err("--prompt-file 路径不能为空".to_string());
-                }
+                let val = take_non_empty(flag, inline, args, "--prompt-file 路径不能为空")?;
                 out.prompt_file = Some(PathBuf::from(val));
             }
             "--provider" => {
-                let val = take_value(flag, inline, args)?;
-                if val.trim().is_empty() {
-                    return Err("--provider 不能为空".to_string());
-                }
-                out.provider = Some(val);
+                out.provider = Some(take_non_empty(flag, inline, args, "--provider 不能为空")?);
             }
             "--model" => {
-                let val = take_value(flag, inline, args)?;
-                if val.trim().is_empty() {
-                    return Err("--model 不能为空".to_string());
-                }
-                out.model = Some(val);
+                out.model = Some(take_non_empty(flag, inline, args, "--model 不能为空")?);
             }
             "--protocol" | "--api-format" => {
-                let val = take_value(flag, inline, args)?;
-                if val.trim().is_empty() {
-                    return Err(format!("{flag} 不能为空"));
-                }
-                out.protocol = Some(val);
+                let msg = format!("{flag} 不能为空");
+                out.protocol = Some(take_non_empty(flag, inline, args, &msg)?);
             }
             "--base-url" => {
-                let val = take_value(flag, inline, args)?;
-                if val.trim().is_empty() {
-                    return Err("--base-url 不能为空".to_string());
-                }
-                out.base_url = Some(val);
+                out.base_url = Some(take_non_empty(flag, inline, args, "--base-url 不能为空")?);
             }
             "--reasoning-effort" => {
                 let val = take_value(flag, inline, args)?;
                 out.reasoning_effort = Some(parse_cli_reasoning_effort(&val)?);
             }
             "--max-steps" => {
-                let val = take_value(flag, inline, args)?;
-                let parsed = val
-                    .trim()
-                    .parse::<usize>()
-                    .map_err(|_| format!("无效的 --max-steps 数值：{val}"))?;
-                if parsed == 0 {
-                    return Err("--max-steps 必须大于等于 1".to_string());
-                }
-                out.max_steps = Some(parsed);
+                out.max_steps = Some(take_positive(flag, inline, args, "数值")?);
             }
             "--max-tokens" => {
-                let val = take_value(flag, inline, args)?;
-                let parsed = val
-                    .trim()
-                    .parse::<u32>()
-                    .map_err(|_| format!("无效的 --max-tokens 数值：{val}"))?;
-                if parsed == 0 {
-                    return Err("--max-tokens 必须大于等于 1".to_string());
-                }
-                out.max_tokens = Some(parsed);
+                out.max_tokens = Some(take_positive(flag, inline, args, "数值")?);
             }
             "--context-window" => {
                 if inline.is_none() && args.peek().is_some_and(|next| next.starts_with('-')) {
@@ -458,39 +433,22 @@ fn parse_cli_args<I: Iterator<Item = String>>(
                 });
             }
             "--json" => {
-                if inline.is_some() {
-                    return Err(format!("参数 {flag} 不接受值"));
-                }
+                reject_inline(flag, inline)?;
                 out.output_format = Some(ExecOutputFormat::Json);
             }
             "--trace-out" => {
-                let val = take_value(flag, inline, args)?;
-                if val.trim().is_empty() {
-                    return Err("--trace-out 路径不能为空".to_string());
-                }
+                let val = take_non_empty(flag, inline, args, "--trace-out 路径不能为空")?;
                 out.trace_out = Some(PathBuf::from(val));
             }
             "--timeout" => {
-                let val = take_value(flag, inline, args)?;
-                let parsed = val
-                    .trim()
-                    .parse::<u64>()
-                    .map_err(|_| format!("无效的 --timeout 秒数：{val}"))?;
-                if parsed == 0 {
-                    return Err("--timeout 必须大于等于 1".to_string());
-                }
-                out.timeout_secs = Some(parsed);
+                out.timeout_secs = Some(take_positive(flag, inline, args, "秒数")?);
             }
             "--help" | "-h" => {
-                if inline.is_some() {
-                    return Err(format!("参数 {flag} 不接受值"));
-                }
+                reject_inline(flag, inline)?;
                 out.help = true;
             }
             "--version" | "-V" => {
-                if inline.is_some() {
-                    return Err(format!("参数 {flag} 不接受值"));
-                }
+                reject_inline(flag, inline)?;
                 out.version = true;
             }
             other => {
@@ -579,17 +537,16 @@ async fn async_main(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     if cli.is_exec_mode() {
         let format = cli.output_format.unwrap_or_default();
-        if cli.approve {
+        if let Some(flag) = cli
+            .approve
+            .then_some("--approve")
+            .or_else(|| cli.inline.then_some("--inline"))
+        {
             report_exec_input_error(
                 format,
-                "--approve is incompatible with non-interactive exec mode (code=invalid_request)",
-            );
-            std::process::exit(1);
-        }
-        if cli.inline {
-            report_exec_input_error(
-                format,
-                "--inline is incompatible with non-interactive exec mode (code=invalid_request)",
+                &format!(
+                    "{flag} is incompatible with non-interactive exec mode (code=invalid_request)"
+                ),
             );
             std::process::exit(1);
         }
@@ -764,20 +721,16 @@ async fn async_main(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let run_res = run_tui_with_summary(app.clone(), tui_cfg).await;
     app.fiber().dispose().await;
-    match run_res {
-        Ok(summary) => {
-            if std::io::stdout().is_terminal()
-                && let Some(cmd) = format_resume_command(
-                    &summary,
-                    explicit_workspace.as_deref(),
-                    std::env::current_exe().ok().as_deref(),
-                    std::env::current_dir().ok().as_deref(),
-                )
-            {
-                println!("\n可使用以下命令恢复此会话：\n  {cmd}");
-            }
-            Ok(())
-        }
-        Err(err) => Err(err),
+    let summary = run_res?;
+    if std::io::stdout().is_terminal()
+        && let Some(cmd) = format_resume_command(
+            &summary,
+            explicit_workspace.as_deref(),
+            std::env::current_exe().ok().as_deref(),
+            std::env::current_dir().ok().as_deref(),
+        )
+    {
+        println!("\n可使用以下命令恢复此会话：\n  {cmd}");
     }
+    Ok(())
 }

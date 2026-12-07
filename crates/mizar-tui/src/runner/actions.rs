@@ -31,7 +31,7 @@ use mizar_llm::{ImageAttachment, LlmContextExt};
 use mizar_mcp::{McpConnectionState, McpManager};
 use mizar_session::{Session, SessionContextExt, SessionCreateOptions};
 use mizar_session_title::SessionTitleContextExt;
-use mizar_skills::{SkillLookupOptions, SkillRegistry};
+use mizar_skills::{SkillLookupOptions, SkillRegistry, SkillSummary};
 use mizar_tools::{ToolExposure, ToolRuntime};
 use mizar_trajectory::TrajectoryRuntime;
 use mizar_tui_ui::app::{
@@ -51,17 +51,15 @@ use super::TuiConfig;
 use super::terminal_io::{BufferedTerminal, create_terminal};
 use crate::clipboard;
 
+const CLIPBOARD_DISABLED_FLASH: &str = "剪贴板扩展已禁用（disabledPlugins 包含 tui-clipboard）";
+
 fn format_clipboard_file_ref(workspace: &Path, path: &Path) -> String {
-    let display = if let Ok(rel) = path.strip_prefix(workspace) {
-        let rel_str = rel.display().to_string();
-        if rel_str.is_empty() {
-            path.display().to_string()
-        } else {
-            rel_str
-        }
-    } else {
-        path.display().to_string()
-    };
+    let display = path
+        .strip_prefix(workspace)
+        .ok()
+        .map(|rel| rel.display().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.display().to_string());
     if display.chars().any(char::is_whitespace) {
         format!("@\"{display}\"")
     } else {
@@ -152,7 +150,7 @@ async fn prepare_paste(
 
 pub(super) fn apply_prepared_paste(app: &mut AppState, result: PreparedPaste) {
     if !app.features.clipboard {
-        app.set_flash("剪贴板扩展已禁用（disabledPlugins 包含 tui-clipboard）");
+        app.set_flash(CLIPBOARD_DISABLED_FLASH);
         return;
     }
     match result {
@@ -196,7 +194,7 @@ pub async fn apply_clipboard_content(
     result: Result<clipboard::ClipboardContent, clipboard::ClipboardError>,
 ) {
     if !app.features.clipboard {
-        app.set_flash("剪贴板扩展已禁用（disabledPlugins 包含 tui-clipboard）");
+        app.set_flash(CLIPBOARD_DISABLED_FLASH);
         return;
     }
     let available = mizar_llm::MAX_IMAGES_PER_MESSAGE.saturating_sub(app.input.image_count());
@@ -208,129 +206,263 @@ pub async fn apply_clipboard_content(
 
 pub(super) type PasteJobs = tokio::task::JoinSet<(u64, PreparedPaste)>;
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_agent_run(
-    ctx: &Context,
-    config: &TuiConfig,
-    app: &mut AppState,
-    active_session: &Arc<Session>,
-    loop_tx: &mpsc::UnboundedSender<LoopClientMsg>,
-    task_state: &mut RunController,
-    prompt: String,
-    images: Vec<ImageAttachment>,
-) {
-    let Ok(agent_loop) = ctx.agent_loop() else {
-        app.push_notice(NoticeLevel::Error, "agentLoop 服务未就绪");
-        return;
-    };
-    let (run_id, cancel) = task_state.start(active_session.id.clone(), ActiveTaskKind::AgentRun);
-    app.set_busy_state(true);
+pub(super) struct ActionCtx<'a> {
+    pub(super) ctx: &'a Context,
+    pub(super) config: &'a TuiConfig,
+    pub(super) app: &'a mut AppState,
+    pub(super) active_session: &'a mut Arc<Session>,
+    pub(super) terminal: &'a mut BufferedTerminal,
+    pub(super) term_stream: &'a mut Option<EventStream>,
+    pub(super) paste_jobs: &'a mut PasteJobs,
+    pub(super) active_sid: &'a Arc<RwLock<String>>,
+    pub(super) loop_tx: &'a mpsc::UnboundedSender<LoopClientMsg>,
+    pub(super) task_state: &'a mut RunController,
+}
 
-    // 每次真正发请求前快照当前选择：`/model`、Ctrl+L 选择器、`/effort`、Tab、`/settings`
-    // 五条路最终都汇到这里，无需在 UI 层（纯前端、无 Session 句柄）重复埋点。
-    // `record_selection` 内部去重，与最新一条相同时不写。
-    active_session.record_selection(
-        app.provider.clone(),
-        app.model.clone(),
-        app.reasoning_effort,
-    );
+impl ActionCtx<'_> {
+    fn spawn_agent_run(&mut self, prompt: String, images: Vec<ImageAttachment>) {
+        let Ok(agent_loop) = self.ctx.agent_loop() else {
+            self.app
+                .push_notice(NoticeLevel::Error, "agentLoop 服务未就绪");
+            return;
+        };
+        let (run_id, cancel) = self
+            .task_state
+            .start(self.active_session.id.clone(), ActiveTaskKind::AgentRun);
+        self.app.set_busy_state(true);
 
-    let session: Arc<Session> = Arc::clone(active_session);
-    let task_session_id = session.id.clone();
-    let run_opts = RunOptions {
-        provider: app.provider.clone(),
-        model: app.model.clone(),
-        max_steps: config.max_steps,
-        max_tokens: None,
-        temperature: None,
-        reasoning_effort: app.reasoning_effort,
-        images,
-        metadata: None,
-    };
-    let tx = loop_tx.clone();
-    tokio::spawn(async move {
-        let res = agent_loop
-            .run_with_options(Arc::clone(&session), prompt, cancel, run_opts)
+        // 每次真正发请求前快照当前选择：`/model`、Ctrl+L 选择器、`/effort`、Tab、`/settings`
+        // 五条路最终都汇到这里，无需在 UI 层（纯前端、无 Session 句柄）重复埋点。
+        // `record_selection` 内部去重，与最新一条相同时不写。
+        self.active_session.record_selection(
+            self.app.provider.clone(),
+            self.app.model.clone(),
+            self.app.reasoning_effort,
+        );
+
+        let session = Arc::clone(self.active_session);
+        let task_session_id = session.id.clone();
+        let run_opts = RunOptions {
+            provider: self.app.provider.clone(),
+            model: self.app.model.clone(),
+            max_steps: self.config.max_steps,
+            max_tokens: None,
+            temperature: None,
+            reasoning_effort: self.app.reasoning_effort,
+            images,
+            metadata: None,
+        };
+        let tx = self.loop_tx.clone();
+        tokio::spawn(async move {
+            let res = agent_loop
+                .run_with_options(Arc::clone(&session), prompt, cancel, run_opts)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = session.flush_async().await;
+            let _ = tx.send(LoopClientMsg::Task {
+                run_id,
+                session_id: task_session_id,
+                event: UiEvent::RunFinished(res),
+            });
+        });
+    }
+
+    fn spawn_local_bash_run(&mut self, command: String, exclude_from_context: bool) {
+        if !self.app.features.local_bash {
+            self.app
+                .set_flash("本地 Bash 扩展已禁用（disabledPlugins 包含 local-bash）");
+            return;
+        }
+        if self.app.is_bash_running() {
+            self.app
+                .set_flash("已有 Bash 命令正在运行，请先按 Esc 取消");
+            return;
+        }
+        if self.app.is_busy() {
+            self.app
+                .set_flash("模型正在生成中，请等待回合结束或按 Esc 取消后再运行 Bash 命令");
+            return;
+        }
+        if self.app.is_compacting() {
+            self.app
+                .set_flash("正在执行上下文压缩，请等待完成后再运行 Bash 命令");
+            return;
+        }
+
+        let call_id = next_local_bash_call_id();
+        let (run_id, cancel) = self
+            .task_state
+            .start(self.active_session.id.clone(), ActiveTaskKind::LocalBash);
+        self.app
+            .start_local_bash(&call_id, &command, exclude_from_context);
+
+        let session = Arc::clone(self.active_session);
+        let task_session_id = session.id.clone();
+        let update_session_id = task_session_id.clone();
+        let cwd = self.app.workspace.clone();
+        let tx = self.loop_tx.clone();
+        let update_cid = call_id.clone();
+        let update_tx = tx.clone();
+
+        tokio::spawn(async move {
+            let ev = execute_local_bash_for_session(
+                &session,
+                call_id,
+                command,
+                &cwd,
+                exclude_from_context,
+                cancel,
+                move |preview| {
+                    let _ = update_tx.send(LoopClientMsg::Task {
+                        run_id,
+                        session_id: update_session_id.clone(),
+                        event: UiEvent::ToolUpdate {
+                            call_id: update_cid.clone(),
+                            name: "bash".to_string(),
+                            preview: preview.to_string(),
+                        },
+                    });
+                },
+            )
+            .await;
+            let _ = session.flush_async().await;
+
+            let _ = tx.send(LoopClientMsg::Task {
+                run_id,
+                session_id: task_session_id,
+                event: ev,
+            });
+        });
+    }
+
+    fn dispatch_prompt(&mut self, text: String, images: Vec<ImageAttachment>, steer: bool) {
+        if steer && self.task_state.cancel_token().is_some() {
+            self.app
+                .overlay
+                .resolve_all_approvals(ApprovalDecision::Deny);
+            let pending = if images.is_empty() {
+                PendingPrompt::text(text)
+            } else {
+                PendingPrompt::with_images(text, images)
+            };
+            self.task_state.cancel_active(Some(pending));
+            return;
+        }
+        if steer {
+            self.app.push_user_message(&text);
+        }
+        self.spawn_agent_run(text, images);
+    }
+
+    async fn prepare_session_switch(&mut self, flush_err_prefix: &str) {
+        self.app
+            .overlay
+            .resolve_all_approvals(ApprovalDecision::Deny);
+        self.task_state.abort_for_session_switch();
+        if self.app.is_running_activity() {
+            self.app.set_idle_state();
+        }
+        if let Err(err) = self.active_session.flush_async().await {
+            self.app.push_notice(
+                NoticeLevel::Error,
+                format!("{flush_err_prefix}持久化落盘失败：{err}"),
+            );
+        }
+    }
+
+    async fn reject_unhandled_image_mentions(&mut self, prompt: &str) -> bool {
+        let enabled =
+            HostExtensionFlags::from_disabled_plugins(&self.config.disabled_plugins).file_mentions;
+        if enabled
+            && prompt.contains('@')
+            && !self.app.active_model_supports_images()
+            && mentions::mentions_resolve_any_image(
+                &self.config.workspace,
+                self.config.restrict_to_workspace,
+                prompt,
+            )
             .await
-            .map_err(|e| e.to_string());
-        let _ = session.flush_async().await;
-        let _ = tx.send(LoopClientMsg::Task {
-            run_id,
-            session_id: task_session_id,
-            event: UiEvent::RunFinished(res),
-        });
-    });
-}
-
-pub(super) fn spawn_local_bash_run(
-    app: &mut AppState,
-    active_session: &Arc<Session>,
-    loop_tx: &mpsc::UnboundedSender<LoopClientMsg>,
-    task_state: &mut RunController,
-    command: String,
-    exclude_from_context: bool,
-) {
-    if !app.features.local_bash {
-        app.set_flash("本地 Bash 扩展已禁用（disabledPlugins 包含 local-bash）");
-        return;
-    }
-    if app.is_bash_running() {
-        app.set_flash("已有 Bash 命令正在运行，请先按 Esc 取消");
-        return;
-    }
-    if app.is_busy() {
-        app.set_flash("模型正在生成中，请等待回合结束或按 Esc 取消后再运行 Bash 命令");
-        return;
-    }
-    if app.is_compacting() {
-        app.set_flash("正在执行上下文压缩，请等待完成后再运行 Bash 命令");
-        return;
+        {
+            self.app.input.set_text_end(prompt);
+            self.app.reject_unsupported_images_notice();
+            return true;
+        }
+        false
     }
 
-    let call_id = next_local_bash_call_id();
-    let (run_id, cancel) = task_state.start(active_session.id.clone(), ActiveTaskKind::LocalBash);
-    app.start_local_bash(&call_id, &command, exclude_from_context);
-
-    let session = Arc::clone(active_session);
-    let task_session_id = session.id.clone();
-    let update_session_id = task_session_id.clone();
-    let cwd = app.workspace.clone();
-    let tx = loop_tx.clone();
-    let update_cid = call_id.clone();
-    let update_tx = tx.clone();
-
-    tokio::spawn(async move {
-        let ev = execute_local_bash_for_session(
-            &session,
-            call_id,
-            command,
-            &cwd,
-            exclude_from_context,
-            cancel,
-            move |preview| {
-                let _ = update_tx.send(LoopClientMsg::Task {
-                    run_id,
-                    session_id: update_session_id.clone(),
-                    event: UiEvent::ToolUpdate {
-                        call_id: update_cid.clone(),
-                        name: "bash".to_string(),
-                        preview: preview.to_string(),
-                    },
-                });
-            },
+    async fn list_workspace_skills(&mut self) -> Option<Vec<SkillSummary>> {
+        let Some(reg) = self.ctx.get::<SkillRegistry>("skills") else {
+            self.app.push_notice(NoticeLevel::Warn, "skills 服务未启用");
+            return None;
+        };
+        Some(
+            reg.list(SkillLookupOptions {
+                cwd: Some(self.app.workspace.clone()),
+                cancel: CancellationToken::new(),
+            })
+            .await,
         )
-        .await;
-        let _ = session.flush_async().await;
+    }
 
-        let _ = tx.send(LoopClientMsg::Task {
-            run_id,
-            session_id: task_session_id,
-            event: ev,
-        });
-    });
+    fn switch_screen_mode(
+        &mut self,
+        next_mode: ScreenMode,
+        sync_overlay_toggle: bool,
+    ) -> Result<bool, std::io::Error> {
+        if next_mode == self.app.screen_mode {
+            return Ok(false);
+        }
+        self.app.screen_mode = next_mode;
+        self.app.mouse_capture_enabled = next_mode == ScreenMode::Fullscreen;
+        if sync_overlay_toggle {
+            self.app
+                .overlay
+                .set_setting_toggle("ui.mouseCapture", self.app.mouse_capture_enabled);
+        }
+        self.app.selection.clear();
+        self.app.item_cache.clear();
+        let _ = apply_terminal_modes(next_mode, self.app.mouse_capture_enabled);
+        let had_stream = next_mode == ScreenMode::Inline && self.term_stream.take().is_some();
+        let rebuilt = create_terminal(next_mode);
+        if had_stream {
+            *self.term_stream = Some(EventStream::new());
+        }
+        *self.terminal = rebuilt?;
+        if next_mode == ScreenMode::Fullscreen {
+            self.app.scroll_to_bottom();
+        }
+        Ok(true)
+    }
+
+    async fn apply_host_setting_change(&mut self, key: &str, value: &str) {
+        match key {
+            "ui.screenMode" => {
+                let next_mode = if value == "inline" {
+                    ScreenMode::Inline
+                } else {
+                    ScreenMode::Fullscreen
+                };
+                let _ = self.switch_screen_mode(next_mode, true);
+            }
+            "ui.mouseCapture" => {
+                let enabled = value == "true";
+                self.app.mouse_capture_enabled = enabled;
+                let _ = set_mouse_capture_enabled(enabled);
+            }
+            "ui.sidePanelOpen" => {
+                if self.app.features.side_panel && self.app.side_panel.open {
+                    populate_side_panel_data(self.ctx, self.app).await;
+                }
+            }
+            k if k.starts_with("compaction.") || k.starts_with("sessionTitle.") => {
+                apply_runtime_setting_change(self.ctx, key, value);
+            }
+            _ => {}
+        }
+    }
 }
 
-pub(super) fn populate_tools_and_mcps(ctx: &Context, app: &mut AppState) {
+fn populate_tools_and_mcps(ctx: &Context, app: &mut AppState) {
     if !app.features.side_panel {
         return;
     }
@@ -379,7 +511,7 @@ impl WorkspaceUpdate {
     }
 }
 
-pub(super) async fn populate_side_panel_data(ctx: &Context, app: &mut AppState) {
+async fn populate_side_panel_data(ctx: &Context, app: &mut AppState) {
     app.workspace_revision = app.workspace_revision.wrapping_add(1);
     WorkspaceUpdate::collect(
         ctx,
@@ -391,7 +523,7 @@ pub(super) async fn populate_side_panel_data(ctx: &Context, app: &mut AppState) 
     .apply(app);
 }
 
-pub(super) async fn apply_module_toggle_setting(
+async fn apply_module_toggle_setting(
     ctx: &Context,
     app: &mut AppState,
     settings_path: Option<&Path>,
@@ -423,59 +555,6 @@ pub(super) async fn apply_module_toggle_setting(
     }
     for (level, msg) in outcome.notices {
         app.push_notice(level, msg);
-    }
-}
-
-pub(super) async fn apply_host_setting_change(
-    ctx: &Context,
-    app: &mut AppState,
-    terminal: &mut BufferedTerminal,
-    term_stream: &mut Option<EventStream>,
-    key: &str,
-    value: &str,
-) {
-    match key {
-        "ui.screenMode" => {
-            let next_mode = if value == "inline" {
-                ScreenMode::Inline
-            } else {
-                ScreenMode::Fullscreen
-            };
-            if next_mode != app.screen_mode {
-                app.screen_mode = next_mode;
-                app.mouse_capture_enabled = next_mode == ScreenMode::Fullscreen;
-                app.overlay
-                    .set_setting_toggle("ui.mouseCapture", app.mouse_capture_enabled);
-                app.selection.clear();
-                app.item_cache.clear();
-                let _ = apply_terminal_modes(next_mode, app.mouse_capture_enabled);
-                let had_stream = next_mode == ScreenMode::Inline && term_stream.take().is_some();
-                let rebuilt = create_terminal(next_mode);
-                if had_stream {
-                    *term_stream = Some(EventStream::new());
-                }
-                if let Ok(rebuilt) = rebuilt {
-                    *terminal = rebuilt;
-                    if next_mode == ScreenMode::Fullscreen {
-                        app.scroll_to_bottom();
-                    }
-                }
-            }
-        }
-        "ui.mouseCapture" => {
-            let enabled = value == "true";
-            app.mouse_capture_enabled = enabled;
-            let _ = set_mouse_capture_enabled(enabled);
-        }
-        "ui.sidePanelOpen" => {
-            if app.features.side_panel && app.side_panel.open {
-                populate_side_panel_data(ctx, app).await;
-            }
-        }
-        k if k.starts_with("compaction.") || k.starts_with("sessionTitle.") => {
-            apply_runtime_setting_change(ctx, key, value);
-        }
-        _ => {}
     }
 }
 
@@ -525,183 +604,168 @@ pub async fn resume_session_into_app(
     true
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn handle_action(
-    ctx: &Context,
-    config: &TuiConfig,
-    app: &mut AppState,
-    active_session: &mut Arc<Session>,
-    terminal: &mut BufferedTerminal,
-    term_stream: &mut Option<EventStream>,
-    paste_jobs: &mut PasteJobs,
-    active_sid: &Arc<RwLock<String>>,
-    loop_tx: &mpsc::UnboundedSender<LoopClientMsg>,
-    task_state: &mut RunController,
-    action: AppAction,
-) {
-    match action {
-        AppAction::None => {}
-        AppAction::Quit => {
-            app.should_quit = true;
-        }
-        AppAction::PasteClipboard => {
-            if !app.features.clipboard {
-                app.set_flash("剪贴板扩展已禁用（disabledPlugins 包含 tui-clipboard）");
-                return;
+impl ActionCtx<'_> {
+    pub(super) async fn handle(&mut self, action: AppAction) {
+        match action {
+            AppAction::None => {}
+            AppAction::Quit => {
+                self.app.should_quit = true;
             }
-            if clipboard::native_unreachable() {
-                *term_stream = None;
-            }
-            let workspace = app.workspace.clone();
-            let generation = app.session_generation;
-            let available =
-                mizar_llm::MAX_IMAGES_PER_MESSAGE.saturating_sub(app.input.image_count());
-            paste_jobs.spawn(async move {
-                let content = clipboard::read_clipboard_with_osc5522_hook(|| async {
-                    tokio::task::spawn_blocking(clipboard::read_osc5522_from_tty)
-                        .await
-                        .map_err(|e| clipboard::ClipboardError::CommandFailed(e.to_string()))?
-                })
-                .await;
-                (
-                    generation,
-                    prepare_paste(workspace, available, content).await,
-                )
-            });
-        }
-        AppAction::CancelRun => {
-            app.overlay.resolve_all_approvals(ApprovalDecision::Deny);
-            task_state.cancel_active(None);
-        }
-        AppAction::CompactSession(focus) => {
-            if app.is_running_activity() {
-                app.push_notice(
-                    NoticeLevel::Warn,
-                    "当前已有运行中的任务，请等待完成后再压缩",
-                );
-                return;
-            }
-            let Ok(compaction) = ctx.compaction() else {
-                app.push_notice(NoticeLevel::Warn, "compaction 服务未启用");
-                return;
-            };
-            if !compaction.config().enabled {
-                app.push_notice(NoticeLevel::Info, "上下文压缩已在配置中禁用");
-                return;
-            }
-            let (run_id, cancel) =
-                task_state.start(active_session.id.clone(), ActiveTaskKind::ManualCompaction);
-            app.set_compacting_state("手动压缩中…");
-
-            let session = Arc::clone(active_session);
-            let task_session_id = session.id.clone();
-            let opts = ManualCompactOptions {
-                provider: app.provider.clone(),
-                model: app.model.clone(),
-                focus,
-            };
-            let tx = loop_tx.clone();
-            tokio::spawn(async move {
-                match compaction
-                    .compact_now(Arc::clone(&session), opts, cancel)
-                    .await
-                {
-                    Ok(_) | Err(CompactionError::Llm(_)) => {
-                        // Pipeline 内部已广播 `EVENT_COMPACTION_END`，避免重复投递
-                    }
-                    Err(
-                        err @ (CompactionError::AlreadyRunning(_) | CompactionError::Cordis(_)),
-                    ) => {
-                        let _ = tx.send(LoopClientMsg::Task {
-                            run_id,
-                            session_id: task_session_id,
-                            event: UiEvent::CompactionFinished {
-                                outcome: "failed".to_string(),
-                                tokens_before: None,
-                                tokens_after: None,
-                                first_kept_seq: None,
-                                summary_preview: None,
-                                message: Some(err.to_string()),
-                                is_manual: true,
-                            },
-                        });
-                    }
+            AppAction::PasteClipboard => {
+                if !self.app.features.clipboard {
+                    self.app.set_flash(CLIPBOARD_DISABLED_FLASH);
+                    return;
                 }
-                let _ = session.flush_async().await;
-            });
-        }
-        AppAction::NewSession => {
-            app.overlay.resolve_all_approvals(ApprovalDecision::Deny);
-            task_state.abort_for_session_switch();
-            if app.is_running_activity() {
-                app.set_idle_state();
+                if clipboard::native_unreachable() {
+                    *self.term_stream = None;
+                }
+                let workspace = self.app.workspace.clone();
+                let generation = self.app.session_generation;
+                let available =
+                    mizar_llm::MAX_IMAGES_PER_MESSAGE.saturating_sub(self.app.input.image_count());
+                self.paste_jobs.spawn(async move {
+                    let content = clipboard::read_clipboard_with_osc5522_hook(|| async {
+                        tokio::task::spawn_blocking(clipboard::read_osc5522_from_tty)
+                            .await
+                            .map_err(|e| clipboard::ClipboardError::CommandFailed(e.to_string()))?
+                    })
+                    .await;
+                    (
+                        generation,
+                        prepare_paste(workspace, available, content).await,
+                    )
+                });
             }
-            if let Err(err) = active_session.flush_async().await {
-                app.push_notice(
-                    NoticeLevel::Error,
-                    format!("切换会话前持久化落盘失败：{err}"),
+            AppAction::CancelRun => {
+                self.app
+                    .overlay
+                    .resolve_all_approvals(ApprovalDecision::Deny);
+                self.task_state.cancel_active(None);
+            }
+            AppAction::CompactSession(focus) => {
+                if self.app.is_running_activity() {
+                    self.app.push_notice(
+                        NoticeLevel::Warn,
+                        "当前已有运行中的任务，请等待完成后再压缩",
+                    );
+                    return;
+                }
+                let Ok(compaction) = self.ctx.compaction() else {
+                    self.app
+                        .push_notice(NoticeLevel::Warn, "compaction 服务未启用");
+                    return;
+                };
+                if !compaction.config().enabled {
+                    self.app
+                        .push_notice(NoticeLevel::Info, "上下文压缩已在配置中禁用");
+                    return;
+                }
+                let (run_id, cancel) = self.task_state.start(
+                    self.active_session.id.clone(),
+                    ActiveTaskKind::ManualCompaction,
                 );
+                self.app.set_compacting_state("手动压缩中…");
+
+                let session = Arc::clone(self.active_session);
+                let task_session_id = session.id.clone();
+                let opts = ManualCompactOptions {
+                    provider: self.app.provider.clone(),
+                    model: self.app.model.clone(),
+                    focus,
+                };
+                let tx = self.loop_tx.clone();
+                tokio::spawn(async move {
+                    match compaction
+                        .compact_now(Arc::clone(&session), opts, cancel)
+                        .await
+                    {
+                        Ok(_) | Err(CompactionError::Llm(_)) => {
+                            // Pipeline 内部已广播 `EVENT_COMPACTION_END`，避免重复投递
+                        }
+                        Err(
+                            err @ (CompactionError::AlreadyRunning(_) | CompactionError::Cordis(_)),
+                        ) => {
+                            let _ = tx.send(LoopClientMsg::Task {
+                                run_id,
+                                session_id: task_session_id,
+                                event: UiEvent::CompactionFinished {
+                                    outcome: "failed".to_string(),
+                                    tokens_before: None,
+                                    tokens_after: None,
+                                    first_kept_seq: None,
+                                    summary_preview: None,
+                                    message: Some(err.to_string()),
+                                    is_manual: true,
+                                },
+                            });
+                        }
+                    }
+                    let _ = session.flush_async().await;
+                });
             }
-            if let Ok(sessions) = ctx.sessions() {
-                let next = sessions.create(None);
-                let title = next.header().title;
-                *active_sid.write().unwrap() = next.id.clone();
-                app.reset_for_new_session(next.id.clone(), title);
-                *active_session = next;
-                populate_side_panel_data(ctx, app).await;
+            AppAction::NewSession => {
+                self.prepare_session_switch("切换会话前").await;
+                if let Ok(sessions) = self.ctx.sessions() {
+                    let next = sessions.create(None);
+                    let title = next.header().title;
+                    *self.active_sid.write().unwrap() = next.id.clone();
+                    self.app.reset_for_new_session(next.id.clone(), title);
+                    *self.active_session = next;
+                    populate_side_panel_data(self.ctx, self.app).await;
+                }
             }
-        }
-        AppAction::OpenSessionPicker => {
-            if let Ok(sessions) = ctx.sessions() {
+            AppAction::OpenSessionPicker => {
+                let Ok(sessions) = self.ctx.sessions() else {
+                    self.app
+                        .push_notice(NoticeLevel::Warn, "sessions 服务未就绪");
+                    return;
+                };
                 let items = collect_session_picker_items(&sessions);
                 if items.is_empty() {
-                    app.push_notice(NoticeLevel::Info, "暂无可恢复的历史会话");
+                    self.app
+                        .push_notice(NoticeLevel::Info, "暂无可恢复的历史会话");
                 } else {
-                    app.overlay.open_session_picker(items);
+                    self.app.overlay.open_session_picker(items);
                 }
-            } else {
-                app.push_notice(NoticeLevel::Warn, "sessions 服务未就绪");
             }
-        }
-        AppAction::ResumeSession(target_id) => {
-            app.overlay.resolve_all_approvals(ApprovalDecision::Deny);
-            task_state.abort_for_session_switch();
-            if app.is_running_activity() {
-                app.set_idle_state();
+            AppAction::ResumeSession(target_id) => {
+                self.prepare_session_switch("切换会话前").await;
+                let _ = resume_session_into_app(
+                    self.ctx,
+                    self.config,
+                    self.app,
+                    self.active_session,
+                    self.active_sid,
+                    &target_id,
+                )
+                .await;
             }
-            if let Err(err) = active_session.flush_async().await {
-                app.push_notice(
-                    NoticeLevel::Error,
-                    format!("切换会话前持久化落盘失败：{err}"),
-                );
-            }
-            let _ =
-                resume_session_into_app(ctx, config, app, active_session, active_sid, &target_id)
-                    .await;
-        }
-        AppAction::RenameSession(title_arg) => {
-            if let Some(new_title) = title_arg {
-                if active_session.set_title(new_title.clone()) {
-                    app.session_title = active_session.header().title;
-                    app.welcome_revision = app.welcome_revision.wrapping_add(1);
-                    app.set_flash(format!("✓ 会话标题已重命名为：{new_title}"));
-                    app.push_notice(NoticeLevel::Info, format!("会话标题已更新为：{new_title}"));
+            AppAction::RenameSession(Some(new_title)) => {
+                if self.active_session.set_title(new_title.clone()) {
+                    self.app.session_title = self.active_session.header().title;
+                    self.app.welcome_revision = self.app.welcome_revision.wrapping_add(1);
+                    self.app
+                        .set_flash(format!("✓ 会话标题已重命名为：{new_title}"));
+                    self.app
+                        .push_notice(NoticeLevel::Info, format!("会话标题已更新为：{new_title}"));
                 } else {
-                    app.push_notice(NoticeLevel::Warn, "标题未变化或为空，未做修改");
+                    self.app
+                        .push_notice(NoticeLevel::Warn, "标题未变化或为空，未做修改");
                 }
-            } else {
-                let Ok(st) = ctx.session_title() else {
-                    app.push_notice(
+            }
+            AppAction::RenameSession(None) => {
+                let Ok(st) = self.ctx.session_title() else {
+                    self.app.push_notice(
                         NoticeLevel::Warn,
                         "session-title 服务未启用（可在 /settings 中开启）",
                     );
                     return;
                 };
-                let session = Arc::clone(active_session);
-                let provider = app.provider.clone();
-                let model = app.model.clone();
-                let tx = loop_tx.clone();
-                app.set_flash("正在重新生成会话标题…");
+                let session = Arc::clone(self.active_session);
+                let provider = self.app.provider.clone();
+                let model = self.app.model.clone();
+                let tx = self.loop_tx.clone();
+                self.app.set_flash("正在重新生成会话标题…");
                 tokio::spawn(async move {
                     match st.regenerate_now(session, provider, model).await {
                         Ok(new_title) => {
@@ -722,162 +786,73 @@ pub(super) async fn handle_action(
                     }
                 });
             }
-        }
-        AppAction::SubmitPrompt(prompt) => {
-            let file_mentions_enabled =
-                HostExtensionFlags::from_disabled_plugins(&config.disabled_plugins).file_mentions;
-            if file_mentions_enabled
-                && prompt.contains('@')
-                && !app.active_model_supports_images()
-                && mentions::mentions_resolve_any_image(
-                    &config.workspace,
-                    config.restrict_to_workspace,
-                    &prompt,
-                )
-                .await
+            AppAction::SubmitPrompt(prompt) | AppAction::SteerPrompt(prompt)
+                if self.reject_unhandled_image_mentions(&prompt).await => {}
+            AppAction::SubmitPrompt(prompt) => self.dispatch_prompt(prompt, Vec::new(), false),
+            AppAction::SteerPrompt(prompt) => self.dispatch_prompt(prompt, Vec::new(), true),
+            AppAction::SubmitPromptWithImages { .. } | AppAction::SteerPromptWithImages { .. }
+                if !self.app.active_model_supports_images() =>
             {
-                app.input.set_text_end(&prompt);
-                app.reject_unsupported_images_notice();
-                return;
+                self.app.reject_unsupported_images_notice();
             }
-            spawn_agent_run(
-                ctx,
-                config,
-                app,
-                active_session,
-                loop_tx,
-                task_state,
-                prompt,
-                Vec::new(),
-            );
-        }
-        AppAction::SubmitPromptWithImages { text, images } => {
-            if !app.active_model_supports_images() {
-                app.reject_unsupported_images_notice();
-                return;
+            AppAction::SubmitPromptWithImages { text, images } => {
+                self.dispatch_prompt(text, images, false);
             }
-            spawn_agent_run(
-                ctx,
-                config,
-                app,
-                active_session,
-                loop_tx,
-                task_state,
-                text,
-                images,
-            );
-        }
-        AppAction::SteerPrompt(prompt) => {
-            let file_mentions_enabled =
-                HostExtensionFlags::from_disabled_plugins(&config.disabled_plugins).file_mentions;
-            if file_mentions_enabled
-                && prompt.contains('@')
-                && !app.active_model_supports_images()
-                && mentions::mentions_resolve_any_image(
-                    &config.workspace,
-                    config.restrict_to_workspace,
-                    &prompt,
-                )
-                .await
-            {
-                app.input.set_text_end(&prompt);
-                app.reject_unsupported_images_notice();
-                return;
+            AppAction::SteerPromptWithImages { text, images } => {
+                self.dispatch_prompt(text, images, true);
             }
-            if task_state.cancel_token().is_some() {
-                app.overlay.resolve_all_approvals(ApprovalDecision::Deny);
-                task_state.cancel_active(Some(PendingPrompt::text(prompt)));
-            } else {
-                app.push_user_message(&prompt);
-                spawn_agent_run(
-                    ctx,
-                    config,
-                    app,
-                    active_session,
-                    loop_tx,
-                    task_state,
-                    prompt,
-                    Vec::new(),
-                );
-            }
-        }
-        AppAction::SteerPromptWithImages { text, images } => {
-            if !app.active_model_supports_images() {
-                app.reject_unsupported_images_notice();
-                return;
-            }
-            if task_state.cancel_token().is_some() {
-                app.overlay.resolve_all_approvals(ApprovalDecision::Deny);
-                task_state.cancel_active(Some(PendingPrompt::with_images(text, images)));
-            } else {
-                app.push_user_message(&text);
-                spawn_agent_run(
-                    ctx,
-                    config,
-                    app,
-                    active_session,
-                    loop_tx,
-                    task_state,
-                    text,
-                    images,
-                );
-            }
-        }
-        AppAction::RunLocalBash {
-            command,
-            exclude_from_context,
-        } => {
-            if !app.features.local_bash {
-                app.set_flash("本地 Bash 扩展已禁用（disabledPlugins 包含 local-bash）");
-                return;
-            }
-            spawn_local_bash_run(
-                app,
-                active_session,
-                loop_tx,
-                task_state,
+            AppAction::RunLocalBash {
                 command,
                 exclude_from_context,
-            );
-        }
-        AppAction::ShowStats => {
-            if let Some(traj) = ctx.get::<TrajectoryRuntime>("trajectory") {
-                if let Some(summary) = traj.summary(&app.session_id) {
-                    let s = &summary.stats;
-                    let interrupted = if s.interrupted_steps > 0 {
-                        format!(" | interrupted={}", s.interrupted_steps)
-                    } else {
-                        String::new()
-                    };
-                    app.push_notice(
-                        NoticeLevel::Info,
-                        format!(
-                            "会话统计：turns={} | steps={} | tools={} (err={}){} | tokens ↑{} ↓{} | avg TTFT={}ms | findings={}",
-                            s.turns,
-                            s.steps,
-                            s.tool_calls,
-                            s.tool_errors,
-                            interrupted,
-                            s.input_tokens,
-                            s.output_tokens,
-                            s.ttft_ms.checked_div(s.ttft_steps).unwrap_or(0),
-                            summary.findings_count
-                        ),
-                    );
+            } => self.spawn_local_bash_run(command, exclude_from_context),
+            AppAction::ShowStats => {
+                let Some(traj) = self.ctx.get::<TrajectoryRuntime>("trajectory") else {
+                    self.app
+                        .push_notice(NoticeLevel::Warn, "trajectory 服务未启用");
+                    return;
+                };
+                let Some(summary) = traj.summary(&self.app.session_id) else {
+                    self.app
+                        .push_notice(NoticeLevel::Info, "当前会话暂无轨迹统计");
+                    return;
+                };
+                let s = &summary.stats;
+                let interrupted = if s.interrupted_steps > 0 {
+                    format!(" | interrupted={}", s.interrupted_steps)
                 } else {
-                    app.push_notice(NoticeLevel::Info, "当前会话暂无轨迹统计");
-                }
-            } else {
-                app.push_notice(NoticeLevel::Warn, "trajectory 服务未启用");
+                    String::new()
+                };
+                self.app.push_notice(
+                    NoticeLevel::Info,
+                    format!(
+                        "会话统计：turns={} | steps={} | tools={} (err={}){} | tokens ↑{} ↓{} | avg TTFT={}ms | findings={}",
+                        s.turns,
+                        s.steps,
+                        s.tool_calls,
+                        s.tool_errors,
+                        interrupted,
+                        s.input_tokens,
+                        s.output_tokens,
+                        s.ttft_ms.checked_div(s.ttft_steps).unwrap_or(0),
+                        summary.findings_count
+                    ),
+                );
             }
-        }
-        AppAction::ShowSessionInfo => {
-            let report = super::build_session_info_report(ctx, config, active_session, app);
-            app.push_notice(NoticeLevel::Info, report);
-        }
-        AppAction::ShowTools => {
-            if let Some(rt) = ctx.get::<ToolRuntime>("tools") {
-                let declared_infos = rt.declared_infos(Some(&app.session_id));
+            AppAction::ShowSessionInfo => {
+                let report = super::build_session_info_report(
+                    self.ctx,
+                    self.config,
+                    self.active_session,
+                    self.app,
+                );
+                self.app.push_notice(NoticeLevel::Info, report);
+            }
+            AppAction::ShowTools => {
+                let Some(rt) = self.ctx.get::<ToolRuntime>("tools") else {
+                    self.app.push_notice(NoticeLevel::Warn, "tools 服务未就绪");
+                    return;
+                };
+                let declared_infos = rt.declared_infos(Some(&self.app.session_id));
                 let declared: HashSet<&str> =
                     declared_infos.iter().map(|t| t.name.as_str()).collect();
                 let (catalog, ids) = rt.matching_catalog(|_| true);
@@ -903,100 +878,94 @@ pub(super) async fn handle_action(
                     };
                     lines.push(format!("  {active_mark} {} [{exp}]", info.name));
                 }
-                app.push_notice(NoticeLevel::Info, lines.join("\n"));
-            } else {
-                app.push_notice(NoticeLevel::Warn, "tools 服务未就绪");
+                self.app.push_notice(NoticeLevel::Info, lines.join("\n"));
             }
-        }
-        AppAction::ShowMcp => {
-            if let Some(mgr) = ctx.get::<McpManager>("mcp") {
+            AppAction::ShowMcp => {
+                let Some(mgr) = self.ctx.get::<McpManager>("mcp") else {
+                    self.app.push_notice(NoticeLevel::Warn, "MCP 服务未启用");
+                    return;
+                };
                 let statuses = mgr.statuses();
                 if statuses.is_empty() {
-                    app.push_notice(
+                    self.app.push_notice(
                         NoticeLevel::Info,
                         "未配置任何 MCP Server（可在 ~/.mizar/mcp.json 或 <workspace>/.mizar/mcp.json 配置）",
                     );
-                } else {
-                    let mut lines = vec![format!("MCP Server 状态（共 {} 个）：", statuses.len())];
-                    for s in statuses {
-                        let st_str = match s.state {
-                            McpConnectionState::Connecting => "连接中…".to_string(),
-                            McpConnectionState::Connected {
-                                tools_count,
-                                has_resources,
-                            } => format!(
-                                "已连接（{tools_count} 工具{}）",
-                                if has_resources { " + 资源" } else { "" }
-                            ),
-                            McpConnectionState::Disabled => "已禁用".to_string(),
-                            McpConnectionState::Failed(err) => format!("失败：{err}"),
-                        };
-                        lines.push(format!("  - {} [{:?}]: {st_str}", s.name, s.exposure));
-                    }
-                    app.push_notice(NoticeLevel::Info, lines.join("\n"));
+                    return;
                 }
-            } else {
-                app.push_notice(NoticeLevel::Warn, "MCP 服务未启用");
+                let mut lines = vec![format!("MCP Server 状态（共 {} 个）：", statuses.len())];
+                for s in statuses {
+                    let st_str = match s.state {
+                        McpConnectionState::Connecting => "连接中…".to_string(),
+                        McpConnectionState::Connected {
+                            tools_count,
+                            has_resources,
+                        } => format!(
+                            "已连接（{tools_count} 工具{}）",
+                            if has_resources { " + 资源" } else { "" }
+                        ),
+                        McpConnectionState::Disabled => "已禁用".to_string(),
+                        McpConnectionState::Failed(err) => format!("失败：{err}"),
+                    };
+                    lines.push(format!("  - {} [{:?}]: {st_str}", s.name, s.exposure));
+                }
+                self.app.push_notice(NoticeLevel::Info, lines.join("\n"));
             }
-        }
-        AppAction::ShowSkills => {
-            if let Some(reg) = ctx.get::<SkillRegistry>("skills") {
-                let list = reg
-                    .list(SkillLookupOptions {
-                        cwd: Some(app.workspace.clone()),
-                        cancel: CancellationToken::new(),
-                    })
-                    .await;
-                app.user_skill_names = list
+            AppAction::ShowSkills => {
+                let Some(list) = self.list_workspace_skills().await else {
+                    return;
+                };
+                self.app.user_skill_names = list
                     .iter()
                     .filter(|s| s.is_user_invocable())
                     .map(|s| s.name.clone())
                     .collect();
                 if list.is_empty() {
-                    app.push_notice(
+                    self.app.push_notice(
                         NoticeLevel::Info,
                         "未发现任何技能（可在 ~/.agents/skills 或 <project>/.agents/skills 添加 <name>/SKILL.md）",
                     );
-                } else {
-                    let mut lines = vec![format!("已发现技能（共 {} 个）：", list.len())];
-                    for s in list {
-                        let scope_tag = match (s.is_model_invocable(), s.is_user_invocable()) {
-                            (true, true) => "model+user",
-                            (true, false) => "model-only",
-                            (false, true) => "user-only",
-                            (false, false) => "hidden",
-                        };
-                        let loc = s
-                            .path
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| s.provider.clone());
-                        lines.push(format!(
-                            "  - /{} [{} | {}]: {} ({})",
-                            s.name,
-                            s.source.as_str(),
-                            scope_tag,
-                            s.description,
-                            loc
-                        ));
-                    }
-                    lines.push("提示：直接输入 /<技能名> 可显式加载技能全文".to_string());
-                    app.push_notice(NoticeLevel::Info, lines.join("\n"));
+                    return;
                 }
-            } else {
-                app.push_notice(NoticeLevel::Warn, "skills 服务未启用");
+                let mut lines = vec![format!("已发现技能（共 {} 个）：", list.len())];
+                for s in list {
+                    let scope_tag = match (s.is_model_invocable(), s.is_user_invocable()) {
+                        (true, true) => "model+user",
+                        (true, false) => "model-only",
+                        (false, true) => "user-only",
+                        (false, false) => "hidden",
+                    };
+                    let loc = s
+                        .path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| s.provider.clone());
+                    lines.push(format!(
+                        "  - /{} [{} | {}]: {} ({})",
+                        s.name,
+                        s.source.as_str(),
+                        scope_tag,
+                        s.description,
+                        loc
+                    ));
+                }
+                lines.push("提示：直接输入 /<技能名> 可显式加载技能全文".to_string());
+                self.app.push_notice(NoticeLevel::Info, lines.join("\n"));
             }
-        }
-        AppAction::ShowInstructions => {
-            if let Some(inst) = ctx.get::<AgentInstructions>("agentInstructions") {
+            AppAction::ShowInstructions => {
+                let Some(inst) = self.ctx.get::<AgentInstructions>("agentInstructions") else {
+                    self.app
+                        .push_notice(NoticeLevel::Warn, "agentInstructions 服务未启用");
+                    return;
+                };
                 let report = inst.report();
                 if !report.enabled {
-                    app.push_notice(
+                    self.app.push_notice(
                         NoticeLevel::Info,
                         "工作区指令加载已禁用（--no-instructions 或 settings.json）",
                     );
                 } else if report.scopes.is_empty() {
-                    app.push_notice(
+                    self.app.push_notice(
                         NoticeLevel::Info,
                         "未发现 AGENTS.md / CLAUDE.md 指令文件（可在 ~/.mizar/、~/.agents/ 或工作区/Git 祖先目录添加）",
                     );
@@ -1022,134 +991,142 @@ pub(super) async fn handle_action(
                     for w in report.warnings {
                         lines.push(format!("  ! {w}"));
                     }
-                    app.push_notice(NoticeLevel::Info, lines.join("\n"));
+                    self.app.push_notice(NoticeLevel::Info, lines.join("\n"));
                 }
-            } else {
-                app.push_notice(NoticeLevel::Warn, "agentInstructions 服务未启用");
             }
-        }
-        AppAction::ExportTrajectory(custom_path) => {
-            if let Some(traj) = ctx.get::<TrajectoryRuntime>("trajectory") {
-                if let Some(jsonl) = traj.export_jsonl(&app.session_id) {
-                    let target = custom_path.unwrap_or_else(|| {
-                        app.workspace
-                            .join(format!("{}.trajectory.jsonl", app.session_id))
-                    });
-                    match tokio::fs::write(&target, jsonl).await {
-                        Ok(()) => app.push_notice(
-                            NoticeLevel::Info,
-                            format!("轨迹已导出至：{}", target.display()),
-                        ),
-                        Err(err) => app.push_notice(NoticeLevel::Error, format!("导出失败：{err}")),
-                    }
-                } else {
-                    app.push_notice(NoticeLevel::Info, "当前会话暂无轨迹事件可导出");
-                }
-            } else {
-                app.push_notice(NoticeLevel::Warn, "trajectory 服务未启用");
-            }
-        }
-        AppAction::ShowOrSwitchModel(target) => {
-            if let Ok(llm) = ctx.llm() {
-                app.providers = llm.provider_infos();
-                app.welcome_revision = app.welcome_revision.wrapping_add(1);
-            }
-            match target {
-                None if app.providers.iter().any(|p| !p.models.is_empty()) => {
-                    let _ = app.open_model_selector();
-                }
-                None => {
-                    let mut lines = vec![format!("当前模型：{}", app.active_model_label())];
-                    if !app.providers.is_empty() {
-                        lines.push("已注册提供方：".to_string());
-                        for p in &app.providers {
-                            let models = if p.models.is_empty() {
-                                "（动态/默认模型）".to_string()
-                            } else {
-                                p.models
-                                    .iter()
-                                    .map(|m| m.id.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            };
-                            lines.push(format!("  - {} [{}]: {}", p.id, p.protocol, models));
-                        }
-                    }
-                    lines.push("用法：/model <模型ID> 或 /model <provider>/<模型ID>".to_string());
-                    app.push_notice(NoticeLevel::Info, lines.join("\n"));
-                }
-                Some(spec) => {
-                    let (next_provider, next_model) =
-                        resolve_model_switch(&app.providers, app.provider.as_deref(), &spec);
-                    if let Some(p) = next_provider {
-                        app.provider = Some(p);
-                    }
-                    app.model = Some(next_model);
-                    app.welcome_revision = app.welcome_revision.wrapping_add(1);
-                    app.push_notice(
+            AppAction::ExportTrajectory(custom_path) => {
+                let Some(traj) = self.ctx.get::<TrajectoryRuntime>("trajectory") else {
+                    self.app
+                        .push_notice(NoticeLevel::Warn, "trajectory 服务未启用");
+                    return;
+                };
+                let Some(jsonl) = traj.export_jsonl(&self.app.session_id) else {
+                    self.app
+                        .push_notice(NoticeLevel::Info, "当前会话暂无轨迹事件可导出");
+                    return;
+                };
+                let target = custom_path.unwrap_or_else(|| {
+                    self.app
+                        .workspace
+                        .join(format!("{}.trajectory.jsonl", self.app.session_id))
+                });
+                match tokio::fs::write(&target, jsonl).await {
+                    Ok(()) => self.app.push_notice(
                         NoticeLevel::Info,
-                        format!("已切换后续请求模型为：{}", app.active_model_label()),
+                        format!("轨迹已导出至：{}", target.display()),
+                    ),
+                    Err(err) => self
+                        .app
+                        .push_notice(NoticeLevel::Error, format!("导出失败：{err}")),
+                }
+            }
+            AppAction::ShowOrSwitchModel(target) => {
+                if let Ok(llm) = self.ctx.llm() {
+                    self.app.providers = llm.provider_infos();
+                    self.app.welcome_revision = self.app.welcome_revision.wrapping_add(1);
+                }
+                match target {
+                    None if self.app.providers.iter().any(|p| !p.models.is_empty()) => {
+                        let _ = self.app.open_model_selector();
+                    }
+                    None => {
+                        let mut lines =
+                            vec![format!("当前模型：{}", self.app.active_model_label())];
+                        if !self.app.providers.is_empty() {
+                            lines.push("已注册提供方：".to_string());
+                            for p in &self.app.providers {
+                                let models = if p.models.is_empty() {
+                                    "（动态/默认模型）".to_string()
+                                } else {
+                                    p.models
+                                        .iter()
+                                        .map(|m| m.id.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                };
+                                lines.push(format!("  - {} [{}]: {}", p.id, p.protocol, models));
+                            }
+                        }
+                        lines.push(
+                            "用法：/model <模型ID> 或 /model <provider>/<模型ID>".to_string(),
+                        );
+                        self.app.push_notice(NoticeLevel::Info, lines.join("\n"));
+                    }
+                    Some(spec) => {
+                        let (next_provider, next_model) = resolve_model_switch(
+                            &self.app.providers,
+                            self.app.provider.as_deref(),
+                            &spec,
+                        );
+                        if let Some(p) = next_provider {
+                            self.app.provider = Some(p);
+                        }
+                        self.app.model = Some(next_model);
+                        self.app.welcome_revision = self.app.welcome_revision.wrapping_add(1);
+                        self.app.push_notice(
+                            NoticeLevel::Info,
+                            format!("已切换后续请求模型为：{}", self.app.active_model_label()),
+                        );
+                    }
+                }
+            }
+            AppAction::RefreshSidePanelData => {
+                populate_side_panel_data(self.ctx, self.app).await;
+            }
+            AppAction::RefreshSidePanelTools => {
+                if self.app.features.side_panel && self.app.side_panel.open {
+                    populate_tools_and_mcps(self.ctx, self.app);
+                }
+            }
+            AppAction::OpenTrajectoryScene(mode) => {
+                if !self.app.features.trajectory_view {
+                    return;
+                }
+                let report = self
+                    .ctx
+                    .get::<TrajectoryRuntime>("trajectory")
+                    .and_then(|traj| traj.inspect(&self.app.session_id, mode));
+                self.app.open_trajectory_with_report(report);
+            }
+            AppAction::OpenSessionTree => {
+                self.app
+                    .open_session_tree_with(project_session_tree(self.active_session));
+            }
+            AppAction::OpenSettings(initial_query) => {
+                self.app.pending_settings_model_pick = None;
+                let items = super::build_settings_entries(self.ctx, self.app);
+                let save_hint = resolve_global_settings_path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "~/.mizar/settings.json".to_string());
+                self.app
+                    .overlay
+                    .open_settings(items, initial_query, save_hint);
+            }
+            AppAction::ApplySetting { key, value } => {
+                if let Some(plugin_id) = key.strip_prefix("plugin.") {
+                    let settings_path = resolve_global_settings_path();
+                    apply_module_toggle_setting(
+                        self.ctx,
+                        self.app,
+                        settings_path.as_deref(),
+                        plugin_id,
+                        value == "true",
+                    )
+                    .await;
+                    return;
+                }
+                self.apply_host_setting_change(&key, &value).await;
+                if let Err(err) = persist_setting_change(&key, &value) {
+                    self.app.push_notice(
+                        NoticeLevel::Warn,
+                        format!("配置 `{key}` 已实时生效，但写入 settings.json 失败：{err}"),
                     );
                 }
             }
-        }
-        AppAction::RefreshSidePanelData => {
-            populate_side_panel_data(ctx, app).await;
-        }
-        AppAction::RefreshSidePanelTools => {
-            if app.features.side_panel && app.side_panel.open {
-                populate_tools_and_mcps(ctx, app);
-            }
-        }
-        AppAction::OpenTrajectoryScene(mode) => {
-            if !app.features.trajectory_view {
-                return;
-            }
-            let report = ctx
-                .get::<TrajectoryRuntime>("trajectory")
-                .and_then(|traj| traj.inspect(&app.session_id, mode));
-            app.open_trajectory_with_report(report);
-        }
-        AppAction::OpenSessionTree => {
-            app.open_session_tree_with(project_session_tree(active_session));
-        }
-        AppAction::OpenSettings(initial_query) => {
-            app.pending_settings_model_pick = None;
-            let items = super::build_settings_entries(ctx, app);
-            let save_hint = resolve_global_settings_path()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "~/.mizar/settings.json".to_string());
-            app.overlay.open_settings(items, initial_query, save_hint);
-        }
-        AppAction::ApplySetting { key, value } => {
-            if let Some(plugin_id) = key.strip_prefix("plugin.") {
-                let settings_path = resolve_global_settings_path();
-                apply_module_toggle_setting(
-                    ctx,
-                    app,
-                    settings_path.as_deref(),
-                    plugin_id,
-                    value == "true",
-                )
-                .await;
-                return;
-            }
-            apply_host_setting_change(ctx, app, terminal, term_stream, &key, &value).await;
-            if let Err(err) = persist_setting_change(&key, &value) {
-                app.push_notice(
-                    NoticeLevel::Warn,
-                    format!("配置 `{key}` 已实时生效，但写入 settings.json 失败：{err}"),
-                );
-            }
-        }
-        AppAction::OpenSkillPicker => {
-            if let Some(reg) = ctx.get::<SkillRegistry>("skills") {
-                let list = reg
-                    .list(SkillLookupOptions {
-                        cwd: Some(app.workspace.clone()),
-                        cancel: CancellationToken::new(),
-                    })
-                    .await;
+            AppAction::OpenSkillPicker => {
+                let Some(list) = self.list_workspace_skills().await else {
+                    return;
+                };
                 let mut items: Vec<SkillPickerItem> = list
                     .into_iter()
                     .filter(|s| s.is_user_invocable())
@@ -1161,133 +1138,125 @@ pub(super) async fn handle_action(
                     .collect();
                 items.sort_by(|a, b| a.name.cmp(&b.name));
                 if items.is_empty() {
-                    app.push_notice(
+                    self.app.push_notice(
                         NoticeLevel::Info,
                         "未发现可交互调用的技能（可在 ~/.agents/skills 或 <project>/.agents/skills 添加 <name>/SKILL.md）",
                     );
                 } else {
-                    app.overlay.open_skill_picker(items);
+                    self.app.overlay.open_skill_picker(items);
                 }
-            } else {
-                app.push_notice(NoticeLevel::Warn, "skills 服务未启用");
             }
-        }
-        AppAction::ForkSessionAtSeq(target_seq) => {
-            app.overlay.resolve_all_approvals(ApprovalDecision::Deny);
-            task_state.abort_for_session_switch();
-            if app.is_running_activity() {
-                app.set_idle_state();
+            AppAction::ForkSessionAtSeq(target_seq) => {
+                self.prepare_session_switch("分叉前").await;
+                if let Ok(sessions) = self.ctx.sessions() {
+                    match sessions.fork(
+                        &self.app.session_id,
+                        target_seq,
+                        SessionCreateOptions::default(),
+                    ) {
+                        Ok(next) => {
+                            *self.active_sid.write().unwrap() = next.id.clone();
+                            self.app
+                                .restore_session_view(project_fork_view(&next, target_seq));
+                            *self.active_session = next;
+                            populate_side_panel_data(self.ctx, self.app).await;
+                        }
+                        Err(err) => {
+                            self.app
+                                .push_notice(NoticeLevel::Error, format!("分叉会话失败：{err}"));
+                        }
+                    }
+                }
             }
-            if let Err(err) = active_session.flush_async().await {
-                app.push_notice(NoticeLevel::Error, format!("分叉前持久化落盘失败：{err}"));
-            }
-            if let Ok(sessions) = ctx.sessions() {
-                match sessions.fork(&app.session_id, target_seq, SessionCreateOptions::default()) {
-                    Ok(next) => {
-                        *active_sid.write().unwrap() = next.id.clone();
-                        app.restore_session_view(project_fork_view(&next, target_seq));
-                        *active_session = next;
-                        populate_side_panel_data(ctx, app).await;
+            AppAction::OpenExternalEditor => {
+                let draft = self.app.input.expand_text();
+                let tmp_path =
+                    std::env::temp_dir().join(format!("mizar-draft-{}.md", std::process::id()));
+                if let Err(err) = std::fs::write(&tmp_path, &draft) {
+                    self.app
+                        .push_notice(NoticeLevel::Error, format!("写入临时草稿文件失败：{err}"));
+                    return;
+                }
+                let editor_cmd = std::env::var("VISUAL")
+                    .or_else(|_| std::env::var("EDITOR"))
+                    .unwrap_or_else(|_| "vi".to_string());
+                let mut parts = editor_cmd.split_whitespace();
+                let bin = parts.next().unwrap_or("vi").to_string();
+                let extra_args: Vec<String> = parts.map(ToString::to_string).collect();
+
+                let had_stream = self.term_stream.take().is_some();
+                let _ = suspend_for_external_editor();
+                let status = std::process::Command::new(&bin)
+                    .args(&extra_args)
+                    .arg(&tmp_path)
+                    .status();
+                let _ = resume_after_external_editor(
+                    self.app.screen_mode,
+                    self.app.mouse_capture_enabled,
+                );
+                if let Ok(rebuilt) = create_terminal(self.app.screen_mode) {
+                    *self.terminal = rebuilt;
+                }
+                if had_stream {
+                    *self.term_stream = Some(EventStream::new());
+                }
+
+                match status {
+                    Ok(s) if s.success() => match std::fs::read_to_string(&tmp_path) {
+                        Ok(edited) => {
+                            let clean = edited.strip_suffix('\n').unwrap_or(&edited);
+                            self.app.input.set_text_end(clean);
+                            self.app.set_flash("✓ 已从外部编辑器同步草稿");
+                        }
+                        Err(err) => {
+                            self.app.push_notice(
+                                NoticeLevel::Error,
+                                format!("读取编辑结果失败：{err}"),
+                            );
+                        }
+                    },
+                    Ok(s) => {
+                        self.app.push_notice(
+                            NoticeLevel::Warn,
+                            format!("外部编辑器 `{bin}` 退出码：{:?}", s.code()),
+                        );
                     }
                     Err(err) => {
-                        app.push_notice(NoticeLevel::Error, format!("分叉会话失败：{err}"));
+                        self.app.push_notice(
+                            NoticeLevel::Error,
+                            format!("启动外部编辑器 `{bin}` 失败：{err}"),
+                        );
                     }
                 }
+                let _ = std::fs::remove_file(&tmp_path);
             }
-        }
-        AppAction::OpenExternalEditor => {
-            let draft = app.input.expand_text();
-            let tmp_path =
-                std::env::temp_dir().join(format!("mizar-draft-{}.md", std::process::id()));
-            if let Err(err) = std::fs::write(&tmp_path, &draft) {
-                app.push_notice(NoticeLevel::Error, format!("写入临时草稿文件失败：{err}"));
-                return;
+            AppAction::OpenUrl(raw_url) => {
+                open_external_link(self.app, &raw_url);
             }
-            let editor_cmd = std::env::var("VISUAL")
-                .or_else(|_| std::env::var("EDITOR"))
-                .unwrap_or_else(|_| "vi".to_string());
-            let mut parts = editor_cmd.split_whitespace();
-            let bin = parts.next().unwrap_or("vi").to_string();
-            let extra_args: Vec<String> = parts.map(ToString::to_string).collect();
-
-            let had_stream = term_stream.take().is_some();
-            let _ = suspend_for_external_editor();
-            let status = std::process::Command::new(&bin)
-                .args(&extra_args)
-                .arg(&tmp_path)
-                .status();
-            let _ = resume_after_external_editor(app.screen_mode, app.mouse_capture_enabled);
-            if let Ok(rebuilt) = create_terminal(app.screen_mode) {
-                *terminal = rebuilt;
-            }
-            if had_stream {
-                *term_stream = Some(EventStream::new());
-            }
-
-            match status {
-                Ok(s) if s.success() => match std::fs::read_to_string(&tmp_path) {
-                    Ok(edited) => {
-                        let clean = edited.strip_suffix('\n').unwrap_or(&edited);
-                        app.input.set_text_end(clean);
-                        app.set_flash("✓ 已从外部编辑器同步草稿");
+            AppAction::SwitchScreenMode(next_mode) => {
+                match self.switch_screen_mode(next_mode, false) {
+                    Ok(true) => {
+                        self.app
+                            .set_flash(format!("✓ 视图已切换为 {} (F3 切换)", next_mode.as_str()));
                     }
+                    Ok(false) => {}
                     Err(err) => {
-                        app.push_notice(NoticeLevel::Error, format!("读取编辑结果失败：{err}"));
+                        self.app
+                            .push_notice(NoticeLevel::Error, format!("切换终端视图失败：{err}"));
                     }
-                },
-                Ok(s) => {
-                    app.push_notice(
-                        NoticeLevel::Warn,
-                        format!("外部编辑器 `{bin}` 退出码：{:?}", s.code()),
-                    );
-                }
-                Err(err) => {
-                    app.push_notice(
-                        NoticeLevel::Error,
-                        format!("启动外部编辑器 `{bin}` 失败：{err}"),
-                    );
                 }
             }
-            let _ = std::fs::remove_file(&tmp_path);
-        }
-        AppAction::OpenUrl(raw_url) => {
-            open_external_link(app, &raw_url);
-        }
-        AppAction::SwitchScreenMode(next_mode) => {
-            if next_mode == app.screen_mode {
-                return;
-            }
-            app.screen_mode = next_mode;
-            app.mouse_capture_enabled = next_mode == ScreenMode::Fullscreen;
-            app.selection.clear();
-            app.item_cache.clear();
-            let _ = apply_terminal_modes(next_mode, app.mouse_capture_enabled);
-            let had_stream = next_mode == ScreenMode::Inline && term_stream.take().is_some();
-            let rebuilt = create_terminal(next_mode);
-            if had_stream {
-                *term_stream = Some(EventStream::new());
-            }
-            match rebuilt {
-                Ok(rebuilt) => {
-                    *terminal = rebuilt;
-                    if next_mode == ScreenMode::Fullscreen {
-                        app.scroll_to_bottom();
-                    }
-                    app.set_flash(format!("✓ 视图已切换为 {} (F3 切换)", next_mode.as_str()));
+            AppAction::SetMouseCapture(enabled) => {
+                self.app.mouse_capture_enabled = enabled;
+                if let Err(err) = set_mouse_capture_enabled(enabled) {
+                    self.app
+                        .push_notice(NoticeLevel::Error, format!("切换鼠标捕捉失败：{err}"));
+                } else if enabled {
+                    self.app.set_flash("🖱 已启用应用鼠标选区与滚动 (F2 切换)");
+                } else {
+                    self.app
+                        .set_flash("🖱 已暂停鼠标追踪，终端原生划词复制可用 (F2 恢复)");
                 }
-                Err(err) => {
-                    app.push_notice(NoticeLevel::Error, format!("切换终端视图失败：{err}"));
-                }
-            }
-        }
-        AppAction::SetMouseCapture(enabled) => {
-            app.mouse_capture_enabled = enabled;
-            if let Err(err) = set_mouse_capture_enabled(enabled) {
-                app.push_notice(NoticeLevel::Error, format!("切换鼠标捕捉失败：{err}"));
-            } else if enabled {
-                app.set_flash("🖱 已启用应用鼠标选区与滚动 (F2 切换)");
-            } else {
-                app.set_flash("🖱 已暂停鼠标追踪，终端原生划词复制可用 (F2 恢复)");
             }
         }
     }
@@ -1341,26 +1310,17 @@ fn open_external_link(app: &mut AppState, raw_url: &str) {
 fn spawn_system_opener(target: &std::ffi::OsStr) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
 
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = Command::new("open");
-        c.arg(target);
-        c
-    };
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
+    let mut cmd = if cfg!(target_os = "macos") {
+        Command::new("open")
+    } else if cfg!(target_os = "windows") {
         let mut c = Command::new("cmd");
-        c.args(["/C", "start", ""]).arg(target);
+        c.args(["/C", "start", ""]);
         c
+    } else {
+        Command::new("xdg-open")
     };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut cmd = {
-        let mut c = Command::new("xdg-open");
-        c.arg(target);
-        c
-    };
-
-    cmd.stdin(Stdio::null())
+    cmd.arg(target)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

@@ -68,18 +68,16 @@ impl RpcError {
         Self::from_diagnostic(code, diag)
     }
 
+    fn data_str(&self, key: &str) -> Option<&str> {
+        self.data.as_ref()?.get(key)?.as_str()
+    }
+
     pub fn trace_id(&self) -> Option<&str> {
-        self.data
-            .as_ref()
-            .and_then(|v| v.get("traceId"))
-            .and_then(Value::as_str)
+        self.data_str("traceId")
     }
 
     pub fn diagnostic_code(&self) -> Option<&str> {
-        self.data
-            .as_ref()
-            .and_then(|v| v.get("code"))
-            .and_then(Value::as_str)
+        self.data_str("code")
     }
 
     pub fn to_json(&self) -> Value {
@@ -319,7 +317,8 @@ impl RpcPeer {
                         )
                         .sanitized(&env_secret_values());
                         eprintln!("[W] bridge.rpc {}", diag.format_for_log());
-                        read_peer.send_error(Value::Null, RpcError::from_diagnostic(-32700, diag));
+                        let err = RpcError::from_diagnostic(-32700, diag);
+                        read_peer.send_reply(Value::Null, Reply::Error(&err));
                         continue;
                     }
                 };
@@ -333,10 +332,11 @@ impl RpcPeer {
                         let result = handler(method, params).await;
                         let stop = shutdown && result.is_ok();
                         if let Some(id) = msg.id {
-                            match result {
-                                Ok(result) => peer.send_result(id, result),
-                                Err(err) => peer.send_error(id, err),
-                            }
+                            let reply = match &result {
+                                Ok(val) => Reply::Result(val),
+                                Err(err) => Reply::Error(err),
+                            };
+                            peer.send_reply(id, reply);
                         }
                         if stop {
                             peer.shutdown.notify_one();
@@ -348,17 +348,16 @@ impl RpcPeer {
                 // Incoming response to a reverse request sent by the bridge.
                 if let Some(id_val) = msg.id {
                     let key = id_key(&id_val);
-                    let tx = read_peer.pending.lock().unwrap().remove(&key);
-                    if let Some(tx) = tx {
-                        if let Some(err) = msg.error {
-                            let _ = tx.send(Err(RpcError {
+                    if let Some(tx) = read_peer.pending.lock().unwrap().remove(&key) {
+                        let reply = match msg.error {
+                            Some(err) => Err(RpcError {
                                 code: err.code,
                                 message: err.message,
                                 data: err.data,
-                            }));
-                        } else {
-                            let _ = tx.send(Ok(msg.result.unwrap_or(Value::Null)));
-                        }
+                            }),
+                            None => Ok(msg.result.unwrap_or(Value::Null)),
+                        };
+                        let _ = tx.send(reply);
                     }
                 }
             }
@@ -508,21 +507,11 @@ impl RpcPeer {
         }
     }
 
-    fn send_result(&self, id: Value, result: Value) {
+    fn send_reply(&self, id: Value, reply: Reply<'_>) {
         if let Ok(bytes) = encode(ResponseFrame {
             jsonrpc: "2.0",
             id: &id,
-            reply: Reply::Result(&result),
-        }) {
-            self.enqueue(bytes, true);
-        }
-    }
-
-    fn send_error(&self, id: Value, err: RpcError) {
-        if let Ok(bytes) = encode(ResponseFrame {
-            jsonrpc: "2.0",
-            id: &id,
-            reply: Reply::Error(&err),
+            reply,
         }) {
             self.enqueue(bytes, true);
         }

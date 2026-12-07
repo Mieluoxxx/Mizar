@@ -8,12 +8,12 @@ pub mod model;
 pub mod persistence;
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use cordis::{BoxFuture, Cleanup, Context, CordisError, Service};
-use mizar_llm::{ContentBlock, Message, ReasoningEffort};
+use mizar_llm::{ContentBlock, Message, ReasoningEffort, now_millis};
 use uuid::Uuid;
 
 pub use model::{
@@ -141,11 +141,15 @@ pub struct Session {
     ctx: Context,
 }
 
-fn now_millis() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
+fn loaded_last_seq_floor(loaded: &LoadedSession) -> u64 {
+    let entries_last = loaded.entries.last().map_or(0, |e| e.seq);
+    if let Some(max_persisted) = loaded.max_persisted_seq {
+        max_persisted.max(entries_last)
+    } else if loaded.skipped_events > 0 {
+        entries_last.saturating_add(loaded.skipped_events as u64)
+    } else {
+        entries_last
+    }
 }
 
 fn infer_turn_counter(entries: &[SessionEntry]) -> u64 {
@@ -222,7 +226,7 @@ pub fn render_compaction_message(summary: &str, digest: &CompactionDigest) -> St
         if !digest.pinned_inputs.is_empty() {
             out.push_str("Pinned active-turn user input:\n");
             for pin in &digest.pinned_inputs {
-                out.push_str(&format!("[input seq #{}]", pin.seq));
+                let _ = write!(out, "[input seq #{}]", pin.seq);
                 if pin.truncated {
                     out.push_str(" (truncated)");
                 }
@@ -275,14 +279,7 @@ pub fn repair_dangling_tool_calls(loaded: &mut LoadedSession) -> Vec<SessionEntr
         return Vec::new();
     }
 
-    let entries_last = loaded.entries.last().map_or(0, |e| e.seq);
-    let base_seq = if let Some(max_persisted) = loaded.max_persisted_seq {
-        max_persisted.max(entries_last) + 1
-    } else if loaded.skipped_events > 0 {
-        entries_last.saturating_add(loaded.skipped_events as u64) + 1
-    } else {
-        entries_last + 1
-    };
+    let base_seq = loaded_last_seq_floor(loaded) + 1;
     let ts = now_millis();
     let mut repaired = Vec::with_capacity(pending.len());
     for (offset, (tool_call_id, name)) in pending.into_iter().enumerate() {
@@ -304,13 +301,7 @@ pub fn repair_dangling_tool_calls(loaded: &mut LoadedSession) -> Vec<SessionEntr
         loaded.entries.push(entry.clone());
         repaired.push(entry);
     }
-    if let Some(last_repaired) = repaired.last() {
-        loaded.max_persisted_seq = Some(
-            loaded
-                .max_persisted_seq
-                .map_or(last_repaired.seq, |prev| prev.max(last_repaired.seq)),
-        );
-    }
+    loaded.max_persisted_seq = loaded.max_persisted_seq.max(repaired.last().map(|e| e.seq));
     repaired
 }
 
@@ -322,14 +313,7 @@ impl Session {
     }
 
     pub fn from_loaded(ctx: Context, loaded: LoadedSession) -> Self {
-        let entries_last = loaded.entries.last().map_or(0, |e| e.seq);
-        let floor = if let Some(max_p) = loaded.max_persisted_seq {
-            max_p.max(entries_last)
-        } else if loaded.skipped_events > 0 {
-            entries_last.saturating_add(loaded.skipped_events as u64)
-        } else {
-            entries_last
-        };
+        let floor = loaded_last_seq_floor(&loaded);
         Self::from_parts_with_floor(ctx, loaded.header, loaded.entries, floor)
     }
 
@@ -354,12 +338,7 @@ impl Session {
                 _ => None,
             })
             .max();
-        header.compacted_up_to_seq = match (header.compacted_up_to_seq, max_compacted) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+        header.compacted_up_to_seq = header.compacted_up_to_seq.max(max_compacted);
         let min_last_seq = min_last_seq.max(log.last().map_or(0, |e| e.seq));
         let turn_init = infer_turn_counter(&log);
         let mut inner = SessionInner {
@@ -402,6 +381,36 @@ impl Session {
         let _ = self.append_returning_seq(event);
     }
 
+    fn persist_header_patch(
+        &self,
+        persistence: Option<&Arc<SessionPersistenceHandle>>,
+        patch: SessionHeaderPatch,
+        action: &str,
+    ) {
+        if let Some(backend) = persistence
+            && let Err(err) = backend.update_header(&self.id, patch)
+        {
+            self.ctx
+                .logger_named("session")
+                .warn(format!("持久化{action}失败 (session={}): {err}", self.id));
+        }
+    }
+
+    fn emit_title_updated(
+        self: &Arc<Self>,
+        title: Option<String>,
+        title_source: Option<TitleSource>,
+    ) {
+        self.ctx.emit(
+            EVENT_SESSION_TITLE_UPDATED,
+            SessionTitleUpdatedPayload {
+                session: Arc::clone(self),
+                title,
+                title_source,
+            },
+        );
+    }
+
     /// 追加一条事件并返回新分配的单调递增 `seq`。
     pub fn append_returning_seq(self: &Arc<Self>, event: SessionEvent) -> u64 {
         let persistence = self.ctx.session_persistence();
@@ -425,48 +434,35 @@ impl Session {
 
             let mut title_patch: Option<SessionHeaderPatch> = None;
             let mut emitted_title: Option<(Option<String>, Option<TitleSource>)> = None;
-            match &entry.event {
-                SessionEvent::User { text, .. } if inner.header.title.is_none() => {
-                    if let Some(title) = derive_session_title(text) {
-                        inner.header.title = Some(title.clone());
-                        inner.header.title_source = Some(TitleSource::Auto);
-                        title_patch = Some(SessionHeaderPatch {
-                            title: TitlePatch::Set(title.clone()),
-                            title_source: TitleSourcePatch::Set(TitleSource::Auto),
-                            updated_at_ms: Some(ts),
-                            ..SessionHeaderPatch::default()
-                        });
-                        emitted_title = Some((Some(title), Some(TitleSource::Auto)));
+            let auto_title = if inner.header.title.is_none() {
+                match &entry.event {
+                    SessionEvent::User { text, .. } => derive_session_title(text),
+                    SessionEvent::BashExecution { command, .. } => {
+                        derive_session_title(&format!("! {command}"))
                     }
+                    _ => None,
                 }
-                SessionEvent::BashExecution { command, .. } if inner.header.title.is_none() => {
-                    let cmd_title = format!("! {command}");
-                    if let Some(title) = derive_session_title(&cmd_title) {
-                        inner.header.title = Some(title.clone());
-                        inner.header.title_source = Some(TitleSource::Auto);
-                        title_patch = Some(SessionHeaderPatch {
-                            title: TitlePatch::Set(title.clone()),
-                            title_source: TitleSourcePatch::Set(TitleSource::Auto),
-                            updated_at_ms: Some(ts),
-                            ..SessionHeaderPatch::default()
-                        });
-                        emitted_title = Some((Some(title), Some(TitleSource::Auto)));
-                    }
-                }
-                SessionEvent::Compaction { first_kept_seq, .. } => {
-                    inner.header.compacted_up_to_seq = Some(
-                        inner
-                            .header
-                            .compacted_up_to_seq
-                            .map_or(*first_kept_seq, |prev| prev.max(*first_kept_seq)),
-                    );
-                    title_patch = Some(SessionHeaderPatch {
-                        updated_at_ms: Some(ts),
-                        compacted_up_to_seq: inner.header.compacted_up_to_seq,
-                        ..SessionHeaderPatch::default()
-                    });
-                }
-                _ => {}
+            } else {
+                None
+            };
+            if let Some(title) = auto_title {
+                inner.header.title = Some(title.clone());
+                inner.header.title_source = Some(TitleSource::Auto);
+                title_patch = Some(SessionHeaderPatch {
+                    title: TitlePatch::Set(title.clone()),
+                    title_source: TitleSourcePatch::Set(TitleSource::Auto),
+                    updated_at_ms: Some(ts),
+                    ..SessionHeaderPatch::default()
+                });
+                emitted_title = Some((Some(title), Some(TitleSource::Auto)));
+            } else if let SessionEvent::Compaction { first_kept_seq, .. } = &entry.event {
+                inner.header.compacted_up_to_seq =
+                    inner.header.compacted_up_to_seq.max(Some(*first_kept_seq));
+                title_patch = Some(SessionHeaderPatch {
+                    updated_at_ms: Some(ts),
+                    compacted_up_to_seq: inner.header.compacted_up_to_seq,
+                    ..SessionHeaderPatch::default()
+                });
             }
 
             inner.push(entry.clone());
@@ -477,12 +473,8 @@ impl Session {
                         .logger_named("session")
                         .warn(format!("持久化追加事件失败 (session={}): {err}", self.id));
                 }
-                if let Some(patch) = title_patch
-                    && let Err(err) = backend.update_header(&self.id, patch)
-                {
-                    self.ctx
-                        .logger_named("session")
-                        .warn(format!("持久化更新标题失败 (session={}): {err}", self.id));
+                if let Some(patch) = title_patch {
+                    self.persist_header_patch(Some(backend), patch, "更新标题");
                 }
             }
 
@@ -498,14 +490,7 @@ impl Session {
             },
         );
         if let Some((title, title_source)) = emitted_title {
-            self.ctx.emit(
-                EVENT_SESSION_TITLE_UPDATED,
-                SessionTitleUpdatedPayload {
-                    session: Arc::clone(self),
-                    title,
-                    title_source,
-                },
-            );
+            self.emit_title_updated(title, title_source);
         }
         seq
     }
@@ -520,24 +505,19 @@ impl Session {
         }
         inner.header.cwd = cwd.clone();
         inner.header.updated_at_ms = inner.header.updated_at_ms.max(ts);
-        if let Some(ref backend) = persistence {
-            let cwd_patch = match cwd {
-                Some(path) => CwdPatch::Set(path),
-                None => CwdPatch::Clear,
-            };
-            if let Err(err) = backend.update_header(
-                &self.id,
-                SessionHeaderPatch {
-                    cwd: cwd_patch,
-                    updated_at_ms: Some(ts),
-                    ..SessionHeaderPatch::default()
-                },
-            ) {
-                self.ctx
-                    .logger_named("session")
-                    .warn(format!("持久化更新 cwd 失败 (session={}): {err}", self.id));
-            }
-        }
+        let cwd_patch = match cwd {
+            Some(path) => CwdPatch::Set(path),
+            None => CwdPatch::Clear,
+        };
+        self.persist_header_patch(
+            persistence.as_ref(),
+            SessionHeaderPatch {
+                cwd: cwd_patch,
+                updated_at_ms: Some(ts),
+                ..SessionHeaderPatch::default()
+            },
+            "更新 cwd ",
+        );
         true
     }
 
@@ -570,35 +550,23 @@ impl Session {
                 inner.header.title = Some(cleaned.clone());
                 inner.header.title_source = Some(source);
                 inner.header.updated_at_ms = inner.header.updated_at_ms.max(ts);
-                if let Some(ref backend) = persistence
-                    && let Err(err) = backend.update_header(
-                        &self.id,
-                        SessionHeaderPatch {
-                            title: TitlePatch::Set(cleaned.clone()),
-                            title_source: TitleSourcePatch::Set(source),
-                            updated_at_ms: Some(ts),
-                            ..SessionHeaderPatch::default()
-                        },
-                    )
-                {
-                    self.ctx
-                        .logger_named("session")
-                        .warn(format!("持久化更新标题失败 (session={}): {err}", self.id));
-                }
+                self.persist_header_patch(
+                    persistence.as_ref(),
+                    SessionHeaderPatch {
+                        title: TitlePatch::Set(cleaned.clone()),
+                        title_source: TitleSourcePatch::Set(source),
+                        updated_at_ms: Some(ts),
+                        ..SessionHeaderPatch::default()
+                    },
+                    "更新标题",
+                );
                 true
             }
         };
         if !changed {
             return false;
         }
-        self.ctx.emit(
-            EVENT_SESSION_TITLE_UPDATED,
-            SessionTitleUpdatedPayload {
-                session: Arc::clone(self),
-                title: Some(cleaned),
-                title_source: Some(source),
-            },
-        );
+        self.emit_title_updated(Some(cleaned), Some(source));
         true
     }
 
@@ -637,21 +605,16 @@ impl Session {
                 inner.header.title = Some(cleaned.clone());
                 inner.header.title_source = Some(TitleSource::Auto);
                 inner.header.updated_at_ms = inner.header.updated_at_ms.max(ts);
-                if let Some(ref backend) = persistence
-                    && let Err(err) = backend.update_header(
-                        &self.id,
-                        SessionHeaderPatch {
-                            title: TitlePatch::Set(cleaned.clone()),
-                            title_source: TitleSourcePatch::Set(TitleSource::Auto),
-                            updated_at_ms: Some(ts),
-                            ..SessionHeaderPatch::default()
-                        },
-                    )
-                {
-                    self.ctx
-                        .logger_named("session")
-                        .warn(format!("持久化更新标题失败 (session={}): {err}", self.id));
-                }
+                self.persist_header_patch(
+                    persistence.as_ref(),
+                    SessionHeaderPatch {
+                        title: TitlePatch::Set(cleaned.clone()),
+                        title_source: TitleSourcePatch::Set(TitleSource::Auto),
+                        updated_at_ms: Some(ts),
+                        ..SessionHeaderPatch::default()
+                    },
+                    "更新标题",
+                );
                 CasOutcome::Updated
             }
         };
@@ -659,14 +622,7 @@ impl Session {
             CasOutcome::Skipped(cur) => Err(cur),
             CasOutcome::Unchanged => Ok(cleaned),
             CasOutcome::Updated => {
-                self.ctx.emit(
-                    EVENT_SESSION_TITLE_UPDATED,
-                    SessionTitleUpdatedPayload {
-                        session: Arc::clone(self),
-                        title: Some(cleaned.clone()),
-                        title_source: Some(TitleSource::Auto),
-                    },
-                );
+                self.emit_title_updated(Some(cleaned.clone()), Some(TitleSource::Auto));
                 Ok(cleaned)
             }
         }
@@ -684,35 +640,23 @@ impl Session {
                 inner.header.title = None;
                 inner.header.title_source = None;
                 inner.header.updated_at_ms = inner.header.updated_at_ms.max(ts);
-                if let Some(ref backend) = persistence
-                    && let Err(err) = backend.update_header(
-                        &self.id,
-                        SessionHeaderPatch {
-                            title: TitlePatch::Clear,
-                            title_source: TitleSourcePatch::Clear,
-                            updated_at_ms: Some(ts),
-                            ..SessionHeaderPatch::default()
-                        },
-                    )
-                {
-                    self.ctx
-                        .logger_named("session")
-                        .warn(format!("持久化清空标题失败 (session={}): {err}", self.id));
-                }
+                self.persist_header_patch(
+                    persistence.as_ref(),
+                    SessionHeaderPatch {
+                        title: TitlePatch::Clear,
+                        title_source: TitleSourcePatch::Clear,
+                        updated_at_ms: Some(ts),
+                        ..SessionHeaderPatch::default()
+                    },
+                    "清空标题",
+                );
                 true
             }
         };
         if !changed {
             return false;
         }
-        self.ctx.emit(
-            EVENT_SESSION_TITLE_UPDATED,
-            SessionTitleUpdatedPayload {
-                session: Arc::clone(self),
-                title: None,
-                title_source: None,
-            },
-        );
+        self.emit_title_updated(None, None);
         true
     }
 
@@ -782,15 +726,13 @@ impl Session {
             }
         };
 
-        self.append(SessionEvent::Compaction {
+        self.append_returning_seq(SessionEvent::Compaction {
             summary: summary.into(),
             first_kept_seq,
             tokens_before,
             tokens_after: None,
             digest: CompactionDigest::default(),
-        });
-        let inner = self.inner.lock().unwrap();
-        inner.log.last().map_or(first_kept_seq, |e| e.seq)
+        })
     }
 
     /// 以显式计算好的 `first_kept_seq` 与确定性硬事实 `digest` 追加一条 `Compaction` 检查点。
@@ -802,15 +744,13 @@ impl Session {
         tokens_after: Option<u64>,
         digest: CompactionDigest,
     ) -> u64 {
-        self.append(SessionEvent::Compaction {
+        self.append_returning_seq(SessionEvent::Compaction {
             summary: summary.into(),
             first_kept_seq,
             tokens_before,
             tokens_after,
             digest,
-        });
-        let inner = self.inner.lock().unwrap();
-        inner.log.last().map_or(first_kept_seq, |e| e.seq)
+        })
     }
 
     /// 追加一批锁存的投影层工具输出剪枝记录（不修改原始 `ToolResult` 事件）。
@@ -818,9 +758,7 @@ impl Session {
         if pruned.is_empty() {
             return None;
         }
-        self.append(SessionEvent::ToolResultPrune { pruned });
-        let inner = self.inner.lock().unwrap();
-        inner.log.last().map(|e| e.seq)
+        Some(self.append_returning_seq(SessionEvent::ToolResultPrune { pruned }))
     }
 
     /// 返回当前已锁存的所有工具结果剪枝映射（`target_seq -> replacement`）。
@@ -967,16 +905,7 @@ impl Session {
                 return project_messages(log, indices, pruned);
             }
             let prefix = &log[..entry_count];
-            let mut replacements = HashMap::new();
-            for entry in prefix {
-                if let SessionEvent::ToolResultPrune { pruned } = &entry.event {
-                    replacements.extend(
-                        pruned
-                            .iter()
-                            .map(|item| (item.target_seq, item.replacement.clone())),
-                    );
-                }
-            }
+            let replacements = collect_pruned_map(prefix);
             project_messages(prefix, &collect_visible_indices(prefix), &replacements)
         })
     }
@@ -991,15 +920,9 @@ impl Session {
     }
 }
 
-/// 从完整事件切片投影带 `seq`/`ts`/`source`/`metadata` 的历史消息页（可冷读直接调用）。
-pub fn project_history_page(
-    log: &[SessionEntry],
-    before_seq: Option<u64>,
-    limit: Option<usize>,
-) -> HistoryPage {
-    let indices = collect_visible_indices(log);
+fn collect_pruned_map(entries: &[SessionEntry]) -> HashMap<u64, String> {
     let mut pruned_map = HashMap::new();
-    for entry in log {
+    for entry in entries {
         if let SessionEvent::ToolResultPrune { pruned } = &entry.event {
             pruned_map.extend(
                 pruned
@@ -1008,6 +931,17 @@ pub fn project_history_page(
             );
         }
     }
+    pruned_map
+}
+
+/// 从完整事件切片投影带 `seq`/`ts`/`source`/`metadata` 的历史消息页（可冷读直接调用）。
+pub fn project_history_page(
+    log: &[SessionEntry],
+    before_seq: Option<u64>,
+    limit: Option<usize>,
+) -> HistoryPage {
+    let indices = collect_visible_indices(log);
+    let pruned_map = collect_pruned_map(log);
     project_history_page_from_indices(log, &indices, &pruned_map, before_seq, limit)
 }
 
@@ -1050,64 +984,33 @@ fn project_history_page_from_indices(
     }
 }
 
-fn project_entry_for_history(
+fn project_entry_message(
     entry: &SessionEntry,
     pruned_map: &HashMap<u64, String>,
-) -> Option<(Message, Option<String>, Option<serde_json::Value>)> {
+) -> Option<Message> {
     match &entry.event {
-        SessionEvent::User {
-            text,
-            images,
-            metadata,
-        } => Some((
-            Message::User {
-                content: text.clone(),
-                images: images.clone(),
-            },
-            None,
-            metadata.clone(),
-        )),
-        SessionEvent::ContextNotice {
-            source,
-            text,
-            images,
-        } => Some((
-            Message::User {
-                content: text.clone(),
-                images: images.clone(),
-            },
-            Some(source.clone()),
-            None,
-        )),
-        SessionEvent::Assistant { blocks, replay, .. } => Some((
-            Message::Assistant {
-                blocks: blocks.clone(),
-                replay: replay.clone(),
-            },
-            None,
-            None,
-        )),
+        SessionEvent::User { text, images, .. }
+        | SessionEvent::ContextNotice { text, images, .. } => Some(Message::User {
+            content: text.clone(),
+            images: images.clone(),
+        }),
+        SessionEvent::Assistant { blocks, replay, .. } => Some(Message::Assistant {
+            blocks: blocks.clone(),
+            replay: replay.clone(),
+        }),
         SessionEvent::ToolResult {
             tool_call_id,
             content,
             is_error,
             images,
             ..
-        } => Some((
-            match pruned_map.get(&entry.seq) {
-                Some(notice) => Message::tool(tool_call_id, notice, *is_error),
-                None => Message::tool_with_images(tool_call_id, content, *is_error, images.clone()),
-            },
-            None,
-            None,
-        )),
+        } => Some(match pruned_map.get(&entry.seq) {
+            Some(notice) => Message::tool(tool_call_id, notice, *is_error),
+            None => Message::tool_with_images(tool_call_id, content, *is_error, images.clone()),
+        }),
         SessionEvent::Compaction {
             summary, digest, ..
-        } => Some((
-            Message::user(render_compaction_message(summary, digest)),
-            None,
-            None,
-        )),
+        } => Some(Message::user(render_compaction_message(summary, digest))),
         SessionEvent::BashExecution {
             command,
             output,
@@ -1134,14 +1037,27 @@ fn project_entry_for_history(
             } else if let Some(code) = exit_code
                 && *code != 0
             {
-                content.push_str(&format!("\n\nCommand exited with code {code}"));
+                let _ = write!(content, "\n\nCommand exited with code {code}");
             }
-            Some((Message::user(content), None, None))
+            Some(Message::user(content))
         }
         SessionEvent::ToolResultPrune { .. }
         | SessionEvent::Selection { .. }
         | SessionEvent::Trace { .. } => None,
     }
+}
+
+fn project_entry_for_history(
+    entry: &SessionEntry,
+    pruned_map: &HashMap<u64, String>,
+) -> Option<(Message, Option<String>, Option<serde_json::Value>)> {
+    let message = project_entry_message(entry, pruned_map)?;
+    let (source, metadata) = match &entry.event {
+        SessionEvent::User { metadata, .. } => (None, metadata.clone()),
+        SessionEvent::ContextNotice { source, .. } => (Some(source.clone()), None),
+        _ => (None, None),
+    };
+    Some((message, source, metadata))
 }
 
 fn project_messages(
@@ -1151,73 +1067,8 @@ fn project_messages(
 ) -> Vec<Message> {
     let mut messages = Vec::with_capacity(indices.len());
     for &idx in indices {
-        let entry = &log[idx];
-        match &entry.event {
-            SessionEvent::User { text, images, .. } => messages.push(Message::User {
-                content: text.clone(),
-                images: images.clone(),
-            }),
-            SessionEvent::ContextNotice { text, images, .. } => messages.push(Message::User {
-                content: text.clone(),
-                images: images.clone(),
-            }),
-            SessionEvent::Assistant { blocks, replay, .. } => {
-                messages.push(Message::Assistant {
-                    blocks: blocks.clone(),
-                    replay: replay.clone(),
-                });
-            }
-            SessionEvent::ToolResult {
-                tool_call_id,
-                content,
-                is_error,
-                images,
-                ..
-            } => {
-                messages.push(match pruned_map.get(&entry.seq) {
-                    Some(notice) => Message::tool(tool_call_id, notice, *is_error),
-                    None => {
-                        Message::tool_with_images(tool_call_id, content, *is_error, images.clone())
-                    }
-                });
-            }
-            SessionEvent::Compaction {
-                summary, digest, ..
-            } => {
-                messages.push(Message::user(render_compaction_message(summary, digest)));
-            }
-            SessionEvent::BashExecution {
-                command,
-                output,
-                exit_code,
-                cancelled,
-                exclude_from_context,
-            } => {
-                if !*exclude_from_context {
-                    let mut content = format!("Ran `{command}`\n");
-                    if !output.is_empty() {
-                        content.push_str("```\n");
-                        content.push_str(output);
-                        if !output.ends_with('\n') {
-                            content.push('\n');
-                        }
-                        content.push_str("```");
-                    } else {
-                        content.push_str("(no output)");
-                    }
-                    if *cancelled {
-                        content.push_str("\n\n(command cancelled)");
-                    } else if let Some(code) = exit_code
-                        && *code != 0
-                    {
-                        content.push_str(&format!("\n\nCommand exited with code {code}"));
-                    }
-                    messages.push(Message::user(content));
-                }
-            }
-            SessionEvent::ToolResultPrune { .. }
-            | SessionEvent::Selection { .. }
-            | SessionEvent::Trace { .. } => {}
+        if let Some(message) = project_entry_message(&log[idx], pruned_map) {
+            messages.push(message);
         }
     }
     messages

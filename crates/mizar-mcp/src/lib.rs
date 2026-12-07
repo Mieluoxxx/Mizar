@@ -162,14 +162,33 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     format!("{}…", head.trim_end())
 }
 
+fn matches_global_mcp_pattern(pattern: &str) -> bool {
+    let prefix = pattern.split('*').next().unwrap_or(pattern);
+    (pattern.contains('*') && "mcp__".starts_with(prefix))
+        || [
+            "tool_search",
+            LIST_MCP_RESOURCES_TOOL,
+            LIST_MCP_RESOURCE_TEMPLATES_TOOL,
+            READ_MCP_RESOURCE_TOOL,
+        ]
+        .iter()
+        .any(|name| mizar_tools::wildcard_matches(pattern, name))
+}
+
+fn trimmed_non_empty(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
 pub struct McpManager {
     ctx: Context,
     config: LoadedMcpConfig,
     workspace: PathBuf,
     background_connect: bool,
-    servers: AsyncMutex<HashMap<String, ConnectedServer>>,
+    servers: Mutex<HashMap<String, ConnectedServer>>,
     statuses: Mutex<HashMap<String, McpServerStatus>>,
-    resource_cleanups: AsyncMutex<Vec<Cleanup>>,
+    resource_cleanups: Mutex<Vec<Cleanup>>,
     connect_lock: AsyncMutex<()>,
     connect_cancel: CancellationToken,
     phase: Mutex<McpManagerPhase>,
@@ -231,17 +250,7 @@ impl McpManager {
         }
         if let Some(patterns) = include {
             return patterns.iter().any(|pattern| {
-                let prefix = pattern.split('*').next().unwrap_or(pattern);
-                pattern.starts_with("mcp__")
-                    || (pattern.contains('*') && "mcp__".starts_with(prefix))
-                    || [
-                        "tool_search",
-                        LIST_MCP_RESOURCES_TOOL,
-                        LIST_MCP_RESOURCE_TEMPLATES_TOOL,
-                        READ_MCP_RESOURCE_TOOL,
-                    ]
-                    .iter()
-                    .any(|name| mizar_tools::wildcard_matches(pattern, name))
+                pattern.starts_with("mcp__") || matches_global_mcp_pattern(pattern)
             });
         }
         // 纯直连配置的首步需要真实声明；间接工具可在后台就绪后发现。
@@ -261,17 +270,7 @@ impl McpManager {
             let mut targeted_namespaces: Vec<String> = Vec::new();
             let mut requires_all = false;
             for pattern in patterns {
-                let prefix = pattern.split('*').next().unwrap_or(pattern);
-                let matches_global_mcp = (pattern.contains('*') && "mcp__".starts_with(prefix))
-                    || [
-                        "tool_search",
-                        LIST_MCP_RESOURCES_TOOL,
-                        LIST_MCP_RESOURCE_TEMPLATES_TOOL,
-                        READ_MCP_RESOURCE_TOOL,
-                    ]
-                    .iter()
-                    .any(|name| mizar_tools::wildcard_matches(pattern, name));
-                if matches_global_mcp {
+                if matches_global_mcp_pattern(pattern) {
                     requires_all = true;
                     break;
                 }
@@ -490,7 +489,7 @@ impl McpManager {
         }
 
         if !self.is_closing_or_closed() {
-            self.sync_resource_tools().await;
+            self.sync_resource_tools();
         }
         {
             let mut phase = self.phase.lock().unwrap();
@@ -520,19 +519,8 @@ impl McpManager {
             }
         };
         let ns_name = mcp_namespace(&entry.name);
-        let ns_desc = entry
-            .config
-            .description
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let ns_instructions = client
-            .instructions
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+        let ns_desc = trimmed_non_empty(entry.config.description.as_deref());
+        let ns_instructions = trimmed_non_empty(client.instructions.as_deref());
         let namespace = ToolNamespace {
             name: ns_name,
             aliases: vec![entry.name.clone()],
@@ -578,7 +566,7 @@ impl McpManager {
             has_resources: client.has_resources,
         };
         let server_name = entry.name.clone();
-        self.servers.lock().await.insert(
+        self.servers.lock().unwrap().insert(
             entry.name.clone(),
             ConnectedServer {
                 entry,
@@ -598,16 +586,18 @@ impl McpManager {
         Ok(())
     }
 
-    async fn sync_resource_tools(&self) {
-        let mut res_cleanups = self.resource_cleanups.lock().await;
-        if !res_cleanups.is_empty() {
+    fn sync_resource_tools(&self) {
+        let any_resources = self
+            .servers
+            .lock()
+            .unwrap()
+            .values()
+            .any(|s| s.client.has_resources);
+        if !any_resources {
             return;
         }
-        let any_resources = {
-            let srvs = self.servers.lock().await;
-            srvs.values().any(|s| s.client.has_resources)
-        };
-        if !any_resources {
+        let mut res_cleanups = self.resource_cleanups.lock().unwrap();
+        if !res_cleanups.is_empty() {
             return;
         }
         let Ok(tools_rt) = self.ctx.tools() else {
@@ -641,15 +631,18 @@ impl McpManager {
         self.ready_notify.notify_waiters();
         let _connect_guard = self.connect_lock.lock().await;
 
-        let mut res = self.resource_cleanups.lock().await;
-        for c in res.drain(..) {
+        let res_cleanups: Vec<Cleanup> = self.resource_cleanups.lock().unwrap().drain(..).collect();
+        for c in res_cleanups {
             run_cleanup(c).await;
         }
-        drop(res);
 
-        let mut srvs = self.servers.lock().await;
-        let drained: Vec<ConnectedServer> = srvs.drain().map(|(_, v)| v).collect();
-        drop(srvs);
+        let drained: Vec<ConnectedServer> = self
+            .servers
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
 
         for srv in drained {
             run_cleanup(srv.cleanup).await;
@@ -670,8 +663,8 @@ impl McpManager {
         self.ready_notify.notify_waiters();
     }
 
-    async fn resource_clients(&self, filter_server: Option<&str>) -> Vec<(String, Arc<McpClient>)> {
-        let srvs = self.servers.lock().await;
+    fn resource_clients(&self, filter_server: Option<&str>) -> Vec<(String, Arc<McpClient>)> {
+        let srvs = self.servers.lock().unwrap();
         let mut list: Vec<(String, Arc<McpClient>)> = srvs
             .values()
             .filter(|s| s.client.has_resources && filter_server.is_none_or(|f| f == s.entry.name))
@@ -863,6 +856,15 @@ async fn format_mcp_tool_result(mut res: Value) -> Result<ToolOutput, BoxError> 
     })
 }
 
+fn direct_readonly_tool(def: ToolDefinition) -> ToolDefinition {
+    def.with_exposure(ToolExposure::Direct)
+        .with_execution_mode(ToolExecutionMode::Parallel)
+        .with_annotations(ToolAnnotations {
+            read_only: true,
+            ..Default::default()
+        })
+}
+
 fn make_list_resources_def(templates: bool) -> ToolDefinition {
     let (name, desc) = if templates {
         (
@@ -875,7 +877,7 @@ fn make_list_resources_def(templates: bool) -> ToolDefinition {
             "List MCP resources exposed by connected servers.",
         )
     };
-    ToolDefinition::async_rich_tool(
+    direct_readonly_tool(ToolDefinition::async_rich_tool(
         name,
         desc,
         json!({
@@ -892,7 +894,7 @@ fn make_list_resources_def(templates: bool) -> ToolDefinition {
                 .ok_or("MCP 服务未就绪")?;
             let server_filter = args.get("server").and_then(Value::as_str);
             let cursor = args.get("cursor").and_then(Value::as_str);
-            let clients = mgr.resource_clients(server_filter).await;
+            let clients = mgr.resource_clients(server_filter);
 
             let key = if templates {
                 "resourceTemplates"
@@ -938,17 +940,11 @@ fn make_list_resources_def(templates: bool) -> ToolDefinition {
             let text = serde_json::to_string_pretty(&payload)?;
             Ok(ToolOutput::text(text).with_structured(payload))
         },
-    )
-    .with_exposure(ToolExposure::Direct)
-    .with_execution_mode(ToolExecutionMode::Parallel)
-    .with_annotations(ToolAnnotations {
-        read_only: true,
-        ..Default::default()
-    })
+    ))
 }
 
 fn make_read_resource_def() -> ToolDefinition {
-    ToolDefinition::async_rich_tool(
+    direct_readonly_tool(ToolDefinition::async_rich_tool(
         READ_MCP_RESOURCE_TOOL,
         "Read an MCP resource by server name and URI.",
         json!({
@@ -972,7 +968,7 @@ fn make_read_resource_def() -> ToolDefinition {
                 .ctx
                 .get::<McpManager>("mcp")
                 .ok_or("MCP 服务未就绪")?;
-            let clients = mgr.resource_clients(Some(server)).await;
+            let clients = mgr.resource_clients(Some(server));
             let Some((_, client)) = clients.into_iter().next() else {
                 return Err(format!("Unknown or resource-less MCP server: {server}").into());
             };
@@ -995,13 +991,7 @@ fn make_read_resource_def() -> ToolDefinition {
             };
             Ok(ToolOutput::text(text).with_structured(res))
         },
-    )
-    .with_exposure(ToolExposure::Direct)
-    .with_execution_mode(ToolExecutionMode::Parallel)
-    .with_annotations(ToolAnnotations {
-        read_only: true,
-        ..Default::default()
-    })
+    ))
 }
 
 impl Service for McpManager {
@@ -1029,9 +1019,9 @@ impl Service for McpManager {
             config: loaded,
             workspace: config.workspace,
             background_connect: config.background_connect,
-            servers: AsyncMutex::new(HashMap::new()),
+            servers: Mutex::new(HashMap::new()),
             statuses: Mutex::new(HashMap::new()),
-            resource_cleanups: AsyncMutex::new(Vec::new()),
+            resource_cleanups: Mutex::new(Vec::new()),
             connect_lock: AsyncMutex::new(()),
             connect_cancel: CancellationToken::new(),
             phase: Mutex::new(McpManagerPhase::Initializing),

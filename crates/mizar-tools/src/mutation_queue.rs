@@ -2,35 +2,31 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tokio::sync::Mutex as AsyncMutex;
 
-mod sync {
-    pub(super) use std::sync::{Arc, Mutex};
-}
-
 struct SlotEntry<L> {
-    lock: sync::Arc<L>,
+    lock: Arc<L>,
     waiters: usize,
 }
 
 /// 按键串行化的 RAII 租约锁表：正常返回、Future 取消或 panic 均会严格先释放锁再回收空槽位。
 pub(crate) struct KeyedLockTable<K, L> {
-    entries: sync::Mutex<HashMap<K, SlotEntry<L>>>,
+    entries: Mutex<HashMap<K, SlotEntry<L>>>,
 }
 
 pub(crate) struct SlotLease<'a, K: Eq + std::hash::Hash + Clone, L> {
     table: &'a KeyedLockTable<K, L>,
     key: K,
-    lock: Option<sync::Arc<L>>,
+    lock: Option<Arc<L>>,
 }
 
 impl<K: Eq + std::hash::Hash + Clone, L> KeyedLockTable<K, L> {
     pub(crate) fn new() -> Self {
         Self {
-            entries: sync::Mutex::new(HashMap::new()),
+            entries: Mutex::new(HashMap::new()),
         }
     }
 
@@ -38,11 +34,11 @@ impl<K: Eq + std::hash::Hash + Clone, L> KeyedLockTable<K, L> {
         let lock = {
             let mut map = self.entries.lock().unwrap();
             let entry = map.entry(key.clone()).or_insert_with(|| SlotEntry {
-                lock: sync::Arc::new(make_lock()),
+                lock: Arc::new(make_lock()),
                 waiters: 0,
             });
             entry.waiters += 1;
-            sync::Arc::clone(&entry.lock)
+            Arc::clone(&entry.lock)
         };
         SlotLease {
             table: self,
@@ -78,29 +74,6 @@ fn lock_table() -> &'static KeyedLockTable<PathBuf, AsyncMutex<()>> {
     FILE_LOCKS.get_or_init(KeyedLockTable::new)
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                    out.pop();
-                } else if !matches!(
-                    out.components().next_back(),
-                    Some(Component::RootDir | Component::Prefix(_))
-                ) {
-                    out.push(Component::ParentDir);
-                }
-            }
-            Component::Normal(s) => out.push(s),
-        }
-    }
-    out
-}
-
 async fn mutation_queue_key(path: &Path) -> PathBuf {
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -109,7 +82,7 @@ async fn mutation_queue_key(path: &Path) -> PathBuf {
     } else {
         path.to_path_buf()
     };
-    let lexical = normalize_lexical(&abs);
+    let lexical = crate::normalize_lexical(&abs);
 
     if let Ok(canon) = tokio::fs::canonicalize(&lexical).await {
         return canon;
