@@ -4,10 +4,10 @@ Official zero-runtime-dependency TypeScript SDK for driving the Mizar long-lived
 
 ## Installation
 
-Install directly from a Mizar GitHub Release tarball (for example `v0.2.9`):
+Install directly from a Mizar GitHub Release tarball (for example `v0.2.10`):
 
 ```sh
-pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.2.9/mizar-sdk-v0.2.9.tgz
+pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.2.10/mizar-sdk-v0.2.10.tgz
 ```
 
 Pre-download and SHA-256 verify the matching `mizar` binary for your platform:
@@ -42,7 +42,7 @@ off();
 await client.stop();
 ```
 
-## Host Capabilities (`v0.2.9`)
+## Host Capabilities
 
 - **27 Forward RPCs & 14 Push Events**: Covers runtime lifecycle, model routing (`reloadRouter`, `llmComplete`), dynamic prompt sections (`setPromptSection` / `removePromptSection`), dynamic host tools (`registerTool` / `unregisterTool` / reverse `setToolInvokeHandler` with `yieldTurn`), and MCP management (`reloadMcp` / `mcpStatus`).
 - **Multi-Session Isolation & Kernel Redaction**: Call `configureSession` per session to isolate `cwd`, `restrictToWorkspace`, `extraDirs`, `env`, and `secretEnv` (scrubbed by `ToolRuntime` into `[secret:<KEY>]` across outputs, stream previews, and diagnostics, never written to disk).
