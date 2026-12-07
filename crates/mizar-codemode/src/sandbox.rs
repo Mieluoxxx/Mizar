@@ -11,7 +11,10 @@ use mizar_tools::{
 };
 use rquickjs::context::EvalOptions;
 use rquickjs::prelude::{Async, Func};
-use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Function, Promise, Value as JsValue};
+use rquickjs::{
+    AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Exception, Function, JobError,
+    Promise, Value as JsValue,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -346,6 +349,43 @@ const tools = new Proxy({}, {
 });
 "#;
 
+async fn resolve_job_error(
+    qctx: &AsyncContext,
+    job_err: &JobError,
+    exit_signal: &Arc<Mutex<ScriptExitSignal>>,
+    aborted_or_timed_out: bool,
+) -> String {
+    if aborted_or_timed_out {
+        *exit_signal.lock().unwrap() = ScriptExitSignal::Running;
+        return job_err.to_string();
+    }
+    let job_err = job_err.clone();
+    let (message, is_exit) = qctx
+        .with(|ctx| match job_err.into_value(&ctx) {
+            Ok(value) => {
+                let is_exit = value
+                    .as_object()
+                    .and_then(|obj| obj.get::<_, bool>("__codemodeExit").ok())
+                    .unwrap_or(false);
+                let message = if let Some(ex) = value
+                    .as_object()
+                    .and_then(|obj| Exception::from_object(obj.clone()))
+                {
+                    CaughtError::Exception(ex).to_string()
+                } else {
+                    CaughtError::Value(value).to_string()
+                };
+                (message, is_exit)
+            }
+            Err(_) => (job_err.to_string(), false),
+        })
+        .await;
+    if !is_exit {
+        *exit_signal.lock().unwrap() = ScriptExitSignal::Running;
+    }
+    message
+}
+
 pub async fn execute_codemode_script(
     code: String,
     call_ctx: ToolCallContext,
@@ -422,7 +462,7 @@ pub(crate) async fn run_script(
     let exit_host = Arc::clone(&exit_signal);
 
     let deadline = tokio::time::Instant::from_std(started) + timeout;
-    let script_outcome: Result<Option<String>, String> = {
+    let eval_outcome: Result<Result<Option<String>, String>, JobError> = {
         let mut eval_fut = Box::pin(qctx.async_with(async |ctx| {
             let globals = ctx.globals();
             let all = callable.clone();
@@ -625,7 +665,7 @@ pub(crate) async fn run_script(
                 .catch(&ctx)
                 .map_err(|e| format!("{e}"))?;
 
-            let ret_str = awaited.as_string().and_then(|s| s.to_string().ok());
+            let ret_str = awaited.as_string().and_then(|s| s.to_string_lossy().ok());
             Ok(ret_str)
         }));
         tokio::select! {
@@ -633,13 +673,22 @@ pub(crate) async fn run_script(
             res = &mut eval_fut => res,
             _ = call_ctx.cancel.cancelled() => {
                 script_cancel.cancel();
-                Err("Script aborted".to_string())
+                Ok(Err("Script aborted".to_string()))
             }
             _ = tokio::time::sleep_until(deadline) => {
                 timed_out_hit.store(true, Ordering::SeqCst);
                 script_cancel.cancel();
-                Err(format!("Script timed out after {timeout_ms}ms"))
+                Ok(Err(format!("Script timed out after {timeout_ms}ms")))
             }
+        }
+    };
+    let mut script_outcome: Result<Option<String>, String> = match eval_outcome {
+        Ok(outcome) => outcome,
+        Err(job_err) => {
+            let aborted_or_timed_out = call_ctx.cancel.is_cancelled()
+                || timed_out_hit.load(Ordering::SeqCst)
+                || started.elapsed() >= timeout;
+            Err(resolve_job_error(&qctx, &job_err, &exit_signal, aborted_or_timed_out).await)
         }
     };
 
@@ -648,10 +697,27 @@ pub(crate) async fn run_script(
         && !call_ctx.cancel.is_cancelled()
         && !timed_out_hit.load(Ordering::SeqCst)
     {
-        tokio::select! {
-            _ = rt.idle() => {},
-            _ = call_ctx.cancel.cancelled() => script_cancel.cancel(),
-            _ = tokio::time::sleep_until(deadline) => { timed_out_hit.store(true, Ordering::SeqCst); script_cancel.cancel(); },
+        let idle_res = tokio::select! {
+            biased;
+            res = rt.idle() => Some(res),
+            _ = call_ctx.cancel.cancelled() => {
+                script_cancel.cancel();
+                None
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                timed_out_hit.store(true, Ordering::SeqCst);
+                script_cancel.cancel();
+                None
+            }
+        };
+        if let Some(Err(job_err)) = idle_res {
+            let aborted_or_timed_out = call_ctx.cancel.is_cancelled()
+                || timed_out_hit.load(Ordering::SeqCst)
+                || started.elapsed() >= timeout;
+            let err_msg =
+                resolve_job_error(&qctx, &job_err, &exit_signal, aborted_or_timed_out).await;
+            script_cancel.cancel();
+            script_outcome = Err(err_msg);
         }
     } else {
         script_cancel.cancel();
