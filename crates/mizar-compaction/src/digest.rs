@@ -13,6 +13,7 @@ use mizar_session::{CompactionDigest, PinnedInput, SessionEntry, SessionEvent};
 use serde_json::Value;
 
 use crate::budget::estimate_entry_tokens_with_pruned;
+use crate::guards::extract_raw_path;
 
 const MAX_MODIFIED_FILES: usize = 64;
 const MAX_COMMANDS_RUN: usize = 32;
@@ -278,13 +279,7 @@ pub fn build_compaction_digest(
                 };
                 match effective_name {
                     "write" | "edit" if !*is_error => {
-                        if let Some(path) = args
-                            .get("path")
-                            .or_else(|| args.get("file_path"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
+                        if let Some(path) = extract_raw_path(args) {
                             let p = path.to_string();
                             if modified_set.insert(p.clone()) {
                                 modified_files.push(p);

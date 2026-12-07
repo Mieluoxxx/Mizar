@@ -119,12 +119,7 @@ impl Plugin for CodemodePlugin {
                     })
                     .with_default_active(config.enabled.unwrap_or(only_mode))
                     .with_execution_mode(ToolExecutionMode::Sequential)
-                    .with_annotations(ToolAnnotations {
-                        read_only: false,
-                        destructive: false,
-                        idempotent: false,
-                        open_world: false,
-                    })
+                    .with_annotations(ToolAnnotations::default())
                     .with_prepare_loadout(move |loadout| {
                         Some(prepare_codemode_loadout(loadout, only_mode, inline_budget))
                     })

@@ -6,12 +6,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-#[cfg(any(
-    feature = "coding",
-    feature = "compaction",
-    feature = "session-title",
-    feature = "trajectory"
-))]
+#[cfg(any(feature = "coding", feature = "compaction", feature = "trajectory"))]
 use cordis::Service;
 use cordis::{Context, CordisError, Fiber};
 use thiserror::Error;
@@ -139,13 +134,6 @@ pub enum SpinePluginError {
     Cordis(#[from] CordisError),
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct SpineModuleMeta {
-    pub id: String,
-    pub label: String,
-    pub description: String,
-}
-
 #[derive(Clone)]
 pub(crate) enum ModuleSpec {
     #[cfg(feature = "legacy")]
@@ -174,13 +162,110 @@ pub(crate) enum ModuleSpec {
     RepeatGuard(RepeatGuardConfig),
 }
 
+impl ModuleSpec {
+    fn meta(&self) -> (&'static str, &'static str, &'static str) {
+        match *self {
+            #[cfg(feature = "legacy")]
+            Self::ToolTime => (
+                "tool-time",
+                "时间工具",
+                "提供只读当前时间查询工具 (get_time)",
+            ),
+            #[cfg(feature = "legacy")]
+            Self::ToolFs(_) => (
+                "tool-fs",
+                "只读文件工具",
+                "提供工作区只读列表与读文件工具 (list_dir / read_file)",
+            ),
+            #[cfg(feature = "coding")]
+            Self::ToolsCoding(_) => (
+                "tools-coding",
+                "基础编程工具",
+                "提供 read / bash / edit / write / grep / find 编程工具",
+            ),
+            #[cfg(feature = "coding")]
+            Self::ToolSearch(_) => (
+                "tool-search",
+                "延迟工具检索",
+                "按需检索与激活延迟工具及 MCP 工具 (tool_search)",
+            ),
+            #[cfg(feature = "coding")]
+            Self::Codemode(_) => (
+                "codemode",
+                "脚本执行沙箱",
+                "按需通过 QuickJS 沙箱编排工具调用",
+            ),
+            #[cfg(feature = "coding")]
+            Self::Mcp(_) => (
+                "mcp",
+                "MCP 客户端",
+                "连接外部 MCP 服务器并暴露其工具与提示词",
+            ),
+            #[cfg(feature = "coding")]
+            Self::Skills(_) => (
+                "skills",
+                "技能加载器",
+                "发现并按需激活全局与项目级 Skill 扩展",
+            ),
+            #[cfg(feature = "coding")]
+            Self::Instructions(_) => (
+                "instructions",
+                "项目指令",
+                "自动发现并注入 AGENTS.md / CLAUDE.md 指令规范",
+            ),
+            #[cfg(feature = "compaction")]
+            Self::Compaction(_) => (
+                "compaction",
+                "上下文压缩",
+                "缓存感知尾部剪枝、结构化检查点摘要与压后写文件守卫",
+            ),
+            #[cfg(feature = "session-title")]
+            Self::SessionTitle(_) => (
+                "session-title",
+                "会话标题",
+                "后台基于用户输入生成与维护会话标题",
+            ),
+            #[cfg(feature = "trajectory")]
+            Self::Trajectory(_) => (
+                "trajectory",
+                "轨迹采集",
+                "记录模型/工具执行轨迹并生成异常与状态投影",
+            ),
+            #[cfg(feature = "trajectory")]
+            Self::RepeatGuard(_) => (
+                "repeat-guard",
+                "重复调用守卫",
+                "拦截连续重复的失败工具调用，防止死循环",
+            ),
+        }
+    }
+}
+
 struct ModuleSlot {
-    meta: SpineModuleMeta,
+    meta: (&'static str, &'static str, &'static str),
     spec: ModuleSpec,
     fibers: Vec<Fiber>,
 }
 
+fn module_status(
+    (id, label, description): (&str, &str, &str),
+    protected: bool,
+    enabled: bool,
+) -> SpineModuleStatus {
+    SpineModuleStatus {
+        id: id.to_string(),
+        label: label.to_string(),
+        description: description.to_string(),
+        protected,
+        enabled,
+    }
+}
+
 impl ModuleSlot {
+    fn id(&self) -> &'static str {
+        self.meta.0
+    }
+
     fn is_enabled(&self) -> bool {
         !self.fibers.is_empty()
             && self.fibers.iter().all(|f| {
@@ -194,13 +279,7 @@ impl ModuleSlot {
     }
 
     fn status(&self) -> SpineModuleStatus {
-        SpineModuleStatus {
-            id: self.meta.id.clone(),
-            label: self.meta.label.clone(),
-            description: self.meta.description.clone(),
-            protected: false,
-            enabled: self.is_enabled(),
-        }
+        module_status(self.meta, false, self.is_enabled())
     }
 }
 
@@ -265,31 +344,20 @@ fn mount_module_spawn(ctx: &Context, spec: &ModuleSpec) -> Result<Vec<Fiber>, Co
     }
 }
 
-#[cfg_attr(
-    not(any(
-        feature = "legacy",
-        feature = "coding",
-        feature = "compaction",
-        feature = "session-title",
-        feature = "trajectory"
-    )),
-    allow(dead_code)
-)]
-async fn mount_single_and_wait<P: cordis::Plugin>(
-    ctx: &Context,
-    id: &str,
-    plugin: P,
-    cfg: P::Config,
-) -> Result<Vec<Fiber>, SpinePluginError> {
-    let fiber = ctx.try_plugin(plugin, cfg)?;
-    if let Err(err) = fiber.wait_settled().await {
-        fiber.dispose().await;
-        return Err(SpinePluginError::Lifecycle {
+async fn wait_fiber(id: &str, fiber: &Fiber) -> Result<(), SpinePluginError> {
+    fiber
+        .wait_settled()
+        .await
+        .map_err(|err| SpinePluginError::Lifecycle {
             id: id.to_string(),
             reason: err.to_string(),
-        });
+        })
+}
+
+async fn dispose_fibers(fibers: Vec<Fiber>) {
+    for fiber in fibers.into_iter().rev() {
+        fiber.dispose().await;
     }
-    Ok(vec![fiber])
 }
 
 async fn mount_module_and_wait(
@@ -297,79 +365,35 @@ async fn mount_module_and_wait(
     id: &str,
     spec: &ModuleSpec,
 ) -> Result<Vec<Fiber>, SpinePluginError> {
-    let _ = (ctx, id);
-    match *spec {
-        #[cfg(feature = "legacy")]
-        ModuleSpec::ToolTime => mount_single_and_wait(ctx, id, ToolTimePlugin, ()).await,
-        #[cfg(feature = "legacy")]
-        ModuleSpec::ToolFs(ref cfg) => {
-            mount_single_and_wait(ctx, id, ToolFsPlugin, cfg.clone()).await
+    #[cfg(feature = "coding")]
+    if let ModuleSpec::Skills(cfg) = spec {
+        let reg_fiber = ctx.try_plugin(SkillRegistry::plugin(), SkillRegistryConfig::default())?;
+        if let Err(err) = wait_fiber(id, &reg_fiber).await {
+            reg_fiber.dispose().await;
+            return Err(err);
         }
-        #[cfg(feature = "coding")]
-        ModuleSpec::ToolsCoding(ref cfg) => {
-            mount_single_and_wait(ctx, id, CodingToolsPlugin, cfg.clone()).await
-        }
-        #[cfg(feature = "coding")]
-        ModuleSpec::ToolSearch(ref cfg) => {
-            mount_single_and_wait(ctx, id, ToolSearchPlugin, cfg.clone()).await
-        }
-        #[cfg(feature = "coding")]
-        ModuleSpec::Codemode(ref cfg) => {
-            mount_single_and_wait(ctx, id, CodemodePlugin, cfg.clone()).await
-        }
-        #[cfg(feature = "coding")]
-        ModuleSpec::Mcp(ref cfg) => {
-            mount_single_and_wait(ctx, id, McpManager::plugin(), cfg.clone()).await
-        }
-        #[cfg(feature = "coding")]
-        ModuleSpec::Skills(ref cfg) => {
-            let reg_fiber =
-                ctx.try_plugin(SkillRegistry::plugin(), SkillRegistryConfig::default())?;
-            if let Err(err) = reg_fiber.wait_settled().await {
+        let plugin_fiber = match ctx.try_plugin(SkillsPlugin, cfg.clone()) {
+            Ok(f) => f,
+            Err(err) => {
                 reg_fiber.dispose().await;
-                return Err(SpinePluginError::Lifecycle {
-                    id: id.to_string(),
-                    reason: err.to_string(),
-                });
+                return Err(err.into());
             }
-            let plugin_fiber = match ctx.try_plugin(SkillsPlugin, cfg.clone()) {
-                Ok(f) => f,
-                Err(err) => {
-                    reg_fiber.dispose().await;
-                    return Err(err.into());
-                }
-            };
-            if let Err(err) = plugin_fiber.wait_settled().await {
-                plugin_fiber.dispose().await;
-                reg_fiber.dispose().await;
-                return Err(SpinePluginError::Lifecycle {
-                    id: id.to_string(),
-                    reason: err.to_string(),
-                });
-            }
-            Ok(vec![reg_fiber, plugin_fiber])
+        };
+        if let Err(err) = wait_fiber(id, &plugin_fiber).await {
+            dispose_fibers(vec![reg_fiber, plugin_fiber]).await;
+            return Err(err);
         }
-        #[cfg(feature = "coding")]
-        ModuleSpec::Instructions(ref cfg) => {
-            mount_single_and_wait(ctx, id, AgentInstructions::plugin(), cfg.clone()).await
-        }
-        #[cfg(feature = "compaction")]
-        ModuleSpec::Compaction(ref cfg) => {
-            mount_single_and_wait(ctx, id, CompactionRuntime::plugin(), cfg.clone()).await
-        }
-        #[cfg(feature = "session-title")]
-        ModuleSpec::SessionTitle(ref cfg) => {
-            mount_single_and_wait(ctx, id, SessionTitleRuntime::plugin(), cfg.clone()).await
-        }
-        #[cfg(feature = "trajectory")]
-        ModuleSpec::Trajectory(ref cfg) => {
-            mount_single_and_wait(ctx, id, TrajectoryRuntime::plugin(), cfg.clone()).await
-        }
-        #[cfg(feature = "trajectory")]
-        ModuleSpec::RepeatGuard(ref cfg) => {
-            mount_single_and_wait(ctx, id, RepeatToolGuardPlugin, cfg.clone()).await
+        return Ok(vec![reg_fiber, plugin_fiber]);
+    }
+
+    let fibers = mount_module_spawn(ctx, spec)?;
+    for fiber in &fibers {
+        if let Err(err) = wait_fiber(id, fiber).await {
+            dispose_fibers(fibers).await;
+            return Err(err);
         }
     }
+    Ok(fibers)
 }
 
 /// 内置 Cordis 模块控制器服务（`"spinePlugins"`）。
@@ -383,11 +407,11 @@ pub struct SpinePlugins {
 impl SpinePlugins {
     pub(crate) fn initialize(
         ctx: Context,
-        specs: Vec<(SpineModuleMeta, ModuleSpec)>,
+        specs: Vec<ModuleSpec>,
         raw_disabled: Vec<String>,
     ) -> Result<Arc<Self>, CordisError> {
         let normalized_disabled = normalize_disabled_plugins(raw_disabled);
-        let available_ids: HashSet<&str> = specs.iter().map(|(m, _)| m.id.as_str()).collect();
+        let available_ids: HashSet<&str> = specs.iter().map(|s| s.meta().0).collect();
         let mut disabled_set: HashSet<String> = HashSet::new();
         let mut startup_errors = Vec::new();
         let logger = ctx.logger_named("spine-plugins");
@@ -409,8 +433,9 @@ impl SpinePlugins {
         }
 
         let mut slots = Vec::with_capacity(specs.len());
-        for (meta, spec) in specs {
-            let fibers = if disabled_set.contains(&meta.id) {
+        for spec in specs {
+            let meta = spec.meta();
+            let fibers = if disabled_set.contains(meta.0) {
                 Vec::new()
             } else {
                 mount_module_spawn(&ctx, &spec)?
@@ -435,13 +460,7 @@ impl SpinePlugins {
     pub fn list(&self) -> Vec<SpineModuleStatus> {
         let mut out: Vec<SpineModuleStatus> = PROTECTED_MODULES
             .iter()
-            .map(|(id, label, desc)| SpineModuleStatus {
-                id: (*id).to_string(),
-                label: (*label).to_string(),
-                description: (*desc).to_string(),
-                protected: true,
-                enabled: true,
-            })
+            .map(|&m| module_status(m, true, true))
             .collect();
         let slots = self.slots.lock().unwrap();
         out.extend(slots.iter().map(ModuleSlot::status));
@@ -456,20 +475,11 @@ impl SpinePlugins {
 
     /// 查询单个模块状态。
     pub fn get(&self, id: &str) -> Option<SpineModuleStatus> {
-        if let Some((pid, label, desc)) = PROTECTED_MODULES.iter().find(|(pid, _, _)| *pid == id) {
-            return Some(SpineModuleStatus {
-                id: (*pid).to_string(),
-                label: (*label).to_string(),
-                description: (*desc).to_string(),
-                protected: true,
-                enabled: true,
-            });
+        if let Some(&entry) = PROTECTED_MODULES.iter().find(|(pid, _, _)| *pid == id) {
+            return Some(module_status(entry, true, true));
         }
         let slots = self.slots.lock().unwrap();
-        slots
-            .iter()
-            .find(|s| s.meta.id == id)
-            .map(ModuleSlot::status)
+        slots.iter().find(|s| s.id() == id).map(ModuleSlot::status)
     }
 
     pub fn is_protected(&self, id: &str) -> bool {
@@ -484,7 +494,7 @@ impl SpinePlugins {
             .lock()
             .unwrap()
             .iter()
-            .find(|s| s.meta.id == id)
+            .find(|s| s.id() == id)
             .is_some_and(ModuleSlot::is_enabled)
     }
 
@@ -495,7 +505,7 @@ impl SpinePlugins {
             slots
                 .iter()
                 .filter(|s| !s.is_enabled())
-                .map(|s| s.meta.id.clone()),
+                .map(|s| s.id().to_string()),
         )
     }
 
@@ -523,7 +533,7 @@ impl SpinePlugins {
 
         let action = {
             let mut slots = self.slots.lock().unwrap();
-            let Some(slot) = slots.iter_mut().find(|s| s.meta.id == id) else {
+            let Some(slot) = slots.iter_mut().find(|s| s.id() == id) else {
                 return Err(SpinePluginError::UnknownModule(id.to_string()));
             };
             let currently_enabled = slot.is_enabled();
@@ -559,45 +569,28 @@ impl SpinePlugins {
 
         match action {
             Action::Noop(stale) => {
-                for fiber in stale.into_iter().rev() {
-                    fiber.dispose().await;
-                }
-                Ok(false)
+                dispose_fibers(stale).await;
+                return Ok(false);
             }
             Action::Disable(fibers) => {
-                for fiber in fibers.into_iter().rev() {
-                    fiber.dispose().await;
-                }
-                self.ctx.emit(
-                    EVENT_SPINE_PLUGINS_CHANGE,
-                    SpinePluginsChangeEvent {
-                        id: id.to_string(),
-                        enabled: false,
-                    },
-                );
-                Ok(true)
+                dispose_fibers(fibers).await;
             }
             Action::Enable { old_fibers, spec } => {
-                for fiber in old_fibers.into_iter().rev() {
-                    fiber.dispose().await;
-                }
+                dispose_fibers(old_fibers).await;
                 let fibers = mount_module_and_wait(&self.ctx, id, &spec).await?;
-                {
-                    let mut slots = self.slots.lock().unwrap();
-                    if let Some(slot) = slots.iter_mut().find(|s| s.meta.id == id) {
-                        slot.fibers = fibers;
-                    }
+                if let Some(slot) = self.slots.lock().unwrap().iter_mut().find(|s| s.id() == id) {
+                    slot.fibers = fibers;
                 }
-                self.ctx.emit(
-                    EVENT_SPINE_PLUGINS_CHANGE,
-                    SpinePluginsChangeEvent {
-                        id: id.to_string(),
-                        enabled: true,
-                    },
-                );
-                Ok(true)
             }
         }
+        self.ctx.emit(
+            EVENT_SPINE_PLUGINS_CHANGE,
+            SpinePluginsChangeEvent {
+                id: id.to_string(),
+                enabled,
+            },
+        );
+        Ok(true)
     }
 }
 

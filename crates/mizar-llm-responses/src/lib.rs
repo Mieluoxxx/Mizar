@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cordis::{BoxError, BoxFuture, Cleanup, Context, Inject, Plugin};
-use futures::channel::mpsc;
 use mizar_llm::{
     BoxChunkStream, CacheRetention, ContentBlock, ContentBlockKind, FinishReason, GenerateOptions,
     ImageAttachment, LlmAdapter, LlmContextExt, LlmError, LlmErrorCode, Message, ModelCatalog,
@@ -16,8 +15,9 @@ use mizar_llm::{
     push_session_affinity_headers, resolve_cache_retention,
 };
 use mizar_llm_http::{
-    DEFAULT_IDLE_TIMEOUT, SseRequest, SseStreamDecoder, discover_models_http, resolve_credential,
-    shared_http_client, spawn_sse_stream, trim_base_url,
+    DEFAULT_IDLE_TIMEOUT, SseRequest, SseStreamDecoder, discover_models_or_cached,
+    error_chunk_stream, provider_info, resolve_credential, shared_http_client, spawn_sse_stream,
+    trim_base_url,
 };
 use serde_json::{Value, json};
 
@@ -154,16 +154,7 @@ fn to_wire_inner(message: &Message, replay_target: Option<(&str, &str)>) -> Vec<
                     ContentBlock::Reasoning { .. } => {}
                     ContentBlock::Text { text } => {
                         if !text.is_empty() {
-                            items.push(json!({
-                                "type": "message",
-                                "role": "assistant",
-                                "status": "completed",
-                                "content": [{
-                                    "type": "output_text",
-                                    "text": text,
-                                    "annotations": [],
-                                }],
-                            }));
+                            items.push(assistant_text_item(text));
                         }
                     }
                     ContentBlock::ToolCall {
@@ -182,16 +173,7 @@ fn to_wire_inner(message: &Message, replay_target: Option<(&str, &str)>) -> Vec<
             }
 
             if items.is_empty() && !blocks.is_empty() {
-                items.push(json!({
-                    "type": "message",
-                    "role": "assistant",
-                    "status": "completed",
-                    "content": [{
-                        "type": "output_text",
-                        "text": "",
-                        "annotations": [],
-                    }],
-                }));
+                items.push(assistant_text_item(""));
             }
             items
         }
@@ -206,6 +188,25 @@ fn to_wire_inner(message: &Message, replay_target: Option<(&str, &str)>) -> Vec<
             "content": content,
         })],
     }
+}
+
+fn non_empty_str<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
+    val.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn assistant_text_item(text: &str) -> Value {
+    json!({
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{
+            "type": "output_text",
+            "text": text,
+            "annotations": [],
+        }],
+    })
 }
 
 fn input_content(text: &str, images: &[ImageAttachment], tool_result: bool) -> Value {
@@ -227,10 +228,7 @@ fn input_content(text: &str, images: &[ImageAttachment], tool_result: bool) -> V
 
 fn has_encrypted_reasoning(item: &Value) -> bool {
     item.get("type").and_then(Value::as_str) == Some("reasoning")
-        && item
-            .get("encrypted_content")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
+        && non_empty_str(item, "encrypted_content").is_some()
 }
 
 fn clamp_message_id(id: &str) -> String {
@@ -252,11 +250,7 @@ fn normalize_reasoning_item(item: &Value) -> Option<Value> {
     }
     let mut obj = serde_json::Map::new();
     obj.insert("type".to_string(), json!("reasoning"));
-    if let Some(id) = item
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(id) = non_empty_str(item, "id") {
         obj.insert("id".to_string(), json!(id));
     }
     let summary = item
@@ -268,11 +262,7 @@ fn normalize_reasoning_item(item: &Value) -> Option<Value> {
     if let Some(content) = item.get("content").filter(|v| v.is_array()) {
         obj.insert("content".to_string(), content.clone());
     }
-    if let Some(enc) = item
-        .get("encrypted_content")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(enc) = non_empty_str(item, "encrypted_content") {
         obj.insert("encrypted_content".to_string(), json!(enc));
     }
     Some(Value::Object(obj))
@@ -291,16 +281,8 @@ fn message_text_parts(item: &Value) -> impl Iterator<Item = &str> {
 }
 
 fn normalize_message_item(item: &Value, fallback_text: &str) -> Option<Value> {
-    let role = item
-        .get("role")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("assistant");
-    let status = item
-        .get("status")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("completed");
+    let role = non_empty_str(item, "role").unwrap_or("assistant");
+    let status = non_empty_str(item, "status").unwrap_or("completed");
 
     let mut parts = Vec::new();
     if let Some(content_arr) = item.get("content").and_then(Value::as_array) {
@@ -345,18 +327,10 @@ fn normalize_message_item(item: &Value, fallback_text: &str) -> Option<Value> {
     obj.insert("type".to_string(), json!("message"));
     obj.insert("role".to_string(), json!(role));
     obj.insert("status".to_string(), json!(status));
-    if let Some(id) = item
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(id) = non_empty_str(item, "id") {
         obj.insert("id".to_string(), json!(clamp_message_id(id)));
     }
-    if let Some(phase) = item
-        .get("phase")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(phase) = non_empty_str(item, "phase") {
         obj.insert("phase".to_string(), json!(phase));
     }
     obj.insert("content".to_string(), Value::Array(parts));
@@ -441,10 +415,11 @@ fn make_json_schema_node_strict(schema: &mut Value) -> bool {
     let Some(obj) = schema.as_object_mut() else {
         return false;
     };
-    for key in UNSUPPORTED_STRICT_SCHEMA_KEYS {
-        if obj.contains_key(*key) {
-            return false;
-        }
+    if UNSUPPORTED_STRICT_SCHEMA_KEYS
+        .iter()
+        .any(|key| obj.contains_key(*key))
+    {
+        return false;
     }
     if !obj.contains_key("type") && !obj.contains_key("anyOf") && !obj.contains_key("enum") {
         return false;
@@ -481,19 +456,15 @@ fn make_json_schema_node_strict(schema: &mut Value) -> bool {
         return false;
     }
 
-    let required_set: HashSet<String> = match obj.get("required") {
-        None => HashSet::new(),
-        Some(Value::Array(arr)) => {
-            let mut set = HashSet::with_capacity(arr.len());
-            for v in arr {
-                let Some(name) = v.as_str() else {
-                    return false;
-                };
-                set.insert(name.to_string());
-            }
-            set
-        }
-        Some(_) => return false,
+    let Some(required_set): Option<HashSet<String>> = (match obj.get("required") {
+        None => Some(HashSet::new()),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .map(|v| v.as_str().map(ToString::to_string))
+            .collect(),
+        Some(_) => None,
+    }) else {
+        return false;
     };
 
     if !obj.contains_key("properties") {
@@ -576,14 +547,14 @@ fn convert_responses_tool(tool: &ToolSchema, strict: Option<Value>) -> Value {
     wire
 }
 
-fn effort_str(effort: ReasoningEffort) -> Option<&'static str> {
+fn effort_str(effort: ReasoningEffort) -> &'static str {
     match effort {
-        ReasoningEffort::Off => Some("none"),
-        ReasoningEffort::Minimal => Some("minimal"),
-        ReasoningEffort::Low => Some("low"),
-        ReasoningEffort::Medium => Some("medium"),
-        ReasoningEffort::High => Some("high"),
-        ReasoningEffort::XHigh | ReasoningEffort::Max => Some("xhigh"),
+        ReasoningEffort::Off => "none",
+        ReasoningEffort::Minimal => "minimal",
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium => "medium",
+        ReasoningEffort::High => "high",
+        ReasoningEffort::XHigh | ReasoningEffort::Max => "xhigh",
     }
 }
 
@@ -601,20 +572,7 @@ fn build_request_body_with(
     model: &str,
     mut strict_schema: impl FnMut(&Value) -> Option<Value>,
 ) -> Value {
-    let mut sys_parts = Vec::new();
-    if let Some(sys) = &options.system
-        && !sys.is_empty()
-    {
-        sys_parts.push(sys.as_str());
-    }
-    for m in &options.messages {
-        if let Message::System { content } = m
-            && !content.is_empty()
-        {
-            sys_parts.push(content.as_str());
-        }
-    }
-    let instructions = sys_parts.join("\n\n");
+    let instructions = options.joined_system();
     let instruction_role = if config.supports_developer_role {
         "developer"
     } else {
@@ -673,8 +631,8 @@ fn build_request_body_with(
     }
     if config.supports_reasoning_effort
         && let Some(requested_effort) = options.reasoning_effort
-        && let Some(effort) = effort_str(requested_effort)
     {
+        let effort = effort_str(requested_effort);
         if requested_effort == ReasoningEffort::Off {
             body["reasoning"] = json!({ "effort": effort });
         } else {
@@ -698,12 +656,6 @@ fn build_request_body_with(
         body["tools"] = Value::Array(tools);
     }
     body
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ResponsesFinishPhase {
-    Pending,
-    Emitted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -837,6 +789,35 @@ fn validate_function_call(
     }
 }
 
+fn join_item_texts(item: &Value, key: &str) -> String {
+    item.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        })
+        .unwrap_or_default()
+}
+
+fn emit_completed_block(
+    index: usize,
+    started: bool,
+    block: ContentBlock,
+    emit: &mut dyn FnMut(StreamChunk) -> bool,
+) -> bool {
+    if !started
+        && !emit(StreamChunk::BlockStart {
+            index,
+            kind: block.kind(),
+        })
+    {
+        return false;
+    }
+    emit(StreamChunk::BlockEnd { index, block })
+}
+
 /// OpenAI Responses SSE 解码器。
 pub struct ResponsesSseDecoder {
     provider: String,
@@ -851,7 +832,7 @@ pub struct ResponsesSseDecoder {
     tool_error: Option<LlmError>,
     saw_terminal_response: bool,
     finish_reason: Option<FinishReason>,
-    finish_phase: ResponsesFinishPhase,
+    finished: bool,
 }
 
 impl ResponsesSseDecoder {
@@ -869,7 +850,7 @@ impl ResponsesSseDecoder {
             tool_error: None,
             saw_terminal_response: false,
             finish_reason: None,
-            finish_phase: ResponsesFinishPhase::Pending,
+            finished: false,
         }
     }
 
@@ -877,6 +858,107 @@ impl ResponsesSseDecoder {
         let idx = self.next_index;
         self.next_index += 1;
         idx
+    }
+
+    fn insert_slot(&mut self, key: SlotKey, item_id: Option<&str>, slot: ActiveSlot) {
+        if let Some(id) = item_id.filter(|s| !s.is_empty()) {
+            self.item_id_to_slot.insert(id.to_string(), key.clone());
+        }
+        self.active_slots.insert(key, slot);
+    }
+
+    fn resolve_or_create_key(
+        &self,
+        output_index: Option<usize>,
+        item_id: Option<&str>,
+        fallback: SlotKey,
+    ) -> SlotKey {
+        self.resolve_slot_key(output_index, item_id, Some(&fallback))
+            .or_else(|| output_index.map(SlotKey::OutputIndex))
+            .or_else(|| {
+                item_id
+                    .filter(|s| !s.is_empty())
+                    .map(|s| SlotKey::ItemId(s.to_string()))
+            })
+            .unwrap_or(fallback)
+    }
+
+    fn handle_text_delta(
+        &mut self,
+        is_reasoning: bool,
+        output_index: Option<usize>,
+        item_id: Option<&str>,
+        delta: &str,
+        emit: &mut dyn FnMut(StreamChunk) -> bool,
+    ) -> bool {
+        let fallback = if is_reasoning {
+            SlotKey::FallbackReasoning
+        } else {
+            SlotKey::FallbackText
+        };
+        let key = self.resolve_or_create_key(output_index, item_id, fallback);
+        if !self.active_slots.contains_key(&key) {
+            let stream_idx = self.alloc_index();
+            let clean_id = item_id.filter(|s| !s.is_empty()).map(ToString::to_string);
+            let slot = if is_reasoning {
+                ActiveSlot::Reasoning {
+                    stream_idx,
+                    output_index,
+                    item_id: clean_id,
+                    started: false,
+                    text: String::new(),
+                }
+            } else {
+                ActiveSlot::Message {
+                    stream_idx,
+                    output_index,
+                    item_id: clean_id,
+                    phase: None,
+                    started: false,
+                    text: String::new(),
+                }
+            };
+            self.insert_slot(key.clone(), item_id, slot);
+        }
+        let (idx, started, text) = match self.active_slots.get_mut(&key) {
+            Some(ActiveSlot::Reasoning {
+                stream_idx,
+                started,
+                text,
+                ..
+            }) if is_reasoning => (*stream_idx, started, text),
+            Some(ActiveSlot::Message {
+                stream_idx,
+                started,
+                text,
+                ..
+            }) if !is_reasoning => (*stream_idx, started, text),
+            _ => return true,
+        };
+        if !*started {
+            *started = true;
+            let kind = if is_reasoning {
+                ContentBlockKind::Reasoning
+            } else {
+                ContentBlockKind::Text
+            };
+            if !emit(StreamChunk::BlockStart { index: idx, kind }) {
+                return false;
+            }
+        }
+        text.push_str(delta);
+        let chunk = if is_reasoning {
+            StreamChunk::ReasoningDelta {
+                index: idx,
+                text: delta.to_string(),
+            }
+        } else {
+            StreamChunk::TextDelta {
+                index: idx,
+                text: delta.to_string(),
+            }
+        };
+        emit(chunk)
     }
 
     fn resolve_slot_key(
@@ -1020,10 +1102,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
             "response.output_item.added" => {
                 if let Some(item) = payload.get("item") {
                     let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-                    let item_id = item
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty());
+                    let item_id = non_empty_str(item, "id");
                     let slot_key = self
                         .resolve_slot_key(output_index, item_id, None)
                         .or_else(|| output_index.map(SlotKey::OutputIndex))
@@ -1034,11 +1113,9 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                             let key = slot_key.unwrap_or(SlotKey::FallbackReasoning);
                             if !self.active_slots.contains_key(&key) {
                                 let stream_idx = self.alloc_index();
-                                if let Some(id) = item_id {
-                                    self.item_id_to_slot.insert(id.to_string(), key.clone());
-                                }
-                                self.active_slots.insert(
+                                self.insert_slot(
                                     key,
+                                    item_id,
                                     ActiveSlot::Reasoning {
                                         stream_idx,
                                         output_index,
@@ -1053,16 +1130,10 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                             let key = slot_key.unwrap_or(SlotKey::FallbackText);
                             if !self.active_slots.contains_key(&key) {
                                 let stream_idx = self.alloc_index();
-                                let phase = item
-                                    .get("phase")
-                                    .and_then(Value::as_str)
-                                    .filter(|s| !s.is_empty())
-                                    .map(ToString::to_string);
-                                if let Some(id) = item_id {
-                                    self.item_id_to_slot.insert(id.to_string(), key.clone());
-                                }
-                                self.active_slots.insert(
+                                let phase = non_empty_str(item, "phase").map(ToString::to_string);
+                                self.insert_slot(
                                     key,
+                                    item_id,
                                     ActiveSlot::Message {
                                         stream_idx,
                                         output_index,
@@ -1085,21 +1156,15 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                                 return Ok(false);
                             }
                             let stream_idx = self.alloc_index();
-                            let call_id = item
-                                .get("call_id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            let name = item
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            let args = item
-                                .get("arguments")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
+                            let str_field = |k: &str| {
+                                item.get(k)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string()
+                            };
+                            let call_id = str_field("call_id");
+                            let name = str_field("name");
+                            let args = str_field("arguments");
 
                             if !emit(StreamChunk::BlockStart {
                                 index: stream_idx,
@@ -1118,11 +1183,9 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                                 return Ok(true);
                             }
 
-                            if let Some(id) = item_id {
-                                self.item_id_to_slot.insert(id.to_string(), key.clone());
-                            }
-                            self.active_slots.insert(
+                            self.insert_slot(
                                 key,
+                                item_id,
                                 ActiveSlot::FunctionCall {
                                     stream_idx,
                                     output_index,
@@ -1138,63 +1201,16 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                 }
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                if let Some(delta) = payload.get("delta").and_then(Value::as_str)
-                    && !delta.is_empty()
+                if let Some(delta) = non_empty_str(&payload, "delta")
+                    && !self.handle_text_delta(
+                        true,
+                        output_index,
+                        payload.get("item_id").and_then(Value::as_str),
+                        delta,
+                        emit,
+                    )
                 {
-                    let item_id = payload.get("item_id").and_then(Value::as_str);
-                    let key = self
-                        .resolve_slot_key(output_index, item_id, Some(&SlotKey::FallbackReasoning))
-                        .unwrap_or_else(|| {
-                            output_index
-                                .map(SlotKey::OutputIndex)
-                                .or_else(|| {
-                                    item_id
-                                        .filter(|s| !s.is_empty())
-                                        .map(|s| SlotKey::ItemId(s.to_string()))
-                                })
-                                .unwrap_or(SlotKey::FallbackReasoning)
-                        });
-                    if !self.active_slots.contains_key(&key) {
-                        let stream_idx = self.alloc_index();
-                        if let Some(id) = item_id.filter(|s| !s.is_empty()) {
-                            self.item_id_to_slot.insert(id.to_string(), key.clone());
-                        }
-                        self.active_slots.insert(
-                            key.clone(),
-                            ActiveSlot::Reasoning {
-                                stream_idx,
-                                output_index,
-                                item_id: item_id.filter(|s| !s.is_empty()).map(ToString::to_string),
-                                started: false,
-                                text: String::new(),
-                            },
-                        );
-                    }
-                    if let Some(ActiveSlot::Reasoning {
-                        stream_idx,
-                        started,
-                        text,
-                        ..
-                    }) = self.active_slots.get_mut(&key)
-                    {
-                        let idx = *stream_idx;
-                        if !*started {
-                            *started = true;
-                            if !emit(StreamChunk::BlockStart {
-                                index: idx,
-                                kind: ContentBlockKind::Reasoning,
-                            }) {
-                                return Ok(true);
-                            }
-                        }
-                        text.push_str(delta);
-                        if !emit(StreamChunk::ReasoningDelta {
-                            index: idx,
-                            text: delta.to_string(),
-                        }) {
-                            return Ok(true);
-                        }
-                    }
+                    return Ok(true);
                 }
             }
             "response.reasoning_summary_part.done" => {
@@ -1222,64 +1238,16 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                 }
             }
             "response.output_text.delta" | "response.refusal.delta" => {
-                if let Some(delta) = payload.get("delta").and_then(Value::as_str)
-                    && !delta.is_empty()
+                if let Some(delta) = non_empty_str(&payload, "delta")
+                    && !self.handle_text_delta(
+                        false,
+                        output_index,
+                        payload.get("item_id").and_then(Value::as_str),
+                        delta,
+                        emit,
+                    )
                 {
-                    let item_id = payload.get("item_id").and_then(Value::as_str);
-                    let key = self
-                        .resolve_slot_key(output_index, item_id, Some(&SlotKey::FallbackText))
-                        .unwrap_or_else(|| {
-                            output_index
-                                .map(SlotKey::OutputIndex)
-                                .or_else(|| {
-                                    item_id
-                                        .filter(|s| !s.is_empty())
-                                        .map(|s| SlotKey::ItemId(s.to_string()))
-                                })
-                                .unwrap_or(SlotKey::FallbackText)
-                        });
-                    if !self.active_slots.contains_key(&key) {
-                        let stream_idx = self.alloc_index();
-                        if let Some(id) = item_id.filter(|s| !s.is_empty()) {
-                            self.item_id_to_slot.insert(id.to_string(), key.clone());
-                        }
-                        self.active_slots.insert(
-                            key.clone(),
-                            ActiveSlot::Message {
-                                stream_idx,
-                                output_index,
-                                item_id: item_id.filter(|s| !s.is_empty()).map(ToString::to_string),
-                                phase: None,
-                                started: false,
-                                text: String::new(),
-                            },
-                        );
-                    }
-                    if let Some(ActiveSlot::Message {
-                        stream_idx,
-                        started,
-                        text,
-                        ..
-                    }) = self.active_slots.get_mut(&key)
-                    {
-                        let idx = *stream_idx;
-                        if !*started {
-                            *started = true;
-                            if !emit(StreamChunk::BlockStart {
-                                index: idx,
-                                kind: ContentBlockKind::Text,
-                            }) {
-                                return Ok(true);
-                            }
-                        }
-                        text.push_str(delta);
-                        if !emit(StreamChunk::TextDelta {
-                            index: idx,
-                            text: delta.to_string(),
-                        }) {
-                            return Ok(true);
-                        }
-                    }
+                    return Ok(true);
                 }
             }
             "response.function_call_arguments.delta" => {
@@ -1287,20 +1255,14 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                 if !item_id.is_empty() && self.completed_items.contains(item_id) {
                     return Ok(false);
                 }
-                if let Some(delta) = payload.get("delta").and_then(Value::as_str)
-                    && !delta.is_empty()
-                {
-                    let fallback =
-                        (!item_id.is_empty()).then(|| SlotKey::ItemId(item_id.to_string()));
-                    let key = self
-                        .resolve_slot_key(
-                            output_index,
-                            (!item_id.is_empty()).then_some(item_id),
-                            fallback.as_ref(),
-                        )
+                if let Some(delta) = non_empty_str(&payload, "delta") {
+                    let non_empty_id = (!item_id.is_empty()).then_some(item_id);
+                    let fallback = non_empty_id.map(|id| SlotKey::ItemId(id.to_string()));
+                    let Some(key) = self
+                        .resolve_slot_key(output_index, non_empty_id, fallback.as_ref())
                         .or_else(|| output_index.map(SlotKey::OutputIndex))
-                        .or(fallback);
-                    let Some(key) = key else {
+                        .or(fallback)
+                    else {
                         return Ok(false);
                     };
                     if !self.active_slots.contains_key(&key) {
@@ -1311,12 +1273,9 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                         }) {
                             return Ok(true);
                         }
-                        if !item_id.is_empty() {
-                            self.item_id_to_slot
-                                .insert(item_id.to_string(), key.clone());
-                        }
-                        self.active_slots.insert(
+                        self.insert_slot(
                             key.clone(),
+                            non_empty_id,
                             ActiveSlot::FunctionCall {
                                 stream_idx,
                                 output_index,
@@ -1382,26 +1341,8 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                                 }) => (stream_idx, output_index.or(slot_oi), started, text),
                                 _ => (self.alloc_index(), output_index, false, String::new()),
                             };
-                            let summary_text = item
-                                .get("summary")
-                                .and_then(Value::as_array)
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|s| s.get("text").and_then(Value::as_str))
-                                        .collect::<Vec<_>>()
-                                        .join("\n\n")
-                                })
-                                .unwrap_or_default();
-                            let content_text = item
-                                .get("content")
-                                .and_then(Value::as_array)
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|c| c.get("text").and_then(Value::as_str))
-                                        .collect::<Vec<_>>()
-                                        .join("\n\n")
-                                })
-                                .unwrap_or_default();
+                            let summary_text = join_item_texts(item, "summary");
+                            let content_text = join_item_texts(item, "content");
                             let final_text = if !summary_text.is_empty() {
                                 summary_text
                             } else if !content_text.is_empty() {
@@ -1409,21 +1350,15 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                             } else {
                                 slot_text
                             };
-                            if started || !final_text.is_empty() {
-                                if !started
-                                    && !emit(StreamChunk::BlockStart {
-                                        index: stream_idx,
-                                        kind: ContentBlockKind::Reasoning,
-                                    })
-                                {
-                                    return Ok(true);
-                                }
-                                if !emit(StreamChunk::BlockEnd {
-                                    index: stream_idx,
-                                    block: ContentBlock::Reasoning { text: final_text },
-                                }) {
-                                    return Ok(true);
-                                }
+                            if (started || !final_text.is_empty())
+                                && !emit_completed_block(
+                                    stream_idx,
+                                    started,
+                                    ContentBlock::Reasoning { text: final_text },
+                                    emit,
+                                )
+                            {
+                                return Ok(true);
                             }
                             if let Some(norm) = normalize_reasoning_item(item) {
                                 self.completed_output_items.upsert(
@@ -1467,23 +1402,17 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                             } else {
                                 slot_text
                             };
-                            if started || !final_text.is_empty() {
-                                if !started
-                                    && !emit(StreamChunk::BlockStart {
-                                        index: stream_idx,
-                                        kind: ContentBlockKind::Text,
-                                    })
-                                {
-                                    return Ok(true);
-                                }
-                                if !emit(StreamChunk::BlockEnd {
-                                    index: stream_idx,
-                                    block: ContentBlock::Text {
+                            if (started || !final_text.is_empty())
+                                && !emit_completed_block(
+                                    stream_idx,
+                                    started,
+                                    ContentBlock::Text {
                                         text: final_text.clone(),
                                     },
-                                }) {
-                                    return Ok(true);
-                                }
+                                    emit,
+                                )
+                            {
+                                return Ok(true);
                             }
                             if let Some(mut norm) = normalize_message_item(item, &final_text) {
                                 if norm.get("phase").is_none()
@@ -1507,12 +1436,10 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                             {
                                 return Ok(false);
                             }
-                            let slot = self.remove_slot(
-                                output_index,
-                                (!id_str.is_empty()).then_some(id_str),
-                                None,
-                                |slot| matches!(slot, ActiveSlot::FunctionCall { .. }),
-                            );
+                            let non_empty_id = (!id_str.is_empty()).then_some(id_str);
+                            let slot = self.remove_slot(output_index, non_empty_id, None, |slot| {
+                                matches!(slot, ActiveSlot::FunctionCall { .. })
+                            });
                             let (
                                 stream_idx,
                                 slot_output_index,
@@ -1545,19 +1472,13 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                                     String::new(),
                                 ),
                             };
-                            if let Some(cid) = item.get("call_id").and_then(Value::as_str)
-                                && !cid.is_empty()
-                            {
+                            if let Some(cid) = non_empty_str(item, "call_id") {
                                 call_id = cid.to_string();
                             }
-                            if let Some(n) = item.get("name").and_then(Value::as_str)
-                                && !n.is_empty()
-                            {
+                            if let Some(n) = non_empty_str(item, "name") {
                                 name = n.to_string();
                             }
-                            if let Some(args) = item.get("arguments").and_then(Value::as_str)
-                                && !args.is_empty()
-                            {
+                            if let Some(args) = non_empty_str(item, "arguments") {
                                 arguments = args.to_string();
                             }
                             if !had_slot
@@ -1589,7 +1510,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                             let norm =
                                 normalize_function_call_item(id_str, &call_id, &name, &arguments);
                             self.completed_output_items.upsert(
-                                (!id_str.is_empty()).then_some(id_str),
+                                non_empty_id,
                                 slot_output_index,
                                 stream_idx,
                                 norm,
@@ -1670,7 +1591,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
 
     fn on_finish(&mut self, emit: &mut dyn FnMut(StreamChunk) -> bool) -> Result<(), LlmError> {
         self.on_eof_without_done()?;
-        if self.finish_phase == ResponsesFinishPhase::Emitted {
+        if self.finished {
             return Ok(());
         }
         if self.finish_reason != Some(FinishReason::MaxTokens) {
@@ -1687,7 +1608,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                 ));
             }
         }
-        self.finish_phase = ResponsesFinishPhase::Emitted;
+        self.finished = true;
 
         self.item_id_to_slot.clear();
         for (_, slot) in self.active_slots.drain() {
@@ -1701,26 +1622,21 @@ impl SseStreamDecoder for ResponsesSseDecoder {
             } = slot
                 && !text.is_empty()
             {
-                let raw_msg = json!({
-                    "type": "message",
-                    "role": "assistant",
-                    "status": "completed",
-                    "id": item_id,
-                    "phase": phase,
-                    "content": [{
-                        "type": "output_text",
-                        "text": text,
-                        "annotations": [],
-                    }],
-                });
-                if let Some(norm) = normalize_message_item(&raw_msg, &text) {
-                    self.completed_output_items.upsert(
-                        item_id.as_deref(),
-                        output_index,
-                        stream_idx,
-                        norm,
-                    );
+                let mut norm = assistant_text_item(&text);
+                if let Some(obj) = norm.as_object_mut() {
+                    if let Some(id) = item_id.as_deref().filter(|s| !s.is_empty()) {
+                        obj.insert("id".to_string(), json!(clamp_message_id(id)));
+                    }
+                    if let Some(p) = phase.as_deref().filter(|s| !s.is_empty()) {
+                        obj.insert("phase".to_string(), json!(p));
+                    }
                 }
+                self.completed_output_items.upsert(
+                    item_id.as_deref(),
+                    output_index,
+                    stream_idx,
+                    norm,
+                );
             }
         }
 
@@ -1874,16 +1790,12 @@ impl LlmAdapter for ResponsesAdapter {
     }
 
     fn info(&self) -> Option<ProviderInfo> {
-        Some(ProviderInfo {
-            id: self.config.provider.clone(),
-            name: self
-                .config
-                .display_name
-                .clone()
-                .unwrap_or_else(|| self.config.provider.clone()),
-            protocol: PROTOCOL_RESPONSES.to_string(),
-            models: self.models.as_slice().to_vec(),
-        })
+        Some(provider_info(
+            &self.config.provider,
+            self.config.display_name.as_deref(),
+            PROTOCOL_RESPONSES,
+            &self.models,
+        ))
     }
 
     fn discover_models(&self) -> BoxFuture<'static, Result<Vec<ModelInfo>, LlmError>> {
@@ -1894,28 +1806,22 @@ impl LlmAdapter for ResponsesAdapter {
         &self,
         extra_headers: &[(String, String)],
     ) -> BoxFuture<'static, Result<Vec<ModelInfo>, LlmError>> {
-        if !self.models.as_slice().is_empty() {
-            let models = self.models.as_slice().to_vec();
-            return Box::pin(async move { Ok(models) });
-        }
-        let api_key = match self.resolve_api_key() {
-            Ok(k) => k,
-            Err(e) => return Box::pin(async move { Err(e) }),
+        let (url, headers) = if self.models.as_slice().is_empty() {
+            (
+                format!("{}/models", trim_base_url(&self.base_url)),
+                self.resolve_api_key()
+                    .map(|k| self.build_headers(k.as_deref(), extra_headers, None)),
+            )
+        } else {
+            (String::new(), Ok(Vec::new()))
         };
-        let url = format!("{}/models", trim_base_url(&self.base_url));
-        let headers = self.build_headers(api_key.as_deref(), extra_headers, None);
-        let client = self.client.clone();
-        Box::pin(async move { discover_models_http(&client, &url, &headers).await })
+        discover_models_or_cached(&self.models, &self.client, url, headers)
     }
 
     fn stream(&self, options: GenerateOptions) -> BoxChunkStream {
         let api_key = match self.resolve_api_key() {
             Ok(k) => k,
-            Err(err) => {
-                let (tx, rx) = mpsc::unbounded();
-                let _ = tx.unbounded_send(Err(err));
-                return Box::pin(rx);
-            }
+            Err(err) => return error_chunk_stream(err),
         };
 
         let model = options.model.clone().unwrap_or_else(|| self.model.clone());

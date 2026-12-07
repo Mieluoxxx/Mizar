@@ -201,88 +201,27 @@ pub(super) fn build_welcome_section(app: &AppState, width: usize, height: usize)
         width,
     );
     lines.push(RenderedLine::hard(Line::raw("")));
-    let mut row1_spans = vec![
-        Span::styled(
-            "Enter",
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" 发送/排队  ·  ", Style::default().fg(theme.text_muted)),
-        Span::styled(
-            "Tab",
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" 思考  ·  ", Style::default().fg(theme.text_muted)),
-        Span::styled(
-            "Ctrl+L",
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" 模型", Style::default().fg(theme.text_muted)),
-    ];
+    let mut row1_items = vec![("Enter", "发送/排队"), ("Tab", "思考"), ("Ctrl+L", "模型")];
     if app.features.side_panel {
-        row1_spans.push(Span::styled("  ·  ", Style::default().fg(theme.text_muted)));
-        row1_spans.push(Span::styled(
-            "Ctrl+B",
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ));
-        row1_spans.push(Span::styled(" 侧栏", Style::default().fg(theme.text_muted)));
+        row1_items.push(("Ctrl+B", "侧栏"));
     }
     push_welcome_wrapped(
         &mut lines,
         Span::styled("  操作    ", Style::default().fg(theme.text_dim)),
-        row1_spans,
+        build_shortcut_spans(&row1_items, theme),
         width,
     );
-    let mut row2_spans = vec![
-        Span::styled(
-            "Esc",
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" 暂停  ·  ", Style::default().fg(theme.text_muted)),
-        Span::styled(
-            "/",
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" 命令  ·  ", Style::default().fg(theme.text_muted)),
-        Span::styled(
-            "@",
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" 文件  ·  ", Style::default().fg(theme.text_muted)),
-    ];
+    let mut row2_items = vec![("Esc", "暂停"), ("/", "命令"), ("@", "文件")];
     if app.features.trajectory_view {
-        row2_spans.push(Span::styled(
-            "Ctrl+T",
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ));
-        row2_spans.push(Span::styled(
-            " 轨迹  ·  ",
-            Style::default().fg(theme.text_muted),
-        ));
+        row2_items.push(("Ctrl+T", "轨迹"));
     }
-    row2_spans.push(Span::styled(
-        "?",
-        Style::default()
-            .fg(theme.accent)
-            .add_modifier(Modifier::BOLD),
-    ));
-    row2_spans.push(Span::styled(" 帮助", Style::default().fg(theme.text_muted)));
-    push_welcome_wrapped(&mut lines, Span::raw("          "), row2_spans, width);
+    row2_items.push(("?", "帮助"));
+    push_welcome_wrapped(
+        &mut lines,
+        Span::raw("          "),
+        build_shortcut_spans(&row2_items, theme),
+        width,
+    );
 
     let mut chips_line_idx = None;
     let mut chip_spans_meta = Vec::new();
@@ -339,6 +278,24 @@ pub fn build_welcome_lines_for_scrollback(app: &AppState, width: usize) -> Vec<R
     let mut lines = build_welcome_section(app, width.max(12), usize::MAX).lines;
     lines.push(RenderedLine::hard(Line::raw("")));
     lines
+}
+
+fn build_shortcut_spans(items: &[(&str, &str)], theme: &Theme) -> Vec<Span<'static>> {
+    let key_style = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    let desc_style = Style::default().fg(theme.text_muted);
+    let mut spans = Vec::with_capacity(items.len() * 2);
+    for (idx, &(key, desc)) in items.iter().enumerate() {
+        spans.push(Span::styled(key.to_string(), key_style));
+        let suffix = if idx + 1 < items.len() {
+            format!(" {desc}  ·  ")
+        } else {
+            format!(" {desc}")
+        };
+        spans.push(Span::styled(suffix, desc_style));
+    }
+    spans
 }
 
 /// 将欢迎页带标签前导的元数据/快捷键行按视口宽度折行并保持 10 列悬挂缩进，确保 `lines.len()` 与真实行数一致。

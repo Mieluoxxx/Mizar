@@ -19,8 +19,8 @@ use mizar_session::{
 use tokio::sync::oneshot;
 
 use crate::blob::BlobStore;
-use crate::format::{read_session_file, validate_session_id};
-use crate::index::DirectoryIndex;
+use crate::format::{FileSummary, read_session_file, validate_session_id};
+use crate::index::{DirectoryIndex, FileStamp};
 use crate::writer::{BarrierReply, WriteCmd, run_indexed_writer};
 
 #[derive(Debug, Clone)]
@@ -126,14 +126,12 @@ impl JsonlSessionPersistence {
     pub fn shutdown(&self) -> PersistenceResult<()> {
         let handle = {
             let mut guard = self.lifecycle.lock().unwrap();
+            if !matches!(*guard, WriterLifecycle::Open(_)) {
+                return Ok(());
+            }
             match std::mem::replace(&mut *guard, WriterLifecycle::Closing) {
                 WriterLifecycle::Open(h) => h,
-                WriterLifecycle::Closing | WriterLifecycle::Closed => {
-                    if !matches!(*guard, WriterLifecycle::Closing) {
-                        *guard = WriterLifecycle::Closed;
-                    }
-                    return Ok(());
-                }
+                WriterLifecycle::Closing | WriterLifecycle::Closed => unreachable!(),
             }
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -160,6 +158,25 @@ impl JsonlSessionPersistence {
         }
         self.tx.send(cmd).map_err(|_| PersistenceError::Closed)
     }
+
+    fn request_sync<T>(
+        &self,
+        make_cmd: impl FnOnce(mpsc::SyncSender<PersistenceResult<T>>) -> WriteCmd,
+    ) -> PersistenceResult<T> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.send_cmd(make_cmd(reply_tx))?;
+        reply_rx.recv().map_err(|_| PersistenceError::Closed)?
+    }
+
+    fn find_flushed(
+        &self,
+        session_id: &str,
+    ) -> PersistenceResult<Option<(PathBuf, FileSummary, Option<FileStamp>)>> {
+        validate_session_id(session_id)?;
+        self.flush(Some(session_id))?;
+        self.index
+            .find(&self.sessions_dir, self.blobs.blobs_dir(), session_id)
+    }
 }
 
 impl Drop for JsonlSessionPersistence {
@@ -183,32 +200,21 @@ impl SessionPersistence for JsonlSessionPersistence {
     }
 
     fn load_session(&self, session_id: &str) -> PersistenceResult<Option<LoadedSession>> {
-        validate_session_id(session_id)?;
-        self.flush(Some(session_id))?;
-        let Some((path, _, _)) =
-            self.index
-                .find(&self.sessions_dir, self.blobs.blobs_dir(), session_id)?
-        else {
+        let Some((path, _, _)) = self.find_flushed(session_id)? else {
             return Ok(None);
         };
         read_session_file(&path, Some(&self.blobs), self.logger.as_ref(), true)
     }
 
     fn load_header(&self, session_id: &str) -> PersistenceResult<Option<SessionHeader>> {
-        validate_session_id(session_id)?;
-        self.flush(Some(session_id))?;
         Ok(self
-            .index
-            .find(&self.sessions_dir, self.blobs.blobs_dir(), session_id)?
+            .find_flushed(session_id)?
             .map(|(_, summary, _)| summary.header))
     }
 
     fn peek_selection(&self, session_id: &str) -> PersistenceResult<Option<SessionSelection>> {
-        validate_session_id(session_id)?;
-        self.flush(Some(session_id))?;
         Ok(self
-            .index
-            .find(&self.sessions_dir, self.blobs.blobs_dir(), session_id)?
+            .find_flushed(session_id)?
             .and_then(|(_, summary, _)| summary.latest_selection.map(|(_, selection)| selection)))
     }
 
@@ -230,12 +236,10 @@ impl SessionPersistence for JsonlSessionPersistence {
     }
 
     fn flush(&self, session_id: Option<&str>) -> PersistenceResult<()> {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.send_cmd(WriteCmd::Flush {
+        self.request_sync(|reply| WriteCmd::Flush {
             session_id: session_id.map(str::to_string),
-            reply: BarrierReply::Sync(reply_tx),
-        })?;
-        reply_rx.recv().map_err(|_| PersistenceError::Closed)?
+            reply: BarrierReply::Sync(reply),
+        })
     }
 
     fn flush_async(&self, session_id: Option<String>) -> BoxFuture<'static, PersistenceResult<()>> {
@@ -252,12 +256,10 @@ impl SessionPersistence for JsonlSessionPersistence {
 
     fn release_session_lock(&self, session_id: &str) -> PersistenceResult<()> {
         validate_session_id(session_id)?;
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.send_cmd(WriteCmd::ReleaseLock {
+        self.request_sync(|reply| WriteCmd::ReleaseLock {
             session_id: session_id.to_string(),
-            reply: reply_tx,
-        })?;
-        reply_rx.recv().map_err(|_| PersistenceError::Closed)?
+            reply,
+        })
     }
 
     fn fork_session(
@@ -268,14 +270,12 @@ impl SessionPersistence for JsonlSessionPersistence {
     ) -> PersistenceResult<LoadedSession> {
         validate_session_id(from_session_id)?;
         validate_session_id(&new_header.id)?;
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.send_cmd(WriteCmd::ForkSession {
+        self.request_sync(|reply| WriteCmd::ForkSession {
             from_id: from_session_id.to_string(),
             up_to_seq,
             new_header: new_header.clone(),
-            reply: reply_tx,
-        })?;
-        reply_rx.recv().map_err(|_| PersistenceError::Closed)?
+            reply,
+        })
     }
 
     fn last_error(&self) -> Option<String> {

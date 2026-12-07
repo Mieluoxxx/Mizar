@@ -14,7 +14,9 @@ use mizar_client::mentions::{FileMentionsConfig, FileMentionsPlugin};
 use mizar_client::workspace::collect_user_skill_names;
 use mizar_client_core::{HostExtensionFlags, PLUGIN_TUI_EMPHASIS};
 use mizar_llm::{LlmContextExt, ReasoningEffort};
-use mizar_session::{Session, SessionContextExt, SessionListQuery, SessionPersistenceContextExt};
+use mizar_session::{
+    Session, SessionContextExt, SessionListQuery, SessionPersistenceContextExt, SessionStore,
+};
 use mizar_skills::EVENT_SKILLS_CHANGE;
 use mizar_system_prompt::{PromptSection, SystemPromptContextExt};
 use mizar_tools::EVENT_TOOLS_CHANGE;
@@ -50,7 +52,7 @@ pub use mizar_client::settings::{
     persist_setting_change, persist_setting_change_to, toggle_spine_module,
 };
 
-use actions::{WorkspaceUpdate, handle_action};
+use actions::{ActionCtx, WorkspaceUpdate};
 use terminal_io::{
     create_terminal, flush_inline_scrollback, handle_term_event_dirty, poll_term_event,
     process_loop_ui_msg_dirty,
@@ -61,6 +63,21 @@ pub enum ResumeTarget {
     Picker,
     LatestInWorkspace,
     Id(String),
+}
+
+pub(crate) fn latest_session_in_workspace(
+    sessions: &SessionStore,
+    workspace: &Path,
+) -> Option<Arc<Session>> {
+    let latest_id = sessions
+        .list_headers(&SessionListQuery {
+            cwd: Some(workspace.display().to_string()),
+            limit: Some(1),
+        })
+        .ok()
+        .and_then(|mut list| list.drain(..).next())
+        .map(|h| h.id)?;
+    sessions.get(&latest_id)
 }
 
 /// TUI 退出时返回给宿主进程的可恢复会话摘要。
@@ -343,31 +360,20 @@ pub(super) fn process_loop_ui_msg(
         };
     }
 
-    if matches!(event, UiEvent::LocalBashFinished { .. }) {
-        if task_state
-            .finish_if_current(
-                run_id,
-                msg_session_id.as_deref(),
-                &app.session_id,
-                ActiveTaskKind::LocalBash,
-            )
-            .is_none()
-        {
-            return AppAction::None;
-        }
-        app.apply_ui_event(event);
-        return AppAction::RefreshSidePanelData;
-    }
-
-    if let UiEvent::CompactionFinished { is_manual, .. } = event {
-        if is_manual
+    if matches!(
+        event,
+        UiEvent::LocalBashFinished { .. } | UiEvent::CompactionFinished { .. }
+    ) {
+        let kind = match event {
+            UiEvent::LocalBashFinished { .. } => Some(ActiveTaskKind::LocalBash),
+            UiEvent::CompactionFinished {
+                is_manual: true, ..
+            } => Some(ActiveTaskKind::ManualCompaction),
+            _ => None,
+        };
+        if let Some(kind) = kind
             && task_state
-                .finish_if_current(
-                    run_id,
-                    msg_session_id.as_deref(),
-                    &app.session_id,
-                    ActiveTaskKind::ManualCompaction,
-                )
+                .finish_if_current(run_id, msg_session_id.as_deref(), &app.session_id, kind)
                 .is_none()
         {
             return AppAction::None;
@@ -410,13 +416,8 @@ pub(super) fn process_loop_ui_msg(
                 return AppAction::RefreshSidePanelData;
             }
             app.push_user_message(&next.text);
-            if next.images.is_empty() {
-                return AppAction::SubmitPrompt(next.text);
-            }
-            return AppAction::SubmitPromptWithImages {
-                text: next.text,
-                images: next.images.into_iter().map(|(_, img)| img).collect(),
-            };
+            let images = next.images.into_iter().map(|(_, img)| img).collect();
+            return pending_prompt_into_action(PendingPrompt::with_images(next.text, images));
         }
         if !was_aborted && !turn_completed && !app.queue.is_empty() {
             app.push_notice(
@@ -455,6 +456,71 @@ pub fn interactive_bin_resolver(ctx: &Context) -> EnsureBinFn {
     })
 }
 
+fn drain_term_events(
+    app: &mut AppState,
+    first: Option<std::io::Result<crossterm::event::Event>>,
+    has_stream: bool,
+) -> (AppAction, bool) {
+    match first {
+        Some(Ok(ev)) => {
+            let (mut next_action, mut dirty) = handle_term_event_dirty(app, ev);
+            // 使用非阻塞 poll(0)+read() 排空底层就绪的连发键盘/滚动/鼠标事件，
+            // 绝不向 EventStream 注入 noop_waker（否则会占住后台 wake_task 导致后续输入失活）。
+            while next_action == AppAction::None
+                && has_stream
+                && matches!(crossterm::event::poll(Duration::ZERO), Ok(true))
+            {
+                match crossterm::event::read() {
+                    Ok(more) => {
+                        let (act, ev_dirty) = handle_term_event_dirty(app, more);
+                        dirty |= ev_dirty;
+                        if act != AppAction::None {
+                            next_action = act;
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        app.push_notice(NoticeLevel::Error, format!("终端事件读取失败：{err}"));
+                        dirty = true;
+                        break;
+                    }
+                }
+            }
+            (next_action, dirty)
+        }
+        Some(Err(err)) => {
+            app.push_notice(NoticeLevel::Error, format!("终端事件读取失败：{err}"));
+            (AppAction::None, true)
+        }
+        None => (AppAction::Quit, true),
+    }
+}
+
+fn drain_ui_channel<T>(
+    app: &mut AppState,
+    task_state: &mut RunController,
+    first: Option<T>,
+    rx: &mut mpsc::UnboundedReceiver<T>,
+    mut to_msg: impl FnMut(T) -> LoopClientMsg,
+) -> (AppAction, bool) {
+    let Some(first) = first else {
+        return (AppAction::Quit, true);
+    };
+    let (mut next_action, mut dirty) = process_loop_ui_msg_dirty(app, task_state, to_msg(first));
+    // 把缓冲区积压的 delta 一次性排空，降低高并发流式输出时的重绘次数
+    while next_action == AppAction::None
+        && let Ok(more) = rx.try_recv()
+    {
+        let (act, ev_dirty) = process_loop_ui_msg_dirty(app, task_state, to_msg(more));
+        dirty |= ev_dirty;
+        if act != AppAction::None {
+            next_action = act;
+            break;
+        }
+    }
+    (next_action, dirty)
+}
+
 /// 在已装配 `AgentSpinePlugin` 与模型适配器的 `Context` 上启动 TUI，并在恢复终端后返回当前会话摘要。
 pub async fn run_tui_with_summary(
     ctx: Context,
@@ -486,18 +552,7 @@ pub async fn run_tui_with_summary(
             }
         }
         Some(ResumeTarget::LatestInWorkspace) => {
-            let ws_str = config.workspace.display().to_string();
-            let latest_id = sessions
-                .list_headers(&SessionListQuery {
-                    cwd: Some(ws_str),
-                    limit: Some(1),
-                })
-                .ok()
-                .and_then(|mut list| list.drain(..).next())
-                .map(|h| h.id);
-            if let Some(id) = latest_id
-                && let Some(found) = sessions.get(&id)
-            {
+            if let Some(found) = latest_session_in_workspace(&sessions, &config.workspace) {
                 (found, true)
             } else {
                 resume_notice = Some((
@@ -791,97 +846,13 @@ pub async fn run_tui_with_summary(
                     }
                     // Queue subsequent keystrokes behind the paste to preserve its insertion point.
                     maybe_term = poll_term_event(term_stream.as_mut()), if paste_jobs.is_empty() => {
-                        match maybe_term {
-                            Some(Ok(ev)) => {
-                                let (mut next_action, mut dirty) = handle_term_event_dirty(&mut app, ev);
-                                // 使用非阻塞 poll(0)+read() 排空底层就绪的连发键盘/滚动/鼠标事件，
-                                // 绝不向 EventStream 注入 noop_waker（否则会占住后台 wake_task 导致后续输入失活）。
-                                while next_action == AppAction::None
-                                    && term_stream.is_some()
-                                    && matches!(crossterm::event::poll(Duration::ZERO), Ok(true))
-                                {
-                                    match crossterm::event::read() {
-                                        Ok(more) => {
-                                            let (act, ev_dirty) = handle_term_event_dirty(&mut app, more);
-                                            dirty |= ev_dirty;
-                                            if act != AppAction::None {
-                                                next_action = act;
-                                                break;
-                                            }
-                                        }
-                                        Err(err) => {
-                                            app.push_notice(
-                                                NoticeLevel::Error,
-                                                format!("终端事件读取失败：{err}"),
-                                            );
-                                            dirty = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                                (next_action, dirty)
-                            }
-                            Some(Err(err)) => {
-                                app.push_notice(NoticeLevel::Error, format!("终端事件读取失败：{err}"));
-                                (AppAction::None, true)
-                            }
-                            None => (AppAction::Quit, true),
-                        }
+                        drain_term_events(&mut app, maybe_term, term_stream.is_some())
                     }
                     maybe_loop = loop_rx.recv() => {
-                        match maybe_loop {
-                            Some(msg) => {
-                                let (mut next_action, mut dirty) = process_loop_ui_msg_dirty(
-                                    &mut app,
-                                    &mut task_state,
-                                    msg,
-                                );
-                                // 把缓冲区积压的 delta 一次性排空，降低高并发流式输出时的重绘次数
-                                if next_action == AppAction::None {
-                                    while let Ok(more) = loop_rx.try_recv() {
-                                        let (act, ev_dirty) = process_loop_ui_msg_dirty(
-                                            &mut app,
-                                            &mut task_state,
-                                            more,
-                                        );
-                                        dirty |= ev_dirty;
-                                        if act != AppAction::None {
-                                            next_action = act;
-                                            break;
-                                        }
-                                    }
-                                }
-                                (next_action, dirty)
-                            }
-                            None => (AppAction::Quit, true),
-                        }
+                        drain_ui_channel(&mut app, &mut task_state, maybe_loop, &mut loop_rx, |m| m)
                     }
                     maybe_ui = ui_rx.recv() => {
-                        match maybe_ui {
-                            Some(ev) => {
-                                let (mut next_action, mut dirty) = process_loop_ui_msg_dirty(
-                                    &mut app,
-                                    &mut task_state,
-                                    LoopClientMsg::Bus(ev),
-                                );
-                                if next_action == AppAction::None {
-                                    while let Ok(more) = ui_rx.try_recv() {
-                                        let (act, ev_dirty) = process_loop_ui_msg_dirty(
-                                            &mut app,
-                                            &mut task_state,
-                                            LoopClientMsg::Bus(more),
-                                        );
-                                        dirty |= ev_dirty;
-                                        if act != AppAction::None {
-                                            next_action = act;
-                                            break;
-                                        }
-                                    }
-                                }
-                                (next_action, dirty)
-                            }
-                            None => (AppAction::Quit, true),
-                        }
+                        drain_ui_channel(&mut app, &mut task_state, maybe_ui, &mut ui_rx, LoopClientMsg::Bus)
                     }
                     _ = reveal_tick.tick(), if app.terminal_focused && (app.reveal.has_pending() || app.effort_ignition_at.is_some()) => {
                         let ticked = app.reveal.tick();
@@ -902,19 +873,19 @@ pub async fn run_tui_with_summary(
 
                 needs_redraw |= step_dirty || action != AppAction::None;
 
-                handle_action(
-                    &ctx,
-                    &config,
-                    &mut app,
-                    &mut active_session,
-                    &mut terminal,
-                    &mut term_stream,
-                    &mut paste_jobs,
-                    &active_sid,
-                    &loop_tx,
-                    &mut task_state,
-                    action,
-                )
+                ActionCtx {
+                    ctx: &ctx,
+                    config: &config,
+                    app: &mut app,
+                    active_session: &mut active_session,
+                    terminal: &mut terminal,
+                    term_stream: &mut term_stream,
+                    paste_jobs: &mut paste_jobs,
+                    active_sid: &active_sid,
+                    loop_tx: &loop_tx,
+                    task_state: &mut task_state,
+                }
+                .handle(action)
                 .await;
 
                 if let Some(backend) = ctx.session_persistence()

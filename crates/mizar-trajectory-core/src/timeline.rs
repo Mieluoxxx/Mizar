@@ -23,46 +23,56 @@ pub fn derive_timeline(records: &[TrajectoryRecord], mode: TimelineMode) -> Opti
     }
 
     match mode {
-        TimelineMode::Sequence => derive_sequence(records),
+        TimelineMode::Sequence => Some(build_timeline(
+            TimelineMode::Sequence,
+            0,
+            records
+                .iter()
+                .enumerate()
+                .map(|(i, rec)| (rec, i as u64, (i + 1) as u64, None)),
+        )),
         TimelineMode::Actual => derive_timed(records, false),
         TimelineMode::Duration => derive_timed(records, true),
     }
 }
 
-fn derive_sequence(records: &[TrajectoryRecord]) -> Option<TimelineModel> {
-    let mut spans = Vec::with_capacity(records.len());
+fn build_timeline<'a>(
+    mode: TimelineMode,
+    min_end: u64,
+    items: impl ExactSizeIterator<Item = (&'a TrajectoryRecord, u64, u64, Option<u64>)>,
+) -> TimelineModel {
+    let mut spans = Vec::with_capacity(items.len());
     let mut turn_boundaries = Vec::new();
     let mut last_turn: Option<u64> = None;
+    let mut max_end = min_end;
 
-    for (pos, rec) in records.iter().enumerate() {
+    for (rec, start, end, ttft_offset) in items {
+        max_end = max_end.max(end);
         if let Some(turn) = rec.turn
             && last_turn != Some(turn)
         {
             last_turn = Some(turn);
-            turn_boundaries.push(TimelineTurnBoundary {
-                turn,
-                pos: pos as u64,
-            });
+            turn_boundaries.push(TimelineTurnBoundary { turn, pos: start });
         }
         spans.push(TimelineSpan {
             index: rec.index,
             lane: lane_for(rec.kind),
             kind: rec.kind,
             label: rec.label.clone(),
-            start: pos as u64,
-            end: (pos + 1) as u64,
+            start,
+            end,
             is_error: rec.is_error,
-            ttft_offset: None,
+            ttft_offset,
         });
     }
 
-    Some(TimelineModel {
-        mode: TimelineMode::Sequence,
+    TimelineModel {
+        mode,
         start: 0,
-        end: spans.len() as u64,
+        end: max_end,
         spans,
         turn_boundaries,
-    })
+    }
 }
 
 fn derive_timed(records: &[TrajectoryRecord], compress_idle: bool) -> Option<TimelineModel> {
@@ -115,51 +125,21 @@ fn derive_timed(records: &[TrajectoryRecord], compress_idle: bool) -> Option<Tim
         Vec::new()
     };
 
-    let mut spans = Vec::with_capacity(raw.len());
-    let mut turn_boundaries = Vec::new();
-    let mut last_turn: Option<u64> = None;
-    let mut max_end: u64 = 0;
-
-    for (i, item) in raw.iter().enumerate() {
-        let rel_start =
-            (item.start_ms - origin - idle_before.get(i).copied().unwrap_or_default()) as u64;
-        let dur = item.rec.duration_ms.unwrap_or(0);
-        let rel_end = rel_start.saturating_add(dur);
-        max_end = max_end.max(rel_end);
-
-        if let Some(turn) = item.rec.turn
-            && last_turn != Some(turn)
-        {
-            last_turn = Some(turn);
-            turn_boundaries.push(TimelineTurnBoundary {
-                turn,
-                pos: rel_start,
-            });
-        }
-
-        let ttft_offset = item.rec.ttft_ms.map(|ttft| ttft.min(dur));
-
-        spans.push(TimelineSpan {
-            index: item.rec.index,
-            lane: lane_for(item.rec.kind),
-            kind: item.rec.kind,
-            label: item.rec.label.clone(),
-            start: rel_start,
-            end: rel_end,
-            is_error: item.rec.is_error,
-            ttft_offset,
-        });
-    }
-
-    Some(TimelineModel {
-        mode: if compress_idle {
-            TimelineMode::Duration
-        } else {
-            TimelineMode::Actual
-        },
-        start: 0,
-        end: max_end.max(1),
-        spans,
-        turn_boundaries,
-    })
+    let mode = if compress_idle {
+        TimelineMode::Duration
+    } else {
+        TimelineMode::Actual
+    };
+    Some(build_timeline(
+        mode,
+        1,
+        raw.iter().enumerate().map(|(i, item)| {
+            let rel_start =
+                (item.start_ms - origin - idle_before.get(i).copied().unwrap_or_default()) as u64;
+            let dur = item.rec.duration_ms.unwrap_or(0);
+            let rel_end = rel_start.saturating_add(dur);
+            let ttft_offset = item.rec.ttft_ms.map(|ttft| ttft.min(dur));
+            (item.rec, rel_start, rel_end, ttft_offset)
+        }),
+    ))
 }

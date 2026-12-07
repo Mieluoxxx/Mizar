@@ -149,6 +149,19 @@ pub fn schema_to_type(schema: &Value, max_chars: Option<usize>) -> String {
     }
 }
 
+fn union_variants(obj: &serde_json::Map<String, Value>) -> Option<&Vec<Value>> {
+    obj.get("anyOf")
+        .or_else(|| obj.get("oneOf"))
+        .and_then(Value::as_array)
+}
+
+fn required_set(obj: &serde_json::Map<String, Value>) -> HashSet<&str> {
+    obj.get("required")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
 fn to_type(schema: &Value, ctx: &mut SchemaContext<'_>) -> String {
     if let Some(b) = schema.as_bool() {
         return if b { "unknown" } else { "never" }.to_string();
@@ -182,11 +195,7 @@ fn to_type(schema: &Value, ctx: &mut SchemaContext<'_>) -> String {
         return union_types(variants);
     }
 
-    if let Some(variants) = obj
-        .get("anyOf")
-        .or_else(|| obj.get("oneOf"))
-        .and_then(Value::as_array)
-    {
+    if let Some(variants) = union_variants(obj) {
         let mapped = variants.iter().map(|v| to_type(v, ctx)).collect();
         return union_types(mapped);
     }
@@ -294,17 +303,16 @@ fn normalize_draft04_bounds(
     obj: &serde_json::Map<String, Value>,
 ) -> serde_json::Map<String, Value> {
     let mut out = obj.clone();
-    if obj.get("exclusiveMinimum").and_then(Value::as_bool) == Some(true) {
-        if let Some(min_val) = obj.get("minimum").cloned() {
-            out.insert("exclusiveMinimum".to_string(), min_val);
+    for (excl, bound) in [
+        ("exclusiveMinimum", "minimum"),
+        ("exclusiveMaximum", "maximum"),
+    ] {
+        if obj.get(excl).and_then(Value::as_bool) == Some(true) {
+            if let Some(val) = obj.get(bound).cloned() {
+                out.insert(excl.to_string(), val);
+            }
+            out.remove(bound);
         }
-        out.remove("minimum");
-    }
-    if obj.get("exclusiveMaximum").and_then(Value::as_bool) == Some(true) {
-        if let Some(max_val) = obj.get("maximum").cloned() {
-            out.insert("exclusiveMaximum".to_string(), max_val);
-        }
-        out.remove("maximum");
     }
     out
 }
@@ -321,10 +329,7 @@ fn constraint_tags(schema: &Value) -> Vec<String> {
     let Some(prop) = schema.as_object() else {
         return Vec::new();
     };
-    let variants = prop
-        .get("anyOf")
-        .or_else(|| prop.get("oneOf"))
-        .and_then(Value::as_array);
+    let variants = union_variants(prop);
     let non_null: Vec<&Value> = variants
         .map(|arr| {
             arr.iter()
@@ -422,11 +427,7 @@ fn object_type(obj: &serde_json::Map<String, Value>, ctx: &mut SchemaContext<'_>
         .get("properties")
         .and_then(Value::as_object)
         .unwrap_or(&empty_props);
-    let required: HashSet<&str> = obj
-        .get("required")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+    let required = required_set(obj);
 
     let mut names: Vec<&str> = properties.keys().map(String::as_str).collect();
     names.sort_unstable();
@@ -556,11 +557,7 @@ fn describe_fields(schema: &Value, root: &Value, depth: usize) -> Option<String>
         return None;
     }
     let props = obj.get("properties")?.as_object()?;
-    let required: HashSet<&str> = obj
-        .get("required")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+    let required = required_set(obj);
 
     let fields: Vec<String> = props
         .iter()
@@ -591,10 +588,7 @@ fn describe_fields(schema: &Value, root: &Value, depth: usize) -> Option<String>
 
 fn describe_union_fields(schema: &Value, root: &Value) -> Option<String> {
     let obj = follow_ref(schema, root).as_object()?;
-    let variants = obj
-        .get("anyOf")
-        .or_else(|| obj.get("oneOf"))
-        .and_then(Value::as_array)?;
+    let variants = union_variants(obj)?;
     if variants.is_empty() {
         return None;
     }

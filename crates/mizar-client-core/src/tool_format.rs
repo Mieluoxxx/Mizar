@@ -2,6 +2,8 @@
 //!
 //! 迁移自 `mizar-tui-ui/src/app.rs`，供 TUI 与 Merak 共用。
 
+use std::fmt::Write as _;
+
 use serde_json::Value;
 use unicode_width::UnicodeWidthChar;
 
@@ -111,8 +113,7 @@ pub fn abbreviate_home_with(text: &str, home: Option<&str>) -> String {
 /// 使用当前系统家目录将路径或命令中的 `$HOME` 缩写为 `~`。
 pub fn abbreviate_home_path(text: &str) -> String {
     let home = dirs::home_dir();
-    let home_str = home.as_ref().and_then(|p| p.to_str());
-    abbreviate_home_with(text, home_str)
+    abbreviate_home_with(text, home.as_deref().and_then(std::path::Path::to_str))
 }
 
 /// 判断是否为只读/检索/发现类工具（`Done` 态在默认折叠模式下单行收口）。
@@ -169,7 +170,7 @@ pub fn format_bash_display(output: &str, exit_code: Option<i32>, cancelled: bool
     } else if let Some(code) = exit_code
         && code != 0
     {
-        display.push_str(&format!("\n\nCommand exited with code {code}"));
+        let _ = write!(display, "\n\nCommand exited with code {code}");
     }
     display
 }
@@ -182,11 +183,15 @@ pub fn is_path_arg_tool(name: &str) -> bool {
     )
 }
 
+fn is_diff_header(line: &str) -> bool {
+    line.starts_with("+++ ") || line.starts_with("--- ")
+}
+
 pub fn count_diff_stats(diff: &str) -> (usize, usize) {
     let mut adds = 0usize;
     let mut dels = 0usize;
     for line in diff.lines() {
-        if line.starts_with("+++ ") || line.starts_with("--- ") {
+        if is_diff_header(line) {
             continue;
         }
         if line.starts_with('+') {
@@ -276,14 +281,17 @@ pub fn format_expanded_tool_args(
         && let Some(cmd) = map.get("command").and_then(Value::as_str)
     {
         if cmd.contains('\n') {
-            let mut extra_lines = Vec::new();
-            for (i, line) in cmd.lines().enumerate() {
-                if i == 0 {
-                    extra_lines.push(format!("$ {line}"));
-                } else {
-                    extra_lines.push(format!("  {line}"));
-                }
-            }
+            let mut extra_lines: Vec<String> = cmd
+                .lines()
+                .enumerate()
+                .map(|(i, line)| {
+                    if i == 0 {
+                        format!("$ {line}")
+                    } else {
+                        format!("  {line}")
+                    }
+                })
+                .collect();
             let first = single_line_text(cmd.lines().next().unwrap_or(""));
             extra_lines.extend(other_args(&["command"]));
             return (first, extra_lines);
@@ -318,15 +326,15 @@ pub fn format_expanded_tool_args(
         return (path.to_string(), other_args(&["path"]));
     }
 
-    let mut pairs = Vec::new();
-    for (k, v) in &map {
-        pairs.push(format!("{k}={}", value_inline(v)));
-    }
     if map.len() == 1
         && let Some(val) = map.values().next()
     {
         return (value_inline(val), Vec::new());
     }
+    let pairs: Vec<String> = map
+        .iter()
+        .map(|(k, v)| format!("{k}={}", value_inline(v)))
+        .collect();
     (pairs.join(", "), Vec::new())
 }
 
@@ -386,6 +394,14 @@ pub fn summarize_tool_args(raw: &str) -> String {
     truncate_display(&cleaned, MAX_ARGS_SUMMARY_COLS)
 }
 
+fn preview_head<'a>(lines: impl Iterator<Item = &'a str>, limit: usize) -> String {
+    lines
+        .take(limit)
+        .map(|line| truncate_display(line, MAX_PREVIEW_LINE_COLS))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn preview_tail<'a>(lines: impl DoubleEndedIterator<Item = &'a str>, limit: usize) -> String {
     let mut tail: Vec<_> = lines
         .rev()
@@ -401,6 +417,23 @@ fn nonempty_lines(content: &str) -> impl DoubleEndedIterator<Item = &str> {
         .lines()
         .map(str::trim_end)
         .filter(|line| !line.is_empty())
+}
+
+fn format_limited_count(
+    details: Option<&Value>,
+    key: &str,
+    singular: &str,
+    plural: &str,
+) -> Option<String> {
+    let d = details?;
+    let count = d.get(key)?.as_u64()?;
+    if count == 0 {
+        return Some(format!("0 {plural}"));
+    }
+    if d.get("limit_reached").and_then(Value::as_bool) == Some(true) {
+        return Some(format!("{count}+ {plural}"));
+    }
+    Some(plural_unit(count as usize, singular, plural))
 }
 
 pub fn summarize_live_preview(preview: &str) -> String {
@@ -474,20 +507,8 @@ pub fn extract_inline_meta(
             }
         }
         "grep" => {
-            if let Some(d) = details
-                && let Some(m) = d.get("matches").and_then(Value::as_u64)
-            {
-                if m == 0 {
-                    return Some("0 matches".to_string());
-                }
-                let limited = d
-                    .get("limit_reached")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if limited {
-                    return Some(format!("{m}+ matches"));
-                }
-                return Some(plural_unit(m as usize, "match", "matches"));
+            if let Some(meta) = format_limited_count(details, "matches", "match", "matches") {
+                return Some(meta);
             }
             if content.trim_start().starts_with("No matches") {
                 Some("0 matches".to_string())
@@ -498,20 +519,8 @@ pub fn extract_inline_meta(
             }
         }
         "find" => {
-            if let Some(d) = details
-                && let Some(c) = d.get("count").and_then(Value::as_u64)
-            {
-                if c == 0 {
-                    return Some("0 files".to_string());
-                }
-                let limited = d
-                    .get("limit_reached")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if limited {
-                    return Some(format!("{c}+ files"));
-                }
-                return Some(plural_unit(c as usize, "file", "files"));
+            if let Some(meta) = format_limited_count(details, "count", "file", "files") {
+                return Some(meta);
             }
             if content.trim_start().starts_with("No files found") {
                 Some("0 files".to_string())
@@ -577,35 +586,22 @@ pub fn summarize_tool_result(
                 tail
             };
         }
-        return content
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .take(4)
-            .map(|l| truncate_display(l, MAX_PREVIEW_LINE_COLS))
-            .collect::<Vec<_>>()
-            .join("\n");
+        return preview_head(content.lines().filter(|l| !l.trim().is_empty()), 4);
     }
 
     match name {
         "write" => String::new(),
-        "edit" => {
-            if let Some(diff) = details.and_then(|d| d.get("diff")).and_then(Value::as_str) {
-                let lines: Vec<String> = diff
-                    .lines()
-                    .filter(|l| {
-                        !l.starts_with("--- ")
-                            && !l.starts_with("+++ ")
-                            && (l.starts_with('+') || l.starts_with('-'))
-                    })
-                    .take(8)
-                    .map(|l| truncate_display(l, MAX_PREVIEW_LINE_COLS))
-                    .collect();
-                if !lines.is_empty() {
-                    return lines.join("\n");
-                }
-            }
-            String::new()
-        }
+        "edit" => details
+            .and_then(|d| d.get("diff"))
+            .and_then(Value::as_str)
+            .map(|diff| {
+                preview_head(
+                    diff.lines()
+                        .filter(|l| !is_diff_header(l) && l.starts_with(['+', '-'])),
+                    8,
+                )
+            })
+            .unwrap_or_default(),
         "bash" => preview_tail(bash_output_lines(content, false), 2),
         "codemode" => {
             let mut out = Vec::new();
@@ -614,15 +610,18 @@ pub fn summarize_tool_result(
                 .and_then(Value::as_array)
                 && !calls.is_empty()
             {
-                let mut parts = Vec::new();
-                for c in calls.iter().take(3) {
-                    let status = c.get("status").and_then(Value::as_str).unwrap_or("✓");
-                    let cname = c.get("name").and_then(Value::as_str).unwrap_or("?");
-                    parts.push(format!("{status} {cname}"));
-                }
-                let mut line = parts.join(", ");
+                let mut line = calls
+                    .iter()
+                    .take(3)
+                    .map(|c| {
+                        let status = c.get("status").and_then(Value::as_str).unwrap_or("✓");
+                        let cname = c.get("name").and_then(Value::as_str).unwrap_or("?");
+                        format!("{status} {cname}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 if calls.len() > 3 {
-                    line.push_str(&format!(" … ({} calls)", calls.len()));
+                    let _ = write!(line, " … ({} calls)", calls.len());
                 }
                 out.push(truncate_display(&line, MAX_PREVIEW_LINE_COLS));
             }
@@ -639,12 +638,6 @@ pub fn summarize_tool_result(
             }
             out.join("\n")
         }
-        _ => content
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .take(2)
-            .map(|l| truncate_display(l, MAX_PREVIEW_LINE_COLS))
-            .collect::<Vec<_>>()
-            .join("\n"),
+        _ => preview_head(content.lines().filter(|l| !l.trim().is_empty()), 2),
     }
 }

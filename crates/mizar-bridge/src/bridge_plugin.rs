@@ -35,6 +35,19 @@ pub struct SectionContent {
     pub per_session: HashMap<String, String>,
 }
 
+impl SectionContent {
+    pub(crate) fn set(&mut self, session_id: Option<String>, text: String) {
+        match session_id {
+            Some(sid) => {
+                self.per_session.insert(sid, text);
+            }
+            None => {
+                self.global = Some(text);
+            }
+        }
+    }
+}
+
 pub struct DynamicSectionEntry {
     pub content: Arc<RwLock<SectionContent>>,
     pub cleanup: Cleanup,
@@ -297,15 +310,16 @@ pub fn build_dynamic_tool_definition(
                         Ok(out)
                     }
                     Err(rpc_err) => {
+                        let is_timeout = rpc_err.code == -32001;
                         let diag = ErrorDiagnostic::new(
-                            if rpc_err.code == -32001 {
+                            if is_timeout {
                                 "bridge.tool_invoke_timeout"
                             } else {
                                 "bridge.tool_invoke_failed"
                             },
                             rpc_err.message,
                         )
-                        .with_retryable(rpc_err.code == -32001)
+                        .with_retryable(is_timeout)
                         .with_ctx("rpcCode", rpc_err.code.to_string());
                         Ok(ToolOutput::diagnostic(diag))
                     }
@@ -386,114 +400,114 @@ impl Plugin for BridgePlugin {
     }
 }
 
+struct EventForwarder<'a> {
+    ctx: &'a Context,
+    peer: &'a RpcPeer,
+}
+
+impl EventForwarder<'_> {
+    fn on<E: 'static>(
+        &self,
+        event: &'static str,
+        handler: impl Fn(&RpcPeer, &E) + Send + Sync + 'static,
+    ) -> Result<(), CordisError> {
+        let peer = self.peer.clone();
+        self.ctx.on(event, move |ev: &E| handler(&peer, ev))?;
+        Ok(())
+    }
+}
+
 fn subscribe_events(ctx: &Context, state: Arc<BridgeState>) -> Result<(), CordisError> {
-    {
-        let peer = state.peer.clone();
-        ctx.on(EVENT_AGENT_TURN_START, move |ev: &AgentTurnStartEvent| {
+    let fwd = EventForwarder {
+        ctx,
+        peer: &state.peer,
+    };
+    fwd.on(EVENT_AGENT_TURN_START, |peer, ev: &AgentTurnStartEvent| {
+        peer.notify_params(
+            "agent.turn_start",
+            rpc_params! {
+                session_id: &ev.session.id,
+                turn: ev.turn,
+                ts_ms: ev.ts_ms,
+            },
+        );
+    })?;
+    fwd.on(EVENT_AGENT_TURN_END, |peer, ev: &AgentTurnEndEvent| {
+        peer.notify_params(
+            "agent.turn_end",
+            rpc_params! {
+                session_id: &ev.session.id,
+                turn: ev.turn,
+                reason: ev.reason.as_str(),
+                ts_ms: ev.ts_ms,
+            },
+        );
+    })?;
+    fwd.on(EVENT_AGENT_STEP_START, |peer, ev: &AgentStepStartEvent| {
+        peer.notify_params(
+            "agent.step_start",
+            rpc_params! {
+                session_id: &ev.session.id,
+                turn: ev.turn,
+                step: ev.step,
+                system_prompt_chars: ev.system_prompt_chars,
+                tools_count: ev.tools_count,
+                ts_ms: ev.ts_ms,
+            },
+        );
+    })?;
+    fwd.on(EVENT_AGENT_STEP_END, |peer, ev: &AgentStepEndEvent| {
+        peer.notify_params(
+            "agent.step_end",
+            rpc_params! {
+                session_id: &ev.session.id,
+                turn: ev.turn,
+                step: ev.step,
+                provider: &ev.provider,
+                model: &ev.model,
+                outcome: ev.outcome.as_str(),
+                usage: &ev.usage,
+                ts_ms: ev.ts_ms,
+            },
+        );
+    })?;
+    fwd.on(EVENT_AGENT_TEXT_DELTA, |peer, ev: &AgentTextDeltaEvent| {
+        peer.notify_params(
+            "agent.text_delta",
+            rpc_params! {
+                session_id: &ev.session.id,
+                text: &ev.text,
+                ts_ms: ev.ts_ms,
+            },
+        );
+    })?;
+    fwd.on(
+        EVENT_AGENT_REASONING_DELTA,
+        |peer, ev: &AgentReasoningDeltaEvent| {
             peer.notify_params(
-                "agent.turn_start",
-                rpc_params! {
-                    session_id: &ev.session.id,
-                    turn: ev.turn,
-                    ts_ms: ev.ts_ms,
-                },
-            );
-        })?;
-    }
-    {
-        let peer = state.peer.clone();
-        ctx.on(EVENT_AGENT_TURN_END, move |ev: &AgentTurnEndEvent| {
-            peer.notify_params(
-                "agent.turn_end",
-                rpc_params! {
-                    session_id: &ev.session.id,
-                    turn: ev.turn,
-                    reason: ev.reason.as_str(),
-                    ts_ms: ev.ts_ms,
-                },
-            );
-        })?;
-    }
-    {
-        let peer = state.peer.clone();
-        ctx.on(EVENT_AGENT_STEP_START, move |ev: &AgentStepStartEvent| {
-            peer.notify_params(
-                "agent.step_start",
-                rpc_params! {
-                    session_id: &ev.session.id,
-                    turn: ev.turn,
-                    step: ev.step,
-                    system_prompt_chars: ev.system_prompt_chars,
-                    tools_count: ev.tools_count,
-                    ts_ms: ev.ts_ms,
-                },
-            );
-        })?;
-    }
-    {
-        let peer = state.peer.clone();
-        ctx.on(EVENT_AGENT_STEP_END, move |ev: &AgentStepEndEvent| {
-            peer.notify_params(
-                "agent.step_end",
-                rpc_params! {
-                    session_id: &ev.session.id,
-                    turn: ev.turn,
-                    step: ev.step,
-                    provider: &ev.provider,
-                    model: &ev.model,
-                    outcome: ev.outcome.as_str(),
-                    usage: &ev.usage,
-                    ts_ms: ev.ts_ms,
-                },
-            );
-        })?;
-    }
-    {
-        let peer = state.peer.clone();
-        ctx.on(EVENT_AGENT_TEXT_DELTA, move |ev: &AgentTextDeltaEvent| {
-            peer.notify_params(
-                "agent.text_delta",
+                "agent.reasoning_delta",
                 rpc_params! {
                     session_id: &ev.session.id,
                     text: &ev.text,
                     ts_ms: ev.ts_ms,
                 },
             );
-        })?;
-    }
-    {
-        let peer = state.peer.clone();
-        ctx.on(
-            EVENT_AGENT_REASONING_DELTA,
-            move |ev: &AgentReasoningDeltaEvent| {
-                peer.notify_params(
-                    "agent.reasoning_delta",
-                    rpc_params! {
-                        session_id: &ev.session.id,
-                        text: &ev.text,
-                        ts_ms: ev.ts_ms,
-                    },
-                );
+        },
+    )?;
+    fwd.on(EVENT_AGENT_TOOL_CALL, |peer, ev: &AgentToolCallEvent| {
+        peer.notify_params(
+            "agent.tool_call",
+            rpc_params! {
+                session_id: &ev.session.id,
+                call_id: &ev.call.id,
+                name: &ev.call.name,
+                arguments: &ev.call.arguments,
             },
-        )?;
-    }
-    {
-        let peer = state.peer.clone();
-        ctx.on(EVENT_AGENT_TOOL_CALL, move |ev: &AgentToolCallEvent| {
-            peer.notify_params(
-                "agent.tool_call",
-                rpc_params! {
-                    session_id: &ev.session.id,
-                    call_id: &ev.call.id,
-                    name: &ev.call.name,
-                    arguments: &ev.call.arguments,
-                },
-            );
-        })?;
-    }
-    {
-        let peer = state.peer.clone();
-        ctx.on(EVENT_AGENT_TOOL_UPDATE, move |ev: &AgentToolUpdateEvent| {
+        );
+    })?;
+    fwd.on(
+        EVENT_AGENT_TOOL_UPDATE,
+        |peer, ev: &AgentToolUpdateEvent| {
             peer.notify_params(
                 "agent.tool_update",
                 rpc_params! {
@@ -504,11 +518,11 @@ fn subscribe_events(ctx: &Context, state: Arc<BridgeState>) -> Result<(), Cordis
                     details: &ev.details,
                 },
             );
-        })?;
-    }
-    {
-        let peer = state.peer.clone();
-        ctx.on(EVENT_AGENT_TOOL_RESULT, move |ev: &AgentToolResultEvent| {
+        },
+    )?;
+    fwd.on(
+        EVENT_AGENT_TOOL_RESULT,
+        |peer, ev: &AgentToolResultEvent| {
             let error_detail = ev
                 .error
                 .as_ref()
@@ -526,57 +540,48 @@ fn subscribe_events(ctx: &Context, state: Arc<BridgeState>) -> Result<(), Cordis
                     error_detail: &error_detail,
                 },
             );
-        })?;
-    }
-    {
-        let peer = state.peer.clone();
-        ctx.on(EVENT_AGENT_RETRY, move |ev: &AgentRetryEvent| {
-            peer.notify_params(
-                "agent.retry",
-                rpc_params! {
-                    session_id: &ev.session.id,
-                    turn: ev.turn,
-                    step: ev.step,
-                    attempt: ev.attempt,
-                    max_attempts: ev.max_attempts,
-                    delay_ms: ev.delay_ms,
-                    reason: &ev.reason,
-                    reset_draft: ev.reset_draft,
-                    ts_ms: ev.ts_ms,
-                },
-            );
-        })?;
-    }
-    {
-        let peer = state.peer.clone();
-        ctx.on(EVENT_AGENT_USAGE, move |ev: &AgentUsageEvent| {
-            peer.notify_params(
-                "agent.usage",
-                rpc_params! {
-                    session_id: &ev.session.id,
-                    usage: &ev.usage,
-                },
-            );
-        })?;
-    }
-    {
-        let peer = state.peer.clone();
-        ctx.on(EVENT_COMPACTION_END, move |ev: &CompactionEndEvent| {
-            peer.notify_params(
-                "compaction.end",
-                rpc_params! {
-                    session_id: &ev.session_id,
-                    trigger: ev.trigger.as_str(),
-                    outcome: ev.outcome.as_str(),
-                    tokens_before: ev.tokens_before,
-                    tokens_after: ev.tokens_after,
-                    first_kept_seq: ev.first_kept_seq,
-                    summary_preview: &ev.summary_preview,
-                    skipped_reason: &ev.skipped_reason,
-                },
-            );
-        })?;
-    }
+        },
+    )?;
+    fwd.on(EVENT_AGENT_RETRY, |peer, ev: &AgentRetryEvent| {
+        peer.notify_params(
+            "agent.retry",
+            rpc_params! {
+                session_id: &ev.session.id,
+                turn: ev.turn,
+                step: ev.step,
+                attempt: ev.attempt,
+                max_attempts: ev.max_attempts,
+                delay_ms: ev.delay_ms,
+                reason: &ev.reason,
+                reset_draft: ev.reset_draft,
+                ts_ms: ev.ts_ms,
+            },
+        );
+    })?;
+    fwd.on(EVENT_AGENT_USAGE, |peer, ev: &AgentUsageEvent| {
+        peer.notify_params(
+            "agent.usage",
+            rpc_params! {
+                session_id: &ev.session.id,
+                usage: &ev.usage,
+            },
+        );
+    })?;
+    fwd.on(EVENT_COMPACTION_END, |peer, ev: &CompactionEndEvent| {
+        peer.notify_params(
+            "compaction.end",
+            rpc_params! {
+                session_id: &ev.session_id,
+                trigger: ev.trigger.as_str(),
+                outcome: ev.outcome.as_str(),
+                tokens_before: ev.tokens_before,
+                tokens_after: ev.tokens_after,
+                first_kept_seq: ev.first_kept_seq,
+                summary_preview: &ev.summary_preview,
+                skipped_reason: &ev.skipped_reason,
+            },
+        );
+    })?;
     Ok(())
 }
 

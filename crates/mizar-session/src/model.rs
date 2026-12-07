@@ -653,6 +653,28 @@ fn is_path_stop_char(ch: char) -> bool {
         )
 }
 
+fn shorten_path_prefix(
+    input: &str,
+    body_start: usize,
+    sep: char,
+    out: &mut String,
+) -> Option<usize> {
+    let rest = &input[body_start..];
+    let rel_end = rest.find(is_path_stop_char).unwrap_or(rest.len());
+    let segs: Vec<&str> = rest[..rel_end]
+        .trim_end_matches(sep)
+        .split(sep)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.len() < 3 {
+        return None;
+    }
+    out.push_str(segs[segs.len() - 2]);
+    out.push(sep);
+    out.push_str(segs[segs.len() - 1]);
+    Some(body_start + rel_end)
+}
+
 fn shorten_absolute_paths(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
@@ -660,64 +682,28 @@ fn shorten_absolute_paths(input: &str) -> String {
 
     while i < input.len() {
         let ch = input[i..].chars().next().unwrap();
-        let prev_char = if i == 0 {
-            None
-        } else {
-            input[..i].chars().next_back()
-        };
+        let prev_char = input[..i].chars().next_back();
+        let at_boundary = prev_char.is_none_or(is_abs_path_prefix_boundary);
 
         // Unix 绝对路径：`/a/b/c`（排除 URL `://` 与根下只有 1~2 段的 `/settings`、`/tmp/x`）
         if ch == '/'
-            && prev_char.is_none_or(is_abs_path_prefix_boundary)
+            && at_boundary
             && !input[i + 1..].starts_with('/')
+            && let Some(end) = shorten_path_prefix(input, i + 1, '/', &mut out)
         {
-            let mut end = i + 1;
-            while end < input.len() {
-                let next_ch = input[end..].chars().next().unwrap();
-                if is_path_stop_char(next_ch) {
-                    break;
-                }
-                end += next_ch.len_utf8();
-            }
-            let raw_path = &input[i..end];
-            let trimmed_path = raw_path.trim_end_matches('/');
-            let segs: Vec<&str> = trimmed_path.split('/').filter(|s| !s.is_empty()).collect();
-            if segs.len() >= 3 {
-                out.push_str(segs[segs.len() - 2]);
-                out.push('/');
-                out.push_str(segs[segs.len() - 1]);
-                i = end;
-                continue;
-            }
+            i = end;
+            continue;
         }
 
         // Windows 驱动器绝对路径：`C:\a\b\c`
         if ch.is_ascii_alphabetic()
-            && prev_char.is_none_or(is_abs_path_prefix_boundary)
+            && at_boundary
             && bytes.get(i + 1) == Some(&b':')
             && bytes.get(i + 2) == Some(&b'\\')
+            && let Some(end) = shorten_path_prefix(input, i + 3, '\\', &mut out)
         {
-            let mut end = i + 3;
-            while end < input.len() {
-                let next_ch = input[end..].chars().next().unwrap();
-                if is_path_stop_char(next_ch) {
-                    break;
-                }
-                end += next_ch.len_utf8();
-            }
-            let raw_path = &input[i + 3..end];
-            let segs: Vec<&str> = raw_path
-                .trim_end_matches('\\')
-                .split('\\')
-                .filter(|s| !s.is_empty())
-                .collect();
-            if segs.len() >= 3 {
-                out.push_str(segs[segs.len() - 2]);
-                out.push('\\');
-                out.push_str(segs[segs.len() - 1]);
-                i = end;
-                continue;
-            }
+            i = end;
+            continue;
         }
 
         out.push(ch);

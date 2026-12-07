@@ -6,8 +6,11 @@ use serde_json::{Value, json};
 use std::sync::OnceLock;
 
 use crate::model::{
-    RecordKind, Severity, TraceEvent, TraceEventKind, TrajectoryFinding, TrajectorySnapshot,
+    RecordKind, Severity, TraceEvent, TraceEventKind, TrajectoryFinding, TrajectoryRecord,
+    TrajectorySnapshot,
 };
+
+pub use mizar_llm_types::wildcard_matches;
 
 #[derive(Debug, Clone)]
 pub struct DetectorConfig {
@@ -40,15 +43,11 @@ pub fn sort_json_value(value: &Value) -> Value {
     match value {
         Value::Array(items) => Value::Array(items.iter().map(sort_json_value).collect()),
         Value::Object(map) => {
-            let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
-            for (k, v) in map {
-                sorted.insert(k.clone(), sort_json_value(v));
-            }
-            let mut out = serde_json::Map::new();
-            for (k, v) in sorted {
-                out.insert(k, v);
-            }
-            Value::Object(out)
+            let sorted: BTreeMap<String, Value> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), sort_json_value(v)))
+                .collect();
+            Value::Object(sorted.into_iter().collect())
         }
         other => other.clone(),
     }
@@ -80,35 +79,6 @@ pub fn preview_chars(text: &str, cap: usize) -> String {
     let head: String = text.chars().take(cap).collect();
     format!("{head}… (+{} more chars)", total - cap)
 }
-
-/// `*` 通配符匹配（对齐 DSH `wildcardToRegExp`）。
-pub fn wildcard_matches(pattern: &str, text: &str) -> bool {
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.len() == 1 {
-        return pattern == text;
-    }
-    let mut rest = text;
-    for (idx, part) in parts.iter().enumerate() {
-        if part.is_empty() {
-            continue;
-        }
-        if idx == 0 {
-            let Some(after) = rest.strip_prefix(part) else {
-                return false;
-            };
-            rest = after;
-        } else if idx == parts.len() - 1 {
-            return rest.ends_with(part);
-        } else if let Some(pos) = rest.find(part) {
-            rest = &rest[pos + part.len()..];
-        } else {
-            return false;
-        }
-    }
-    true
-}
-
-use crate::model::TrajectoryRecord;
 
 #[derive(Clone)]
 struct RepeatStreak {
@@ -173,59 +143,56 @@ fn push_r06_for_record(
     cfg: &DetectorConfig,
     out: &mut Vec<TrajectoryFinding>,
 ) {
+    let mut push = |title: String, summary: String, evidence: Value| {
+        out.push(TrajectoryFinding {
+            rule_id: "R06_HIGH_LATENCY".to_string(),
+            severity: Severity::Warn,
+            title,
+            summary,
+            turn: rec.turn,
+            step: rec.step,
+            seq: Some(rec.seq),
+            evidence,
+        });
+    };
     match rec.kind {
         RecordKind::Assistant => {
             if let Some(dur) = rec.duration_ms
                 && dur > cfg.slow_step_ms
             {
-                out.push(TrajectoryFinding {
-                    rule_id: "R06_HIGH_LATENCY".to_string(),
-                    severity: Severity::Warn,
-                    title: "模型单步响应耗时过长".to_string(),
-                    summary: format!("模型响应耗时 {} ms，超过阈值 {} ms", dur, cfg.slow_step_ms),
-                    turn: rec.turn,
-                    step: rec.step,
-                    seq: Some(rec.seq),
-                    evidence: json!({ "kind": "llm", "durationMs": dur, "thresholdMs": cfg.slow_step_ms }),
-                });
+                push(
+                    "模型单步响应耗时过长".to_string(),
+                    format!("模型响应耗时 {} ms，超过阈值 {} ms", dur, cfg.slow_step_ms),
+                    json!({ "kind": "llm", "durationMs": dur, "thresholdMs": cfg.slow_step_ms }),
+                );
             }
             if let Some(ttft) = rec.ttft_ms
                 && ttft > cfg.slow_ttft_ms
             {
-                out.push(TrajectoryFinding {
-                    rule_id: "R06_HIGH_LATENCY".to_string(),
-                    severity: Severity::Warn,
-                    title: "首 token 延迟过高".to_string(),
-                    summary: format!("TTFT 为 {} ms，超过阈值 {} ms", ttft, cfg.slow_ttft_ms),
-                    turn: rec.turn,
-                    step: rec.step,
-                    seq: Some(rec.seq),
-                    evidence: json!({ "kind": "ttft", "ttftMs": ttft, "thresholdMs": cfg.slow_ttft_ms }),
-                });
+                push(
+                    "首 token 延迟过高".to_string(),
+                    format!("TTFT 为 {} ms，超过阈值 {} ms", ttft, cfg.slow_ttft_ms),
+                    json!({ "kind": "ttft", "ttftMs": ttft, "thresholdMs": cfg.slow_ttft_ms }),
+                );
             }
         }
         RecordKind::Tool => {
             if let Some(dur) = rec.duration_ms
                 && dur > cfg.slow_tool_ms
             {
-                out.push(TrajectoryFinding {
-                    rule_id: "R06_HIGH_LATENCY".to_string(),
-                    severity: Severity::Warn,
-                    title: format!(
+                push(
+                    format!(
                         "工具 {} 执行耗时过长",
                         rec.tool_name.as_deref().unwrap_or("unknown")
                     ),
-                    summary: format!("工具执行耗时 {} ms，超过阈值 {} ms", dur, cfg.slow_tool_ms),
-                    turn: rec.turn,
-                    step: rec.step,
-                    seq: Some(rec.seq),
-                    evidence: json!({
+                    format!("工具执行耗时 {} ms，超过阈值 {} ms", dur, cfg.slow_tool_ms),
+                    json!({
                         "kind": "tool",
                         "tool": rec.tool_name,
                         "durationMs": dur,
                         "thresholdMs": cfg.slow_tool_ms,
                     }),
-                });
+                );
             }
         }
         _ => {}

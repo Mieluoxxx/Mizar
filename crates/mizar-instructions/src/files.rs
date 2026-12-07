@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
+pub use mizar_tools::normalize_lexical;
+
 use crate::config::{InstructionScopeKind, InstructionsConfig};
 use crate::digest::trimmed_instruction_digest;
 
@@ -22,53 +24,29 @@ pub struct DiscoveryResult {
     pub warnings: Vec<String>,
 }
 
-pub fn resolve_mizar_home(explicit: Option<&Path>) -> Option<PathBuf> {
+fn resolve_home_dir(
+    explicit: Option<&Path>,
+    env_var: &str,
+    default_subdir: &str,
+) -> Option<PathBuf> {
     if let Some(dir) = explicit {
         return Some(dir.to_path_buf());
     }
-    if let Ok(env) = std::env::var("MIZAR_HOME") {
+    if let Ok(env) = std::env::var(env_var) {
         let trimmed = env.trim();
         if !trimmed.is_empty() {
             return Some(PathBuf::from(trimmed));
         }
     }
-    dirs::home_dir().map(|h| h.join(".mizar"))
+    dirs::home_dir().map(|h| h.join(default_subdir))
+}
+
+pub fn resolve_mizar_home(explicit: Option<&Path>) -> Option<PathBuf> {
+    resolve_home_dir(explicit, "MIZAR_HOME", ".mizar")
 }
 
 pub fn resolve_agents_home(explicit: Option<&Path>) -> Option<PathBuf> {
-    if let Some(dir) = explicit {
-        return Some(dir.to_path_buf());
-    }
-    if let Ok(env) = std::env::var("MIZAR_AGENTS_HOME") {
-        let trimmed = env.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    dirs::home_dir().map(|h| h.join(".agents"))
-}
-
-pub fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                    out.pop();
-                } else if !matches!(
-                    out.components().next_back(),
-                    Some(Component::RootDir | Component::Prefix(_))
-                ) {
-                    out.push(Component::ParentDir);
-                }
-            }
-            Component::Normal(s) => out.push(s),
-        }
-    }
-    out
+    resolve_home_dir(explicit, "MIZAR_AGENTS_HOME", ".agents")
 }
 
 pub fn canonical_or_abs(path: &Path) -> PathBuf {
@@ -202,6 +180,13 @@ enum ReadCandidate {
     },
 }
 
+fn oversized_warning(path: &Path, len: u64, max_source_bytes: usize) -> String {
+    format!(
+        "跳过超大指令文件 ({}，{len} 字节 > 上限 {max_source_bytes} 字节)",
+        path.display()
+    )
+}
+
 fn read_candidate_file(
     path: &Path,
     max_source_bytes: usize,
@@ -224,12 +209,7 @@ fn read_candidate_file(
     }
     let len = meta.len();
     if len > max_source_bytes as u64 {
-        return ReadCandidate::SkipWarn(format!(
-            "跳过超大指令文件 ({}，{} 字节 > 上限 {} 字节)",
-            path.display(),
-            len,
-            max_source_bytes
-        ));
+        return ReadCandidate::SkipWarn(oversized_warning(path, len, max_source_bytes));
     }
     let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical(path));
     if seen.contains(&canonical_path) {
@@ -245,11 +225,10 @@ fn read_candidate_file(
         }
     };
     if raw_bytes.len() > max_source_bytes {
-        return ReadCandidate::SkipWarn(format!(
-            "跳过超大指令文件 ({}，{} 字节 > 上限 {} 字节)",
-            path.display(),
-            raw_bytes.len(),
-            max_source_bytes
+        return ReadCandidate::SkipWarn(oversized_warning(
+            path,
+            raw_bytes.len() as u64,
+            max_source_bytes,
         ));
     }
     let text = match String::from_utf8(raw_bytes) {
@@ -272,55 +251,57 @@ fn read_candidate_file(
     }
 }
 
-struct GroupProbe<'a> {
-    dir: &'a Path,
-    scope_kind: InstructionScopeKind,
-    filenames: &'a [String],
-    default_global_suffix: Option<&'a str>,
+struct DiscoveryState<'a> {
+    workspace: &'a Path,
+    max_source_bytes: usize,
+    seen_canonical: HashSet<PathBuf>,
+    warnings: Vec<String>,
 }
 
-fn probe_group(
-    probe: GroupProbe<'_>,
-    workspace: &Path,
-    max_source_bytes: usize,
-    seen_canonical: &mut HashSet<PathBuf>,
-    digest_dedup: &mut HashSet<String>,
-    out: &mut Vec<DiscoveredFile>,
-    warnings: &mut Vec<String>,
-) {
-    for filename in probe.filenames {
-        let path = probe.dir.join(filename);
-        match read_candidate_file(&path, max_source_bytes, seen_canonical) {
-            ReadCandidate::MissingOrEmpty => {}
-            ReadCandidate::SkipWarn(msg) => warnings.push(msg),
-            ReadCandidate::Loaded {
-                canonical_path,
-                content,
-                digest,
-                bytes,
-            } => {
-                seen_canonical.insert(canonical_path.clone());
-                if !digest_dedup.insert(digest.clone()) {
-                    continue;
-                }
-                let display_path = if let Some(suffix) = probe.default_global_suffix {
-                    format_global_display(probe.dir, suffix, filename)
-                } else {
-                    let rel_dir = relative_display(workspace, probe.dir);
-                    if rel_dir == "." {
-                        filename.clone()
-                    } else {
-                        format!("{rel_dir}/{filename}")
-                    }
-                };
-                out.push(DiscoveredFile {
+impl DiscoveryState<'_> {
+    fn probe_group(
+        &mut self,
+        dir: &Path,
+        scope_kind: &InstructionScopeKind,
+        filenames: &[String],
+        default_global_suffix: Option<&str>,
+        digest_dedup: &mut HashSet<String>,
+        out: &mut Vec<DiscoveredFile>,
+    ) {
+        for filename in filenames {
+            let path = dir.join(filename);
+            match read_candidate_file(&path, self.max_source_bytes, &self.seen_canonical) {
+                ReadCandidate::MissingOrEmpty => {}
+                ReadCandidate::SkipWarn(msg) => self.warnings.push(msg),
+                ReadCandidate::Loaded {
                     canonical_path,
-                    display_path,
-                    scope_kind: probe.scope_kind.clone(),
                     content,
                     digest,
                     bytes,
-                });
+                } => {
+                    self.seen_canonical.insert(canonical_path.clone());
+                    if !digest_dedup.insert(digest.clone()) {
+                        continue;
+                    }
+                    let display_path = if let Some(suffix) = default_global_suffix {
+                        format_global_display(dir, suffix, filename)
+                    } else {
+                        let rel_dir = relative_display(self.workspace, dir);
+                        if rel_dir == "." {
+                            filename.clone()
+                        } else {
+                            format!("{rel_dir}/{filename}")
+                        }
+                    };
+                    out.push(DiscoveredFile {
+                        canonical_path,
+                        display_path,
+                        scope_kind: scope_kind.clone(),
+                        content,
+                        digest,
+                        bytes,
+                    });
+                }
             }
         }
     }
@@ -332,49 +313,41 @@ pub fn discover_instructions(config: &InstructionsConfig) -> DiscoveryResult {
     let base_candidates = sanitize_candidates(&config.candidates);
     let local_candidates = sanitize_candidates(&config.local_candidates);
 
-    let mut seen_canonical: HashSet<PathBuf> = HashSet::new();
+    let mut state = DiscoveryState {
+        workspace: &effective_ws,
+        max_source_bytes: config.max_source_bytes,
+        seen_canonical: HashSet::new(),
+        warnings: Vec::new(),
+    };
     let mut global_files = Vec::new();
     let mut project_files = Vec::new();
-    let mut warnings = Vec::new();
 
     if config.include_default_global {
         let mut global_digests = HashSet::new();
+        let default_agents = [String::from("AGENTS.md")];
         let mizar_candidates = if base_candidates.is_empty() {
-            vec!["AGENTS.md".to_string()]
+            &default_agents[..]
         } else {
-            base_candidates.clone()
+            &base_candidates[..]
         };
         if let Some(mizar_home) = resolve_mizar_home(config.mizar_home.as_deref()) {
-            probe_group(
-                GroupProbe {
-                    dir: &mizar_home,
-                    scope_kind: InstructionScopeKind::UserGlobal,
-                    filenames: &mizar_candidates,
-                    default_global_suffix: Some(".mizar"),
-                },
-                &effective_ws,
-                config.max_source_bytes,
-                &mut seen_canonical,
+            state.probe_group(
+                &mizar_home,
+                &InstructionScopeKind::UserGlobal,
+                mizar_candidates,
+                Some(".mizar"),
                 &mut global_digests,
                 &mut global_files,
-                &mut warnings,
             );
         }
         if let Some(agents_home) = resolve_agents_home(config.agents_home.as_deref()) {
-            let agents_candidates = vec!["AGENTS.md".to_string()];
-            probe_group(
-                GroupProbe {
-                    dir: &agents_home,
-                    scope_kind: InstructionScopeKind::UserGlobal,
-                    filenames: &agents_candidates,
-                    default_global_suffix: Some(".agents"),
-                },
-                &effective_ws,
-                config.max_source_bytes,
-                &mut seen_canonical,
+            state.probe_group(
+                &agents_home,
+                &InstructionScopeKind::UserGlobal,
+                &default_agents,
+                Some(".agents"),
                 &mut global_digests,
                 &mut global_files,
-                &mut warnings,
             );
         }
     }
@@ -385,39 +358,18 @@ pub fn discover_instructions(config: &InstructionsConfig) -> DiscoveryResult {
         } else {
             InstructionScopeKind::ProjectAncestor
         };
-        if !base_candidates.is_empty() {
-            let mut group_digests = HashSet::new();
-            probe_group(
-                GroupProbe {
-                    dir: &dir,
-                    scope_kind: kind.clone(),
-                    filenames: &base_candidates,
-                    default_global_suffix: None,
-                },
-                &effective_ws,
-                config.max_source_bytes,
-                &mut seen_canonical,
-                &mut group_digests,
-                &mut project_files,
-                &mut warnings,
-            );
-        }
-        if !local_candidates.is_empty() {
-            let mut group_digests = HashSet::new();
-            probe_group(
-                GroupProbe {
-                    dir: &dir,
-                    scope_kind: kind,
-                    filenames: &local_candidates,
-                    default_global_suffix: None,
-                },
-                &effective_ws,
-                config.max_source_bytes,
-                &mut seen_canonical,
-                &mut group_digests,
-                &mut project_files,
-                &mut warnings,
-            );
+        for filenames in [&base_candidates, &local_candidates] {
+            if !filenames.is_empty() {
+                let mut group_digests = HashSet::new();
+                state.probe_group(
+                    &dir,
+                    &kind,
+                    filenames,
+                    None,
+                    &mut group_digests,
+                    &mut project_files,
+                );
+            }
         }
     }
 
@@ -425,6 +377,6 @@ pub fn discover_instructions(config: &InstructionsConfig) -> DiscoveryResult {
         project_root,
         global_files,
         project_files,
-        warnings,
+        warnings: state.warnings,
     }
 }

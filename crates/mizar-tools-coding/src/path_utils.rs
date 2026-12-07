@@ -1,6 +1,9 @@
 //! 路径规范化与解析辅助函数（兼容 `~`、`@` 前缀及 macOS 常见 Unicode 空格变体）。
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
+
+pub use mizar_tools::normalize_lexical;
+use mizar_tools::resolve_canonical_target;
 
 fn normalize_unicode_spaces(s: &str) -> String {
     s.chars()
@@ -9,29 +12,6 @@ fn normalize_unicode_spaces(s: &str) -> String {
             _ => c,
         })
         .collect()
-}
-
-pub fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                    out.pop();
-                } else if !matches!(
-                    out.components().next_back(),
-                    Some(Component::RootDir | Component::Prefix(_))
-                ) {
-                    out.push(Component::ParentDir);
-                }
-            }
-            Component::Normal(s) => out.push(s),
-        }
-    }
-    out
 }
 
 pub fn expand_user_path(raw: &str) -> PathBuf {
@@ -46,54 +26,6 @@ pub fn expand_user_path(raw: &str) -> PathBuf {
         return home.join(rest);
     }
     PathBuf::from(without_at)
-}
-
-/// 向上追溯至最近已存在祖先并解析真实规范路径（支持尚不存在的尾路径及悬空/循环符号链接）。
-fn resolve_canonical_target(target: &Path) -> Result<Option<PathBuf>, ()> {
-    let mut cur = target.to_path_buf();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut hops = 0usize;
-
-    loop {
-        if let Ok(canon) = std::fs::canonicalize(&cur) {
-            let mut rebuilt = canon;
-            for seg in tail.iter().rev() {
-                rebuilt.push(seg);
-            }
-            return Ok(Some(normalize_lexical(&rebuilt)));
-        }
-
-        if let Ok(meta) = std::fs::symlink_metadata(&cur)
-            && meta.file_type().is_symlink()
-        {
-            if hops >= 40 {
-                return Err(());
-            }
-            let link_target = std::fs::read_link(&cur).map_err(|_| ())?;
-            let base = cur.parent().unwrap_or_else(|| Path::new("/"));
-            let mut next = if link_target.is_absolute() {
-                link_target
-            } else {
-                base.join(link_target)
-            };
-            for seg in tail.iter().rev() {
-                next.push(seg);
-            }
-            cur = normalize_lexical(&next);
-            tail.clear();
-            hops += 1;
-            continue;
-        }
-
-        let Some(name) = cur.file_name() else {
-            return Ok(None);
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = cur.parent() else {
-            return Ok(None);
-        };
-        cur = parent.to_path_buf();
-    }
 }
 
 pub fn resolve_to_cwd(

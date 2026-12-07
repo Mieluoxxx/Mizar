@@ -63,14 +63,9 @@ pub fn slice_utf8_tail(s: &str, max_bytes: usize) -> &str {
     &s[start..]
 }
 
-/// 头部截断：用于 `read` / `grep` / `find`。绝不在多字节 UTF-8 或普通行中间切断。
-pub fn truncate_head(content: &str, max_lines: usize, max_bytes: usize) -> TruncateResult {
-    let total_bytes = content.len();
-    let lines: Vec<&str> = content.split('\n').collect();
-    let total_lines = lines.len();
-
-    if total_lines <= max_lines && total_bytes <= max_bytes {
-        return TruncateResult {
+impl TruncateResult {
+    fn unchanged(content: &str, total_lines: usize, total_bytes: usize) -> Self {
+        Self {
             content: content.to_string(),
             truncated: false,
             truncated_by: None,
@@ -80,7 +75,18 @@ pub fn truncate_head(content: &str, max_lines: usize, max_bytes: usize) -> Trunc
             output_bytes: total_bytes,
             last_line_partial: false,
             first_line_exceeds_limit: false,
-        };
+        }
+    }
+}
+
+/// 头部截断：用于 `read` / `grep` / `find`。绝不在多字节 UTF-8 或普通行中间切断。
+pub fn truncate_head(content: &str, max_lines: usize, max_bytes: usize) -> TruncateResult {
+    let total_bytes = content.len();
+    let lines: Vec<&str> = content.split('\n').collect();
+    let total_lines = lines.len();
+
+    if total_lines <= max_lines && total_bytes <= max_bytes {
+        return TruncateResult::unchanged(content, total_lines, total_bytes);
     }
 
     if let Some(first) = lines.first()
@@ -141,17 +147,7 @@ pub fn truncate_tail(content: &str, max_lines: usize, max_bytes: usize) -> Trunc
     let total_lines = lines.len();
 
     if total_lines <= max_lines && total_bytes <= max_bytes {
-        return TruncateResult {
-            content: content.to_string(),
-            truncated: false,
-            truncated_by: None,
-            total_lines,
-            total_bytes,
-            output_lines: total_lines,
-            output_bytes: total_bytes,
-            last_line_partial: false,
-            first_line_exceeds_limit: false,
-        };
+        return TruncateResult::unchanged(content, total_lines, total_bytes);
     }
 
     let mut selected: Vec<&str> = Vec::new();
@@ -223,6 +219,88 @@ pub struct HeadTailTruncateResult {
     pub output_bytes: usize,
 }
 
+fn collect_budgeted_lines<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    max_lines: usize,
+    max_bytes: usize,
+    fallback_slice: fn(&str, usize) -> &str,
+) -> (Vec<&'a str>, bool) {
+    let mut selected = Vec::new();
+    let mut bytes = 0usize;
+    let mut stopped_by_bytes = false;
+    for line in lines {
+        if selected.len() >= max_lines {
+            break;
+        }
+        let add = line.len() + usize::from(!selected.is_empty());
+        if bytes + add > max_bytes {
+            if selected.is_empty() {
+                selected.push(fallback_slice(line, max_bytes));
+            }
+            stopped_by_bytes = true;
+            break;
+        }
+        selected.push(line);
+        bytes += add;
+    }
+    (selected, stopped_by_bytes)
+}
+
+/// 按约 40% 头部 / 60% 尾部预算从给定候选行切片拼装中间省略文本，供内存与流式落盘路径共用。
+pub fn join_head_tail_lines(
+    head_candidates: &[String],
+    tail_candidates: Option<&[String]>,
+    total_lines: usize,
+    max_lines: usize,
+    max_bytes: usize,
+) -> (String, usize, usize, usize, Option<TruncatedBy>) {
+    let eff_max_lines = max_lines.max(2);
+    let head_line_budget = (eff_max_lines * 2 / 5).max(1);
+    let tail_line_budget = eff_max_lines.saturating_sub(head_line_budget).max(1);
+
+    const MARKER_RESERVE: usize = 96;
+    let usable_bytes = max_bytes.saturating_sub(MARKER_RESERVE);
+    let head_byte_budget = (usable_bytes * 2 / 5).max(1);
+    let tail_byte_budget = usable_bytes.saturating_sub(head_byte_budget).max(1);
+
+    let (head, head_stopped) = collect_budgeted_lines(
+        head_candidates.iter().map(String::as_str),
+        head_line_budget,
+        head_byte_budget,
+        slice_utf8_head,
+    );
+    let head_count = head.len();
+
+    let tail_slice = tail_candidates.unwrap_or(&head_candidates[head_count..]);
+    let (mut tail, tail_stopped) = collect_budgeted_lines(
+        tail_slice.iter().rev().map(String::as_str),
+        tail_line_budget,
+        tail_byte_budget,
+        slice_utf8_tail,
+    );
+    tail.reverse();
+    let tail_count = tail.len();
+
+    let omitted_lines = total_lines.saturating_sub(head_count + tail_count);
+    let marker = (omitted_lines > 0).then(|| format!("... [{omitted_lines} lines omitted] ..."));
+    let mut parts: Vec<&str> =
+        Vec::with_capacity(head_count + tail_count + usize::from(marker.is_some()));
+    parts.extend(head);
+    if let Some(m) = marker.as_deref() {
+        parts.push(m);
+    }
+    parts.extend(tail);
+
+    let joined = parts.join("\n");
+    let truncated_by =
+        if (head_stopped || tail_stopped) && (head_count + tail_count < eff_max_lines) {
+            Some(TruncatedBy::Bytes)
+        } else {
+            Some(TruncatedBy::Lines)
+        };
+    (joined, head_count, tail_count, omitted_lines, truncated_by)
+}
+
 /// 头部 + 尾部双向截断（中间省略）：先按单行最大字节数收紧行宽，再按约 40% 头部 / 60% 尾部预算保留上下文。
 pub fn truncate_head_tail(
     content: &str,
@@ -280,74 +358,9 @@ pub fn truncate_head_tail(
         };
     }
 
-    let eff_max_lines = max_lines.max(2);
-    let head_line_budget = (eff_max_lines * 2 / 5).max(1);
-    let tail_line_budget = eff_max_lines.saturating_sub(head_line_budget).max(1);
-
-    const MARKER_RESERVE: usize = 96;
-    let usable_bytes = max_bytes.saturating_sub(MARKER_RESERVE);
-    let head_byte_budget = (usable_bytes * 2 / 5).max(1);
-    let tail_byte_budget = usable_bytes.saturating_sub(head_byte_budget).max(1);
-
-    let mut head: Vec<&str> = Vec::new();
-    let mut head_bytes = 0usize;
-    let mut head_stopped_by_bytes = false;
-    for line in &capped_lines {
-        if head.len() >= head_line_budget {
-            break;
-        }
-        let add = line.len() + usize::from(!head.is_empty());
-        if head_bytes + add > head_byte_budget {
-            if head.is_empty() {
-                head.push(slice_utf8_head(line, head_byte_budget));
-            }
-            head_stopped_by_bytes = true;
-            break;
-        }
-        head.push(line.as_str());
-        head_bytes += add;
-    }
-
-    let head_count = head.len();
-    let mut tail: Vec<&str> = Vec::new();
-    let mut tail_bytes = 0usize;
-    let mut tail_stopped_by_bytes = false;
-    for line in capped_lines[head_count..].iter().rev() {
-        if tail.len() >= tail_line_budget {
-            break;
-        }
-        let add = line.len() + usize::from(!tail.is_empty());
-        if tail_bytes + add > tail_byte_budget {
-            if tail.is_empty() {
-                tail.push(slice_utf8_tail(line, tail_byte_budget));
-            }
-            tail_stopped_by_bytes = true;
-            break;
-        }
-        tail.push(line.as_str());
-        tail_bytes += add;
-    }
-    tail.reverse();
-
-    let tail_count = tail.len();
-    let omitted_lines = total_lines.saturating_sub(head_count + tail_count);
-
-    let mut parts: Vec<String> = Vec::with_capacity(head_count + tail_count + 1);
-    parts.extend(head.into_iter().map(str::to_string));
-    if omitted_lines > 0 {
-        parts.push(format!("... [{omitted_lines} lines omitted] ..."));
-    }
-    parts.extend(tail.into_iter().map(str::to_string));
-
-    let joined = parts.join("\n");
+    let (joined, head_lines, tail_lines, omitted_lines, truncated_by) =
+        join_head_tail_lines(&capped_lines, None, total_lines, max_lines, max_bytes);
     let output_bytes = joined.len();
-    let truncated_by = if (head_stopped_by_bytes || tail_stopped_by_bytes)
-        && (head_count + tail_count < eff_max_lines)
-    {
-        Some(TruncatedBy::Bytes)
-    } else {
-        Some(TruncatedBy::Lines)
-    };
 
     HeadTailTruncateResult {
         content: joined,
@@ -356,8 +369,8 @@ pub fn truncate_head_tail(
         lines_capped,
         total_lines,
         total_bytes,
-        head_lines: head_count,
-        tail_lines: tail_count,
+        head_lines,
+        tail_lines,
         omitted_lines,
         output_bytes,
     }
@@ -438,11 +451,16 @@ pub fn visit_utf8(
     }
 }
 
+fn temp_output_path(prefix: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join("mizar");
+    let path = dir.join(format!("{prefix}{}.log", uuid::Uuid::new_v4()));
+    (dir, path)
+}
+
 /// Create a seekable output archive on a blocking I/O thread.
 pub fn create_temp_output_file_sync(prefix: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
-    let dir = std::env::temp_dir().join("mizar");
+    let (dir, path) = temp_output_path(prefix);
     std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{prefix}{}.log", uuid::Uuid::new_v4()));
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -453,18 +471,16 @@ pub fn create_temp_output_file_sync(prefix: &str) -> std::io::Result<(PathBuf, s
 
 /// 创建用于流式落盘的唯一临时输出文件。
 pub async fn create_temp_output_file(prefix: &str) -> std::io::Result<(PathBuf, tokio::fs::File)> {
-    let dir = std::env::temp_dir().join("mizar");
+    let (dir, path) = temp_output_path(prefix);
     tokio::fs::create_dir_all(&dir).await?;
-    let path = dir.join(format!("{prefix}{}.log", uuid::Uuid::new_v4()));
     let file = tokio::fs::File::create(&path).await?;
     Ok((path, file))
 }
 
 /// 把原始字节落盘到系统临时目录，供截断提示引用并保持内容逐字节一致。
 pub async fn write_temp_bytes(prefix: &str, content: &[u8]) -> std::io::Result<PathBuf> {
-    let dir = std::env::temp_dir().join("mizar");
+    let (dir, path) = temp_output_path(prefix);
     tokio::fs::create_dir_all(&dir).await?;
-    let path = dir.join(format!("{prefix}{}.log", uuid::Uuid::new_v4()));
     tokio::fs::write(&path, content).await?;
     Ok(path)
 }

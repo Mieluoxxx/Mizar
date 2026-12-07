@@ -30,11 +30,22 @@ impl PromptQueue {
     }
 
     fn sync_selection(&mut self) {
-        if let Some(selected) = self.selected
-            && !self.items.iter().any(|item| item.id == selected)
+        if self
+            .selected
+            .is_some_and(|id| !self.items.iter().any(|item| item.id == id))
         {
             self.selected = None;
         }
+    }
+
+    fn step_selection(&mut self, delta: isize) -> bool {
+        self.selected = self
+            .selected
+            .and_then(|id| self.items.iter().position(|item| item.id == id))
+            .and_then(|idx| idx.checked_add_signed(delta))
+            .and_then(|idx| self.items.get(idx))
+            .map(|item| item.id);
+        self.selected.is_some()
     }
 
     /// 推入一条待发送消息并清空当前选择器高亮，返回分配的唯一条目 ID。
@@ -84,14 +95,10 @@ impl PromptQueue {
         let item = self.dequeue_by_id(id)?;
         let trimmed_draft = draft_text.trim();
         if !trimmed_draft.is_empty() || !draft_images.is_empty() {
-            let swap_id = self.alloc_id();
-            self.items.push(QueuedPrompt {
-                id: swap_id,
-                text: trimmed_draft.to_string(),
-                images: draft_images,
-            });
+            self.enqueue(trimmed_draft, draft_images);
+        } else {
+            self.selected = None;
         }
-        self.selected = None;
         Some((item.text, item.images))
     }
 
@@ -112,13 +119,8 @@ impl PromptQueue {
 
     /// 将选择器打开并聚焦到队尾条目；队列为空时保持关闭并返回 `false`。
     pub fn open_selector_at_tail(&mut self) -> bool {
-        if let Some(last) = self.items.last() {
-            self.selected = Some(last.id);
-            true
-        } else {
-            self.selected = None;
-            false
-        }
+        self.selected = self.items.last().map(|item| item.id);
+        self.selected.is_some()
     }
 
     /// 选择器向上移动一项：
@@ -130,40 +132,17 @@ impl PromptQueue {
             self.selected = None;
             return false;
         }
-        let Some(selected) = self.selected else {
+        if self.selected.is_none() {
             return self.open_selector_at_tail();
-        };
-        let Some(index) = self.items.iter().position(|item| item.id == selected) else {
-            self.selected = None;
-            return false;
-        };
-        if index == 0 {
-            self.selected = None;
-            false
-        } else {
-            self.selected = Some(self.items[index - 1].id);
-            true
         }
+        self.step_selection(-1)
     }
 
     /// 选择器向下移动一项：
     /// - 已在队尾或未打开时关闭/保持关闭并返回 `false`，交还给输入框导航；
     /// - 否则移向后一项并返回 `true`。
     pub fn move_selection_down(&mut self) -> bool {
-        let Some(selected) = self.selected else {
-            return false;
-        };
-        let Some(index) = self.items.iter().position(|item| item.id == selected) else {
-            self.selected = None;
-            return false;
-        };
-        if index + 1 >= self.items.len() {
-            self.selected = None;
-            false
-        } else {
-            self.selected = Some(self.items[index + 1].id);
-            true
-        }
+        self.step_selection(1)
     }
 
     pub fn selected_id(&self) -> Option<u64> {

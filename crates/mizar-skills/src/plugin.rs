@@ -244,32 +244,14 @@ fn render_catalog_message(state: &CatalogState, is_update: bool) -> String {
 /// 从用户消息文本中提取空白定界的 `/<skill-name>` 手势（保持首次出现顺序，避免误匹配 `/usr/bin` 或 `5/8`）。
 pub fn extract_skill_gestures(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut iter = text.char_indices().peekable();
-    let mut prev_is_whitespace = true;
-
-    while let Some((idx, ch)) = iter.next() {
-        if prev_is_whitespace && ch == '/' {
-            let start = idx + ch.len_utf8();
-            let mut end = start;
-            while let Some(&(next_idx, next_ch)) = iter.peek() {
-                if next_ch.is_whitespace() {
-                    break;
-                }
-                end = next_idx + next_ch.len_utf8();
-                iter.next();
-            }
-            if end > start {
-                let token = &text[start..end];
-                if is_skill_name(token) && !out.iter().any(|existing| existing == token) {
-                    out.push(token.to_string());
-                }
-            }
-            prev_is_whitespace = false;
-        } else {
-            prev_is_whitespace = ch.is_whitespace();
+    for word in text.split_whitespace() {
+        if let Some(token) = word.strip_prefix('/')
+            && is_skill_name(token)
+            && !out.iter().any(|existing| existing == token)
+        {
+            out.push(token.to_string());
         }
     }
-
     out
 }
 
@@ -371,6 +353,40 @@ async fn collect_catalog_notice(
         },
     );
     Some(rendered)
+}
+
+async fn publish_catalog_if_needed(
+    ctx: &Context,
+    reg: &SkillRegistry,
+    session: &Arc<mizar_session::Session>,
+    lookup: &SkillLookupOptions,
+    max_desc_len: usize,
+    published_map: &Mutex<PublishedCatalogs>,
+) {
+    let Some(rendered) =
+        collect_catalog_notice(ctx, reg, session, lookup, max_desc_len, published_map).await
+    else {
+        return;
+    };
+    session.append(SessionEvent::context_notice(SKILL_CATALOG_SOURCE, rendered));
+    if let Some(last_seq) = session.with_visible_entries(|e| e.last().map(|x| x.seq))
+        && let Some(rec) = published_map.lock().unwrap().sessions.get_mut(&session.id)
+    {
+        rec.seq = last_seq;
+    }
+}
+
+fn advance_gesture_watermark(
+    processed_gestures: &Mutex<HashMap<String, u64>>,
+    session_id: &str,
+    max_seq: u64,
+) {
+    processed_gestures
+        .lock()
+        .unwrap()
+        .entry(session_id.to_string())
+        .and_modify(|s| *s = (*s).max(max_seq))
+        .or_insert(max_seq);
 }
 
 /// 扫描最近一轮尚未处理的 `/<name>` 技能手势，返回按顺序解析后的 `<skill_content>` 列表与最大用户 seq。
@@ -552,7 +568,7 @@ impl Plugin for SkillsPlugin {
                                 cancel: cancel.clone(),
                             };
 
-                            if let Some(rendered) = collect_catalog_notice(
+                            publish_catalog_if_needed(
                                 &ctx_inner,
                                 &reg,
                                 &session,
@@ -560,20 +576,7 @@ impl Plugin for SkillsPlugin {
                                 max_desc_len,
                                 &published_map,
                             )
-                            .await
-                            {
-                                session.append(SessionEvent::context_notice(
-                                    SKILL_CATALOG_SOURCE,
-                                    rendered,
-                                ));
-                                if let Some(last_seq) =
-                                    session.with_visible_entries(|e| e.last().map(|x| x.seq))
-                                    && let Some(rec) =
-                                        published_map.lock().unwrap().sessions.get_mut(&session.id)
-                                {
-                                    rec.seq = last_seq;
-                                }
-                            }
+                            .await;
 
                             for name in extract_skill_gestures(&input) {
                                 if cancel.is_cancelled() {
@@ -623,7 +626,7 @@ impl Plugin for SkillsPlugin {
                         };
 
                         // 1. 若当前会话声明了 `read` 或 `bash` 工具，按需注入或更新 <available_skills> 目录
-                        if let Some(rendered) = collect_catalog_notice(
+                        publish_catalog_if_needed(
                             &ctx_inner,
                             &reg,
                             &session,
@@ -631,20 +634,7 @@ impl Plugin for SkillsPlugin {
                             max_desc_len,
                             &published_map,
                         )
-                        .await
-                        {
-                            session.append(SessionEvent::context_notice(
-                                SKILL_CATALOG_SOURCE,
-                                rendered,
-                            ));
-                            if let Some(last_seq) =
-                                session.with_visible_entries(|e| e.last().map(|x| x.seq))
-                                && let Some(rec) =
-                                    published_map.lock().unwrap().sessions.get_mut(&session.id)
-                            {
-                                rec.seq = last_seq;
-                            }
-                        }
+                        .await;
 
                         // 若本轮已在 `agent/prepare-turn` 展开过手势，则在 step 1 推进已处理水位，避免对本轮用户输入重复注入
                         let already_prepared_this_turn = ev.step == 1
@@ -660,12 +650,11 @@ impl Plugin for SkillsPlugin {
                                 })
                             });
                             if let Some(max_seq) = latest_user_seq {
-                                processed_gestures
-                                    .lock()
-                                    .unwrap()
-                                    .entry(session.id.clone())
-                                    .and_modify(|s| *s = (*s).max(max_seq))
-                                    .or_insert(max_seq);
+                                advance_gesture_watermark(
+                                    &processed_gestures,
+                                    &session.id,
+                                    max_seq,
+                                );
                             }
                             return None;
                         }
@@ -682,12 +671,11 @@ impl Plugin for SkillsPlugin {
                                 ));
                             }
                             if let Some(max_seq) = max_user_seq {
-                                processed_gestures
-                                    .lock()
-                                    .unwrap()
-                                    .entry(session.id.clone())
-                                    .and_modify(|s| *s = (*s).max(max_seq))
-                                    .or_insert(max_seq);
+                                advance_gesture_watermark(
+                                    &processed_gestures,
+                                    &session.id,
+                                    max_seq,
+                                );
                             }
                         }
 

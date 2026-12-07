@@ -30,10 +30,11 @@ use crate::timeline_rail::{
     compute_rail_geometry, render_timeline_rail,
 };
 
-/// 将单条已稳定完成的对话项渲染为可推送至 Inline 原生 scrollback 的渲染行序列（含超链接元数据）。
-pub fn build_item_lines_for_scrollback(
+#[allow(clippy::too_many_arguments)]
+fn build_item_lines(
     item: &ChatItem,
     extra: Option<&ToolExtraMeta>,
+    group_ctx: ToolGroupCtx,
     width: usize,
     theme: &Theme,
     emphasis: &EmphasisConfig,
@@ -69,12 +70,34 @@ pub fn build_item_lines_for_scrollback(
             output_preview,
             extra,
             verbose_expanded,
-            ToolGroupCtx { is_group_end: true },
+            group_ctx,
             w,
             theme,
         ),
         ChatItem::Notice { level, text } => build_notice_lines(*level, text, w, theme, emphasis),
     }
+}
+
+/// 将单条已稳定完成的对话项渲染为可推送至 Inline 原生 scrollback 的渲染行序列（含超链接元数据）。
+pub fn build_item_lines_for_scrollback(
+    item: &ChatItem,
+    extra: Option<&ToolExtraMeta>,
+    width: usize,
+    theme: &Theme,
+    emphasis: &EmphasisConfig,
+    show_thinking: bool,
+    verbose_expanded: bool,
+) -> Vec<RenderedLine> {
+    build_item_lines(
+        item,
+        extra,
+        ToolGroupCtx { is_group_end: true },
+        width,
+        theme,
+        emphasis,
+        show_thinking,
+        verbose_expanded,
+    )
 }
 
 /// 在完整条目切片上下文中将第 `idx` 条渲染为 Inline scrollback 行序列，保持连续工具卡片分组去空行与超链接元数据一致。
@@ -92,45 +115,20 @@ pub fn build_item_lines_for_scrollback_at(
     let Some(item) = items.get(idx) else {
         return Vec::new();
     };
-    let w = width.max(12);
-    match item {
-        ChatItem::User { text } => build_user_lines(text, w, theme),
-        ChatItem::Assistant { reasoning, text } => build_assistant_lines(
-            reasoning,
-            if show_thinking {
-                reasoning.as_str()
-            } else {
-                ""
-            },
-            text.as_str(),
-            show_thinking,
-            w,
-            theme,
-            emphasis,
-        ),
-        ChatItem::ToolCall {
-            id,
-            name,
-            args_summary,
-            status,
-            output_preview,
-        } => {
-            let extra = tool_extras.get(id);
-            let group_ctx = compute_tool_group_ctx(items, idx);
-            build_tool_lines(
-                name,
-                args_summary,
-                *status,
-                output_preview,
-                extra,
-                verbose_expanded,
-                group_ctx,
-                w,
-                theme,
-            )
-        }
-        ChatItem::Notice { level, text } => build_notice_lines(*level, text, w, theme, emphasis),
-    }
+    let (extra, group_ctx) = match item {
+        ChatItem::ToolCall { id, .. } => (tool_extras.get(id), compute_tool_group_ctx(items, idx)),
+        _ => (None, ToolGroupCtx { is_group_end: true }),
+    };
+    build_item_lines(
+        item,
+        extra,
+        group_ctx,
+        width,
+        theme,
+        emphasis,
+        show_thinking,
+        verbose_expanded,
+    )
 }
 
 fn prepare_item(
@@ -429,12 +427,11 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
             let (end, _) = buf.set_line(content_area.x, y, &rl.line, content_area.width);
             app.link_map
                 .push_line_links(y, content_area.x, content_area.width, 0, &rl.links);
-            let col_end = end.max(content_area.x + 1);
             app.selection_geom.push_row(
                 SelectionPane::Chat,
                 y,
                 content_area.x,
-                col_end,
+                end.max(content_area.x + 1),
                 rl.soft_wrapped,
             );
             row_off += 1;

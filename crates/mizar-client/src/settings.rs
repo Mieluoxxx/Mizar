@@ -75,9 +75,49 @@ fn parse_max_context_tokens_label(label: &str) -> Option<u64> {
     }
 }
 
+fn effort_label(effort: ReasoningEffort) -> String {
+    format!("{effort:?}").to_lowercase()
+}
+
+fn toggle_entry(
+    key: impl Into<String>,
+    category: &str,
+    label: impl Into<String>,
+    description: impl Into<String>,
+    value: bool,
+) -> SettingEntry {
+    SettingEntry {
+        key: key.into(),
+        category: category.to_string(),
+        label: label.into(),
+        description: description.into(),
+        kind: SettingItemKind::Toggle { value },
+    }
+}
+
+fn choice_entry(
+    key: &str,
+    category: &str,
+    label: &str,
+    description: &str,
+    options: &[&str],
+    current: &str,
+) -> SettingEntry {
+    SettingEntry {
+        key: key.to_string(),
+        category: category.to_string(),
+        label: label.to_string(),
+        description: description.to_string(),
+        kind: SettingItemKind::Choice {
+            options: options.iter().map(|s| (*s).to_string()).collect(),
+            selected: choice_index(options, current),
+        },
+    }
+}
+
 /// 根据前端视图快照与 Cordis 运行时服务状态构建统一 `/settings` 条目列表。
 pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec<SettingEntry> {
-    let theme_opts = [
+    const THEME_OPTS: &[&str] = &[
         "auto",
         "mist-dark",
         "mist-light",
@@ -85,145 +125,118 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
         "system",
         "ansi16",
     ];
-    let screen_opts = ["fullscreen", "inline"];
-    let approval_opts = ["auto", "ask"];
-    let effort_opts = [
+    const SCREEN_OPTS: &[&str] = &["fullscreen", "inline"];
+    const APPROVAL_OPTS: &[&str] = &["auto", "ask"];
+    const EFFORT_OPTS: &[&str] = &[
         "default", "off", "minimal", "low", "medium", "high", "xhigh", "max",
     ];
     let current_effort = snap
         .reasoning_effort
-        .map(|e| format!("{e:?}").to_lowercase())
+        .map(effort_label)
         .unwrap_or_else(|| "default".to_string());
 
     let mut items = vec![
-        SettingEntry {
-            key: "ui.theme".into(),
-            category: "界面".into(),
-            label: "主题配色".into(),
-            description: "切换 Oklab / 自适应终端主题，切换后即时刷新".into(),
-            kind: SettingItemKind::Choice {
-                options: theme_opts.iter().map(|s| s.to_string()).collect(),
-                selected: choice_index(&theme_opts, &snap.theme_preset_id),
-            },
-        },
-        SettingEntry {
-            key: "ui.screenMode".into(),
-            category: "界面".into(),
-            label: "终端视图模式".into(),
-            description: "fullscreen（全屏独立缓冲区）或 inline（内联保留终端滚屏历史）".into(),
-            kind: SettingItemKind::Choice {
-                options: screen_opts.iter().map(|s| s.to_string()).collect(),
-                selected: choice_index(&screen_opts, &snap.screen_mode_id),
-            },
-        },
-        SettingEntry {
-            key: "ui.showThinking".into(),
-            category: "界面".into(),
-            label: "显示思考过程".into(),
-            description: "在对话流中显示模型的推理思考块（快捷键 Ctrl+O）".into(),
-            kind: SettingItemKind::Toggle {
-                value: snap.show_thinking,
-            },
-        },
-        SettingEntry {
-            key: "ui.verboseExpanded".into(),
-            category: "界面".into(),
-            label: "展开工具详情".into(),
-            description: "在对话流中展开工具参数、输出摘要与 diff 预览".into(),
-            kind: SettingItemKind::Toggle {
-                value: snap.verbose_expanded,
-            },
-        },
-        SettingEntry {
-            key: "ui.sidePanelOpen".into(),
-            category: "界面".into(),
-            label: "右侧信息分栏".into(),
-            description: "展开或隐藏右侧上下文占用、文件变更与工具侧栏（快捷键 Ctrl+B）".into(),
-            kind: SettingItemKind::Toggle {
-                value: snap.side_panel_open,
-            },
-        },
-        SettingEntry {
-            key: "ui.mouseCapture".into(),
-            category: "界面".into(),
-            label: "鼠标追踪与点击".into(),
-            description: "开启应用内鼠标滚动/点击；关闭后可直接使用终端原生划词复制（F2）".into(),
-            kind: SettingItemKind::Toggle {
-                value: snap.mouse_capture_enabled,
-            },
-        },
-        SettingEntry {
-            key: "ui.approvalMode".into(),
-            category: "运行".into(),
-            label: "危险工具审批模式".into(),
-            description: "auto 自动放行；ask 在写文件与执行 Shell 前弹窗确认".into(),
-            kind: SettingItemKind::Choice {
-                options: approval_opts.iter().map(|s| s.to_string()).collect(),
-                selected: choice_index(&approval_opts, snap.approval_mode.as_str()),
-            },
-        },
-        SettingEntry {
-            key: "reasoningEffort".into(),
-            category: "运行".into(),
-            label: "默认思考强度".into(),
-            description: "控制推理模型的思考预算（default 使用模型默认；也可用 Tab 快速循环）"
-                .into(),
-            kind: SettingItemKind::Choice {
-                options: effort_opts.iter().map(|s| s.to_string()).collect(),
-                selected: choice_index(&effort_opts, &current_effort),
-            },
-        },
+        choice_entry(
+            "ui.theme",
+            "界面",
+            "主题配色",
+            "切换 Oklab / 自适应终端主题，切换后即时刷新",
+            THEME_OPTS,
+            &snap.theme_preset_id,
+        ),
+        choice_entry(
+            "ui.screenMode",
+            "界面",
+            "终端视图模式",
+            "fullscreen（全屏独立缓冲区）或 inline（内联保留终端滚屏历史）",
+            SCREEN_OPTS,
+            &snap.screen_mode_id,
+        ),
+        toggle_entry(
+            "ui.showThinking",
+            "界面",
+            "显示思考过程",
+            "在对话流中显示模型的推理思考块（快捷键 Ctrl+O）",
+            snap.show_thinking,
+        ),
+        toggle_entry(
+            "ui.verboseExpanded",
+            "界面",
+            "展开工具详情",
+            "在对话流中展开工具参数、输出摘要与 diff 预览",
+            snap.verbose_expanded,
+        ),
+        toggle_entry(
+            "ui.sidePanelOpen",
+            "界面",
+            "右侧信息分栏",
+            "展开或隐藏右侧上下文占用、文件变更与工具侧栏（快捷键 Ctrl+B）",
+            snap.side_panel_open,
+        ),
+        toggle_entry(
+            "ui.mouseCapture",
+            "界面",
+            "鼠标追踪与点击",
+            "开启应用内鼠标滚动/点击；关闭后可直接使用终端原生划词复制（F2）",
+            snap.mouse_capture_enabled,
+        ),
+        choice_entry(
+            "ui.approvalMode",
+            "运行",
+            "危险工具审批模式",
+            "auto 自动放行；ask 在写文件与执行 Shell 前弹窗确认",
+            APPROVAL_OPTS,
+            snap.approval_mode.as_str(),
+        ),
+        choice_entry(
+            "reasoningEffort",
+            "运行",
+            "默认思考强度",
+            "控制推理模型的思考预算（default 使用模型默认；也可用 Tab 快速循环）",
+            EFFORT_OPTS,
+            &current_effort,
+        ),
     ];
 
     if let Ok(comp) = ctx.compaction() {
         let cfg = comp.config();
-        let cap_opts = ["off", "200k", "400k"];
         items.extend([
-            SettingEntry {
-                key: "compaction.enabled".into(),
-                category: "压缩".into(),
-                label: "启用上下文压缩".into(),
-                description: "总开关：关闭后不会执行自动压缩或 /compact".into(),
-                kind: SettingItemKind::Toggle { value: cfg.enabled },
-            },
-            SettingEntry {
-                key: "compaction.autoCompact".into(),
-                category: "压缩".into(),
-                label: "自动检查点摘要".into(),
-                description: "上下文达到有效窗口 80% 时自动生成结构化检查点摘要".into(),
-                kind: SettingItemKind::Toggle {
-                    value: cfg.auto_compact,
-                },
-            },
-            SettingEntry {
-                key: "compaction.maxContextTokens".into(),
-                category: "压缩".into(),
-                label: "上下文软上限".into(),
-                description: "为超大窗口模型设置可选上限（默认 off，使用真实可用窗口）".into(),
-                kind: SettingItemKind::Choice {
-                    options: cap_opts.iter().map(|s| s.to_string()).collect(),
-                    selected: choice_index(
-                        &cap_opts,
-                        format_max_context_tokens_label(cfg.max_context_tokens),
-                    ),
-                },
-            },
+            toggle_entry(
+                "compaction.enabled",
+                "压缩",
+                "启用上下文压缩",
+                "总开关：关闭后不会执行自动压缩或 /compact",
+                cfg.enabled,
+            ),
+            toggle_entry(
+                "compaction.autoCompact",
+                "压缩",
+                "自动检查点摘要",
+                "上下文达到有效窗口 80% 时自动生成结构化检查点摘要",
+                cfg.auto_compact,
+            ),
+            choice_entry(
+                "compaction.maxContextTokens",
+                "压缩",
+                "上下文软上限",
+                "为超大窗口模型设置可选上限（默认 off，使用真实可用窗口）",
+                &["off", "200k", "400k"],
+                format_max_context_tokens_label(cfg.max_context_tokens),
+            ),
         ]);
     }
 
     if let Ok(st) = ctx.session_title() {
         let cfg = st.config();
-        let thinking_opts = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-        let current_thinking = cfg.reasoning_effort.unwrap_or(ReasoningEffort::Low);
-        let current_thinking_str = format!("{current_thinking:?}").to_lowercase();
+        let current_thinking = effort_label(cfg.reasoning_effort.unwrap_or(ReasoningEffort::Low));
         items.extend([
-            SettingEntry {
-                key: "sessionTitle.enabled".into(),
-                category: "会话标题".into(),
-                label: "自动生成会话标题".into(),
-                description: "首轮输入及周期性自动概括会话主题，人工改名后不自动覆盖".into(),
-                kind: SettingItemKind::Toggle { value: cfg.enabled },
-            },
+            toggle_entry(
+                "sessionTitle.enabled",
+                "会话标题",
+                "自动生成会话标题",
+                "首轮输入及周期性自动概括会话主题，人工改名后不自动覆盖",
+                cfg.enabled,
+            ),
             SettingEntry {
                 key: "sessionTitle.model".into(),
                 category: "会话标题".into(),
@@ -234,31 +247,27 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
                     model: cfg.model,
                 },
             },
-            SettingEntry {
-                key: "sessionTitle.thinkingLevel".into(),
-                category: "会话标题".into(),
-                label: "标题生成思考强度".into(),
-                description: "控制后台生成标题时的推理强度，默认 low 兼顾速度与成本".into(),
-                kind: SettingItemKind::Choice {
-                    options: thinking_opts.iter().map(|s| s.to_string()).collect(),
-                    selected: choice_index(&thinking_opts, &current_thinking_str),
-                },
-            },
+            choice_entry(
+                "sessionTitle.thinkingLevel",
+                "会话标题",
+                "标题生成思考强度",
+                "控制后台生成标题时的推理强度，默认 low 兼顾速度与成本",
+                &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+                &current_thinking,
+            ),
         ]);
     }
 
     if let Ok(plugins) = ctx.spine_plugins() {
-        for module in plugins.optional_modules() {
-            items.push(SettingEntry {
-                key: format!("plugin.{}", module.id),
-                category: "模块".into(),
-                label: format!("{} ({})", module.label, module.id),
-                description: module.description,
-                kind: SettingItemKind::Toggle {
-                    value: module.enabled,
-                },
-            });
-        }
+        items.extend(plugins.optional_modules().into_iter().map(|module| {
+            toggle_entry(
+                format!("plugin.{}", module.id),
+                "模块",
+                format!("{} ({})", module.label, module.id),
+                module.description,
+                module.enabled,
+            )
+        }));
     }
 
     items
@@ -392,6 +401,19 @@ fn upsert_nested_json(
     }
 }
 
+fn remove_nested_json(
+    root: &mut serde_json::Map<String, serde_json::Value>,
+    section: &str,
+    field: &str,
+) {
+    if let Some(obj) = root
+        .get_mut(section)
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        obj.remove(field);
+    }
+}
+
 /// 将单条设置原子写入默认的 `~/.mizar/settings.json` 文件。
 pub fn persist_setting_change(key: &str, value: &str) -> Result<(), String> {
     let path = resolve_global_settings_path()
@@ -401,95 +423,59 @@ pub fn persist_setting_change(key: &str, value: &str) -> Result<(), String> {
 
 /// 将单条设置原子写入指定的 `settings.json` 文件。
 pub fn persist_setting_change_to(path: &Path, key: &str, value: &str) -> Result<(), String> {
+    use serde_json::Value;
+
     patch_settings_file(path, |root| match key {
+        "reasoningEffort" if value == "default" => {
+            root.remove("reasoningEffort");
+        }
         "reasoningEffort" => {
-            if value == "default" {
-                root.remove("reasoningEffort");
-            } else {
-                root.insert(
-                    "reasoningEffort".to_string(),
-                    serde_json::Value::String(value.to_string()),
-                );
-            }
+            root.insert(
+                "reasoningEffort".to_string(),
+                Value::String(value.to_string()),
+            );
         }
-        "ui.theme" => upsert_nested_json(
-            root,
-            "ui",
-            "theme",
-            serde_json::Value::String(value.to_string()),
-        ),
-        "ui.screenMode" => upsert_nested_json(
-            root,
-            "ui",
-            "screenMode",
-            serde_json::Value::String(value.to_string()),
-        ),
-        "ui.approvalMode" => upsert_nested_json(
-            root,
-            "ui",
-            "approvalMode",
-            serde_json::Value::String(value.to_string()),
-        ),
-        "ui.showThinking" => upsert_nested_json(
-            root,
-            "ui",
-            "showThinking",
-            serde_json::Value::Bool(value == "true"),
-        ),
-        "ui.verboseExpanded" => upsert_nested_json(
-            root,
-            "ui",
-            "verboseExpanded",
-            serde_json::Value::Bool(value == "true"),
-        ),
-        "ui.sidePanelOpen" => upsert_nested_json(
-            root,
-            "ui",
-            "sidePanelOpen",
-            serde_json::Value::Bool(value == "true"),
-        ),
-        "ui.mouseCapture" => upsert_nested_json(
-            root,
-            "ui",
-            "mouseCapture",
-            serde_json::Value::Bool(value == "true"),
-        ),
-        "compaction.maxContextTokens" => {
-            if let Some(cap) = parse_max_context_tokens_label(value) {
-                upsert_nested_json(
-                    root,
-                    "compaction",
-                    "maxContextTokens",
-                    serde_json::Value::Number(serde_json::Number::from(cap)),
-                );
-            } else if let Some(obj) = root.get_mut("compaction").and_then(|v| v.as_object_mut()) {
-                obj.remove("maxContextTokens");
-            }
+        "ui.theme" | "ui.screenMode" | "ui.approvalMode" => {
+            upsert_nested_json(
+                root,
+                "ui",
+                &key["ui.".len()..],
+                Value::String(value.to_string()),
+            );
         }
-        k if let Some(field) = k.strip_prefix("compaction.") => upsert_nested_json(
-            root,
-            "compaction",
-            field,
-            serde_json::Value::Bool(value == "true"),
-        ),
-        "sessionTitle.enabled" => upsert_nested_json(
-            root,
-            "sessionTitle",
-            "enabled",
-            serde_json::Value::Bool(value == "true"),
-        ),
+        "ui.showThinking" | "ui.verboseExpanded" | "ui.sidePanelOpen" | "ui.mouseCapture" => {
+            upsert_nested_json(
+                root,
+                "ui",
+                &key["ui.".len()..],
+                Value::Bool(value == "true"),
+            );
+        }
+        "compaction.maxContextTokens" => match parse_max_context_tokens_label(value) {
+            Some(cap) => upsert_nested_json(root, "compaction", "maxContextTokens", cap.into()),
+            None => remove_nested_json(root, "compaction", "maxContextTokens"),
+        },
+        k if let Some(field) = k.strip_prefix("compaction.") => {
+            upsert_nested_json(root, "compaction", field, Value::Bool(value == "true"));
+        }
+        "sessionTitle.enabled" => {
+            upsert_nested_json(
+                root,
+                "sessionTitle",
+                "enabled",
+                Value::Bool(value == "true"),
+            );
+        }
         "sessionTitle.model" => {
             let trimmed = value.trim();
             if trimmed.is_empty() {
-                if let Some(obj) = root.get_mut("sessionTitle").and_then(|v| v.as_object_mut()) {
-                    obj.remove("model");
-                }
+                remove_nested_json(root, "sessionTitle", "model");
             } else {
                 upsert_nested_json(
                     root,
                     "sessionTitle",
                     "model",
-                    serde_json::Value::String(trimmed.to_string()),
+                    Value::String(trimmed.to_string()),
                 );
             }
         }
@@ -497,7 +483,7 @@ pub fn persist_setting_change_to(path: &Path, key: &str, value: &str) -> Result<
             root,
             "sessionTitle",
             "thinkingLevel",
-            serde_json::Value::String(value.trim().to_ascii_lowercase()),
+            Value::String(value.trim().to_ascii_lowercase()),
         ),
         _ => {}
     })

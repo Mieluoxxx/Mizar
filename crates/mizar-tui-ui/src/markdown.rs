@@ -7,7 +7,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use similar::{ChangeTag, TextDiff};
 
-use crate::editor::{char_width, display_width};
+use crate::editor::{char_width, display_width, truncate_right_display};
 use crate::emphasis::{
     EmphasisConfig, decorate_action_lead_in, decorate_label_with_icon, is_mode_pill,
     pill_matches_label, render_pill_spans,
@@ -55,6 +55,76 @@ impl RichSpan {
             span,
             link: Some(link),
         }
+    }
+}
+
+struct InlineCtx<'a> {
+    theme: &'a Theme,
+    emphasis: &'a EmphasisConfig,
+    next_link_group: &'a mut u32,
+}
+
+impl<'a> InlineCtx<'a> {
+    fn next_link_meta(&mut self, raw_url: &str) -> Option<LinkMeta> {
+        let clean_url = sanitize_link_url(raw_url)?;
+        *self.next_link_group = self.next_link_group.saturating_add(1);
+        Some(LinkMeta {
+            url: Arc::from(clean_url),
+            group_id: *self.next_link_group,
+        })
+    }
+
+    fn parse(
+        &mut self,
+        line: &str,
+        base: Style,
+        allow_lead_label_icon: bool,
+        in_link: bool,
+    ) -> Vec<RichSpan> {
+        parse_inline_segments(line, base, self, allow_lead_label_icon, in_link)
+    }
+
+    fn make_direct_link(&mut self, display: &str, raw_url: &str, base: Style) -> Option<RichSpan> {
+        make_direct_link_span(display, raw_url, base, self.theme, self.next_link_group)
+    }
+
+    fn render_link(&mut self, label: &str, raw_url: &str, base: Style) -> Option<Vec<RichSpan>> {
+        let meta = self.next_link_meta(raw_url)?;
+        let link_style = base.fg(self.theme.link).add_modifier(Modifier::UNDERLINED);
+        let mut inner = self.parse(label, link_style, false, true);
+        for rs in &mut inner {
+            rs.span.style = rs.span.style.add_modifier(Modifier::UNDERLINED);
+            rs.link = Some(meta.clone());
+        }
+        Some(inner)
+    }
+
+    fn try_parse_any_link(
+        &mut self,
+        line: &str,
+        byte_idx: usize,
+        base: Style,
+    ) -> Option<(Vec<RichSpan>, usize)> {
+        let tail = &line[byte_idx..];
+        if tail.starts_with('[')
+            && let Some((label, url, next_byte)) = try_parse_link(line, byte_idx)
+            && let Some(link_spans) = self.render_link(label, url, base)
+        {
+            return Some((link_spans, next_byte));
+        }
+        if tail.starts_with('<')
+            && let Some((url, next_byte)) = try_parse_angle_autolink(line, byte_idx)
+            && let Some(link_span) = self.make_direct_link(url, url, base)
+        {
+            return Some((vec![link_span], next_byte));
+        }
+        if tail.starts_with(['h', 'H'])
+            && let Some((url, next_byte)) = try_parse_bare_url(line, byte_idx)
+            && let Some(link_span) = self.make_direct_link(url, url, base)
+        {
+            return Some((vec![link_span], next_byte));
+        }
+        None
     }
 }
 
@@ -135,6 +205,30 @@ pub fn render_markdown_rich(
     let mut key_align_end = 0usize;
     let mut key_align_width: Option<usize> = None;
     let mut next_link_group = 0u32;
+    let mut ctx = InlineCtx {
+        theme,
+        emphasis,
+        next_link_group: &mut next_link_group,
+    };
+
+    let align_target = |idx: usize,
+                        tree_rails: &[bool],
+                        key_align_end: &mut usize,
+                        key_align_width: &mut Option<usize>|
+     -> Option<usize> {
+        if idx >= *key_align_end {
+            let (end, align_w) = compute_key_desc_align_run(
+                &lines, idx, tree_rails, width, base_style, theme, emphasis,
+            );
+            *key_align_end = end;
+            *key_align_width = align_w;
+        }
+        if idx < *key_align_end {
+            *key_align_width
+        } else {
+            None
+        }
+    };
 
     while idx < lines.len() {
         let raw_line = lines[idx];
@@ -167,13 +261,7 @@ pub fn render_markdown_rich(
             {
                 idx += 1;
             }
-            out.extend(render_table_block(
-                &lines[start..idx],
-                width,
-                theme,
-                emphasis,
-                &mut next_link_group,
-            ));
+            out.extend(render_table_block(&lines[start..idx], width, &mut ctx));
             continue;
         }
 
@@ -229,15 +317,7 @@ pub fn render_markdown_rich(
                     theme.warning
                 })
                 .add_modifier(Modifier::BOLD);
-            let spans = parse_inline_segments(
-                &decorated,
-                style,
-                theme,
-                emphasis,
-                false,
-                false,
-                &mut next_link_group,
-            );
+            let spans = ctx.parse(&decorated, style, false, false);
             out.extend(wrap_rich_spans_with_prefixes(spans, &[], &[], width));
             idx += 1;
             continue;
@@ -257,15 +337,7 @@ pub fn render_markdown_rich(
                     let spans = if rest.is_empty() {
                         vec![RichSpan::plain(Span::raw(""))]
                     } else {
-                        parse_inline_segments(
-                            rest,
-                            base_style,
-                            theme,
-                            emphasis,
-                            false,
-                            false,
-                            &mut next_link_group,
-                        )
+                        ctx.parse(rest, base_style, false, false)
                     };
                     out.extend(wrap_rich_spans_with_prefixes(
                         spans,
@@ -273,31 +345,17 @@ pub fn render_markdown_rich(
                         &[cont],
                         width,
                     ));
-                    idx += 1;
-                    continue;
                 }
                 TreeKind::RailLine => {
                     let rail_span = Span::styled(tree_line.prefix.clone(), dim_style);
                     let rest = tree_line.rest.trim_start();
                     if let Some(bullet_rest) = strip_unordered_bullet(rest) {
-                        if idx >= key_align_end {
-                            let (end, align_w) = compute_key_desc_align_run(
-                                &lines,
-                                idx,
-                                &tree_rails,
-                                width,
-                                base_style,
-                                theme,
-                                emphasis,
-                            );
-                            key_align_end = end;
-                            key_align_width = align_w;
-                        }
-                        let target_w = if idx < key_align_end {
-                            key_align_width
-                        } else {
-                            None
-                        };
+                        let target_w = align_target(
+                            idx,
+                            &tree_rails,
+                            &mut key_align_end,
+                            &mut key_align_width,
+                        );
                         out.extend(render_bullet_item(
                             bullet_rest,
                             Some(rail_span),
@@ -305,104 +363,52 @@ pub fn render_markdown_rich(
                             target_w,
                             width,
                             base_style,
-                            theme,
-                            emphasis,
-                            &mut next_link_group,
+                            &mut ctx,
                         ));
-                        idx += 1;
-                        continue;
-                    }
-                    if let Some((num_prefix, ord_rest)) = parse_ordered_list(rest) {
-                        let first = Span::styled(
-                            format!("{num_prefix} "),
-                            Style::default().fg(theme.text_muted),
-                        );
-                        let cont = Span::raw(" ".repeat(display_width(&format!("{num_prefix} "))));
-                        let spans = parse_inline_segments(
-                            ord_rest,
-                            base_style,
-                            theme,
-                            emphasis,
-                            true,
-                            false,
-                            &mut next_link_group,
-                        );
+                    } else if let Some((num_prefix, ord_rest)) = parse_ordered_list(rest) {
+                        let first_str = format!("{num_prefix} ");
+                        let cont = Span::raw(" ".repeat(display_width(&first_str)));
+                        let first = Span::styled(first_str, Style::default().fg(theme.text_muted));
+                        let spans = ctx.parse(ord_rest, base_style, true, false);
                         out.extend(wrap_rich_spans_with_prefixes(
                             spans,
                             &[rail_span.clone(), first],
                             &[rail_span, cont],
                             width,
                         ));
-                        idx += 1;
-                        continue;
-                    }
-                    let spans = if rest.is_empty() {
-                        vec![RichSpan::plain(Span::raw(""))]
                     } else {
-                        parse_inline_segments(
-                            rest,
-                            base_style,
-                            theme,
-                            emphasis,
-                            true,
-                            false,
-                            &mut next_link_group,
-                        )
-                    };
-                    out.extend(wrap_rich_spans_with_prefixes(
-                        spans,
-                        std::slice::from_ref(&rail_span),
-                        std::slice::from_ref(&rail_span),
-                        width,
-                    ));
-                    idx += 1;
-                    continue;
+                        let spans = if rest.is_empty() {
+                            vec![RichSpan::plain(Span::raw(""))]
+                        } else {
+                            ctx.parse(rest, base_style, true, false)
+                        };
+                        out.extend(wrap_rich_spans_with_prefixes(
+                            spans,
+                            std::slice::from_ref(&rail_span),
+                            std::slice::from_ref(&rail_span),
+                            width,
+                        ));
+                    }
                 }
             }
+            idx += 1;
+            continue;
         }
 
         // 6. 无序列表（若处于活跃树作用域内，自动补齐外层 `│  ` 竖脊并对齐所属层级；成组 `key — desc` 对齐）
         if let Some(rest) = strip_unordered_bullet(trimmed) {
             let indent_cols = raw_line.len() - trimmed.len();
-            let rail_span = if !tree_rails.is_empty() {
-                Some(Span::styled(tree_child_guide(&tree_rails), dim_style))
-            } else {
-                None
-            };
+            let rail_span = (!tree_rails.is_empty())
+                .then(|| Span::styled(tree_child_guide(&tree_rails), dim_style));
             let pad_cols = if !tree_rails.is_empty() {
                 if indent_cols >= 4 { 2 } else { 0 }
             } else {
                 indent_cols.min(8)
             };
             let pad = " ".repeat(pad_cols);
-            if idx >= key_align_end {
-                let (end, align_w) = compute_key_desc_align_run(
-                    &lines,
-                    idx,
-                    &tree_rails,
-                    width,
-                    base_style,
-                    theme,
-                    emphasis,
-                );
-                key_align_end = end;
-                key_align_width = align_w;
-            }
-            let target_w = if idx < key_align_end {
-                key_align_width
-            } else {
-                None
-            };
+            let target_w = align_target(idx, &tree_rails, &mut key_align_end, &mut key_align_width);
             out.extend(render_bullet_item(
-                rest,
-                rail_span,
-                &pad,
-                target_w,
-                width,
-                base_style,
-                theme,
-                emphasis,
-                &mut next_link_group,
+                rest, rail_span, &pad, target_w, width, base_style, &mut ctx,
             ));
             idx += 1;
             continue;
@@ -428,15 +434,7 @@ pub fn render_markdown_rich(
                 Style::default().fg(theme.text_muted),
             ));
             cont_prefixes.push(Span::raw(cont_str));
-            let spans = parse_inline_segments(
-                rest,
-                base_style,
-                theme,
-                emphasis,
-                true,
-                false,
-                &mut next_link_group,
-            );
+            let spans = ctx.parse(rest, base_style, true, false);
             out.extend(wrap_rich_spans_with_prefixes(
                 spans,
                 &first_prefixes,
@@ -452,15 +450,7 @@ pub fn render_markdown_rich(
             tree_rails.clear();
             let bar = Span::styled("▎ ", dim_style);
             let quote_style = Style::default().fg(theme.text_muted);
-            let spans = parse_inline_segments(
-                quoted,
-                quote_style,
-                theme,
-                emphasis,
-                false,
-                false,
-                &mut next_link_group,
-            );
+            let spans = ctx.parse(quoted, quote_style, false, false);
             out.extend(wrap_rich_spans_with_prefixes(
                 spans,
                 std::slice::from_ref(&bar),
@@ -476,15 +466,7 @@ pub fn render_markdown_rich(
             let indent_cols = raw_line.len() - trimmed.len();
             if indent_cols >= 2 {
                 let guide = Span::styled(tree_child_guide(&tree_rails), dim_style);
-                let spans = parse_inline_segments(
-                    trimmed,
-                    base_style,
-                    theme,
-                    emphasis,
-                    true,
-                    false,
-                    &mut next_link_group,
-                );
+                let spans = ctx.parse(trimmed, base_style, true, false);
                 out.extend(wrap_rich_spans_with_prefixes(
                     spans,
                     std::slice::from_ref(&guide),
@@ -497,28 +479,15 @@ pub fn render_markdown_rich(
             tree_rails.clear();
         }
 
-        if let Some((pill_spans, rest_spans)) = split_leading_mode_pill_paragraph(
-            raw_line,
-            base_style,
-            theme,
-            emphasis,
-            width,
-            &mut next_link_group,
-        ) {
+        if let Some((pill_spans, rest_spans)) =
+            split_leading_mode_pill_paragraph(raw_line, base_style, width, &mut ctx)
+        {
             out.extend(wrap_styled_spans_rich(pill_spans, None, None, width));
             if !rest_spans.is_empty() {
                 out.extend(wrap_rich_spans_with_prefixes(rest_spans, &[], &[], width));
             }
         } else {
-            let spans = parse_inline_segments(
-                raw_line,
-                base_style,
-                theme,
-                emphasis,
-                true,
-                false,
-                &mut next_link_group,
-            );
+            let spans = ctx.parse(raw_line, base_style, true, false);
             out.extend(wrap_rich_spans_with_prefixes(spans, &[], &[], width));
         }
         idx += 1;
@@ -532,10 +501,8 @@ pub fn render_markdown_rich(
 fn split_leading_mode_pill_paragraph(
     raw_line: &str,
     base: Style,
-    theme: &Theme,
-    emphasis: &EmphasisConfig,
     width: usize,
-    next_link_group: &mut u32,
+    ctx: &mut InlineCtx<'_>,
 ) -> Option<(Vec<Span<'static>>, Vec<RichSpan>)> {
     let trimmed = raw_line.trim_start();
     let mut scan_pos = raw_line.len() - trimmed.len();
@@ -560,14 +527,13 @@ fn split_leading_mode_pill_paragraph(
     if tail.is_empty() {
         return None;
     }
-    let pill_spans = render_pill_spans(pill_label, theme, emphasis);
-    let saved_group = *next_link_group;
-    let rest_spans =
-        parse_inline_segments(tail, base, theme, emphasis, true, false, next_link_group);
+    let pill_spans = render_pill_spans(pill_label, ctx.theme, ctx.emphasis);
+    let saved_group = *ctx.next_link_group;
+    let rest_spans = ctx.parse(tail, base, true, false);
     let rest_w = rich_spans_display_width(&rest_spans);
     let combined_w = spans_display_width(&pill_spans) + 1 + rest_w;
     if combined_w <= width && rest_w <= 24 {
-        *next_link_group = saved_group;
+        *ctx.next_link_group = saved_group;
         return None;
     }
     Some((pill_spans, rest_spans))
@@ -865,9 +831,7 @@ fn render_bullet_item(
     align_key_width: Option<usize>,
     width: usize,
     base_style: Style,
-    theme: &Theme,
-    emphasis: &EmphasisConfig,
-    next_link_group: &mut u32,
+    ctx: &mut InlineCtx<'_>,
 ) -> Vec<RenderedLine> {
     let mut first_prefixes = Vec::new();
     let mut cont_prefixes = Vec::new();
@@ -877,48 +841,24 @@ fn render_bullet_item(
     }
     first_prefixes.push(Span::styled(
         format!("{pad}• "),
-        Style::default().fg(theme.text_muted),
+        Style::default().fg(ctx.theme.text_muted),
     ));
     cont_prefixes.push(Span::raw(format!("{pad}  ")));
 
     let spans = if let Some(target_w) = align_key_width
         && let Some((key_raw, tail_raw)) = rest.split_once(" — ")
     {
-        let mut combined = parse_inline_segments(
-            key_raw,
-            base_style,
-            theme,
-            emphasis,
-            true,
-            false,
-            next_link_group,
-        );
+        let mut combined = ctx.parse(key_raw, base_style, true, false);
         let kw = rich_spans_display_width(&combined);
         let gap = target_w.saturating_sub(kw) + 1;
         combined.push(RichSpan::plain(Span::styled(
             format!("{}— ", " ".repeat(gap)),
             base_style,
         )));
-        combined.extend(parse_inline_segments(
-            tail_raw,
-            base_style,
-            theme,
-            emphasis,
-            false,
-            false,
-            next_link_group,
-        ));
+        combined.extend(ctx.parse(tail_raw, base_style, false, false));
         combined
     } else {
-        parse_inline_segments(
-            rest,
-            base_style,
-            theme,
-            emphasis,
-            true,
-            false,
-            next_link_group,
-        )
+        ctx.parse(rest, base_style, true, false)
     };
 
     wrap_rich_spans_with_prefixes(spans, &first_prefixes, &cont_prefixes, width)
@@ -1211,12 +1151,58 @@ fn parse_col_align(cell: &str) -> ColAlign {
     }
 }
 
-fn spans_display_width(spans: &[Span<'_>]) -> usize {
+pub(crate) fn spans_display_width(spans: &[Span<'_>]) -> usize {
     spans.iter().map(|s| display_width(&s.content)).sum()
 }
 
 fn rich_spans_display_width(spans: &[RichSpan]) -> usize {
     spans.iter().map(|s| display_width(&s.span.content)).sum()
+}
+
+fn clip_spans_iter<'a>(
+    spans: impl IntoIterator<Item = (&'a Span<'static>, Option<&'a LinkMeta>)>,
+    max_w: usize,
+    add_ellipsis: bool,
+) -> (Vec<Span<'static>>, Vec<LineLink>, usize) {
+    let limit = if add_ellipsis && max_w >= 2 {
+        max_w.saturating_sub(1)
+    } else {
+        max_w
+    };
+    let mut used = 0usize;
+    let mut out = Vec::new();
+    let mut links = Vec::new();
+    let mut last_style = Style::default();
+    'outer: for (sp, link) in spans {
+        last_style = sp.style;
+        let start_col = used;
+        let mut part = String::new();
+        for ch in sp.content.chars() {
+            let cw = char_width(ch);
+            if cw > 0 && used + cw > limit {
+                if !part.is_empty() {
+                    if let Some(link) = link {
+                        append_line_link(&mut links, start_col, used, link);
+                    }
+                    out.push(Span::styled(part, sp.style));
+                }
+                break 'outer;
+            }
+            part.push(ch);
+            used += cw;
+        }
+        if !part.is_empty() {
+            if let Some(link) = link {
+                append_line_link(&mut links, start_col, used, link);
+            }
+            out.push(Span::styled(part, sp.style));
+        }
+    }
+    if add_ellipsis && max_w >= 2 {
+        out.push(Span::styled("…", last_style));
+        used += 1;
+    }
+    (out, links, used)
 }
 
 /// 按终端显示列宽裁剪 `Span` 列表，返回裁剪后的 spans 与真实显示宽度（供表格对齐与分栏 Diff 共用）。
@@ -1229,36 +1215,7 @@ fn clip_spans_to_width(
     if total <= max_w {
         return (spans.to_vec(), total);
     }
-    let limit = if add_ellipsis && max_w >= 2 {
-        max_w.saturating_sub(1)
-    } else {
-        max_w
-    };
-    let mut used = 0usize;
-    let mut out = Vec::new();
-    let mut last_style = Style::default();
-    'outer: for sp in spans {
-        last_style = sp.style;
-        let mut part = String::new();
-        for ch in sp.content.chars() {
-            let cw = char_width(ch);
-            if cw > 0 && used + cw > limit {
-                if !part.is_empty() {
-                    out.push(Span::styled(part, sp.style));
-                }
-                break 'outer;
-            }
-            part.push(ch);
-            used += cw;
-        }
-        if !part.is_empty() {
-            out.push(Span::styled(part, sp.style));
-        }
-    }
-    if add_ellipsis && max_w >= 2 {
-        out.push(Span::styled("…", last_style));
-        used += 1;
-    }
+    let (out, _, used) = clip_spans_iter(spans.iter().map(|s| (s, None)), max_w, add_ellipsis);
     (out, used)
 }
 
@@ -1267,9 +1224,9 @@ fn clip_rich_spans_to_width(
     max_w: usize,
     add_ellipsis: bool,
 ) -> (Vec<Span<'static>>, Vec<LineLink>, usize) {
-    let mut links = Vec::new();
     let total = rich_spans_display_width(spans);
     if total <= max_w {
+        let mut links = Vec::new();
         let mut col = 0usize;
         let mut out = Vec::with_capacity(spans.len());
         for rs in spans {
@@ -1282,53 +1239,18 @@ fn clip_rich_spans_to_width(
         }
         return (out, links, total);
     }
-    let limit = if add_ellipsis && max_w >= 2 {
-        max_w.saturating_sub(1)
-    } else {
-        max_w
-    };
-    let mut used = 0usize;
-    let mut out = Vec::new();
-    let mut last_style = Style::default();
-    'outer: for rs in spans {
-        last_style = rs.span.style;
-        let start_col = used;
-        let mut part = String::new();
-        for ch in rs.span.content.chars() {
-            let cw = char_width(ch);
-            if cw > 0 && used + cw > limit {
-                if !part.is_empty() {
-                    if let Some(link) = &rs.link {
-                        append_line_link(&mut links, start_col, used, link);
-                    }
-                    out.push(Span::styled(part, rs.span.style));
-                }
-                break 'outer;
-            }
-            part.push(ch);
-            used += cw;
-        }
-        if !part.is_empty() {
-            if let Some(link) = &rs.link {
-                append_line_link(&mut links, start_col, used, link);
-            }
-            out.push(Span::styled(part, rs.span.style));
-        }
-    }
-    if add_ellipsis && max_w >= 2 {
-        out.push(Span::styled("…", last_style));
-        used += 1;
-    }
-    (out, links, used)
+    clip_spans_iter(
+        spans.iter().map(|rs| (&rs.span, rs.link.as_ref())),
+        max_w,
+        add_ellipsis,
+    )
 }
 
 fn parse_table_row_spans(
     cells: &[&str],
     cols: usize,
     base_style: Style,
-    theme: &Theme,
-    emphasis: &EmphasisConfig,
-    next_link_group: &mut u32,
+    ctx: &mut InlineCtx<'_>,
 ) -> Vec<Vec<RichSpan>> {
     (0..cols)
         .map(|i| {
@@ -1338,15 +1260,7 @@ fn parse_table_row_spans(
             } else {
                 Cow::Borrowed(raw)
             };
-            parse_inline_segments(
-                &normalized,
-                base_style,
-                theme,
-                emphasis,
-                false,
-                false,
-                next_link_group,
-            )
+            ctx.parse(&normalized, base_style, false, false)
         })
         .collect()
 }
@@ -1437,6 +1351,27 @@ fn allocate_table_col_widths(
 
 type WrappedCellLine = (Vec<Span<'static>>, Vec<LineLink>, usize);
 
+fn clip_rendered_line(rl: RenderedLine, max_w: usize) -> (RenderedLine, usize) {
+    let cw = spans_display_width(&rl.line.spans);
+    if cw <= max_w {
+        return (rl, cw);
+    }
+    let (clipped, used) = clip_spans_to_width(&rl.line.spans, max_w, false);
+    let links = rl
+        .links
+        .iter()
+        .filter_map(|l| l.clipped(used.min(u16::MAX as usize) as u16))
+        .collect();
+    (
+        RenderedLine {
+            line: Line::from(clipped),
+            soft_wrapped: rl.soft_wrapped,
+            links,
+        },
+        used,
+    )
+}
+
 /// 将单元格富文本折行到指定列宽；极窄列（`< 4`）安全降级为单行裁剪加省略号。
 fn wrap_table_cell(cell_spans: &[RichSpan], col_w: usize) -> Vec<WrappedCellLine> {
     if col_w == 0 {
@@ -1457,18 +1392,8 @@ fn wrap_table_cell(cell_spans: &[RichSpan], col_w: usize) -> Vec<WrappedCellLine
     wrapped
         .into_iter()
         .map(|rl| {
-            let cw = spans_display_width(&rl.line.spans);
-            if cw > col_w {
-                let (clipped, used) = clip_spans_to_width(&rl.line.spans, col_w, false);
-                let links = rl
-                    .links
-                    .iter()
-                    .filter_map(|l| l.clipped(used.min(u16::MAX as usize) as u16))
-                    .collect();
-                (clipped, links, used)
-            } else {
-                (rl.line.spans, rl.links, cw)
-            }
+            let (clipped, cw) = clip_rendered_line(rl, col_w);
+            (clipped.line.spans, clipped.links, cw)
         })
         .collect()
 }
@@ -1496,22 +1421,7 @@ fn render_table_fallback_plain(
             });
         } else {
             for rl in wrap_rich_spans_with_prefixes(joined, &[], &[], max_width) {
-                let cw = spans_display_width(&rl.line.spans);
-                if cw > max_width {
-                    let (clipped, used) = clip_spans_to_width(&rl.line.spans, max_width, false);
-                    let links = rl
-                        .links
-                        .iter()
-                        .filter_map(|l| l.clipped(used.min(u16::MAX as usize) as u16))
-                        .collect();
-                    out.push(RenderedLine {
-                        line: Line::from(clipped),
-                        soft_wrapped: rl.soft_wrapped,
-                        links,
-                    });
-                } else {
-                    out.push(rl);
-                }
+                out.push(clip_rendered_line(rl, max_width).0);
             }
         }
         if r_idx == 0 {
@@ -1527,9 +1437,7 @@ fn render_table_fallback_plain(
 fn render_table_block(
     rows: &[&str],
     max_width: usize,
-    theme: &Theme,
-    emphasis: &EmphasisConfig,
-    next_link_group: &mut u32,
+    ctx: &mut InlineCtx<'_>,
 ) -> Vec<RenderedLine> {
     let header = split_table_row(rows[0]);
     let delim = split_table_row(rows[1]);
@@ -1547,30 +1455,16 @@ fn render_table_block(
     // 防止剥除 `` ` `` / `**` 或展开 `[[Pill]]` 后破坏右侧 `│` 边框对齐。
     let mut parsed_rows: Vec<Vec<Vec<RichSpan>>> = Vec::with_capacity(rows.len() - 1);
     let header_style = Style::default()
-        .fg(theme.accent)
+        .fg(ctx.theme.accent)
         .add_modifier(Modifier::BOLD);
-    parsed_rows.push(parse_table_row_spans(
-        &header,
-        cols,
-        header_style,
-        theme,
-        emphasis,
-        next_link_group,
-    ));
-    let body_style = Style::default().fg(theme.text);
+    parsed_rows.push(parse_table_row_spans(&header, cols, header_style, ctx));
+    let body_style = Style::default().fg(ctx.theme.text);
     for raw in &rows[2..] {
         let cells = split_table_row(raw);
-        parsed_rows.push(parse_table_row_spans(
-            &cells,
-            cols,
-            body_style,
-            theme,
-            emphasis,
-            next_link_group,
-        ));
+        parsed_rows.push(parse_table_row_spans(&cells, cols, body_style, ctx));
     }
 
-    let border_style = Style::default().fg(theme.border);
+    let border_style = Style::default().fg(ctx.theme.border);
     let padded_chrome = cols * 3 + 1;
     let compact_chrome = cols + 1;
     let pad_x = if max_width >= padded_chrome + cols {
@@ -1661,25 +1555,6 @@ fn render_table_block(
     }
 
     out.push(make_border("└", "┴", "┘"));
-    out
-}
-
-fn truncate_cell(s: &str, max_w: usize) -> String {
-    if display_width(s) <= max_w {
-        return s.to_string();
-    }
-    let mut out = String::new();
-    let mut w = 0usize;
-    let limit = max_w.saturating_sub(1);
-    for ch in s.chars() {
-        let cw = char_width(ch);
-        if w + cw > limit {
-            out.push('…');
-            return out;
-        }
-        out.push(ch);
-        w += cw;
-    }
     out
 }
 
@@ -2207,38 +2082,6 @@ fn try_parse_bare_url(line: &str, byte_idx: usize) -> Option<(&str, usize)> {
     Some((cand, byte_idx + end))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_link_rich_spans(
-    label: &str,
-    raw_url: &str,
-    base: Style,
-    theme: &Theme,
-    emphasis: &EmphasisConfig,
-    next_link_group: &mut u32,
-) -> Option<Vec<RichSpan>> {
-    let clean_url = sanitize_link_url(raw_url)?;
-    *next_link_group = next_link_group.saturating_add(1);
-    let meta = LinkMeta {
-        url: Arc::from(clean_url),
-        group_id: *next_link_group,
-    };
-    let link_style = base.fg(theme.link).add_modifier(Modifier::UNDERLINED);
-    let mut inner = parse_inline_segments(
-        label,
-        link_style,
-        theme,
-        emphasis,
-        false,
-        true,
-        next_link_group,
-    );
-    for rs in &mut inner {
-        rs.span.style = rs.span.style.add_modifier(Modifier::UNDERLINED);
-        rs.link = Some(meta.clone());
-    }
-    Some(inner)
-}
-
 fn make_direct_link_span(
     display: &str,
     raw_url: &str,
@@ -2268,18 +2111,15 @@ pub fn parse_inline_rich(
     allow_lead_label_icon: bool,
 ) -> Vec<Span<'static>> {
     let mut next_group = 0u32;
-    parse_inline_segments(
-        line,
-        base,
+    let mut ctx = InlineCtx {
         theme,
         emphasis,
-        allow_lead_label_icon,
-        false,
-        &mut next_group,
-    )
-    .into_iter()
-    .map(|rs| rs.span)
-    .collect()
+        next_link_group: &mut next_group,
+    };
+    ctx.parse(line, base, allow_lead_label_icon, false)
+        .into_iter()
+        .map(|rs| rs.span)
+        .collect()
 }
 
 /// 解析单行富文本并按列宽折行，保留所有链接元数据与软换行标志（供 Notice 等单行富文本调用）。
@@ -2295,15 +2135,12 @@ pub fn render_inline_line_rich(
     allow_lead_label_icon: bool,
 ) -> Vec<RenderedLine> {
     let mut next_group = 0u32;
-    let spans = parse_inline_segments(
-        line,
-        base,
+    let mut ctx = InlineCtx {
         theme,
         emphasis,
-        allow_lead_label_icon,
-        false,
-        &mut next_group,
-    );
+        next_link_group: &mut next_group,
+    };
+    let spans = ctx.parse(line, base, allow_lead_label_icon, false);
     wrap_rich_spans_with_prefixes(
         spans,
         prefix_first.as_slice(),
@@ -2366,20 +2203,29 @@ pub fn wrap_spans_with_bare_links(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+fn inline_code_style(theme: &Theme, in_link: bool, bold: bool) -> Style {
+    let mut style = Style::default().fg(theme.code_fg).bg(theme.code_bg);
+    if bold {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    if in_link {
+        style = style.fg(theme.link).add_modifier(Modifier::UNDERLINED);
+    }
+    style
+}
+
 fn parse_inline_segments(
     line: &str,
     base: Style,
-    theme: &Theme,
-    emphasis: &EmphasisConfig,
+    ctx: &mut InlineCtx<'_>,
     allow_lead_label_icon: bool,
     in_link: bool,
-    next_link_group: &mut u32,
 ) -> Vec<RichSpan> {
+    let theme = ctx.theme;
+    let emphasis = ctx.emphasis;
     let mut spans = Vec::new();
     let mut buf = String::new();
-    let chars: Vec<(usize, char)> = line.char_indices().collect();
-    let mut i = 0usize;
+    let mut pos = 0usize;
     let mut is_line_lead = allow_lead_label_icon;
 
     let flush_buf = |buf: &mut String, spans: &mut Vec<RichSpan>| {
@@ -2388,53 +2234,55 @@ fn parse_inline_segments(
         }
     };
 
-    while i < chars.len() {
-        let (byte_idx, ch) = chars[i];
+    while pos < line.len() {
+        let tail = &line[pos..];
+        let Some(ch) = tail.chars().next() else {
+            break;
+        };
 
         // 1. 转义字符（\* \[ 等）
         if ch == '\\'
-            && let Some(&(_, next_ch)) = chars.get(i + 1)
+            && let Some(next_ch) = tail[1..].chars().next()
             && matches!(next_ch, '*' | '_' | '[' | ']' | '`' | '\\')
         {
             buf.push(next_ch);
-            i += 2;
+            pos += 1 + next_ch.len_utf8();
             is_line_lead = false;
             continue;
         }
 
         // 2. 行内代码
-        if let Some((code, next_byte)) = try_parse_inline_code(line, byte_idx) {
+        if ch == '`'
+            && let Some((code, next_byte)) = try_parse_inline_code(line, pos)
+        {
             flush_buf(&mut buf, &mut spans);
-            let mut code_style = Style::default().fg(theme.code_fg).bg(theme.code_bg);
-            if in_link {
-                code_style = code_style.fg(theme.link).add_modifier(Modifier::UNDERLINED);
-            }
-            spans.push(RichSpan::plain(Span::styled(code.to_string(), code_style)));
-            while i < chars.len() && chars[i].0 < next_byte {
-                i += 1;
-            }
+            spans.push(RichSpan::plain(Span::styled(
+                code.to_string(),
+                inline_code_style(theme, in_link, false),
+            )));
+            pos = next_byte;
             is_line_lead = false;
             continue;
         }
 
         // 3. pi-emphasis 状态胶囊 [[Word]]
-        if let Some((pill_label, next_byte)) = try_parse_pill(line, byte_idx) {
+        if tail.starts_with("[[")
+            && let Some((pill_label, next_byte)) = try_parse_pill(line, pos)
+        {
             flush_buf(&mut buf, &mut spans);
             spans.extend(
                 render_pill_spans(pill_label, theme, emphasis)
                     .into_iter()
                     .map(RichSpan::plain),
             );
-            while i < chars.len() && chars[i].0 < next_byte {
-                i += 1;
-            }
+            pos = next_byte;
             is_line_lead = false;
             continue;
         }
 
         // 4. 粗体（含 CJK 邻接修正、同词胶囊去重、内部 `code`/`[[Pill]]`/链接、行首标签与行动引导词图标）
-        if let Some((inner, next_byte)) = try_parse_strong(line, byte_idx, "**")
-            .or_else(|| try_parse_strong(line, byte_idx, "__"))
+        if let Some((inner, next_byte)) =
+            try_parse_strong(line, pos, "**").or_else(|| try_parse_strong(line, pos, "__"))
         {
             flush_buf(&mut buf, &mut spans);
             // 若紧跟同词 `[[Pill]]`（例如 `**Investigate** [[Investigate]]`），跳过冗余粗体避免双份图标/标签
@@ -2443,9 +2291,7 @@ fn parse_inline_segments(
                 if let Some((pill_label, _)) = try_parse_pill(line, after_ws)
                     && pill_matches_label(pill_label, &inner)
                 {
-                    while i < chars.len() && chars[i].0 < after_ws {
-                        i += 1;
-                    }
+                    pos = after_ws;
                     continue;
                 }
             }
@@ -2456,95 +2302,47 @@ fn parse_inline_segments(
                 &inner,
                 strong_style,
                 preserve_base_color,
-                theme,
-                emphasis,
+                ctx,
                 is_line_lead,
                 in_link,
-                next_link_group,
             ));
-            while i < chars.len() && chars[i].0 < next_byte {
-                i += 1;
-            }
+            pos = next_byte;
             is_line_lead = false;
             continue;
         }
 
         // 4.5 行内斜体 `*...*`
-        if let Some((inner, next_byte)) = try_parse_italic(line, byte_idx) {
+        if ch == '*'
+            && let Some((inner, next_byte)) = try_parse_italic(line, pos)
+        {
             flush_buf(&mut buf, &mut spans);
             let italic_style = base.add_modifier(Modifier::ITALIC);
-            let inner_spans = parse_inline_segments(
-                &inner,
-                italic_style,
-                theme,
-                emphasis,
-                false,
-                in_link,
-                next_link_group,
-            );
-            spans.extend(inner_spans);
-            while i < chars.len() && chars[i].0 < next_byte {
-                i += 1;
-            }
+            spans.extend(ctx.parse(&inner, italic_style, false, in_link));
+            pos = next_byte;
             is_line_lead = false;
             continue;
         }
 
         // 5. Markdown 链接 [label](url)、尖括号自动链接 <url> 与裸 URL
-        if !in_link {
-            if let Some((label, url, next_byte)) = try_parse_link(line, byte_idx)
-                && let Some(link_spans) =
-                    render_link_rich_spans(label, url, base, theme, emphasis, next_link_group)
-            {
-                flush_buf(&mut buf, &mut spans);
-                spans.extend(link_spans);
-                while i < chars.len() && chars[i].0 < next_byte {
-                    i += 1;
-                }
-                is_line_lead = false;
-                continue;
-            }
-            if ch == '<'
-                && let Some((url, next_byte)) = try_parse_angle_autolink(line, byte_idx)
-                && let Some(link_span) =
-                    make_direct_link_span(url, url, base, theme, next_link_group)
-            {
-                flush_buf(&mut buf, &mut spans);
-                spans.push(link_span);
-                while i < chars.len() && chars[i].0 < next_byte {
-                    i += 1;
-                }
-                is_line_lead = false;
-                continue;
-            }
-            if matches!(ch, 'h' | 'H')
-                && let Some((url, next_byte)) = try_parse_bare_url(line, byte_idx)
-                && let Some(link_span) =
-                    make_direct_link_span(url, url, base, theme, next_link_group)
-            {
-                flush_buf(&mut buf, &mut spans);
-                spans.push(link_span);
-                while i < chars.len() && chars[i].0 < next_byte {
-                    i += 1;
-                }
-                is_line_lead = false;
-                continue;
-            }
+        if !in_link && let Some((link_spans, next_byte)) = ctx.try_parse_any_link(line, pos, base) {
+            flush_buf(&mut buf, &mut spans);
+            spans.extend(link_spans);
+            pos = next_byte;
+            is_line_lead = false;
+            continue;
         }
 
         // 6. 树线连接符 ├── / └── / ├─ / └─ 降暗（排除表格框线续接符，必须位于字符索引）
         if emphasis.enabled
             && !in_link
-            && let Some((tok_len, _)) = match_tree_branch_token(&line[byte_idx..])
+            && let Some((tok_len, _)) = match_tree_branch_token(tail)
         {
             flush_buf(&mut buf, &mut spans);
-            let connector = &line[byte_idx..byte_idx + tok_len];
-            let char_count = connector.chars().count();
             spans.push(RichSpan::plain(Span::styled(
-                connector.to_string(),
+                tail[..tok_len].to_string(),
                 Style::default().fg(theme.text_dim),
             )));
-            i += char_count;
+            pos += tok_len;
             continue;
         }
 
@@ -2560,7 +2358,7 @@ fn parse_inline_segments(
                 ch.to_string(),
                 Style::default().fg(col),
             )));
-            i += 1;
+            pos += ch.len_utf8();
             is_line_lead = false;
             continue;
         }
@@ -2569,7 +2367,7 @@ fn parse_inline_segments(
             is_line_lead = false;
         }
         buf.push(ch);
-        i += 1;
+        pos += ch.len_utf8();
     }
 
     flush_buf(&mut buf, &mut spans);
@@ -2615,17 +2413,16 @@ fn push_strong_segment(
 }
 
 /// 渲染粗体内部文本：支持内联代码 `` `code` ``、嵌套胶囊 `**[[Passed]]**`、嵌套链接 `**[label](url)**`、自动链接、树线前缀或混排。
-#[allow(clippy::too_many_arguments)]
 fn render_strong_inner_spans(
     inner: &str,
     strong_style: Style,
     preserve_base_color: bool,
-    theme: &Theme,
-    emphasis: &EmphasisConfig,
+    ctx: &mut InlineCtx<'_>,
     is_line_lead: bool,
     in_link: bool,
-    next_link_group: &mut u32,
 ) -> Vec<RichSpan> {
+    let theme = ctx.theme;
+    let emphasis = ctx.emphasis;
     let has_nested_syntax = inner.contains("[[")
         || inner.contains('`')
         || (!in_link
@@ -2672,14 +2469,10 @@ fn render_strong_inner_spans(
             && let Some((code, next_byte)) = try_parse_inline_code(inner, pos)
         {
             flush_seg(&mut out, &inner[text_start..pos], &mut lead);
-            let mut code_style = Style::default()
-                .fg(theme.code_fg)
-                .bg(theme.code_bg)
-                .add_modifier(Modifier::BOLD);
-            if in_link {
-                code_style = code_style.fg(theme.link).add_modifier(Modifier::UNDERLINED);
-            }
-            out.push(RichSpan::plain(Span::styled(code.to_string(), code_style)));
+            out.push(RichSpan::plain(Span::styled(
+                code.to_string(),
+                inline_code_style(theme, in_link, true),
+            )));
             lead = false;
             pos = next_byte;
             text_start = pos;
@@ -2699,52 +2492,17 @@ fn render_strong_inner_spans(
             text_start = pos;
             continue;
         }
-        if !in_link {
-            if tail.starts_with('[')
-                && let Some((label, url, next_byte)) = try_parse_link(inner, pos)
-                && let Some(link_spans) = render_link_rich_spans(
-                    label,
-                    url,
-                    strong_style,
-                    theme,
-                    emphasis,
-                    next_link_group,
-                )
-            {
-                flush_seg(&mut out, &inner[text_start..pos], &mut lead);
-                out.extend(link_spans);
-                lead = false;
-                pos = next_byte;
-                text_start = pos;
-                continue;
-            }
-            if tail.starts_with('<')
-                && let Some((url, next_byte)) = try_parse_angle_autolink(inner, pos)
-                && let Some(link_span) =
-                    make_direct_link_span(url, url, strong_style, theme, next_link_group)
-            {
-                flush_seg(&mut out, &inner[text_start..pos], &mut lead);
-                out.push(link_span);
-                lead = false;
-                pos = next_byte;
-                text_start = pos;
-                continue;
-            }
-            if tail.starts_with(['h', 'H'])
-                && let Some((url, next_byte)) = try_parse_bare_url(inner, pos)
-                && let Some(link_span) =
-                    make_direct_link_span(url, url, strong_style, theme, next_link_group)
-            {
-                flush_seg(&mut out, &inner[text_start..pos], &mut lead);
-                out.push(link_span);
-                lead = false;
-                pos = next_byte;
-                text_start = pos;
-                continue;
-            }
+        if !in_link
+            && let Some((link_spans, next_byte)) = ctx.try_parse_any_link(inner, pos, strong_style)
+        {
+            flush_seg(&mut out, &inner[text_start..pos], &mut lead);
+            out.extend(link_spans);
+            lead = false;
+            pos = next_byte;
+            text_start = pos;
+            continue;
         }
-        let ch_len = tail.chars().next().map(char::len_utf8).unwrap_or(1);
-        pos += ch_len;
+        pos += tail.chars().next().map(char::len_utf8).unwrap_or(1);
     }
     flush_seg(&mut out, &inner[text_start..], &mut lead);
 
@@ -3062,6 +2820,97 @@ fn wrap_styled_spans_with_prefixes(
     )
 }
 
+struct WrapLineBuilder<'a> {
+    lines: Vec<RenderedLine>,
+    cur_spans: Vec<Span<'static>>,
+    cur_links: Vec<LineLink>,
+    cur_col: usize,
+    is_first: bool,
+    has_content: bool,
+    pending_space: Vec<Piece<'a>>,
+    pending_space_w: usize,
+    prefix_cont: &'a [Span<'static>],
+}
+
+impl<'a> WrapLineBuilder<'a> {
+    fn new(prefix_first: &[Span<'static>], prefix_cont: &'a [Span<'static>]) -> Self {
+        let mut this = Self {
+            lines: Vec::new(),
+            cur_spans: Vec::new(),
+            cur_links: Vec::new(),
+            cur_col: 0,
+            is_first: true,
+            has_content: false,
+            pending_space: Vec::new(),
+            pending_space_w: 0,
+            prefix_cont,
+        };
+        this.push_prefixes(prefix_first);
+        this
+    }
+
+    fn push_prefixes(&mut self, prefs: &[Span<'static>]) {
+        for p in prefs {
+            self.cur_col += display_width(&p.content);
+            self.cur_spans.push(p.clone());
+        }
+    }
+
+    fn flush(&mut self) {
+        self.lines.push(RenderedLine {
+            line: Line::from(std::mem::take(&mut self.cur_spans)),
+            soft_wrapped: !self.is_first,
+            links: std::mem::take(&mut self.cur_links),
+        });
+        self.is_first = false;
+        self.cur_col = 0;
+        self.has_content = false;
+        self.push_prefixes(self.prefix_cont);
+    }
+
+    fn clear_space(&mut self) {
+        self.pending_space.clear();
+        self.pending_space_w = 0;
+    }
+
+    fn flush_space(&mut self) {
+        if !self.pending_space.is_empty() {
+            let sw = std::mem::take(&mut self.pending_space_w);
+            push_pieces_with_width(
+                &mut self.cur_spans,
+                &mut self.cur_links,
+                &mut self.cur_col,
+                &self.pending_space,
+                sw,
+            );
+            self.pending_space.clear();
+        }
+    }
+
+    fn push_pieces(&mut self, pieces: &[Piece<'_>], known_width: usize) {
+        push_pieces_with_width(
+            &mut self.cur_spans,
+            &mut self.cur_links,
+            &mut self.cur_col,
+            pieces,
+            known_width,
+        );
+        self.has_content = true;
+    }
+
+    fn finish(mut self, width: usize) -> Vec<RenderedLine> {
+        if self.cur_col + self.pending_space_w <= width {
+            self.flush_space();
+        }
+        self.lines.push(RenderedLine {
+            line: Line::from(self.cur_spans),
+            soft_wrapped: !self.is_first,
+            links: self.cur_links,
+        });
+        self.lines
+    }
+}
+
 fn wrap_rich_spans_with_prefixes(
     spans: Vec<RichSpan>,
     prefix_first: &[Span<'static>],
@@ -3073,175 +2922,72 @@ fn wrap_rich_spans_with_prefixes(
     let avail_w = width.saturating_sub(cont_prefix_w).max(1);
 
     let (source, items) = wrap_items(&spans, avail_w);
-
-    let mut lines: Vec<RenderedLine> = Vec::new();
-    let mut cur_spans: Vec<Span<'static>> = Vec::new();
-    let mut cur_links: Vec<LineLink> = Vec::new();
-    let mut cur_col = 0usize;
-    let mut is_first_visual_line = true;
-    let mut line_has_content = false;
-    let mut pending_space: Vec<Piece<'_>> = Vec::new();
-    let mut pending_space_w = 0usize;
-
-    let push_prefixes =
-        |target: &mut Vec<Span<'static>>, col: &mut usize, prefs: &[Span<'static>]| {
-            for p in prefs {
-                let pw: usize = p.content.chars().map(char_width).sum();
-                *col += pw;
-                target.push(p.clone());
-            }
-        };
-
-    let flush_line = |lines: &mut Vec<RenderedLine>,
-                      cur_spans: &mut Vec<Span<'static>>,
-                      cur_links: &mut Vec<LineLink>,
-                      cur_col: &mut usize,
-                      is_first: &mut bool,
-                      has_content: &mut bool| {
-        lines.push(RenderedLine {
-            line: Line::from(std::mem::take(cur_spans)),
-            soft_wrapped: !*is_first,
-            links: std::mem::take(cur_links),
-        });
-        *is_first = false;
-        *cur_col = 0;
-        *has_content = false;
-        push_prefixes(cur_spans, cur_col, prefix_cont);
-    };
-
-    push_prefixes(&mut cur_spans, &mut cur_col, prefix_first);
+    let mut b = WrapLineBuilder::new(prefix_first, prefix_cont);
 
     for item in items {
         let pieces = &source[item.pieces];
         if item.kind == TokenKind::Space {
-            pending_space.extend_from_slice(pieces);
-            pending_space_w += item.width;
+            b.pending_space.extend_from_slice(pieces);
+            b.pending_space_w += item.width;
+            continue;
+        }
+        let aw = item.width;
+        if b.cur_col + b.pending_space_w + aw <= width {
+            b.flush_space();
+            b.push_pieces(pieces, aw);
+        } else if aw <= avail_w && (b.has_content || b.cur_col > 0) {
+            b.clear_space();
+            b.flush();
+            b.push_pieces(pieces, aw);
         } else {
-            let aw = item.width;
-            if cur_col + pending_space_w + aw <= width {
-                if !pending_space.is_empty() {
-                    let sw = std::mem::take(&mut pending_space_w);
-                    push_pieces_with_width(
-                        &mut cur_spans,
-                        &mut cur_links,
-                        &mut cur_col,
-                        &pending_space,
-                        sw,
-                    );
-                    pending_space.clear();
-                }
-                push_pieces_with_width(&mut cur_spans, &mut cur_links, &mut cur_col, pieces, aw);
-                line_has_content = true;
-            } else if aw <= avail_w && (line_has_content || cur_col > 0) {
-                pending_space.clear();
-                pending_space_w = 0;
-                flush_line(
-                    &mut lines,
-                    &mut cur_spans,
-                    &mut cur_links,
-                    &mut cur_col,
-                    &mut is_first_visual_line,
-                    &mut line_has_content,
-                );
-                push_pieces_with_width(&mut cur_spans, &mut cur_links, &mut cur_col, pieces, aw);
-                line_has_content = true;
+            // 单个原子词块本身超过续行可用宽度：若当前行已有内容先整块换行，再按分隔符/字符安全切分
+            if b.has_content {
+                b.clear_space();
+                b.flush();
+            } else if b.cur_col + b.pending_space_w <= width {
+                b.flush_space();
             } else {
-                // 单个原子词块本身超过续行可用宽度：若当前行已有内容先整块换行，再按分隔符/字符安全切分
-                if line_has_content {
-                    pending_space.clear();
-                    pending_space_w = 0;
-                    flush_line(
-                        &mut lines,
-                        &mut cur_spans,
-                        &mut cur_links,
-                        &mut cur_col,
-                        &mut is_first_visual_line,
-                        &mut line_has_content,
-                    );
-                } else if cur_col + pending_space_w <= width {
-                    if !pending_space.is_empty() {
-                        let sw = std::mem::take(&mut pending_space_w);
-                        push_pieces_with_width(
-                            &mut cur_spans,
-                            &mut cur_links,
-                            &mut cur_col,
-                            &pending_space,
-                            sw,
-                        );
-                        pending_space.clear();
-                    }
-                } else {
-                    pending_space.clear();
-                    pending_space_w = 0;
-                }
+                b.clear_space();
+            }
 
-                for (sub_pieces, sub_w) in split_pieces_at_separators(pieces) {
-                    if sub_w <= avail_w && cur_col + sub_w <= width {
-                        push_pieces_with_width(
-                            &mut cur_spans,
-                            &mut cur_links,
-                            &mut cur_col,
-                            &sub_pieces,
-                            sub_w,
-                        );
-                        line_has_content = true;
-                        continue;
-                    }
-                    if sub_w <= avail_w && line_has_content {
-                        flush_line(
-                            &mut lines,
-                            &mut cur_spans,
-                            &mut cur_links,
-                            &mut cur_col,
-                            &mut is_first_visual_line,
-                            &mut line_has_content,
-                        );
-                        push_pieces_with_width(
-                            &mut cur_spans,
-                            &mut cur_links,
-                            &mut cur_col,
-                            &sub_pieces,
-                            sub_w,
-                        );
-                        line_has_content = true;
-                        continue;
-                    }
-                    for (t, st, link) in sub_pieces {
-                        let mut start = 0;
-                        let mut chunk_start_col = cur_col;
-                        for (i, ch) in t.char_indices() {
-                            let cw = char_width(ch);
-                            if cw > 0 && cur_col + cw > width && cur_col > 0 {
-                                if start < i {
-                                    push_styled_piece(&mut cur_spans, &t[start..i], st);
-                                    if let Some(lm) = link {
-                                        append_line_link(
-                                            &mut cur_links,
-                                            chunk_start_col,
-                                            cur_col,
-                                            lm,
-                                        );
-                                    }
+            for (sub_pieces, sub_w) in split_pieces_at_separators(pieces) {
+                if sub_w <= avail_w && b.cur_col + sub_w <= width {
+                    b.push_pieces(&sub_pieces, sub_w);
+                    continue;
+                }
+                if sub_w <= avail_w && b.has_content {
+                    b.flush();
+                    b.push_pieces(&sub_pieces, sub_w);
+                    continue;
+                }
+                for (t, st, link) in sub_pieces {
+                    let mut start = 0;
+                    let mut chunk_start_col = b.cur_col;
+                    for (i, ch) in t.char_indices() {
+                        let cw = char_width(ch);
+                        if cw > 0 && b.cur_col + cw > width && b.cur_col > 0 {
+                            if start < i {
+                                push_styled_piece(&mut b.cur_spans, &t[start..i], st);
+                                if let Some(lm) = link {
+                                    append_line_link(
+                                        &mut b.cur_links,
+                                        chunk_start_col,
+                                        b.cur_col,
+                                        lm,
+                                    );
                                 }
-                                start = i;
-                                flush_line(
-                                    &mut lines,
-                                    &mut cur_spans,
-                                    &mut cur_links,
-                                    &mut cur_col,
-                                    &mut is_first_visual_line,
-                                    &mut line_has_content,
-                                );
-                                chunk_start_col = cur_col;
                             }
-                            cur_col += cw;
-                            line_has_content = true;
+                            start = i;
+                            b.flush();
+                            chunk_start_col = b.cur_col;
                         }
-                        if start < t.len() {
-                            push_styled_piece(&mut cur_spans, &t[start..], st);
-                            if let Some(lm) = link {
-                                append_line_link(&mut cur_links, chunk_start_col, cur_col, lm);
-                            }
+                        b.cur_col += cw;
+                        b.has_content = true;
+                    }
+                    if start < t.len() {
+                        push_styled_piece(&mut b.cur_spans, &t[start..], st);
+                        if let Some(lm) = link {
+                            append_line_link(&mut b.cur_links, chunk_start_col, b.cur_col, lm);
                         }
                     }
                 }
@@ -3249,23 +2995,7 @@ fn wrap_rich_spans_with_prefixes(
         }
     }
 
-    if !pending_space.is_empty() && cur_col + pending_space_w <= width {
-        let sw = std::mem::take(&mut pending_space_w);
-        push_pieces_with_width(
-            &mut cur_spans,
-            &mut cur_links,
-            &mut cur_col,
-            &pending_space,
-            sw,
-        );
-    }
-
-    lines.push(RenderedLine {
-        line: Line::from(cur_spans),
-        soft_wrapped: !is_first_visual_line,
-        links: cur_links,
-    });
-    lines
+    b.finish(width)
 }
 
 /// 使用 `similar` 进行行内词级 Diff 渲染（隔离共同前导缩进，宽屏可切分双栏）。
@@ -3353,12 +3083,29 @@ fn intra_line_word_diff_spans(
     (del_spans, add_spans)
 }
 
+fn split_diff_hunk<'a, 'b>(
+    lines: &'a [&'b str],
+    start: usize,
+) -> (&'a [&'b str], &'a [&'b str], usize) {
+    let mut i = start;
+    while i < lines.len() && lines[i].starts_with('-') {
+        i += 1;
+    }
+    let middle = i;
+    while i < lines.len() && lines[i].starts_with('+') {
+        i += 1;
+    }
+    (&lines[start..middle], &lines[middle..i], i)
+}
+
 fn render_unified_word_diff(
     lines: &[&str],
     max_width: usize,
     theme: &Theme,
     limit: usize,
 ) -> DiffPreview {
+    let del_style = Style::default().fg(theme.diff_del_fg).bg(theme.diff_del_bg);
+    let add_style = Style::default().fg(theme.diff_add_fg).bg(theme.diff_add_bg);
     let mut out = DiffPreview {
         lines: Vec::new(),
         total_visual_rows: 0,
@@ -3371,44 +3118,13 @@ fn render_unified_word_diff(
     let mut i = 0usize;
     while i < lines.len() {
         let line = lines[i];
-        if let Some(removed_body) = line.strip_prefix('-') {
-            let mut removed = vec![removed_body];
-            let mut j = i + 1;
-            while j < lines.len() {
-                if let Some(b) = lines[j].strip_prefix('-') {
-                    removed.push(b);
-                    j += 1;
-                } else {
-                    break;
-                }
-            }
-            let mut added = Vec::new();
-            while j < lines.len() {
-                if let Some(b) = lines[j].strip_prefix('+') {
-                    added.push(b);
-                    j += 1;
-                } else {
-                    break;
-                }
-            }
-
+        if line.starts_with('-') {
+            let (removed, added, next) = split_diff_hunk(lines, i);
             if removed.len() == 1 && added.len() == 1 {
                 let (del_spans, add_spans) =
-                    intra_line_word_diff_spans(removed[0], added[0], theme);
-                let del_pref = Span::styled(
-                    "- ",
-                    Style::default()
-                        .fg(theme.diff_del_fg)
-                        .bg(theme.diff_del_bg)
-                        .add_modifier(Modifier::BOLD),
-                );
-                let add_pref = Span::styled(
-                    "+ ",
-                    Style::default()
-                        .fg(theme.diff_add_fg)
-                        .bg(theme.diff_add_bg)
-                        .add_modifier(Modifier::BOLD),
-                );
+                    intra_line_word_diff_spans(&removed[0][1..], &added[0][1..], theme);
+                let del_pref = Span::styled("- ", del_style.add_modifier(Modifier::BOLD));
+                let add_pref = Span::styled("+ ", add_style.add_modifier(Modifier::BOLD));
                 append(wrap_styled_spans_rich(
                     del_spans,
                     Some(del_pref),
@@ -3423,57 +3139,26 @@ fn render_unified_word_diff(
                 ));
             } else {
                 for r in removed {
-                    let s = Style::default().fg(theme.diff_del_fg).bg(theme.diff_del_bg);
-                    append(wrap_styled_spans_rich(
-                        vec![Span::styled(format!("- {}", expand_tabs(r)), s)],
-                        None,
-                        None,
-                        max_width,
-                    ));
+                    let span = Span::styled(format!("- {}", expand_tabs(&r[1..])), del_style);
+                    append(wrap_styled_spans_rich(vec![span], None, None, max_width));
                 }
                 for a in added {
-                    let s = Style::default().fg(theme.diff_add_fg).bg(theme.diff_add_bg);
-                    append(wrap_styled_spans_rich(
-                        vec![Span::styled(format!("+ {}", expand_tabs(a)), s)],
-                        None,
-                        None,
-                        max_width,
-                    ));
+                    let span = Span::styled(format!("+ {}", expand_tabs(&a[1..])), add_style);
+                    append(wrap_styled_spans_rich(vec![span], None, None, max_width));
                 }
             }
-            i = j;
+            i = next;
             continue;
         }
 
-        if let Some(added_body) = line.strip_prefix('+') {
-            let s = Style::default().fg(theme.diff_add_fg).bg(theme.diff_add_bg);
-            append(wrap_styled_spans_rich(
-                vec![Span::styled(format!("+ {}", expand_tabs(added_body)), s)],
-                None,
-                None,
-                max_width,
-            ));
+        let span = if let Some(added_body) = line.strip_prefix('+') {
+            Span::styled(format!("+ {}", expand_tabs(added_body)), add_style)
         } else if line.starts_with("@@") {
-            append(wrap_styled_spans_rich(
-                vec![Span::styled(
-                    line.to_string(),
-                    Style::default().fg(theme.accent),
-                )],
-                None,
-                None,
-                max_width,
-            ));
+            Span::styled(line.to_string(), Style::default().fg(theme.accent))
         } else {
-            append(wrap_styled_spans_rich(
-                vec![Span::styled(
-                    expand_tabs(line),
-                    Style::default().fg(theme.text_muted),
-                )],
-                None,
-                None,
-                max_width,
-            ));
-        }
+            Span::styled(expand_tabs(line), Style::default().fg(theme.text_muted))
+        };
+        append(wrap_styled_spans_rich(vec![span], None, None, max_width));
         i += 1;
     }
     out
@@ -3481,6 +3166,8 @@ fn render_unified_word_diff(
 
 /// 宽屏双栏 Split Diff（对齐 `dsh-TUI` `SplitDiffView.tsx`：纯增删块保留单栏全宽，普通修改左右双栏词级高亮）。
 fn render_split_diff(lines: &[&str], max_width: usize, theme: &Theme, limit: usize) -> DiffPreview {
+    let del_style = Style::default().fg(theme.diff_del_fg).bg(theme.diff_del_bg);
+    let add_style = Style::default().fg(theme.diff_add_fg).bg(theme.diff_add_bg);
     let mut total_visual_rows = 0;
     let pane_w = (max_width.saturating_sub(3)) / 2;
     let sep = Span::styled(" │ ", Style::default().fg(theme.border));
@@ -3503,68 +3190,45 @@ fn render_split_diff(lines: &[&str], max_width: usize, theme: &Theme, limit: usi
         let line = lines[i];
         if line.starts_with("@@") {
             total_visual_rows += 1;
-            if out.len() == limit {
-                i += 1;
-                continue;
+            if out.len() < limit {
+                out.push(RenderedLine::hard(Line::from(Span::styled(
+                    truncate_right_display(line, max_width),
+                    Style::default().fg(theme.accent),
+                ))));
             }
-            out.push(RenderedLine::hard(Line::from(Span::styled(
-                truncate_cell(line, max_width),
-                Style::default().fg(theme.accent),
-            ))));
             i += 1;
             continue;
         }
         if line.starts_with('-') || line.starts_with('+') {
-            let start = i;
-            while i < lines.len() && lines[i].starts_with('-') {
-                i += 1;
-            }
-            let middle = i;
-            while i < lines.len() && lines[i].starts_with('+') {
-                i += 1;
-            }
-            let dels = &lines[start..middle];
-            let adds = &lines[middle..i];
+            let (dels, adds, next) = split_diff_hunk(lines, i);
+            i = next;
             let rows = dels.len().max(adds.len());
             total_visual_rows += rows;
             for r in 0..rows.min(limit - out.len()) {
-                let left_opt = dels.get(r).map(|s| &s[1..]);
-                let right_opt = adds.get(r).map(|s| &s[1..]);
-                let (left_spans, left_bg, right_spans, right_bg) = match (left_opt, right_opt) {
-                    (Some(l), Some(ri)) => {
-                        let (ls, rs) = intra_line_word_diff_spans(l, ri, theme);
-                        let mut full_l = vec![Span::styled(
-                            "- ",
-                            Style::default().fg(theme.diff_del_fg).bg(theme.diff_del_bg),
-                        )];
-                        full_l.extend(ls);
-                        let mut full_r = vec![Span::styled(
-                            "+ ",
-                            Style::default().fg(theme.diff_add_fg).bg(theme.diff_add_bg),
-                        )];
-                        full_r.extend(rs);
-                        (full_l, theme.diff_del_bg, full_r, theme.diff_add_bg)
-                    }
-                    (Some(l), None) => (
-                        vec![Span::styled(
-                            format!("- {}", expand_tabs(l)),
-                            Style::default().fg(theme.diff_del_fg).bg(theme.diff_del_bg),
-                        )],
-                        theme.diff_del_bg,
-                        Vec::new(),
-                        theme.card_bg,
-                    ),
-                    (None, Some(ri)) => (
-                        Vec::new(),
-                        theme.card_bg,
-                        vec![Span::styled(
-                            format!("+ {}", expand_tabs(ri)),
-                            Style::default().fg(theme.diff_add_fg).bg(theme.diff_add_bg),
-                        )],
-                        theme.diff_add_bg,
-                    ),
-                    (None, None) => unreachable!(),
-                };
+                let (left_spans, left_bg, right_spans, right_bg) =
+                    match (dels.get(r).map(|s| &s[1..]), adds.get(r).map(|s| &s[1..])) {
+                        (Some(l), Some(ri)) => {
+                            let (ls, rs) = intra_line_word_diff_spans(l, ri, theme);
+                            let mut full_l = vec![Span::styled("- ", del_style)];
+                            full_l.extend(ls);
+                            let mut full_r = vec![Span::styled("+ ", add_style)];
+                            full_r.extend(rs);
+                            (full_l, theme.diff_del_bg, full_r, theme.diff_add_bg)
+                        }
+                        (Some(l), None) => (
+                            vec![Span::styled(format!("- {}", expand_tabs(l)), del_style)],
+                            theme.diff_del_bg,
+                            Vec::new(),
+                            theme.card_bg,
+                        ),
+                        (None, Some(ri)) => (
+                            Vec::new(),
+                            theme.card_bg,
+                            vec![Span::styled(format!("+ {}", expand_tabs(ri)), add_style)],
+                            theme.diff_add_bg,
+                        ),
+                        (None, None) => unreachable!(),
+                    };
                 let mut combined = pad_spans_to(left_spans, left_bg, pane_w);
                 combined.push(sep.clone());
                 combined.extend(pad_spans_to(right_spans, right_bg, pane_w));
@@ -3574,23 +3238,22 @@ fn render_split_diff(lines: &[&str], max_width: usize, theme: &Theme, limit: usi
         }
 
         total_visual_rows += 1;
-        if out.len() == limit {
-            i += 1;
-            continue;
+        if out.len() < limit {
+            let ctx_text = expand_tabs(line.strip_prefix(' ').unwrap_or(line));
+            let ctx_style = Style::default().fg(theme.text_muted);
+            let mut combined = pad_spans_to(
+                vec![Span::styled(ctx_text.clone(), ctx_style)],
+                Color::Reset,
+                pane_w,
+            );
+            combined.push(sep.clone());
+            combined.extend(pad_spans_to(
+                vec![Span::styled(ctx_text, ctx_style)],
+                Color::Reset,
+                pane_w,
+            ));
+            out.push(RenderedLine::hard(Line::from(combined)));
         }
-        let ctx_text = expand_tabs(line.strip_prefix(' ').unwrap_or(line));
-        let left_ctx = vec![Span::styled(
-            ctx_text.clone(),
-            Style::default().fg(theme.text_muted),
-        )];
-        let right_ctx = vec![Span::styled(
-            ctx_text,
-            Style::default().fg(theme.text_muted),
-        )];
-        let mut combined = pad_spans_to(left_ctx, Color::Reset, pane_w);
-        combined.push(sep.clone());
-        combined.extend(pad_spans_to(right_ctx, Color::Reset, pane_w));
-        out.push(RenderedLine::hard(Line::from(combined)));
         i += 1;
     }
 

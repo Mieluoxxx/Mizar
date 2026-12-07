@@ -1,9 +1,12 @@
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
+use futures::channel::mpsc as futures_mpsc;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -11,8 +14,8 @@ use tokio::time::{Instant, Sleep, sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use mizar_llm::{
-    BoxChunkStream, FinishReason, HttpErrorHints, LlmError, LlmErrorCode, ModelInfo, SseEvent,
-    SseParser, StreamChunk,
+    BoxChunkStream, FinishReason, HttpErrorHints, LlmError, LlmErrorCode, ModelCatalog, ModelInfo,
+    ProviderInfo, SseEvent, SseParser, StreamChunk,
 };
 
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -836,98 +839,125 @@ pub async fn discover_models_http(
     Ok(parse_models_payload(&payload))
 }
 
+/// 将单个前置错误包装为只产出一帧 `Err(err)` 的 `BoxChunkStream`。
+pub fn error_chunk_stream(err: LlmError) -> BoxChunkStream {
+    let (tx, rx) = futures_mpsc::unbounded();
+    let _ = tx.unbounded_send(Err(err));
+    Box::pin(rx)
+}
+
+/// 构造 `LlmAdapter::info` 的标准返回体。
+pub fn provider_info(
+    provider: &str,
+    display_name: Option<&str>,
+    protocol: &str,
+    models: &ModelCatalog,
+) -> ProviderInfo {
+    ProviderInfo {
+        id: provider.to_string(),
+        name: display_name.unwrap_or(provider).to_string(),
+        protocol: protocol.to_string(),
+        models: models.as_slice().to_vec(),
+    }
+}
+
+/// 优先返回本地目录快照；为空时按构造好的请求头远端发现 `/models`。
+pub fn discover_models_or_cached(
+    models: &ModelCatalog,
+    client: &reqwest::Client,
+    url: String,
+    headers: Result<Vec<(String, String)>, LlmError>,
+) -> Pin<Box<dyn Future<Output = Result<Vec<ModelInfo>, LlmError>> + Send + 'static>> {
+    if !models.as_slice().is_empty() {
+        let cached = models.as_slice().to_vec();
+        return Box::pin(async move { Ok(cached) });
+    }
+    let headers = match headers {
+        Ok(h) => h,
+        Err(e) => return Box::pin(async move { Err(e) }),
+    };
+    let client = client.clone();
+    Box::pin(async move { discover_models_http(&client, &url, &headers).await })
+}
+
+fn first_str<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_str))
+}
+
+fn first_u64(obj: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_u64))
+}
+
+fn parse_model_item(
+    item: &Value,
+    id_keys: &[&str],
+    strip_models_prefix: bool,
+    name_keys: &[&str],
+    ctx_keys: &[&str],
+    max_keys: &[&str],
+) -> Option<ModelInfo> {
+    let raw_id = first_str(item, id_keys)?;
+    let id = if strip_models_prefix {
+        raw_id.strip_prefix("models/").unwrap_or(raw_id)
+    } else {
+        raw_id
+    }
+    .to_string();
+    let name = first_str(item, name_keys).unwrap_or(&id).to_string();
+    let context_window = first_u64(item, ctx_keys);
+    let max_tokens = first_u64(item, max_keys).and_then(|v| u32::try_from(v).ok());
+    let input = item
+        .get("input")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ModelInfo {
+        id,
+        name,
+        context_window,
+        max_tokens,
+        reasoning_efforts: Vec::new(),
+        input,
+    })
+}
+
 pub fn parse_models_payload(payload: &Value) -> Vec<ModelInfo> {
     if let Some(arr) = payload.get("data").and_then(Value::as_array) {
         return arr
             .iter()
             .filter_map(|item| {
-                let id = item.get("id").and_then(Value::as_str)?.to_string();
-                let name = item
-                    .get("display_name")
-                    .or_else(|| item.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(&id)
-                    .to_string();
-                let context_window = item
-                    .get("context_window")
-                    .or_else(|| item.get("context_length"))
-                    .or_else(|| item.get("max_input_tokens"))
-                    .and_then(Value::as_u64);
-                let max_tokens = item
-                    .get("max_tokens")
-                    .or_else(|| item.get("max_output_tokens"))
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok());
-                let input = item
-                    .get("input")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(ToString::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                Some(ModelInfo {
-                    id,
-                    name,
-                    context_window,
-                    max_tokens,
-                    reasoning_efforts: Vec::new(),
-                    input,
-                })
+                parse_model_item(
+                    item,
+                    &["id"],
+                    false,
+                    &["display_name", "name"],
+                    &["context_window", "context_length", "max_input_tokens"],
+                    &["max_tokens", "max_output_tokens"],
+                )
             })
             .collect();
     }
-
     if let Some(arr) = payload.get("models").and_then(Value::as_array) {
         return arr
             .iter()
             .filter_map(|item| {
-                let raw_name = item
-                    .get("id")
-                    .or_else(|| item.get("name"))
-                    .and_then(Value::as_str)?;
-                let id = raw_name
-                    .strip_prefix("models/")
-                    .unwrap_or(raw_name)
-                    .to_string();
-                let name = item
-                    .get("displayName")
-                    .or_else(|| item.get("display_name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(&id)
-                    .to_string();
-                let context_window = item
-                    .get("inputTokenLimit")
-                    .or_else(|| item.get("context_window"))
-                    .and_then(Value::as_u64);
-                let max_tokens = item
-                    .get("outputTokenLimit")
-                    .or_else(|| item.get("max_tokens"))
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok());
-                let input = item
-                    .get("input")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(ToString::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                Some(ModelInfo {
-                    id,
-                    name,
-                    context_window,
-                    max_tokens,
-                    reasoning_efforts: Vec::new(),
-                    input,
-                })
+                parse_model_item(
+                    item,
+                    &["id", "name"],
+                    true,
+                    &["displayName", "display_name"],
+                    &["inputTokenLimit", "context_window"],
+                    &["outputTokenLimit", "max_tokens"],
+                )
             })
             .collect();
     }
-
     Vec::new()
 }

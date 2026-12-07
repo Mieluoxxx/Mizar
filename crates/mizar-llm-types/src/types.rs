@@ -354,11 +354,9 @@ impl Message {
             Self::System { content } | Self::User { content, .. } | Self::Tool { content, .. } => {
                 content.clone()
             }
-            Self::Assistant { blocks, .. } => blocks
-                .iter()
-                .filter_map(ContentBlock::as_text)
-                .collect::<Vec<_>>()
-                .join(""),
+            Self::Assistant { blocks, .. } => {
+                blocks.iter().filter_map(ContentBlock::as_text).collect()
+            }
         }
     }
 
@@ -375,8 +373,7 @@ impl Message {
             Self::Assistant { blocks, .. } => blocks
                 .iter()
                 .filter_map(ContentBlock::as_reasoning)
-                .collect::<Vec<_>>()
-                .join(""),
+                .collect(),
             _ => String::new(),
         }
     }

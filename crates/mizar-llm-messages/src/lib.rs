@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cordis::{BoxError, BoxFuture, Cleanup, Context, Inject, Plugin};
-use futures::channel::mpsc;
 use mizar_llm::sse::Fnv128;
 use mizar_llm::{
     BoxChunkStream, CacheRetention, ContentBlock, ContentBlockKind, FinishReason, GenerateOptions,
@@ -23,8 +22,8 @@ use mizar_llm::{
     resolve_cache_retention,
 };
 use mizar_llm_http::{
-    DEFAULT_IDLE_TIMEOUT, SseRequest, SseStreamDecoder, discover_models_http, ensure_v1_root,
-    resolve_credential, shared_http_client, spawn_sse_stream,
+    DEFAULT_IDLE_TIMEOUT, SseRequest, SseStreamDecoder, discover_models_or_cached, ensure_v1_root,
+    error_chunk_stream, provider_info, resolve_credential, shared_http_client, spawn_sse_stream,
 };
 use serde_json::{Value, json};
 
@@ -114,20 +113,15 @@ fn parse_tool_input_json(raw: &str) -> Value {
 }
 
 fn thinking_budget(effort: ReasoningEffort, override_budget: Option<u32>) -> Option<u32> {
-    if effort == ReasoningEffort::Off {
-        return None;
-    }
-    if let Some(b) = override_budget {
-        return Some(b.max(1024));
-    }
-    Some(match effort {
+    let default = match effort {
         ReasoningEffort::Off => return None,
         ReasoningEffort::Minimal => 1024,
         ReasoningEffort::Low => 2048,
         ReasoningEffort::Medium => 4096,
         ReasoningEffort::High => 8192,
         ReasoningEffort::XHigh | ReasoningEffort::Max => 16384,
-    })
+    };
+    Some(override_budget.map_or(default, |b| b.max(1024)))
 }
 
 enum ThinkingReplay<'a> {
@@ -192,20 +186,7 @@ pub fn build_request_body(
     options: &GenerateOptions,
     model: &str,
 ) -> (Value, String) {
-    let mut sys_parts = Vec::new();
-    if let Some(sys) = &options.system
-        && !sys.is_empty()
-    {
-        sys_parts.push(sys.as_str());
-    }
-    for m in &options.messages {
-        if let Message::System { content } = m
-            && !content.is_empty()
-        {
-            sys_parts.push(content.as_str());
-        }
-    }
-    let system_text = sys_parts.join("\n\n");
+    let system_text = options.joined_system();
 
     let mut wire_tools: Vec<Value> = options
         .tools
@@ -497,29 +478,17 @@ impl BlockKindState {
     }
 }
 
-enum BlockEntry {
-    Open(BlockKindState),
-    Closed(BlockKindState),
+struct BlockEntry {
+    closed: bool,
+    state: BlockKindState,
 }
 
-impl BlockEntry {
-    fn state(&self) -> &BlockKindState {
-        match self {
-            Self::Open(s) | Self::Closed(s) => s,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EventPhase {
-    Streaming,
-    Stopped,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FinishPhase {
-    Pending,
-    Emitted,
+fn parse_block_index(payload: &Value, err_msg: &str) -> Result<usize, LlmError> {
+    payload
+        .get("index")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| LlmError::malformed(err_msg))
 }
 
 /// Anthropic Messages SSE 状态机解码器。
@@ -532,8 +501,8 @@ pub struct MessagesSseDecoder {
     blocks: BTreeMap<usize, BlockEntry>,
     usage: Option<TokenUsage>,
     stop_reason: Option<String>,
-    event_phase: EventPhase,
-    finish_phase: FinishPhase,
+    stopped: bool,
+    finished: bool,
 }
 
 impl MessagesSseDecoder {
@@ -551,8 +520,8 @@ impl MessagesSseDecoder {
             blocks: BTreeMap::new(),
             usage: None,
             stop_reason: None,
-            event_phase: EventPhase::Streaming,
-            finish_phase: FinishPhase::Pending,
+            stopped: false,
+            finished: false,
         }
     }
 
@@ -585,7 +554,7 @@ impl MessagesSseDecoder {
                 if self
                     .blocks
                     .values()
-                    .any(|b| matches!(b.state(), BlockKindState::ToolUse { .. }))
+                    .any(|b| matches!(b.state, BlockKindState::ToolUse { .. }))
                 {
                     FinishReason::ToolCalls
                 } else {
@@ -603,33 +572,32 @@ impl MessagesSseDecoder {
             return Ok(());
         }
         for entry in self.blocks.values() {
-            match entry {
-                BlockEntry::Open(BlockKindState::ToolUse { .. }) => {
-                    return Err(LlmError::transport("message_stop with unfinished tool_use"));
-                }
-                BlockEntry::Closed(BlockKindState::ToolUse {
-                    id,
-                    name,
-                    fallback_input,
-                    partial_json,
-                }) => {
-                    let valid_input = if partial_json.is_empty() {
-                        fallback_input.is_object()
-                    } else {
-                        matches!(serde_json::from_str(partial_json), Ok(Value::Object(_)))
-                    };
-                    if !valid_input {
-                        return Err(LlmError::malformed(
-                            "messages tool input must be a JSON object",
-                        ));
-                    }
-                    if id.is_empty() || name.is_empty() {
-                        return Err(LlmError::transport(
-                            "messages stream ended before tool id or name",
-                        ));
-                    }
-                }
-                _ => {}
+            let BlockKindState::ToolUse {
+                id,
+                name,
+                fallback_input,
+                partial_json,
+            } = &entry.state
+            else {
+                continue;
+            };
+            if !entry.closed {
+                return Err(LlmError::transport("message_stop with unfinished tool_use"));
+            }
+            let valid_input = if partial_json.is_empty() {
+                fallback_input.is_object()
+            } else {
+                matches!(serde_json::from_str(partial_json), Ok(Value::Object(_)))
+            };
+            if !valid_input {
+                return Err(LlmError::malformed(
+                    "messages tool input must be a JSON object",
+                ));
+            }
+            if id.is_empty() || name.is_empty() {
+                return Err(LlmError::transport(
+                    "messages stream ended before tool id or name",
+                ));
             }
         }
         Ok(())
@@ -642,7 +610,7 @@ impl SseStreamDecoder for MessagesSseDecoder {
         event: SseEvent,
         emit: &mut dyn FnMut(StreamChunk) -> bool,
     ) -> Result<bool, LlmError> {
-        if self.event_phase == EventPhase::Stopped {
+        if self.stopped {
             return Ok(true);
         }
         let data = event.data.trim();
@@ -686,11 +654,7 @@ impl SseStreamDecoder for MessagesSseDecoder {
                 }
             }
             "content_block_start" => {
-                let index = payload
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| usize::try_from(v).ok())
-                    .ok_or_else(|| LlmError::malformed("messages SSE missing block index"))?;
+                let index = parse_block_index(&payload, "messages SSE missing block index")?;
                 if self.blocks.contains_key(&index) {
                     return Ok(false);
                 }
@@ -698,125 +662,97 @@ impl SseStreamDecoder for MessagesSseDecoder {
                     .get("content_block")
                     .ok_or_else(|| LlmError::malformed("messages SSE missing content_block"))?;
                 let cb_type = cb.get("type").and_then(Value::as_str).unwrap_or("");
+                let str_field = |key: &str| cb.get(key).and_then(Value::as_str).unwrap_or("");
 
-                match cb_type {
+                let (kind, initial_delta, state) = match cb_type {
                     "text" => {
-                        let init_text = cb.get("text").and_then(Value::as_str).unwrap_or("");
-                        if !emit(StreamChunk::BlockStart {
+                        let init_text = str_field("text");
+                        let delta = (!init_text.is_empty()).then(|| StreamChunk::TextDelta {
                             index,
-                            kind: ContentBlockKind::Text,
-                        }) {
-                            return Ok(true);
-                        }
-                        if !init_text.is_empty()
-                            && !emit(StreamChunk::TextDelta {
-                                index,
+                            text: init_text.to_string(),
+                        });
+                        (
+                            ContentBlockKind::Text,
+                            delta,
+                            BlockKindState::Text {
                                 text: init_text.to_string(),
-                            })
-                        {
-                            return Ok(true);
-                        }
-                        self.blocks.insert(
-                            index,
-                            BlockEntry::Open(BlockKindState::Text {
-                                text: init_text.to_string(),
-                            }),
-                        );
+                            },
+                        )
                     }
                     "thinking" => {
-                        let init_think = cb.get("thinking").and_then(Value::as_str).unwrap_or("");
-                        let init_sig = cb.get("signature").and_then(Value::as_str).unwrap_or("");
-                        if !emit(StreamChunk::BlockStart {
+                        let init_think = str_field("thinking");
+                        let delta = (!init_think.is_empty()).then(|| StreamChunk::ReasoningDelta {
                             index,
-                            kind: ContentBlockKind::Reasoning,
-                        }) {
-                            return Ok(true);
-                        }
-                        if !init_think.is_empty()
-                            && !emit(StreamChunk::ReasoningDelta {
-                                index,
+                            text: init_think.to_string(),
+                        });
+                        (
+                            ContentBlockKind::Reasoning,
+                            delta,
+                            BlockKindState::Thinking {
                                 text: init_think.to_string(),
-                            })
-                        {
-                            return Ok(true);
-                        }
-                        self.blocks.insert(
-                            index,
-                            BlockEntry::Open(BlockKindState::Thinking {
-                                text: init_think.to_string(),
-                                signature: init_sig.to_string(),
-                            }),
-                        );
+                                signature: str_field("signature").to_string(),
+                            },
+                        )
                     }
-                    "redacted_thinking" => {
-                        let rdata = cb.get("data").and_then(Value::as_str).unwrap_or("");
-                        if !emit(StreamChunk::BlockStart {
-                            index,
-                            kind: ContentBlockKind::Reasoning,
-                        }) {
-                            return Ok(true);
-                        }
-                        self.blocks.insert(
-                            index,
-                            BlockEntry::Open(BlockKindState::RedactedThinking {
-                                data: rdata.to_string(),
-                            }),
-                        );
-                    }
+                    "redacted_thinking" => (
+                        ContentBlockKind::Reasoning,
+                        None,
+                        BlockKindState::RedactedThinking {
+                            data: str_field("data").to_string(),
+                        },
+                    ),
                     "tool_use" => {
-                        let id = cb
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let name = cb
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let fallback_input = cb.get("input").cloned().unwrap_or_default();
-                        if !emit(StreamChunk::BlockStart {
-                            index,
-                            kind: ContentBlockKind::ToolCall,
-                        }) {
-                            return Ok(true);
-                        }
-                        if (!id.is_empty() || !name.is_empty())
-                            && !emit(StreamChunk::ToolCallDelta {
+                        let id = str_field("id").to_string();
+                        let name = str_field("name").to_string();
+                        let delta = (!id.is_empty() || !name.is_empty()).then(|| {
+                            StreamChunk::ToolCallDelta {
                                 index,
                                 id: (!id.is_empty()).then_some(id.clone()),
                                 name: (!name.is_empty()).then_some(name.clone()),
                                 arguments_delta: String::new(),
-                            })
-                        {
-                            return Ok(true);
-                        }
-                        self.blocks.insert(
-                            index,
-                            BlockEntry::Open(BlockKindState::ToolUse {
+                            }
+                        });
+                        (
+                            ContentBlockKind::ToolCall,
+                            delta,
+                            BlockKindState::ToolUse {
                                 id,
                                 name,
-                                fallback_input,
+                                fallback_input: cb.get("input").cloned().unwrap_or_default(),
                                 partial_json: String::new(),
-                            }),
-                        );
+                            },
+                        )
                     }
-                    _ => {}
+                    _ => return Ok(false),
+                };
+
+                if !emit(StreamChunk::BlockStart { index, kind }) {
+                    return Ok(true);
                 }
+                if let Some(chunk) = initial_delta
+                    && !emit(chunk)
+                {
+                    return Ok(true);
+                }
+                self.blocks.insert(
+                    index,
+                    BlockEntry {
+                        closed: false,
+                        state,
+                    },
+                );
             }
             "content_block_delta" => {
-                let index = payload
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| usize::try_from(v).ok())
-                    .ok_or_else(|| LlmError::malformed("messages SSE missing delta index"))?;
+                let index = parse_block_index(&payload, "messages SSE missing delta index")?;
                 let delta = payload
                     .get("delta")
                     .ok_or_else(|| LlmError::malformed("messages SSE missing delta"))?;
                 let delta_type = delta.get("type").and_then(Value::as_str).unwrap_or("");
 
-                if let Some(BlockEntry::Open(block)) = self.blocks.get_mut(&index) {
-                    match (delta_type, block) {
+                if let Some(entry) = self.blocks.get_mut(&index)
+                    && !entry.closed
+                {
+                    match (delta_type, &mut entry.state) {
                         ("text_delta", BlockKindState::Text { text }) => {
                             if let Some(t) = delta.get("text").and_then(Value::as_str)
                                 && !t.is_empty()
@@ -868,33 +804,21 @@ impl SseStreamDecoder for MessagesSseDecoder {
                 }
             }
             "content_block_stop" => {
-                let index = payload
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| usize::try_from(v).ok())
-                    .ok_or_else(|| LlmError::malformed("messages SSE missing stop index"))?;
+                let index = parse_block_index(&payload, "messages SSE missing stop index")?;
 
                 if let Some(entry) = self.blocks.get_mut(&index)
-                    && matches!(entry, BlockEntry::Open(_))
+                    && !entry.closed
                 {
-                    let inner = match std::mem::replace(
-                        entry,
-                        BlockEntry::Closed(BlockKindState::Text {
-                            text: String::new(),
-                        }),
-                    ) {
-                        BlockEntry::Open(s) | BlockEntry::Closed(s) => s,
-                    };
                     // 截断原因要到 message_delta 才能确定，提前交付工具会泄漏残缺参数。
-                    if !matches!(inner, BlockKindState::ToolUse { .. })
+                    if !matches!(entry.state, BlockKindState::ToolUse { .. })
                         && !emit(StreamChunk::BlockEnd {
                             index,
-                            block: inner.to_content_block(),
+                            block: entry.state.to_content_block(),
                         })
                     {
                         return Ok(true);
                     }
-                    *entry = BlockEntry::Closed(inner);
+                    entry.closed = true;
                 }
             }
             "message_delta" => {
@@ -914,7 +838,7 @@ impl SseStreamDecoder for MessagesSseDecoder {
             }
             "message_stop" => {
                 self.validate_message_stop()?;
-                self.event_phase = EventPhase::Stopped;
+                self.stopped = true;
                 return Ok(true);
             }
             _ => {}
@@ -924,7 +848,7 @@ impl SseStreamDecoder for MessagesSseDecoder {
     }
 
     fn on_eof_without_done(&self) -> Result<(), LlmError> {
-        if self.event_phase == EventPhase::Stopped {
+        if self.stopped {
             Ok(())
         } else {
             Err(LlmError::transport(
@@ -935,18 +859,19 @@ impl SseStreamDecoder for MessagesSseDecoder {
 
     fn on_finish(&mut self, emit: &mut dyn FnMut(StreamChunk) -> bool) -> Result<(), LlmError> {
         self.on_eof_without_done()?;
-        if self.finish_phase == FinishPhase::Emitted {
+        if self.finished {
             return Ok(());
         }
-        self.finish_phase = FinishPhase::Emitted;
+        self.finished = true;
 
         let reason = self.map_finish_reason();
         if reason != FinishReason::MaxTokens {
             for (&index, entry) in &self.blocks {
-                if let BlockEntry::Closed(tool @ BlockKindState::ToolUse { .. }) = entry
+                if entry.closed
+                    && matches!(entry.state, BlockKindState::ToolUse { .. })
                     && !emit(StreamChunk::BlockEnd {
                         index,
-                        block: tool.to_content_block(),
+                        block: entry.state.to_content_block(),
                     })
                 {
                     return Ok(());
@@ -956,7 +881,7 @@ impl SseStreamDecoder for MessagesSseDecoder {
         let replay_blocks: Vec<Value> = self
             .blocks
             .values()
-            .map(|entry| entry.state().replay_meta())
+            .map(|entry| entry.state.replay_meta())
             .collect();
 
         let replay = ReplayEnvelope {
@@ -1065,16 +990,12 @@ impl LlmAdapter for MessagesAdapter {
     }
 
     fn info(&self) -> Option<ProviderInfo> {
-        Some(ProviderInfo {
-            id: self.config.provider.clone(),
-            name: self
-                .config
-                .display_name
-                .clone()
-                .unwrap_or_else(|| self.config.provider.clone()),
-            protocol: PROTOCOL_MESSAGES.to_string(),
-            models: self.models.as_slice().to_vec(),
-        })
+        Some(provider_info(
+            &self.config.provider,
+            self.config.display_name.as_deref(),
+            PROTOCOL_MESSAGES,
+            &self.models,
+        ))
     }
 
     fn discover_models(&self) -> BoxFuture<'static, Result<Vec<ModelInfo>, LlmError>> {
@@ -1085,31 +1006,25 @@ impl LlmAdapter for MessagesAdapter {
         &self,
         extra_headers: &[(String, String)],
     ) -> BoxFuture<'static, Result<Vec<ModelInfo>, LlmError>> {
-        if !self.models.as_slice().is_empty() {
-            let models = self.models.as_slice().to_vec();
-            return Box::pin(async move { Ok(models) });
-        }
-        let api_key = match self.resolve_api_key() {
-            Ok(k) => k,
-            Err(e) => return Box::pin(async move { Err(e) }),
+        let (url, headers) = if self.models.as_slice().is_empty() {
+            (
+                format!(
+                    "{}/models?limit=1000",
+                    ensure_v1_root(&self.config.base_url)
+                ),
+                self.resolve_api_key()
+                    .map(|k| self.build_headers(k.as_deref(), extra_headers)),
+            )
+        } else {
+            (String::new(), Ok(Vec::new()))
         };
-        let url = format!(
-            "{}/models?limit=1000",
-            ensure_v1_root(&self.config.base_url)
-        );
-        let headers = self.build_headers(api_key.as_deref(), extra_headers);
-        let client = self.client.clone();
-        Box::pin(async move { discover_models_http(&client, &url, &headers).await })
+        discover_models_or_cached(&self.models, &self.client, url, headers)
     }
 
     fn stream(&self, options: GenerateOptions) -> BoxChunkStream {
         let api_key = match self.resolve_api_key() {
             Ok(k) => k,
-            Err(err) => {
-                let (tx, rx) = mpsc::unbounded();
-                let _ = tx.unbounded_send(Err(err));
-                return Box::pin(rx);
-            }
+            Err(err) => return error_chunk_stream(err),
         };
 
         let model = options

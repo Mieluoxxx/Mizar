@@ -555,46 +555,51 @@ impl TextInput {
         }
     }
 
-    pub fn delete_word_backward(&mut self) {
-        if self.cursor == 0 {
+    fn line_start_at(&self, byte_idx: usize) -> usize {
+        self.text[..byte_idx].rfind('\n').map_or(0, |p| p + 1)
+    }
+
+    fn line_end_at(&self, byte_idx: usize) -> usize {
+        self.text[byte_idx..]
+            .find('\n')
+            .map_or(self.text.len(), |p| byte_idx + p)
+    }
+
+    fn kill_range(&mut self, start: usize, end: usize) {
+        if start >= end {
             return;
         }
         self.push_undo();
         self.history_nav = HistoryNavState::Inactive;
-        let target = self.find_word_left();
-        self.kill_ring = self.text[target..self.cursor].to_string();
+        self.kill_ring = self.text[start..end].to_string();
         self.text_revision = self.text_revision.wrapping_add(1);
-        self.text.replace_range(target..self.cursor, "");
-        self.cursor = target;
+        self.text.replace_range(start..end, "");
+        self.cursor = start;
+    }
+
+    fn move_cursor_to_line_col(&mut self, line_start: usize, line_end: usize, target_col: usize) {
+        let mut next = line_start + offset_at_width(&self.text[line_start..line_end], target_col);
+        if let Some((start, end)) = self.paste_span_containing(next)
+            && next < end
+        {
+            next = start;
+        }
+        self.cursor = next;
+    }
+
+    pub fn delete_word_backward(&mut self) {
+        let target = self.find_word_left();
+        self.kill_range(target, self.cursor);
     }
 
     pub fn delete_to_line_start(&mut self) {
-        let line_start = self.text[..self.cursor]
-            .rfind('\n')
-            .map(|p| p + 1)
-            .unwrap_or(0);
-        if line_start < self.cursor {
-            self.push_undo();
-            self.history_nav = HistoryNavState::Inactive;
-            self.kill_ring = self.text[line_start..self.cursor].to_string();
-            self.text_revision = self.text_revision.wrapping_add(1);
-            self.text.replace_range(line_start..self.cursor, "");
-            self.cursor = line_start;
-        }
+        let line_start = self.line_start_at(self.cursor);
+        self.kill_range(line_start, self.cursor);
     }
 
     pub fn delete_to_line_end(&mut self) {
-        let line_end = self.text[self.cursor..]
-            .find('\n')
-            .map(|p| self.cursor + p)
-            .unwrap_or(self.text.len());
-        if self.cursor < line_end {
-            self.push_undo();
-            self.history_nav = HistoryNavState::Inactive;
-            self.kill_ring = self.text[self.cursor..line_end].to_string();
-            self.text_revision = self.text_revision.wrapping_add(1);
-            self.text.replace_range(self.cursor..line_end, "");
-        }
+        let line_end = self.line_end_at(self.cursor);
+        self.kill_range(self.cursor, line_end);
     }
 
     /// 粘回最近一次剪切（Ctrl+W / Ctrl+U / Ctrl+K）的内容（Emacs KillRing）。
@@ -703,44 +708,24 @@ impl TextInput {
     }
 
     pub fn move_home(&mut self) {
-        let line_start = self.text[..self.cursor]
-            .rfind('\n')
-            .map(|p| p + 1)
-            .unwrap_or(0);
-        self.cursor = line_start;
+        self.cursor = self.line_start_at(self.cursor);
     }
 
     pub fn move_end(&mut self) {
-        let line_end = self.text[self.cursor..]
-            .find('\n')
-            .map(|p| self.cursor + p)
-            .unwrap_or(self.text.len());
-        self.cursor = line_end;
+        self.cursor = self.line_end_at(self.cursor);
     }
 
     /// 向上移动一行；若已在首行则向上翻找历史输入。
     pub fn move_up(&mut self) {
-        let line_start = self.text[..self.cursor]
-            .rfind('\n')
-            .map(|p| p + 1)
-            .unwrap_or(0);
+        let line_start = self.line_start_at(self.cursor);
         if line_start == 0 {
             self.recall_prev_history();
             return;
         }
         let target_col = display_width(&self.text[line_start..self.cursor]);
         let prev_end = line_start - 1;
-        let prev_start = self.text[..prev_end]
-            .rfind('\n')
-            .map(|p| p + 1)
-            .unwrap_or(0);
-        let mut next = prev_start + offset_at_width(&self.text[prev_start..prev_end], target_col);
-        if let Some((start, end)) = self.paste_span_containing(next)
-            && next < end
-        {
-            next = start;
-        }
-        self.cursor = next;
+        let prev_start = self.line_start_at(prev_end);
+        self.move_cursor_to_line_col(prev_start, prev_end, target_col);
     }
 
     /// 向下移动一行；若已在末行且处于历史回溯中则向下恢复。
@@ -749,23 +734,11 @@ impl TextInput {
             self.recall_next_history();
             return;
         };
-        let line_start = self.text[..self.cursor]
-            .rfind('\n')
-            .map(|p| p + 1)
-            .unwrap_or(0);
+        let line_start = self.line_start_at(self.cursor);
         let target_col = display_width(&self.text[line_start..self.cursor]);
         let next_start = self.cursor + nl_rel + 1;
-        let next_end = self.text[next_start..]
-            .find('\n')
-            .map(|p| next_start + p)
-            .unwrap_or(self.text.len());
-        let mut next = next_start + offset_at_width(&self.text[next_start..next_end], target_col);
-        if let Some((start, end)) = self.paste_span_containing(next)
-            && next < end
-        {
-            next = start;
-        }
-        self.cursor = next;
+        let next_end = self.line_end_at(next_start);
+        self.move_cursor_to_line_col(next_start, next_end, target_col);
     }
 
     fn recall_prev_history(&mut self) {
@@ -902,6 +875,60 @@ pub fn char_width(ch: char) -> usize {
 
 pub fn display_width(s: &str) -> usize {
     s.chars().map(char_width).sum()
+}
+
+pub(crate) fn truncate_right_display(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if display_width(text) <= max_width {
+        return text.to_string();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let target = max_width - 1;
+    let mut out = String::new();
+    let mut cur = 0usize;
+    for ch in text.chars() {
+        let w = char_width(ch);
+        if cur + w > target {
+            break;
+        }
+        out.push(ch);
+        cur += w;
+    }
+    out.push('…');
+    out
+}
+
+pub(crate) fn truncate_left_display(s: &str, max_cols: usize) -> String {
+    if display_width(s) <= max_cols {
+        return s.to_string();
+    }
+    if max_cols == 0 {
+        return String::new();
+    }
+    if max_cols == 1 {
+        return "…".to_string();
+    }
+    let budget = max_cols - 1;
+    let mut rev_chars = Vec::new();
+    let mut used = 0usize;
+    for ch in s.chars().rev() {
+        let w = char_width(ch);
+        if used + w > budget {
+            break;
+        }
+        used += w;
+        rev_chars.push(ch);
+    }
+    let mut out = String::with_capacity(max_cols);
+    out.push('…');
+    for ch in rev_chars.into_iter().rev() {
+        out.push(ch);
+    }
+    out
 }
 
 fn offset_at_width(line: &str, target_col: usize) -> usize {

@@ -140,168 +140,92 @@ pub fn normalize_disabled_plugins(ids: impl IntoIterator<Item = String>) -> Vec<
     out
 }
 
+fn overlay_opt<T>(dst: &mut Option<T>, src: Option<T>) {
+    if src.is_some() {
+        *dst = src;
+    }
+}
+
+fn overlay_nested<T: Default>(dst: &mut Option<T>, src: Option<T>, merge: impl FnOnce(&mut T, T)) {
+    if let Some(other) = src {
+        merge(dst.get_or_insert_with(Default::default), other);
+    }
+}
+
+pub(super) fn push_unique<T: PartialEq>(dst: &mut Vec<T>, src: impl IntoIterator<Item = T>) {
+    for item in src {
+        if !dst.contains(&item) {
+            dst.push(item);
+        }
+    }
+}
+
 impl SettingsConfig {
     pub(super) fn merge_overlay(&mut self, other: SettingsConfig) {
-        if other.default_provider.is_some() {
-            self.default_provider = other.default_provider;
-        }
-        if other.default_model.is_some() {
-            self.default_model = other.default_model;
-        }
-        if other.reasoning_effort.is_some() {
-            self.reasoning_effort = other.reasoning_effort;
-        }
-        if other.max_steps.is_some() {
-            self.max_steps = other.max_steps;
-        }
-        if other.personality.is_some() {
-            self.personality = other.personality;
-        }
-        if other.tools_preset.is_some() {
-            self.tools_preset = other.tools_preset;
-        }
-        if other.tools.is_some() {
-            self.tools = other.tools;
-        }
-        for pat in other.exclude_tools {
-            if !self.exclude_tools.contains(&pat) {
-                self.exclude_tools.push(pat);
-            }
-        }
+        overlay_opt(&mut self.default_provider, other.default_provider);
+        overlay_opt(&mut self.default_model, other.default_model);
+        overlay_opt(&mut self.reasoning_effort, other.reasoning_effort);
+        overlay_opt(&mut self.max_steps, other.max_steps);
+        overlay_opt(&mut self.personality, other.personality);
+        overlay_opt(&mut self.tools_preset, other.tools_preset);
+        overlay_opt(&mut self.tools, other.tools);
+        push_unique(&mut self.exclude_tools, other.exclude_tools);
         self.disabled_plugins.extend(other.disabled_plugins);
         self.disabled_plugins =
             normalize_disabled_plugins(std::mem::take(&mut self.disabled_plugins));
-        if other.restrict_to_workspace.is_some() {
-            self.restrict_to_workspace = other.restrict_to_workspace;
-        }
-        if other.sessions_dir.is_some() {
-            self.sessions_dir = other.sessions_dir;
-        }
-        if let Some(cm) = other.codemode {
-            let dst = self.codemode.get_or_insert_with(Default::default);
-            if cm.enabled.is_some() {
-                dst.enabled = cm.enabled;
-            }
-            if cm.only_mode.is_some() {
-                dst.only_mode = cm.only_mode;
-            }
-            if cm.inline_budget.is_some() {
-                dst.inline_budget = cm.inline_budget;
-            }
-            if cm.timeout_ms.is_some() {
-                dst.timeout_ms = cm.timeout_ms;
-            }
-        }
-        if let Some(ts) = other.tool_search {
-            let dst = self.tool_search.get_or_insert_with(Default::default);
-            if ts.auto_enable.is_some() {
-                dst.auto_enable = ts.auto_enable;
-            }
-            if ts.default_limit.is_some() {
-                dst.default_limit = ts.default_limit;
-            }
-        }
-        if let Some(sk) = other.skills {
-            let dst = self.skills.get_or_insert_with(Default::default);
-            if sk.enabled.is_some() {
-                dst.enabled = sk.enabled;
-            }
-            for dir in sk.custom_dirs {
-                if !dst.custom_dirs.contains(&dir) {
-                    dst.custom_dirs.push(dir);
-                }
-            }
-            if sk.bundled_dir.is_some() {
-                dst.bundled_dir = sk.bundled_dir;
-            }
-            if sk.catalog_description_max_length.is_some() {
-                dst.catalog_description_max_length = sk.catalog_description_max_length;
-            }
-        }
-        if let Some(inst) = other.instructions {
-            let dst = self.instructions.get_or_insert_with(Default::default);
-            if inst.enabled.is_some() {
-                dst.enabled = inst.enabled;
-            }
-            if inst.candidates.is_some() {
-                dst.candidates = inst.candidates;
-            }
-            if inst.local_candidates.is_some() {
-                dst.local_candidates = inst.local_candidates;
-            }
-            if inst.project_root_markers.is_some() {
-                dst.project_root_markers = inst.project_root_markers;
-            }
-            if inst.max_bytes.is_some() {
-                dst.max_bytes = inst.max_bytes;
-            }
-            if inst.max_source_bytes.is_some() {
-                dst.max_source_bytes = inst.max_source_bytes;
-            }
-        }
-        if let Some(comp) = other.compaction {
-            let dst = self.compaction.get_or_insert_with(Default::default);
-            if comp.enabled.is_some() {
-                dst.enabled = comp.enabled;
-            }
-            if comp.auto_compact.is_some() {
-                dst.auto_compact = comp.auto_compact;
-            }
-            if comp.default_context_window.is_some() {
-                dst.default_context_window = comp.default_context_window;
-            }
-            if comp.max_context_tokens.is_some() {
-                dst.max_context_tokens = comp.max_context_tokens;
-            }
-            if comp.trigger_ratio.is_some() {
-                dst.trigger_ratio = comp.trigger_ratio;
-            }
-            if comp.keep_recent_tokens.is_some() {
-                dst.keep_recent_tokens = comp.keep_recent_tokens;
-            }
-            if comp.supersede_reads.is_some() {
-                dst.supersede_reads = comp.supersede_reads;
-            }
-            if comp.drop_useless.is_some() {
-                dst.drop_useless = comp.drop_useless;
-            }
-        }
-        if let Some(st) = other.session_title {
-            let dst = self.session_title.get_or_insert_with(Default::default);
-            if st.enabled.is_some() {
-                dst.enabled = st.enabled;
-            }
-            if st.model.is_some() {
-                dst.model = st.model;
-            }
-            if st.thinking_level.is_some() {
-                dst.thinking_level = st.thinking_level;
-            }
-        }
-        if let Some(ui) = other.ui {
-            let dst = self.ui.get_or_insert_with(Default::default);
-            if ui.theme.is_some() {
-                dst.theme = ui.theme;
-            }
-            if ui.screen_mode.is_some() {
-                dst.screen_mode = ui.screen_mode;
-            }
-            if ui.show_thinking.is_some() {
-                dst.show_thinking = ui.show_thinking;
-            }
-            if ui.verbose_expanded.is_some() {
-                dst.verbose_expanded = ui.verbose_expanded;
-            }
-            if ui.side_panel_open.is_some() {
-                dst.side_panel_open = ui.side_panel_open;
-            }
-            if ui.mouse_capture.is_some() {
-                dst.mouse_capture = ui.mouse_capture;
-            }
-            if ui.approval_mode.is_some() {
-                dst.approval_mode = ui.approval_mode;
-            }
-        }
+        overlay_opt(&mut self.restrict_to_workspace, other.restrict_to_workspace);
+        overlay_opt(&mut self.sessions_dir, other.sessions_dir);
+        overlay_nested(&mut self.codemode, other.codemode, |dst, cm| {
+            overlay_opt(&mut dst.enabled, cm.enabled);
+            overlay_opt(&mut dst.only_mode, cm.only_mode);
+            overlay_opt(&mut dst.inline_budget, cm.inline_budget);
+            overlay_opt(&mut dst.timeout_ms, cm.timeout_ms);
+        });
+        overlay_nested(&mut self.tool_search, other.tool_search, |dst, ts| {
+            overlay_opt(&mut dst.auto_enable, ts.auto_enable);
+            overlay_opt(&mut dst.default_limit, ts.default_limit);
+        });
+        overlay_nested(&mut self.skills, other.skills, |dst, sk| {
+            overlay_opt(&mut dst.enabled, sk.enabled);
+            push_unique(&mut dst.custom_dirs, sk.custom_dirs);
+            overlay_opt(&mut dst.bundled_dir, sk.bundled_dir);
+            overlay_opt(
+                &mut dst.catalog_description_max_length,
+                sk.catalog_description_max_length,
+            );
+        });
+        overlay_nested(&mut self.instructions, other.instructions, |dst, inst| {
+            overlay_opt(&mut dst.enabled, inst.enabled);
+            overlay_opt(&mut dst.candidates, inst.candidates);
+            overlay_opt(&mut dst.local_candidates, inst.local_candidates);
+            overlay_opt(&mut dst.project_root_markers, inst.project_root_markers);
+            overlay_opt(&mut dst.max_bytes, inst.max_bytes);
+            overlay_opt(&mut dst.max_source_bytes, inst.max_source_bytes);
+        });
+        overlay_nested(&mut self.compaction, other.compaction, |dst, comp| {
+            overlay_opt(&mut dst.enabled, comp.enabled);
+            overlay_opt(&mut dst.auto_compact, comp.auto_compact);
+            overlay_opt(&mut dst.default_context_window, comp.default_context_window);
+            overlay_opt(&mut dst.max_context_tokens, comp.max_context_tokens);
+            overlay_opt(&mut dst.trigger_ratio, comp.trigger_ratio);
+            overlay_opt(&mut dst.keep_recent_tokens, comp.keep_recent_tokens);
+            overlay_opt(&mut dst.supersede_reads, comp.supersede_reads);
+            overlay_opt(&mut dst.drop_useless, comp.drop_useless);
+        });
+        overlay_nested(&mut self.session_title, other.session_title, |dst, st| {
+            overlay_opt(&mut dst.enabled, st.enabled);
+            overlay_opt(&mut dst.model, st.model);
+            overlay_opt(&mut dst.thinking_level, st.thinking_level);
+        });
+        overlay_nested(&mut self.ui, other.ui, |dst, ui| {
+            overlay_opt(&mut dst.theme, ui.theme);
+            overlay_opt(&mut dst.screen_mode, ui.screen_mode);
+            overlay_opt(&mut dst.show_thinking, ui.show_thinking);
+            overlay_opt(&mut dst.verbose_expanded, ui.verbose_expanded);
+            overlay_opt(&mut dst.side_panel_open, ui.side_panel_open);
+            overlay_opt(&mut dst.mouse_capture, ui.mouse_capture);
+            overlay_opt(&mut dst.approval_mode, ui.approval_mode);
+        });
     }
 }
 

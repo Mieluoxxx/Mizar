@@ -215,6 +215,11 @@ impl<C> Clone for PluginDef<C> {
 
 static NEXT_DEF_ID: AtomicU64 = AtomicU64::new(1);
 
+fn normalize_plugin_name(name: Option<&str>) -> Option<String> {
+    name.filter(|s| !s.is_empty() && *s != "apply")
+        .map(str::to_string)
+}
+
 impl<C: Send + Sync + Clone + 'static> PluginDef<C> {
     /// 用异步闭包创建插件。
     pub fn new<F, Fut, R>(name: impl Into<String>, apply_fn: F) -> Self
@@ -236,24 +241,29 @@ impl<C: Send + Sync + Clone + 'static> PluginDef<C> {
         Self::build(None, apply_fn)
     }
 
+    fn from_apply_fn(name: Option<String>, apply_fn: ApplyFn<C>) -> Self {
+        Self(Arc::new(PluginDefInner {
+            id: NEXT_DEF_ID.fetch_add(1, Ordering::Relaxed),
+            name: normalize_plugin_name(name.as_deref()),
+            inject: Inject::default(),
+            validator: None,
+            apply_fn,
+        }))
+    }
+
     fn build<F, Fut, R>(name: Option<String>, apply_fn: F) -> Self
     where
         F: Fn(Context, C) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = R> + Send + 'static,
         R: IntoPluginReturn + 'static,
     {
-        let id = NEXT_DEF_ID.fetch_add(1, Ordering::Relaxed);
-        let name = name.filter(|s| !s.is_empty() && s != "apply");
-        Self(Arc::new(PluginDefInner {
-            id,
+        Self::from_apply_fn(
             name,
-            inject: Inject::default(),
-            validator: None,
-            apply_fn: Box::new(move |ctx, cfg| {
+            Box::new(move |ctx, cfg| {
                 let fut = apply_fn(ctx, cfg);
                 Box::pin(async move { fut.await.into_plugin_return() })
             }),
-        }))
+        )
     }
 
     /// 用同步闭包创建插件。
@@ -262,36 +272,34 @@ impl<C: Send + Sync + Clone + 'static> PluginDef<C> {
         F: Fn(Context, C) -> R + Send + Sync + 'static,
         R: IntoPluginReturn + 'static,
     {
-        let id = NEXT_DEF_ID.fetch_add(1, Ordering::Relaxed);
-        let name = Some(name.into()).filter(|s| !s.is_empty() && s != "apply");
-        Self(Arc::new(PluginDefInner {
-            id,
-            name,
-            inject: Inject::default(),
-            validator: None,
-            apply_fn: Box::new(move |ctx, cfg| {
+        Self::from_apply_fn(
+            Some(name.into()),
+            Box::new(move |ctx, cfg| {
                 let res = apply_fn(ctx, cfg).into_plugin_return();
                 Box::pin(async move { res })
             }),
-        }))
+        )
+    }
+
+    fn mutate_unique(self, method: &str, f: impl FnOnce(&mut PluginDefInner<C>)) -> Self {
+        let mut inner = Arc::try_unwrap(self.0).unwrap_or_else(|_| {
+            panic!("PluginDef::{method} must be called before cloning/mounting")
+        });
+        f(&mut inner);
+        Self(Arc::new(inner))
     }
 
     pub fn inject(self, inject: impl Into<Inject>) -> Self {
-        let mut inner = Arc::try_unwrap(self.0)
-            .unwrap_or_else(|_| panic!("PluginDef::inject must be called before cloning/mounting"));
-        inner.inject = inject.into();
-        Self(Arc::new(inner))
+        self.mutate_unique("inject", |inner| inner.inject = inject.into())
     }
 
     pub fn validate<F>(self, validator: F) -> Self
     where
         F: Fn(&C) -> Result<(), ValidationError> + Send + Sync + 'static,
     {
-        let mut inner = Arc::try_unwrap(self.0).unwrap_or_else(|_| {
-            panic!("PluginDef::validate must be called before cloning/mounting")
-        });
-        inner.validator = Some(Box::new(validator));
-        Self(Arc::new(inner))
+        self.mutate_unique("validate", |inner| {
+            inner.validator = Some(Box::new(validator))
+        })
     }
 }
 
@@ -573,10 +581,7 @@ impl RegistryService {
             if let Some(existing) = state.runtimes.iter().find(|r| r.key == key) {
                 Arc::clone(existing)
             } else {
-                let name = plugin
-                    .name()
-                    .filter(|s| !s.is_empty() && *s != "apply")
-                    .map(str::to_string);
+                let name = normalize_plugin_name(plugin.name());
                 state.last_runtime_order += 1;
                 let rt = Arc::new(PluginRuntime {
                     order: state.last_runtime_order,

@@ -157,19 +157,11 @@ where
             let snap_lock = Arc::clone(&approval_snap);
             let ctx_inner = ctx_lookup.clone();
             Box::pin(async move {
-                let needs_prompt = {
-                    let guard = snap_lock.read().ok();
-                    match guard {
-                        Some(g)
-                            if g.mode == ApprovalMode::Ask
-                                && !g.always_allowed.contains(&exec.name) =>
-                        {
-                            tool_needs_approval(&ctx_inner, &exec.name)
-                        }
-                        _ => false,
-                    }
-                };
-
+                let needs_prompt = snap_lock.read().ok().is_some_and(|g| {
+                    g.mode == ApprovalMode::Ask
+                        && !g.always_allowed.contains(&exec.name)
+                        && tool_needs_approval(&ctx_inner, &exec.name)
+                });
                 if !needs_prompt {
                     return next.call(exec).await;
                 }
@@ -183,9 +175,10 @@ where
                     return PreExecuteDecision::deny("会话已切换，取消过期审批请求");
                 }
 
-                let args_preview = serde_json::to_string_pretty(&exec.args)
+                let raw_args = serde_json::to_string_pretty(&exec.args)
                     .unwrap_or_else(|_| exec.args.to_string());
-                let args_preview = truncate_display(&args_preview.replace('\n', " "), 400);
+                // `truncate_display` 会把换行/回车折叠为空格，无需提前分配整串拷贝。
+                let args_preview = truncate_display(&raw_args, 400);
                 let (tx, rx) = futures::channel::oneshot::channel();
                 emit(ClientEvent::ApprovalRequested {
                     tool_name: exec.name.clone(),
@@ -194,7 +187,7 @@ where
                 });
 
                 match rx.await {
-                    Ok(ApprovalDecision::AllowOnce) | Ok(ApprovalDecision::AllowAlwaysForTool) => {
+                    Ok(ApprovalDecision::AllowOnce | ApprovalDecision::AllowAlwaysForTool) => {
                         next.call(exec).await
                     }
                     Ok(ApprovalDecision::DenyWithReason(reason)) => {

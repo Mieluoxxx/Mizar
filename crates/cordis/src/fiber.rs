@@ -5,7 +5,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::future::{Future, IntoFuture};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -153,13 +153,8 @@ impl Cleanup {
     }
 }
 
-mod sync {
-    pub(super) use std::sync::Mutex;
-}
-
 enum EffectState<C> {
-    SyncExecuting { disposed_early: bool },
-    AsyncPending { disposed_early: bool },
+    Executing { disposed_early: bool },
     Ready { cleanup: Option<C> },
     Disposed,
 }
@@ -182,26 +177,15 @@ struct EffectLifecycleInner<C> {
 
 /// 单锁保护的副作用生命周期状态机：统一维护序号与状态跃迁，消除双锁失步与提前唤醒窗口。
 struct EffectLifecycle<C> {
-    inner: sync::Mutex<EffectLifecycleInner<C>>,
+    inner: Mutex<EffectLifecycleInner<C>>,
 }
 
 impl<C> EffectLifecycle<C> {
-    fn new_sync() -> Self {
+    fn new() -> Self {
         Self {
-            inner: sync::Mutex::new(EffectLifecycleInner {
+            inner: Mutex::new(EffectLifecycleInner {
                 sn: None,
-                state: EffectState::SyncExecuting {
-                    disposed_early: false,
-                },
-            }),
-        }
-    }
-
-    fn new_async() -> Self {
-        Self {
-            inner: sync::Mutex::new(EffectLifecycleInner {
-                sn: None,
-                state: EffectState::AsyncPending {
+                state: EffectState::Executing {
                     disposed_early: false,
                 },
             }),
@@ -216,14 +200,8 @@ impl<C> EffectLifecycle<C> {
         let mut g = self.inner.lock().unwrap();
         let sn = g.sn.take();
         let outcome = match std::mem::replace(&mut g.state, EffectState::Disposed) {
-            EffectState::SyncExecuting { .. } => {
-                g.state = EffectState::SyncExecuting {
-                    disposed_early: true,
-                };
-                DisposeOutcome::Wait
-            }
-            EffectState::AsyncPending { .. } => {
-                g.state = EffectState::AsyncPending {
+            EffectState::Executing { .. } => {
+                g.state = EffectState::Executing {
                     disposed_early: true,
                 };
                 DisposeOutcome::Wait
@@ -239,19 +217,13 @@ impl<C> EffectLifecycle<C> {
     fn complete_ok(&self, cleanup: Option<C>) -> CompleteOutcome<C> {
         let mut g = self.inner.lock().unwrap();
         match std::mem::replace(&mut g.state, EffectState::Disposed) {
-            EffectState::SyncExecuting {
-                disposed_early: false,
-            }
-            | EffectState::AsyncPending {
+            EffectState::Executing {
                 disposed_early: false,
             } => {
                 g.state = EffectState::Ready { cleanup };
                 CompleteOutcome::Stored
             }
-            EffectState::SyncExecuting {
-                disposed_early: true,
-            }
-            | EffectState::AsyncPending {
+            EffectState::Executing {
                 disposed_early: true,
             }
             | EffectState::Ready { .. }
@@ -264,6 +236,32 @@ impl<C> EffectLifecycle<C> {
         g.state = EffectState::Disposed;
         g.sn.take()
     }
+}
+
+fn run_cleanup_detached(cleanup: Option<Cleanup>, done_tx: &watch::Sender<bool>) {
+    match cleanup {
+        None => {
+            let _ = done_tx.send(true);
+        }
+        Some(Cleanup::Sync(f)) => {
+            f();
+            let _ = done_tx.send(true);
+        }
+        Some(Cleanup::Async(f)) => {
+            // 立即调用 f()，让它的同步前缀（如标记 uid=None、更新 epoch）马上生效，
+            // 再把返回的异步尾放到 Tokio 上执行，确保即使调用方不 await 也能完成清理。
+            let fut = f();
+            let done_tx = done_tx.clone();
+            tokio::spawn(async move {
+                fut.await;
+                let _ = done_tx.send(true);
+            });
+        }
+    }
+}
+
+async fn wait_watch_value(mut rx: watch::Receiver<bool>, target: bool) {
+    let _ = rx.wait_for(|&value| value == target).await;
 }
 
 struct EffectInner {
@@ -290,39 +288,17 @@ impl DisposableHandle {
         }
 
         match outcome {
-            DisposeOutcome::RunCleanup(cleanup) => match cleanup {
-                Cleanup::Sync(f) => {
-                    f();
-                    let _ = self.0.done_tx.send(true);
-                }
-                Cleanup::Async(f) => {
-                    // 立即调用 f()，让它的同步前缀（如标记 uid=None、更新 epoch）马上生效，
-                    // 再把返回的异步尾放到 Tokio 上执行，确保即使调用方不 await 也能完成清理。
-                    let fut = f();
-                    let done_tx = self.0.done_tx.clone();
-                    tokio::spawn(async move {
-                        fut.await;
-                        let _ = done_tx.send(true);
-                    });
-                }
-            },
+            DisposeOutcome::RunCleanup(cleanup) => {
+                run_cleanup_detached(Some(cleanup), &self.0.done_tx);
+            }
             DisposeOutcome::DoneNow => {
-                let _ = self.0.done_tx.send(true);
+                run_cleanup_detached(None, &self.0.done_tx);
             }
             DisposeOutcome::Wait => {}
         }
 
-        let mut rx = self.0.done_rx.clone();
-        Box::pin(async move {
-            loop {
-                if *rx.borrow_and_update() {
-                    break;
-                }
-                if rx.changed().await.is_err() {
-                    break;
-                }
-            }
-        })
+        let rx = self.0.done_rx.clone();
+        Box::pin(wait_watch_value(rx, true))
     }
 }
 
@@ -330,6 +306,15 @@ impl DisposableHandle {
 enum TransitionStep {
     Reload,
     Unload,
+}
+
+impl TransitionStep {
+    fn state(self) -> FiberState {
+        match self {
+            Self::Reload => FiberState::Loading,
+            Self::Unload => FiberState::Unloading,
+        }
+    }
 }
 
 struct FiberMutable {
@@ -647,6 +632,30 @@ impl Fiber {
             .cloned()
     }
 
+    fn register_effect(
+        &self,
+        label: String,
+    ) -> Result<(Arc<EffectInner>, DisposableHandle), CordisError> {
+        let (done_tx, done_rx) = watch::channel(false);
+        let record = Arc::new(EffectInner {
+            label,
+            fiber: Arc::downgrade(&self.0),
+            lifecycle: EffectLifecycle::new(),
+            done_tx,
+            done_rx,
+        });
+        let handle = DisposableHandle(Arc::clone(&record));
+
+        // 持 fiber.mutable 锁同步入表并绑定 sn，杜绝并发 dispose 读到未写入的 sn
+        let mut m = self.0.mutable.lock().unwrap();
+        if m.uid.is_none() || m.state == FiberState::Unloading {
+            return Err(CordisError::InactiveEffect);
+        }
+        let sn = m.disposables.push(handle.clone());
+        record.lifecycle.set_sn(sn);
+        Ok((record, handle))
+    }
+
     /// 同步注册一个可撤销副作用（对应 `ctx.effect(() => cleanup)`）。
     pub fn effect<E, F>(
         &self,
@@ -657,48 +666,14 @@ impl Fiber {
         E: Into<BoxError>,
         F: FnOnce() -> Result<Option<Cleanup>, E>,
     {
-        let label = label.into();
-        let (done_tx, done_rx) = watch::channel(false);
-        let record = Arc::new(EffectInner {
-            label,
-            fiber: Arc::downgrade(&self.0),
-            lifecycle: EffectLifecycle::new_sync(),
-            done_tx,
-            done_rx,
-        });
-        let handle = DisposableHandle(Arc::clone(&record));
-
-        // 持 fiber.mutable 锁同步入表并绑定 sn，杜绝并发 dispose 读到未写入的 sn
-        {
-            let mut m = self.0.mutable.lock().unwrap();
-            if m.uid.is_none() || m.state == FiberState::Unloading {
-                return Err(CordisError::InactiveEffect);
-            }
-            let sn = m.disposables.push(handle.clone());
-            record.lifecycle.set_sn(sn);
-        }
+        let (record, handle) = self.register_effect(label.into())?;
 
         match execute() {
             Ok(cleanup) => {
-                match record.lifecycle.complete_ok(cleanup) {
-                    CompleteOutcome::Stored => {}
-                    CompleteOutcome::RunEarlyCleanup(early_cleanup) => match early_cleanup {
-                        None => {
-                            let _ = record.done_tx.send(true);
-                        }
-                        Some(Cleanup::Sync(f)) => {
-                            f();
-                            let _ = record.done_tx.send(true);
-                        }
-                        Some(Cleanup::Async(f)) => {
-                            let fut = f();
-                            let done_tx = record.done_tx.clone();
-                            tokio::spawn(async move {
-                                fut.await;
-                                let _ = done_tx.send(true);
-                            });
-                        }
-                    },
+                if let CompleteOutcome::RunEarlyCleanup(early_cleanup) =
+                    record.lifecycle.complete_ok(cleanup)
+                {
+                    run_cleanup_detached(early_cleanup, &record.done_tx);
                 }
                 Ok(handle)
             }
@@ -725,47 +700,28 @@ impl Fiber {
         Fut: Future<Output = Result<Option<Cleanup>, E>> + Send + 'static,
         F: FnOnce() -> Fut,
     {
-        let label = label.into();
-        let (done_tx, done_rx) = watch::channel(false);
-        let record = Arc::new(EffectInner {
-            label,
-            fiber: Arc::downgrade(&self.0),
-            lifecycle: EffectLifecycle::new_async(),
-            done_tx,
-            done_rx,
-        });
-        let handle = DisposableHandle(Arc::clone(&record));
-
-        {
-            let mut m = self.0.mutable.lock().unwrap();
-            if m.uid.is_none() || m.state == FiberState::Unloading {
-                return Err(CordisError::InactiveEffect);
-            }
-            let sn = m.disposables.push(handle.clone());
-            record.lifecycle.set_sn(sn);
-        }
+        let (record, handle) = self.register_effect(label.into())?;
 
         let fut = execute();
         let fiber_weak = Arc::downgrade(&self.0);
-        let record_task = Arc::clone(&record);
         tokio::spawn(async move {
-            let res = fut.await.map_err(Into::into);
-            match res {
-                Ok(cleanup) => match record_task.lifecycle.complete_ok(cleanup) {
-                    CompleteOutcome::Stored => {}
-                    CompleteOutcome::RunEarlyCleanup(early_cleanup) => {
+            match fut.await.map_err(Into::into) {
+                Ok(cleanup) => {
+                    if let CompleteOutcome::RunEarlyCleanup(early_cleanup) =
+                        record.lifecycle.complete_ok(cleanup)
+                    {
                         if let Some(c) = early_cleanup {
                             match c {
                                 Cleanup::Sync(f) => f(),
                                 Cleanup::Async(f) => f().await,
                             }
                         }
-                        let _ = record_task.done_tx.send(true);
+                        let _ = record.done_tx.send(true);
                     }
-                },
+                }
                 Err(err) => {
                     let err = CordisError::from_box(err);
-                    let removed_sn = record_task.lifecycle.complete_err();
+                    let removed_sn = record.lifecycle.complete_err();
                     if let Some(fiber) = fiber_weak.upgrade() {
                         if let Some(sn) = removed_sn {
                             fiber.mutable.lock().unwrap().disposables.remove(sn);
@@ -774,7 +730,7 @@ impl Fiber {
                             root.logger.error(&err);
                         }
                     }
-                    let _ = record_task.done_tx.send(true);
+                    let _ = record.done_tx.send(true);
                 }
             }
         });
@@ -812,8 +768,7 @@ impl Fiber {
             let mut missing = false;
             for name in self.0.inject.iter() {
                 if let Some(impl_) = m.shadow_store.get(name) {
-                    buf.push(':');
-                    buf.push_str(&impl_.reg_id.to_string());
+                    let _ = write!(buf, ":{}", impl_.reg_id);
                 } else {
                     missing = true;
                     break;
@@ -859,15 +814,7 @@ impl Fiber {
 
     /// 等待所有进行中的状态切换结束；若插件加载失败则把错误返回给等待者。
     pub async fn wait_settled(&self) -> Result<(), CordisError> {
-        let mut rx = self.0.inertia_rx.clone();
-        loop {
-            if !*rx.borrow_and_update() {
-                break;
-            }
-            if rx.changed().await.is_err() {
-                break;
-            }
-        }
+        wait_watch_value(self.0.inertia_rx.clone(), false).await;
         if let Some(err) = self.0.mutable.lock().unwrap().error.clone() {
             return Err(err);
         }
@@ -938,10 +885,7 @@ impl FiberInner {
             } else {
                 TransitionStep::Unload
             };
-            let target_state = match step {
-                TransitionStep::Reload => FiberState::Loading,
-                TransitionStep::Unload => FiberState::Unloading,
-            };
+            let target_state = step.state();
             let old_state = std::mem::replace(&mut m.state, target_state);
             Some((step, old_state, target_state))
         };
@@ -1051,25 +995,7 @@ impl FiberInner {
             }
         }
 
-        let (old_state, new_state, next_step) = {
-            let mut m = self.mutable.lock().unwrap();
-            if m.epoch == old_epoch {
-                let target = m.compute_state();
-                let old = std::mem::replace(&mut m.state, target);
-                m.inertia_active = false;
-                let _ = self.inertia_tx.send(false);
-                (old, target, None)
-            } else {
-                let old = std::mem::replace(&mut m.state, FiberState::Unloading);
-                (old, FiberState::Unloading, Some(TransitionStep::Unload))
-            }
-        };
-
-        if new_state == FiberState::Disposed {
-            self.detach_from_registry();
-        }
-        self.after_state_change(old_state, new_state);
-        next_step
+        self.finish_transition(false, |m| m.epoch == old_epoch, TransitionStep::Unload)
     }
 
     async fn unload_step(self: &Arc<Self>) -> Option<TransitionStep> {
@@ -1109,18 +1035,30 @@ impl FiberInner {
             }
         }
 
-        let (old_state, new_state, next_step) = {
+        self.finish_transition(true, |m| m.epoch == INACTIVE, TransitionStep::Reload)
+    }
+
+    fn finish_transition(
+        self: &Arc<Self>,
+        clear_store: bool,
+        should_settle: impl FnOnce(&FiberMutable) -> bool,
+        next_step: TransitionStep,
+    ) -> Option<TransitionStep> {
+        let (old_state, new_state, next) = {
             let mut m = self.mutable.lock().unwrap();
-            m.store = None;
-            if m.epoch == INACTIVE {
+            if clear_store {
+                m.store = None;
+            }
+            if should_settle(&m) {
                 let target = m.compute_state();
                 let old = std::mem::replace(&mut m.state, target);
                 m.inertia_active = false;
                 let _ = self.inertia_tx.send(false);
                 (old, target, None)
             } else {
-                let old = std::mem::replace(&mut m.state, FiberState::Loading);
-                (old, FiberState::Loading, Some(TransitionStep::Reload))
+                let target = next_step.state();
+                let old = std::mem::replace(&mut m.state, target);
+                (old, target, Some(next_step))
             }
         };
 
@@ -1128,7 +1066,7 @@ impl FiberInner {
             self.detach_from_registry();
         }
         self.after_state_change(old_state, new_state);
-        next_step
+        next
     }
 
     fn detach_from_registry(&self) {

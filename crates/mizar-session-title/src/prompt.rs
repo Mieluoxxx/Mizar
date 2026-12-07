@@ -5,6 +5,25 @@ use mizar_session::{Session, SessionEntry, SessionEvent, derive_session_title};
 
 const MAX_SINGLE_MSG_CHARS: usize = 400;
 const MAX_TOTAL_USER_CHARS: usize = 2400;
+const SYSTEM_PROMPT: &str = "\
+You name coding-agent terminal sessions from the user's messages.
+Classify the overall session goal into ONE 3-letter TYPE from:
+- FEA: new feature or capability
+- DES: design, architecture, UI/UX layout
+- FIX: bug fix, debugging, error investigation
+- OPT: refactor, optimization, performance, cleanup
+- REL: release, CI/CD, packaging, dependency maintenance
+- EXP: exploration, Q&A, code reading, prototyping
+- DOC: documentation, comments, changelog
+- RES: research, comparison, deep analysis
+
+Rules:
+1. Match the user's primary language (Chinese for Chinese requests, English for English requests).
+2. Topic must be concrete and concise (roughly 4 to 16 Chinese chars or 2 to 6 English words).
+3. Do NOT repeat CLI invocation noise, raw file paths, or UUIDs.
+4. Output ONLY a single line in exact format: TYPE｜Topic
+   Example (Chinese): FEA｜自动会话标题生成
+   Example (English): OPT｜JSONL Session Persistence";
 
 fn clean_user_message_for_title(raw: &str) -> Option<String> {
     let mut result = String::new();
@@ -27,15 +46,16 @@ fn clean_user_message_for_title(raw: &str) -> Option<String> {
     (!result.is_empty()).then_some(result)
 }
 
+fn clean_user_entry(entry: &SessionEntry) -> Option<String> {
+    match &entry.event {
+        SessionEvent::User { text, .. } => clean_user_message_for_title(text),
+        _ => None,
+    }
+}
+
 /// 仅从会话日志中提取干净的 `User` 输入列表，排除助手回复、工具调用/结果及系统提示。
 pub fn extract_user_messages(entries: &[SessionEntry]) -> Vec<String> {
-    entries
-        .iter()
-        .filter_map(|entry| match &entry.event {
-            SessionEvent::User { text, .. } => clean_user_message_for_title(text),
-            _ => None,
-        })
-        .collect()
+    entries.iter().filter_map(clean_user_entry).collect()
 }
 
 /// 构造标题生成模型请求的 `[System, User]` 消息列表。
@@ -54,10 +74,7 @@ pub fn build_title_messages(user_messages: &[String]) -> Vec<Message> {
 pub(crate) fn session_title_messages(session: &Session) -> Option<Vec<Message>> {
     let (end, total) = session.title_input_counts();
     session.with_all_entries(|log| {
-        let mut users = log[..end].iter().filter_map(|entry| match &entry.event {
-            SessionEvent::User { text, .. } => clean_user_message_for_title(text),
-            _ => None,
-        });
+        let mut users = log[..end].iter().filter_map(clean_user_entry);
         let first = users.next()?;
         let tail = (2..=total).rev().zip(users.rev());
         Some(title_prompt(Some(&first), tail))
@@ -93,33 +110,13 @@ fn title_prompt(first: Option<&str>, tail: impl Iterator<Item = (usize, String)>
             .map(|(idx, msg)| format!("{idx}. {msg}")),
     );
     let conversation = selected.join("\n");
-    let system_prompt = "\
-You name coding-agent terminal sessions from the user's messages.
-Classify the overall session goal into ONE 3-letter TYPE from:
-- FEA: new feature or capability
-- DES: design, architecture, UI/UX layout
-- FIX: bug fix, debugging, error investigation
-- OPT: refactor, optimization, performance, cleanup
-- REL: release, CI/CD, packaging, dependency maintenance
-- EXP: exploration, Q&A, code reading, prototyping
-- DOC: documentation, comments, changelog
-- RES: research, comparison, deep analysis
-
-Rules:
-1. Match the user's primary language (Chinese for Chinese requests, English for English requests).
-2. Topic must be concrete and concise (roughly 4 to 16 Chinese chars or 2 to 6 English words).
-3. Do NOT repeat CLI invocation noise, raw file paths, or UUIDs.
-4. Output ONLY a single line in exact format: TYPE｜Topic
-   Example (Chinese): FEA｜自动会话标题生成
-   Example (English): OPT｜JSONL Session Persistence";
-
     let user_prompt = format!(
         "User messages in chronological order:\n<user-messages>\n{conversation}\n</user-messages>\n\nOutput ONLY `TYPE｜Topic`."
     );
 
     vec![
         Message::System {
-            content: system_prompt.to_string(),
+            content: SYSTEM_PROMPT.to_string(),
         },
         Message::user(user_prompt),
     ]

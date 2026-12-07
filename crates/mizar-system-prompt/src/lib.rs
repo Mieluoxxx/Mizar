@@ -126,14 +126,13 @@ impl Service for SystemPrompt {
     }
 
     fn create(_ctx: &Context, config: Self::Config) -> Result<Arc<Self>, CordisError> {
+        let non_empty = |text: &String| !text.trim().is_empty();
         let identity = config
             .identity
             .or_else(|| Some(DEFAULT_IDENTITY.to_owned()))
-            .filter(|text| !text.trim().is_empty());
-        let personality = config.personality.filter(|text| !text.trim().is_empty());
-        let runtime_protocol = config
-            .runtime_protocol
-            .filter(|text| !text.trim().is_empty());
+            .filter(non_empty);
+        let personality = config.personality.filter(non_empty);
+        let runtime_protocol = config.runtime_protocol.filter(non_empty);
         Ok(Arc::new(Self {
             identity,
             personality,
@@ -143,38 +142,33 @@ impl Service for SystemPrompt {
     }
 
     fn init(self: Arc<Self>, ctx: &Context) -> BoxFuture<'static, Result<(), CordisError>> {
-        let identity = self.identity.clone();
-        let personality = self.personality.clone();
-        let runtime_protocol = self.runtime_protocol.clone();
-        let sp = Arc::clone(&self);
         let ctx = ctx.clone();
         Box::pin(async move {
-            if let Some(identity) = identity {
-                let sp_identity = Arc::clone(&sp);
-                ctx.effect("systemPrompt.identity", move || {
-                    Ok::<_, CordisError>(Some(sp_identity.section(PromptSection::new(
-                        "identity",
-                        0,
-                        move || Some(identity.clone()),
-                    ))))
-                })?;
-            }
-            if let Some(personality) = personality {
-                let sp_personality = Arc::clone(&sp);
-                ctx.effect("systemPrompt.personality", move || {
-                    Ok::<_, CordisError>(Some(sp_personality.section(PromptSection::new(
-                        "personality",
-                        20,
-                        move || Some(personality.clone()),
-                    ))))
-                })?;
-            }
-            if let Some(protocol) = runtime_protocol {
-                ctx.effect("systemPrompt.runtimeProtocol", move || {
+            let builtins = [
+                ("systemPrompt.identity", "identity", 0, &self.identity),
+                (
+                    "systemPrompt.personality",
+                    "personality",
+                    20,
+                    &self.personality,
+                ),
+                (
+                    "systemPrompt.runtimeProtocol",
+                    "runtime_protocol",
+                    40,
+                    &self.runtime_protocol,
+                ),
+            ];
+            for (effect_name, section_id, order, content) in builtins {
+                let Some(text) = content.clone() else {
+                    continue;
+                };
+                let sp = Arc::clone(&self);
+                ctx.effect(effect_name, move || {
                     Ok::<_, CordisError>(Some(sp.section(PromptSection::new(
-                        "runtime_protocol",
-                        40,
-                        move || Some(protocol.clone()),
+                        section_id,
+                        order,
+                        move || Some(text.clone()),
                     ))))
                 })?;
             }

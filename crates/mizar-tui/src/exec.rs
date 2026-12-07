@@ -23,7 +23,7 @@ use mizar_llm::{ErrorDiagnostic, LlmError, LlmErrorCode, ReasoningEffort, ToDiag
 use mizar_llm_router::LlmRouter;
 use mizar_mcp::McpManager;
 use mizar_session::{
-    Session, SessionContextExt, SessionEvent, SessionListQuery, SessionPersistenceContextExt,
+    Session, SessionContextExt, SessionEvent, SessionPersistenceContextExt, SessionStore,
     SessionTraceEvent,
 };
 use mizar_tools_coding::CodingToolsPreset;
@@ -157,17 +157,20 @@ fn format_sanitized_llm_error(err: &LlmError, sanitized_msg: String) -> String {
             meta.push("detail=input token count exceeds the maximum number of tokens".to_string());
         }
         LlmErrorCode::Auth | LlmErrorCode::InvalidCredential => {
-            let already_matches_harbor = lower.contains("invalid_api_key")
-                || lower.contains("invalid api key")
-                || lower.contains("api key is invalid")
-                || lower.contains("incorrect api key provided")
-                || lower.contains("unexpected status 401 unauthorized");
-            if !already_matches_harbor {
-                if err.status == Some(401) || err.code == LlmErrorCode::Auth {
-                    meta.push("detail=unexpected status 401 Unauthorized".to_string());
+            const HARBOR_AUTH_PATTERNS: &[&str] = &[
+                "invalid_api_key",
+                "invalid api key",
+                "api key is invalid",
+                "incorrect api key provided",
+                "unexpected status 401 unauthorized",
+            ];
+            if !HARBOR_AUTH_PATTERNS.iter().any(|p| lower.contains(p)) {
+                let detail = if err.status == Some(401) || err.code == LlmErrorCode::Auth {
+                    "detail=unexpected status 401 Unauthorized"
                 } else {
-                    meta.push("detail=Invalid API key".to_string());
-                }
+                    "detail=Invalid API key"
+                };
+                meta.push(detail.to_string());
             }
         }
         LlmErrorCode::MissingCredential => {
@@ -194,6 +197,233 @@ fn configure_exec_logger(app: &Context, secrets: Arc<[String]>) {
             eprintln!("{}", sanitize_diagnostic_text(&line, &secrets));
         }
     });
+}
+
+fn validate_exec_flags(cfg: &ExecConfig) -> Result<(), &'static str> {
+    if cfg.approve {
+        return Err(
+            "--approve is incompatible with non-interactive exec mode (code=invalid_request)",
+        );
+    }
+    if let Some(ref target) = cfg.resume_session {
+        if matches!(target, ResumeTarget::Picker) {
+            return Err(
+                "--resume requires a session id in non-interactive exec mode (code=invalid_request)",
+            );
+        }
+        if cfg.no_persist || cfg.isolated {
+            return Err(
+                "--continue/--resume is incompatible with --no-persist/--isolated (code=invalid_request)",
+            );
+        }
+    }
+    Ok(())
+}
+
+fn resolve_exec_session(
+    sessions: &SessionStore,
+    target: Option<&ResumeTarget>,
+    workspace: &Path,
+) -> Result<(Arc<Session>, bool), String> {
+    match target {
+        Some(ResumeTarget::Picker) => Err(
+            "--resume requires a session id in non-interactive exec mode (code=invalid_request)"
+                .to_string(),
+        ),
+        Some(ResumeTarget::Id(target_id)) => sessions
+            .get(target_id)
+            .map(|found| (found, true))
+            .ok_or_else(|| format!("session \"{target_id}\" not found (code=invalid_request)")),
+        Some(ResumeTarget::LatestInWorkspace) => Ok(
+            match crate::runner::latest_session_in_workspace(sessions, workspace) {
+                Some(found) => (found, true),
+                None => (sessions.create(None), false),
+            },
+        ),
+        None => Ok((sessions.create(None), false)),
+    }
+}
+
+async fn check_exec_flush_error(
+    app: &Context,
+    session: &Session,
+    run_res: &Result<TurnRunReport, AgentError>,
+) -> Option<(String, ErrorDiagnostic)> {
+    // The turn-end entry precedes run_with_report's flush. Later appends still need a barrier.
+    let covered = !matches!(run_res, Err(AgentError::SessionBusy { .. }))
+        && session.with_all_entries(|log| {
+            log.last().is_none_or(|entry| {
+                matches!(
+                    entry.event,
+                    SessionEvent::Trace {
+                        detail: SessionTraceEvent::TurnEnd { .. }
+                    }
+                )
+            })
+        });
+    let error = if covered {
+        None
+    } else {
+        session
+            .flush_async()
+            .await
+            .err()
+            .map(|e| (e.to_string(), e.to_diagnostic()))
+    };
+    error.or_else(|| {
+        app.session_persistence()
+            .and_then(|backend| backend.last_error())
+            .map(|msg| {
+                let diag = ErrorDiagnostic::new("exec.storage", &msg);
+                (msg, diag)
+            })
+    })
+}
+
+struct PreparedExec {
+    spine_cfg: AgentSpineConfig,
+    router: mizar_llm_router::RouterConfig,
+    active_provider: String,
+    active_model: Option<String>,
+    effective_effort: Option<ReasoningEffort>,
+}
+
+fn prepare_exec_config(
+    cfg: &ExecConfig,
+    log_secrets: &mut Vec<String>,
+) -> Result<PreparedExec, (String, Option<String>, Option<String>)> {
+    let early_err = |msg: String| (msg, cfg.provider.clone(), cfg.model.clone());
+
+    validate_exec_flags(cfg).map_err(|msg| early_err(msg.to_string()))?;
+
+    let loaded_cfg = if cfg.isolated {
+        load_mizar_config_isolated(&cfg.workspace)
+    } else {
+        load_mizar_config(&cfg.workspace)
+    };
+    log_secrets.extend(
+        loaded_cfg
+            .router
+            .providers
+            .values()
+            .filter_map(|r| r.api_key.clone()),
+    );
+
+    if loaded_cfg
+        .settings
+        .ui
+        .as_ref()
+        .and_then(|ui| ui.approval_mode.as_deref())
+        .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("ask"))
+    {
+        return Err(early_err(
+            "ui.approvalMode=\"ask\" is incompatible with non-interactive exec mode (code=invalid_request)"
+                .to_string(),
+        ));
+    }
+    if !loaded_cfg.errors.is_empty() {
+        return Err(early_err(loaded_cfg.errors.join(", ")));
+    }
+
+    let cli_override = CliLlmOverride {
+        provider: cfg.provider.clone(),
+        model: cfg.model.clone(),
+        protocol: cfg.protocol.clone(),
+        base_url: cfg.base_url.clone(),
+        reasoning_effort: cfg.reasoning_effort,
+        context_window: cfg.context_window,
+    };
+    let env_override = EnvLlmOverride::from_env(&cli_override).map_err(early_err)?;
+
+    let mut spine_cfg = AgentSpineConfig::coding(cfg.workspace.clone());
+    if !cfg.isolated && !cfg.no_persist {
+        spine_cfg.sessions_dir = resolve_default_sessions_dir();
+    }
+    loaded_cfg.apply_to_spine(&mut spine_cfg);
+    cli_override.apply_context_window(&env_override, &mut spine_cfg);
+    let resolved_llm = loaded_cfg
+        .resolve_llm_router_with_cli(env_override, cli_override)
+        .map_err(|err| early_err(err.to_string()))?;
+
+    match resolved_llm.validate_active_route() {
+        Ok(Some(secret)) => log_secrets.push(secret),
+        Ok(None) => {}
+        Err(err) => {
+            let diag = format_sanitized_llm_error(
+                &err,
+                sanitize_diagnostic_text(&err.message, log_secrets),
+            );
+            return Err((
+                diag,
+                Some(resolved_llm.active_provider.clone()),
+                resolved_llm.active_model.clone(),
+            ));
+        }
+    }
+
+    if !spine_cfg
+        .disabled_plugins
+        .iter()
+        .any(|id| id == "session-title")
+    {
+        spine_cfg.disabled_plugins.push("session-title".to_string());
+    }
+    if cfg.no_persist || (cfg.isolated && loaded_cfg.settings.sessions_dir.is_none()) {
+        spine_cfg.sessions_dir = None;
+    }
+    if cfg.no_instructions
+        && let AgentToolsMode::Coding {
+            ref mut instructions,
+            ..
+        } = spine_cfg.tools_mode
+    {
+        instructions.enabled = false;
+    }
+    if let Some(preset) = cfg.preset {
+        spine_cfg = spine_cfg.with_coding_preset(preset);
+    }
+    if cfg.include_tools.is_some() {
+        spine_cfg.include_tools = cfg.include_tools.clone();
+    }
+    for pat in &cfg.exclude_tools {
+        if !spine_cfg.exclude_tools.contains(pat) {
+            spine_cfg.exclude_tools.push(pat.clone());
+        }
+    }
+
+    let active_provider = resolved_llm.active_provider;
+    let active_model = resolved_llm.active_model;
+    spine_cfg.agent.provider = Some(active_provider.clone());
+    spine_cfg.agent.model = active_model.clone();
+    let effective_effort = cfg
+        .reasoning_effort
+        .or(loaded_cfg.settings.reasoning_effort);
+    if let Some(effort) = effective_effort {
+        spine_cfg.agent.reasoning_effort = Some(effort);
+    }
+    if let Some(limit) = cfg.max_steps {
+        spine_cfg.agent.max_steps = Some(limit.max(1));
+    }
+    if let Some(mt) = cfg.max_tokens {
+        spine_cfg.agent.max_tokens = Some(mt.max(1));
+    }
+
+    if cfg.resume_session.is_some() && spine_cfg.sessions_dir.is_none() {
+        return Err((
+            "--continue/--resume requires session persistence directory configuration (code=invalid_request)"
+                .to_string(),
+            Some(active_provider),
+            active_model,
+        ));
+    }
+
+    Ok(PreparedExec {
+        spine_cfg,
+        router: resolved_llm.router,
+        active_provider,
+        active_model,
+        effective_effort,
+    })
 }
 
 /// 运行无头一次性任务，返回进程应使用的退出码。
@@ -262,198 +492,29 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
         code
     };
 
-    if cfg.approve {
-        let msg = "--approve is incompatible with non-interactive exec mode (code=invalid_request)";
-        return finish(
-            &log_secrets,
-            TurnExitOutcome::failure("invalid_request", msg),
-            None,
-            None,
-            None,
-            cfg.provider.clone(),
-            cfg.model.clone(),
-        );
-    }
-    if let Some(ref target) = cfg.resume_session {
-        if matches!(target, ResumeTarget::Picker) {
-            let msg = "--resume requires a session id in non-interactive exec mode (code=invalid_request)";
+    let PreparedExec {
+        spine_cfg,
+        router,
+        active_provider,
+        active_model,
+        effective_effort,
+    } = match prepare_exec_config(&cfg, &mut log_secrets) {
+        Ok(prepared) => prepared,
+        Err((msg, provider, model)) => {
             return finish(
                 &log_secrets,
                 TurnExitOutcome::failure("invalid_request", msg),
                 None,
                 None,
                 None,
-                cfg.provider.clone(),
-                cfg.model.clone(),
+                provider,
+                model,
             );
         }
-        if cfg.no_persist || cfg.isolated {
-            let msg = "--continue/--resume is incompatible with --no-persist/--isolated (code=invalid_request)";
-            return finish(
-                &log_secrets,
-                TurnExitOutcome::failure("invalid_request", msg),
-                None,
-                None,
-                None,
-                cfg.provider.clone(),
-                cfg.model.clone(),
-            );
-        }
-    }
-
-    let loaded_cfg = if cfg.isolated {
-        load_mizar_config_isolated(&cfg.workspace)
-    } else {
-        load_mizar_config(&cfg.workspace)
     };
-    {
-        log_secrets.extend(
-            loaded_cfg
-                .router
-                .providers
-                .values()
-                .filter_map(|r| r.api_key.clone()),
-        );
-    }
-
-    if let Some(ui) = &loaded_cfg.settings.ui
-        && let Some(ref mode) = ui.approval_mode
-        && mode.trim().eq_ignore_ascii_case("ask")
-    {
-        let msg = "ui.approvalMode=\"ask\" is incompatible with non-interactive exec mode (code=invalid_request)";
-        return finish(
-            &log_secrets,
-            TurnExitOutcome::failure("invalid_request", msg),
-            None,
-            None,
-            None,
-            cfg.provider.clone(),
-            cfg.model.clone(),
-        );
-    }
-
-    let invalid_config = |err: String| {
-        finish(
-            &log_secrets,
-            TurnExitOutcome::failure("invalid_request", err),
-            None,
-            None,
-            None,
-            cfg.provider.clone(),
-            cfg.model.clone(),
-        )
-    };
-    if !loaded_cfg.errors.is_empty() {
-        return invalid_config(loaded_cfg.errors.join(", "));
-    }
-    let cli_override = CliLlmOverride {
-        provider: cfg.provider.clone(),
-        model: cfg.model.clone(),
-        protocol: cfg.protocol.clone(),
-        base_url: cfg.base_url.clone(),
-        reasoning_effort: cfg.reasoning_effort,
-        context_window: cfg.context_window,
-    };
-    let env_override = match EnvLlmOverride::from_env(&cli_override) {
-        Ok(env) => env,
-        Err(err) => return invalid_config(err),
-    };
-    let mut spine_cfg = AgentSpineConfig::coding(cfg.workspace.clone());
-    if !cfg.isolated && !cfg.no_persist {
-        spine_cfg.sessions_dir = resolve_default_sessions_dir();
-    }
-    loaded_cfg.apply_to_spine(&mut spine_cfg);
-    cli_override.apply_context_window(&env_override, &mut spine_cfg);
-    let resolved_llm = match loaded_cfg.resolve_llm_router_with_cli(env_override, cli_override) {
-        Ok(resolved) => resolved,
-        Err(err) => return invalid_config(err.to_string()),
-    };
-
-    match resolved_llm.validate_active_route() {
-        Ok(maybe_secret) => {
-            if let Some(secret) = maybe_secret {
-                log_secrets.push(secret);
-            }
-        }
-        Err(err) => {
-            let diag = format_sanitized_llm_error(
-                &err,
-                sanitize_diagnostic_text(&err.message, &log_secrets),
-            );
-            return finish(
-                &log_secrets,
-                TurnExitOutcome::failure("invalid_request", diag),
-                None,
-                None,
-                None,
-                Some(resolved_llm.active_provider.clone()),
-                resolved_llm.active_model.clone(),
-            );
-        }
-    }
-
-    if !spine_cfg
-        .disabled_plugins
-        .iter()
-        .any(|id| id == "session-title")
-    {
-        spine_cfg.disabled_plugins.push("session-title".to_string());
-    }
-    if cfg.no_persist || (cfg.isolated && loaded_cfg.settings.sessions_dir.is_none()) {
-        spine_cfg.sessions_dir = None;
-    }
-    if cfg.no_instructions
-        && let AgentToolsMode::Coding {
-            ref mut instructions,
-            ..
-        } = spine_cfg.tools_mode
-    {
-        instructions.enabled = false;
-    }
-    if let Some(preset) = cfg.preset {
-        spine_cfg = spine_cfg.with_coding_preset(preset);
-    }
-    if cfg.include_tools.is_some() {
-        spine_cfg.include_tools = cfg.include_tools.clone();
-    }
-    for pat in &cfg.exclude_tools {
-        if !spine_cfg.exclude_tools.contains(pat) {
-            spine_cfg.exclude_tools.push(pat.clone());
-        }
-    }
-
-    spine_cfg.agent.provider = Some(resolved_llm.active_provider.clone());
-    spine_cfg.agent.model = resolved_llm.active_model.clone();
-    let effective_effort = cfg
-        .reasoning_effort
-        .or(loaded_cfg.settings.reasoning_effort);
-    if let Some(effort) = effective_effort {
-        spine_cfg.agent.reasoning_effort = Some(effort);
-    }
-    if let Some(limit) = cfg.max_steps {
-        spine_cfg.agent.max_steps = Some(limit.max(1));
-    }
-    if let Some(mt) = cfg.max_tokens {
-        spine_cfg.agent.max_tokens = Some(mt.max(1));
-    }
     let configured_max_steps = spine_cfg.agent.max_steps;
     let configured_max_tokens = spine_cfg.agent.max_tokens;
     let has_sessions_dir = spine_cfg.sessions_dir.is_some();
-    let active_provider = resolved_llm.active_provider.clone();
-    let active_model = resolved_llm.active_model.clone();
-
-    if cfg.resume_session.is_some() && !has_sessions_dir {
-        let msg = "--continue/--resume requires session persistence directory configuration (code=invalid_request)";
-        return finish(
-            &log_secrets,
-            TurnExitOutcome::failure("invalid_request", msg),
-            None,
-            None,
-            None,
-            Some(active_provider.clone()),
-            active_model.clone(),
-        );
-    }
 
     let log_secrets: Arc<[String]> = log_secrets.into();
     let app = Context::new();
@@ -477,7 +538,7 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
             );
         })
         .expect("active exec context");
-    app.plugin(LlmRouter::plugin(), resolved_llm.router);
+    app.plugin(LlmRouter::plugin(), router);
     if ext_flags.file_mentions {
         let mention_secrets = Arc::clone(&log_secrets);
         let mention_ws = cfg.workspace.clone();
@@ -524,164 +585,92 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
         } => res,
     };
 
-    let complete =
-        |outcome, session: Option<(&Session, bool, u64)>, report: Option<&TurnRunReport>| {
-            finish(
-                &log_secrets,
-                outcome,
-                Some(&app),
-                session,
-                report,
-                Some(active_provider.clone()),
-                active_model.clone(),
-            )
-        };
     let interruption = || interrupted_exit(&timed_out, cfg.timeout_secs, &signal_code);
-    let exit_code = if let Err(err_msg) = init_res {
-        complete(
-            interruption().unwrap_or_else(|| TurnExitOutcome::failure("error", err_msg)),
-            None,
-            None,
-        )
-    } else if has_sessions_dir && app.session_persistence().is_none() {
-        complete(
-            interruption().unwrap_or_else(|| {
+    let (outcome, session_info, report) = async {
+        if let Err(err_msg) = init_res {
+            let outcome =
+                interruption().unwrap_or_else(|| TurnExitOutcome::failure("error", err_msg));
+            return (outcome, None, None);
+        }
+        if has_sessions_dir && app.session_persistence().is_none() {
+            let outcome = interruption().unwrap_or_else(|| {
                 TurnExitOutcome::failure(
                     "storage",
                     "session persistence backend is unavailable (code=storage)",
                 )
-            }),
-            None,
-            None,
-        )
-    } else {
-        match (app.sessions(), app.service::<AgentLoop>("agentLoop")) {
-            (Ok(sessions), Ok(agent_loop)) => {
-                let resolved_session = match &cfg.resume_session {
-                    Some(ResumeTarget::Picker) => Err(
-                        "--resume requires a session id in non-interactive exec mode (code=invalid_request)"
-                            .to_string(),
-                    ),
-                    Some(ResumeTarget::Id(target_id)) => match sessions.get(target_id) {
-                        Some(found) => Ok((found, true)),
-                        None => Err(format!(
-                            "session \"{target_id}\" not found (code=invalid_request)"
-                        )),
-                    },
-                    Some(ResumeTarget::LatestInWorkspace) => {
-                        let ws_str = cfg.workspace.display().to_string();
-                        let latest_id = sessions
-                            .list_headers(&SessionListQuery {
-                                cwd: Some(ws_str),
-                                limit: Some(1),
-                            })
-                            .ok()
-                            .and_then(|mut list| list.drain(..).next())
-                            .map(|h| h.id);
-                        if let Some(id) = latest_id
-                            && let Some(found) = sessions.get(&id)
-                        {
-                            Ok((found, true))
-                        } else {
-                            Ok((sessions.create(None), false))
-                        }
-                    }
-                    None => Ok((sessions.create(None), false)),
-                };
-
-                match resolved_session {
-                    Err(msg) => {
-                        complete(TurnExitOutcome::failure("invalid_request", msg), None, None)
-                    }
-                    Ok((session, resumed)) => {
-                        let turn_started = std::time::Instant::now();
-                        if cfg.output_format == ExecOutputFormat::Json {
-                            ndjson::subscribe(&app, &session.id, &stream, &log_secrets);
-                            stream.lock().unwrap().emit(
-                                serde_json::json!({
-                                    "type": "session", "session_id": session.id, "resumed": resumed,
-                                    "provider": active_provider, "model": active_model,
-                                }),
-                                now_ms(),
-                            );
-                        }
-                        let opts = RunOptions {
-                            provider: Some(active_provider.clone()),
-                            model: active_model.clone(),
-                            max_steps: configured_max_steps,
-                            max_tokens: configured_max_tokens,
-                            reasoning_effort: effective_effort,
-                            ..Default::default()
-                        };
-                        let run_res = agent_loop
-                            .run_with_report(Arc::clone(&session), cfg.prompt, cancel.clone(), opts)
-                            .await;
-                        let duration_ms = turn_started.elapsed().as_millis() as u64;
-
-                        // The turn-end entry precedes run_with_report's flush. Later appends still need a barrier.
-                        let flush_error: Option<(String, ErrorDiagnostic)> = if has_sessions_dir
-                            && !matches!(run_res, Err(AgentError::Persistence { .. }))
-                        {
-                            let covered = !matches!(run_res, Err(AgentError::SessionBusy { .. }))
-                                && session.with_all_entries(|log| {
-                                    log.last().is_none_or(|entry| {
-                                        matches!(
-                                            entry.event,
-                                            SessionEvent::Trace {
-                                                detail: SessionTraceEvent::TurnEnd { .. }
-                                            }
-                                        )
-                                    })
-                                });
-                            let error = if covered {
-                                None
-                            } else {
-                                session
-                                    .flush_async()
-                                    .await
-                                    .err()
-                                    .map(|e| (e.to_string(), e.to_diagnostic()))
-                            };
-                            error.or_else(|| {
-                                app.session_persistence()
-                                    .and_then(|backend| backend.last_error())
-                                    .map(|msg| {
-                                        let diag = ErrorDiagnostic::new("exec.storage", &msg);
-                                        (msg, diag)
-                                    })
-                            })
-                        } else {
-                            None
-                        };
-                        let mut outcome = interruption().unwrap_or_else(|| {
-                            classify_turn_result(&run_res, configured_max_steps, &log_secrets)
-                        });
-                        if let Some((err, diag)) = flush_error {
-                            let msg = format!("failed to persist session: {err} (code=storage)");
-                            if outcome.exit_code == 0 {
-                                outcome =
-                                    TurnExitOutcome::failure_with_diagnostic("storage", msg, diag);
-                            } else {
-                                let clean = sanitize_diagnostic_text(&msg, &log_secrets);
-                                eprintln!("[W storage] {clean}");
-                            }
-                        }
-                        complete(
-                            outcome,
-                            Some((&session, resumed, duration_ms)),
-                            run_res.as_ref().ok(),
-                        )
-                    }
-                }
-            }
-            (Err(err), _) | (_, Err(err)) => complete(
-                TurnExitOutcome::failure("error", err.to_string()),
-                None,
-                None,
-            ),
+            });
+            return (outcome, None, None);
         }
-    };
+        let (sessions, agent_loop) = match (app.sessions(), app.service::<AgentLoop>("agentLoop")) {
+            (Ok(sessions), Ok(agent_loop)) => (sessions, agent_loop),
+            (Err(err), _) | (_, Err(err)) => {
+                return (
+                    TurnExitOutcome::failure("error", err.to_string()),
+                    None,
+                    None,
+                );
+            }
+        };
+        let (session, resumed) =
+            match resolve_exec_session(&sessions, cfg.resume_session.as_ref(), &cfg.workspace) {
+                Ok(pair) => pair,
+                Err(msg) => return (TurnExitOutcome::failure("invalid_request", msg), None, None),
+            };
 
+        let turn_started = std::time::Instant::now();
+        if cfg.output_format == ExecOutputFormat::Json {
+            ndjson::subscribe(&app, &session.id, &stream, &log_secrets);
+            stream.lock().unwrap().emit(
+                serde_json::json!({
+                    "type": "session", "session_id": session.id, "resumed": resumed,
+                    "provider": active_provider, "model": active_model,
+                }),
+                now_ms(),
+            );
+        }
+        let opts = RunOptions {
+            provider: Some(active_provider.clone()),
+            model: active_model.clone(),
+            max_steps: configured_max_steps,
+            max_tokens: configured_max_tokens,
+            reasoning_effort: effective_effort,
+            ..Default::default()
+        };
+        let run_res = agent_loop
+            .run_with_report(Arc::clone(&session), cfg.prompt, cancel.clone(), opts)
+            .await;
+        let duration_ms = turn_started.elapsed().as_millis() as u64;
+
+        let flush_error =
+            if has_sessions_dir && !matches!(run_res, Err(AgentError::Persistence { .. })) {
+                check_exec_flush_error(&app, &session, &run_res).await
+            } else {
+                None
+            };
+        let mut outcome = interruption()
+            .unwrap_or_else(|| classify_turn_result(&run_res, configured_max_steps, &log_secrets));
+        if let Some((err, diag)) = flush_error {
+            let msg = format!("failed to persist session: {err} (code=storage)");
+            if outcome.exit_code == 0 {
+                outcome = TurnExitOutcome::failure_with_diagnostic("storage", msg, diag);
+            } else {
+                let clean = sanitize_diagnostic_text(&msg, &log_secrets);
+                eprintln!("[W storage] {clean}");
+            }
+        }
+        (outcome, Some((session, resumed, duration_ms)), run_res.ok())
+    }
+    .await;
+
+    let exit_code = finish(
+        &log_secrets,
+        outcome,
+        Some(&app),
+        session_info.as_ref().map(|(s, r, d)| (s.as_ref(), *r, *d)),
+        report.as_ref(),
+        Some(active_provider),
+        active_model,
+    );
     cleanup_exec(&app, signal_handle, timeout_handle).await;
     exit_code
 }
@@ -734,15 +723,33 @@ fn export_exec_trace_best_effort(
 }
 
 impl TurnExitOutcome {
+    fn ok(reason: &'static str) -> Self {
+        Self {
+            exit_code: 0,
+            termination_reason: reason,
+            error: None,
+            error_detail: None,
+        }
+    }
+
+    fn with_code(
+        exit_code: i32,
+        reason: &'static str,
+        message: impl Into<String>,
+        detail: ErrorDiagnostic,
+    ) -> Self {
+        Self {
+            exit_code,
+            termination_reason: reason,
+            error: Some(message.into()),
+            error_detail: Some(detail),
+        }
+    }
+
     fn failure(reason: &'static str, message: impl Into<String>) -> Self {
         let msg = message.into();
         let detail = ErrorDiagnostic::new(format!("exec.{reason}"), msg.clone());
-        Self {
-            exit_code: 1,
-            termination_reason: reason,
-            error: Some(msg),
-            error_detail: Some(detail),
-        }
+        Self::with_code(1, reason, msg, detail)
     }
 
     fn failure_with_diagnostic(
@@ -750,12 +757,7 @@ impl TurnExitOutcome {
         message: impl Into<String>,
         detail: ErrorDiagnostic,
     ) -> Self {
-        Self {
-            exit_code: 1,
-            termination_reason: reason,
-            error: Some(message.into()),
-            error_detail: Some(detail),
-        }
+        Self::with_code(1, reason, message, detail)
     }
 
     fn write_output(
@@ -820,26 +822,16 @@ fn interrupted_exit(
     if timed_out.load(Ordering::SeqCst) {
         let secs = timeout_secs.unwrap_or(0);
         let msg = format!("execution timed out after {secs}s (code=timeout)");
-        return Some(TurnExitOutcome {
-            exit_code: 124,
-            termination_reason: "timeout",
-            error: Some(msg.clone()),
-            error_detail: Some(
-                ErrorDiagnostic::new("exec.timeout", msg)
-                    .with_retryable(true)
-                    .with_ctx("timeoutSecs", secs.to_string()),
-            ),
-        });
+        let detail = ErrorDiagnostic::new("exec.timeout", msg.clone())
+            .with_retryable(true)
+            .with_ctx("timeoutSecs", secs.to_string());
+        return Some(TurnExitOutcome::with_code(124, "timeout", msg, detail));
     }
     let sig = signal_code.load(Ordering::SeqCst);
     (sig != 0).then(|| {
         let msg = "execution interrupted by signal (code=cancelled)".to_owned();
-        TurnExitOutcome {
-            exit_code: sig,
-            termination_reason: "cancelled",
-            error: Some(msg.clone()),
-            error_detail: Some(ErrorDiagnostic::new("exec.cancelled", msg)),
-        }
+        let detail = ErrorDiagnostic::new("exec.cancelled", msg.clone());
+        TurnExitOutcome::with_code(sig, "cancelled", msg, detail)
     })
 }
 
@@ -850,18 +842,8 @@ fn classify_turn_result(
 ) -> TurnExitOutcome {
     match run_res {
         Ok(report) => match &report.reason {
-            TurnEndReason::Completed => TurnExitOutcome {
-                exit_code: 0,
-                termination_reason: "completed",
-                error: None,
-                error_detail: None,
-            },
-            TurnEndReason::Yielded => TurnExitOutcome {
-                exit_code: 0,
-                termination_reason: "yielded",
-                error: None,
-                error_detail: None,
-            },
+            TurnEndReason::Completed => TurnExitOutcome::ok("completed"),
+            TurnEndReason::Yielded => TurnExitOutcome::ok("yielded"),
             TurnEndReason::MaxSteps => TurnExitOutcome::failure(
                 "max_steps",
                 format!(

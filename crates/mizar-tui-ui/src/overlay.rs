@@ -13,6 +13,7 @@ pub use mizar_client_core::{
 use mizar_llm_types::{ProviderInfo, ReasoningEffort};
 use ratatui::layout::Rect;
 
+use crate::selection::rect_contains;
 use crate::theme::ThemePreset;
 
 mod render;
@@ -26,137 +27,59 @@ pub struct SlashEntry {
     pub takes_arg: bool,
 }
 
+const BUILTIN_SLASH_COMMANDS: &[(&str, &str, bool)] = &[
+    ("help", "打开快捷键与命令帮助面板", false),
+    ("resume", "恢复历史会话（打开会话选择器或指定 ID）", true),
+    ("rename", "重命名当前会话标题（留空由模型重新生成）", true),
+    (
+        "settings",
+        "打开交互式配置面板（实时生效并自动保存）",
+        false,
+    ),
+    ("model", "交互切换模型 / Provider (Ctrl+L)", true),
+    ("effort", "调整思考强度 (Tab 切换 / off..max)", true),
+    ("compact", "手动压缩当前会话上下文（可附聚焦说明）", true),
+    (
+        "session",
+        "查看当前会话 ID、存储、事件构成与压缩边界",
+        false,
+    ),
+    ("theme", "切换 Oklab / 自适应主题", true),
+    ("trace", "打开全屏三泳道轨迹分析 (Ctrl+T)", false),
+    ("panel", "展开/折叠右侧分栏面板 (Ctrl+B)", false),
+    ("approval", "切换危险工具交互审批模式 (auto / ask)", true),
+    ("thinking", "显示/隐藏推理过程 (Ctrl+O)", false),
+    ("tools", "查看已声明工具", false),
+    ("mcp", "查看 MCP 服务连接状态", false),
+    ("skills", "打开交互式技能选择器 / 列表", false),
+    (
+        "instructions",
+        "查看已加载的 AGENTS.md / CLAUDE.md 指令",
+        false,
+    ),
+    ("tree", "查看会话时间线与分叉回溯树", false),
+    ("view", "切换双模视图 (fullscreen / inline)", true),
+    ("mouse", "切换鼠标追踪 / 放行原生划词 (F2)", false),
+    ("stats", "查看会话统计摘要", false),
+    ("export", "导出会话轨迹 JSONL", true),
+    ("clear", "开启全新会话 (/new)", false),
+    ("exit", "退出终端界面", false),
+];
+
 pub fn builtin_slash_entries(skill_names: &[String]) -> Vec<SlashEntry> {
-    let mut list = vec![
-        SlashEntry {
-            command: "help".into(),
-            description: "打开快捷键与命令帮助面板".into(),
-            takes_arg: false,
-        },
-        SlashEntry {
-            command: "resume".into(),
-            description: "恢复历史会话（打开会话选择器或指定 ID）".into(),
-            takes_arg: true,
-        },
-        SlashEntry {
-            command: "rename".into(),
-            description: "重命名当前会话标题（留空由模型重新生成）".into(),
-            takes_arg: true,
-        },
-        SlashEntry {
-            command: "settings".into(),
-            description: "打开交互式配置面板（实时生效并自动保存）".into(),
-            takes_arg: false,
-        },
-        SlashEntry {
-            command: "model".into(),
-            description: "交互切换模型 / Provider (Ctrl+L)".into(),
-            takes_arg: true,
-        },
-        SlashEntry {
-            command: "effort".into(),
-            description: "调整思考强度 (Tab 切换 / off..max)".into(),
-            takes_arg: true,
-        },
-        SlashEntry {
-            command: "compact".into(),
-            description: "手动压缩当前会话上下文（可附聚焦说明）".into(),
-            takes_arg: true,
-        },
-        SlashEntry {
-            command: "session".into(),
-            description: "查看当前会话 ID、存储、事件构成与压缩边界".into(),
-            takes_arg: false,
-        },
-        SlashEntry {
-            command: "theme".into(),
-            description: "切换 Oklab / 自适应主题".into(),
-            takes_arg: true,
-        },
-        SlashEntry {
-            command: "trace".into(),
-            description: "打开全屏三泳道轨迹分析 (Ctrl+T)".into(),
-            takes_arg: false,
-        },
-        SlashEntry {
-            command: "panel".into(),
-            description: "展开/折叠右侧分栏面板 (Ctrl+B)".into(),
-            takes_arg: false,
-        },
-        SlashEntry {
-            command: "approval".into(),
-            description: "切换危险工具交互审批模式 (auto / ask)".into(),
-            takes_arg: true,
-        },
-        SlashEntry {
-            command: "thinking".into(),
-            description: "显示/隐藏推理过程 (Ctrl+O)".into(),
-            takes_arg: false,
-        },
-        SlashEntry {
-            command: "tools".into(),
-            description: "查看已声明工具".into(),
-            takes_arg: false,
-        },
-        SlashEntry {
-            command: "mcp".into(),
-            description: "查看 MCP 服务连接状态".into(),
-            takes_arg: false,
-        },
-        SlashEntry {
-            command: "skills".into(),
-            description: "打开交互式技能选择器 / 列表".into(),
-            takes_arg: false,
-        },
-        SlashEntry {
-            command: "instructions".into(),
-            description: "查看已加载的 AGENTS.md / CLAUDE.md 指令".into(),
-            takes_arg: false,
-        },
-        SlashEntry {
-            command: "tree".into(),
-            description: "查看会话时间线与分叉回溯树".into(),
-            takes_arg: false,
-        },
-        SlashEntry {
-            command: "view".into(),
-            description: "切换双模视图 (fullscreen / inline)".into(),
-            takes_arg: true,
-        },
-        SlashEntry {
-            command: "mouse".into(),
-            description: "切换鼠标追踪 / 放行原生划词 (F2)".into(),
-            takes_arg: false,
-        },
-        SlashEntry {
-            command: "stats".into(),
-            description: "查看会话统计摘要".into(),
-            takes_arg: false,
-        },
-        SlashEntry {
-            command: "export".into(),
-            description: "导出会话轨迹 JSONL".into(),
-            takes_arg: true,
-        },
-        SlashEntry {
-            command: "clear".into(),
-            description: "开启全新会话 (/new)".into(),
-            takes_arg: false,
-        },
-        SlashEntry {
-            command: "exit".into(),
-            description: "退出终端界面".into(),
-            takes_arg: false,
-        },
-    ];
-    for sk in skill_names {
-        list.push(SlashEntry {
+    BUILTIN_SLASH_COMMANDS
+        .iter()
+        .map(|&(cmd, desc, takes_arg)| SlashEntry {
+            command: cmd.into(),
+            description: desc.into(),
+            takes_arg,
+        })
+        .chain(skill_names.iter().map(|sk| SlashEntry {
             command: sk.clone(),
             description: "用户技能".into(),
             takes_arg: true,
-        });
-    }
-    list
+        }))
+        .collect()
 }
 
 pub enum OverlayKind {
@@ -327,18 +250,11 @@ impl OverlayState {
     pub fn is_modal(&self) -> bool {
         matches!(
             self.active,
-            Some(
-                OverlayKind::ModelPicker { .. }
-                    | OverlayKind::EffortPicker { .. }
-                    | OverlayKind::ThemePicker { .. }
-                    | OverlayKind::HistorySearch { .. }
-                    | OverlayKind::SkillPicker { .. }
-                    | OverlayKind::SessionPicker { .. }
-                    | OverlayKind::SessionTree { .. }
-                    | OverlayKind::HelpModal { .. }
-                    | OverlayKind::SettingsModal { .. }
-                    | OverlayKind::Approval(_)
-            )
+            Some(ref kind)
+                if !matches!(
+                    kind,
+                    OverlayKind::SlashComplete { .. } | OverlayKind::FileMention { .. }
+                )
         )
     }
 
@@ -595,9 +511,7 @@ impl OverlayState {
                         Some(OverlayAction::None)
                     }
                     KeyCode::Down => {
-                        if !entries.is_empty() {
-                            *selected = (*selected + 1).min(entries.len() - 1);
-                        }
+                        move_sel_down(selected, entries.len());
                         Some(OverlayAction::None)
                     }
                     KeyCode::Tab => entries
@@ -635,9 +549,7 @@ impl OverlayState {
                     Some(OverlayAction::None)
                 }
                 KeyCode::Down => {
-                    if !matches.is_empty() {
-                        *selected = (*selected + 1).min(matches.len() - 1);
-                    }
+                    move_sel_down(selected, matches.len());
                     Some(OverlayAction::None)
                 }
                 KeyCode::Tab | KeyCode::Enter
@@ -658,11 +570,7 @@ impl OverlayState {
                 query,
                 selected,
             } => {
-                let q = query.to_ascii_lowercase();
-                let filtered: Vec<&ModelPickerItem> = items
-                    .iter()
-                    .filter(|it| query.is_empty() || it.label.to_ascii_lowercase().contains(&q))
-                    .collect();
+                let filtered = filter_models(items, query);
                 match key.code {
                     KeyCode::Esc => Some(OverlayAction::Close),
                     KeyCode::Up => {
@@ -670,9 +578,7 @@ impl OverlayState {
                         Some(OverlayAction::None)
                     }
                     KeyCode::Down => {
-                        if !filtered.is_empty() {
-                            *selected = (*selected + 1).min(filtered.len() - 1);
-                        }
+                        move_sel_down(selected, filtered.len());
                         Some(OverlayAction::None)
                     }
                     KeyCode::Enter => {
@@ -683,17 +589,10 @@ impl OverlayState {
                                 model: it.model_id.clone(),
                             })
                     }
-                    KeyCode::Backspace => {
-                        query.pop();
-                        *selected = 0;
+                    _ => {
+                        edit_query_key(key, query, selected);
                         Some(OverlayAction::None)
                     }
-                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        query.push(c);
-                        *selected = 0;
-                        Some(OverlayAction::None)
-                    }
-                    _ => Some(OverlayAction::None),
                 }
             }
             OverlayKind::EffortPicker { selected } => {
@@ -705,7 +604,7 @@ impl OverlayState {
                         Some(OverlayAction::None)
                     }
                     KeyCode::Down | KeyCode::Right => {
-                        *selected = (*selected + 1).min(all.len() - 1);
+                        move_sel_down(selected, all.len());
                         Some(OverlayAction::None)
                     }
                     KeyCode::Enter => Some(OverlayAction::SelectEffort(all[*selected])),
@@ -721,7 +620,7 @@ impl OverlayState {
                         Some(OverlayAction::PreviewTheme(all[*selected]))
                     }
                     KeyCode::Down => {
-                        *selected = (*selected + 1).min(all.len() - 1);
+                        move_sel_down(selected, all.len());
                         Some(OverlayAction::PreviewTheme(all[*selected]))
                     }
                     KeyCode::Enter => Some(OverlayAction::CommitTheme(all[*selected])),
@@ -739,9 +638,7 @@ impl OverlayState {
                     Some(OverlayAction::None)
                 }
                 KeyCode::Down => {
-                    if !matches.is_empty() {
-                        *selected = (*selected + 1).min(matches.len() - 1);
-                    }
+                    move_sel_down(selected, matches.len());
                     Some(OverlayAction::None)
                 }
                 KeyCode::Enter => matches
@@ -749,40 +646,25 @@ impl OverlayState {
                     .cloned()
                     .map(OverlayAction::ApplyHistory)
                     .or(Some(OverlayAction::Close)),
-                KeyCode::Backspace => {
-                    query.pop();
-                    matches.filter(query);
-                    *selected = 0;
-                    Some(OverlayAction::None)
-                }
                 KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     if !matches.is_empty() {
                         *selected = (*selected + 1) % matches.len();
                     }
                     Some(OverlayAction::None)
                 }
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    query.push(c);
-                    matches.filter(query);
-                    *selected = 0;
+                _ => {
+                    if edit_query_key(key, query, selected) {
+                        matches.filter(query);
+                    }
                     Some(OverlayAction::None)
                 }
-                _ => Some(OverlayAction::None),
             },
             OverlayKind::SkillPicker {
                 items,
                 query,
                 selected,
             } => {
-                let q = query.to_ascii_lowercase();
-                let filtered: Vec<&SkillPickerItem> = items
-                    .iter()
-                    .filter(|s| {
-                        query.is_empty()
-                            || s.name.to_ascii_lowercase().contains(&q)
-                            || s.description.to_ascii_lowercase().contains(&q)
-                    })
-                    .collect();
+                let filtered = filter_skills(items, query);
                 match key.code {
                     KeyCode::Esc => Some(OverlayAction::Close),
                     KeyCode::Up => {
@@ -790,25 +672,16 @@ impl OverlayState {
                         Some(OverlayAction::None)
                     }
                     KeyCode::Down => {
-                        if !filtered.is_empty() {
-                            *selected = (*selected + 1).min(filtered.len() - 1);
-                        }
+                        move_sel_down(selected, filtered.len());
                         Some(OverlayAction::None)
                     }
                     KeyCode::Enter => filtered
                         .get(*selected)
                         .map(|it| OverlayAction::InsertSkillSlash(it.name.clone())),
-                    KeyCode::Backspace => {
-                        query.pop();
-                        *selected = 0;
+                    _ => {
+                        edit_query_key(key, query, selected);
                         Some(OverlayAction::None)
                     }
-                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        query.push(c);
-                        *selected = 0;
-                        Some(OverlayAction::None)
-                    }
-                    _ => Some(OverlayAction::None),
                 }
             }
             OverlayKind::SessionPicker {
@@ -816,48 +689,34 @@ impl OverlayState {
                 matches,
                 query,
                 selected,
-            } => {
-                let filtered = &matches.indices;
-                match key.code {
-                    KeyCode::Esc => {
-                        if !query.is_empty() {
-                            query.clear();
-                            *matches = SessionMatches::new(items, query);
-                            *selected = 0;
-                            Some(OverlayAction::None)
-                        } else {
-                            Some(OverlayAction::Close)
-                        }
-                    }
-                    KeyCode::Up => {
-                        *selected = selected.saturating_sub(1);
-                        Some(OverlayAction::None)
-                    }
-                    KeyCode::Down => {
-                        if !filtered.is_empty() {
-                            *selected = (*selected + 1).min(filtered.len() - 1);
-                        }
-                        Some(OverlayAction::None)
-                    }
-                    KeyCode::Enter => filtered
-                        .get(*selected)
-                        .and_then(|&idx| items.get(idx))
-                        .map(|it| OverlayAction::SelectSession(it.session_id.clone())),
-                    KeyCode::Backspace => {
-                        query.pop();
-                        *matches = SessionMatches::new(items, query);
-                        *selected = 0;
-                        Some(OverlayAction::None)
-                    }
-                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        query.push(c);
-                        *matches = SessionMatches::new(items, query);
-                        *selected = 0;
-                        Some(OverlayAction::None)
-                    }
-                    _ => Some(OverlayAction::None),
+            } => match key.code {
+                KeyCode::Esc if !query.is_empty() => {
+                    query.clear();
+                    *matches = SessionMatches::new(items, query);
+                    *selected = 0;
+                    Some(OverlayAction::None)
                 }
-            }
+                KeyCode::Esc => Some(OverlayAction::Close),
+                KeyCode::Up => {
+                    *selected = selected.saturating_sub(1);
+                    Some(OverlayAction::None)
+                }
+                KeyCode::Down => {
+                    move_sel_down(selected, matches.indices.len());
+                    Some(OverlayAction::None)
+                }
+                KeyCode::Enter => matches
+                    .indices
+                    .get(*selected)
+                    .and_then(|&idx| items.get(idx))
+                    .map(|it| OverlayAction::SelectSession(it.session_id.clone())),
+                _ => {
+                    if edit_query_key(key, query, selected) {
+                        *matches = SessionMatches::new(items, query);
+                    }
+                    Some(OverlayAction::None)
+                }
+            },
             OverlayKind::SessionTree {
                 entries,
                 selected,
@@ -869,9 +728,7 @@ impl OverlayState {
                     Some(OverlayAction::None)
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    if !entries.is_empty() {
-                        *selected = (*selected + 1).min(entries.len() - 1);
-                    }
+                    move_sel_down(selected, entries.len());
                     Some(OverlayAction::None)
                 }
                 KeyCode::Left | KeyCode::Char('h') => {
@@ -915,23 +772,18 @@ impl OverlayState {
             } => {
                 let filtered_indices = filter_setting_indices(items, query);
                 match key.code {
-                    KeyCode::Esc => {
-                        if !query.is_empty() {
-                            query.clear();
-                            *selected = 0;
-                            Some(OverlayAction::None)
-                        } else {
-                            Some(OverlayAction::Close)
-                        }
+                    KeyCode::Esc if !query.is_empty() => {
+                        query.clear();
+                        *selected = 0;
+                        Some(OverlayAction::None)
                     }
+                    KeyCode::Esc => Some(OverlayAction::Close),
                     KeyCode::Up => {
                         *selected = selected.saturating_sub(1);
                         Some(OverlayAction::None)
                     }
                     KeyCode::Down => {
-                        if !filtered_indices.is_empty() {
-                            *selected = (*selected + 1).min(filtered_indices.len() - 1);
-                        }
+                        move_sel_down(selected, filtered_indices.len());
                         Some(OverlayAction::None)
                     }
                     KeyCode::Left => {
@@ -955,53 +807,24 @@ impl OverlayState {
                             Some(OverlayAction::None)
                         }
                     }
-                    KeyCode::Right | KeyCode::Enter => {
-                        if let Some(&item_idx) = filtered_indices.get(*selected) {
-                            let item = &mut items[item_idx];
-                            if matches!(item.kind, SettingItemKind::Model { .. }) {
-                                Some(OverlayAction::OpenSettingModelPicker {
-                                    key: item.key.clone(),
-                                })
-                            } else {
-                                let value = item.step_value(1);
-                                Some(OverlayAction::UpdateSetting {
-                                    key: item.key.clone(),
-                                    value,
-                                })
-                            }
-                        } else {
-                            Some(OverlayAction::None)
-                        }
-                    }
-                    KeyCode::Char(' ') if query.is_empty() => {
-                        if let Some(&item_idx) = filtered_indices.get(*selected) {
-                            let item = &mut items[item_idx];
-                            if matches!(item.kind, SettingItemKind::Model { .. }) {
-                                Some(OverlayAction::OpenSettingModelPicker {
-                                    key: item.key.clone(),
-                                })
-                            } else {
-                                let value = item.step_value(1);
-                                Some(OverlayAction::UpdateSetting {
-                                    key: item.key.clone(),
-                                    value,
-                                })
-                            }
-                        } else {
-                            Some(OverlayAction::None)
-                        }
-                    }
-                    KeyCode::Backspace => {
-                        query.pop();
-                        *selected = 0;
+                    KeyCode::Right | KeyCode::Enter => Some(
+                        filtered_indices
+                            .get(*selected)
+                            .map_or(OverlayAction::None, |&item_idx| {
+                                activate_setting(&mut items[item_idx])
+                            }),
+                    ),
+                    KeyCode::Char(' ') if query.is_empty() => Some(
+                        filtered_indices
+                            .get(*selected)
+                            .map_or(OverlayAction::None, |&item_idx| {
+                                activate_setting(&mut items[item_idx])
+                            }),
+                    ),
+                    _ => {
+                        edit_query_key(key, query, selected);
                         Some(OverlayAction::None)
                     }
-                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        query.push(c);
-                        *selected = 0;
-                        Some(OverlayAction::None)
-                    }
-                    _ => Some(OverlayAction::None),
                 }
             }
             OverlayKind::Approval(ap) => {
@@ -1060,157 +883,172 @@ impl OverlayState {
         skill_names: &[String],
     ) -> Option<OverlayAction> {
         let active = self.active.as_mut()?;
-        let col = mouse.column;
-        let row = mouse.row;
-        match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                for (idx, rect) in &self.geometry.item_rects {
-                    if col >= rect.x
-                        && col < rect.x + rect.width
-                        && row >= rect.y
-                        && row < rect.y + rect.height
-                    {
-                        let idx = *idx;
-                        return match active {
-                            OverlayKind::SlashComplete {
-                                token_start, query, ..
-                            } => {
-                                let list = filter_slash(skill_names, query);
-                                list.get(idx).map(|e| OverlayAction::CompleteSlash {
-                                    token_start: *token_start,
-                                    command: e.command.clone(),
-                                    execute_now: !e.takes_arg,
-                                })
-                            }
-                            OverlayKind::FileMention {
-                                token_start,
-                                token_end,
-                                path_end,
-                                is_quoted,
-                                matches,
-                                ..
-                            } => matches.get(idx).map(|c| OverlayAction::CompleteMention {
-                                token_start: *token_start,
-                                token_end: *token_end,
-                                path_end: *path_end,
-                                is_quoted: *is_quoted,
-                                candidate: c.clone(),
-                            }),
-                            OverlayKind::ModelPicker { items, query, .. } => {
-                                let q = query.to_ascii_lowercase();
-                                let filtered: Vec<&ModelPickerItem> = items
-                                    .iter()
-                                    .filter(|it| {
-                                        query.is_empty()
-                                            || it.label.to_ascii_lowercase().contains(&q)
-                                    })
-                                    .collect();
-                                filtered.get(idx).map(|it| OverlayAction::SelectModel {
-                                    provider: it.provider_id.clone(),
-                                    model: it.model_id.clone(),
-                                })
-                            }
-                            OverlayKind::EffortPicker { .. } => all_efforts()
-                                .get(idx)
-                                .copied()
-                                .map(OverlayAction::SelectEffort),
-                            OverlayKind::ThemePicker { .. } => ThemePreset::all()
-                                .get(idx)
-                                .copied()
-                                .map(OverlayAction::CommitTheme),
-                            OverlayKind::HistorySearch { matches, .. } => {
-                                matches.get(idx).cloned().map(OverlayAction::ApplyHistory)
-                            }
-                            OverlayKind::SkillPicker { items, query, .. } => {
-                                let q = query.to_ascii_lowercase();
-                                let filtered: Vec<&SkillPickerItem> = items
-                                    .iter()
-                                    .filter(|s| {
-                                        query.is_empty()
-                                            || s.name.to_ascii_lowercase().contains(&q)
-                                            || s.description.to_ascii_lowercase().contains(&q)
-                                    })
-                                    .collect();
-                                filtered
-                                    .get(idx)
-                                    .map(|it| OverlayAction::InsertSkillSlash(it.name.clone()))
-                            }
-                            OverlayKind::SessionPicker { items, matches, .. } => matches
-                                .indices
-                                .get(idx)
-                                .and_then(|&item_idx| items.get(item_idx))
-                                .map(|it| OverlayAction::SelectSession(it.session_id.clone())),
-                            OverlayKind::SessionTree { entries, .. } => {
-                                if let Some(node) = entries.get(idx)
-                                    && node.can_fork
-                                {
-                                    Some(OverlayAction::ForkSessionAtSeq(node.seq))
-                                } else {
-                                    None
-                                }
-                            }
-                            OverlayKind::Approval(ap) => match idx {
-                                0 => Some(OverlayAction::ResolveApproval {
-                                    decision: ApprovalDecision::AllowOnce,
-                                }),
-                                1 => Some(OverlayAction::ResolveApproval {
-                                    decision: ApprovalDecision::AllowAlwaysForTool,
-                                }),
-                                2 => {
-                                    ap.editing_reason = true;
-                                    Some(OverlayAction::None)
-                                }
-                                _ => Some(OverlayAction::ResolveApproval {
-                                    decision: ApprovalDecision::Deny,
-                                }),
-                            },
-                            OverlayKind::SettingsModal {
-                                items,
-                                query,
-                                selected,
-                                ..
-                            } => {
-                                let filtered_indices = filter_setting_indices(items, query);
-                                if let Some(&item_idx) = filtered_indices.get(idx) {
-                                    *selected = idx;
-                                    let item = &mut items[item_idx];
-                                    if matches!(item.kind, SettingItemKind::Model { .. }) {
-                                        Some(OverlayAction::OpenSettingModelPicker {
-                                            key: item.key.clone(),
-                                        })
-                                    } else {
-                                        let value = item.step_value(1);
-                                        Some(OverlayAction::UpdateSetting {
-                                            key: item.key.clone(),
-                                            value,
-                                        })
-                                    }
-                                } else {
-                                    None
-                                }
-                            }
-                            OverlayKind::HelpModal { .. } => None,
-                        };
+        let (col, row) = (mouse.column, mouse.row);
+        if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            return None;
+        }
+        if let Some(&(idx, _)) = self
+            .geometry
+            .item_rects
+            .iter()
+            .find(|(_, rect)| rect_contains(*rect, col, row))
+        {
+            return match active {
+                OverlayKind::SlashComplete {
+                    token_start, query, ..
+                } => filter_slash(skill_names, query).get(idx).map(|e| {
+                    OverlayAction::CompleteSlash {
+                        token_start: *token_start,
+                        command: e.command.clone(),
+                        execute_now: !e.takes_arg,
                     }
+                }),
+                OverlayKind::FileMention {
+                    token_start,
+                    token_end,
+                    path_end,
+                    is_quoted,
+                    matches,
+                    ..
+                } => matches.get(idx).map(|c| OverlayAction::CompleteMention {
+                    token_start: *token_start,
+                    token_end: *token_end,
+                    path_end: *path_end,
+                    is_quoted: *is_quoted,
+                    candidate: c.clone(),
+                }),
+                OverlayKind::ModelPicker { items, query, .. } => filter_models(items, query)
+                    .get(idx)
+                    .map(|it| OverlayAction::SelectModel {
+                        provider: it.provider_id.clone(),
+                        model: it.model_id.clone(),
+                    }),
+                OverlayKind::EffortPicker { .. } => all_efforts()
+                    .get(idx)
+                    .copied()
+                    .map(OverlayAction::SelectEffort),
+                OverlayKind::ThemePicker { .. } => ThemePreset::all()
+                    .get(idx)
+                    .copied()
+                    .map(OverlayAction::CommitTheme),
+                OverlayKind::HistorySearch { matches, .. } => {
+                    matches.get(idx).cloned().map(OverlayAction::ApplyHistory)
                 }
-                if let Some(box_r) = self.geometry.last_box
-                    && !(col >= box_r.x
-                        && col < box_r.x + box_r.width
-                        && row >= box_r.y
-                        && row < box_r.y + box_r.height)
-                {
-                    if let OverlayKind::ThemePicker { original, .. } = active {
-                        return Some(OverlayAction::RevertTheme(*original));
+                OverlayKind::SkillPicker { items, query, .. } => filter_skills(items, query)
+                    .get(idx)
+                    .map(|it| OverlayAction::InsertSkillSlash(it.name.clone())),
+                OverlayKind::SessionPicker { items, matches, .. } => matches
+                    .indices
+                    .get(idx)
+                    .and_then(|&item_idx| items.get(item_idx))
+                    .map(|it| OverlayAction::SelectSession(it.session_id.clone())),
+                OverlayKind::SessionTree { entries, .. } => entries
+                    .get(idx)
+                    .filter(|node| node.can_fork)
+                    .map(|node| OverlayAction::ForkSessionAtSeq(node.seq)),
+                OverlayKind::Approval(ap) => match idx {
+                    0 => Some(OverlayAction::ResolveApproval {
+                        decision: ApprovalDecision::AllowOnce,
+                    }),
+                    1 => Some(OverlayAction::ResolveApproval {
+                        decision: ApprovalDecision::AllowAlwaysForTool,
+                    }),
+                    2 => {
+                        ap.editing_reason = true;
+                        Some(OverlayAction::None)
                     }
-                    if !matches!(active, OverlayKind::Approval(_)) {
-                        return Some(OverlayAction::Close);
-                    }
+                    _ => Some(OverlayAction::ResolveApproval {
+                        decision: ApprovalDecision::Deny,
+                    }),
+                },
+                OverlayKind::SettingsModal {
+                    items,
+                    query,
+                    selected,
+                    ..
+                } => {
+                    let filtered_indices = filter_setting_indices(items, query);
+                    let &item_idx = filtered_indices.get(idx)?;
+                    *selected = idx;
+                    Some(activate_setting(&mut items[item_idx]))
                 }
-                Some(OverlayAction::None)
+                OverlayKind::HelpModal { .. } => None,
+            };
+        }
+        if let Some(box_r) = self.geometry.last_box
+            && !rect_contains(box_r, col, row)
+        {
+            if let OverlayKind::ThemePicker { original, .. } = active {
+                return Some(OverlayAction::RevertTheme(*original));
             }
-            _ => None,
+            if !matches!(active, OverlayKind::Approval(_)) {
+                return Some(OverlayAction::Close);
+            }
+        }
+        Some(OverlayAction::None)
+    }
+}
+
+fn move_sel_down(selected: &mut usize, len: usize) {
+    if len > 0 {
+        *selected = (*selected + 1).min(len - 1);
+    }
+}
+
+fn edit_query_key(key: KeyEvent, query: &mut String, selected: &mut usize) -> bool {
+    match key.code {
+        KeyCode::Backspace => {
+            query.pop();
+            *selected = 0;
+            true
+        }
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            query.push(c);
+            *selected = 0;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn activate_setting(item: &mut SettingEntry) -> OverlayAction {
+    if matches!(item.kind, SettingItemKind::Model { .. }) {
+        OverlayAction::OpenSettingModelPicker {
+            key: item.key.clone(),
+        }
+    } else {
+        let value = item.step_value(1);
+        OverlayAction::UpdateSetting {
+            key: item.key.clone(),
+            value,
         }
     }
+}
+
+pub(super) fn filter_models<'a>(
+    items: &'a [ModelPickerItem],
+    query: &str,
+) -> Vec<&'a ModelPickerItem> {
+    let q = query.to_ascii_lowercase();
+    items
+        .iter()
+        .filter(|it| query.is_empty() || it.label.to_ascii_lowercase().contains(&q))
+        .collect()
+}
+
+pub(super) fn filter_skills<'a>(
+    items: &'a [SkillPickerItem],
+    query: &str,
+) -> Vec<&'a SkillPickerItem> {
+    let q = query.to_ascii_lowercase();
+    items
+        .iter()
+        .filter(|s| {
+            query.is_empty()
+                || s.name.to_ascii_lowercase().contains(&q)
+                || s.description.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
 }
 
 pub fn all_efforts() -> [ReasoningEffort; 7] {

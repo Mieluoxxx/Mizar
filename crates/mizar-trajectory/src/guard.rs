@@ -135,9 +135,9 @@ impl Plugin for RepeatToolGuardPlugin {
             let mut thresholds = config.thresholds.clone();
             thresholds.sort_unstable();
             let first_threshold = thresholds[0];
-            let threshold_set: HashSet<usize> = thresholds.into_iter().collect();
-            let include = config.include;
-            let exclude = config.exclude;
+            let threshold_set: Arc<HashSet<usize>> = Arc::new(thresholds.into_iter().collect());
+            let include: Arc<[String]> = config.include.into();
+            let exclude: Arc<[String]> = config.exclude.into();
             let preview_cap = config.arguments_preview_chars;
             let inject_reminder = config.inject_reminder;
             let hard_block_after = config.hard_block_after;
@@ -152,9 +152,9 @@ impl Plugin for RepeatToolGuardPlugin {
                       next: Next<PostExecuteInput, BoxFuture<'static, ToolResult>>| {
                     let chains = Arc::clone(&chains_post);
                     let ctx = ctx_post.clone();
-                    let include = include.clone();
-                    let exclude = exclude.clone();
-                    let threshold_set = threshold_set.clone();
+                    let include = Arc::clone(&include);
+                    let exclude = Arc::clone(&exclude);
+                    let threshold_set = Arc::clone(&threshold_set);
 
                     Box::pin(async move {
                         let tool_name = input.exec.name.clone();

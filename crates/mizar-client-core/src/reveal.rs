@@ -126,23 +126,13 @@ impl RevealController {
         let mut changed = false;
         self.slots.retain(|_, state| match *state {
             SlotRevealState::Finalized => true,
-            SlotRevealState::CaughtUp { revealed_bytes } => {
-                if revealed_bytes > 0 {
+            SlotRevealState::CaughtUp { revealed_bytes: n }
+            | SlotRevealState::Animating { total_bytes: n, .. } => {
+                changed = true;
+                if n > 0 {
                     *state = SlotRevealState::Finalized;
-                    changed = true;
                     true
                 } else {
-                    changed = true;
-                    false
-                }
-            }
-            SlotRevealState::Animating { total_bytes, .. } => {
-                if total_bytes > 0 {
-                    *state = SlotRevealState::Finalized;
-                    changed = true;
-                    true
-                } else {
-                    changed = true;
                     false
                 }
             }
@@ -188,21 +178,17 @@ impl RevealController {
         }
         let revealed_bytes = match self.slots.get(&slot) {
             None | Some(SlotRevealState::Finalized) => return full_text,
-            Some(SlotRevealState::CaughtUp { revealed_bytes })
-            | Some(SlotRevealState::Animating { revealed_bytes, .. }) => *revealed_bytes,
+            Some(
+                SlotRevealState::CaughtUp { revealed_bytes }
+                | SlotRevealState::Animating { revealed_bytes, .. },
+            ) => *revealed_bytes,
         };
-        if revealed_bytes >= full_text.len() {
-            return full_text;
-        }
-        let mut end = revealed_bytes;
-        while end < full_text.len() && !full_text.is_char_boundary(end) {
-            end += 1;
-        }
-        &full_text[..end]
+        &full_text[..full_text.ceil_char_boundary(revealed_bytes)]
     }
 }
 
 pub fn reveal_step(backlog: usize) -> usize {
-    let decay = backlog.div_ceil(REVEAL_CATCHUP_FRAMES);
-    decay.max(REVEAL_MIN_STEP_BYTES)
+    backlog
+        .div_ceil(REVEAL_CATCHUP_FRAMES)
+        .max(REVEAL_MIN_STEP_BYTES)
 }

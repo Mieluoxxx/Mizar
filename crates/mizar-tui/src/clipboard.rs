@@ -12,7 +12,9 @@ use std::os::fd::AsRawFd;
 #[cfg(target_os = "macos")]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use thiserror::Error;
@@ -48,9 +50,21 @@ pub enum ClipboardError {
     Io(#[from] io::Error),
 }
 
+fn has_non_empty_env(key: &str) -> bool {
+    std::env::var_os(key).is_some_and(|v| !v.is_empty())
+}
+
+#[cfg(unix)]
+fn now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
 /// 判断是否处于原生剪贴板不可直接触达的 SSH 远端会话中。
 pub fn native_unreachable() -> bool {
-    native_unreachable_with(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
+    native_unreachable_with(has_non_empty_env)
 }
 
 pub fn native_unreachable_with<F>(has_env: F) -> bool
@@ -67,6 +81,13 @@ pub enum MimeChoice {
     Text(String),
 }
 
+fn find_ci(types: &[&str], candidates: &[&str]) -> Option<String> {
+    candidates
+        .iter()
+        .find_map(|c| types.iter().find(|t| t.eq_ignore_ascii_case(c)))
+        .map(|s| (*s).to_string())
+}
+
 /// 按 `files → image → text` 严格优先级从 MIME 列表选取目标类型。
 pub fn select_preferred_mime(types: &[String]) -> Option<MimeChoice> {
     let trimmed: Vec<&str> = types
@@ -79,27 +100,29 @@ pub fn select_preferred_mime(types: &[String]) -> Option<MimeChoice> {
     }
 
     // 1. 文件 URI 列表优先（复制图片/代码文件优先识别为文件）
-    for candidate in [
-        "text/uri-list",
-        "x-special/gnome-copied-files",
-        "application/vnd.portal.files",
-    ] {
-        if let Some(found) = trimmed.iter().find(|t| t.eq_ignore_ascii_case(candidate)) {
-            return Some(MimeChoice::Files((*found).to_string()));
-        }
+    if let Some(m) = find_ci(
+        &trimmed,
+        &[
+            "text/uri-list",
+            "x-special/gnome-copied-files",
+            "application/vnd.portal.files",
+        ],
+    ) {
+        return Some(MimeChoice::Files(m));
     }
 
     // 2. 图片（优先直接无损 / 标准 Web 编码格式，避免优先拿到 BMP/TIFF 等包装）
-    for preferred in [
-        "image/png",
-        "image/jpeg",
-        "image/jpg",
-        "image/webp",
-        "image/gif",
-    ] {
-        if let Some(found) = trimmed.iter().find(|t| t.eq_ignore_ascii_case(preferred)) {
-            return Some(MimeChoice::Image((*found).to_string()));
-        }
+    if let Some(m) = find_ci(
+        &trimmed,
+        &[
+            "image/png",
+            "image/jpeg",
+            "image/jpg",
+            "image/webp",
+            "image/gif",
+        ],
+    ) {
+        return Some(MimeChoice::Image(m));
     }
     if let Some(found) = trimmed.iter().find(|t| {
         let lower = t.to_ascii_lowercase();
@@ -109,62 +132,44 @@ pub fn select_preferred_mime(types: &[String]) -> Option<MimeChoice> {
     }
 
     // 3. 文本回退
-    for preferred in [
-        "text/plain;charset=utf-8",
-        "text/plain; charset=utf-8",
-        "UTF8_STRING",
-        "text/plain",
-        "STRING",
-        "TEXT",
-    ] {
-        if let Some(found) = trimmed.iter().find(|t| t.eq_ignore_ascii_case(preferred)) {
-            return Some(MimeChoice::Text((*found).to_string()));
-        }
+    if let Some(m) = find_ci(
+        &trimmed,
+        &[
+            "text/plain;charset=utf-8",
+            "text/plain; charset=utf-8",
+            "UTF8_STRING",
+            "text/plain",
+            "STRING",
+            "TEXT",
+        ],
+    ) {
+        return Some(MimeChoice::Text(m));
     }
-    if let Some(found) = trimmed
+    trimmed
         .iter()
         .find(|t| t.to_ascii_lowercase().starts_with("text/plain"))
-    {
-        return Some(MimeChoice::Text((*found).to_string()));
-    }
-
-    None
+        .map(|found| MimeChoice::Text((*found).to_string()))
 }
 
 /// 解析 `text/uri-list` 或 `x-special/gnome-copied-files` 负载中的本地文件路径。
 pub fn decode_file_uri_list(raw: &str) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed == "copy" || trimmed == "cut" {
-            continue;
-        }
-        if let Some(path) = parse_file_uri_or_path(trimmed) {
-            paths.push(path);
-        }
-    }
-    paths
+    raw.lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('#') && *s != "copy" && *s != "cut")
+        .filter_map(parse_file_uri_or_path)
+        .collect()
 }
 
 fn parse_file_uri_or_path(s: &str) -> Option<PathBuf> {
     if let Some(rest) = s.strip_prefix("file://") {
-        let path_part = if rest.starts_with('/') {
-            rest
-        } else if rest.starts_with("localhost/") {
-            &rest["localhost".len()..]
-        } else {
-            return None;
-        };
+        let path_part = rest
+            .strip_prefix("localhost")
+            .filter(|p| p.starts_with('/'))
+            .or_else(|| rest.starts_with('/').then_some(rest))?;
         let decoded = percent_decode_utf8(path_part);
-        if decoded.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(decoded))
-        }
-    } else if s.starts_with('/') {
-        Some(PathBuf::from(s))
+        (!decoded.is_empty()).then(|| PathBuf::from(decoded))
     } else {
-        None
+        s.starts_with('/').then(|| PathBuf::from(s))
     }
 }
 
@@ -222,23 +227,16 @@ struct TempClipboardDir {
 #[cfg(target_os = "macos")]
 impl TempClipboardDir {
     fn create(prefix: &str) -> io::Result<Self> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "mizar_clip_{prefix}_{}_{nanos}",
-            std::process::id()
+            "mizar_clip_{prefix}_{}_{}",
+            std::process::id(),
+            now_nanos()
         ));
         std::fs::DirBuilder::new()
             .recursive(false)
             .mode(0o700)
             .create(&dir)?;
         Ok(Self { path: dir })
-    }
-
-    fn path(&self) -> &std::path::Path {
-        &self.path
     }
 
     fn create_secret_file(&self, filename: &str) -> io::Result<PathBuf> {
@@ -269,6 +267,38 @@ async fn run_cmd_with_timeout(
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err(format!("命令超时（{}ms）", timeout.as_millis())),
     }
+}
+
+#[cfg(target_os = "macos")]
+async fn write_macos_clipboard_to_file(
+    path: &std::path::Path,
+    class_expr: &str,
+) -> Result<bool, String> {
+    let escaped = path.to_string_lossy().replace('"', "\\\"");
+    let script = format!(
+        "set f to open for access POSIX file \"{escaped}\" with write permission\n\
+         set eof of f to 0\n\
+         write (the clipboard as {class_expr}) to f\n\
+         close access f"
+    );
+    let mut cmd = Command::new("osascript");
+    cmd.args(["-e", &script]);
+    Ok(run_cmd_with_timeout(cmd, NATIVE_CMD_TIMEOUT)
+        .await?
+        .status
+        .success())
+}
+
+#[cfg(target_os = "macos")]
+fn read_non_empty_image(
+    path: &std::path::Path,
+    source_label: &str,
+) -> io::Result<Option<ClipboardContent>> {
+    let bytes = std::fs::read(path)?;
+    Ok((!bytes.is_empty()).then(|| ClipboardContent::Image {
+        bytes,
+        source_label: source_label.into(),
+    }))
 }
 
 #[cfg(target_os = "macos")]
@@ -331,44 +361,20 @@ out.join("\n");"#;
         let tmp_dir = TempClipboardDir::create("macos")?;
         if probe.has_png {
             let png_path = tmp_dir.create_secret_file("clip.png")?;
-            let path_str = png_path.to_string_lossy().replace('"', "\\\"");
-            let script = format!(
-                "set f to open for access POSIX file \"{path_str}\" with write permission\n\
-                 set eof of f to 0\n\
-                 write (the clipboard as «class PNGf») to f\n\
-                 close access f"
-            );
-            let mut cmd = Command::new("osascript");
-            cmd.args(["-e", &script]);
-            let out = run_cmd_with_timeout(cmd, NATIVE_CMD_TIMEOUT)
+            let ok = write_macos_clipboard_to_file(&png_path, "«class PNGf»")
                 .await
                 .map_err(|e| ClipboardError::CommandFailed(format!("导出 PNG 失败：{e}")))?;
-            if out.status.success() {
-                let bytes = std::fs::read(&png_path)?;
-                if !bytes.is_empty() {
-                    return Ok(ClipboardContent::Image {
-                        bytes,
-                        source_label: "macOS clipboard PNG".into(),
-                    });
-                }
+            if ok && let Some(img) = read_non_empty_image(&png_path, "macOS clipboard PNG")? {
+                return Ok(img);
             }
         }
         if probe.has_tiff {
             let tiff_path = tmp_dir.create_secret_file("clip.tiff")?;
-            let png_path = tmp_dir.path().join("clip_converted.png");
-            let tiff_str = tiff_path.to_string_lossy().replace('"', "\\\"");
-            let script = format!(
-                "set f to open for access POSIX file \"{tiff_str}\" with write permission\n\
-                 set eof of f to 0\n\
-                 write (the clipboard as «class TIFF») to f\n\
-                 close access f"
-            );
-            let mut cmd = Command::new("osascript");
-            cmd.args(["-e", &script]);
-            let out = run_cmd_with_timeout(cmd, NATIVE_CMD_TIMEOUT)
+            let ok = write_macos_clipboard_to_file(&tiff_path, "«class TIFF»")
                 .await
                 .map_err(|e| ClipboardError::CommandFailed(format!("导出 TIFF 失败：{e}")))?;
-            if out.status.success() {
+            if ok {
+                let png_path = tmp_dir.path.join("clip_converted.png");
                 let mut sips = Command::new("sips");
                 sips.args(["-s", "format", "png"])
                     .arg(&tiff_path)
@@ -379,66 +385,39 @@ out.join("\n");"#;
                     .map_err(|e| {
                         ClipboardError::CommandFailed(format!("sips 转换 TIFF 失败：{e}"))
                     })?;
-                if sips_out.status.success() {
-                    let bytes = std::fs::read(&png_path)?;
-                    if !bytes.is_empty() {
-                        return Ok(ClipboardContent::Image {
-                            bytes,
-                            source_label: "macOS clipboard TIFF->PNG".into(),
-                        });
-                    }
-                } else {
-                    let stderr = String::from_utf8_lossy(&sips_out.stderr);
+                if !sips_out.status.success() {
                     return Err(ClipboardError::CommandFailed(format!(
                         "sips 转换 TIFF 失败：{}",
-                        stderr.trim()
+                        String::from_utf8_lossy(&sips_out.stderr).trim()
                     )));
                 }
-            }
-        }
-        if probe.has_jpeg {
-            let jpg_path = tmp_dir.create_secret_file("clip.jpg")?;
-            let jpg_str = jpg_path.to_string_lossy().replace('"', "\\\"");
-            let script = format!(
-                "set f to open for access POSIX file \"{jpg_str}\" with write permission\n\
-                 set eof of f to 0\n\
-                 write (the clipboard as JPEG picture) to f\n\
-                 close access f"
-            );
-            let mut cmd = Command::new("osascript");
-            cmd.args(["-e", &script]);
-            if let Ok(out) = run_cmd_with_timeout(cmd, NATIVE_CMD_TIMEOUT).await
-                && out.status.success()
-            {
-                let bytes = std::fs::read(&jpg_path)?;
-                if !bytes.is_empty() {
-                    return Ok(ClipboardContent::Image {
-                        bytes,
-                        source_label: "macOS clipboard JPEG".into(),
-                    });
+                if let Some(img) = read_non_empty_image(&png_path, "macOS clipboard TIFF->PNG")? {
+                    return Ok(img);
                 }
             }
         }
-        if probe.has_gif {
-            let gif_path = tmp_dir.create_secret_file("clip.gif")?;
-            let gif_str = gif_path.to_string_lossy().replace('"', "\\\"");
-            let script = format!(
-                "set f to open for access POSIX file \"{gif_str}\" with write permission\n\
-                 set eof of f to 0\n\
-                 write (the clipboard as GIF picture) to f\n\
-                 close access f"
-            );
-            let mut cmd = Command::new("osascript");
-            cmd.args(["-e", &script]);
-            if let Ok(out) = run_cmd_with_timeout(cmd, NATIVE_CMD_TIMEOUT).await
-                && out.status.success()
-            {
-                let bytes = std::fs::read(&gif_path)?;
-                if !bytes.is_empty() {
-                    return Ok(ClipboardContent::Image {
-                        bytes,
-                        source_label: "macOS clipboard GIF".into(),
-                    });
+        for (present, file, class_expr, label) in [
+            (
+                probe.has_jpeg,
+                "clip.jpg",
+                "JPEG picture",
+                "macOS clipboard JPEG",
+            ),
+            (
+                probe.has_gif,
+                "clip.gif",
+                "GIF picture",
+                "macOS clipboard GIF",
+            ),
+        ] {
+            if present {
+                let path = tmp_dir.create_secret_file(file)?;
+                if matches!(
+                    write_macos_clipboard_to_file(&path, class_expr).await,
+                    Ok(true)
+                ) && let Some(img) = read_non_empty_image(&path, label)?
+                {
+                    return Ok(img);
                 }
             }
         }
@@ -466,152 +445,128 @@ out.join("\n");"#;
 }
 
 #[cfg(not(target_os = "macos"))]
+async fn read_linux_mime_clipboard(
+    tool: &str,
+    list_args: &[&str],
+    type_args: impl Fn(&str) -> Vec<String>,
+    text_args: impl Fn(&str) -> Vec<String>,
+    check_nothing_copied: bool,
+    probe_notes: &mut Vec<String>,
+) -> Result<Option<ClipboardContent>, ClipboardError> {
+    let mut list_cmd = Command::new(tool);
+    list_cmd.args(list_args);
+    let out = match run_cmd_with_timeout(list_cmd, NATIVE_CMD_TIMEOUT).await {
+        Ok(out) if out.status.success() => out,
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if check_nothing_copied && err.to_ascii_lowercase().contains("nothing is copied") {
+                return Err(ClipboardError::Empty);
+            }
+            probe_notes.push(format!("{tool}: {err}"));
+            return Ok(None);
+        }
+        Err(e) => {
+            probe_notes.push(format!("{tool}: {e}"));
+            return Ok(None);
+        }
+    };
+    let types: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    match select_preferred_mime(&types) {
+        Some(MimeChoice::Files(mime)) => {
+            let mut get = Command::new(tool);
+            get.args(type_args(&mime));
+            let res = run_cmd_with_timeout(get, NATIVE_CMD_TIMEOUT)
+                .await
+                .map_err(|e| {
+                    ClipboardError::CommandFailed(format!("{tool} 读取文件列表失败：{e}"))
+                })?;
+            if res.status.success() {
+                let paths = decode_file_uri_list(&String::from_utf8_lossy(&res.stdout));
+                if !paths.is_empty() {
+                    return Ok(Some(ClipboardContent::Files(paths)));
+                }
+            }
+            Ok(None)
+        }
+        Some(MimeChoice::Image(mime)) => {
+            let mut get = Command::new(tool);
+            get.args(type_args(&mime));
+            let res = run_cmd_with_timeout(get, NATIVE_CMD_TIMEOUT)
+                .await
+                .map_err(|e| ClipboardError::CommandFailed(format!("{tool} 读取图片失败：{e}")))?;
+            if res.status.success() && !res.stdout.is_empty() {
+                return Ok(Some(ClipboardContent::Image {
+                    bytes: res.stdout,
+                    source_label: format!("{tool} ({mime})"),
+                }));
+            }
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            Err(ClipboardError::CommandFailed(format!(
+                "{tool} 提取 `{mime}` 失败：{}",
+                stderr.trim()
+            )))
+        }
+        Some(MimeChoice::Text(mime)) => {
+            let mut get = Command::new(tool);
+            get.args(text_args(&mime));
+            let res = run_cmd_with_timeout(get, NATIVE_CMD_TIMEOUT)
+                .await
+                .map_err(|e| ClipboardError::CommandFailed(format!("{tool} 读取文本失败：{e}")))?;
+            if res.status.success() {
+                let text = String::from_utf8_lossy(&res.stdout).into_owned();
+                if !text.is_empty() {
+                    return Ok(Some(ClipboardContent::Text(text)));
+                }
+            }
+            Ok(None)
+        }
+        None => Err(ClipboardError::Empty),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 async fn read_native_linux() -> Result<ClipboardContent, ClipboardError> {
     let mut probe_notes = Vec::new();
 
     // 1. Wayland: wl-paste --list-types
-    let mut wl_list = Command::new("wl-paste");
-    wl_list.arg("--list-types");
-    match run_cmd_with_timeout(wl_list, NATIVE_CMD_TIMEOUT).await {
-        Ok(out) if out.status.success() => {
-            let types: Vec<String> = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            match select_preferred_mime(&types) {
-                Some(MimeChoice::Files(mime)) => {
-                    let mut get = Command::new("wl-paste");
-                    get.args(["--type", &mime]);
-                    let res = run_cmd_with_timeout(get, NATIVE_CMD_TIMEOUT)
-                        .await
-                        .map_err(|e| {
-                            ClipboardError::CommandFailed(format!("wl-paste 读取文件列表失败：{e}"))
-                        })?;
-                    if res.status.success() {
-                        let paths = decode_file_uri_list(&String::from_utf8_lossy(&res.stdout));
-                        if !paths.is_empty() {
-                            return Ok(ClipboardContent::Files(paths));
-                        }
-                    }
-                }
-                Some(MimeChoice::Image(mime)) => {
-                    let mut get = Command::new("wl-paste");
-                    get.args(["--type", &mime]);
-                    let res = run_cmd_with_timeout(get, NATIVE_CMD_TIMEOUT)
-                        .await
-                        .map_err(|e| {
-                            ClipboardError::CommandFailed(format!("wl-paste 读取图片失败：{e}"))
-                        })?;
-                    if res.status.success() && !res.stdout.is_empty() {
-                        return Ok(ClipboardContent::Image {
-                            bytes: res.stdout,
-                            source_label: format!("wl-paste ({mime})"),
-                        });
-                    }
-                    let stderr = String::from_utf8_lossy(&res.stderr);
-                    return Err(ClipboardError::CommandFailed(format!(
-                        "wl-paste 提取 `{mime}` 失败：{}",
-                        stderr.trim()
-                    )));
-                }
-                Some(MimeChoice::Text(_)) => {
-                    let mut get = Command::new("wl-paste");
-                    get.arg("--no-newline");
-                    let res = run_cmd_with_timeout(get, NATIVE_CMD_TIMEOUT)
-                        .await
-                        .map_err(|e| {
-                            ClipboardError::CommandFailed(format!("wl-paste 读取文本失败：{e}"))
-                        })?;
-                    if res.status.success() {
-                        let text = String::from_utf8_lossy(&res.stdout).into_owned();
-                        if !text.is_empty() {
-                            return Ok(ClipboardContent::Text(text));
-                        }
-                    }
-                }
-                None => return Err(ClipboardError::Empty),
-            }
-        }
-        Ok(out) => {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            if err.to_ascii_lowercase().contains("nothing is copied") {
-                return Err(ClipboardError::Empty);
-            }
-            probe_notes.push(format!("wl-paste: {err}"));
-        }
-        Err(e) => probe_notes.push(format!("wl-paste: {e}")),
+    if let Some(content) = read_linux_mime_clipboard(
+        "wl-paste",
+        &["--list-types"],
+        |mime| vec!["--type".into(), mime.into()],
+        |_| vec!["--no-newline".into()],
+        true,
+        &mut probe_notes,
+    )
+    .await?
+    {
+        return Ok(content);
     }
 
     // 2. X11: xclip -selection clipboard -t TARGETS -o
-    let mut xclip_targets = Command::new("xclip");
-    xclip_targets.args(["-selection", "clipboard", "-t", "TARGETS", "-o"]);
-    match run_cmd_with_timeout(xclip_targets, NATIVE_CMD_TIMEOUT).await {
-        Ok(out) if out.status.success() => {
-            let types: Vec<String> = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            match select_preferred_mime(&types) {
-                Some(MimeChoice::Files(mime)) => {
-                    let mut get = Command::new("xclip");
-                    get.args(["-selection", "clipboard", "-t", &mime, "-o"]);
-                    let res = run_cmd_with_timeout(get, NATIVE_CMD_TIMEOUT)
-                        .await
-                        .map_err(|e| {
-                            ClipboardError::CommandFailed(format!("xclip 读取文件列表失败：{e}"))
-                        })?;
-                    if res.status.success() {
-                        let paths = decode_file_uri_list(&String::from_utf8_lossy(&res.stdout));
-                        if !paths.is_empty() {
-                            return Ok(ClipboardContent::Files(paths));
-                        }
-                    }
-                }
-                Some(MimeChoice::Image(mime)) => {
-                    let mut get = Command::new("xclip");
-                    get.args(["-selection", "clipboard", "-t", &mime, "-o"]);
-                    let res = run_cmd_with_timeout(get, NATIVE_CMD_TIMEOUT)
-                        .await
-                        .map_err(|e| {
-                            ClipboardError::CommandFailed(format!("xclip 读取图片失败：{e}"))
-                        })?;
-                    if res.status.success() && !res.stdout.is_empty() {
-                        return Ok(ClipboardContent::Image {
-                            bytes: res.stdout,
-                            source_label: format!("xclip ({mime})"),
-                        });
-                    }
-                    let stderr = String::from_utf8_lossy(&res.stderr);
-                    return Err(ClipboardError::CommandFailed(format!(
-                        "xclip 提取 `{mime}` 失败：{}",
-                        stderr.trim()
-                    )));
-                }
-                Some(MimeChoice::Text(mime)) => {
-                    let mut get = Command::new("xclip");
-                    get.args(["-selection", "clipboard", "-t", &mime, "-o"]);
-                    let res = run_cmd_with_timeout(get, NATIVE_CMD_TIMEOUT)
-                        .await
-                        .map_err(|e| {
-                            ClipboardError::CommandFailed(format!("xclip 读取文本失败：{e}"))
-                        })?;
-                    if res.status.success() {
-                        let text = String::from_utf8_lossy(&res.stdout).into_owned();
-                        if !text.is_empty() {
-                            return Ok(ClipboardContent::Text(text));
-                        }
-                    }
-                }
-                None => return Err(ClipboardError::Empty),
-            }
-        }
-        Ok(out) => probe_notes.push(format!(
-            "xclip: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )),
-        Err(e) => probe_notes.push(format!("xclip: {e}")),
+    let xclip_type = |mime: &str| {
+        vec![
+            "-selection".into(),
+            "clipboard".into(),
+            "-t".into(),
+            mime.into(),
+            "-o".into(),
+        ]
+    };
+    if let Some(content) = read_linux_mime_clipboard(
+        "xclip",
+        &["-selection", "clipboard", "-t", "TARGETS", "-o"],
+        xclip_type,
+        xclip_type,
+        false,
+        &mut probe_notes,
+    )
+    .await?
+    {
+        return Ok(content);
     }
 
     // 3. X11 文本兜底: xsel --clipboard --output
@@ -779,11 +734,7 @@ pub fn read_osc5522_from_tty() -> Result<ClipboardContent, ClipboardError> {
     };
 
     // 第 2 步：携带会话级一次性口令读取选定 MIME 内容
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pw = format!("mizar-{}-{nanos}", std::process::id());
+    let pw = format!("mizar-{}-{}", std::process::id(), now_nanos());
     let req = build_osc5522_read_request(&pw, "mizar", &target_mime);
     writer.write_all(req.as_bytes())?;
     writer.flush()?;
@@ -921,21 +872,20 @@ where
     Fut: Future<Output = Result<ClipboardContent, ClipboardError>>,
 {
     if native_unreachable() {
-        match osc_hook().await {
-            Ok(content) => return Ok(content),
-            Err(osc_err @ ClipboardError::Osc5522Denied) => return Err(osc_err),
-            Err(osc_err @ ClipboardError::Empty) => return Err(osc_err),
+        return match osc_hook().await {
+            Ok(content) => Ok(content),
+            Err(osc_err @ (ClipboardError::Osc5522Denied | ClipboardError::Empty)) => Err(osc_err),
             Err(osc_err) => {
                 // 若 SSH 同时启用了 X11 / Wayland 转发，回落尝试一次原生通道；否则明确汇报 OSC 5522 错误
-                let has_forwarded_display = std::env::var_os("DISPLAY")
-                    .is_some_and(|v| !v.is_empty())
-                    || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+                let has_forwarded_display =
+                    has_non_empty_env("DISPLAY") || has_non_empty_env("WAYLAND_DISPLAY");
                 if has_forwarded_display && let Ok(native) = read_native_clipboard().await {
-                    return Ok(native);
+                    Ok(native)
+                } else {
+                    Err(osc_err)
                 }
-                return Err(osc_err);
             }
-        }
+        };
     }
 
     read_native_clipboard().await

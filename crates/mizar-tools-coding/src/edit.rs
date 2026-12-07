@@ -178,21 +178,16 @@ pub fn create_edit_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
                 .map_err(|e| -> cordis::BoxError { e.into() })?;
 
                 let (diff, (compact_diff, diff_truncated), first_changed_line, used_fuzzy_match, replacements_applied) = result;
-                let structured = json!({
-                    "path": raw_path,
-                    "edits_applied": edit_count,
-                    "replacements_applied": replacements_applied,
-                    "first_changed_line": first_changed_line,
-                    "used_fuzzy_match": used_fuzzy_match,
-                    "diff_truncated": diff_truncated,
-                });
-                let mut details = json!({
+                let base_meta = json!({
                     "path": raw_path,
                     "edits_applied": edit_count,
                     "replacements_applied": replacements_applied,
                     "first_changed_line": first_changed_line,
                     "used_fuzzy_match": used_fuzzy_match,
                 });
+                let mut structured = base_meta.clone();
+                structured["diff_truncated"] = Value::Bool(diff_truncated);
+                let mut details = base_meta;
                 details["diff"] = Value::String(diff);
 
                 let mut summary = if replacements_applied == edit_count {

@@ -7,6 +7,7 @@ pub mod diagnostic;
 pub mod error;
 pub mod sse;
 pub mod types;
+pub mod util;
 
 pub use assembler::BlockAssembler;
 pub use diagnostic::{
@@ -26,3 +27,4 @@ pub use types::{
     ToolSchema, clamp_openai_prompt_cache_key, detect_session_affinity_mode,
     parse_session_affinity_mode, push_header_if_absent, push_session_affinity_headers,
 };
+pub use util::{escape_xml_attr, normalize_lexical, now_millis, sha256_hex, wildcard_matches};

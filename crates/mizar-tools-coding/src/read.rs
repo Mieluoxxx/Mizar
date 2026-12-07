@@ -104,11 +104,32 @@ pub(crate) async fn invalidate_index(path: &Path) {
         .retain(|(key, _)| key.path != canonical);
 }
 
+impl LineIndex {
+    fn record_line(&mut self, line: usize, position: u64, record_checkpoints: bool) {
+        self.total_lines = line;
+        if record_checkpoints && line.is_multiple_of(STRIDE) && self.offsets.len() < MAX_CHECKPOINTS
+        {
+            self.offsets.push(position);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Page {
     lines: Vec<String>,
     bytes: usize,
     line_truncated: bool,
+}
+
+impl Page {
+    fn push_line(&mut self, line: usize, raw: &str) {
+        let clean = raw.strip_suffix('\r').unwrap_or(raw);
+        let (short, capped) = truncate_line(clean, READ_MAX_LINE_CHARS);
+        self.line_truncated |= capped;
+        let numbered = format!("{line}\t{short}");
+        self.bytes += numbered.len() + 1;
+        self.lines.push(numbered);
+    }
 }
 
 async fn scan_page(
@@ -151,23 +172,11 @@ async fn scan_page(
         let buf = reader.fill_buf().await?;
         if buf.is_empty() {
             if unfinished {
-                let selected = room && line >= offset;
-                if selected {
+                if room && line >= offset {
                     utf8.finish().map_err(invalid)?;
-                    let clean = prefix.strip_suffix('\r').unwrap_or(&prefix);
-                    let (short, capped) = truncate_line(clean, READ_MAX_LINE_CHARS);
-                    page.line_truncated |= capped;
-                    let numbered = format!("{line}\t{short}");
-                    page.bytes += numbered.len() + 1;
-                    page.lines.push(numbered);
+                    page.push_line(line, &prefix);
                 }
-                index.total_lines = line;
-                if cached.is_none()
-                    && line.is_multiple_of(STRIDE)
-                    && index.offsets.len() < MAX_CHECKPOINTS
-                {
-                    index.offsets.push(position);
-                }
+                index.record_line(line, position, cached.is_none());
             }
             break;
         }
@@ -205,22 +214,11 @@ async fn scan_page(
                 unfinished = false;
                 if selected {
                     utf8.finish().map_err(invalid)?;
-                    let clean = prefix.strip_suffix('\r').unwrap_or(&prefix);
-                    let (short, capped) = truncate_line(clean, READ_MAX_LINE_CHARS);
-                    page.line_truncated |= capped;
-                    let numbered = format!("{line}\t{short}");
-                    page.bytes += numbered.len() + 1;
-                    page.lines.push(numbered);
+                    page.push_line(line, &prefix);
                     prefix.clear();
                     retained = 0;
                 }
-                index.total_lines = line;
-                if cached.is_none()
-                    && line.is_multiple_of(STRIDE)
-                    && index.offsets.len() < MAX_CHECKPOINTS
-                {
-                    index.offsets.push(position);
-                }
+                index.record_line(line, position, cached.is_none());
                 line += 1;
             } else {
                 unfinished = true;
@@ -345,21 +343,16 @@ pub fn create_read_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
                 let any_line_truncated = page.line_truncated;
 
                 if total_lines == 0 {
+                    let empty_meta = json!({
+                        "path": raw_path,
+                        "start_line": 1,
+                        "end_line": 0,
+                        "total_lines": 0,
+                        "truncated": false,
+                    });
                     return Ok(ToolOutput::text("(empty file)")
-                        .with_structured(json!({
-                            "path": raw_path,
-                            "start_line": 1,
-                            "end_line": 0,
-                            "total_lines": 0,
-                            "truncated": false,
-                        }))
-                        .with_details(json!({
-                            "path": raw_path,
-                            "start_line": 1,
-                            "end_line": 0,
-                            "total_lines": 0,
-                            "truncated": false,
-                        })));
+                        .with_structured(empty_meta.clone())
+                        .with_details(empty_meta));
                 }
 
                 if offset > total_lines {

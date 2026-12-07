@@ -28,6 +28,15 @@ struct SessionFileGuardState {
     pending_calls: HashMap<String, PathBuf>,
 }
 
+impl SessionFileGuardState {
+    fn record_seq(&mut self, canon: PathBuf, seq: u64) {
+        self.last_read_seq
+            .entry(canon)
+            .and_modify(|prev| *prev = (*prev).max(seq))
+            .or_insert(seq);
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct FileGuardTracker {
     sessions: Mutex<HashMap<String, SessionFileGuardState>>,
@@ -47,7 +56,7 @@ fn normalize_tool_path(workspace: Option<&str>, raw_path: &str) -> PathBuf {
     std::fs::canonicalize(&abs).unwrap_or(abs)
 }
 
-fn extract_raw_path(args: &Value) -> Option<&str> {
+pub(crate) fn extract_raw_path(args: &Value) -> Option<&str> {
     args.get("path")
         .or_else(|| args.get("file_path"))
         .and_then(Value::as_str)
@@ -133,10 +142,7 @@ fn ensure_session_initialized(
                     if let Some(canon) = pending_paths.remove(tool_call_id)
                         && !is_error
                     {
-                        st.last_read_seq
-                            .entry(canon)
-                            .and_modify(|prev| *prev = (*prev).max(entry.seq))
-                            .or_insert(entry.seq);
+                        st.record_seq(canon, entry.seq);
                     }
                 }
                 _ => {}
@@ -181,10 +187,7 @@ impl FileGuardTracker {
         let Some(canon) = st.pending_calls.remove(tool_call_id) else {
             return;
         };
-        st.last_read_seq
-            .entry(canon)
-            .and_modify(|prev| *prev = (*prev).max(actual_seq))
-            .or_insert(actual_seq);
+        st.record_seq(canon, actual_seq);
     }
 
     /// `tools/pre-execute`：拦截对未读或已被压出上下文的大文件（>50 行）执行整文件 `write`（`edit` 与嵌套调用放行）。

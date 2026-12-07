@@ -169,18 +169,18 @@ impl CompatConfig {
         if let Some(inc) = self.supports_usage_in_streaming {
             base.include_usage = inc;
         }
-        if let Some(send) = self.send_session_affinity_headers {
-            base.send_session_affinity_headers = Some(send);
-        }
-        if let Some(mode) = self.parsed_session_affinity_mode() {
-            base.session_affinity_mode = Some(mode);
-        }
-        if let Some(long_ret) = self.supports_long_cache_retention {
-            base.supports_long_cache_retention = Some(long_ret);
-        }
-        if let Some(pck) = self.supports_prompt_cache_key {
-            base.supports_prompt_cache_key = Some(pck);
-        }
+        base.send_session_affinity_headers = self
+            .send_session_affinity_headers
+            .or(base.send_session_affinity_headers);
+        base.session_affinity_mode = self
+            .parsed_session_affinity_mode()
+            .or(base.session_affinity_mode);
+        base.supports_long_cache_retention = self
+            .supports_long_cache_retention
+            .or(base.supports_long_cache_retention);
+        base.supports_prompt_cache_key = self
+            .supports_prompt_cache_key
+            .or(base.supports_prompt_cache_key);
         base
     }
 }
@@ -314,6 +314,10 @@ pub fn parse_effort_key(raw: &str) -> Option<ReasoningEffort> {
     }
 }
 
+fn extend_cloned<K: Ord + Clone, V: Clone>(dst: &mut BTreeMap<K, V>, src: &BTreeMap<K, V>) {
+    dst.extend(src.iter().map(|(k, v)| (k.clone(), v.clone())));
+}
+
 impl RouterModelConfig {
     pub fn effective_name(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.id)
@@ -327,9 +331,7 @@ impl RouterModelConfig {
             self.reasoning = Some(reasoning);
         }
         if let Some(map) = &ov.thinking_level_map {
-            for (k, v) in map {
-                self.thinking_level_map.insert(k.clone(), v.clone());
-            }
+            extend_cloned(&mut self.thinking_level_map, map);
         }
         if let Some(input) = &ov.input {
             self.input = input.clone();
@@ -350,9 +352,7 @@ impl RouterModelConfig {
             self.max_tokens = Some(mt);
         }
         if let Some(sp) = &ov.sampling_params {
-            for (k, v) in sp {
-                self.sampling_params.insert(k.clone(), v.clone());
-            }
+            extend_cloned(&mut self.sampling_params, sp);
         }
         if let Some(sp_lvl) = &ov.sampling_params_by_thinking_level {
             for (lvl, map) in sp_lvl {
@@ -360,21 +360,29 @@ impl RouterModelConfig {
                     .sampling_params_by_thinking_level
                     .entry(lvl.clone())
                     .or_default();
-                for (k, v) in map {
-                    dst.insert(k.clone(), v.clone());
-                }
+                extend_cloned(dst, map);
             }
         }
         if let Some(headers) = &ov.headers {
-            for (k, v) in headers {
-                self.headers.insert(k.clone(), v.clone());
-            }
+            extend_cloned(&mut self.headers, headers);
         }
         if let Some(compat) = &ov.compat {
             self.compat = Some(match &self.compat {
                 Some(prev) => prev.merge_overlay(compat),
                 None => compat.clone(),
             });
+        }
+    }
+
+    fn map_thinking_level(&self, eff: ReasoningEffort) -> Option<ReasoningEffort> {
+        match self.thinking_level_map.get(effort_to_key(eff)) {
+            Some(Some(mapped)) => match parse_effort_key(mapped) {
+                Some(ReasoningEffort::Off) => None,
+                other => other.or(Some(eff)),
+            },
+            Some(None) => None,
+            // Pi 规则：未在 thinkingLevelMap 映射的档位默认到 high 为止可用
+            None => (!matches!(eff, ReasoningEffort::XHigh | ReasoningEffort::Max)).then_some(eff),
         }
     }
 
@@ -389,17 +397,7 @@ impl RouterModelConfig {
             return THINKING_ORDER
                 .iter()
                 .copied()
-                .filter(|eff| {
-                    let key = effort_to_key(*eff);
-                    match self.thinking_level_map.get(key) {
-                        Some(Some(mapped)) => {
-                            parse_effort_key(mapped) != Some(ReasoningEffort::Off)
-                        }
-                        Some(None) => false,
-                        // Pi 规则：未在 thinkingLevelMap 映射的档位默认到 high 为止可用
-                        None => !matches!(eff, ReasoningEffort::XHigh | ReasoningEffort::Max),
-                    }
-                })
+                .filter(|&eff| self.map_thinking_level(eff).is_some())
                 .collect();
         }
         if self.reasoning == Some(true) {
@@ -440,21 +438,7 @@ impl RouterModelConfig {
             if self.thinking_level_map.is_empty() {
                 return Some(eff);
             }
-            let key = effort_to_key(eff);
-            match self.thinking_level_map.get(key) {
-                Some(Some(mapped)) => match parse_effort_key(mapped) {
-                    Some(ReasoningEffort::Off) => None,
-                    other => other.or(Some(eff)),
-                },
-                Some(None) => None,
-                None => {
-                    if matches!(eff, ReasoningEffort::XHigh | ReasoningEffort::Max) {
-                        None
-                    } else {
-                        Some(eff)
-                    }
-                }
-            }
+            self.map_thinking_level(eff)
         };
 
         if let Some(exact) = is_supported(requested) {
@@ -508,7 +492,7 @@ impl RouterModelConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ProviderRouteConfig {
     /// 协议类型（兼容 Pi 的 `"api"` 与既有 `"protocol"`）。
@@ -535,29 +519,6 @@ pub struct ProviderRouteConfig {
     pub models: Vec<RouterModelConfig>,
     #[serde(default)]
     pub model_overrides: BTreeMap<String, ModelOverrideConfig>,
-}
-
-impl Default for ProviderRouteConfig {
-    fn default() -> Self {
-        Self {
-            protocol: ProtocolKind::OpenaiCompletions,
-            unsupported_api: None,
-            display_name: None,
-            base_url: None,
-            api_key: None,
-            api_key_env: None,
-            model: None,
-            max_tokens: None,
-            anthropic_version: None,
-            use_bearer_auth: false,
-            thinking_budget_tokens: None,
-            compat: None,
-            supports_max_output_tokens: None,
-            headers: BTreeMap::new(),
-            models: Vec::new(),
-            model_overrides: BTreeMap::new(),
-        }
-    }
 }
 
 impl ProviderRouteConfig {
@@ -714,27 +675,20 @@ fn builtin_env_hint(provider_id: &str) -> Option<&'static str> {
 }
 
 fn normalize_raw_provider(provider_id: &str, raw: RawProviderRouteConfig) -> ProviderRouteConfig {
-    let explicit_api = raw.api.or(raw.protocol);
-    let mut unsupported_api = None;
-
-    let protocol = if let Some(ref api_str) = explicit_api {
-        match parse_protocol_api(api_str) {
-            Ok(p) => p,
-            Err(unknown) => {
-                unsupported_api = Some(unknown);
-                ProtocolKind::OpenaiCompletions
-            }
-        }
-    } else if let Some(model_api) = raw.models.iter().find_map(|m| m.api.as_deref()) {
-        match parse_protocol_api(model_api) {
-            Ok(p) => p,
-            Err(unknown) => {
-                unsupported_api = Some(unknown);
-                ProtocolKind::OpenaiCompletions
-            }
-        }
-    } else {
-        builtin_protocol_hint(provider_id).unwrap_or(ProtocolKind::OpenaiCompletions)
+    let api_candidate = raw
+        .api
+        .as_deref()
+        .or(raw.protocol.as_deref())
+        .or_else(|| raw.models.iter().find_map(|m| m.api.as_deref()));
+    let (protocol, unsupported_api) = match api_candidate {
+        Some(raw_api) => match parse_protocol_api(raw_api) {
+            Ok(p) => (p, None),
+            Err(unknown) => (ProtocolKind::OpenaiCompletions, Some(unknown)),
+        },
+        None => (
+            builtin_protocol_hint(provider_id).unwrap_or(ProtocolKind::OpenaiCompletions),
+            None,
+        ),
     };
 
     let api_key_env = if raw.api_key.is_none() && raw.api_key_env.is_none() {

@@ -177,11 +177,13 @@ impl CompactionRuntime {
         (system_prompt, tools, tools_chars)
     }
 
+    fn overhead_tokens(&self, session_id: &str) -> u64 {
+        let (prompt, _, chars) = self.current_prompt_and_tools(session_id);
+        estimate_text_tokens(&prompt) + (chars as u64).div_ceil(4)
+    }
+
     fn estimated_tokens(&self, session: &Session) -> u64 {
-        estimate_with_overhead(session, || {
-            let (prompt, _, chars) = self.current_prompt_and_tools(&session.id);
-            estimate_text_tokens(&prompt) + (chars as u64).div_ceil(4)
-        })
+        estimate_with_overhead(session, || self.overhead_tokens(&session.id))
     }
 
     /// 探测当前会话上下文压力快照（供 TUI 状态栏、`/stats` 与调试面板展示）。
@@ -386,10 +388,7 @@ impl CompactionRuntime {
                 estimate_projected_tokens(kept, pruned, 0)
             })
         };
-        let current_overhead = || {
-            let (prompt, _, chars) = self.current_prompt_and_tools(&session.id);
-            estimate_text_tokens(&prompt) + (chars as u64).div_ceil(4)
-        };
+        let current_overhead = || self.overhead_tokens(&session.id);
         let tokens_before = if force_overflow {
             resident_overhead + history_tokens(None)
         } else {
@@ -633,6 +632,20 @@ fn build_summary_preview(summary: &str, max_chars: usize) -> String {
     format!("{head}…")
 }
 
+fn register_effect(
+    ctx: &Context,
+    label: &str,
+    register: impl FnOnce() -> Result<cordis::DisposableHandle, CordisError>,
+) -> Result<(), CordisError> {
+    ctx.effect(label, move || {
+        let h = register()?;
+        Ok::<_, CordisError>(Some(Cleanup::async_fn(move || async move {
+            h.dispose().await;
+        })))
+    })?;
+    Ok(())
+}
+
 impl Service for CompactionRuntime {
     type Config = CompactionConfig;
 
@@ -662,158 +675,120 @@ impl Service for CompactionRuntime {
         let ctx = ctx.clone();
         Box::pin(async move {
             // 1. 步前自动执行 cache-aware 尾部剪枝与水位检查（priority = -20）
-            {
-                let rt = Arc::clone(&self);
-                let c = ctx.clone();
-                ctx.effect("compaction.pre-step", move || {
-                    let h = c.on_serial_with::<AgentPreStepEvent, (), _, _>(
-                        EVENT_AGENT_PRE_STEP,
-                        move |ev: AgentPreStepEvent| {
-                            let rt = Arc::clone(&rt);
-                            async move {
-                                rt.handle_pre_step(&ev).await;
-                                None
-                            }
-                        },
-                        cordis::EventOptions {
-                            priority: -20,
-                            ..Default::default()
-                        },
-                    )?;
-                    Ok::<_, CordisError>(Some(Cleanup::async_fn(move || async move {
-                        h.dispose().await;
-                    })))
-                })?;
-            }
+            let rt = Arc::clone(&self);
+            register_effect(&ctx, "compaction.pre-step", || {
+                ctx.on_serial_with::<AgentPreStepEvent, (), _, _>(
+                    EVENT_AGENT_PRE_STEP,
+                    move |ev: AgentPreStepEvent| {
+                        let rt = Arc::clone(&rt);
+                        async move {
+                            rt.handle_pre_step(&ev).await;
+                            None
+                        }
+                    },
+                    cordis::EventOptions {
+                        priority: -20,
+                        ..Default::default()
+                    },
+                )
+            })?;
 
             // 2. 步后记录 answeredRoute
-            {
-                let meta = Arc::clone(&self.sessions_meta);
-                let c = ctx.clone();
-                ctx.effect("compaction.step-end", move || {
-                    let h = c.on(EVENT_AGENT_STEP_END, move |ev: &AgentStepEndEvent| {
-                        if matches!(ev.outcome, StepOutcome::Completed | StepOutcome::ToolCalls)
-                            && (ev.provider.is_some() || ev.model.is_some())
-                        {
-                            let mut guard = meta.lock().unwrap();
-                            let entry = guard.entry(ev.session.id.clone()).or_default();
-                            entry.last_answered_route =
-                                Some((ev.provider.clone(), ev.model.clone()));
-                        }
-                    })?;
-                    Ok::<_, CordisError>(Some(Cleanup::async_fn(move || async move {
-                        h.dispose().await;
-                    })))
-                })?;
-            }
+            let meta = Arc::clone(&self.sessions_meta);
+            register_effect(&ctx, "compaction.step-end", || {
+                ctx.on(EVENT_AGENT_STEP_END, move |ev: &AgentStepEndEvent| {
+                    if matches!(ev.outcome, StepOutcome::Completed | StepOutcome::ToolCalls)
+                        && (ev.provider.is_some() || ev.model.is_some())
+                    {
+                        let mut guard = meta.lock().unwrap();
+                        let entry = guard.entry(ev.session.id.clone()).or_default();
+                        entry.last_answered_route = Some((ev.provider.clone(), ev.model.clone()));
+                    }
+                })
+            })?;
 
             // 3. 溢出与隐性连续截断自动恢复
-            {
-                let rt = Arc::clone(&self);
-                let c = ctx.clone();
-                ctx.effect("compaction.overflow", move || {
-                    let h = c.on_serial::<AgentContextOverflowEvent, bool, _, _>(
-                        EVENT_AGENT_CONTEXT_OVERFLOW,
-                        move |ev: AgentContextOverflowEvent| {
-                            let rt = Arc::clone(&rt);
-                            async move { Some(rt.handle_overflow(&ev).await) }
-                        },
-                    )?;
-                    Ok::<_, CordisError>(Some(Cleanup::async_fn(move || async move {
-                        h.dispose().await;
-                    })))
-                })?;
-            }
+            let rt = Arc::clone(&self);
+            register_effect(&ctx, "compaction.overflow", || {
+                ctx.on_serial::<AgentContextOverflowEvent, bool, _, _>(
+                    EVENT_AGENT_CONTEXT_OVERFLOW,
+                    move |ev: AgentContextOverflowEvent| {
+                        let rt = Arc::clone(&rt);
+                        async move { Some(rt.handle_overflow(&ev).await) }
+                    },
+                )
+            })?;
 
             // 4. 统一 `write` 写前读守卫（>50 行首读要求 + 压后陈旧整文件覆写拦截）
-            {
-                let guards = Arc::clone(&self.file_guards);
-                let c = ctx.clone();
-                let c_inner = ctx.clone();
-                ctx.effect("compaction.pre-execute-guard", move || {
-                    let h =
-                        c.on_waterfall(
-                            EVENT_TOOLS_PRE_EXECUTE,
-                            move |exec: ToolExecution,
-                                  next: Next<
-                                ToolExecution,
-                                BoxFuture<'static, PreExecuteDecision>,
-                            >| {
-                                let guards = Arc::clone(&guards);
-                                let ctx_ref = c_inner.clone();
-                                Box::pin(async move {
-                                    if let Ok(sessions) = ctx_ref.sessions() {
-                                        let decision = guards.check_pre_execute(&exec, &sessions);
-                                        if !decision.allow {
-                                            return decision;
-                                        }
-                                    }
-                                    next.call(exec).await
-                                })
-                                    as BoxFuture<'static, PreExecuteDecision>
-                            },
-                        )?;
-                    Ok::<_, CordisError>(Some(Cleanup::async_fn(move || async move {
-                        h.dispose().await;
-                    })))
-                })?;
-            }
+            let guards = Arc::clone(&self.file_guards);
+            let c_pre = ctx.clone();
+            register_effect(&ctx, "compaction.pre-execute-guard", || {
+                ctx.on_waterfall(
+                    EVENT_TOOLS_PRE_EXECUTE,
+                    move |exec: ToolExecution,
+                          next: Next<ToolExecution, BoxFuture<'static, PreExecuteDecision>>| {
+                        let guards = Arc::clone(&guards);
+                        let ctx_ref = c_pre.clone();
+                        Box::pin(async move {
+                            if let Ok(sessions) = ctx_ref.sessions() {
+                                let decision = guards.check_pre_execute(&exec, &sessions);
+                                if !decision.allow {
+                                    return decision;
+                                }
+                            }
+                            next.call(exec).await
+                        }) as BoxFuture<'static, PreExecuteDecision>
+                    },
+                )
+            })?;
 
             // 5. 追踪成功 `read`/`write` 的文件可见序号
-            {
-                let guards = Arc::clone(&self.file_guards);
-                let c = ctx.clone();
-                let c_inner = ctx.clone();
-                ctx.effect("compaction.post-execute-guard", move || {
-                    let h = c.on_waterfall(
-                        EVENT_TOOLS_POST_EXECUTE,
-                        move |input: PostExecuteInput,
-                              next: Next<PostExecuteInput, BoxFuture<'static, ToolResult>>| {
-                            let guards = Arc::clone(&guards);
-                            let ctx_ref = c_inner.clone();
-                            Box::pin(async move {
-                                let access = crate::guards::FileAccess::from_execution(&input.exec);
-                                let res = next.call(input).await;
-                                if !res.is_error && !res.blocked && let Some(access) = access && let Ok(sessions) = ctx_ref.sessions() {
-                                    guards.record_access(access, &sessions);
-                                }
-                                res
-                            }) as BoxFuture<'static, ToolResult>
-                        },
-                    )?;
-                    Ok::<_, CordisError>(Some(Cleanup::async_fn(move || async move {
-                        h.dispose().await;
-                    })))
-                })?;
-            }
+            let guards = Arc::clone(&self.file_guards);
+            let c_post = ctx.clone();
+            register_effect(&ctx, "compaction.post-execute-guard", || {
+                ctx.on_waterfall(
+                    EVENT_TOOLS_POST_EXECUTE,
+                    move |input: PostExecuteInput,
+                          next: Next<PostExecuteInput, BoxFuture<'static, ToolResult>>| {
+                        let guards = Arc::clone(&guards);
+                        let ctx_ref = c_post.clone();
+                        Box::pin(async move {
+                            let access = crate::guards::FileAccess::from_execution(&input.exec);
+                            let res = next.call(input).await;
+                            if !res.is_error
+                                && !res.blocked
+                                && let Some(access) = access
+                                && let Ok(sessions) = ctx_ref.sessions()
+                            {
+                                guards.record_access(access, &sessions);
+                            }
+                            res
+                        }) as BoxFuture<'static, ToolResult>
+                    },
+                )
+            })?;
 
             // 6. 追踪会话真实落盘序号，对齐 FileGuardTracker 的 `last_read_seq`
-            {
-                let guards = Arc::clone(&self.file_guards);
-                let c = ctx.clone();
-                ctx.effect("compaction.session-event-seq", move || {
-                    let h = c.on(
-                        mizar_session::EVENT_SESSION_EVENT,
-                        move |ev: &mizar_session::SessionEventPayload| {
-                            if let mizar_session::SessionEvent::ToolResult {
+            let guards = Arc::clone(&self.file_guards);
+            register_effect(&ctx, "compaction.session-event-seq", || {
+                ctx.on(
+                    mizar_session::EVENT_SESSION_EVENT,
+                    move |ev: &mizar_session::SessionEventPayload| {
+                        if let mizar_session::SessionEvent::ToolResult {
+                            tool_call_id,
+                            is_error: false,
+                            ..
+                        } = &ev.entry.event
+                        {
+                            guards.reconcile_tool_result_seq(
+                                &ev.session.id,
                                 tool_call_id,
-                                is_error: false,
-                                ..
-                            } = &ev.entry.event
-                            {
-                                guards.reconcile_tool_result_seq(
-                                    &ev.session.id,
-                                    tool_call_id,
-                                    ev.entry.seq,
-                                );
-                            }
-                        },
-                    )?;
-                    Ok::<_, CordisError>(Some(Cleanup::async_fn(move || async move {
-                        h.dispose().await;
-                    })))
-                })?;
-            }
+                                ev.entry.seq,
+                            );
+                        }
+                    },
+                )
+            })?;
 
             Ok(())
         })

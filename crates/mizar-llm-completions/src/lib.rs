@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cordis::{BoxError, BoxFuture, Cleanup, Context, Inject, Plugin};
-use futures::channel::mpsc;
 use mizar_llm::{
     BoxChunkStream, CacheRetention, ContentBlock, ContentBlockKind, FinishReason, GenerateOptions,
     ImageAttachment, LlmAdapter, LlmContextExt, LlmError, LlmErrorCode, Message, ModelCatalog,
@@ -18,8 +17,9 @@ use mizar_llm::{
     resolve_cache_retention,
 };
 use mizar_llm_http::{
-    DEFAULT_IDLE_TIMEOUT, SseRequest, SseStreamDecoder, discover_models_http, resolve_credential,
-    shared_http_client, spawn_sse_stream, trim_base_url,
+    DEFAULT_IDLE_TIMEOUT, SseRequest, SseStreamDecoder, discover_models_or_cached,
+    error_chunk_stream, provider_info, resolve_credential, shared_http_client, spawn_sse_stream,
+    trim_base_url,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -317,11 +317,12 @@ pub fn build_request_body(
         match config.compat.thinking_format {
             ThinkingFormat::None => {}
             ThinkingFormat::DeepSeek => {
-                if effort == ReasoningEffort::Off {
-                    body["thinking"] = json!({ "type": "disabled" });
+                let mode = if effort == ReasoningEffort::Off {
+                    "disabled"
                 } else {
-                    body["thinking"] = json!({ "type": "enabled" });
-                }
+                    "enabled"
+                };
+                body["thinking"] = json!({ "type": mode });
             }
             ThinkingFormat::OpenAI => {
                 if effort != ReasoningEffort::Off {
@@ -434,48 +435,20 @@ struct ChunkFunctionDelta {
     arguments: Option<String>,
 }
 
-enum CompletionsBlockKind {
-    Text(String),
-    Reasoning(String),
-    ToolCall {
-        id: String,
-        name: String,
-        args: String,
-    },
-}
-
-struct OpenBlock {
-    index: usize,
-    kind: CompletionsBlockKind,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CompletionsEventPhase {
-    Streaming,
-    Done,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CompletionsFinishPhase {
-    Pending,
-    Emitted,
-}
-
 /// OpenAI Chat Completions SSE 解码器。
 pub struct CompletionsSseDecoder {
     provider: String,
     model: String,
     response_id: Option<String>,
     response_model: Option<String>,
-    next_index: usize,
     reasoning_idx: Option<usize>,
     text_idx: Option<usize>,
     tool_map: HashMap<usize, usize>,
-    blocks: Vec<OpenBlock>,
+    blocks: Vec<ContentBlock>,
     usage: Option<TokenUsage>,
     finish_reason: Option<String>,
-    event_phase: CompletionsEventPhase,
-    finish_phase: CompletionsFinishPhase,
+    done: bool,
+    finished: bool,
 }
 
 impl CompletionsSseDecoder {
@@ -485,15 +458,14 @@ impl CompletionsSseDecoder {
             model: model.into(),
             response_id: None,
             response_model: None,
-            next_index: 0,
             reasoning_idx: None,
             text_idx: None,
             tool_map: HashMap::new(),
             blocks: Vec::new(),
             usage: None,
             finish_reason: None,
-            event_phase: CompletionsEventPhase::Streaming,
-            finish_phase: CompletionsFinishPhase::Pending,
+            done: false,
+            finished: false,
         }
     }
 
@@ -502,25 +474,65 @@ impl CompletionsSseDecoder {
         kind: ContentBlockKind,
         emit: &mut dyn FnMut(StreamChunk) -> bool,
     ) -> Option<usize> {
-        let idx = self.next_index;
-        self.next_index += 1;
-        let state = match kind {
-            ContentBlockKind::Text => CompletionsBlockKind::Text(String::new()),
-            ContentBlockKind::Reasoning => CompletionsBlockKind::Reasoning(String::new()),
-            ContentBlockKind::ToolCall => CompletionsBlockKind::ToolCall {
+        let idx = self.blocks.len();
+        let block = match kind {
+            ContentBlockKind::Text => ContentBlock::Text {
+                text: String::new(),
+            },
+            ContentBlockKind::Reasoning => ContentBlock::Reasoning {
+                text: String::new(),
+            },
+            ContentBlockKind::ToolCall => ContentBlock::ToolCall {
                 id: String::new(),
                 name: String::new(),
-                args: String::new(),
+                arguments: String::new(),
             },
         };
-        self.blocks.push(OpenBlock {
-            index: idx,
-            kind: state,
-        });
-        if !emit(StreamChunk::BlockStart { index: idx, kind }) {
-            return None;
+        self.blocks.push(block);
+        emit(StreamChunk::BlockStart { index: idx, kind }).then_some(idx)
+    }
+
+    fn push_stream_text(
+        &mut self,
+        is_reasoning: bool,
+        text: String,
+        emit: &mut dyn FnMut(StreamChunk) -> bool,
+    ) -> bool {
+        let existing = if is_reasoning {
+            self.reasoning_idx
+        } else {
+            self.text_idx
+        };
+        let idx = match existing {
+            Some(i) => i,
+            None => {
+                let kind = if is_reasoning {
+                    ContentBlockKind::Reasoning
+                } else {
+                    ContentBlockKind::Text
+                };
+                let Some(i) = self.alloc_block(kind, emit) else {
+                    return false;
+                };
+                if is_reasoning {
+                    self.reasoning_idx = Some(i);
+                } else {
+                    self.text_idx = Some(i);
+                }
+                i
+            }
+        };
+        if let ContentBlock::Reasoning { text: buf } | ContentBlock::Text { text: buf } =
+            &mut self.blocks[idx]
+        {
+            buf.push_str(&text);
         }
-        Some(idx)
+        let chunk = if is_reasoning {
+            StreamChunk::ReasoningDelta { index: idx, text }
+        } else {
+            StreamChunk::TextDelta { index: idx, text }
+        };
+        emit(chunk)
     }
 
     fn map_finish_reason(&self) -> FinishReason {
@@ -536,7 +548,7 @@ impl CompletionsSseDecoder {
                 if self
                     .blocks
                     .iter()
-                    .any(|b| matches!(b.kind, CompletionsBlockKind::ToolCall { .. }))
+                    .any(|b| b.kind() == ContentBlockKind::ToolCall)
                 {
                     FinishReason::ToolCalls
                 } else {
@@ -553,7 +565,7 @@ impl SseStreamDecoder for CompletionsSseDecoder {
         event: SseEvent,
         emit: &mut dyn FnMut(StreamChunk) -> bool,
     ) -> Result<bool, LlmError> {
-        if self.event_phase == CompletionsEventPhase::Done {
+        if self.done {
             return Ok(true);
         }
         let data = event.data.trim();
@@ -562,7 +574,7 @@ impl SseStreamDecoder for CompletionsSseDecoder {
         }
         if data == "[DONE]" {
             self.on_eof_without_done()?;
-            self.event_phase = CompletionsEventPhase::Done;
+            self.done = true;
             return Ok(true);
         }
 
@@ -610,47 +622,16 @@ impl SseStreamDecoder for CompletionsSseDecoder {
 
         if let Some(reasoning) = delta.reasoning_content.or(delta.reasoning)
             && !reasoning.is_empty()
+            && !self.push_stream_text(true, reasoning, emit)
         {
-            let idx = match self.reasoning_idx {
-                Some(i) => i,
-                None => {
-                    let Some(i) = self.alloc_block(ContentBlockKind::Reasoning, emit) else {
-                        return Ok(true);
-                    };
-                    self.reasoning_idx = Some(i);
-                    i
-                }
-            };
-            if let CompletionsBlockKind::Reasoning(ref mut buf) = self.blocks[idx].kind {
-                buf.push_str(&reasoning);
-            }
-            if !emit(StreamChunk::ReasoningDelta {
-                index: idx,
-                text: reasoning,
-            }) {
-                return Ok(true);
-            }
+            return Ok(true);
         }
 
         if let Some(text) = delta.content
             && !text.is_empty()
+            && !self.push_stream_text(false, text, emit)
         {
-            let idx = match self.text_idx {
-                Some(i) => i,
-                None => {
-                    let Some(i) = self.alloc_block(ContentBlockKind::Text, emit) else {
-                        return Ok(true);
-                    };
-                    self.text_idx = Some(i);
-                    i
-                }
-            };
-            if let CompletionsBlockKind::Text(ref mut buf) = self.blocks[idx].kind {
-                buf.push_str(&text);
-            }
-            if !emit(StreamChunk::TextDelta { index: idx, text }) {
-                return Ok(true);
-            }
+            return Ok(true);
         }
 
         for part in delta.tool_calls {
@@ -671,11 +652,11 @@ impl SseStreamDecoder for CompletionsSseDecoder {
                     i
                 }
             };
-            if let CompletionsBlockKind::ToolCall {
-                id: ref mut tool_id,
-                name: ref mut tool_name,
-                args: ref mut tool_args,
-            } = self.blocks[idx].kind
+            if let ContentBlock::ToolCall {
+                id: tool_id,
+                name: tool_name,
+                arguments: tool_args,
+            } = &mut self.blocks[idx]
             {
                 if let Some(id) = &id {
                     tool_id.clone_from(id);
@@ -713,20 +694,26 @@ impl SseStreamDecoder for CompletionsSseDecoder {
     }
 
     fn on_finish(&mut self, emit: &mut dyn FnMut(StreamChunk) -> bool) -> Result<(), LlmError> {
-        if self.finish_phase == CompletionsFinishPhase::Emitted {
+        if self.finished {
             return Ok(());
         }
         self.on_eof_without_done()?;
         let reason = self.map_finish_reason();
-        if !matches!(reason, FinishReason::MaxTokens | FinishReason::Error { .. }) {
-            for b in &self.blocks {
-                if let CompletionsBlockKind::ToolCall { name, id, args } = &b.kind {
+        let drop_tools = matches!(reason, FinishReason::MaxTokens | FinishReason::Error { .. });
+        if !drop_tools {
+            for block in &self.blocks {
+                if let ContentBlock::ToolCall {
+                    name,
+                    id,
+                    arguments,
+                } = block
+                {
                     if id.is_empty() || name.is_empty() {
                         return Err(LlmError::transport(
                             "completions stream ended before tool id or name",
                         ));
                     }
-                    match serde_json::from_str(args) {
+                    match serde_json::from_str(arguments) {
                         Ok(Value::Object(_)) => {}
                         Err(e) if e.is_eof() => {
                             return Err(LlmError::transport(format!(
@@ -742,28 +729,15 @@ impl SseStreamDecoder for CompletionsSseDecoder {
                 }
             }
         }
-        self.finish_phase = CompletionsFinishPhase::Emitted;
+        self.finished = true;
 
-        for b in &self.blocks {
-            let block = match &b.kind {
-                CompletionsBlockKind::Text(text) => ContentBlock::Text { text: text.clone() },
-                CompletionsBlockKind::Reasoning(text) => {
-                    ContentBlock::Reasoning { text: text.clone() }
-                }
-                CompletionsBlockKind::ToolCall { id, name, args } => {
-                    if matches!(reason, FinishReason::MaxTokens | FinishReason::Error { .. }) {
-                        continue;
-                    }
-                    ContentBlock::ToolCall {
-                        id: id.clone(),
-                        name: name.clone(),
-                        arguments: args.clone(),
-                    }
-                }
-            };
+        for (index, block) in self.blocks.iter().enumerate() {
+            if drop_tools && block.kind() == ContentBlockKind::ToolCall {
+                continue;
+            }
             if !emit(StreamChunk::BlockEnd {
-                index: b.index,
-                block,
+                index,
+                block: block.clone(),
             }) {
                 return Ok(());
             }
@@ -878,16 +852,12 @@ impl LlmAdapter for CompletionsAdapter {
     }
 
     fn info(&self) -> Option<ProviderInfo> {
-        Some(ProviderInfo {
-            id: self.config.provider.clone(),
-            name: self
-                .config
-                .display_name
-                .clone()
-                .unwrap_or_else(|| self.config.provider.clone()),
-            protocol: PROTOCOL_COMPLETIONS.to_string(),
-            models: self.models.as_slice().to_vec(),
-        })
+        Some(provider_info(
+            &self.config.provider,
+            self.config.display_name.as_deref(),
+            PROTOCOL_COMPLETIONS,
+            &self.models,
+        ))
     }
 
     fn discover_models(&self) -> BoxFuture<'static, Result<Vec<ModelInfo>, LlmError>> {
@@ -898,28 +868,22 @@ impl LlmAdapter for CompletionsAdapter {
         &self,
         extra_headers: &[(String, String)],
     ) -> BoxFuture<'static, Result<Vec<ModelInfo>, LlmError>> {
-        if !self.models.as_slice().is_empty() {
-            let models = self.models.as_slice().to_vec();
-            return Box::pin(async move { Ok(models) });
-        }
-        let api_key = match self.resolve_api_key() {
-            Ok(k) => k,
-            Err(e) => return Box::pin(async move { Err(e) }),
+        let (url, headers) = if self.models.as_slice().is_empty() {
+            (
+                format!("{}/models", trim_base_url(&self.config.base_url)),
+                self.resolve_api_key()
+                    .map(|k| self.build_headers(k.as_deref(), extra_headers, None)),
+            )
+        } else {
+            (String::new(), Ok(Vec::new()))
         };
-        let url = format!("{}/models", trim_base_url(&self.config.base_url));
-        let headers = self.build_headers(api_key.as_deref(), extra_headers, None);
-        let client = self.client.clone();
-        Box::pin(async move { discover_models_http(&client, &url, &headers).await })
+        discover_models_or_cached(&self.models, &self.client, url, headers)
     }
 
     fn stream(&self, options: GenerateOptions) -> BoxChunkStream {
         let api_key = match self.resolve_api_key() {
             Ok(k) => k,
-            Err(err) => {
-                let (tx, rx) = mpsc::unbounded();
-                let _ = tx.unbounded_send(Err(err));
-                return Box::pin(rx);
-            }
+            Err(err) => return error_chunk_stream(err),
         };
 
         let model = options

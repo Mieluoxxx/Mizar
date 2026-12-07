@@ -556,18 +556,20 @@ impl AppState {
         emit_program_status(state, kind, message);
     }
 
-    pub fn apply_terminal_colors(&mut self, probed: TerminalColors) {
-        self.probed_colors = probed;
+    fn refresh_theme(&mut self) {
         self.theme = Theme::from_preset(self.theme_preset, Some(&self.probed_colors));
         self.item_cache.clear();
         self.welcome_revision = self.welcome_revision.wrapping_add(1);
     }
 
+    pub fn apply_terminal_colors(&mut self, probed: TerminalColors) {
+        self.probed_colors = probed;
+        self.refresh_theme();
+    }
+
     pub fn set_theme_preset(&mut self, preset: ThemePreset) {
         self.theme_preset = preset;
-        self.theme = Theme::from_preset(preset, Some(&self.probed_colors));
-        self.item_cache.clear();
-        self.welcome_revision = self.welcome_revision.wrapping_add(1);
+        self.refresh_theme();
     }
 
     pub fn set_flash(&mut self, msg: impl Into<String>) {
@@ -1297,25 +1299,46 @@ impl AppState {
         dropped
     }
 
-    /// 立即发送队首：打断当前回合，在 `RunFinished` 后直接发出。
-    pub(super) fn steer_queue_head(&mut self) -> AppAction {
-        let Some(item) = self.dequeue_next() else {
-            return AppAction::None;
-        };
+    pub(super) fn prompt_action(
+        text: String,
+        images: Vec<ImageAttachment>,
+        steer: bool,
+    ) -> AppAction {
+        match (steer, images.is_empty()) {
+            (true, true) => AppAction::SteerPrompt(text),
+            (true, false) => AppAction::SteerPromptWithImages { text, images },
+            (false, true) => AppAction::SubmitPrompt(text),
+            (false, false) => AppAction::SubmitPromptWithImages { text, images },
+        }
+    }
+
+    pub(super) fn dispatch_queued_item(
+        &mut self,
+        item: QueuedPrompt,
+        steer: bool,
+        flash: Option<&str>,
+    ) -> AppAction {
         if !item.images.is_empty() && !self.active_model_supports_images() {
             self.input.restore_queued_draft(item.text, item.images);
             self.reject_unsupported_images_notice();
             return AppAction::None;
         }
-        self.set_flash("⚡ 正在中断当前回合并立即发送队列消息…");
-        if item.images.is_empty() {
-            AppAction::SteerPrompt(item.text)
-        } else {
-            AppAction::SteerPromptWithImages {
-                text: item.text,
-                images: item.images.into_iter().map(|(_, img)| img).collect(),
-            }
+        if let Some(msg) = flash {
+            self.set_flash(msg);
         }
+        if !steer {
+            self.push_user_message(&item.text);
+        }
+        let images = item.images.into_iter().map(|(_, img)| img).collect();
+        Self::prompt_action(item.text, images, steer)
+    }
+
+    /// 立即发送队首：打断当前回合，在 `RunFinished` 后直接发出。
+    pub(super) fn steer_queue_head(&mut self) -> AppAction {
+        let Some(item) = self.dequeue_next() else {
+            return AppAction::None;
+        };
+        self.dispatch_queued_item(item, true, Some("⚡ 正在中断当前回合并立即发送队列消息…"))
     }
 
     /// 空闲时把队首当作普通消息发出（唤醒中断后滞留的队列）。
@@ -1323,20 +1346,7 @@ impl AppState {
         let Some(item) = self.dequeue_next() else {
             return AppAction::None;
         };
-        if !item.images.is_empty() && !self.active_model_supports_images() {
-            self.input.restore_queued_draft(item.text, item.images);
-            self.reject_unsupported_images_notice();
-            return AppAction::None;
-        }
-        self.push_user_message(&item.text);
-        if item.images.is_empty() {
-            AppAction::SubmitPrompt(item.text)
-        } else {
-            AppAction::SubmitPromptWithImages {
-                text: item.text,
-                images: item.images.into_iter().map(|(_, img)| img).collect(),
-            }
-        }
+        self.dispatch_queued_item(item, false, None)
     }
 }
 

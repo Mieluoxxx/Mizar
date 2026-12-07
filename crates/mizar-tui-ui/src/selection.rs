@@ -109,7 +109,7 @@ impl SelectionGeometry {
     }
 }
 
-fn rect_contains(r: Rect, col: u16, row: u16) -> bool {
+pub(crate) fn rect_contains(r: Rect, col: u16, row: u16) -> bool {
     col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height
 }
 
@@ -144,6 +144,26 @@ impl SelectionState {
         self.pane = None;
         self.fence = None;
         self.origin_unit = None;
+    }
+
+    fn set_unit_selection(&mut self, start: CellPoint, end: CellPoint) {
+        self.origin_unit = Some((start, end));
+        self.anchor = Some(start);
+        self.focus = Some(end);
+    }
+
+    fn extend_unit_selection(&mut self, unit_start: CellPoint, unit_end: CellPoint) {
+        if let Some((orig_start, orig_end)) = self.origin_unit {
+            if (unit_start.row, unit_start.col) < (orig_start.row, orig_start.col) {
+                self.anchor = Some(orig_end);
+                self.focus = Some(unit_start);
+            } else {
+                self.anchor = Some(orig_start);
+                self.focus = Some(unit_end);
+            }
+        } else {
+            self.focus = Some(unit_end);
+        }
     }
 
     pub fn start_press(
@@ -188,16 +208,8 @@ impl SelectionState {
         match self.click_count {
             2 => {
                 self.granularity = SelectionGranularity::Word;
-                let (start_c, end_c) = if let Some(b) = buf {
-                    expand_word_bounds(b, rect, col, row)
-                } else {
-                    (col, col)
-                };
-                let u_start = CellPoint { col: start_c, row };
-                let u_end = CellPoint { col: end_c, row };
-                self.origin_unit = Some((u_start, u_end));
-                self.anchor = Some(u_start);
-                self.focus = Some(u_end);
+                let (c0, c1) = buf.map_or((col, col), |b| expand_word_bounds(b, rect, col, row));
+                self.set_unit_selection(CellPoint { col: c0, row }, CellPoint { col: c1, row });
             }
             3 => {
                 self.granularity = SelectionGranularity::Line;
@@ -205,11 +217,7 @@ impl SelectionState {
                     .row_meta(pane, row)
                     .map(|m| (m.col_start, m.col_end.saturating_sub(1)))
                     .unwrap_or((rect.x, (rect.x + rect.width).saturating_sub(1)));
-                let u_start = CellPoint { col: c0, row };
-                let u_end = CellPoint { col: c1, row };
-                self.origin_unit = Some((u_start, u_end));
-                self.anchor = Some(u_start);
-                self.focus = Some(u_end);
+                self.set_unit_selection(CellPoint { col: c0, row }, CellPoint { col: c1, row });
             }
             _ => {
                 self.granularity = SelectionGranularity::Char;
@@ -241,30 +249,19 @@ impl SelectionState {
                 });
             }
             SelectionGranularity::Word => {
-                let (w_start, w_end) = if let Some(b) = buf {
+                let (c0, c1) = buf.map_or((clamped_col, clamped_col), |b| {
                     expand_word_bounds(b, fence, clamped_col, clamped_row)
-                } else {
-                    (clamped_col, clamped_col)
-                };
-                let cur_start = CellPoint {
-                    col: w_start,
-                    row: clamped_row,
-                };
-                let cur_end = CellPoint {
-                    col: w_end,
-                    row: clamped_row,
-                };
-                if let Some((orig_start, orig_end)) = self.origin_unit {
-                    if (cur_start.row, cur_start.col) < (orig_start.row, orig_start.col) {
-                        self.anchor = Some(orig_end);
-                        self.focus = Some(cur_start);
-                    } else {
-                        self.anchor = Some(orig_start);
-                        self.focus = Some(cur_end);
-                    }
-                } else {
-                    self.focus = Some(cur_end);
-                }
+                });
+                self.extend_unit_selection(
+                    CellPoint {
+                        col: c0,
+                        row: clamped_row,
+                    },
+                    CellPoint {
+                        col: c1,
+                        row: clamped_row,
+                    },
+                );
             }
             SelectionGranularity::Line => {
                 let row_start = CellPoint {
@@ -275,17 +272,7 @@ impl SelectionState {
                     col: fence.x + fence.width - 1,
                     row: clamped_row,
                 };
-                if let Some((orig_start, orig_end)) = self.origin_unit {
-                    if clamped_row < orig_start.row {
-                        self.anchor = Some(orig_end);
-                        self.focus = Some(row_start);
-                    } else {
-                        self.anchor = Some(orig_start);
-                        self.focus = Some(row_end);
-                    }
-                } else {
-                    self.focus = Some(row_end);
-                }
+                self.extend_unit_selection(row_start, row_end);
             }
         }
     }
@@ -541,7 +528,7 @@ fn write_native_clipboard(text: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-fn encode_base64(input: &[u8]) -> String {
+pub(crate) fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {

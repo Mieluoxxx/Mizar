@@ -78,7 +78,7 @@ pub fn is_cjk_punctuation(ch: char) -> bool {
 }
 
 pub fn is_opening_wrapper(ch: char) -> bool {
-    matches!(ch, '(' | '[' | '{' | '<' | '`' | '"' | '\'')
+    matching_closer(ch).is_some()
 }
 
 pub fn matching_closer(opener: char) -> Option<char> {
@@ -103,76 +103,65 @@ fn is_unquoted_token_stop(ch: char) -> bool {
     ch.is_whitespace() || is_cjk_punctuation(ch)
 }
 
+fn has_mention_boundary(text: &str, at: usize) -> bool {
+    text[..at]
+        .chars()
+        .next_back()
+        .is_none_or(is_mention_boundary_char)
+}
+
 /// 剥离末尾合法的 `#L7` 或 `#L7-9` 行范围后缀。
 ///
 /// 对非法范围（如 `#L0`、`#L14-12`、空路径 `#L5`）返回 `None`，由调用方将其视为普通字面路径。
 pub fn split_line_suffix(raw: &str) -> Option<(&str, usize, usize)> {
-    let hash_pos = raw.rfind("#L")?;
-    let path = &raw[..hash_pos];
-    if path.is_empty() {
+    let (path, rest) = raw.rsplit_once("#L")?;
+    if path.is_empty() || rest.is_empty() {
         return None;
     }
-    let rest = &raw[hash_pos + 2..];
-    if rest.is_empty() {
-        return None;
-    }
-    let (start_s, end_s) = match rest.split_once('-') {
-        Some((a, b)) => (a, Some(b)),
-        None => (rest, None),
+    let parse_digits = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<usize>().ok())
+            .flatten()
     };
-    if !start_s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let start_line: usize = start_s.parse().ok()?;
-    let end_line: usize = match end_s {
-        Some(b) => {
-            if b.is_empty() || !b.bytes().all(|ch| ch.is_ascii_digit()) {
-                return None;
-            }
-            b.parse().ok()?
+    let (start_line, end_line) = match rest.split_once('-') {
+        Some((a, b)) => (parse_digits(a)?, parse_digits(b)?),
+        None => {
+            let s = parse_digits(rest)?;
+            (s, s)
         }
-        None => start_line,
     };
-    if start_line < 1 || end_line < start_line {
-        return None;
-    }
-    Some((path, start_line, end_line))
+    (start_line >= 1 && end_line >= start_line).then_some((path, start_line, end_line))
 }
 
 fn trim_unmatched_closer(
     text: &str,
     token_start: usize,
-    mut end: usize,
+    end: usize,
     opener: Option<char>,
 ) -> usize {
-    let Some(closer) = opener.and_then(matching_closer) else {
+    let Some(open_char) = opener else {
         return end;
     };
-    let open_char = opener.unwrap();
+    let Some(closer) = matching_closer(open_char) else {
+        return end;
+    };
     let slice = &text[token_start..end];
-    if slice.ends_with(closer) {
-        let should_strip = if open_char == closer {
-            true
-        } else {
-            let opens = slice.chars().filter(|&c| c == open_char).count();
-            let closes = slice.chars().filter(|&c| c == closer).count();
-            closes > opens
-        };
-        if should_strip {
-            end -= closer.len_utf8();
-        }
+    if slice.ends_with(closer)
+        && (open_char == closer
+            || slice.chars().filter(|&c| c == closer).count()
+                > slice.chars().filter(|&c| c == open_char).count())
+    {
+        end - closer.len_utf8()
+    } else {
+        end
     }
-    end
 }
 
 fn scan_unquoted_end(text: &str, after_at: usize, opener: Option<char>) -> usize {
-    let mut end = after_at;
-    for (rel, ch) in text[after_at..].char_indices() {
-        if is_unquoted_token_stop(ch) {
-            break;
-        }
-        end = after_at + rel + ch.len_utf8();
-    }
+    let end = text[after_at..]
+        .char_indices()
+        .find(|&(_, ch)| is_unquoted_token_stop(ch))
+        .map_or(text.len(), |(rel, _)| after_at + rel);
     trim_unmatched_closer(text, after_at, end, opener)
 }
 
@@ -248,25 +237,23 @@ pub fn extract_mentions(text: &str) -> Vec<MentionToken> {
             index = end;
             continue;
         }
-        if let Some((stripped, s, e)) = split_line_suffix(raw) {
-            tokens.push(MentionToken {
-                start: at,
-                end,
-                path: stripped.to_string(),
-                literal: Some(raw.to_string()),
-                start_line: Some(s),
-                end_line: Some(e),
-            });
-        } else {
-            tokens.push(MentionToken {
-                start: at,
-                end,
-                path: raw.to_string(),
-                literal: None,
-                start_line: None,
-                end_line: None,
-            });
-        }
+        let (path, literal, start_line, end_line) = match split_line_suffix(raw) {
+            Some((stripped, s, e)) => (
+                stripped.to_string(),
+                Some(raw.to_string()),
+                Some(s),
+                Some(e),
+            ),
+            None => (raw.to_string(), None, None, None),
+        };
+        tokens.push(MentionToken {
+            start: at,
+            end,
+            path,
+            literal,
+            start_line,
+            end_line,
+        });
         index = end;
     }
 
@@ -287,23 +274,11 @@ pub fn mention_at_caret(text: &str, cursor: usize) -> Option<MentionCaret> {
     // 1. 优先识别光标落在 `@"..."` 引号令牌内部的情况
     if let Some(rel_at_quote) = text[line_start..cursor].rfind("@\"") {
         let at = line_start + rel_at_quote;
-        let prev_ok = text[..at]
-            .chars()
-            .next_back()
-            .is_none_or(is_mention_boundary_char);
-        if prev_ok {
+        if has_mention_boundary(text, at) {
             let body_start = at + 2;
             let close_opt = text[body_start..line_end].find('"').map(|p| body_start + p);
-            match close_opt {
-                None => {
-                    return Some(MentionCaret {
-                        start: at,
-                        end: line_end,
-                        path_end: line_end,
-                        query: text[body_start..cursor].to_string(),
-                        is_quoted: true,
-                    });
-                }
+            let quoted_bounds = match close_opt {
+                None => Some((line_end, line_end)),
                 Some(close) if cursor <= close => {
                     let mut end = close + 1;
                     let opener = text[..at]
@@ -318,30 +293,28 @@ pub fn mention_at_caret(text: &str, cursor: usize) -> Option<MentionCaret> {
                             end = tail_end;
                         }
                     }
-                    return Some(MentionCaret {
-                        start: at,
-                        end,
-                        path_end: close + 1,
-                        query: text[body_start..cursor].to_string(),
-                        is_quoted: true,
-                    });
+                    Some((end, close + 1))
                 }
-                Some(_) => {}
+                Some(_) => None,
+            };
+            if let Some((end, path_end)) = quoted_bounds {
+                return Some(MentionCaret {
+                    start: at,
+                    end,
+                    path_end,
+                    query: text[body_start..cursor].to_string(),
+                    is_quoted: true,
+                });
             }
         }
     }
 
     // 2. 无引号 `@token`：向左扫描到空白或中文标点停下，跳过前导包装符号检查是否为 `@`
-    let mut token_left = cursor;
-    for (idx, ch) in text[line_start..cursor].char_indices().rev() {
-        if is_unquoted_token_stop(ch) {
-            token_left = line_start + idx + ch.len_utf8();
-            break;
-        }
-        if idx == 0 {
-            token_left = line_start;
-        }
-    }
+    let token_left = text[line_start..cursor]
+        .char_indices()
+        .rev()
+        .find(|&(_, ch)| is_unquoted_token_stop(ch))
+        .map_or(line_start, |(idx, ch)| line_start + idx + ch.len_utf8());
 
     let mut at = token_left;
     let mut opener: Option<char> = None;
@@ -356,16 +329,12 @@ pub fn mention_at_caret(text: &str, cursor: usize) -> Option<MentionCaret> {
         }
         return None;
     }
-    if !text[at..].starts_with('@') {
-        return None;
-    }
-    if text[at + 1..].starts_with('"') {
+    if !text[at..].starts_with('@') || text[at + 1..].starts_with('"') {
         return None;
     }
 
     // 如果紧邻 `@` 的字符也是 `@`（如 `@@`）或前面是闭合的另一 token，不触发
-    let prev_char = text[..at].chars().next_back();
-    if prev_char.is_some_and(|ch| !is_mention_boundary_char(ch)) {
+    if !has_mention_boundary(text, at) {
         return None;
     }
 
@@ -396,17 +365,11 @@ pub fn mention_at_caret(text: &str, cursor: usize) -> Option<MentionCaret> {
 }
 
 pub fn is_path_like_query(query: &str) -> bool {
-    let bytes = query.as_bytes();
-    let is_windows_drive = bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'/' || bytes[2] == b'\\');
-    query.starts_with('.')
-        || query.starts_with('~')
-        || query.starts_with('/')
-        || query.contains('/')
-        || query.contains('\\')
-        || is_windows_drive
+    let is_windows_drive = matches!(
+        query.as_bytes(),
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()
+    );
+    query.starts_with(['.', '~', '/']) || query.contains(['/', '\\']) || is_windows_drive
 }
 
 fn word_separator(ch: char) -> bool {

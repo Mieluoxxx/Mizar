@@ -2,7 +2,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Local};
 use cordis::Context;
@@ -15,7 +14,7 @@ use mizar_client_core::{
     SessionTreeEntry, SessionViewData, abbreviate_home_path, format_tokens, short_id,
     truncate_display,
 };
-use mizar_llm::{ContentBlock, ModelInfo, ProviderInfo, TokenUsage};
+use mizar_llm::{ContentBlock, ModelInfo, ProviderInfo, TokenUsage, now_millis};
 use mizar_session::{
     Session, SessionEvent, SessionListQuery, SessionPersistenceContextExt, SessionStore,
     SessionTraceEvent, TraceSeverity,
@@ -47,6 +46,19 @@ pub struct SelectionSources {
     pub latest_workspace: Option<SessionSelection>,
 }
 
+fn pick_selection<T>(
+    session: Option<&SessionSelection>,
+    latest: Option<&SessionSelection>,
+    from_settings: bool,
+    startup: &SessionSelection,
+    get: impl Fn(&SessionSelection) -> Option<T>,
+) -> Option<T> {
+    session
+        .and_then(&get)
+        .or_else(|| (!from_settings).then(|| latest.and_then(&get)).flatten())
+        .or_else(|| get(startup))
+}
+
 /// 按文档化的优先级链算出应采用的模型与思考强度。
 ///
 /// 返回 `None` 表示启动值已经是最优解，调用方无需覆盖。
@@ -63,36 +75,29 @@ pub fn resolve_selection(sources: &SelectionSources, resumed: bool) -> Option<Se
         .then_some(sources.latest_workspace.as_ref())
         .flatten();
 
-    let model = session
-        .and_then(|s| s.model.clone())
-        .or_else(|| {
-            (!sources.model_from_settings)
-                .then(|| latest.and_then(|s| s.model.clone()))
-                .flatten()
-        })
-        .or_else(|| sources.startup.model.clone());
     // provider 与 model 同源优先级，避免 provider/model 交错
-    let provider = session
-        .and_then(|s| s.provider.clone())
-        .or_else(|| {
-            (!sources.model_from_settings)
-                .then(|| latest.and_then(|s| s.provider.clone()))
-                .flatten()
-        })
-        .or_else(|| sources.startup.provider.clone());
-    let effort = session
-        .and_then(|s| s.reasoning_effort)
-        .or_else(|| {
-            (!sources.reasoning_effort_from_settings)
-                .then(|| latest.and_then(|s| s.reasoning_effort))
-                .flatten()
-        })
-        .or(sources.startup.reasoning_effort);
-
     let resolved = SessionSelection {
-        provider,
-        model,
-        reasoning_effort: effort,
+        provider: pick_selection(
+            session,
+            latest,
+            sources.model_from_settings,
+            &sources.startup,
+            |s| s.provider.clone(),
+        ),
+        model: pick_selection(
+            session,
+            latest,
+            sources.model_from_settings,
+            &sources.startup,
+            |s| s.model.clone(),
+        ),
+        reasoning_effort: pick_selection(
+            session,
+            latest,
+            sources.reasoning_effort_from_settings,
+            &sources.startup,
+            |s| s.reasoning_effort,
+        ),
     };
     (resolved != sources.startup).then_some(resolved)
 }
@@ -152,11 +157,10 @@ pub fn latest_workspace_selection(
 /// 在指定 Provider 下按 ID 精确匹配或按名称忽略大小写查找模型定义。
 pub fn find_model_in_provider<'a>(provider: &'a ProviderInfo, spec: &str) -> Option<&'a ModelInfo> {
     provider.models.iter().find(|m| m.id == spec).or_else(|| {
-        let lower = spec.to_ascii_lowercase();
         provider
             .models
             .iter()
-            .find(|m| m.name.eq_ignore_ascii_case(&lower))
+            .find(|m| m.name.eq_ignore_ascii_case(spec))
     })
 }
 
@@ -207,27 +211,19 @@ fn accumulate_usage(acc: &mut TokenUsage, usage: &TokenUsage) {
     }
 }
 
-fn now_millis() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
+fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn format_local_datetime_ms(ts_ms: u128) -> String {
-    if ts_ms == 0 {
-        return "未知".to_string();
-    }
-    let Ok(ms) = i64::try_from(ts_ms) else {
-        return "未知".to_string();
-    };
-    DateTime::from_timestamp_millis(ms)
-        .map(|utc| {
-            utc.with_timezone(&Local)
-                .format("%Y-%m-%d %H:%M")
-                .to_string()
-        })
-        .unwrap_or_else(|| "未知".to_string())
+fn format_local_ms(ts_ms: u128, fmt: &str, fallback: &str) -> String {
+    i64::try_from(ts_ms)
+        .ok()
+        .filter(|&v| v > 0)
+        .and_then(DateTime::from_timestamp_millis)
+        .map_or_else(
+            || fallback.to_string(),
+            |utc| utc.with_timezone(&Local).format(fmt).to_string(),
+        )
 }
 
 fn format_relative_activity(updated_at_ms: u128, now_ms: u128) -> String {
@@ -381,19 +377,9 @@ pub fn build_session_info_report_at(
     });
 
     let log_only_events = total_events.saturating_sub(surface_events);
-    let title = header
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("（未命名）");
-    let cwd = header
-        .cwd
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("（未记录）");
-    let created_str = format_local_datetime_ms(header.created_at_ms);
+    let title = non_empty_trimmed(header.title.as_deref()).unwrap_or("（未命名）");
+    let cwd = non_empty_trimmed(header.cwd.as_deref()).unwrap_or("（未记录）");
+    let created_str = format_local_ms(header.created_at_ms, "%Y-%m-%d %H:%M", "未知");
     let activity_str = format_relative_activity(header.updated_at_ms, now_ms);
 
     let mut lines = vec![
@@ -436,20 +422,17 @@ pub fn build_session_info_report_at(
         "对话     user {user_count}  ·  assistant {assistant_count}"
     ));
 
-    let mut tool_parts = Vec::new();
-    if tool_error_count > 0 {
-        tool_parts.push(format!(
-            "tool-result {tool_result_count}（err {tool_error_count}）"
-        ));
+    let mut tool_parts = vec![if tool_error_count > 0 {
+        format!("tool-result {tool_result_count}（err {tool_error_count}）")
     } else {
-        tool_parts.push(format!("tool-result {tool_result_count}"));
-    }
+        format!("tool-result {tool_result_count}")
+    }];
     if bash_count > 0 {
-        if bash_local_count > 0 {
-            tool_parts.push(format!("bash {bash_count}（本地 {bash_local_count}）"));
+        tool_parts.push(if bash_local_count > 0 {
+            format!("bash {bash_count}（本地 {bash_local_count}）")
         } else {
-            tool_parts.push(format!("bash {bash_count}"));
-        }
+            format!("bash {bash_count}")
+        });
     }
     if !pruned_seqs.is_empty() {
         tool_parts.push(format!("prune {}", pruned_seqs.len()));
@@ -473,12 +456,14 @@ pub fn build_session_info_report_at(
     }
     let mut extra_sources: Vec<(String, u64)> = injection_counts
         .into_iter()
-        .filter(|(_, c)| *c > 0)
+        .filter(|&(_, c)| c > 0)
         .collect();
     extra_sources.sort_by(|a, b| a.0.cmp(&b.0));
-    for (src, count) in extra_sources {
-        inj_parts.push(format!("{src} {count}"));
-    }
+    inj_parts.extend(
+        extra_sources
+            .into_iter()
+            .map(|(src, count)| format!("{src} {count}")),
+    );
     let inj_summary = if inj_parts.is_empty() {
         "无".to_string()
     } else {
@@ -533,30 +518,27 @@ pub fn build_session_info_report_at(
     } else {
         latest_context_tokens.or(last_prompt_tokens)
     };
-    let ctx_summary = if let Some(measured) = effective_measured {
-        let pct = (measured as f64 / window as f64) * 100.0;
-        format!(
-            "{} / {}（{pct:.1}%）",
-            format_tokens(measured),
-            format_context_window(window)
-        )
+    let (prefix, tokens) = if let Some(measured) = effective_measured {
+        ("", measured)
     } else if surface_events == 0 {
-        format!("0 / {}（0.0%）", format_context_window(window))
+        ("", 0)
     } else {
-        let est = context_breakdown
-            .system_tokens
-            .saturating_add(context_breakdown.user_tokens)
-            .saturating_add(context_breakdown.assistant_tokens)
-            .saturating_add(context_breakdown.reasoning_tokens)
-            .saturating_add(context_breakdown.tool_tokens);
-        let pct = (est as f64 / window as f64) * 100.0;
-        format!(
-            "~{} / {}（{pct:.1}%）",
-            format_tokens(est),
-            format_context_window(window)
+        (
+            "~",
+            context_breakdown
+                .system_tokens
+                .saturating_add(context_breakdown.user_tokens)
+                .saturating_add(context_breakdown.assistant_tokens)
+                .saturating_add(context_breakdown.reasoning_tokens)
+                .saturating_add(context_breakdown.tool_tokens),
         )
     };
-    lines.push(format!("上下文   {ctx_summary}"));
+    let pct = (tokens as f64 / window as f64) * 100.0;
+    lines.push(format!(
+        "上下文   {prefix}{} / {}（{pct:.1}%）",
+        format_tokens(tokens),
+        format_context_window(window)
+    ));
 
     lines.join("\n")
 }
@@ -758,110 +740,103 @@ pub fn project_session_tree(session: &Session) -> Vec<SessionTreeEntry> {
     session.with_all_entries(|entries| {
         entries
             .iter()
-            .filter_map(|entry| match &entry.event {
-                SessionEvent::User { text, images, .. } => {
-                    let prefix = if images.is_empty() {
-                        String::new()
-                    } else {
-                        format!("[图×{}] ", images.len())
-                    };
-                    Some(SessionTreeEntry {
+            .filter_map(|entry| {
+                let row = |kind_tag: &str, summary: String, depth: usize, can_fork: bool| {
+                    SessionTreeEntry {
                         seq: entry.seq,
-                        kind_tag: "USER".to_string(),
-                        summary: format!("{prefix}{}", truncate_display(text, 64)),
-                        depth: 0,
-                        can_fork: true,
-                    })
-                }
-                SessionEvent::ContextNotice { source, text, .. } => Some(SessionTreeEntry {
-                    seq: entry.seq,
-                    kind_tag: "CTX ".to_string(),
-                    summary: format!("[{source}] {}", truncate_display(text, 60)),
-                    depth: 1,
-                    can_fork: false,
-                }),
-                SessionEvent::Assistant { blocks, .. } => {
-                    let chars = blocks
-                        .iter()
-                        .filter_map(tree_block_chars)
-                        .enumerate()
-                        .flat_map(|(i, body)| (i > 0).then_some(' ').into_iter().chain(body));
-                    let summary = truncate_display_chars(chars, 72);
-                    Some(SessionTreeEntry {
-                        seq: entry.seq,
-                        kind_tag: "ASST".to_string(),
-                        summary: if summary.is_empty() {
+                        kind_tag: kind_tag.to_string(),
+                        summary,
+                        depth,
+                        can_fork,
+                    }
+                };
+                match &entry.event {
+                    SessionEvent::User { text, images, .. } => {
+                        let summary = if images.is_empty() {
+                            truncate_display(text, 64)
+                        } else {
+                            format!("[图×{}] {}", images.len(), truncate_display(text, 64))
+                        };
+                        Some(row("USER", summary, 0, true))
+                    }
+                    SessionEvent::ContextNotice { source, text, .. } => Some(row(
+                        "CTX ",
+                        format!("[{source}] {}", truncate_display(text, 60)),
+                        1,
+                        false,
+                    )),
+                    SessionEvent::Assistant { blocks, .. } => {
+                        let chars = blocks
+                            .iter()
+                            .filter_map(tree_block_chars)
+                            .enumerate()
+                            .flat_map(|(i, body)| (i > 0).then_some(' ').into_iter().chain(body));
+                        let summary = truncate_display_chars(chars, 72);
+                        let summary = if summary.is_empty() {
                             "(empty assistant turn)".to_string()
                         } else {
                             summary
-                        },
-                        depth: 1,
-                        can_fork: true,
-                    })
+                        };
+                        Some(row("ASST", summary, 1, true))
+                    }
+                    SessionEvent::ToolResult {
+                        name,
+                        content,
+                        is_error,
+                        ..
+                    } => Some(row(
+                        if *is_error { "ERR " } else { "TOOL" },
+                        format!("{name}: {}", truncate_display(content, 60)),
+                        1,
+                        true,
+                    )),
+                    SessionEvent::Compaction {
+                        summary,
+                        first_kept_seq,
+                        ..
+                    } => Some(row(
+                        "COMP",
+                        format!("[keep>={first_kept_seq}] {}", truncate_display(summary, 56)),
+                        0,
+                        false,
+                    )),
+                    SessionEvent::BashExecution {
+                        command,
+                        exit_code,
+                        cancelled,
+                        exclude_from_context,
+                        ..
+                    } => {
+                        let (kind_tag, prefix) = if *exclude_from_context {
+                            ("BASH!!", "!!")
+                        } else {
+                            ("BASH! ", "!")
+                        };
+                        let status_hint = if *cancelled {
+                            "[取消] "
+                        } else if exit_code.is_some_and(|code| code != 0) {
+                            "[失败] "
+                        } else {
+                            ""
+                        };
+                        Some(row(
+                            kind_tag,
+                            format!("{prefix} {status_hint}{}", truncate_display(command, 60)),
+                            0,
+                            true,
+                        ))
+                    }
+                    SessionEvent::ToolResultPrune { .. }
+                    | SessionEvent::Selection { .. }
+                    | SessionEvent::Trace { .. } => None,
                 }
-                SessionEvent::ToolResult {
-                    name,
-                    content,
-                    is_error,
-                    ..
-                } => Some(SessionTreeEntry {
-                    seq: entry.seq,
-                    kind_tag: if *is_error { "ERR " } else { "TOOL" }.to_string(),
-                    summary: format!("{name}: {}", truncate_display(content, 60)),
-                    depth: 1,
-                    can_fork: true,
-                }),
-                SessionEvent::Compaction {
-                    summary,
-                    first_kept_seq,
-                    ..
-                } => Some(SessionTreeEntry {
-                    seq: entry.seq,
-                    kind_tag: "COMP".to_string(),
-                    summary: format!("[keep>={first_kept_seq}] {}", truncate_display(summary, 56)),
-                    depth: 0,
-                    can_fork: false,
-                }),
-                SessionEvent::BashExecution {
-                    command,
-                    exit_code,
-                    cancelled,
-                    exclude_from_context,
-                    ..
-                } => {
-                    let kind_tag = if *exclude_from_context {
-                        "BASH!!"
-                    } else {
-                        "BASH! "
-                    };
-                    let prefix = if *exclude_from_context { "!!" } else { "!" };
-                    let status_hint = if *cancelled {
-                        "[取消] "
-                    } else if let Some(code) = exit_code
-                        && *code != 0
-                    {
-                        "[失败] "
-                    } else {
-                        ""
-                    };
-                    Some(SessionTreeEntry {
-                        seq: entry.seq,
-                        kind_tag: kind_tag.to_string(),
-                        summary: format!("{prefix} {status_hint}{}", truncate_display(command, 60)),
-                        depth: 0,
-                        can_fork: true,
-                    })
-                }
-                SessionEvent::ToolResultPrune { .. }
-                | SessionEvent::Selection { .. }
-                | SessionEvent::Trace { .. } => None,
             })
             .collect()
     })
 }
 
 fn format_cwd_tail(raw: Option<&str>) -> String {
-    let Some(cwd) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(cwd) = non_empty_trimmed(raw) else {
         return "-".to_string();
     };
     let segs: Vec<&str> = cwd.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
@@ -879,15 +854,6 @@ fn format_cwd_tail(raw: Option<&str>) -> String {
     }
 }
 
-fn format_session_updated_at(ms: u128) -> String {
-    i64::try_from(ms)
-        .ok()
-        .filter(|&v| v > 0)
-        .and_then(DateTime::from_timestamp_millis)
-        .map(|utc| utc.with_timezone(&Local).format("%m-%d %H:%M").to_string())
-        .unwrap_or_else(|| "-".to_string())
-}
-
 /// 仅通过 `list_headers` 轻量查询非空历史会话列表用于 `/resume` 选择器（不加载事件日志）。
 pub fn collect_session_picker_items(sessions: &SessionStore) -> Vec<SessionPickerItem> {
     sessions
@@ -899,18 +865,14 @@ pub fn collect_session_picker_items(sessions: &SessionStore) -> Vec<SessionPicke
         .into_iter()
         .filter(|h| h.event_count > 0)
         .map(|h| {
-            let title = h
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            let title = non_empty_trimmed(h.title.as_deref())
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("(无标题 #{})", short_id(&h.id)));
             SessionPickerItem {
                 title,
                 cwd_tail: format_cwd_tail(h.cwd.as_deref()),
                 event_count: h.event_count,
-                updated_at: format_session_updated_at(h.updated_at_ms),
+                updated_at: format_local_ms(h.updated_at_ms, "%m-%d %H:%M", "-"),
                 session_id: h.id,
             }
         })

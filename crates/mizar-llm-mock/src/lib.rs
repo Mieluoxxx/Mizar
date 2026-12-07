@@ -3,23 +3,27 @@
 //! 不需要 API Key，用几条规则模拟「决定调工具 → 拿到结果 → 回答」。
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use cordis::{BoxError, BoxFuture, Cleanup, Context, Inject, Plugin};
 use futures::channel::mpsc;
 use mizar_llm::{
     BoxChunkStream, FinishReason, GenerateOptions, LlmAdapter, LlmContextExt, LlmError, Message,
-    ModelInfo, ProviderInfo, StreamChunk, ToolCall,
+    ModelInfo, ProviderInfo, StreamChunk, ToolCall, now_millis,
 };
 
 pub struct MockAdapter;
 
-fn now_millis() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-}
+const MOCK_TOOL_RULES: &[(&[&str], &str, &str)] = &[
+    (&["时间", "几点", "日期"], "get_time", "{}"),
+    (&["文件", "目录", "项目"], "list_dir", r#"{"path":"."}"#),
+    (&["文件", "目录", "项目"], "find", r#"{"pattern":"*"}"#),
+    (
+        &["搜索", "查找", "grep"],
+        "grep",
+        r#"{"pattern":"Cargo","literal":true}"#,
+    ),
+];
 
 fn contains_any(text: &str, patterns: &[&str]) -> bool {
     patterns.iter().any(|p| text.contains(p))
@@ -73,58 +77,16 @@ impl LlmAdapter for MockAdapter {
                             _ => None,
                         })
                         .unwrap_or_else(|| msg.text_content());
-                    if contains_any(&content, &["时间", "几点", "日期"]) && has("get_time") {
+                    if let Some((_, name, args)) = MOCK_TOOL_RULES
+                        .iter()
+                        .find(|(patterns, name, _)| has(name) && contains_any(&content, patterns))
+                    {
                         let _ = tx.unbounded_send(Ok(StreamChunk::tool_call(
                             0,
                             ToolCall {
                                 id: format!("call_{}", now_millis()),
-                                name: "get_time".to_string(),
-                                arguments: "{}".to_string(),
-                            },
-                        )));
-                        let _ = tx.unbounded_send(Ok(StreamChunk::Finish {
-                            reason: FinishReason::ToolCalls,
-                            replay: None,
-                        }));
-                        return;
-                    }
-                    if contains_any(&content, &["文件", "目录", "项目"]) && has("list_dir") {
-                        let _ = tx.unbounded_send(Ok(StreamChunk::tool_call(
-                            0,
-                            ToolCall {
-                                id: format!("call_{}", now_millis()),
-                                name: "list_dir".to_string(),
-                                arguments: r#"{"path":"."}"#.to_string(),
-                            },
-                        )));
-                        let _ = tx.unbounded_send(Ok(StreamChunk::Finish {
-                            reason: FinishReason::ToolCalls,
-                            replay: None,
-                        }));
-                        return;
-                    }
-                    if contains_any(&content, &["文件", "目录", "项目"]) && has("find") {
-                        let _ = tx.unbounded_send(Ok(StreamChunk::tool_call(
-                            0,
-                            ToolCall {
-                                id: format!("call_{}", now_millis()),
-                                name: "find".to_string(),
-                                arguments: r#"{"pattern":"*"}"#.to_string(),
-                            },
-                        )));
-                        let _ = tx.unbounded_send(Ok(StreamChunk::Finish {
-                            reason: FinishReason::ToolCalls,
-                            replay: None,
-                        }));
-                        return;
-                    }
-                    if contains_any(&content, &["搜索", "查找", "grep"]) && has("grep") {
-                        let _ = tx.unbounded_send(Ok(StreamChunk::tool_call(
-                            0,
-                            ToolCall {
-                                id: format!("call_{}", now_millis()),
-                                name: "grep".to_string(),
-                                arguments: r#"{"pattern":"Cargo","literal":true}"#.to_string(),
+                                name: (*name).to_string(),
+                                arguments: (*args).to_string(),
                             },
                         )));
                         let _ = tx.unbounded_send(Ok(StreamChunk::Finish {

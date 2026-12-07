@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -137,15 +137,12 @@ impl ErrorDiagnostic {
                 if idx > 0 {
                     out.push_str(", ");
                 }
-                out.push_str(k);
-                out.push('=');
-                out.push_str(&format!("{v:?}"));
+                let _ = write!(out, "{k}={v:?}");
             }
             out.push('}');
         }
         if !self.causes.is_empty() {
-            out.push_str(" causes=");
-            out.push_str(&format!("{:?}", self.causes));
+            let _ = write!(out, " causes={:?}", self.causes);
         }
         out
     }
@@ -236,18 +233,23 @@ fn is_token_delimiter(b: u8) -> bool {
 }
 
 pub fn is_secret_key(key: &str) -> bool {
+    const SECRET_SUFFIXES: &[&str] = &[
+        "apikey",
+        "secret",
+        "password",
+        "authtoken",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "bearertoken",
+        "sessiontoken",
+        "apitoken",
+        "clienttoken",
+    ];
     let normalized = key.to_ascii_lowercase().replace(['-', '_'], "");
-    normalized.ends_with("apikey")
-        || normalized.ends_with("secret")
-        || normalized.ends_with("password")
-        || normalized.ends_with("authtoken")
-        || normalized.ends_with("accesstoken")
-        || normalized.ends_with("refreshtoken")
-        || normalized.ends_with("idtoken")
-        || normalized.ends_with("bearertoken")
-        || normalized.ends_with("sessiontoken")
-        || normalized.ends_with("apitoken")
-        || normalized.ends_with("clienttoken")
+    SECRET_SUFFIXES
+        .iter()
+        .any(|suffix| normalized.ends_with(suffix))
         || matches!(
             normalized.as_str(),
             "authorization" | "proxyauthorization" | "token" | "passwd" | "pwd"

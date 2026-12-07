@@ -15,7 +15,8 @@ use cordis::{
 };
 use mizar_agent_loop::{AgentPreStepEvent, EVENT_AGENT_PRE_STEP};
 use mizar_client_core::{
-    ClientEvent, FILE_MENTIONS_SOURCE, NoticeLevel, PLUGIN_FILE_MENTIONS, extract_mentions,
+    ClientEvent, FILE_MENTIONS_SOURCE, MentionToken, NoticeLevel, PLUGIN_FILE_MENTIONS,
+    extract_mentions,
 };
 use mizar_llm::{ImageAttachment, LlmContextExt, MAX_IMAGES_PER_MESSAGE};
 use mizar_session::SessionEvent;
@@ -335,6 +336,49 @@ async fn try_resolve_mention(
     Some((path, meta))
 }
 
+async fn resolve_mention_with_fallback(
+    workspace: &Path,
+    mention: &MentionToken,
+    restrict_to_workspace: bool,
+) -> Option<(PathBuf, std::fs::Metadata, bool)> {
+    // strip-first + literal-fallback（兼容文件名本身含 `#L...` 的文件）
+    if let Some((path, meta)) =
+        try_resolve_mention(workspace, &mention.path, restrict_to_workspace).await
+    {
+        return Some((path, meta, false));
+    }
+    let lit = mention.literal.as_deref()?;
+    let (path, meta) = try_resolve_mention(workspace, lit, restrict_to_workspace).await?;
+    Some((path, meta, true))
+}
+
+async fn read_directory_listing(target: &Path) -> Option<String> {
+    let mut rd = tokio::fs::read_dir(target).await.ok()?;
+    let mut entries = BinaryHeap::with_capacity(MENTION_MAX_DIR_ENTRIES);
+    let mut total = 0;
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == ".git" || name == ".DS_Store" {
+            continue;
+        }
+        let is_dir = entry.file_type().await.is_ok_and(|ft| ft.is_dir());
+        let name = if is_dir { format!("{name}/") } else { name };
+        total += 1;
+        if entries.len() < MENTION_MAX_DIR_ENTRIES {
+            entries.push(name);
+        } else if let Some(mut largest) = entries.peek_mut()
+            && name < *largest
+        {
+            *largest = name;
+        }
+    }
+    let mut listing = entries.into_sorted_vec();
+    if total > MENTION_MAX_DIR_ENTRIES {
+        listing.push(format!("… ({} more)", total - MENTION_MAX_DIR_ENTRIES));
+    }
+    Some(listing.join("\n"))
+}
+
 /// 快速探测文本中的 `@` 引用是否包含受支持的魔数图片文件（用于在不支持视觉的模型上预检拦截）。
 pub async fn mentions_resolve_any_image(
     workspace: &Path,
@@ -342,14 +386,9 @@ pub async fn mentions_resolve_any_image(
     text: &str,
 ) -> bool {
     for mention in extract_mentions(text) {
-        let mut resolved =
-            try_resolve_mention(workspace, &mention.path, restrict_to_workspace).await;
-        if resolved.is_none()
-            && let Some(lit) = &mention.literal
-        {
-            resolved = try_resolve_mention(workspace, lit, restrict_to_workspace).await;
-        }
-        let Some((target, meta)) = resolved else {
+        let Some((target, meta, _)) =
+            resolve_mention_with_fallback(workspace, &mention, restrict_to_workspace).await
+        else {
             continue;
         };
         if meta.is_file() {
@@ -392,18 +431,9 @@ pub async fn expand_text_mentions(
             .unwrap_or(&mention.path)
             .to_string();
 
-        // strip-first + literal-fallback（兼容文件名本身含 `#L...` 的文件）
-        let mut resolved =
-            try_resolve_mention(workspace, &mention.path, restrict_to_workspace).await;
-        let mut literal_fallback = false;
-        if resolved.is_none()
-            && let Some(lit) = &mention.literal
-        {
-            resolved = try_resolve_mention(workspace, lit, restrict_to_workspace).await;
-            literal_fallback = resolved.is_some();
-        }
-
-        let Some((target, meta)) = resolved else {
+        let Some((target, meta, literal_fallback)) =
+            resolve_mention_with_fallback(workspace, &mention, restrict_to_workspace).await
+        else {
             out.missing.push(display);
             continue;
         };
@@ -444,7 +474,10 @@ pub async fn expand_text_mentions(
                     } else {
                         ""
                     };
-                    out.blocks.push(format!("<attached-file path=\"{shown_attr}\"{attributes}>\n{}{suffix}\n</attached-file>", body.text));
+                    out.blocks.push(format!(
+                        "<attached-file path=\"{shown_attr}\"{attributes}>\n{}{suffix}\n</attached-file>",
+                        body.text
+                    ));
                     out.attached.push(display);
                 }
                 Ok(Some(FileAttachment::Image(image))) => {
@@ -462,40 +495,12 @@ pub async fn expand_text_mentions(
         }
 
         if meta.is_dir() {
-            let Ok(mut rd) = tokio::fs::read_dir(&target).await else {
+            let Some(raw_listing) = read_directory_listing(&target).await else {
                 out.missing.push(display);
                 continue;
             };
-            let mut entries = BinaryHeap::with_capacity(MENTION_MAX_DIR_ENTRIES);
-            let mut total = 0;
-            while let Ok(Some(entry)) = rd.next_entry().await {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name == ".git" || name == ".DS_Store" {
-                    continue;
-                }
-                let is_dir = entry
-                    .file_type()
-                    .await
-                    .map(|ft| ft.is_dir())
-                    .unwrap_or(false);
-                let name = if is_dir { format!("{name}/") } else { name };
-                total += 1;
-                if entries.len() < MENTION_MAX_DIR_ENTRIES {
-                    entries.push(name);
-                } else if let Some(mut largest) = entries.peek_mut()
-                    && name < *largest
-                {
-                    *largest = name;
-                }
-            }
-            let mut listing = entries.into_sorted_vec();
-            if total > MENTION_MAX_DIR_ENTRIES {
-                listing.push(format!("… ({} more)", total - MENTION_MAX_DIR_ENTRIES));
-            }
-            let raw_listing = listing.join("\n");
             let (clipped, truncated) = truncate_chars(&raw_listing, budget);
-            let used = clipped.chars().count();
-            budget = budget.saturating_sub(used);
+            budget = budget.saturating_sub(clipped.chars().count());
             let suffix = if truncated { "\n[… truncated]" } else { "" };
             out.blocks.push(format!(
                 "<attached-directory path=\"{shown_attr}\">\n{clipped}{suffix}\n</attached-directory>"
@@ -514,17 +519,12 @@ fn model_supports_images(ctx: &Context, provider: Option<&str>, model: Option<&s
     let Ok(llm) = ctx.llm() else {
         return true;
     };
-    for prov in llm.provider_infos() {
-        if provider.is_some_and(|pid| pid != prov.id) {
-            continue;
-        }
-        for info in &prov.models {
-            if model.is_none() || model == Some(info.id.as_str()) {
-                return info.supports_images();
-            }
-        }
-    }
-    true
+    llm.provider_infos()
+        .into_iter()
+        .filter(|prov| provider.is_none_or(|pid| pid == prov.id))
+        .flat_map(|prov| prov.models)
+        .find(|info| model.is_none_or(|id| id == info.id))
+        .is_none_or(|info| info.supports_images())
 }
 
 /// 挂载 `agent/pre-step` 监听器：在每轮首次请求模型前，自动展开最新用户消息中的 `@` 引用。

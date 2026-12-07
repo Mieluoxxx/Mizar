@@ -218,24 +218,39 @@ fn scan_workspace_entries(workspace: &Path) -> Vec<MentionCandidate> {
         let Some(ft) = entry.file_type() else {
             continue;
         };
-        if ft.is_dir() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            found.push(MentionCandidate {
-                path: format!("{}/", rel_str.trim_end_matches('/')),
-                name,
-                kind: MentionCandidateKind::Directory,
-            });
+        let (kind, path) = if ft.is_dir() {
+            (
+                MentionCandidateKind::Directory,
+                format!("{}/", rel_str.trim_end_matches('/')),
+            )
         } else if ft.is_file() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            found.push(MentionCandidate {
-                path: rel_str,
-                name,
-                kind: MentionCandidateKind::File,
-            });
-        }
+            (MentionCandidateKind::File, rel_str)
+        } else {
+            continue;
+        };
+        found.push(MentionCandidate {
+            path,
+            name: entry.file_name().to_string_lossy().into_owned(),
+            kind,
+        });
     }
     found.sort_by(|a, b| a.path.cmp(&b.path));
     found
+}
+
+fn entry_kind(entry: &DirEntry) -> MentionCandidateKind {
+    let is_dir = entry
+        .file_type()
+        .is_ok_and(|t| t.is_dir() || (t.is_symlink() && entry.path().is_dir()));
+    if is_dir {
+        MentionCandidateKind::Directory
+    } else {
+        MentionCandidateKind::File
+    }
+}
+
+fn is_ignored_name(name: &str) -> bool {
+    matches!(name, ".git" | ".DS_Store")
 }
 
 fn list_shallow_workspace_entries(workspace: &Path) -> Vec<MentionCandidate> {
@@ -245,23 +260,16 @@ fn list_shallow_workspace_entries(workspace: &Path) -> Vec<MentionCandidate> {
     let mut out = Vec::new();
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == ".git" || name == ".DS_Store" {
+        if is_ignored_name(&name) {
             continue;
         }
-        let is_dir = is_directory(&entry);
-        out.push(MentionCandidate {
-            path: if is_dir {
-                format!("{name}/")
-            } else {
-                name.clone()
-            },
-            name,
-            kind: if is_dir {
-                MentionCandidateKind::Directory
-            } else {
-                MentionCandidateKind::File
-            },
-        });
+        let kind = entry_kind(&entry);
+        let path = if kind == MentionCandidateKind::Directory {
+            format!("{name}/")
+        } else {
+            name.clone()
+        };
+        out.push(MentionCandidate { path, name, kind });
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out
@@ -277,12 +285,6 @@ pub fn expand_home_dir_prefix(raw: &str) -> PathBuf {
         return home.join(rest);
     }
     PathBuf::from(raw)
-}
-
-fn is_directory(entry: &DirEntry) -> bool {
-    entry
-        .file_type()
-        .is_ok_and(|t| t.is_dir() || (t.is_symlink() && entry.path().is_dir()))
 }
 
 struct DirectoryEntry {
@@ -315,15 +317,10 @@ fn directory_entries(path: PathBuf) -> Arc<[DirectoryEntry]> {
         .flatten()
         .map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            let kind = if is_directory(&e) {
-                MentionCandidateKind::Directory
-            } else {
-                MentionCandidateKind::File
-            };
             DirectoryEntry {
                 name_lower: name.to_ascii_lowercase(),
                 name,
-                kind,
+                kind: entry_kind(&e),
             }
         })
         .collect::<Arc<[_]>>();
@@ -362,7 +359,7 @@ pub fn list_path_candidates(workspace: &Path, query: &str, limit: usize) -> Vec<
     let depth = display_dir.matches('/').count() as i32;
     let ranked = top_indices(
         entries.iter().enumerate().filter_map(|(i, e)| {
-            if !show_hidden && matches!(e.name.as_str(), ".git" | ".DS_Store") {
+            if !show_hidden && is_ignored_name(&e.name) {
                 return None;
             }
             path_lower.truncate(display_dir.len());
