@@ -481,6 +481,13 @@ pub fn extract_inline_meta(
                 }
                 return Some(plural_unit(total as usize, "line", "lines"));
             }
+            if let Some(d) = details
+                && d.get("has_more").and_then(Value::as_bool) == Some(true)
+                && let Some(start) = d.get("start_line").and_then(Value::as_u64)
+                && let Some(end) = d.get("end_line").and_then(Value::as_u64)
+            {
+                return Some(format!("L{start}-{end}+"));
+            }
             if content.trim().is_empty() || content.trim() == "(empty file)" {
                 Some("empty".to_string())
             } else {
