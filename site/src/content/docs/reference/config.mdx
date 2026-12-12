@@ -14,7 +14,7 @@ Mizar 采用严格 JSON（`serde_json`）读取配置文件：会自动剥离 UT
 
 ## 配置文件位置与合并规则
 
-Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时全部跳过），再叠加环境变量与 CLI 参数：
+Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个人配置，仍加载项目配置并强制关闭持久化），再叠加环境变量与 CLI 参数：
 
 1. **全局配置**：`~/.mizar/settings.json`（可通过 `MIZAR_HOME` 重定向）
 2. **项目配置**：`<workspace>/.mizar/settings.json`
@@ -103,11 +103,10 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时全部跳�
 | `sessionTitle.model` | `string` | `null` | 为摘要指定独立低成本小模型（缺省复用主会话路由） |
 | `sessionTitle.thinkingLevel` | `string` | `"low"` | 标题摘要思考强度（缺省或无法识别时回退 `"low"`） |
 | `ui.theme` | `string` | `"auto"` | 默认 TUI 主题 |
-| `ui.screenMode` | `string` | `"fullscreen"` | 启动视口模式：`"fullscreen"` \| `"inline"` |
 | `ui.showThinking` | `boolean` | `true` | 默认是否展开模型思考块（快捷键 `Ctrl+O`） |
 | `ui.verboseExpanded` | `boolean` | `false` | 在对话流中按类型分级展开工具参数、输出摘要与 diff 预览（通过 `/settings` 切换） |
 | `ui.sidePanelOpen` | `boolean` | `false` | 终端够宽时是否默认展开右侧分栏面板 |
-| `ui.mouseCapture` | `boolean` | `true`（Fullscreen） | 是否拦截终端鼠标事件（Inline 下默认为 `false`） |
+| `ui.mouseCapture` | `boolean` | `true`（Linux 文本控制台默认关闭） | 是否拦截终端鼠标事件 |
 | `ui.approvalMode` | `string` | `"auto"` | 工具审批默认策略：`"auto"` \| `"ask"` |
 
 ```json title="~/.mizar/settings.json（典型开发者配置示例）" kind="file"

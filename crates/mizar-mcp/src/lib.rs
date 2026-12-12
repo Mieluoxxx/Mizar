@@ -47,6 +47,8 @@ pub struct McpPluginConfig {
     pub skip_global_config: bool,
     /// 是否从 `~/.mizar/mcp.json` 与 `<workspace>/.mizar/mcp.json` 自动加载配置（默认 true）。
     pub load_config_files: bool,
+    /// 在调度任何连接前按服务器原名过滤。
+    pub only_servers: Option<Vec<String>>,
     /// 代码内显式追加/覆盖的 MCP Server 配置。
     pub servers: HashMap<String, McpServerConfig>,
     pub auto_enable_codemode: bool,
@@ -91,6 +93,9 @@ impl McpPluginConfig {
                 config,
                 source: "programmatic".into(),
             }));
+        if let Some(only) = &self.only_servers {
+            loaded.entries.retain(|entry| only.contains(&entry.name));
+        }
         loaded.entries.sort_by(|a, b| a.name.cmp(&b.name));
         loaded
     }
@@ -103,6 +108,7 @@ impl Default for McpPluginConfig {
             global_config_dir: None,
             skip_global_config: false,
             load_config_files: false,
+            only_servers: None,
             servers: HashMap::new(),
             auto_enable_codemode: true,
             background_connect: false,

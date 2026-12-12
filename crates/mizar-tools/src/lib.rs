@@ -918,9 +918,13 @@ impl ToolState {
     }
 
     fn is_excluded(&self, name: &str) -> bool {
-        self.exclude_patterns
-            .iter()
-            .any(|p| wildcard_matches(p, name))
+        self.include_patterns
+            .as_ref()
+            .is_some_and(|patterns| !patterns.iter().any(|p| wildcard_matches(p, name)))
+            || self
+                .exclude_patterns
+                .iter()
+                .any(|p| wildcard_matches(p, name))
     }
 
     fn is_activatable(tool: &ToolDefinition, excluded: bool) -> bool {
@@ -939,8 +943,8 @@ impl ToolState {
         if let Some(&overridden) = self.global_active_overrides.get(&tool.name) {
             return overridden;
         }
-        if let Some(include) = &self.include_patterns {
-            return include.iter().any(|p| wildcard_matches(p, &tool.name));
+        if self.include_patterns.is_some() {
+            return true;
         }
         if let Some(&auto_active) = self.auto_default_active.get(&tool.name) {
             return auto_active;
@@ -1281,7 +1285,7 @@ impl ToolRuntime {
         });
     }
 
-    /// 全局覆盖某个工具的激活状态（优先级高于 `include_patterns` 与 `auto_default_active`）。
+    /// 全局覆盖某个工具的激活状态（仅在全局黑白名单允许的范围内覆盖默认激活状态）。
     pub fn set_global_active_override(&self, name: &str, active: bool) {
         self.update_policy(|st| {
             st.global_active_overrides.insert(name.to_string(), active) != Some(active)

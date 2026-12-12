@@ -21,6 +21,18 @@ struct MockToolRule {
 
 const MOCK_TOOL_RULES: &[MockToolRule] = &[
     MockToolRule {
+        name: "read",
+        keywords: &["读取 README", "读取README", "read README", "readme.md"],
+        arguments: r#"{"path":"README.md","limit":2}"#,
+        example: "读取 README",
+    },
+    MockToolRule {
+        name: "bash",
+        keywords: &["执行 pwd", "run pwd"],
+        arguments: r#"{"command":"pwd"}"#,
+        example: "执行 pwd",
+    },
+    MockToolRule {
         name: "find",
         keywords: &["文件", "目录", "项目"],
         arguments: r#"{"pattern":"*"}"#,
@@ -58,6 +70,9 @@ impl LlmAdapter for MockAdapter {
                 .iter()
                 .filter(|rule| options.tools.iter().any(|tool| tool.name == rule.name));
             let reply = match options.messages.last().map(AsRef::as_ref) {
+                _ if options.tool_choice == Some(mizar_llm::ToolChoice::None) => {
+                    "阶段性交接：已完成本轮工具调用，当前停在结果核对阶段；继续时请检查工具返回并完成剩余任务。".to_owned()
+                }
                 Some(Message::Tool { content, .. }) => format!(
                     "工具返回了结果：\n\n{content}\n\n（这是离线假模型的回答。设置环境变量 API_KEY 后会改用真实模型。）"
                 ),

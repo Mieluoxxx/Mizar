@@ -4,6 +4,7 @@
 //! `/theme` 选择器、`Ctrl+R` 历史模糊搜索、`?` 帮助面板，以及可选的 `tools/pre-execute` 审批弹窗。
 
 use futures::channel::oneshot;
+use mizar_client_core::ui_text;
 pub use mizar_client_core::{
     ApprovalDecision, MentionCandidate, MentionCandidateKind, ModelPickerItem, PendingApproval,
     SessionPickerItem, SessionTreeEntry, SettingEntry, SettingItemKind, SkillPickerItem,
@@ -207,8 +208,12 @@ impl OverlayState {
             items.push(ModelPickerItem {
                 provider_id: String::new(),
                 model_id: String::new(),
-                label: "跟随会话模型".to_string(),
-                detail: "随会话当前模型自动切换 (default)".to_string(),
+                label: ui_text("跟随会话模型", "Use session model").to_string(),
+                detail: ui_text(
+                    "随会话当前模型自动切换 (default)",
+                    "Follow the current session model (default)",
+                )
+                .to_string(),
             });
         }
         for p in providers {

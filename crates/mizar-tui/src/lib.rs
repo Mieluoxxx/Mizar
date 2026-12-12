@@ -29,11 +29,10 @@ pub mod emphasis {
 
 pub use mizar_tui_ui::{
     AppAction, AppState, ApprovalMode, ChatItem, EmphasisConfig, HostExtensionFlags,
-    LaunchpadQuickAction, NoticeLevel, PendingSettingsModelPick, PromptQueue, ScreenMode,
-    SessionPickerItem, SessionReplayItem, SessionSelection, SessionViewData, TerminalColors, Theme,
-    ThemePreset, ToolState, TuiFeatures, UiAgentStatus, UiEvent, UiLogLevel, UiLogRecord,
-    UiStepOutcome, UiTurnEndReason, build_item_lines_for_scrollback_at,
-    build_welcome_lines_for_scrollback, render, turn_end_program_status,
+    LaunchpadQuickAction, NoticeLevel, PendingSettingsModelPick, PromptQueue, SessionPickerItem,
+    SessionReplayItem, SessionSelection, SessionViewData, TerminalColors, Theme, ThemePreset,
+    ToolState, TuiFeatures, UiAgentStatus, UiEvent, UiLogLevel, UiLogRecord, UiStepOutcome,
+    UiTurnEndReason, render, turn_end_program_status,
 };
 pub use mizar_tui_ui::{
     app, editor, hyperlink, markdown, overlay, reveal, selection, side_panel, terminal, theme,

@@ -292,6 +292,7 @@ pub async fn execute_bash_process<F>(
     timeout_secs: Option<f64>,
     cancel: CancellationToken,
     on_preview: F,
+    managed: bool,
 ) -> Result<LocalBashResult, String>
 where
     F: FnMut(&str) + Send + 'static,
@@ -302,10 +303,19 @@ where
         timeout_secs,
         cancel,
         Some(on_preview),
-        &[],
-        &[],
+        BashEnvironment {
+            managed,
+            extra_env: &[],
+            redaction_pairs: &[],
+        },
     )
     .await
+}
+
+struct BashEnvironment<'a> {
+    managed: bool,
+    extra_env: &'a [(String, String)],
+    redaction_pairs: &'a [(String, String)],
 }
 
 async fn run_bash<F: FnMut(&str) + Send>(
@@ -314,8 +324,11 @@ async fn run_bash<F: FnMut(&str) + Send>(
     timeout_secs: Option<f64>,
     cancel: CancellationToken,
     mut on_preview: Option<F>,
-    extra_env: &[(String, String)],
-    redaction_pairs: &[(String, String)],
+    BashEnvironment {
+        managed,
+        extra_env,
+        redaction_pairs,
+    }: BashEnvironment<'_>,
 ) -> Result<LocalBashResult, String> {
     if let Some(secs) = timeout_secs
         && (!secs.is_finite() || secs <= 0.0)
@@ -347,7 +360,8 @@ async fn run_bash<F: FnMut(&str) + Send>(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    if let Some(mizar_bin) = mizar_bin_dir()
+    if managed
+        && let Some(mizar_bin) = mizar_bin_dir()
         && mizar_bin.is_dir()
     {
         let merged_path = append_path_if_missing(std::env::var_os("PATH").as_deref(), &mizar_bin);
@@ -609,7 +623,7 @@ async fn run_bash<F: FnMut(&str) + Send>(
     })
 }
 
-pub fn create_bash_tool(cwd: PathBuf) -> ToolDefinition {
+pub fn create_bash_tool(cwd: PathBuf, managed: bool) -> ToolDefinition {
     ToolDefinition::async_rich_tool(
         "bash",
         format!(
@@ -653,8 +667,7 @@ pub fn create_bash_tool(cwd: PathBuf) -> ToolDefinition {
                     Some(effective_timeout),
                     call_ctx.cancel.clone(),
                     preview,
-                    &extra_env,
-                    &redaction_pairs,
+                    BashEnvironment {managed, extra_env:&extra_env,redaction_pairs:&redaction_pairs},
                 )
                 .await?;
 

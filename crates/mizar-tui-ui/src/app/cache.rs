@@ -59,15 +59,14 @@ impl AssistantRows {
     }
 }
 
-/// Fenwick nodes cover the unarchived suffix in Inline mode and all items in Fullscreen.
+/// Fenwick nodes cover all transcript items.
 #[derive(Debug, Default, Clone)]
 pub struct TranscriptRenderCache {
     heights: HashMap<usize, (ItemRenderKey, usize)>,
     entries: HashMap<usize, (CachedItemLines, u64)>,
     pub(crate) stream: Option<AssistantRows>,
     pub(crate) welcome_rows: usize,
-    layout: Option<(usize, usize, EmphasisConfig, bool, bool)>,
-    first: usize,
+    layout: Option<(usize, EmphasisConfig, bool, bool)>,
     sums: Vec<usize>,
     clock: u64,
 }
@@ -83,7 +82,7 @@ impl TranscriptRenderCache {
         self.heights.is_empty()
     }
     pub(crate) fn measured_end(&self) -> usize {
-        self.first + self.sums.len()
+        self.sums.len()
     }
 
     pub(crate) fn measured_height(&self, idx: usize) -> Option<usize> {
@@ -103,45 +102,43 @@ impl TranscriptRenderCache {
 
     pub(crate) fn append_estimate(&mut self, height: usize) {
         let i = self.sums.len() + 1;
-        let base = self.first + (i & (i - 1));
+        let base = i & (i - 1);
         self.sums
             .push(self.top(self.measured_end()) - self.top(base) + height);
     }
 
     pub(crate) fn configure(
         &mut self,
-        first: usize,
         width: usize,
         emphasis: EmphasisConfig,
         thinking: bool,
         expanded: bool,
     ) {
-        let layout = (first, width, emphasis, thinking, expanded);
+        let layout = (width, emphasis, thinking, expanded);
         if self.layout != Some(layout) {
             self.clear();
-            self.first = first;
             self.layout = Some(layout);
         }
     }
 
     pub(crate) fn truncate(&mut self, end: usize) {
-        for i in end.max(self.first)..self.measured_end() {
+        for i in end..self.measured_end() {
             self.heights.remove(&i);
             self.entries.remove(&i);
         }
-        self.sums.truncate(end.saturating_sub(self.first));
+        self.sums.truncate(end);
         self.stream = None;
     }
 
     pub fn invalidate_item(&mut self, idx: usize) {
-        if idx >= self.first && idx < self.measured_end() {
+        if idx < self.measured_end() {
             self.heights.remove(&idx);
             self.entries.remove(&idx);
         }
     }
 
     pub(crate) fn top(&self, item: usize) -> usize {
-        let mut i = item.saturating_sub(self.first).min(self.sums.len());
+        let mut i = item.min(self.sums.len());
         let mut sum = 0;
         while i > 0 {
             sum += self.sums[i - 1];
@@ -161,7 +158,7 @@ impl TranscriptRenderCache {
             }
             step >>= 1;
         }
-        self.first + i
+        i
     }
 
     pub fn get_height(&self, idx: usize, key: &ItemRenderKey) -> Option<usize> {
@@ -172,7 +169,7 @@ impl TranscriptRenderCache {
     }
 
     pub fn record_height_only(&mut self, idx: usize, key: ItemRenderKey, height: usize) {
-        let mut i = idx - self.first + 1;
+        let mut i = idx + 1;
         if i == self.sums.len() + 1 {
             self.append_estimate(height);
         } else {

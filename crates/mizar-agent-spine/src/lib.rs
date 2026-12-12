@@ -4,6 +4,8 @@
 //! 「连哪个模型」和「入口（命令行 / TUI）」故意留在外面，由使用方决定。
 
 pub mod config;
+#[cfg(all(feature = "router", feature = "coding"))]
+pub mod host;
 pub mod plugins;
 
 use std::path::PathBuf;
@@ -110,6 +112,8 @@ pub struct AgentSpineConfig {
     pub sessions_dir: Option<PathBuf>,
     /// 启动阶段屏蔽的内置可选模块 ID 列表（如 `mcp`、`skills` 等）。
     pub disabled_plugins: Vec<String>,
+    /// 本次宿主禁止装配的模块，不进入可热启停列表。
+    pub blocked_modules: Vec<&'static str>,
 }
 
 impl AgentSpineConfig {
@@ -132,6 +136,7 @@ impl AgentSpineConfig {
             session_title: Some(SessionTitleConfig::default()),
             sessions_dir: None,
             disabled_plugins: Vec::new(),
+            blocked_modules: Vec::new(),
         }
     }
 
@@ -299,6 +304,7 @@ impl Plugin for AgentSpinePlugin {
                 }
             }
 
+            specs.retain(|spec| !config.blocked_modules.contains(&spec.meta().0));
             let controller = SpinePlugins::initialize(ctx.clone(), specs, config.disabled_plugins)?;
             ctx.provide(SERVICE_SPINE_PLUGINS, controller)?;
             Ok(None)

@@ -2,6 +2,7 @@
 //!
 //! 迁移自 `mizar-tui-ui/src/app.rs`，供 TUI 与 Merak 共用。
 
+use crate::{ui_format, ui_text};
 use std::fmt::Write as _;
 
 use serde_json::Value;
@@ -132,9 +133,9 @@ pub fn is_read_only_compact_tool(name: &str) -> bool {
 
 pub fn bash_scope_label(exclude_from_context: bool) -> &'static str {
     if exclude_from_context {
-        "仅本地"
+        ui_text("仅本地", "local only")
     } else {
-        "已入上下文"
+        ui_text("已入上下文", "in context")
     }
 }
 
@@ -145,11 +146,11 @@ pub fn bash_inline_meta(
 ) -> String {
     let scope = bash_scope_label(exclude_from_context);
     if cancelled {
-        format!("{scope} · 已取消")
+        ui_format!("{scope} · 已取消", "{scope} · cancelled")
     } else if let Some(code) = exit_code
         && code != 0
     {
-        format!("{scope} · 退出码 {code}")
+        ui_format!("{scope} · 退出码 {code}", "{scope} · exit {code}")
     } else {
         scope.to_string()
     }

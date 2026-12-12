@@ -6,6 +6,7 @@ use crate::mentions::format_mention_replacement;
 use crate::overlay::{ApprovalDecision, OverlayAction, OverlayKind, SettingItemKind};
 use crate::terminal::ProgramStatusState;
 use crate::theme::ThemePreset;
+use mizar_client_core::{ui_format, ui_text};
 
 impl AppState {
     /// 根据光标上下文同步 `/` 或 `@` 补全浮层。
@@ -150,7 +151,12 @@ impl AppState {
             OverlayAction::SelectModel { provider, model } => {
                 if let Some(mut pending) = self.pending_settings_model_pick.take() {
                     let (next_p, next_m, raw_val, flash_val) = if model.trim().is_empty() {
-                        (None, None, String::new(), "跟随会话模型".to_string())
+                        (
+                            None,
+                            None,
+                            String::new(),
+                            ui_text("跟随会话模型", "Use session model").to_string(),
+                        )
                     } else if provider.trim().is_empty() {
                         (None, Some(model.clone()), model.clone(), model)
                     } else {
@@ -171,7 +177,10 @@ impl AppState {
                     }
                     let setting_key = pending.setting_key.clone();
                     self.restore_settings_modal(pending);
-                    self.set_flash(format!("✓ 已更新 {setting_key} = {flash_val}"));
+                    self.set_flash(ui_format!(
+                        "✓ 已更新 {setting_key} = {flash_val}",
+                        "Updated {setting_key} = {flash_val}"
+                    ));
                     AppAction::ApplySetting {
                         key: setting_key,
                         value: raw_val,
@@ -183,7 +192,11 @@ impl AppState {
                     self.revisions.bump_welcome();
                     self.push_notice(
                         NoticeLevel::Info,
-                        format!("已切换后续请求模型为：{}", self.active_model_label()),
+                        ui_format!(
+                            "已切换后续请求模型为：{}",
+                            "Model for new requests: {}",
+                            self.active_model_label()
+                        ),
                     );
                     AppAction::None
                 }
@@ -200,7 +213,7 @@ impl AppState {
             OverlayAction::CommitTheme(preset) => {
                 self.overlay.active = None;
                 self.set_theme_preset(preset);
-                self.set_flash(format!("✓ 主题已切换为 {}", preset.name()));
+                self.set_flash(ui_format!("✓ 主题已切换为 {}", "Theme: {}", preset.name()));
                 AppAction::None
             }
             OverlayAction::RevertTheme(orig) => {
@@ -221,7 +234,13 @@ impl AppState {
             OverlayAction::SelectSession(session_id) => {
                 self.overlay.active = None;
                 if self.is_running_activity() {
-                    self.push_notice(NoticeLevel::Warn, "请先等待或中断当前任务后再切换会话");
+                    self.push_notice(
+                        NoticeLevel::Warn,
+                        ui_text(
+                            "请先等待或中断当前任务后再切换会话",
+                            "Wait or cancel before switching sessions",
+                        ),
+                    );
                     AppAction::None
                 } else {
                     AppAction::ResumeSession(session_id)
@@ -230,7 +249,13 @@ impl AppState {
             OverlayAction::ForkSessionAtSeq(seq) => {
                 self.overlay.active = None;
                 if self.is_running_activity() {
-                    self.push_notice(NoticeLevel::Warn, "请先等待或中断当前任务后再分支回溯");
+                    self.push_notice(
+                        NoticeLevel::Warn,
+                        ui_text(
+                            "请先等待或中断当前任务后再分支回溯",
+                            "Wait or cancel before forking",
+                        ),
+                    );
                     AppAction::None
                 } else {
                     AppAction::ForkSessionAtSeq(seq)
@@ -238,7 +263,10 @@ impl AppState {
             }
             OverlayAction::OpenSettingModelPicker { key } => {
                 if !self.providers.iter().any(|p| !p.models.is_empty()) {
-                    self.push_notice(NoticeLevel::Warn, "当前没有可用的模型路由列表");
+                    self.push_notice(
+                        NoticeLevel::Warn,
+                        ui_text("当前没有可用的模型路由列表", "No model routes available"),
+                    );
                     return AppAction::None;
                 }
                 if let Some(OverlayKind::SettingsModal {
@@ -278,7 +306,10 @@ impl AppState {
                 if key.starts_with("plugin.") {
                     if self.is_running_activity() {
                         self.overlay.set_setting_toggle(&key, value != "true");
-                        let msg = "当前有正在执行的任务，请等待完成后再切换模块";
+                        let msg = ui_text(
+                            "当前有正在执行的任务，请等待完成后再切换模块",
+                            "Wait for the task to finish before changing plugins",
+                        );
                         self.push_notice(NoticeLevel::Warn, msg);
                         self.set_flash(msg);
                         return AppAction::None;
@@ -326,7 +357,10 @@ impl AppState {
                     }
                     _ => {}
                 }
-                self.set_flash(format!("✓ 已更新 {key} = {value}"));
+                self.set_flash(ui_format!(
+                    "✓ 已更新 {key} = {value}",
+                    "Updated {key} = {value}"
+                ));
                 AppAction::ApplySetting { key, value }
             }
             OverlayAction::ResolveApproval { decision } => {

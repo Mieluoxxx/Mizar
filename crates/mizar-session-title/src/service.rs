@@ -297,6 +297,7 @@ impl SessionTitleRuntime {
 
         let opts = GenerateOptions {
             messages: params.messages.into_iter().map(Into::into).collect(),
+            tool_choice: None,
             tools: Vec::new(),
             model: params.model,
             supports_images: None,

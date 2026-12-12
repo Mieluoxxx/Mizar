@@ -335,6 +335,8 @@ impl Default for AgentLoopConfig {
 
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
+    /// 仅供手势解析的可信输入；外部管道数据仍原样进入消息。
+    pub prepare_input: Option<String>,
     pub provider: Option<String>,
     pub model: Option<String>,
     pub max_steps: Option<usize>,
@@ -1005,7 +1007,7 @@ impl AgentLoop {
                 AgentPrepareTurnEvent {
                     session: Arc::clone(&session),
                     turn,
-                    input: input_text.clone(),
+                    input: options.prepare_input.unwrap_or_else(|| input_text.clone()),
                     cancel: cancel.clone(),
                 },
             )
@@ -1033,9 +1035,16 @@ impl AgentLoop {
         );
 
         let mut history = mizar_session::TurnHistory::default();
-        let mut step = 0usize;
+        let build_prompt = || {
+            let mut prompt = system_prompt.build_for_session(Some(&session.id));
+            if let Some(limit) = max_steps {
+                prompt.push_str(&format!("\n\n本轮最多 {limit} 次模型请求（含收尾），请尽量并行、批量读取文件，优先完成关键任务。"));
+            }
+            prompt
+        };
+        let mut requests = 0usize;
         let mut steps_executed = 0usize;
-        let mut last_step_outcome: Option<StepOutcome> = None;
+        let mut last_step_outcome: Option<StepOutcome>;
         let mut overflow_recoveries_this_turn = 0usize;
         let mut consecutive_short_cutoffs = self
             .short_cutoffs_by_session
@@ -1044,16 +1053,11 @@ impl AgentLoop {
             .get(&session.id)
             .copied()
             .unwrap_or(0);
-        loop {
-            step += 1;
+        let final_text = loop {
+            let step = steps_executed + 1;
             if cancel.is_cancelled() {
                 turn_guard.set_reason(TurnEndReason::Cancelled);
                 return Err(AgentError::Llm(LlmError::cancelled()));
-            }
-            if let Some(limit) = max_steps
-                && step > limit
-            {
-                break;
             }
             let _ = self
                 .ctx
@@ -1083,7 +1087,7 @@ impl AgentLoop {
                 },
             );
 
-            let mut prompt_text = system_prompt.build_for_session(Some(&session.id));
+            let mut prompt_text = build_prompt();
             let mut tool_list = tools.list_declared(Some(&session.id));
             let system_prompt_chars = prompt_text.chars().count();
             let tools_count = tool_list.len();
@@ -1123,7 +1127,11 @@ impl AgentLoop {
             let mut mid_thinking_retries = 0;
             let mut recovered_overflow = false;
             let (usage, finish_reason, blocks, replay, text, calls) = 'attempt: loop {
-                let final_attempt = step_retries == retry.max_retries;
+                // 重试也消耗请求预算，但沿用原步骤的事件编号。
+                requests += 1;
+                let landing = requests >= 2 && max_steps == Some(requests);
+                let final_attempt =
+                    step_retries == retry.max_retries || max_steps == Some(requests);
                 let mut messages = Vec::with_capacity(history.messages().len() + 1);
                 messages.push(
                     Message::System {
@@ -1136,7 +1144,14 @@ impl AgentLoop {
                     .into(),
                 );
                 messages.extend_from_slice(history.messages());
+                // 仅追加到请求副本，既不污染历史，也不改动工具声明和前缀。
+                if landing {
+                    messages.push(Message::user("<system-reminder>预算已到，停止工具调用。请输出可续跑的阶段性交接总结：已完成、当前停点、未尽事项及下一步。</system-reminder>").into());
+                } else if max_steps.is_some_and(|limit| limit >= 3 && requests == limit - 1) {
+                    messages.push(Message::user("<system-reminder>这是本轮最后一次可调用工具的机会。请合并必要调用，下一步只能总结。</system-reminder>").into());
+                }
                 let request = GenerateOptions {
+                    tool_choice: landing.then_some(mizar_llm::ToolChoice::None),
                     messages,
                     tools: if final_attempt {
                         std::mem::take(&mut tool_list)
@@ -1187,7 +1202,7 @@ impl AgentLoop {
                 let can_replay = !cancel.is_cancelled()
                     && !progress.has_visible_output
                     && !progress.has_tool_calls
-                    && step_retries < retry.max_retries
+                    && !final_attempt
                     && (!progress.saw_reasoning_delta
                         || mid_thinking_retries < retry.max_mid_thinking_retries);
                 let overflow_hints = match &error {
@@ -1237,7 +1252,7 @@ impl AgentLoop {
                     consecutive_short_cutoffs = 0;
                     self.set_short_cutoffs(&session.id, 0);
                     // 压缩会改变可见历史并重置工具激活态，系统提示与声明工具必须同步自同一轮压缩之后刷新。
-                    prompt_text = system_prompt.build_for_session(Some(&session.id));
+                    prompt_text = build_prompt();
                     history.refresh(&session);
                     tool_list = tools.list_declared(Some(&session.id));
                     declared_names = tool_list.iter().map(|t| t.name.clone()).collect();
@@ -1300,14 +1315,21 @@ impl AgentLoop {
                 }
                 break 'attempt (usage, finish_reason, blocks, replay, text, calls);
             };
-            session.append(SessionEvent::Assistant {
-                blocks,
-                replay,
-                usage,
-            });
+            let exhausted = max_steps == Some(requests);
+            let landing = exhausted && requests >= 2;
+            if landing && !calls.is_empty() {
+                // 不持久化被拒绝的工具块及其协议回放，避免下一轮缺少配对结果。
+                flush_interrupted_assistant(&session, blocks, usage);
+            } else {
+                session.append(SessionEvent::Assistant {
+                    blocks,
+                    replay,
+                    usage,
+                });
+            }
 
             let is_truncated = matches!(finish_reason, FinishReason::MaxTokens);
-            let step_outcome = if !calls.is_empty() {
+            let step_outcome = if !landing && !calls.is_empty() {
                 StepOutcome::ToolCalls
             } else if is_truncated {
                 StepOutcome::MaxTokens
@@ -1317,11 +1339,17 @@ impl AgentLoop {
             last_step_outcome = Some(step_outcome.clone());
             step_guard.finish(step_outcome, usage);
             drop(step_guard);
+            if landing {
+                break text;
+            }
 
             if calls.is_empty() {
                 if let Some(steers) = session_lock.try_finish_or_drain() {
                     for steer in steers {
                         self.record_turn_input(&session, turn, &provider, &model, steer);
+                    }
+                    if exhausted {
+                        break text;
                     }
                     continue;
                 }
@@ -1360,6 +1388,9 @@ impl AgentLoop {
                     .await;
             }
 
+            if exhausted {
+                break text;
+            }
             if yielded {
                 session_lock.stop_accepting_steer();
                 turn_guard.set_reason(TurnEndReason::Yielded);
@@ -1374,20 +1405,21 @@ impl AgentLoop {
             for steer in session_lock.drain_steers() {
                 self.record_turn_input(&session, turn, &provider, &model, steer);
             }
-        }
+        };
 
+        session_lock.stop_accepting_steer();
         turn_guard.set_reason(TurnEndReason::MaxSteps);
         let msg = format!(
-            "（已达到 max_steps={} 上限并停止，当前进度已保留，发送「继续」即可接着执行）",
+            "（已达到 max_steps={} 上限并停止，当前进度已保留，发送「继续」可获得新一轮预算继续推进）",
             max_steps.unwrap_or(steps_executed)
         );
         session.append_trace(SessionTraceEvent::TurnNotice {
             turn,
             severity: TraceSeverity::Warn,
-            text: msg.clone(),
+            text: msg,
         });
         Ok(TurnRunReport {
-            text: msg,
+            text: final_text,
             reason: TurnEndReason::MaxSteps,
             last_step_outcome,
             steps: steps_executed,

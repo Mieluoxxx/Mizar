@@ -3,6 +3,7 @@
 use mizar_client_core::{
     ActivityState, NoticeLevel, SessionReplayItem, SessionViewData, ToolExtraMeta, ToolState,
 };
+use mizar_client_core::{ui_format, ui_text};
 use mizar_llm_types::ContentBlock;
 
 use super::{
@@ -94,7 +95,11 @@ impl AppState {
         self.refresh_context_breakdown();
         self.push_notice(
             NoticeLevel::Info,
-            format!("已开启新会话 ({})", short_id(&self.session_id)),
+            ui_format!(
+                "已开启新会话 ({})",
+                "New session ({})",
+                short_id(&self.session_id)
+            ),
         );
     }
 
@@ -127,7 +132,10 @@ impl AppState {
                 } => {
                     self.push_item(ChatItem::Notice {
                         level: NoticeLevel::Info,
-                        text: format!("[上下文压缩（保留自 #{first_kept_seq}）]\n{summary}"),
+                        text: ui_format!(
+                            "[上下文压缩（保留自 #{first_kept_seq}）]\n{summary}",
+                            "[Compacted context (kept from #{first_kept_seq})]\n{summary}"
+                        ),
                     });
                 }
                 SessionReplayItem::Assistant { blocks } => {
@@ -245,7 +253,10 @@ impl AppState {
 
     pub fn open_session_tree_with(&mut self, entries: Vec<SessionTreeEntry>) {
         if entries.is_empty() {
-            self.push_notice(NoticeLevel::Info, "当前会话尚无事件记录");
+            self.push_notice(
+                NoticeLevel::Info,
+                ui_text("当前会话尚无事件记录", "No events in this session"),
+            );
             return;
         }
         self.overlay.open_session_tree(entries);
@@ -254,7 +265,11 @@ impl AppState {
 
 fn summarize_context_notice_for_replay(source: &str, text: &str) -> String {
     if source == "skill-catalog" {
-        return "[skill-catalog] 已加载可用技能目录".to_string();
+        return ui_text(
+            "[skill-catalog] 已加载可用技能目录",
+            "[skill-catalog] Available skills loaded",
+        )
+        .to_string();
     }
     if source == FILE_MENTIONS_SOURCE {
         let mut refs = Vec::new();
@@ -275,9 +290,17 @@ fn summarize_context_notice_for_replay(source: &str, text: &str) -> String {
             }
         }
         return if refs.is_empty() {
-            "[file-mentions] 已附加引用内容".to_string()
+            ui_text(
+                "[file-mentions] 已附加引用内容",
+                "[file-mentions] Attached referenced content",
+            )
+            .to_string()
         } else {
-            format!("[file-mentions] 已附加引用：{}", refs.join(", "))
+            ui_format!(
+                "[file-mentions] 已附加引用：{}",
+                "[file-mentions] Attached: {}",
+                refs.join(", ")
+            )
         };
     }
     if source == "agent-instructions" {
@@ -301,7 +324,11 @@ fn summarize_context_notice_for_replay(source: &str, text: &str) -> String {
                 truncate_display(&text.replace('\n', " "), 96)
             )
         } else {
-            format!("[{source}] 已加载指令：{}", paths.join(", "))
+            ui_format!(
+                "[{source}] 已加载指令：{}",
+                "[{source}] Instructions loaded: {}",
+                paths.join(", ")
+            )
         };
     }
     if source == "environment-context" {
@@ -316,7 +343,10 @@ fn summarize_context_notice_for_replay(source: &str, text: &str) -> String {
             (Some(cwd), Some(date)) => format!("[{source}] {cwd} ({date})"),
             (Some(cwd), None) => format!("[{source}] {cwd}"),
             (None, Some(date)) => format!("[{source}] ({date})"),
-            (None, None) => format!("[{source}] 已注入运行环境上下文"),
+            (None, None) => ui_format!(
+                "[{source}] 已注入运行环境上下文",
+                "[{source}] Runtime context added"
+            ),
         };
     }
     format!("[{source}] {text}")

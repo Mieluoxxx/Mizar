@@ -12,25 +12,26 @@ use base64::engine::general_purpose::STANDARD;
 
 use crate::theme::{Rgb8, TerminalColors};
 
+/// 普通终端模拟器和 SSH 的 PTY 也通过 is_terminal()，不能以此识别内核虚拟控制台。
+pub fn is_linux_console() -> bool {
+    static CONSOLE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        if std::env::var_os("TERM").is_some_and(|term| term == "linux") {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(path) = std::fs::read_link("/proc/self/fd/0")
+            && let Some(number) = path.to_str().and_then(|p| p.strip_prefix("/dev/tty"))
+        {
+            return !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+        }
+        false
+    });
+    *CONSOLE
+}
+
 pub const BEGIN_SYNCHRONIZED_OUTPUT: &str = "\x1b[?2026h";
 pub const END_SYNCHRONIZED_OUTPUT: &str = "\x1b[?2026l";
 pub const QUERY_TERMINAL_COLORS: &str = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ScreenMode {
-    #[default]
-    Fullscreen,
-    Inline,
-}
-
-impl ScreenMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Fullscreen => "fullscreen",
-            Self::Inline => "inline",
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgramStatusState {
@@ -89,10 +90,12 @@ fn write_stdout_flush(bytes: &[u8]) {
 }
 
 pub fn emit_program_status(state: ProgramStatusState, kind: Option<&str>, message: Option<&str>) {
-    if matches!(
-        std::env::var("MIZAR_TUI_PROGRAM_STATUS").as_deref(),
-        Ok("0" | "false")
-    ) {
+    if is_linux_console()
+        || matches!(
+            std::env::var("MIZAR_TUI_PROGRAM_STATUS").as_deref(),
+            Ok("0" | "false")
+        )
+    {
         return;
     }
     write_stdout_flush(format_osc_7501(state, kind, message).as_bytes());
@@ -100,6 +103,9 @@ pub fn emit_program_status(state: ProgramStatusState, kind: Option<&str>, messag
 
 /// 生成 OSC 9;4 终端标签页进度指示（`active=true` 为不确定脉冲，`false` 为清除）。
 pub fn emit_terminal_progress(active: bool) {
+    if is_linux_console() {
+        return;
+    }
     let seq = if active {
         "\x1b]9;4;3\x07"
     } else {
@@ -141,6 +147,12 @@ fn write_input_modes(out: &mut impl Write, enabled: bool) -> io::Result<()> {
 }
 
 fn leave_terminal_modes(out: &mut impl Write) -> io::Result<()> {
+    // 在切回主屏前清理工作台，忽略备用屏幕请求的终端也能把干净的行交还给 Shell。
+    out.write_all(b"\x1b[0m\x1b[2J\x1b[H")?;
+    if is_linux_console() {
+        out.write_all(b"\x1b[?25h")?;
+        return out.flush();
+    }
     write!(
         out,
         "{END_SYNCHRONIZED_OUTPUT}{}",
@@ -373,7 +385,7 @@ fn parse_hex_component(hex: &str) -> Option<u8> {
     })
 }
 
-/// RAII 终端守卫：支持 Fullscreen/Inline 双模进入、鼠标追踪开关与外部编辑器挂起恢复。
+/// RAII 终端守卫：支持全屏进入、鼠标追踪开关与外部编辑器挂起恢复。
 pub struct TerminalGuard {
     terminal: PlatformTerminal,
     pub probed_colors: TerminalColors,
@@ -381,7 +393,7 @@ pub struct TerminalGuard {
 }
 
 impl TerminalGuard {
-    pub fn enter_with_mode(mode: ScreenMode, mouse_capture: bool) -> io::Result<Self> {
+    pub fn enter(mouse_capture: bool) -> io::Result<Self> {
         let mut terminal = PlatformTerminal::new()?;
         terminal.set_panic_hook(|out| {
             clear_status();
@@ -389,8 +401,11 @@ impl TerminalGuard {
         });
         terminal.enter_raw_mode()?;
         // 探测完成前不启用主题通知，也不启动事件读取线程。
-        let (probed_colors, mut probed_graphics) =
-            probe_terminal_capabilities(Duration::from_millis(250));
+        let (probed_colors, mut probed_graphics) = if is_linux_console() {
+            (TerminalColors::default(), TerminalGraphicsCaps::default())
+        } else {
+            probe_terminal_capabilities(Duration::from_millis(250))
+        };
         if probed_graphics.cell_size.is_none() {
             probed_graphics.cell_size = terminal.get_dimensions().ok().and_then(fallback_cell_size);
         }
@@ -399,7 +414,7 @@ impl TerminalGuard {
             probed_colors,
             probed_graphics,
         };
-        guard.apply_terminal_modes(mode, mouse_capture)?;
+        guard.apply_terminal_modes(mouse_capture)?;
         Ok(guard)
     }
 
@@ -411,18 +426,17 @@ impl TerminalGuard {
         self.terminal.get_dimensions()
     }
 
-    fn apply_terminal_modes(&mut self, mode: ScreenMode, mouse_capture: bool) -> io::Result<()> {
-        let fullscreen = mode == ScreenMode::Fullscreen;
+    fn apply_terminal_modes(&mut self, mouse_capture: bool) -> io::Result<()> {
+        if is_linux_console() {
+            return Ok(());
+        }
         let out = &mut self.terminal;
         write!(
             out,
             "{}",
-            private_mode(
-                DecPrivateModeCode::ClearAndEnableAlternateScreen,
-                fullscreen
-            )
+            private_mode(DecPrivateModeCode::ClearAndEnableAlternateScreen, true)
         )?;
-        write_mouse_modes(out, fullscreen && mouse_capture)?;
+        write_mouse_modes(out, mouse_capture)?;
         write_input_modes(out, true)?;
         let flags = KittyKeyboardFlags::DISAMBIGUATE_ESCAPE_CODES
             | KittyKeyboardFlags::REPORT_EVENT_TYPES
@@ -431,17 +445,10 @@ impl TerminalGuard {
         out.flush()
     }
 
-    /// 切换缓冲区前先弹出当前屏幕的键盘协议标志，避免每次 F3 都叠加一次。
-    pub fn switch_terminal_modes(
-        &mut self,
-        mode: ScreenMode,
-        mouse_capture: bool,
-    ) -> io::Result<()> {
-        write!(self.terminal, "{}", Csi::Keyboard(Keyboard::PopFlags(1)))?;
-        self.apply_terminal_modes(mode, mouse_capture)
-    }
-
     pub fn set_mouse_capture_enabled(&mut self, enabled: bool) -> io::Result<()> {
+        if is_linux_console() {
+            return Ok(());
+        }
         write_mouse_modes(&mut self.terminal, enabled)?;
         self.terminal.flush()
     }
@@ -452,13 +459,9 @@ impl TerminalGuard {
         result.and(self.terminal.enter_cooked_mode())
     }
 
-    pub fn resume_after_external_editor(
-        &mut self,
-        mode: ScreenMode,
-        mouse_capture: bool,
-    ) -> io::Result<()> {
+    pub fn resume_after_external_editor(&mut self, mouse_capture: bool) -> io::Result<()> {
         self.terminal.enter_raw_mode()?;
-        self.apply_terminal_modes(mode, mouse_capture)
+        self.apply_terminal_modes(mouse_capture)
     }
 
     pub fn restore_terminal(&mut self) {

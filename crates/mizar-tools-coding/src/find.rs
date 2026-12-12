@@ -39,6 +39,7 @@ fn has_git_ancestor(start: &Path) -> bool {
 }
 
 async fn run_fd(
+    managed: bool,
     search_path: &Path,
     pattern: &str,
     effective_limit: usize,
@@ -48,7 +49,7 @@ async fn run_fd(
     let is_path_pat = clean_pat.contains('/');
     let ignore_case = clean_pat == clean_pat.to_lowercase();
 
-    let Some(fd) = crate::managed_bins::resolve_managed_bin("fd") else {
+    let Some(fd) = crate::managed_bins::resolve_bin("fd", managed) else {
         return Ok(None);
     };
     let mut cmd = Command::new(fd);
@@ -194,7 +195,11 @@ async fn run_ignore_walk(
     .map_err(|e| format!("find task failed: {e}"))?
 }
 
-pub fn create_find_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefinition {
+pub fn create_find_tool(
+    cwd: PathBuf,
+    restrict_to_workspace: bool,
+    managed: bool,
+) -> ToolDefinition {
     ToolDefinition::async_rich_tool(
         "find",
         format!(
@@ -239,7 +244,7 @@ pub fn create_find_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
                     return Err(format!("Path not found: {}", search_path.display()).into());
                 }
 
-                let mut results = match run_fd(&search_path, &pattern, effective_limit, &call_ctx.cancel).await {
+                let mut results = match run_fd(managed,&search_path, &pattern, effective_limit, &call_ctx.cancel).await {
                     Ok(Some(res)) => res,
                     Ok(None) => run_ignore_walk(
                         search_path.clone(),

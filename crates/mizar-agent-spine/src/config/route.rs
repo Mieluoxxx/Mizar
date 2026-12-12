@@ -443,7 +443,7 @@ impl ResolvedLlmRouter {
         };
         if route.protocol_for(Some(model_id)) == ProtocolKind::Mock {
             return Err(LlmError::invalid_request(format!(
-                "mock protocol is disabled in headless mode on provider \"{}\"",
+                "offline routing on provider \"{}\" requires --mock",
                 self.active_provider
             )));
         }
@@ -457,7 +457,7 @@ impl ResolvedLlmRouter {
 
 #[cfg(feature = "router")]
 impl LoadedMizarConfig {
-    /// 按严格优先序（`CLI > Env > LoadedConfig`）解析并校验 LLM 路由，用于无头 `exec` 模式。
+    /// 按严格优先序（`CLI > Env > LoadedConfig`）解析宿主共用的 LLM 路由。
     pub fn resolve_llm_router_with_cli(
         &self,
         env: EnvLlmOverride,
@@ -567,97 +567,5 @@ impl LoadedMizarConfig {
             effective_base_url.as_deref(),
             env.explicit_api_key.as_deref(),
         )
-    }
-
-    pub fn resolve_llm_router_with_env(&self, env: EnvLlmOverride) -> Option<ResolvedLlmRouter> {
-        let mut router = self.router.clone();
-        let fallback_key = env.explicit_api_key.clone().or(env.provider_api_key);
-
-        if env.explicit_api_key.is_some() || (router.providers.is_empty() && fallback_key.is_some())
-        {
-            let env_hint = if env.explicit_api_key.is_some() {
-                None
-            } else {
-                env.provider_hint
-            };
-            let mut route = if let Some(protocol) = env.protocol.as_deref() {
-                match protocol.to_ascii_lowercase().as_str() {
-                    "responses" | "openai-responses" => {
-                        ProviderRouteConfig::openai_responses("API_KEY")
-                    }
-                    "messages" | "anthropic" | "anthropic-messages" => {
-                        ProviderRouteConfig::anthropic_messages("API_KEY")
-                    }
-                    _ => match env_hint {
-                        Some(EnvProviderKind::Deepseek) => {
-                            ProviderRouteConfig::deepseek_completions("DEEPSEEK_API_KEY")
-                        }
-                        _ => ProviderRouteConfig::openai_completions("API_KEY"),
-                    },
-                }
-            } else {
-                env_hint.map_or_else(
-                    || ProviderRouteConfig::openai_completions("API_KEY"),
-                    route_for_env_hint,
-                )
-            };
-            route.api_key = fallback_key;
-            if let Some(url) = env.base_url {
-                route.base_url = Some(url);
-            }
-            if let Some(model) = &env.model {
-                route.model = Some(model.clone());
-            } else if route.model.is_none() {
-                route.model = self.settings.default_model.clone();
-            }
-            let active_model = env.model.or_else(|| route.model.clone());
-            router.providers.insert("default".to_string(), route);
-            return Some(ResolvedLlmRouter {
-                router,
-                active_provider: "default".to_string(),
-                active_model,
-            });
-        }
-
-        if router.providers.is_empty() {
-            return None;
-        }
-
-        let target_model = env
-            .model
-            .as_deref()
-            .or(self.settings.default_model.as_deref());
-        let active_provider = select_configured_provider(
-            &router,
-            self.settings.default_provider.as_deref(),
-            target_model,
-        )?;
-
-        let mut active_model = env
-            .model
-            .clone()
-            .or_else(|| self.settings.default_model.clone());
-        if let Some(route) = router.providers.get_mut(&active_provider) {
-            if let Some(url) = env.base_url {
-                route.base_url = Some(url.clone());
-                if let Some(target_id) = active_model.as_deref()
-                    && let Some(m) = route.models.iter_mut().find(|m| m.id == target_id)
-                {
-                    m.base_url = Some(url);
-                }
-            }
-            if let Some(model) = &env.model {
-                route.model = Some(model.clone());
-            }
-            if active_model.is_none() {
-                active_model = route.default_model_id();
-            }
-        }
-
-        Some(ResolvedLlmRouter {
-            router,
-            active_provider,
-            active_model,
-        })
     }
 }

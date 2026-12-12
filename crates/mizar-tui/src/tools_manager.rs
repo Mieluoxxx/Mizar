@@ -391,24 +391,12 @@ pub(crate) async fn ensure_tool(name: &str) -> InstallResult {
     lookup(name)?.ensure(false).await
 }
 
-pub async fn run_install_tools_cli(args: &[String]) -> Result<(), String> {
+pub async fn run_install_tools_cli(force: bool, names: &[String]) -> Result<(), String> {
     let mut requested: Vec<&Tool> = Vec::new();
-    let mut force = false;
-    for arg in args {
-        match arg.as_str() {
-            "-h" | "--help" => {
-                println!(
-                    "Usage: mizar install-tools [--force] [rg|fd ...]\n\nInstall both tools by default. Use --force to replace local tools in the Mizar bin directory."
-                );
-                return Ok(());
-            }
-            "--force" => force = true,
-            name => {
-                let tool = lookup(name)?;
-                if !requested.iter().any(|item| item.name == name) {
-                    requested.push(tool);
-                }
-            }
+    for name in names {
+        let tool = lookup(name)?;
+        if !requested.iter().any(|item| item.name == name) {
+            requested.push(tool);
         }
     }
     if requested.is_empty() {

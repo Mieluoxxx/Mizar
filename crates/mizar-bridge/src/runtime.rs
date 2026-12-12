@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use cordis::{Context, Fiber, Service};
 use mizar_agent_spine::{
-    AgentSpineConfig, AgentSpinePlugin, CliLlmOverride, EnvLlmOverride, ResolvedLlmRouter,
-    load_mizar_config, load_mizar_config_isolated,
+    AgentSpinePlugin,
+    host::{HostOptions, HostProfile, assemble_host},
 };
 use mizar_codemode::CodemodePlugin;
 use mizar_llm::LlmRuntime;
@@ -21,14 +21,14 @@ use crate::bridge_plugin::{ActiveRoute, BridgePlugin, BridgeState};
 use crate::rpc::RpcPeer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum BridgeToolsMode {
+pub enum BridgeToolsMode {
     #[default]
     None,
     Coding,
 }
 
 impl BridgeToolsMode {
-    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
+    pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "none" => Ok(Self::None),
             "coding" => Ok(Self::Coding),
@@ -38,7 +38,7 @@ impl BridgeToolsMode {
         }
     }
 
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::Coding => "coding",
@@ -47,14 +47,14 @@ impl BridgeToolsMode {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct BridgeCliConfig {
-    pub(crate) workspace: PathBuf,
-    pub(crate) sessions_dir: Option<PathBuf>,
-    pub(crate) isolated: bool,
-    pub(crate) mock: bool,
-    pub(crate) tools_mode: BridgeToolsMode,
-    pub(crate) identity: Option<String>,
-    pub(crate) personality: Option<String>,
+pub struct BridgeCliConfig {
+    pub workspace: PathBuf,
+    pub sessions_dir: Option<PathBuf>,
+    pub isolated: bool,
+    pub mock: bool,
+    pub tools_mode: BridgeToolsMode,
+    pub identity: Option<String>,
+    pub personality: Option<String>,
 }
 
 pub(crate) struct StartedRuntime {
@@ -90,36 +90,32 @@ pub(crate) async fn start_runtime(
         .canonicalize()
         .unwrap_or_else(|_| cfg.workspace.clone());
 
-    let resolved = if cfg.mock {
-        ResolvedLlmRouter::mock()
-    } else {
-        let loaded = if cfg.isolated {
-            load_mizar_config_isolated(&workspace)
-        } else {
-            load_mizar_config(&workspace)
-        };
-        let env_override =
-            EnvLlmOverride::from_env(&CliLlmOverride::default()).map_err(|e| e.to_string())?;
-        loaded
-            .resolve_llm_router_with_env(env_override)
-            .ok_or_else(|| {
-                loaded.errors.first().cloned().unwrap_or_else(|| {
-                    if cfg!(feature = "mock") {
-                        "no LLM provider or route configured; configure models.json or use --mock"
-                            .into()
-                    } else {
-                        "no LLM provider or route configured; configure models.json".into()
-                    }
-                })
-            })?
-    };
+    let host = assemble_host(
+        &workspace,
+        HostProfile::Bridge,
+        &HostOptions {
+            isolated: cfg.isolated,
+            mock: cfg.mock,
+            ..Default::default()
+        },
+    )
+    .map_err(|errors| {
+        errors
+            .into_iter()
+            .map(|e| e.message)
+            .collect::<Vec<_>>()
+            .join("; ")
+    })?;
+    for d in host.diagnostics {
+        eprintln!("[{}] {}", d.source, d.message);
+    }
+    let resolved = host.resolved;
     let route = ActiveRoute::from_resolved(&resolved);
-
-    let mut spine_cfg = AgentSpineConfig::new(&workspace);
+    let mut spine_cfg = host.spine;
     spine_cfg.identity = cfg.identity;
     spine_cfg.personality = cfg.personality;
-    spine_cfg.sessions_dir = cfg.sessions_dir.clone();
-    spine_cfg.session_title = None;
+    let sessions_dir = cfg.sessions_dir.filter(|_| !cfg.isolated);
+    spine_cfg.sessions_dir = sessions_dir.clone();
     mount_plugin(&app, "AgentSpinePlugin", AgentSpinePlugin, spine_cfg)?;
 
     if cfg.tools_mode == BridgeToolsMode::Coding {
@@ -127,6 +123,7 @@ pub(crate) async fn start_runtime(
         // 这里仅补挂内置编码工具插件，避免与热重载 MCP 或服务名冲突。
         let mut coding_cfg = CodingToolsConfig::new(&workspace);
         coding_cfg.preset = CodingToolsPreset::All;
+        coding_cfg.managed_bins = !cfg.isolated;
         mount_plugin(&app, "CodingToolsPlugin", CodingToolsPlugin, coding_cfg)?;
     }
 
@@ -159,6 +156,7 @@ pub(crate) async fn start_runtime(
         global_config_dir: None,
         skip_global_config: cfg.isolated,
         load_config_files: !cfg.isolated,
+        only_servers: None,
         servers: Default::default(),
         auto_enable_codemode: true,
         background_connect: true,
@@ -194,7 +192,7 @@ pub(crate) async fn start_runtime(
     .map_err(|e| format!("core services failed to become ready: {e}"))?;
     app.wait_all_settled().await;
 
-    if let Some(ref dir) = cfg.sessions_dir
+    if let Some(ref dir) = sessions_dir
         && app
             .get::<SessionPersistenceHandle>(SERVICE_SESSION_PERSISTENCE)
             .is_none()

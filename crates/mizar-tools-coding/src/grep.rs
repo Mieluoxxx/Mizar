@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 
-use crate::managed_bins::{EnsureBinFn, resolve_managed_bin};
+use crate::managed_bins::{EnsureBinFn, resolve_bin};
 use crate::path_utils::resolve_to_cwd_with_extra;
 
 const DEFAULT_LIMIT: usize = 100;
@@ -106,6 +106,7 @@ pub fn create_grep_tool(
     cwd: PathBuf,
     restrict_to_workspace: bool,
     ensure_bin: Option<EnsureBinFn>,
+    managed: bool,
 ) -> ToolDefinition {
     ToolDefinition::async_rich_tool(
         "grep",
@@ -172,7 +173,7 @@ pub fn create_grep_tool(
                     .map_err(|_| format!("Path not found: {}", search_path.display()))?;
                 let is_dir = meta.is_dir();
 
-                let rg = match (resolve_managed_bin("rg"), ensure_bin) {
+                let rg = match (resolve_bin("rg",managed), ensure_bin) {
                     (Some(path), _) => Some(path),
                     (None, Some(ensure)) => tokio::select! {
                         _ = call_ctx.cancel.cancelled() => return Err("Operation aborted".into()),

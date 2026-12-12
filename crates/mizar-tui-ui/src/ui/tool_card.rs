@@ -1,5 +1,6 @@
 //! 工具调用卡片渲染、组上下文计算与窄宽度路径省略。
 
+use mizar_client_core::ui_format;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -375,7 +376,11 @@ pub(super) fn build_tool_lines(
         if total > arg_limit {
             push_wrapped_detail_line(
                 &mut detail_lines,
-                format!("⋯ 其余 {} 行已折叠", total - arg_limit),
+                ui_format!(
+                    "⋯ 其余 {} 行已折叠",
+                    "... {} more lines folded",
+                    total - arg_limit
+                ),
                 Style::default().fg(theme.text_dim),
                 body_w,
             );
@@ -391,7 +396,11 @@ pub(super) fn build_tool_lines(
         if total_diff > MAX_DIFF_LINES {
             push_wrapped_detail_line(
                 &mut detail_lines,
-                format!("⋯ 其余 {} 行差异已省略", total_diff - MAX_DIFF_LINES),
+                ui_format!(
+                    "⋯ 其余 {} 行差异已省略",
+                    "... {} more diff lines omitted",
+                    total_diff - MAX_DIFF_LINES
+                ),
                 Style::default().fg(theme.text_dim),
                 body_w,
             );
@@ -420,7 +429,11 @@ pub(super) fn build_tool_lines(
                 if total > limit {
                     push_wrapped_detail_line(
                         &mut detail_lines,
-                        format!("⋯ 已省略前 {} 行输出", total - limit),
+                        ui_format!(
+                            "⋯ 已省略前 {} 行输出",
+                            "... skipped first {} output lines",
+                            total - limit
+                        ),
                         Style::default().fg(theme.text_dim),
                         body_w,
                     );
@@ -444,7 +457,11 @@ pub(super) fn build_tool_lines(
                 if total > limit {
                     push_wrapped_detail_line(
                         &mut detail_lines,
-                        format!("⋯ 其余 {} 行已折叠", total - limit),
+                        ui_format!(
+                            "⋯ 其余 {} 行已折叠",
+                            "... {} more lines folded",
+                            total - limit
+                        ),
                         Style::default().fg(theme.text_dim),
                         body_w,
                     );

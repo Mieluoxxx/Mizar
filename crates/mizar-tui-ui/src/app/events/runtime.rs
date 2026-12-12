@@ -1,6 +1,7 @@
 //! 工具卡片生命周期、Token 用量、日志、本地 Bash、审批与上下文压缩事件归约。
 
 use mizar_client_core::tool_format::{MAX_ARGS_SUMMARY_COLS, truncate_display};
+use mizar_client_core::{ui_format, ui_text};
 use serde_json::Value;
 
 use crate::app::{
@@ -260,7 +261,10 @@ impl AppState {
         if let Err(err) = res
             && !err.contains("request aborted")
         {
-            self.push_notice(NoticeLevel::Error, format!("请求失败：{err}"));
+            self.push_notice(
+                NoticeLevel::Error,
+                ui_format!("请求失败：{err}", "Request failed: {err}"),
+            );
             self.record_program_status(ProgramStatusState::Error, None, Some("Request failed"));
             if self.last_turn_end_reason.is_none() {
                 self.last_turn_end_reason = Some(UiTurnEndReason::Error { message: err });
@@ -294,7 +298,11 @@ impl AppState {
             Err(err) => (
                 err,
                 ToolState::Error,
-                format!("{} · 失败", bash_scope_label(exclude_from_context)),
+                ui_format!(
+                    "{} · 失败",
+                    "{} · failed",
+                    bash_scope_label(exclude_from_context)
+                ),
             ),
         };
         let idx = self.apply_local_bash_completion(
@@ -338,8 +346,8 @@ impl AppState {
         match outcome.as_str() {
             "compacted" => {
                 let kept_tag = first_kept_seq
-                    .map(|s| format!("保留自 #{s}"))
-                    .unwrap_or_else(|| "已折叠".to_string());
+                    .map(|s| ui_format!("保留自 #{s}", "kept from #{s}"))
+                    .unwrap_or_else(|| ui_text("已折叠", "collapsed").to_string());
                 let tok_tag = match (tokens_before, tokens_after) {
                     (Some(b), Some(a)) => {
                         let saved = b.saturating_sub(a);
@@ -355,19 +363,35 @@ impl AppState {
                     .unwrap_or_default();
                 self.push_notice(
                     NoticeLevel::Info,
-                    format!("✓ 上下文压缩完成（{kept_tag}{tok_tag}）{body}"),
+                    ui_format!(
+                        "✓ 上下文压缩完成（{kept_tag}{tok_tag}）{body}",
+                        "Context compacted ({kept_tag}{tok_tag}){body}"
+                    ),
                 );
             }
             "skipped" => {
                 if is_manual {
-                    let reason = message.unwrap_or_else(|| "当前历史较短，暂无可压缩段落".into());
-                    self.push_notice(NoticeLevel::Info, format!("跳过压缩：{reason}"));
+                    let reason = message.unwrap_or_else(|| {
+                        ui_text(
+                            "当前历史较短，暂无可压缩段落",
+                            "Not enough history to compact",
+                        )
+                        .into()
+                    });
+                    self.push_notice(
+                        NoticeLevel::Info,
+                        ui_format!("跳过压缩：{reason}", "Skipped compaction: {reason}"),
+                    );
                 }
             }
             "failed" => {
-                let err_msg = message.unwrap_or_else(|| "未知错误".into());
+                let err_msg =
+                    message.unwrap_or_else(|| ui_text("未知错误", "Unknown error").into());
                 if !err_msg.contains("request aborted") {
-                    self.push_notice(NoticeLevel::Warn, format!("上下文压缩失败：{err_msg}"));
+                    self.push_notice(
+                        NoticeLevel::Warn,
+                        ui_format!("上下文压缩失败：{err_msg}", "Compaction failed: {err_msg}"),
+                    );
                 }
             }
             _ => {}

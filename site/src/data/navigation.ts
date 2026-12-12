@@ -72,8 +72,8 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'Workbench, Keybindings & Slash Commands',
         },
         description: {
-          zh: 'Fullscreen 与 Inline 双视口、右侧分栏、!/!! 本地 Bash、快捷键与全部 24 个斜杠命令。',
-          en: 'Fullscreen and Inline viewports, split side panel, !/!! local Bash, keybindings, and all 24 slash commands.',
+          zh: '全屏 TUI、右侧分栏、!/!! 本地 Bash、快捷键与全部 23 个斜杠命令。',
+          en: 'Fullscreen TUI, split side panel, !/!! local Bash, keybindings, and all 23 slash commands.',
         },
       },
     ],

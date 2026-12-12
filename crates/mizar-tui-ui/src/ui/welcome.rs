@@ -1,5 +1,6 @@
 //! Launchpad 欢迎页与 MIZAR 双色调 ASCII Shadow 艺术字构建。
 
+use mizar_client_core::ui_text;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -59,7 +60,7 @@ pub(super) fn cached_welcome_section(
     section
 }
 
-/// 统一构建 Launchpad 欢迎页序言行与快捷芯片相对布局，供全屏对话流与 Inline 原生 scrollback 共用。
+/// 统一构建 Launchpad 欢迎页序言行与快捷芯片相对布局。
 pub(super) fn build_welcome_section(app: &AppState, width: usize, height: usize) -> WelcomeSection {
     let theme = &app.theme;
     let model_label = app.active_model_label();
@@ -152,12 +153,18 @@ pub(super) fn build_welcome_section(app: &AppState, width: usize, height: usize)
         Style::default().fg(theme.border),
     ))));
     lines.push(RenderedLine::hard(Line::from(vec![
-        Span::styled("  工作区  ", Style::default().fg(theme.text_dim)),
+        Span::styled(
+            ui_text("  工作区  ", "  Project "),
+            Style::default().fg(theme.text_dim),
+        ),
         Span::styled(ws_str, Style::default().fg(theme.text)),
     ])));
     push_welcome_wrapped(
         &mut lines,
-        Span::styled("  模型    ", Style::default().fg(theme.text_dim)),
+        Span::styled(
+            ui_text("  模型    ", "  Model   "),
+            Style::default().fg(theme.text_dim),
+        ),
         vec![
             Span::styled(
                 model_label,
@@ -196,26 +203,40 @@ pub(super) fn build_welcome_section(app: &AppState, width: usize, height: usize)
     ));
     push_welcome_wrapped(
         &mut lines,
-        Span::styled("  会话    ", Style::default().fg(theme.text_dim)),
+        Span::styled(
+            ui_text("  会话    ", "  Session "),
+            Style::default().fg(theme.text_dim),
+        ),
         session_spans,
         width,
     );
     lines.push(RenderedLine::hard(Line::raw("")));
-    let mut row1_items = vec![("Enter", "发送/排队"), ("Tab", "思考"), ("Ctrl+L", "模型")];
+    let mut row1_items = vec![
+        ("Enter", ui_text("发送/排队", "Send/queue")),
+        ("Tab", ui_text("思考", "Effort")),
+        ("Ctrl+L", ui_text("模型", "Model")),
+    ];
     if app.features.side_panel {
-        row1_items.push(("Ctrl+B", "侧栏"));
+        row1_items.push(("Ctrl+B", ui_text("侧栏", "Panel")));
     }
     push_welcome_wrapped(
         &mut lines,
-        Span::styled("  操作    ", Style::default().fg(theme.text_dim)),
+        Span::styled(
+            ui_text("  操作    ", "  Keys    "),
+            Style::default().fg(theme.text_dim),
+        ),
         build_shortcut_spans(&row1_items, theme),
         width,
     );
-    let mut row2_items = vec![("Esc", "暂停"), ("/", "命令"), ("@", "文件")];
+    let mut row2_items = vec![
+        ("Esc", ui_text("暂停", "Stop")),
+        ("/", ui_text("命令", "Command")),
+        ("@", ui_text("文件", "File")),
+    ];
     if app.features.trajectory_view {
-        row2_items.push(("Ctrl+T", "轨迹"));
+        row2_items.push(("Ctrl+T", ui_text("轨迹", "Trace")));
     }
-    row2_items.push(("?", "帮助"));
+    row2_items.push(("?", ui_text("帮助", "Help")));
     push_welcome_wrapped(
         &mut lines,
         Span::raw("          "),
@@ -227,20 +248,35 @@ pub(super) fn build_welcome_section(app: &AppState, width: usize, height: usize)
     let mut chip_spans_meta = Vec::new();
     if height >= 12 && width >= 56 && lines.len() + 1 < height {
         let mut actions = vec![
-            (" [模型] ", LaunchpadQuickAction::ModelPicker),
-            (" [主题] ", LaunchpadQuickAction::ThemePicker),
-            (" [技能] ", LaunchpadQuickAction::SkillPicker),
+            (
+                ui_text(" [模型] ", " [Model] "),
+                LaunchpadQuickAction::ModelPicker,
+            ),
+            (
+                ui_text(" [主题] ", " [Theme] "),
+                LaunchpadQuickAction::ThemePicker,
+            ),
+            (
+                ui_text(" [技能] ", " [Skills] "),
+                LaunchpadQuickAction::SkillPicker,
+            ),
         ];
         if app.features.trajectory_view {
-            actions.push((" [轨迹] ", LaunchpadQuickAction::TrajectoryScene));
+            actions.push((
+                ui_text(" [轨迹] ", " [Trace] "),
+                LaunchpadQuickAction::TrajectoryScene,
+            ));
         }
         if app.features.side_panel {
-            actions.push((" [侧栏] ", LaunchpadQuickAction::ToggleSidePanel));
+            actions.push((
+                ui_text(" [侧栏] ", " [Panel] "),
+                LaunchpadQuickAction::ToggleSidePanel,
+            ));
         }
         lines.push(RenderedLine::hard(Line::raw("")));
         chips_line_idx = Some(lines.len());
         let mut chip_spans = vec![Span::styled(
-            "  快捷    ",
+            ui_text("  快捷    ", "  Quick   "),
             Style::default().fg(theme.text_dim),
         )];
         let mut x_off: u16 = 10;
@@ -271,13 +307,6 @@ pub(super) fn build_welcome_section(app: &AppState, width: usize, height: usize)
         chips_line_idx,
         chip_spans: chip_spans_meta,
     }
-}
-
-/// 将欢迎页序言构成为可写入 Inline 原生 scrollback 的渲染行序列（末尾附带 1 行空行分隔后续消息）。
-pub fn build_welcome_lines_for_scrollback(app: &AppState, width: usize) -> Vec<RenderedLine> {
-    let mut lines = build_welcome_section(app, width.max(12), usize::MAX).lines;
-    lines.push(RenderedLine::hard(Line::raw("")));
-    lines
 }
 
 fn build_shortcut_spans(items: &[(&str, &str)], theme: &Theme) -> Vec<Span<'static>> {

@@ -1,5 +1,6 @@
 //! 代理回合派发、本地 `!`/`!!` Bash 执行、中断取消与外部编辑器唤起。
 
+use mizar_client_core::{ui_format, ui_text};
 use std::sync::Arc;
 
 use mizar_agent_loop::{AgentLoopContextExt, RunOptions};
@@ -17,8 +18,10 @@ use crate::runner::terminal_io::create_terminal;
 impl ActionCtx<'_> {
     fn spawn_agent_run(&mut self, prompt: String, images: Vec<ImageAttachment>) {
         let Ok(agent_loop) = self.ctx.agent_loop() else {
-            self.app
-                .push_notice(NoticeLevel::Error, "agentLoop 服务未就绪");
+            self.app.push_notice(
+                NoticeLevel::Error,
+                ui_text("agentLoop 服务未就绪", "Agent loop not ready"),
+            );
             return;
         };
         let (run_id, cancel) = self
@@ -38,6 +41,7 @@ impl ActionCtx<'_> {
         let session = Arc::clone(self.active_session);
         let task_session_id = session.id.clone();
         let run_opts = RunOptions {
+            prepare_input: None,
             provider: self.app.provider.clone(),
             model: self.app.model.clone(),
             max_steps: self.config.max_steps,
@@ -64,23 +68,31 @@ impl ActionCtx<'_> {
 
     pub(super) fn spawn_local_bash_run(&mut self, command: String, exclude_from_context: bool) {
         if !self.app.features.local_bash {
-            self.app
-                .set_flash("本地 Bash 扩展已禁用（disabledPlugins 包含 local-bash）");
+            self.app.set_flash(ui_text(
+                "本地 Bash 扩展已禁用（disabledPlugins 包含 local-bash）",
+                "Bash disabled (local-bash in disabledPlugins)",
+            ));
             return;
         }
         if self.app.is_bash_running() {
-            self.app
-                .set_flash("已有 Bash 命令正在运行，请先按 Esc 取消");
+            self.app.set_flash(ui_text(
+                "已有 Bash 命令正在运行，请先按 Esc 取消",
+                "Bash already running. Press Esc to cancel.",
+            ));
             return;
         }
         if self.app.is_busy() {
-            self.app
-                .set_flash("模型正在生成中，请等待回合结束或按 Esc 取消后再运行 Bash 命令");
+            self.app.set_flash(ui_text(
+                "模型正在生成中，请等待回合结束或按 Esc 取消后再运行 Bash 命令",
+                "Wait for the response or press Esc before running Bash",
+            ));
             return;
         }
         if self.app.is_compacting() {
-            self.app
-                .set_flash("正在执行上下文压缩，请等待完成后再运行 Bash 命令");
+            self.app.set_flash(ui_text(
+                "正在执行上下文压缩，请等待完成后再运行 Bash 命令",
+                "Wait for compaction before running Bash",
+            ));
             return;
         }
 
@@ -95,6 +107,7 @@ impl ActionCtx<'_> {
         let task_session_id = session.id.clone();
         let update_session_id = task_session_id.clone();
         let cwd = self.app.workspace.clone();
+        let managed_bins = !self.config.isolated;
         let tx = self.loop_tx.clone();
         let update_cid = call_id.clone();
         let update_tx = tx.clone();
@@ -104,7 +117,7 @@ impl ActionCtx<'_> {
                 &session,
                 call_id,
                 command,
-                &cwd,
+                (&cwd, managed_bins),
                 exclude_from_context,
                 cancel,
                 move |preview| {
@@ -199,8 +212,10 @@ impl ActionCtx<'_> {
         let draft = self.app.input.expand_text();
         let tmp_path = std::env::temp_dir().join(format!("mizar-draft-{}.md", std::process::id()));
         if let Err(err) = std::fs::write(&tmp_path, &draft) {
-            self.app
-                .push_notice(NoticeLevel::Error, format!("写入临时草稿文件失败：{err}"));
+            self.app.push_notice(
+                NoticeLevel::Error,
+                ui_format!("写入临时草稿文件失败：{err}", "Could not save draft: {err}"),
+            );
             return;
         }
         let editor_cmd = std::env::var("VISUAL")
@@ -210,9 +225,6 @@ impl ActionCtx<'_> {
         let bin = parts.next().unwrap_or("vi").to_string();
         let extra_args: Vec<String> = parts.map(ToString::to_string).collect();
 
-        if self.app.viewport.screen_mode == mizar_tui_ui::terminal::ScreenMode::Inline {
-            let _ = self.terminal.clear_inline_viewport();
-        }
         let session = &self.terminal.session;
         session.pause();
         let _ = session.guard.borrow_mut().suspend_for_external_editor();
@@ -220,11 +232,11 @@ impl ActionCtx<'_> {
             .args(&extra_args)
             .arg(&tmp_path)
             .status();
-        let _ = session.guard.borrow_mut().resume_after_external_editor(
-            self.app.viewport.screen_mode,
-            self.app.viewport.mouse_capture_enabled,
-        );
-        if let Ok(rebuilt) = create_terminal(self.app.viewport.screen_mode, session) {
+        let _ = session
+            .guard
+            .borrow_mut()
+            .resume_after_external_editor(self.app.viewport.mouse_capture_enabled);
+        if let Ok(rebuilt) = create_terminal(session) {
             *self.terminal = rebuilt;
         }
         self.app.image_previews.clear();
@@ -235,23 +247,38 @@ impl ActionCtx<'_> {
                     let clean = edited.strip_suffix('\n').unwrap_or(&edited);
                     self.app.input.apply_external_edit(clean);
                     self.app.sync_input_completion_overlay();
-                    self.app.set_flash("✓ 已从外部编辑器同步草稿");
+                    self.app.set_flash(ui_text(
+                        "✓ 已从外部编辑器同步草稿",
+                        "Draft synced from editor",
+                    ));
                 }
                 Err(err) => {
-                    self.app
-                        .push_notice(NoticeLevel::Error, format!("读取编辑结果失败：{err}"));
+                    self.app.push_notice(
+                        NoticeLevel::Error,
+                        ui_format!(
+                            "读取编辑结果失败：{err}",
+                            "Could not read edited draft: {err}"
+                        ),
+                    );
                 }
             },
             Ok(s) => {
                 self.app.push_notice(
                     NoticeLevel::Warn,
-                    format!("外部编辑器 `{bin}` 退出码：{:?}", s.code()),
+                    ui_format!(
+                        "外部编辑器 `{bin}` 退出码：{:?}",
+                        "Editor `{bin}` exited with code {:?}",
+                        s.code()
+                    ),
                 );
             }
             Err(err) => {
                 self.app.push_notice(
                     NoticeLevel::Error,
-                    format!("启动外部编辑器 `{bin}` 失败：{err}"),
+                    ui_format!(
+                        "启动外部编辑器 `{bin}` 失败：{err}",
+                        "Could not start editor `{bin}`: {err}"
+                    ),
                 );
             }
         }

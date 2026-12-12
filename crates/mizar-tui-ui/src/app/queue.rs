@@ -1,6 +1,7 @@
 //! 排队消息入队、出队、撤回编辑与插话派发。
 
 use mizar_client_core::{NoticeLevel, QueuedPrompt};
+use mizar_client_core::{ui_format, ui_text};
 use mizar_llm_types::ImageAttachment;
 
 use super::{AppAction, AppState};
@@ -13,16 +14,18 @@ impl AppState {
         images: Vec<(String, ImageAttachment)>,
     ) {
         let _id = self.queue.enqueue(prompt, images);
-        self.set_flash(format!(
+        self.set_flash(ui_format!(
             "已加入队列 (共 {} 条待发)，↑ 可撤回编辑",
+            "Queued ({} pending). Up to edit.",
             self.queue.len()
         ));
     }
 
     pub fn reject_unsupported_images_notice(&mut self) {
         let model = self.active_model_label();
-        let msg = format!(
-            "当前模型 {model} 不支持图片输入，请按 Ctrl+L 切换支持视觉的模型或删除图片占位符后重试"
+        let msg = ui_format!(
+            "当前模型 {model} 不支持图片输入，请按 Ctrl+L 切换支持视觉的模型或删除图片占位符后重试",
+            "{model} has no image support. Change models (Ctrl+L) or remove images."
         );
         self.set_flash(msg.clone());
         self.push_notice(NoticeLevel::Error, msg);
@@ -56,9 +59,15 @@ impl AppState {
         };
         self.input.restore_queued_draft(text, images);
         if had_draft {
-            self.set_flash("已交换：草稿已存入队尾");
+            self.set_flash(ui_text(
+                "已交换：草稿已存入队尾",
+                "Swapped: draft moved to end of queue",
+            ));
         } else {
-            self.set_flash("已撤回队列项，Enter 重新发送");
+            self.set_flash(ui_text(
+                "已撤回队列项，Enter 重新发送",
+                "Recalled message. Enter to resend.",
+            ));
         }
         self.sync_input_completion_overlay();
         true
@@ -68,7 +77,7 @@ impl AppState {
     pub(super) fn discard_queued(&mut self, id: u64) -> bool {
         let dropped = self.queue.discard_by_id(id);
         if dropped {
-            self.set_flash("已丢弃队列项");
+            self.set_flash(ui_text("已丢弃队列项", "Discarded queued message"));
         }
         dropped
     }
@@ -112,7 +121,14 @@ impl AppState {
         let Some(item) = self.dequeue_next() else {
             return AppAction::None;
         };
-        self.dispatch_queued_item(item, true, Some("⚡ 正在中断当前回合并立即发送队列消息…"))
+        self.dispatch_queued_item(
+            item,
+            true,
+            Some(ui_text(
+                "⚡ 正在中断当前回合并立即发送队列消息…",
+                "Interrupting to send queued message...",
+            )),
+        )
     }
 
     /// 空闲时把队首当作普通消息发出（唤醒中断后滞留的队列）。

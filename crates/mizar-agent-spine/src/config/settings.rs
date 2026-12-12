@@ -92,7 +92,6 @@ pub fn normalize_session_title_thinking_level(raw: Option<&str>) -> ReasoningEff
 #[serde(rename_all = "camelCase", default)]
 pub struct UiSettings {
     pub theme: Option<String>,
-    pub screen_mode: Option<String>,
     pub show_thinking: Option<bool>,
     pub verbose_expanded: Option<bool>,
     pub show_diagnostics: Option<bool>,
@@ -160,6 +159,13 @@ pub(super) fn push_unique<T: PartialEq>(dst: &mut Vec<T>, src: impl IntoIterator
     }
 }
 
+fn is_read_only(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "readonly" | "read-only"
+    )
+}
+
 impl SettingsConfig {
     pub(super) fn merge_overlay(&mut self, other: SettingsConfig) {
         overlay_opt(&mut self.default_provider, other.default_provider);
@@ -167,16 +173,25 @@ impl SettingsConfig {
         overlay_opt(&mut self.reasoning_effort, other.reasoning_effort);
         overlay_opt(&mut self.max_steps, other.max_steps);
         overlay_opt(&mut self.personality, other.personality);
-        overlay_opt(&mut self.tools_preset, other.tools_preset);
-        overlay_opt(&mut self.tools, other.tools);
+        // 项目层不能放宽上层的工具限制；黑名单与禁用模块始终做并集。
+        if self.tools_preset.is_none() || other.tools_preset.as_deref().is_some_and(is_read_only) {
+            overlay_opt(&mut self.tools_preset, other.tools_preset);
+        }
+        if self.tools.is_none() {
+            self.tools = other.tools;
+        }
         push_unique(&mut self.exclude_tools, other.exclude_tools);
         self.disabled_plugins.extend(other.disabled_plugins);
         self.disabled_plugins =
             normalize_disabled_plugins(std::mem::take(&mut self.disabled_plugins));
-        overlay_opt(&mut self.restrict_to_workspace, other.restrict_to_workspace);
+        if self.restrict_to_workspace != Some(true) {
+            overlay_opt(&mut self.restrict_to_workspace, other.restrict_to_workspace);
+        }
         overlay_opt(&mut self.sessions_dir, other.sessions_dir);
         overlay_nested(&mut self.codemode, other.codemode, |dst, cm| {
-            overlay_opt(&mut dst.enabled, cm.enabled);
+            if dst.enabled != Some(false) {
+                overlay_opt(&mut dst.enabled, cm.enabled);
+            }
             overlay_opt(&mut dst.only_mode, cm.only_mode);
             overlay_opt(&mut dst.inline_budget, cm.inline_budget);
             overlay_opt(&mut dst.timeout_ms, cm.timeout_ms);
@@ -186,7 +201,9 @@ impl SettingsConfig {
             overlay_opt(&mut dst.default_limit, ts.default_limit);
         });
         overlay_nested(&mut self.skills, other.skills, |dst, sk| {
-            overlay_opt(&mut dst.enabled, sk.enabled);
+            if dst.enabled != Some(false) {
+                overlay_opt(&mut dst.enabled, sk.enabled);
+            }
             push_unique(&mut dst.custom_dirs, sk.custom_dirs);
             overlay_opt(&mut dst.bundled_dir, sk.bundled_dir);
             overlay_opt(
@@ -195,7 +212,9 @@ impl SettingsConfig {
             );
         });
         overlay_nested(&mut self.instructions, other.instructions, |dst, inst| {
-            overlay_opt(&mut dst.enabled, inst.enabled);
+            if dst.enabled != Some(false) {
+                overlay_opt(&mut dst.enabled, inst.enabled);
+            }
             overlay_opt(&mut dst.candidates, inst.candidates);
             overlay_opt(&mut dst.local_candidates, inst.local_candidates);
             overlay_opt(&mut dst.project_root_markers, inst.project_root_markers);
@@ -219,13 +238,18 @@ impl SettingsConfig {
         });
         overlay_nested(&mut self.ui, other.ui, |dst, ui| {
             overlay_opt(&mut dst.theme, ui.theme);
-            overlay_opt(&mut dst.screen_mode, ui.screen_mode);
             overlay_opt(&mut dst.show_thinking, ui.show_thinking);
             overlay_opt(&mut dst.verbose_expanded, ui.verbose_expanded);
             overlay_opt(&mut dst.show_diagnostics, ui.show_diagnostics);
             overlay_opt(&mut dst.side_panel_open, ui.side_panel_open);
             overlay_opt(&mut dst.mouse_capture, ui.mouse_capture);
-            overlay_opt(&mut dst.approval_mode, ui.approval_mode);
+            if !dst
+                .approval_mode
+                .as_deref()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("ask"))
+            {
+                overlay_opt(&mut dst.approval_mode, ui.approval_mode);
+            }
         });
     }
 }

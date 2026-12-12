@@ -16,7 +16,11 @@ path = "src/main.rs"
 default = ["mock"]
 mock = ["mizar-bridge/mock", "mizar-llm-router/mock"]
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [dependencies]
+clap = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
 cordis = { workspace = true }

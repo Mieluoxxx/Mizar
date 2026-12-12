@@ -1,5 +1,6 @@
 //! 键盘主路由、粘贴与队列选择器快捷交互，受 `AppState.features` 插件开关约束。
 
+use mizar_client_core::{ui_format, ui_text};
 use std::time::{Duration, Instant};
 
 use termina::event::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
@@ -8,7 +9,6 @@ use super::{AppAction, AppState};
 use crate::editor::TextInput;
 use crate::overlay::{ApprovalDecision, OverlayAction, OverlayKind};
 use crate::selection::{copy_to_clipboard, extract_selected_text};
-use crate::terminal::ScreenMode;
 use crate::trajectory_scene::TrajectoryKeyOutcome;
 
 mod commands;
@@ -31,7 +31,11 @@ impl AppState {
             return false;
         };
         let _ = copy_to_clipboard(&copied);
-        self.set_flash(format!("✓ 已复制 {} 字符", copied.chars().count()));
+        self.set_flash(ui_format!(
+            "✓ 已复制 {} 字符",
+            "Copied {} characters",
+            copied.chars().count()
+        ));
         true
     }
 
@@ -113,7 +117,10 @@ impl AppState {
                 return AppAction::Quit;
             }
             self.last_ctrl_c_at = Some(Instant::now());
-            self.set_flash("再按一次 Ctrl+C 退出");
+            self.set_flash(ui_text(
+                "再按一次 Ctrl+C 退出",
+                "Press Ctrl+C again to exit",
+            ));
             return AppAction::None;
         }
 
@@ -149,11 +156,11 @@ impl AppState {
                 self.show_thinking = !self.show_thinking;
                 self.item_cache.invalidate_layout();
                 let state = if self.show_thinking {
-                    "展开"
+                    ui_text("展开", "expanded")
                 } else {
-                    "收起"
+                    ui_text("收起", "collapsed")
                 };
-                self.set_flash(format!("思考过程已{state}"));
+                self.set_flash(ui_format!("思考过程已{state}", "Reasoning {state}"));
                 return AppAction::None;
             }
             KeyCode::Char('b') if ctrl => return self.toggle_side_panel(true),
@@ -164,7 +171,7 @@ impl AppState {
             }
             KeyCode::Char('e') if ctrl => {
                 if self.input.expand_pastes_in_place() {
-                    self.set_flash("已展开折叠粘贴块");
+                    self.set_flash(ui_text("已展开折叠粘贴块", "Expanded pasted text"));
                 }
                 return AppAction::None;
             }
@@ -185,23 +192,16 @@ impl AppState {
                 }
                 return AppAction::None;
             }
-            KeyCode::Function(2) => {
+            KeyCode::Function(2) if !crate::terminal::is_linux_console() => {
                 self.viewport.mouse_capture_enabled = !self.viewport.mouse_capture_enabled;
                 return AppAction::SetMouseCapture(self.viewport.mouse_capture_enabled);
-            }
-            KeyCode::Function(3) => {
-                let next = match self.viewport.screen_mode {
-                    ScreenMode::Fullscreen => ScreenMode::Inline,
-                    ScreenMode::Inline => ScreenMode::Fullscreen,
-                };
-                return AppAction::SwitchScreenMode(next);
             }
             KeyCode::Char('w') if ctrl => return self.edit_input(TextInput::delete_word_backward),
             KeyCode::Char('k') if ctrl => return self.edit_input(TextInput::delete_to_line_end),
             KeyCode::Char('l') if ctrl => return self.open_model_selector(),
             KeyCode::Char('v' | 'V') if (ctrl || super_) && !alt => {
                 if !self.features.clipboard {
-                    self.set_flash("剪贴板扩展已禁用");
+                    self.set_flash(ui_text("剪贴板扩展已禁用", "Clipboard disabled"));
                     return AppAction::None;
                 }
                 return AppAction::PasteClipboard;
@@ -344,7 +344,14 @@ impl AppState {
                 if !item.images.is_empty() && !self.active_model_supports_images() {
                     self.queue.clear_selection();
                 }
-                Some(self.dispatch_queued_item(item, true, Some("⚡ 已撤回队列项并立即发送…")))
+                Some(self.dispatch_queued_item(
+                    item,
+                    true,
+                    Some(ui_text(
+                        "⚡ 已撤回队列项并立即发送…",
+                        "Sending queued message now...",
+                    )),
+                ))
             }
             KeyCode::Enter if !shift => {
                 self.retract_queued(selected);

@@ -307,6 +307,7 @@ struct LlmCompleteParams {
     #[serde(default)]
     system: Option<String>,
     messages: Vec<LlmCompleteMessageParam>,
+    tool_choice: Option<mizar_llm::ToolChoice>,
     #[serde(default)]
     reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
@@ -351,6 +352,7 @@ async fn handle_llm_complete(state: Arc<BridgeState>, params: Value) -> Result<V
     let cancel = state.stop_runs.child_token();
     let opts = GenerateOptions {
         messages: messages.into_iter().map(Into::into).collect(),
+        tool_choice: p.tool_choice,
         tools: Vec::new(),
         model: req_model,
         supports_images: None,
@@ -1072,6 +1074,7 @@ async fn handle_mcp_reload(state: Arc<BridgeState>, params: Value) -> Result<Val
         global_config_dir: None,
         skip_global_config: p.skip_global_config.unwrap_or(state.isolated),
         load_config_files: p.load_config_files.unwrap_or(false),
+        only_servers: None,
         servers: p.servers.unwrap_or_default(),
         auto_enable_codemode: p.auto_enable_codemode.unwrap_or(true),
         background_connect: !wait_ready,
@@ -1160,6 +1163,7 @@ async fn handle_turn_run(state: Arc<BridgeState>, params: Value) -> Result<Value
 
     let (provider, model) = state.resolve_route(p.provider, p.model);
     let opts = RunOptions {
+        prepare_input: None,
         provider: Some(provider),
         model,
         max_steps: p.max_steps,

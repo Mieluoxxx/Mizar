@@ -5,7 +5,7 @@ group: core-concepts
 order: 6
 ---
 
-Mizar 的权限控制由两条互不正交的防线构成：**路径作用范围限制（`restrictToWorkspace`）** 与 **非只读工具执行前的人工审批闸门（`--approve` / `/approval ask`）**。
+Mizar 的权限控制由两条独立的防线构成：**路径作用范围限制（`restrictToWorkspace`）** 与 **非只读工具执行前的人工审批闸门（`--approve` / `/approval ask`）**。
 
 <Callout type="warning" title="开箱默认全放行（本地效率优先）">
   为顺畅进行本地仓库开发，Mizar 默认设置为 <code>restrictToWorkspace: false</code> 且 <code>ApprovalMode::Auto</code>——即模型可以直接读写跨目录路径并免弹窗执行 <code>bash</code>。处理陌生仓库、运行不可信脚本或执行批量危险操作前，请务必至少开启一条防线。
@@ -26,6 +26,8 @@ Mizar 的权限控制由两条互不正交的防线构成：**路径作用范围
 ## 轴二：交互式审批闸门（`--approve` / `/approval ask`）
 
 在终端宿主层中由 `mizar-client` 的 `ApprovalGatePlugin` 挂载在 `tools/pre-execute` 管线上：
+
+项目配置不能解除全局 ask、工具白名单或工作区限制。无头 ask 可正常启动，执行非只读工具时拒绝；可信任务可单次传 `--no-approve`。两种审批开关都不写盘。只读模式关闭 MCP 与 codemode，显式 `--only-mcp` 会额外开放选定服务，可能包含写工具。
 
 - **触发方式**：启动传入 `--approve`、配置 `ui.approvalMode: "ask"`，或在工作台内随时运行 `/approval ask` 开启（`/approval auto` 切回免审）。
 - **拦截对象**：放行只读工具（`read`、`grep`、`find`），拦截所有产生副作用或可变执行的非只读工具——包含 **`write`、`edit`、`bash`、`codemode` 以及外部非只读 MCP 工具**（注意：`codemode` 沙箱内部触发的嵌套写工具同样会过审批）。
@@ -55,4 +57,4 @@ Mizar 的权限控制由两条互不正交的防线构成：**路径作用范围
 | **零写入只读 Code Review** | `mizar --read-only -C /path/to/repo` | 工具集直接裁剪为 `read` / `grep` / `find`，无任何写工具与 `bash` |
 | **禁用 Shell 但允许改代码** | `"restrictToWorkspace": true, "excludeTools": ["bash"]` | 保留文件与沙箱读写并由 40 跳软链护栏锁区，彻底消除 Shell 越界通道 |
 | **高危 MCP 工具定向物理屏蔽** | `"excludeTools": ["mcp__prod__*", "*_drop_*"]` | 通配匹配即升为 `Hidden`，在声明列表与 `codemode` 沙箱中双端永久禁绝 |
-| **干净的一次性沙盒试验** | `mizar --isolated --no-persist -C /tmp/sandbox` | 忽略 `~/.mizar` 与项目盘上配置且不向 `~/.mizar/sessions` 写入 JSONL 痕迹 |
+| **干净的一次性沙盒试验** | `mizar --isolated --no-persist -C /tmp/sandbox` | 忽略 `~/.mizar`，保留项目配置且不向 `~/.mizar/sessions` 写入 JSONL 痕迹 |

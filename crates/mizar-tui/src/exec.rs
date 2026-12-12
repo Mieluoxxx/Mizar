@@ -9,27 +9,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cordis::{Context, LogLevel, Service};
-use mizar_agent_loop::{
-    AgentError, AgentLoop, AgentRetryEvent, EVENT_AGENT_RETRY, RunOptions, TurnEndReason,
-    TurnRunReport,
-};
+use mizar_agent_loop::{AgentError, AgentLoop, RunOptions, TurnEndReason, TurnRunReport};
 use mizar_agent_spine::{
-    AgentSpineConfig, AgentSpinePlugin, AgentToolsMode, CliLlmOverride, EnvLlmOverride,
-    load_mizar_config, load_mizar_config_isolated, resolve_default_sessions_dir,
+    AgentSpinePlugin, AgentToolsMode,
+    host::{HostConfig, HostOptions, HostProfile, assemble_host},
 };
 use mizar_client::mentions::{FileMentionsConfig, FileMentionsPlugin};
 use mizar_client_core::{ClientEvent, HostExtensionFlags, NoticeLevel};
-use mizar_llm::{
-    ErrorDiagnostic, LlmError, LlmErrorCode, ReasoningEffort, ToDiagnostic,
-    sanitize_diagnostic_text,
-};
+use mizar_llm::{ErrorDiagnostic, LlmError, LlmErrorCode, ToDiagnostic, sanitize_diagnostic_text};
 use mizar_llm_router::LlmRouter;
 use mizar_mcp::McpManager;
 use mizar_session::{
     Session, SessionContextExt, SessionEvent, SessionPersistenceContextExt, SessionStore,
     SessionTraceEvent,
 };
-use mizar_tools_coding::CodingToolsPreset;
 use mizar_trajectory::{
     DEFAULT_TOOL_RESULT_SUMMARY_MAX_CHARS, TimelineMode, TraceExportMeta, TrajectoryExport,
     TrajectoryRuntime, write_trace_export_atomic,
@@ -40,11 +33,12 @@ use crate::runner::{ResumeTarget, wait_for_services};
 use ndjson::{ExecStream, now_ms, write_event};
 
 /// 无头输出格式。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum ExecOutputFormat {
     #[default]
     Text,
     Json,
+    Ndjson,
 }
 
 impl ExecOutputFormat {
@@ -52,78 +46,122 @@ impl ExecOutputFormat {
         match self {
             Self::Text => "text",
             Self::Json => "json",
+            Self::Ndjson => "ndjson",
         }
     }
 }
 
-/// 一次性无头执行配置。
 #[derive(Debug, Clone)]
 pub struct ExecConfig {
-    pub prompt: String,
+    pub host: HostOptions,
     pub workspace: PathBuf,
-    pub provider: Option<String>,
-    pub model: Option<String>,
-    pub protocol: Option<String>,
-    pub base_url: Option<String>,
-    pub reasoning_effort: Option<ReasoningEffort>,
-    pub max_steps: Option<usize>,
-    pub max_tokens: Option<u32>,
-    pub context_window: Option<u64>,
-    pub timeout_secs: Option<u64>,
-    pub isolated: bool,
-    pub no_persist: bool,
-    pub no_instructions: bool,
-    pub preset: Option<CodingToolsPreset>,
-    pub include_tools: Option<Vec<String>>,
-    pub exclude_tools: Vec<String>,
+    pub prompt: Option<String>,
+    pub prompt_file: Option<PathBuf>,
     pub resume_session: Option<ResumeTarget>,
-    pub output_format: ExecOutputFormat,
+    pub resume_flags: Vec<String>,
+    pub timeout_secs: Option<u64>,
     pub trace_out: Option<PathBuf>,
+    pub output_file: Option<PathBuf>,
+    pub output_format: ExecOutputFormat,
+    pub quiet: bool,
+    pub verbose: bool,
+    pub system_prompt: Option<String>,
+    pub append_system_prompt: Option<String>,
 }
 
-/// 解析无头轨迹导出路径：CLI `--trace-out` 优先级高于环境变量 `MIZAR_TRACE_OUT`。
-pub fn resolve_trace_out_path(cli: Option<PathBuf>, env: Option<String>) -> Option<PathBuf> {
-    cli.or_else(|| env.filter(|s| !s.trim().is_empty()).map(PathBuf::from))
+struct Input {
+    prompt: String,
+    prepare_input: Option<String>,
+    system: Option<String>,
+    append: Option<String>,
+    output: Option<std::fs::File>,
 }
 
-/// 解析来自命令行参数、文件或标准输入的任务文本；拒绝空白与冲突来源。
-pub fn resolve_exec_prompt(
-    explicit_exec: bool,
-    prompt_flag: Option<String>,
-    prompt_file: Option<PathBuf>,
-    positional: Option<String>,
-) -> Result<String, String> {
-    match (prompt_flag, prompt_file, positional) {
-        (Some(_), Some(_), _)
-        | (Some(_), _, Some(_))
-        | (_, Some(_), Some(_)) => Err(
-            "conflicting prompt sources: provide only one of positional <prompt>, -p/--prompt, or --prompt-file"
-                .to_string(),
+fn read_text(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+fn system_text(raw: String) -> Result<String, String> {
+    let path = Path::new(&raw);
+    if path.exists() {
+        read_text(path)
+    } else {
+        Ok(raw)
+    }
+}
+fn open_output(path: &Path) -> io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    // 不提前清空原文件；推理结束后只使用已打开的句柄。
+    opts.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .mode(0o600);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    Ok(file)
+}
+
+fn prepare_input(cfg: ExecConfig) -> Result<Input, String> {
+    let force = cfg.prompt.as_deref() == Some("-");
+    let explicit = match cfg.prompt_file {
+        Some(path) => Some(read_text(&path)?),
+        None => cfg.prompt.filter(|_| !force),
+    }
+    .map(|s| validate_non_blank_prompt(s, "prompt"))
+    .transpose()?;
+    let system = cfg.system_prompt.map(system_text).transpose()?;
+    let append = cfg.append_system_prompt.map(system_text).transpose()?;
+    let output = cfg
+        .output_file
+        .map(|p| open_output(&p).map_err(|e| format!("--output-file {}: {e}", p.display())))
+        .transpose()?;
+    let mut pipe = String::new();
+    if force || !io::stdin().is_terminal() {
+        const LIMIT: u64 = 8 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        io::stdin()
+            .lock()
+            .take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("stdin: {e}"))?;
+        if bytes.len() as u64 > LIMIT {
+            return Err("stdin exceeds 8 MiB".into());
+        }
+        pipe = String::from_utf8(bytes).map_err(|_| "stdin must be UTF-8")?;
+    }
+    let (prompt, prepare_input) = match explicit {
+        Some(s) if pipe.is_empty() => (s, None),
+        Some(s) => (format!("{s}\n\n<stdin>\n{pipe}\n</stdin>"), Some(s)),
+        None => (
+            validate_non_blank_prompt(pipe, "stdin; provide PROMPT, -p or piped input")?,
+            Some(String::new()),
         ),
-        (Some(text), None, None) => validate_non_blank_prompt(text, "-p/--prompt"),
-        (None, Some(path), None) => {
-            let text = std::fs::read_to_string(&path).map_err(|e| {
-                format!("failed to read --prompt-file \"{}\": {e}", path.display())
-            })?;
-            validate_non_blank_prompt(text, "--prompt-file")
-        }
-        (None, None, Some(text)) => validate_non_blank_prompt(text, "positional prompt"),
-        (None, None, None) => {
-            if !explicit_exec {
-                return Err("no prompt provided for headless execution".to_string());
-            }
-            if std::io::stdin().is_terminal() {
-                return Err(
-                    "exec requires a prompt via <prompt>, -p/--prompt, --prompt-file, or piped stdin"
-                        .to_string(),
-                );
-            }
-            let mut buf = String::new();
-            std::io::stdin()
-                .read_to_string(&mut buf)
-                .map_err(|e| format!("failed to read prompt from stdin: {e}"))?;
-            validate_non_blank_prompt(buf, "stdin")
-        }
+    };
+    Ok(Input {
+        prompt,
+        prepare_input,
+        system,
+        append,
+        output,
+    })
+}
+
+// 阻塞 stdin 不放进 Tokio blocking 池，否则 runtime drop 会一直等待管道 EOF。
+async fn read_input(cfg: ExecConfig, cancel: &CancellationToken) -> Result<Input, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("exec-input".into())
+        .spawn(move || {
+            let _ = tx.send(prepare_input(cfg));
+        })
+        .map_err(|e| e.to_string())?;
+    tokio::select! {biased;
+        ()=cancel.cancelled()=>Err("input cancelled".into()),
+        result=rx=>result.map_err(|e|e.to_string())?,
     }
 }
 
@@ -195,42 +233,24 @@ fn configure_exec_logger(app: &Context, secrets: Arc<[String]>) {
     });
 }
 
-fn validate_exec_flags(cfg: &ExecConfig) -> Result<(), &'static str> {
-    if let Some(ref target) = cfg.resume_session {
-        if matches!(target, ResumeTarget::Picker) {
-            return Err(
-                "--resume requires a session id in non-interactive exec mode (code=invalid_request)",
-            );
-        }
-        if cfg.no_persist || cfg.isolated {
-            return Err(
-                "--continue/--resume is incompatible with --no-persist/--isolated (code=invalid_request)",
-            );
-        }
-    }
-    Ok(())
-}
-
 fn resolve_exec_session(
     sessions: &SessionStore,
     target: Option<&ResumeTarget>,
     workspace: &Path,
 ) -> Result<(Arc<Session>, bool), String> {
     match target {
-        Some(ResumeTarget::Picker) => Err(
-            "--resume requires a session id in non-interactive exec mode (code=invalid_request)"
-                .to_string(),
-        ),
+        Some(ResumeTarget::Picker) => {
+            Err("use -s ID in non-interactive exec mode (code=invalid_request)".to_string())
+        }
         Some(ResumeTarget::Id(target_id)) => sessions
             .get(target_id)
             .map(|found| (found, true))
             .ok_or_else(|| format!("session \"{target_id}\" not found (code=invalid_request)")),
-        Some(ResumeTarget::LatestInWorkspace) => Ok(
-            match crate::runner::latest_session_in_workspace(sessions, workspace) {
-                Some(found) => (found, true),
-                None => (sessions.create(None), false),
-            },
-        ),
+        Some(ResumeTarget::LatestInWorkspace) => {
+            crate::runner::latest_session_in_workspace(sessions, workspace)
+                .map(|s| (s, true))
+                .ok_or_else(|| "no previous session in workspace".to_owned())
+        }
         None => Ok((sessions.create(None), false)),
     }
 }
@@ -271,157 +291,52 @@ async fn check_exec_flush_error(
     })
 }
 
-struct PreparedExec {
-    spine_cfg: AgentSpineConfig,
-    router: mizar_llm_router::RouterConfig,
-    active_provider: String,
-    active_model: Option<String>,
-    effective_effort: Option<ReasoningEffort>,
+fn register_gate(app: &Context, denied: Arc<AtomicBool>) -> Result<(), cordis::CordisError> {
+    use cordis::{BoxFuture, Next};
+    use mizar_tools::{EVENT_TOOLS_PRE_EXECUTE, PreExecuteDecision, ToolExecution};
+    let ctx = app.clone();
+    app.on_waterfall(
+        EVENT_TOOLS_PRE_EXECUTE,
+        move |exec: ToolExecution,
+              next: Next<ToolExecution, BoxFuture<'static, PreExecuteDecision>>| {
+            if mizar_client::tool_needs_approval(&ctx, &exec.name) {
+                denied.store(true, Ordering::SeqCst);
+                Box::pin(async move {
+                    PreExecuteDecision::deny(format!("{}: {APPROVAL_ERROR}", exec.name))
+                }) as BoxFuture<'static, PreExecuteDecision>
+            } else {
+                next.call(exec)
+            }
+        },
+    )?;
+    Ok(())
 }
-
-fn prepare_exec_config(
-    cfg: &ExecConfig,
-    log_secrets: &mut Vec<String>,
-) -> Result<PreparedExec, (String, Option<String>, Option<String>)> {
-    let early_err = |msg: String| (msg, cfg.provider.clone(), cfg.model.clone());
-
-    validate_exec_flags(cfg).map_err(|msg| early_err(msg.to_string()))?;
-
-    let loaded_cfg = if cfg.isolated {
-        load_mizar_config_isolated(&cfg.workspace)
-    } else {
-        load_mizar_config(&cfg.workspace)
-    };
-    log_secrets.extend(
-        loaded_cfg
-            .router
-            .providers
-            .values()
-            .filter_map(|r| r.api_key.clone()),
-    );
-
-    if loaded_cfg
-        .settings
-        .ui
-        .as_ref()
-        .and_then(|ui| ui.approval_mode.as_deref())
-        .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("ask"))
-    {
-        return Err(early_err(
-            "ui.approvalMode=\"ask\" is incompatible with non-interactive exec mode (code=invalid_request)"
-                .to_string(),
-        ));
-    }
-    if !loaded_cfg.errors.is_empty() {
-        return Err(early_err(loaded_cfg.errors.join(", ")));
-    }
-
-    let cli_override = CliLlmOverride {
-        provider: cfg.provider.clone(),
-        model: cfg.model.clone(),
-        protocol: cfg.protocol.clone(),
-        base_url: cfg.base_url.clone(),
-        reasoning_effort: cfg.reasoning_effort,
-        context_window: cfg.context_window,
-    };
-    let env_override = EnvLlmOverride::from_env(&cli_override).map_err(early_err)?;
-
-    let mut spine_cfg = AgentSpineConfig::coding(cfg.workspace.clone());
-    if !cfg.isolated && !cfg.no_persist {
-        spine_cfg.sessions_dir = resolve_default_sessions_dir();
-    }
-    loaded_cfg.apply_to_spine(&mut spine_cfg);
-    cli_override.apply_context_window(&env_override, &mut spine_cfg);
-    let resolved_llm = loaded_cfg
-        .resolve_llm_router_with_cli(env_override, cli_override)
-        .map_err(|err| early_err(err.to_string()))?;
-
-    match resolved_llm.validate_active_route() {
-        Ok(Some(secret)) => log_secrets.push(secret),
-        Ok(None) => {}
-        Err(err) => {
-            let diag = format_sanitized_llm_error(
-                &err,
-                sanitize_diagnostic_text(&err.message, log_secrets),
-            );
-            return Err((
-                diag,
-                Some(resolved_llm.active_provider.clone()),
-                resolved_llm.active_model.clone(),
-            ));
-        }
-    }
-
-    if !spine_cfg
-        .disabled_plugins
-        .iter()
-        .any(|id| id == "session-title")
-    {
-        spine_cfg.disabled_plugins.push("session-title".to_string());
-    }
-    if cfg.no_persist || (cfg.isolated && loaded_cfg.settings.sessions_dir.is_none()) {
-        spine_cfg.sessions_dir = None;
-    }
-    if cfg.no_instructions
-        && let AgentToolsMode::Coding {
-            ref mut instructions,
-            ..
-        } = spine_cfg.tools_mode
-    {
-        instructions.enabled = false;
-    }
-    if let Some(preset) = cfg.preset {
-        spine_cfg = spine_cfg.with_coding_preset(preset);
-    }
-    if cfg.include_tools.is_some() {
-        spine_cfg.include_tools = cfg.include_tools.clone();
-    }
-    for pat in &cfg.exclude_tools {
-        if !spine_cfg.exclude_tools.contains(pat) {
-            spine_cfg.exclude_tools.push(pat.clone());
-        }
-    }
-
-    let active_provider = resolved_llm.active_provider;
-    let active_model = resolved_llm.active_model;
-    spine_cfg.agent.provider = Some(active_provider.clone());
-    spine_cfg.agent.model = active_model.clone();
-    let effective_effort = cfg
-        .reasoning_effort
-        .or(loaded_cfg.settings.reasoning_effort);
-    if let Some(effort) = effective_effort {
-        spine_cfg.agent.reasoning_effort = Some(effort);
-    }
-    if let Some(limit) = cfg.max_steps {
-        spine_cfg.agent.max_steps = Some(limit.max(1));
-    }
-    if let Some(mt) = cfg.max_tokens {
-        spine_cfg.agent.max_tokens = Some(mt.max(1));
-    }
-
-    if cfg.resume_session.is_some() && spine_cfg.sessions_dir.is_none() {
-        return Err((
-            "--continue/--resume requires session persistence directory configuration (code=invalid_request)"
-                .to_string(),
-            Some(active_provider),
-            active_model,
-        ));
-    }
-
-    Ok(PreparedExec {
-        spine_cfg,
-        router: resolved_llm.router,
-        active_provider,
-        active_model,
-        effective_effort,
-    })
-}
+const APPROVAL_ERROR: &str = "approval required; headless exec denied the tool. Review the task and use --no-approve only if trusted";
 
 /// 运行无头一次性任务，返回进程应使用的退出码。
 pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
     let exec_started = std::time::Instant::now();
     let mut log_secrets = mizar_llm::env_secret_values();
     let stream = Arc::new(Mutex::new(ExecStream::default()));
+    let cancel = CancellationToken::new();
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let signal_code = Arc::new(AtomicI32::new(0));
+
+    let _signals = AbortOnDrop(spawn_signal_watcher(
+        cancel.clone(),
+        Arc::clone(&signal_code),
+    ));
+    let _timeout = cfg.timeout_secs.map(|secs| {
+        let timeout_cancel = cancel.clone();
+        let timeout_flag = Arc::clone(&timed_out);
+        AbortOnDrop(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            timeout_flag.store(true, Ordering::SeqCst);
+            timeout_cancel.cancel();
+        }))
+    });
+
+    let interruption = || interrupted_exit(&timed_out, cfg.timeout_secs, &signal_code);
     let finish = |secrets: &[String],
                   mut outcome: TurnExitOutcome,
                   app: Option<&Context>,
@@ -429,22 +344,20 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
                   report: Option<&TurnRunReport>,
                   provider: Option<String>,
                   model: Option<String>| {
-        let json_meta = (cfg.output_format == ExecOutputFormat::Json
-            && outcome.termination_reason != "invalid_request")
-            .then(|| {
-                let mut stream = stream.lock().unwrap();
-                if let Some(err) = stream.write_error.take()
-                    && outcome.exit_code == 0
-                {
-                    outcome =
-                        TurnExitOutcome::failure("error", format!("failed to write stdout: {err}"));
-                }
-                let (session, resumed, duration) = match session {
-                    Some((s, resumed, duration)) => (Some(s), resumed, duration),
-                    None => (None, false, exec_started.elapsed().as_millis() as u64),
-                };
-                stream.result_fields(session, resumed, duration)
-            });
+        let json_meta = (cfg.output_format != ExecOutputFormat::Text).then(|| {
+            let mut stream = stream.lock().unwrap();
+            if let Some(err) = stream.write_error.take()
+                && outcome.exit_code == 0
+            {
+                outcome =
+                    TurnExitOutcome::failure("error", format!("failed to write stdout: {err}"));
+            }
+            let (session, resumed, duration) = match session {
+                Some((s, resumed, duration)) => (Some(s), resumed, duration),
+                None => (None, false, exec_started.elapsed().as_millis() as u64),
+            };
+            stream.result_fields(session, resumed, duration)
+        });
         if let Some(detail) = &mut outcome.error_detail {
             detail.sanitize_in_place(secrets);
         }
@@ -457,6 +370,9 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
             }
         }
         if let Err(err) = outcome.write_output(cfg.output_format, report, json_meta) {
+            if err.kind() == io::ErrorKind::BrokenPipe {
+                return 141;
+            }
             let msg = sanitize_diagnostic_text(&format!("failed to write stdout: {err}"), secrets);
             eprintln!("error: {msg}");
             if outcome.exit_code == 0 {
@@ -475,7 +391,7 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
                 duration_ms: exec_started.elapsed().as_millis() as u64,
                 provider,
                 model,
-                isolated: cfg.isolated,
+                isolated: cfg.host.isolated,
                 output_format: Some(cfg.output_format.as_str().to_owned()),
             },
             secrets,
@@ -483,26 +399,91 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
         code
     };
 
-    let PreparedExec {
-        spine_cfg,
-        router,
-        active_provider,
-        active_model,
-        effective_effort,
-    } = match prepare_exec_config(&cfg, &mut log_secrets) {
-        Ok(prepared) => prepared,
-        Err((msg, provider, model)) => {
-            return finish(
-                &log_secrets,
-                TurnExitOutcome::failure("invalid_request", msg),
-                None,
-                None,
-                None,
-                provider,
-                model,
-            );
+    let early = |outcome| {
+        finish(
+            &log_secrets,
+            outcome,
+            None,
+            None,
+            None,
+            cfg.host.llm.provider.clone(),
+            cfg.host.llm.model.clone(),
+        )
+    };
+    let Input {
+        prompt,
+        prepare_input,
+        system,
+        append,
+        mut output,
+    } = match read_input(cfg.clone(), &cancel).await {
+        Ok(input) => input,
+        Err(e) => return early(interruption().unwrap_or_else(|| TurnExitOutcome::usage(e))),
+    };
+    let HostConfig {
+        spine: mut spine_cfg,
+        resolved,
+        loaded,
+        ask,
+        ..
+    } = match assemble_host(&cfg.workspace, HostProfile::HeadlessExec, &cfg.host) {
+        Ok(host) => host,
+        Err(diagnostics) => {
+            return early(TurnExitOutcome::failure(
+                "startup",
+                diagnostics
+                    .into_iter()
+                    .map(|d| d.message)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            ));
         }
     };
+    log_secrets.extend(
+        loaded
+            .router
+            .providers
+            .values()
+            .filter_map(|r| r.api_key.clone()),
+    );
+    if !cfg.host.mock {
+        match resolved.validate_active_route() {
+            Ok(Some(secret)) => log_secrets.push(secret),
+            Ok(None) => {}
+            Err(err) => {
+                let message = format_sanitized_llm_error(
+                    &err,
+                    sanitize_diagnostic_text(&err.message, &log_secrets),
+                );
+                return finish(
+                    &log_secrets,
+                    TurnExitOutcome::failure_with_diagnostic(
+                        "startup",
+                        message,
+                        err.to_diagnostic(),
+                    ),
+                    None,
+                    None,
+                    None,
+                    Some(resolved.active_provider),
+                    resolved.active_model,
+                );
+            }
+        }
+    }
+    if system.is_some() {
+        spine_cfg.identity = system;
+    }
+    if let Some(extra) = append {
+        spine_cfg.personality = Some(match spine_cfg.personality {
+            Some(s) => format!("{s}\n\n{extra}"),
+            None => extra,
+        });
+    }
+    let router = resolved.router;
+    let active_provider = resolved.active_provider;
+    let active_model = resolved.active_model;
+    let effective_effort = spine_cfg.agent.reasoning_effort;
     let configured_max_steps = spine_cfg.agent.max_steps;
     let configured_max_tokens = spine_cfg.agent.max_tokens;
     let has_sessions_dir = spine_cfg.sessions_dir.is_some();
@@ -519,16 +500,19 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
 
     let include_tools = spine_cfg.include_tools.clone();
     app.plugin(AgentSpinePlugin, spine_cfg);
-    let retry_secrets = Arc::clone(&log_secrets);
-    let _retry_subscription = app
-        .on(EVENT_AGENT_RETRY, move |ev: &AgentRetryEvent| {
-            let reason = sanitize_diagnostic_text(&ev.reason, &retry_secrets);
-            eprintln!(
-                "[W retry] step={} attempt={}/{} wait={}ms reason={reason}",
-                ev.step, ev.attempt, ev.max_attempts, ev.delay_ms
-            );
-        })
-        .expect("active exec context");
+    let denied = Arc::new(AtomicBool::new(false));
+    if ask && let Err(e) = register_gate(&app, Arc::clone(&denied)) {
+        app.fiber().dispose().await;
+        return finish(
+            &log_secrets,
+            TurnExitOutcome::failure("approval", e.to_string()),
+            None,
+            None,
+            None,
+            Some(active_provider),
+            active_model,
+        );
+    }
     app.plugin(LlmRouter::plugin(), router);
     if ext_flags.file_mentions {
         let mention_secrets = Arc::clone(&log_secrets);
@@ -549,21 +533,6 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
         );
     }
 
-    let cancel = CancellationToken::new();
-    let timed_out = Arc::new(AtomicBool::new(false));
-    let signal_code = Arc::new(AtomicI32::new(0));
-
-    let signal_handle = spawn_signal_watcher(cancel.clone(), Arc::clone(&signal_code));
-    let timeout_handle = cfg.timeout_secs.map(|secs| {
-        let timeout_cancel = cancel.clone();
-        let timeout_flag = Arc::clone(&timed_out);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(secs)).await;
-            timeout_flag.store(true, Ordering::SeqCst);
-            timeout_cancel.cancel();
-        })
-    });
-
     let init_res = tokio::select! {
         biased;
         () = cancel.cancelled() => Err("startup cancelled".to_string()),
@@ -576,7 +545,6 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
         } => res,
     };
 
-    let interruption = || interrupted_exit(&timed_out, cfg.timeout_secs, &signal_code);
     let (outcome, session_info, report) = async {
         if let Err(err_msg) = init_res {
             let outcome =
@@ -609,17 +577,17 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
             };
 
         let turn_started = std::time::Instant::now();
-        if cfg.output_format == ExecOutputFormat::Json {
-            ndjson::subscribe(&app, &session.id, &stream, &log_secrets);
-            stream.lock().unwrap().emit(
-                serde_json::json!({
-                    "type": "session", "session_id": session.id, "resumed": resumed,
-                    "provider": active_provider, "model": active_model,
-                }),
-                now_ms(),
-            );
-        }
+        stream.lock().unwrap().configure(&cfg, configured_max_steps);
+        ndjson::subscribe(&app, &session.id, &stream, &log_secrets);
+        stream.lock().unwrap().emit(
+            serde_json::json!({
+                "type": "session", "session_id": session.id, "resumed": resumed,
+                "provider": active_provider, "model": active_model,
+            }),
+            now_ms(),
+        );
         let opts = RunOptions {
+            prepare_input,
             provider: Some(active_provider.clone()),
             model: active_model.clone(),
             max_steps: configured_max_steps,
@@ -628,7 +596,7 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
             ..Default::default()
         };
         let run_res = agent_loop
-            .run_with_report(Arc::clone(&session), cfg.prompt, cancel.clone(), opts)
+            .run_with_report(Arc::clone(&session), prompt, cancel.clone(), opts)
             .await;
         let duration_ms = turn_started.elapsed().as_millis() as u64;
 
@@ -640,6 +608,25 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
             };
         let mut outcome = interruption()
             .unwrap_or_else(|| classify_turn_result(&run_res, configured_max_steps, &log_secrets));
+        if denied.load(Ordering::SeqCst) && matches!(outcome.exit_code, 0 | 3) {
+            outcome = TurnExitOutcome::failure("approval", APPROVAL_ERROR);
+        }
+        if outcome.termination_reason == "max_steps"
+            && has_sessions_dir
+            && flush_error.is_none()
+            && let Some(cmd) = crate::format_resume_command(
+                &crate::TuiExitSummary {
+                    session_id: session.id.clone(),
+                    persisted: true,
+                },
+                &cfg.resume_flags,
+                true,
+                None,
+                None,
+            )
+        {
+            eprintln!("Resume: {cmd}");
+        }
         if let Some((err, diag)) = flush_error {
             let msg = format!("failed to persist session: {err} (code=storage)");
             if outcome.exit_code == 0 {
@@ -653,6 +640,17 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
     }
     .await;
 
+    let mut outcome = outcome;
+    if let Some(file) = output.as_mut()
+        && let Some(r) = &report
+        && !r.text.is_empty()
+        && let Err(e) = file
+            .set_len(0)
+            .and_then(|_| file.write_all(r.text.as_bytes()))
+            .and_then(|_| file.flush())
+    {
+        outcome = TurnExitOutcome::failure("output", e.to_string());
+    }
     let exit_code = finish(
         &log_secrets,
         outcome,
@@ -662,8 +660,16 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
         Some(active_provider),
         active_model,
     );
-    cleanup_exec(&app, signal_handle, timeout_handle).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), app.fiber().dispose()).await;
     exit_code
+}
+
+// 包括输入、配置和挂载失败的早退路径。
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 struct TurnExitOutcome {
@@ -714,6 +720,16 @@ fn export_exec_trace_best_effort(
 }
 
 impl TurnExitOutcome {
+    fn usage(message: impl Into<String>) -> Self {
+        let mut outcome = Self::failure("invalid_request", message);
+        outcome.exit_code = 2;
+        outcome
+    }
+    fn budget(reason: &'static str, message: impl Into<String>) -> Self {
+        let mut outcome = Self::failure(reason, message);
+        outcome.exit_code = 3;
+        outcome
+    }
     fn ok(reason: &'static str) -> Self {
         Self {
             exit_code: 0,
@@ -757,15 +773,16 @@ impl TurnExitOutcome {
         report: Option<&TurnRunReport>,
         meta: Option<serde_json::Value>,
     ) -> io::Result<()> {
-        let text = report
-            .filter(|_| self.exit_code == 0)
-            .map_or("", |r| r.text.as_str());
-        if format == ExecOutputFormat::Json {
-            let mut payload = meta.unwrap_or_else(|| serde_json::json!({}));
+        let text = report.map_or("", |r| r.text.as_str());
+        if format != ExecOutputFormat::Text {
+            let mut payload =
+                meta.unwrap_or_else(|| ExecStream::default().result_fields(None, false, 0));
             payload["type"] = "result".into();
             payload["reason"] = self.termination_reason.into();
             payload["exit_code"] = self.exit_code.into();
             payload["text"] = text.into();
+            payload["error"] = serde_json::Value::Null;
+            payload["error_detail"] = serde_json::Value::Null;
             if let Some(error) = &self.error {
                 payload["error"] = error.as_str().into();
             }
@@ -787,21 +804,30 @@ impl TurnExitOutcome {
     }
 }
 
-pub fn report_exec_input_error(format: ExecOutputFormat, message: &str) {
+pub fn report_exec_input_error(format: ExecOutputFormat, message: &str) -> i32 {
+    report_early_error(format, TurnExitOutcome::usage(message))
+}
+
+pub fn report_exec_startup_error(format: ExecOutputFormat, message: &str) -> i32 {
+    report_early_error(format, TurnExitOutcome::failure("startup", message))
+}
+
+fn report_early_error(format: ExecOutputFormat, mut outcome: TurnExitOutcome) -> i32 {
     let secrets = mizar_llm::env_secret_values();
-    let msg = sanitize_diagnostic_text(message, &secrets);
-    let outcome = TurnExitOutcome::failure("invalid_request", msg);
-    if let Some(ref diag) = outcome.error_detail {
+    if let Some(detail) = &mut outcome.error_detail {
+        detail.sanitize_in_place(&secrets);
         eprintln!(
             "error [{} | trace={}]: {}",
-            diag.code, diag.trace_id, diag.message
+            detail.code, detail.trace_id, detail.message
         );
+        outcome.error = Some(detail.message.clone());
     }
-    if let Err(err) = outcome.write_output(format, None, None) {
-        eprintln!(
-            "error: failed to write stdout: {}",
-            sanitize_diagnostic_text(&err.to_string(), &secrets)
-        );
+    if let Err(e) = outcome.write_output(format, None, None)
+        && e.kind() == io::ErrorKind::BrokenPipe
+    {
+        141
+    } else {
+        outcome.exit_code
     }
 }
 
@@ -835,7 +861,7 @@ fn classify_turn_result(
         Ok(report) => match &report.reason {
             TurnEndReason::Completed => TurnExitOutcome::ok("completed"),
             TurnEndReason::Yielded => TurnExitOutcome::ok("yielded"),
-            TurnEndReason::MaxSteps => TurnExitOutcome::failure(
+            TurnEndReason::MaxSteps => TurnExitOutcome::budget(
                 "max_steps",
                 format!(
                     "max steps exceeded (steps={}, max_steps={}, code=max_steps)",
@@ -847,7 +873,7 @@ fn classify_turn_result(
                 TurnExitOutcome::failure("cancelled", "execution cancelled (code=cancelled)")
             }
             TurnEndReason::Error { message } => TurnExitOutcome::failure("error", message),
-            TurnEndReason::Truncated => TurnExitOutcome::failure(
+            TurnEndReason::Truncated => TurnExitOutcome::budget(
                 "truncated",
                 "model output truncated: response exceeded model output token maximum (code=max_tokens)",
             ),
@@ -875,55 +901,38 @@ fn classify_turn_result(
     }
 }
 
-async fn cleanup_exec(
-    app: &Context,
-    signal_handle: tokio::task::JoinHandle<()>,
-    timeout_handle: Option<tokio::task::JoinHandle<()>>,
-) {
-    signal_handle.abort();
-    if let Some(handle) = timeout_handle {
-        handle.abort();
-    }
-    let _ = tokio::time::timeout(Duration::from_secs(3), app.fiber().dispose()).await;
-}
-
 fn spawn_signal_watcher(
     cancel: CancellationToken,
     signal_code: Arc<AtomicI32>,
 ) -> tokio::task::JoinHandle<()> {
+    #[cfg(unix)]
+    let mut signals = {
+        use tokio::signal::unix::{SignalKind, signal};
+        [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGPIPE]
+            .map(|sig| signal(SignalKind::from_raw(sig)).expect("signal registration"))
+    };
     tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            let mut sigterm = signal(SignalKind::terminate()).ok();
-            let mut sigint = signal(SignalKind::interrupt()).ok();
-            tokio::select! {
-                _ = async {
-                    if let Some(ref mut s) = sigterm {
-                        let _ = s.recv().await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
-                    signal_code.store(143, Ordering::SeqCst);
-                    cancel.cancel();
+        loop {
+            #[cfg(unix)]
+            let code = {
+                let [int, term, hup, pipe] = &mut signals;
+                tokio::select! {
+                    _=int.recv()=>130,
+                    _=term.recv()=>143,
+                    _=hup.recv()=>129,
+                    _=pipe.recv()=>std::process::exit(141),
                 }
-                _ = async {
-                    if let Some(ref mut s) = sigint {
-                        let _ = s.recv().await;
-                    } else {
-                        let _ = tokio::signal::ctrl_c().await;
-                    }
-                } => {
-                    signal_code.store(130, Ordering::SeqCst);
-                    cancel.cancel();
+            };
+            #[cfg(not(unix))]
+            let code = {
+                if tokio::signal::ctrl_c().await.is_err() {
+                    return;
                 }
+                130
+            };
+            if signal_code.swap(code, Ordering::SeqCst) != 0 {
+                std::process::exit(code);
             }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
-            signal_code.store(130, Ordering::SeqCst);
             cancel.cancel();
         }
     })

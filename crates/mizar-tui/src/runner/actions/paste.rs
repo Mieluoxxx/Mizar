@@ -1,5 +1,6 @@
 //! 剪贴板读取、文件引用格式化与拖拽/多图异步粘贴准备。
 
+use mizar_client_core::{ui_format, ui_text};
 use std::path::{Path, PathBuf};
 
 use crate::clipboard::ClipboardContent;
@@ -9,7 +10,12 @@ use mizar_tui_ui::app::{AppState, NoticeLevel};
 use super::ActionCtx;
 use crate::clipboard;
 
-const CLIPBOARD_DISABLED_FLASH: &str = "剪贴板扩展已禁用（disabledPlugins 包含 tui-clipboard）";
+fn clipboard_disabled_flash() -> &'static str {
+    ui_text(
+        "剪贴板扩展已禁用（disabledPlugins 包含 tui-clipboard）",
+        "Clipboard disabled (tui-clipboard in disabledPlugins)",
+    )
+}
 
 fn format_clipboard_file_ref(workspace: &Path, path: &Path) -> String {
     let display = path
@@ -117,8 +123,9 @@ fn prepare_paths(
         match read_pasted_image(&path, images < available) {
             PastedImageRead::OverLimit => {
                 if !warned_limit {
-                    parts.push(PastePart::Error(format!(
+                    parts.push(PastePart::Error(ui_format!(
                         "单条消息最多附加 {} 张图片（已达上限，已跳过多余图片）",
+                        "Image limit: {} per message. Skipped extras.",
                         mizar_llm::MAX_IMAGES_PER_MESSAGE
                     )));
                     warned_limit = true;
@@ -129,14 +136,16 @@ fn prepare_paths(
                     parts.push(PastePart::Image(img));
                     images += 1;
                 }
-                Err(err) => parts.push(PastePart::Error(format!(
+                Err(err) => parts.push(PastePart::Error(ui_format!(
                     "图片 `{}` 处理失败：{err}",
+                    "Could not process image `{}`: {err}",
                     path.display()
                 ))),
             },
             PastedImageRead::TooLarge => {
-                parts.push(PastePart::Error(format!(
+                parts.push(PastePart::Error(ui_format!(
                     "图片 `{}` 超过 32MB 大小限制，已跳过",
+                    "Skipped image `{}` (over 32 MB)",
                     path.display()
                 )));
             }
@@ -180,9 +189,10 @@ async fn prepare_paste(
         ) => {
             vec![match images::process_image_bytes(&bytes) {
                 Ok(image) => PastePart::Image(image),
-                Err(err) => {
-                    PastePart::Error(format!("剪贴板图片处理失败（{source_label}）：{err}"))
-                }
+                Err(err) => PastePart::Error(ui_format!(
+                    "剪贴板图片处理失败（{source_label}）：{err}",
+                    "Could not process clipboard image ({source_label}): {err}"
+                )),
             }]
         }
         (_, ClipboardContent::Text(text)) => vec![PastePart::Text(text)],
@@ -201,7 +211,11 @@ async fn prepare_paste(
             vec![PastePart::Text(args.join(" "))]
         }
         (_, ClipboardContent::Image { .. }) => vec![PastePart::Error(
-            "命令参数或文件引用中不能粘贴图片附件".into(),
+            ui_text(
+                "命令参数或文件引用中不能粘贴图片附件",
+                "Cannot paste images in commands or file references",
+            )
+            .into(),
         )],
     })
     .await
@@ -210,15 +224,16 @@ async fn prepare_paste(
 
 pub(in crate::runner) fn apply_prepared_paste(app: &mut AppState, result: PreparedPaste) {
     if !app.features.clipboard {
-        app.set_flash(CLIPBOARD_DISABLED_FLASH);
+        app.set_flash(clipboard_disabled_flash());
         return;
     }
     match result {
-        Err(clipboard::ClipboardError::Empty) => {
-            app.set_flash("剪贴板为空，或没有可粘贴的图片/文本")
-        }
+        Err(clipboard::ClipboardError::Empty) => app.set_flash(ui_text(
+            "剪贴板为空，或没有可粘贴的图片/文本",
+            "No image or text on clipboard",
+        )),
         Err(err) => {
-            let msg = format!("剪贴板读取失败：{err}");
+            let msg = ui_format!("剪贴板读取失败：{err}", "Could not read clipboard: {err}");
             app.set_flash(msg.clone());
             app.push_notice(NoticeLevel::Warn, msg);
         }
@@ -253,7 +268,7 @@ pub(in crate::runner) type PasteJobs = tokio::task::JoinSet<(u64, PreparedPaste)
 impl ActionCtx<'_> {
     pub(super) fn start_paste(&mut self, candidate: Option<String>) {
         if !self.app.features.clipboard {
-            self.app.set_flash(CLIPBOARD_DISABLED_FLASH);
+            self.app.set_flash(clipboard_disabled_flash());
             return;
         }
         if candidate.is_none() && clipboard::native_unreachable() {

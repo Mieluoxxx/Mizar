@@ -1,5 +1,6 @@
 //! 工作区与运行期观测信息汇总（工具、MCP、指令文件、Git 变更、用户技能与轨迹异常）。
 
+use mizar_client_core::{ui_format, ui_text};
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
@@ -119,19 +120,28 @@ pub fn collect_mcps_summary(ctx: &Context) -> Vec<McpSummaryRow> {
         .into_iter()
         .map(|s| {
             let (status, ok) = match s.state {
-                McpConnectionState::Connecting => ("连接中…".to_string(), false),
+                McpConnectionState::Connecting => {
+                    (ui_text("连接中…", "Connecting...").to_string(), false)
+                }
                 McpConnectionState::Connected {
                     tools_count,
                     has_resources,
                 } => (
-                    format!(
+                    ui_format!(
                         "已连接 ({tools_count} 工具{})",
-                        if has_resources { " + 资源" } else { "" }
+                        "Connected ({tools_count} tools{})",
+                        if has_resources {
+                            ui_text(" + 资源", " + resources")
+                        } else {
+                            ""
+                        }
                     ),
                     true,
                 ),
-                McpConnectionState::Disabled => ("已禁用".to_string(), false),
-                McpConnectionState::Failed(err) => (format!("失败: {err}"), false),
+                McpConnectionState::Disabled => (ui_text("已禁用", "Disabled").to_string(), false),
+                McpConnectionState::Failed(err) => {
+                    (ui_format!("失败: {err}", "Failed: {err}"), false)
+                }
             };
             McpSummaryRow {
                 name: s.name,

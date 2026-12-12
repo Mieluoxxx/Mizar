@@ -1,25 +1,21 @@
 ---
 title: Workbench, Keybindings & Slash Commands
-description: Fullscreen vs Inline viewports, split side panel, !/!! local Bash, keybindings, and all 24 built-in slash commands.
+description: Fullscreen TUI, split side panel, !/!! local Bash, keybindings, and all 23 built-in slash commands.
 group: getting-started
 order: 2
 ---
 
-Mizar's terminal workbench pairs the pure UI state machine `mizar-tui-ui` with the cross-end host runtime `mizar-client`. It opens in a full-screen dual-pane workspace by default and can hot-swap into an inline mode that flushes completed turns back to native terminal scrollback.
+Mizar runs a fullscreen TUI. Use `PageUp` and `PageDown` to review messages. For a single task without the workbench, use `mizar exec`.
 
-<DiagramEmbed
-  id="tui-modes"
-  caption="FIG 01: Fullscreen dual workbench (left) vs Inline native scrollback viewport (right) with runtime F3 / F2 switching."
-/>
+Linux virtual consoles (`TERM=linux` or `/dev/ttyN`) default to English and use ANSI 16 colors with the auto theme. Set `MIZAR_TUI_LANG=en` or `MIZAR_TUI_LANG=zh` to override the UI language. This does not translate prompts or replies.
 
-## Dual Viewports & Side Panel
+## Fullscreen workspace and side panel
 
-- **Fullscreen (default)**: Owns the alternate screen with virtualized Markdown, word-level diffs, a 2-column `TimelineRail` (appears when width `>= 60` cols and `>= 2` turns; click nodes to jump), and the `Ctrl+B` split side panel.
-- **Markdown Links & Native OSC 8 Hyperlinks**: Renders inline, bold/italic nested, and table-cell Markdown links while keeping hyperlink metadata strictly outside `ratatui::Buffer` cells (preserving CJK width alignment and native drag selection). `HyperlinkBackend` emits paired `\x1b]8;id=mizar-...;{url}\x1b\\` sequences across both Fullscreen diffs and Inline scrollback, supports hover highlight + click-to-open, and blocks unsafe schemes such as `javascript:`.
+- **Fullscreen**: Uses the alternate screen where supported with virtualized Markdown, word-level diffs, a 2-column `TimelineRail` (appears when width `>= 60` cols and `>= 2` turns; click nodes to jump), and the `Ctrl+B` split side panel.
+- **Markdown Links & Native OSC 8 Hyperlinks**: Renders inline, bold/italic nested, and table-cell Markdown links while keeping hyperlink metadata strictly outside `ratatui::Buffer` cells (preserving CJK width alignment and native drag selection). `HyperlinkBackend` emits paired `\x1b]8;id=mizar-...;{url}\x1b\\` sequences during frame updates, supports hover highlight + click-to-open, and blocks unsafe schemes such as `javascript:`.
 - **4-State Circular Tool Lights & Tiered Tool Expansion**: Each tool call shows a 4-state circular indicator: muted hollow `○` while arguments stream (`Drafting`), solid yellow `●` while executing (`Running`), solid green `●` on success (`Done`), and solid red `●` on failure or denial (`Error`/`Blocked`). By default, collapsed cards render strictly as **1 single header line** with zero preview lines; enabling "Expand tool details" (`ui.verboseExpanded`) in `/settings` shows tiered detail per tool kind — `bash` keeps tail output, `read`/`grep` preview head lines, `edit`/`write` prioritize colored diffs and suppress redundant confirmation text, and each expanded card closes with `╰`. Unfinished drafts transition to red on truncation or `Esc` cancellation.
-- **Bottom 4-Quadrant Status Layout**: The composer top border shows live status & throughput on the left and active model `[effort]` + `ctx` percentage on the right; the bottom bar shows workspace path, Git branch/dirty marker `*`, mode badges (`[Inline]`, `[原生选区]`, `[回看中]`, without any approval badge) or flash toasts on the left, and right-aligned global shortcuts (`Ctrl+O` / `Ctrl+B` / `?`) on the right.
+- **Bottom 4-Quadrant Status Layout**: The composer top border shows live status & throughput on the left and active model `[effort]` + `ctx` percentage on the right; the bottom bar shows workspace path, Git branch/dirty marker `*`, mode badges (`[Native selection]`, `[History]`, without any approval badge) or flash toasts on the left, and right-aligned global shortcuts (`Ctrl+O` / `Ctrl+B` / `?`) on the right.
 - **Background `rg` / `fd` Installer**: Interactive TUI concurrently ensures `rg` and `fd` under `~/.mizar/bin` (with `ghfast.top` mirror fallback on slow/stalled transfers), sharing the single-flight install with `grep`; you can also pre-install via `mizar install-tools`.
-- **Inline (`--inline` / `/view inline`)**: Keeps a compact 7–14 row composer at the bottom while flushing finished turns to native terminal scrollback (`Cmd+F`, native scrollbar, and drag selection work naturally with `mouse_capture=false`).
 - **Right Side Panel (`Ctrl+B` / `/panel`)**: Shown when terminal width `>= 96` cols (default 42 cols, min 30, draggable divider) with `Ctx` (context bar + TTFT/TPS), `File`, `Tool`, and `Stat` tabs.
 - **Native Selection Escape (`F2` / `/mouse`)**: Temporarily pauses in-app mouse capture in Fullscreen so your terminal emulator handles text selection directly.
 
@@ -47,7 +43,6 @@ Mizar's terminal workbench pairs the pure UI state machine `mizar-tui-ui` with t
 | `Ctrl+B` | Toggle right split side panel | Equivalent to `/panel` (`>= 96` cols) |
 | `Ctrl+L` | Open model & provider picker | Equivalent to `/model` |
 | `F2` | Toggle mouse capture for native text copy | Equivalent to `/mouse` |
-| `F3` | Hot-swap Fullscreen / Inline viewport | Equivalent to `/view` |
 | `Ctrl+W` / `Ctrl+K` | Delete word backward / kill to end of line | — |
 | `Ctrl+Z` / `Ctrl+Y` | Word-level undo / KillRing yank | — |
 | `Ctrl+R` / `Ctrl+E` / `Ctrl+G` | Fuzzy history search / expand collapsed pastes / `$EDITOR` | Honors `VISUAL` / `EDITOR` |
@@ -57,9 +52,9 @@ Mizar's terminal workbench pairs the pure UI state machine `mizar-tui-ui` with t
 | `PageUp` / `PageDown` / `Ctrl+U` / `Ctrl+Home` / `Ctrl+End` | Page transcript / scroll up / jump to top or bottom | `Esc` clears selection, closes modals, cancels, or clears input |
 | `?` (empty input) | Open keybindings & command help modal | Equivalent to `/help` |
 
-## Built-in Slash Commands (All 24)
+## Built-in Slash Commands (All 23)
 
-Typing `/` opens interactive completion. Alongside these **24 built-in commands**, any loaded skill can be triggered via `/<skill-name>`:
+Typing `/` opens interactive completion. Alongside these **23 built-in commands**, any loaded skill can be triggered via `/<skill-name>`:
 
 | Command | Aliases | Args | Description |
 | :--- | :--- | :--- | :--- |
@@ -81,12 +76,11 @@ Typing `/` opens interactive completion. Alongside these **24 built-in commands*
 | `/skills` | — | — | Open interactive skill browser / picker |
 | `/instructions` | — | — | Inspect startup-loaded `AGENTS.md` / `CLAUDE.md` files and byte budget |
 | `/tree` | — | — | Browse timeline and fork a new session branch from any past `seq` |
-| `/view` | — | `[fullscreen\|inline]` | Hot-swap dual viewports (`F3`) |
 | `/mouse` | — | — | Toggle mouse capture (`F2`) |
 | `/stats` | — | — | Show token counts, throughput (TPS), and turn latency summary |
 | `/export` | — | `[path]` | Export session trajectory as JSONL |
 | `/clear` | `/new` | — | Start a fresh empty session |
-| `/exit` | `/quit`, `/q` | — | Exit TUI and print `mizar --resume <id>` to `stderr` |
+| `/exit` | `/quit`, `/q` | — | Exit TUI and print `mizar -s <id>` with the original permission flags |
 
 ## Themes & `pi-emphasis` Visual Grammar
 

@@ -1,5 +1,6 @@
-//! TUI 交互式事件主循环：终端接管、双模绘制、后台任务与事件通道汇流。
+//! TUI 交互式事件主循环：终端接管、帧绘制、后台任务与事件通道汇流。
 
+use mizar_client_core::ui_format;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -9,12 +10,12 @@ use mizar_client::events::{LoopClientMsg, RunController};
 use mizar_client::workspace::collect_user_skill_names;
 use mizar_session::{Session, SessionPersistenceContextExt};
 use mizar_tui_ui::app::{AppAction, AppState, NoticeLevel, UiEvent};
-use mizar_tui_ui::terminal::{ScreenMode, TerminalGuard};
+use mizar_tui_ui::terminal::TerminalGuard;
 use tokio::sync::{mpsc, watch};
 use tokio::time::MissedTickBehavior;
 
 use super::actions::{ActionCtx, PasteJobs, WorkspaceUpdate, apply_prepared_paste};
-use super::terminal_io::{TerminalSession, create_terminal, flush_inline_scrollback};
+use super::terminal_io::{TerminalSession, create_terminal};
 use super::{TuiConfig, drain_term_events, drain_ui_channel, interactive_bin_resolver};
 
 pub(super) struct EventLoopArgs<'a> {
@@ -50,16 +51,12 @@ pub(super) async fn run_event_loop(
         task_state,
     } = args;
 
-    // 进入终端 raw mode（Fullscreen / Inline 双模支持），单次原子探测 OSC 配色 + Kitty/Sixel/单元格像素尺寸
-    let terminal_guard = TerminalGuard::enter_with_mode(
-        app.viewport.screen_mode,
-        app.viewport.mouse_capture_enabled,
-    )?;
+    let terminal_guard = TerminalGuard::enter(app.viewport.mouse_capture_enabled)?;
     app.image_previews = mizar_tui_ui::ImagePreviewStore::from_caps(terminal_guard.probed_graphics);
     app.apply_terminal_colors(terminal_guard.probed_colors.clone());
 
     let session = TerminalSession::new(terminal_guard);
-    let mut terminal = create_terminal(app.viewport.screen_mode, &session)?;
+    let mut terminal = create_terminal(&session)?;
     let mut panel_jobs = tokio::task::JoinSet::new();
     let mut paste_jobs = PasteJobs::new();
     let mut preview_jobs = tokio::task::JoinSet::new();
@@ -76,8 +73,10 @@ pub(super) async fn run_event_loop(
 
     let ensure_bin = interactive_bin_resolver(ctx);
     let mut bin_tasks = tokio::task::JoinSet::new();
-    for tool in ["fd", "rg"] {
-        bin_tasks.spawn(ensure_bin(tool));
+    if !config.isolated {
+        for tool in ["fd", "rg"] {
+            bin_tasks.spawn(ensure_bin(tool));
+        }
     }
 
     let update_check_task = if config.check_for_updates {
@@ -98,15 +97,7 @@ pub(super) async fn run_event_loop(
         let mut approval_version = (app.approval_mode, app.revisions.approval);
         while !app.should_quit {
             needs_redraw |= app.advance_animations(std::time::Instant::now());
-            let more_scrollback = if app.viewport.screen_mode == ScreenMode::Inline
-                && !app.is_running_activity()
-                && app.viewport.inline_committed_items < app.items().len()
-            {
-                flush_inline_scrollback(&mut terminal, app)?
-            } else {
-                false
-            };
-            if needs_redraw && !more_scrollback {
+            if needs_redraw {
                 terminal.draw_synced(app)?;
                 needs_redraw = false;
             }
@@ -141,7 +132,6 @@ pub(super) async fn run_event_loop(
                 });
             }
             let (action, step_dirty) = tokio::select! {
-                () = tokio::task::yield_now(), if more_scrollback => (AppAction::None, true),
                 Some(Ok((rev, ws, sid, data))) = panel_jobs.join_next(), if !panel_jobs.is_empty() => {
                     let current = rev == revision && ws == app.workspace && sid == app.session_id;
                     if current { data.apply(app); }
@@ -157,7 +147,7 @@ pub(super) async fn run_event_loop(
                     let dirty = match result {
                         Ok(preview) => app.image_previews.complete(preview),
                         Err(err) => {
-                            app.set_flash(format!("缩略图生成失败：{err}"));
+                            app.set_flash(ui_format!("缩略图生成失败：{err}", "Thumbnail failed: {err}"));
                             true
                         }
                     };
@@ -218,8 +208,8 @@ pub(super) async fn run_event_loop(
                 && let Some(err) = backend.last_error()
                 && last_reported_persistence_error.as_deref() != Some(err.as_str())
             {
-                app.push_notice(NoticeLevel::Error, format!("会话持久化写入失败：{err}"));
-                app.set_flash(format!("会话持久化写入失败：{err}"));
+                app.push_notice(NoticeLevel::Error, ui_format!("会话持久化写入失败：{err}", "Could not save session: {err}"));
+                app.set_flash(ui_format!("会话持久化写入失败：{err}", "Could not save session: {err}"));
                 last_reported_persistence_error = Some(err);
                 needs_redraw = true;
             }

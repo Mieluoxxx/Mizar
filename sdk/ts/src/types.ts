@@ -314,6 +314,7 @@ export interface LlmCompleteParams {
   model?: string;
   system?: string;
   messages: LlmCompleteMessage[];
+  toolChoice?: "auto" | "none";
   reasoningEffort?: ReasoningEffort;
   maxTokens?: number;
   temperature?: number;
@@ -472,6 +473,10 @@ export interface BridgeEventMap {
   "bridge.ready": BridgeReadyEvent;
   "agent.turn_start": AgentTurnStartEvent;
   "agent.turn_end": AgentTurnEndEvent;
+  "agent.turn_notice": AgentTurnStartEvent & {
+    severity: "info" | "warn" | "error";
+    text: string;
+  };
   "agent.step_start": AgentStepStartEvent;
   "agent.step_end": AgentStepEndEvent;
   "agent.text_delta": AgentTextDeltaEvent;

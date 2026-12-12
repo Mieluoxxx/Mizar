@@ -2,6 +2,7 @@
 //!
 //! 迁移自 `mizar-tui-ui` 的 `app.rs` / `overlay.rs` / `side_panel.rs` 纯数据契约与辅助方法。
 
+use crate::ui_text;
 use std::sync::{Arc, Mutex};
 
 use futures::channel::oneshot;
@@ -319,7 +320,7 @@ impl SettingEntry {
                 let p = provider.as_deref().map(str::trim).unwrap_or("");
                 let m = model.as_deref().map(str::trim).unwrap_or("");
                 match (p.is_empty(), m.is_empty()) {
-                    (true, true) => "跟随会话模型".to_string(),
+                    (true, true) => ui_text("跟随会话模型", "Use session model").to_string(),
                     (false, false) => format!("{p}/{m}"),
                     (true, false) => m.to_string(),
                     (false, true) => p.to_string(),
