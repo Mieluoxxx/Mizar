@@ -15,7 +15,7 @@ struct Encoded {
     provider: String,
     model: String,
     images: bool,
-    array: Arc<Vec<u8>>,
+    array: Arc<[u8]>,
 }
 
 impl serde::Serialize for RequestMessage {
@@ -60,7 +60,7 @@ impl RequestMessage {
         model: &str,
         images: bool,
         build: impl FnOnce() -> Vec<serde_json::Value>,
-    ) -> Arc<Vec<u8>> {
+    ) -> Arc<[u8]> {
         if let Some(hit) = self.0.wire.get()
             && hit.protocol == protocol
             && hit.provider == provider
@@ -69,7 +69,8 @@ impl RequestMessage {
         {
             return Arc::clone(&hit.array);
         }
-        let array = Arc::new(serde_json::to_vec(&build()).expect("JSON values are serializable"));
+        let array: Arc<[u8]> =
+            Arc::from(serde_json::to_vec(&build()).expect("JSON values are serializable"));
         // 一次性请求不保留冗余缓冲；每条消息至多缓存一种路由。
         if Arc::strong_count(&self.0) > 1 && self.0.wire.get().is_none() {
             let _ = self.0.wire.set(Encoded {

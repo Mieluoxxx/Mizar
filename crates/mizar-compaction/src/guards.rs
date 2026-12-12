@@ -20,8 +20,6 @@ const WRITE_GUARD_LINE_THRESHOLD: usize = 50;
 
 #[derive(Debug, Default)]
 struct SessionFileGuardState {
-    /// 是否已从会话历史重建过（覆盖 resume / fork 冷加载场景）。
-    initialized: bool,
     /// 每个规范路径最近一次成功 `read` / `write` 的事件序号。
     last_read_seq: HashMap<PathBuf, u64>,
     /// 待与 `EVENT_SESSION_EVENT` 实际落盘序号对齐的近期工具调用。
@@ -104,18 +102,11 @@ fn file_exceeds_line_threshold(path: &Path, threshold: usize) -> bool {
     total_lines > threshold
 }
 
-fn ensure_session_initialized(
-    st: &mut SessionFileGuardState,
-    session: &Session,
-    workspace: Option<&str>,
-) {
-    if st.initialized {
-        return;
-    }
-    st.initialized = true;
-
-    let mut pending_paths: HashMap<String, PathBuf> = HashMap::new();
-    session.with_all_entries(|log| {
+fn rebuild(session: &Session, workspace: Option<&str>) -> SessionFileGuardState {
+    // 锁内只提取必要的数据；解析参数和路径规范化均在两把锁外完成。
+    let calls = session.with_all_entries(|log| {
+        let mut pending = HashMap::new();
+        let mut calls = Vec::new();
         for entry in log {
             match &entry.event {
                 SessionEvent::Assistant { blocks, .. } => {
@@ -126,11 +117,8 @@ fn ensure_session_initialized(
                             arguments,
                         } = block
                             && matches!(name.as_str(), "read" | "write")
-                            && let Ok(args) = serde_json::from_str::<Value>(arguments)
-                            && let Some(raw_path) = extract_raw_path(&args)
                         {
-                            pending_paths
-                                .insert(id.clone(), normalize_tool_path(workspace, raw_path));
+                            pending.insert(id.as_str(), arguments.as_str());
                         }
                     }
                 }
@@ -139,16 +127,26 @@ fn ensure_session_initialized(
                     is_error,
                     ..
                 } => {
-                    if let Some(canon) = pending_paths.remove(tool_call_id)
+                    if let Some(args) = pending.remove(tool_call_id.as_str())
                         && !is_error
                     {
-                        st.record_seq(canon, entry.seq);
+                        calls.push((args.to_owned(), entry.seq));
                     }
                 }
                 _ => {}
             }
         }
+        calls
     });
+    let mut state = SessionFileGuardState::default();
+    for (args, seq) in calls {
+        if let Ok(args) = serde_json::from_str::<Value>(&args)
+            && let Some(path) = extract_raw_path(&args)
+        {
+            state.record_seq(normalize_tool_path(workspace, path), seq);
+        }
+    }
+    state
 }
 
 pub(crate) struct FileAccess {
@@ -171,6 +169,21 @@ impl FileAccess {
 }
 
 impl FileGuardTracker {
+    pub(crate) fn unload(&self, sid: &str) {
+        self.sessions.lock().unwrap().remove(sid);
+    }
+
+    fn ensure_initialized(&self, session: &Session, workspace: Option<&str>) {
+        if self.sessions.lock().unwrap().contains_key(&session.id) {
+            return;
+        }
+        let state = rebuild(session, workspace);
+        self.sessions
+            .lock()
+            .unwrap()
+            .entry(session.id.clone())
+            .or_insert(state);
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -210,7 +223,7 @@ impl FileGuardTracker {
         };
 
         let header = session.header();
-        let ws = header.cwd.clone().or_else(|| sessions.default_cwd());
+        let ws = header.cwd.or_else(|| sessions.default_cwd());
         let canon = normalize_tool_path(ws.as_deref(), raw_path);
         // 新建不存在的文件及 `<= 50` 行的小文件始终放行，只保护已存在大文件的整文件覆写
         if !canon.is_file() || !file_exceeds_line_threshold(&canon, WRITE_GUARD_LINE_THRESHOLD) {
@@ -218,11 +231,14 @@ impl FileGuardTracker {
         }
 
         let compacted_up_to = header.compacted_up_to_seq;
-        let mut guard = self.sessions.lock().unwrap();
-        let st = guard.entry(sid.to_string()).or_default();
-        ensure_session_initialized(st, &session, ws.as_deref());
-
-        match st.last_read_seq.get(&canon).copied() {
+        self.ensure_initialized(&session, ws.as_deref());
+        let last = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(sid)
+            .and_then(|st| st.last_read_seq.get(&canon).copied());
+        match last {
             None => PreExecuteDecision::deny(format!(
                 "Refused whole-file overwrite on '{raw_path}' (existing file exceeds {WRITE_GUARD_LINE_THRESHOLD} lines): this file has not been read in the current session. Please call `read` on '{raw_path}' first before using `write`, or use `edit` for targeted replacements."
             )),
@@ -241,14 +257,16 @@ impl FileGuardTracker {
             return;
         };
         let header = session.header();
-        let ws = header.cwd.clone().or_else(|| sessions.default_cwd());
+        let ws = header.cwd.or_else(|| sessions.default_cwd());
         let canon = normalize_tool_path(ws.as_deref(), &access.raw_path);
         let approx_seq = session.last_seq().saturating_add(1);
 
+        self.ensure_initialized(&session, ws.as_deref());
         let mut guard = self.sessions.lock().unwrap();
-        let st = guard.entry(access.session_id).or_default();
-        ensure_session_initialized(st, &session, ws.as_deref());
-        st.last_read_seq.insert(canon.clone(), approx_seq);
+        let Some(st) = guard.get_mut(&access.session_id) else {
+            return;
+        };
+        st.record_seq(canon.clone(), approx_seq);
 
         if !access.call_id.is_empty() {
             if st.pending_calls.len() >= 128 {

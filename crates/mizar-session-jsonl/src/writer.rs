@@ -610,6 +610,7 @@ pub(crate) fn run_indexed_writer(
                     reply.send(resolve_busy(write_res, &mut busy_errors, session_id));
                 }
                 WriteCmd::ReleaseLock { session_id, reply } => {
+                    state.pending.remove(&session_id);
                     state.leases.remove(&session_id);
                     state.materialized.remove(&session_id);
                     let _ = reply.send(resolve_busy(write_res, &mut busy_errors, Some(session_id)));

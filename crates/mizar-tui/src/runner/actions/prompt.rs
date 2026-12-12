@@ -52,7 +52,7 @@ impl ActionCtx<'_> {
             metadata: None,
         };
         let tx = self.loop_tx.clone();
-        tokio::spawn(async move {
+        self.jobs.spawn(async move {
             let res = agent_loop
                 .run_with_options(Arc::clone(&session), prompt, cancel, run_opts)
                 .await
@@ -112,7 +112,7 @@ impl ActionCtx<'_> {
         let update_cid = call_id.clone();
         let update_tx = tx.clone();
 
-        tokio::spawn(async move {
+        self.jobs.spawn(async move {
             let ev = execute_local_bash_for_session(
                 &session,
                 call_id,

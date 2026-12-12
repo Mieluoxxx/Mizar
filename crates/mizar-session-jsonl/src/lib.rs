@@ -128,7 +128,10 @@ impl JsonlSessionPersistence {
 
     pub fn shutdown(&self) -> PersistenceResult<()> {
         let handle = {
-            let mut guard = self.lifecycle.lock().unwrap();
+            let mut guard = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !matches!(*guard, WriterLifecycle::Open(_)) {
                 return Ok(());
             }
@@ -145,7 +148,10 @@ impl JsonlSessionPersistence {
             Ok(())
         };
         let _ = handle.join();
-        *self.lifecycle.lock().unwrap() = WriterLifecycle::Closed;
+        *self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = WriterLifecycle::Closed;
         res
     }
 
@@ -362,9 +368,8 @@ impl Plugin for JsonlPersistencePlugin {
             ctx.provide(SERVICE_SESSION_PERSISTENCE, handle)?;
 
             ctx.effect("sessionPersistence.jsonl.shutdown", move || {
-                let backend_for_cleanup = Arc::clone(&backend);
-                Ok::<_, cordis::CordisError>(Some(Cleanup::sync(move || {
-                    let _ = backend_for_cleanup.shutdown();
+                Ok::<_, cordis::CordisError>(Some(Cleanup::async_fn(move || async move {
+                    let _ = tokio::task::spawn_blocking(move || backend.shutdown()).await;
                 })))
             })?;
 

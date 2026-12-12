@@ -181,11 +181,41 @@ pub struct TerminalGraphicsCaps {
     pub cell_size: Option<(u16, u16)>,
 }
 
+/// 同步探测用；调用者在 EINTR 后按原截止时间重新计算等待时间。
+#[cfg(unix)]
+pub fn read_tty_chunk(
+    fd: std::os::fd::BorrowedFd<'_>,
+    buf: &mut [u8],
+    wait_ms: i32,
+) -> io::Result<usize> {
+    use std::os::fd::AsRawFd;
+    let mut pfd = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: pfd 是唯一一个可写条目，fd 在本次调用期间有效。
+    let ready = unsafe { libc::poll(&mut pfd, 1 as libc::nfds_t, wait_ms) };
+    if ready < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if ready == 0 || pfd.revents & libc::POLLIN == 0 {
+        return Ok(0);
+    }
+    // SAFETY: 容量来自同一可写切片，read 不持有指针。
+    let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+    if n < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
+}
+
 /// 在 raw mode 下以单次原子批量探测终端配色（OSC 10/11/4）、图形协议（Kitty/Sixel）与单元格像素尺寸。
 /// 全部 OSC 查询使用 ST (`ESC \`) 终止以避免迟到回复产生 BEL (`Ctrl+G`)，并以单一 DA1 作为结束哨兵。
 #[cfg(unix)]
 pub fn probe_terminal_capabilities(timeout: Duration) -> (TerminalColors, TerminalGraphicsCaps) {
-    use std::os::fd::AsRawFd;
+    use std::os::fd::AsFd;
 
     let skip_kitty_sixel = std::env::var_os("WEZTERM_EXECUTABLE").is_some_and(|s| !s.is_empty())
         || std::env::var_os("KONSOLE_VERSION").is_some_and(|s| !s.is_empty());
@@ -204,29 +234,14 @@ pub fn probe_terminal_capabilities(timeout: Duration) -> (TerminalColors, Termin
     }
 
     let stdin = io::stdin();
-    let fd = stdin.as_raw_fd();
+    let fd = stdin.as_fd();
     let deadline = Instant::now() + timeout;
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
 
-    #[repr(C)]
-    struct PollFd {
-        fd: i32,
-        events: i16,
-        revents: i16,
-    }
-    const POLLIN_EVENT: i16 = 0x0001;
-    unsafe extern "C" {
-        fn poll(
-            fds: *mut PollFd,
-            nfds: std::os::raw::c_uint,
-            timeout: std::os::raw::c_int,
-        ) -> std::os::raw::c_int;
-        fn read(fd: std::os::raw::c_int, buf: *mut std::os::raw::c_void, count: usize) -> isize;
-    }
-
+    const MAX_REPLY: usize = 64 * 1024;
     let mut saw_da1 = false;
-    while Instant::now() < deadline {
+    while Instant::now() < deadline && buf.len() < MAX_REPLY {
         let rem_ms = deadline
             .saturating_duration_since(Instant::now())
             .as_millis()
@@ -239,20 +254,13 @@ pub fn probe_terminal_capabilities(timeout: Duration) -> (TerminalColors, Termin
         } else {
             rem_ms
         };
-        let mut pfd = PollFd {
-            fd,
-            events: POLLIN_EVENT,
-            revents: 0,
-        };
-        let ready = unsafe { poll(&mut pfd, 1, wait_ms) };
-        if ready <= 0 {
-            break;
+        let limit = chunk.len().min(MAX_REPLY - buf.len());
+        match read_tty_chunk(fd, &mut chunk[..limit], wait_ms) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
-        let n = unsafe { read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
-        if n <= 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n as usize]);
         if !saw_da1 && find_da1_params(&String::from_utf8_lossy(&buf)).is_some() {
             saw_da1 = true;
         }

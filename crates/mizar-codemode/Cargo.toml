@@ -9,6 +9,7 @@ description = "基于 QuickJS (rquickjs) 沙箱的多工具 JS 编排执行引�
 workspace = true
 
 [dependencies]
+mizar-session = { workspace = true }
 cordis = { workspace = true }
 mizar-tool-search = { workspace = true }
 mizar-tools = { workspace = true }

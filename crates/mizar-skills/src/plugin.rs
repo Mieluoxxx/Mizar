@@ -77,7 +77,7 @@ struct PublishedCatalogRecord {
 }
 
 struct CachedView {
-    summaries: std::sync::Weak<Vec<SkillSummary>>,
+    summaries: std::sync::Weak<[SkillSummary]>,
     max_desc_len: usize,
     state: Arc<CatalogState>,
 }
@@ -91,7 +91,7 @@ struct PublishedCatalogs {
 impl PublishedCatalogs {
     fn view(
         &mut self,
-        summaries: &Arc<Vec<SkillSummary>>,
+        summaries: &Arc<[SkillSummary]>,
         max_desc_len: usize,
         complete: bool,
         read_mode: FileReadMode,
@@ -538,6 +538,18 @@ impl Plugin for SkillsPlugin {
                 Arc::new(Mutex::new(HashMap::new()));
             let prepared_turns: Arc<Mutex<HashMap<String, u64>>> =
                 Arc::new(Mutex::new(HashMap::new()));
+            let published = Arc::clone(&published_catalogs);
+            let gestures = Arc::clone(&processed_gesture_seqs);
+            let prepared = Arc::clone(&prepared_turns);
+            ctx.on(
+                mizar_session::EVENT_SESSION_UNLOADED,
+                move |ev: &mizar_session::SessionUnloadedPayload| {
+                    let sid = &ev.session_id;
+                    published.lock().unwrap().sessions.remove(sid);
+                    gestures.lock().unwrap().remove(sid);
+                    prepared.lock().unwrap().remove(sid);
+                },
+            )?;
 
             {
                 let reg = Arc::clone(&registry);

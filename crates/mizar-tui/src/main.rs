@@ -105,7 +105,7 @@ async fn dispatch(cli: Cli) -> i32 {
             if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
                 return usage("TUI requires a terminal; use mizar exec or -p".into());
             }
-            tui(launch, cli.resume, cli.theme)
+            Box::pin(tui(launch, cli.resume, cli.theme))
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -199,7 +199,7 @@ async fn tui(
     tui_cfg.provider = Some(resolved.active_provider);
     tui_cfg.model = resolved.active_model;
 
-    let run_res = run_tui_with_summary(app.clone(), tui_cfg).await;
+    let run_res = Box::pin(run_tui_with_summary(app.clone(), tui_cfg)).await;
     app.fiber().dispose().await;
     let summary = run_res?;
     if std::io::stdout().is_terminal()

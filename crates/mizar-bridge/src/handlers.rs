@@ -25,8 +25,9 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use crate::bridge_plugin::{
-    ActiveRoute, ActiveRun, BridgeState, DynamicSectionEntry, RegisterToolParams, SectionContent,
-    register_dynamic_tool, run_cleanup, serialize_tool_info, unregister_dynamic_tool,
+    ActiveRoute, ActiveRun, ActiveRunGuard, BridgeState, DynamicSectionEntry, RegisterToolParams,
+    SectionContent, register_dynamic_tool, run_cleanup, serialize_tool_info,
+    unregister_dynamic_tool,
 };
 use crate::rpc::{RpcError, rpc_params};
 use crate::{BRIDGE_PROTOCOL_VERSION, bridge_version};
@@ -37,6 +38,16 @@ pub async fn dispatch_rpc(
     params: Value,
 ) -> Result<Value, RpcError> {
     let logger = state.ctx.logger_named("bridge.rpc");
+    // 卸载与会话加载、回合占位及配置变更互斥；不阻塞取消、工具回执等控制消息。
+    let lifecycle = state.session_lifecycle.clone();
+    let (_write, _read) = match method.as_str() {
+        "session.unload" => (Some(lifecycle.write().await), None),
+        "turn.run" | "tools.set_session_active" | "prompt.set_section" => {
+            (None, Some(lifecycle.read().await))
+        }
+        name if name.starts_with("session.") => (None, Some(lifecycle.read().await)),
+        _ => (None, None),
+    };
     let res = match method.as_str() {
         "runtime.info" => handle_runtime_info(state).await,
         "runtime.shutdown" => Ok(json!({ "ok": true })),
@@ -839,14 +850,29 @@ async fn handle_session_unload(state: Arc<BridgeState>, params: Value) -> Result
     }
     let sessions = sessions_service(&state)?;
     let tools = state.ctx.tools().ok();
-    let state_bg = Arc::clone(&state);
+
     let sid = p.session_id.clone();
     let unloaded = tokio::task::spawn_blocking(move || sessions.unload(&sid))
         .await
         .map_err(|e| RpcError::internal(format!("session unload task failed: {e}")))?
         .map_err(persistence_rpc_error)?;
 
-    state_bg.clear_history_version(&p.session_id);
+    state.clear_history_version(&p.session_id);
+    let cleanups = {
+        let mut sections = state.prompt_sections.lock().unwrap();
+        sections
+            .extract_if(|_, entry| {
+                let mut content = entry.content.write().unwrap();
+                content.per_session.remove(&p.session_id).is_some()
+                    && content.per_session.is_empty()
+                    && content.global.is_none()
+            })
+            .map(|(_, entry)| entry.cleanup)
+            .collect::<Vec<_>>()
+    };
+    for cleanup in cleanups {
+        run_cleanup(cleanup).await;
+    }
     if let Some(tools) = tools {
         tools.clear_session_config(&p.session_id);
         tools.reset_session_activations(&p.session_id);
@@ -975,6 +1001,7 @@ async fn handle_prompt_remove_section(
 async fn handle_tools_register(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
     let spec: RegisterToolParams = parse_params(params)?;
     let name = spec.name.clone();
+    let _update = state.tool_updates.lock().await;
     unregister_dynamic_tool(&state, &name).await;
     register_dynamic_tool(&state, spec).map_err(|e| RpcError::app(-32005, e))?;
     Ok(json!({ "ok": true, "name": name }))
@@ -991,6 +1018,7 @@ async fn handle_tools_unregister(
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: UnregisterToolParams = parse_params(params)?;
+    let _update = state.tool_updates.lock().await;
     let removed = unregister_dynamic_tool(&state, &p.name).await;
     Ok(json!({ "removed": removed }))
 }
@@ -1161,6 +1189,11 @@ async fn handle_turn_run(state: Arc<BridgeState>, params: Value) -> Result<Value
         );
     }
 
+    let run_guard = ActiveRunGuard {
+        state: state.clone(),
+        session_id: session.id.clone(),
+        run_id: run_id.clone(),
+    };
     let (provider, model) = state.resolve_route(p.provider, p.model);
     let opts = RunOptions {
         prepare_input: None,
@@ -1186,12 +1219,7 @@ async fn handle_turn_run(state: Arc<BridgeState>, params: Value) -> Result<Value
             .produce(agent_loop.run_with_report(session, p.input, cancel, opts))
             .await;
 
-        {
-            let mut runs = state_task.active_runs.lock().unwrap();
-            if runs.get(&sid).is_some_and(|r| r.run_id == run_id) {
-                runs.remove(&sid);
-            }
-        }
+        drop(run_guard);
 
         match res {
             Ok(report) => {

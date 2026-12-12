@@ -487,11 +487,33 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     let _ = write!(stdout, "\x1b]52;c;{b64}\x07");
     let _ = stdout.flush();
 
-    // 2. 尽力写入本机系统剪贴板（不阻塞主渲染线程）
-    let owned = text.to_string();
-    std::thread::spawn(move || {
-        let _ = write_native_clipboard(&owned);
-    });
+    // 只保留一个后台写入者和最新的一次待写请求，避免慢剪贴板无限派生线程。
+    static PENDING: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    static WORKER: std::sync::OnceLock<Option<std::thread::Thread>> = std::sync::OnceLock::new();
+    if let Some(worker) = WORKER.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("mizar-clipboard".into())
+            .spawn(|| {
+                loop {
+                    let next = PENDING
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some(text) = next {
+                        let _ = write_native_clipboard(&text);
+                    } else {
+                        std::thread::park();
+                    }
+                }
+            })
+            .ok()
+            .map(|h| h.thread().clone())
+    }) {
+        *PENDING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text.to_owned());
+        worker.unpark();
+    }
     Ok(())
 }
 

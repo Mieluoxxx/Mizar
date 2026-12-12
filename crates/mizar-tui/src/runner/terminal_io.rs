@@ -109,8 +109,7 @@ impl ManagedTerminal {
         writer.defer_flush = true;
 
         let link_handle = self.terminal.backend().link_state();
-        let prev_links = Arc::clone(&self.prev_links);
-        let mut curr_links = Arc::new(ScreenLinkMap::default());
+        let prev_links = &self.prev_links;
         let draw_res = self
             .terminal
             .draw(|frame| {
@@ -118,13 +117,13 @@ impl ManagedTerminal {
                 if !enhanced {
                     return;
                 }
-                let map = Arc::new(app.frame.link_map.clone());
+                let map = &app.frame.link_map;
                 let track_drawn = !map.is_empty() || !prev_links.is_empty();
-                link_handle.begin_screen_frame(Arc::clone(&map), track_drawn);
-                curr_links = map;
+                link_handle.begin_screen_frame(Arc::clone(map), track_drawn);
             })
             .map(|_| ());
         let patch_res = if draw_res.is_ok() {
+            let curr_links = Arc::clone(&app.frame.link_map);
             let res = self.terminal.backend_mut().patch_unchanged_link_cells(
                 app.frame.last_buffer.as_ref(),
                 &self.prev_links,

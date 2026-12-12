@@ -184,7 +184,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
     );
     if app.overlay.is_open() {
         // 浮层遮挡下方对话区时暂停超链接命中与 OSC 8 输出，避免穿透弹窗误点
-        app.frame.link_map.clear();
+        std::sync::Arc::make_mut(&mut app.frame.link_map).clear();
         app.frame.hovered_link_group = None;
     }
 

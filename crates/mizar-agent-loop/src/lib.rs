@@ -489,7 +489,7 @@ impl Drop for SessionLockGuard {
     fn drop(&mut self) {
         self.active_sessions
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.session_id);
     }
 }
@@ -551,6 +551,10 @@ impl TurnGuard {
 
 impl Drop for TurnGuard {
     fn drop(&mut self) {
+        // 展开栈时不再调用可能重入或 panic 的事件监听器；独立资源守卫仍会释放。
+        if std::thread::panicking() {
+            return;
+        }
         self.session.append_trace(SessionTraceEvent::TurnEnd {
             turn: self.turn,
             reason: self.reason.as_str().to_string(),
@@ -794,6 +798,10 @@ impl StepGuard {
 
 impl Drop for StepGuard {
     fn drop(&mut self) {
+        // 展开栈时不再调用可能重入或 panic 的事件监听器；独立资源守卫仍会释放。
+        if std::thread::panicking() {
+            return;
+        }
         // 用量是本次请求的累计快照，只有最终尝试才能计入本步。
         if let Some(usage) = self.usage {
             self.ctx.emit(
@@ -1634,11 +1642,20 @@ impl Service for AgentLoop {
     }
 
     fn create(ctx: &Context, config: Self::Config) -> Result<Arc<Self>, CordisError> {
+        let cutoffs = Arc::new(Mutex::new(HashMap::new()));
+        let cleanup = Arc::clone(&cutoffs);
+        ctx.on(
+            mizar_session::EVENT_SESSION_UNLOADED,
+            move |ev: &mizar_session::SessionUnloadedPayload| {
+                let sid = &ev.session_id;
+                cleanup.lock().unwrap().remove(sid);
+            },
+        )?;
         Ok(Arc::new(Self {
             ctx: ctx.clone(),
             config,
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
-            short_cutoffs_by_session: Arc::new(Mutex::new(HashMap::new())),
+            short_cutoffs_by_session: cutoffs,
         }))
     }
 }

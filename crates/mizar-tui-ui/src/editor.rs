@@ -142,7 +142,7 @@ pub struct TextInput {
     text: String,
     /// 当前光标在 `text` 中的 UTF-8 字节偏移。
     cursor: usize,
-    history: Arc<Vec<String>>,
+    history: Vec<Arc<str>>,
     history_nav: HistoryNavState,
     undo_stack: VecDeque<UndoEntry>,
     kill_ring: String,
@@ -171,11 +171,11 @@ impl TextInput {
         self.text.is_empty()
     }
 
-    pub fn history_snapshot(&self) -> Arc<Vec<String>> {
-        Arc::clone(&self.history)
+    pub fn history_snapshot(&self) -> Arc<[Arc<str>]> {
+        Arc::from(self.history.as_slice())
     }
 
-    pub fn history(&self) -> &[String] {
+    pub fn history(&self) -> &[Arc<str>] {
         &self.history
     }
 
@@ -338,8 +338,12 @@ impl TextInput {
         if trimmed.is_empty() {
             return;
         }
-        if self.history.last().map(String::as_str) != Some(trimmed) {
-            Arc::make_mut(&mut self.history).push(trimmed.to_string());
+        if self.history.last().map(AsRef::as_ref) != Some(trimmed) {
+            const MAX_HISTORY: usize = 500;
+            if self.history.len() == MAX_HISTORY {
+                self.history.remove(0);
+            }
+            self.history.push(Arc::from(trimmed));
         }
     }
 
@@ -766,7 +770,7 @@ impl TextInput {
             }
         };
         self.text_revision = self.text_revision.wrapping_add(1);
-        self.text = self.history[next_idx].clone();
+        self.text = self.history[next_idx].to_string();
         self.cursor = self.text.len();
     }
 
@@ -780,7 +784,7 @@ impl TextInput {
                     *index = next_idx;
                 }
                 self.text_revision = self.text_revision.wrapping_add(1);
-                self.text = self.history[next_idx].clone();
+                self.text = self.history[next_idx].to_string();
                 self.cursor = self.text.len();
                 return;
             }

@@ -603,8 +603,7 @@ impl McpManager {
         if !any_resources {
             return;
         }
-        let mut res_cleanups = self.resource_cleanups.lock().unwrap();
-        if !res_cleanups.is_empty() {
+        if !self.resource_cleanups.lock().unwrap().is_empty() {
             return;
         }
         let Ok(tools_rt) = self.ctx.tools() else {
@@ -616,11 +615,12 @@ impl McpManager {
             make_list_resources_def(true),
             make_read_resource_def(),
         ];
-        for def in defs {
-            if let Ok(c) = tools_rt.register(def) {
-                res_cleanups.push(c);
-            }
-        }
+        // connect_lock 串行化连接与关闭；注册时会同步通知工具监听器。
+        let cleanups: Vec<_> = defs
+            .into_iter()
+            .filter_map(|def| tools_rt.register(def).ok())
+            .collect();
+        self.resource_cleanups.lock().unwrap().extend(cleanups);
     }
 
     pub async fn close_all(&self) {

@@ -20,7 +20,7 @@ pub const MAX_CACHED_RENDER_ITEMS: usize = 96;
 #[derive(Debug, Clone)]
 pub struct CachedItemLines {
     pub key: ItemRenderKey,
-    pub lines: Arc<Vec<RenderedLine>>,
+    pub lines: Arc<[RenderedLine]>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -184,7 +184,7 @@ impl TranscriptRenderCache {
         self.heights.insert(idx, (key, height));
     }
 
-    pub fn get_lines(&mut self, idx: usize, key: &ItemRenderKey) -> Option<Arc<Vec<RenderedLine>>> {
+    pub fn get_lines(&mut self, idx: usize, key: &ItemRenderKey) -> Option<Arc<[RenderedLine]>> {
         let (entry, used) = self.entries.get_mut(&idx)?;
         if &entry.key != key {
             return None;
@@ -194,7 +194,7 @@ impl TranscriptRenderCache {
         Some(Arc::clone(&entry.lines))
     }
 
-    pub fn insert_lines(&mut self, idx: usize, key: ItemRenderKey, lines: Arc<Vec<RenderedLine>>) {
+    pub fn insert_lines(&mut self, idx: usize, key: ItemRenderKey, lines: Arc<[RenderedLine]>) {
         self.record_height_only(idx, key.clone(), lines.len());
         self.clock = self.clock.wrapping_add(1);
         self.entries

@@ -908,19 +908,30 @@ fn spawn_signal_watcher(
     #[cfg(unix)]
     let mut signals = {
         use tokio::signal::unix::{SignalKind, signal};
-        [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGPIPE]
-            .map(|sig| signal(SignalKind::from_raw(sig)).expect("signal registration"))
+        [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGPIPE].map(|sig| {
+            signal(SignalKind::from_raw(sig))
+                .map_err(|err| eprintln!("[W] signal {sig}: {err}"))
+                .ok()
+        })
     };
     tokio::spawn(async move {
         loop {
             #[cfg(unix)]
             let code = {
+                async fn receive(signal: &mut Option<tokio::signal::unix::Signal>) {
+                    if let Some(s) = signal
+                        && s.recv().await.is_some()
+                    {
+                        return;
+                    }
+                    std::future::pending::<()>().await;
+                }
                 let [int, term, hup, pipe] = &mut signals;
                 tokio::select! {
-                    _=int.recv()=>130,
-                    _=term.recv()=>143,
-                    _=hup.recv()=>129,
-                    _=pipe.recv()=>std::process::exit(141),
+                    _ = receive(int) => 130,
+                    _ = receive(term) => 143,
+                    _ = receive(hup) => 129,
+                    _ = receive(pipe) => 141,
                 }
             };
             #[cfg(not(unix))]
@@ -930,6 +941,11 @@ fn spawn_signal_watcher(
                 }
                 130
             };
+            if code == 141 {
+                let _ = signal_code.compare_exchange(0, code, Ordering::SeqCst, Ordering::SeqCst);
+                cancel.cancel();
+                return;
+            }
             if signal_code.swap(code, Ordering::SeqCst) != 0 {
                 std::process::exit(code);
             }

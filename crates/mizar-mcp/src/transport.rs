@@ -133,9 +133,25 @@ impl StdioRpcState {
 }
 
 fn close_stdio_rpc(state: &Mutex<StdioRpcState>, reason: &str) {
-    let waiters = state.lock().unwrap().transition_closed();
+    let waiters = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .transition_closed();
     for tx in waiters {
         let _ = tx.send(Err(McpError::Transport(reason.to_string())));
+    }
+}
+
+struct PendingGuard<'a> {
+    rpc: &'a Mutex<StdioRpcState>,
+    id: i64,
+}
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.rpc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_pending(self.id);
     }
 }
 
@@ -144,6 +160,7 @@ pub struct StdioTransport {
     rpc: Arc<Mutex<StdioRpcState>>,
     writer: AsyncMutex<Option<tokio::process::ChildStdin>>,
     child: Mutex<Option<Child>>,
+    readers: Vec<tokio::task::AbortHandle>,
 }
 
 impl StdioTransport {
@@ -169,6 +186,8 @@ impl StdioTransport {
             cmd.env(k, expand_env_vars(v));
         }
 
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = cmd
             .spawn()
             .map_err(|e| McpError::Transport(format!("failed to spawn `{expanded_cmd}`: {e}")))?;
@@ -188,7 +207,7 @@ impl StdioTransport {
         let rpc_reader = Arc::clone(&rpc);
         let log_reader = logger.clone();
         let srv_name = server_name.to_string();
-        tokio::spawn(async move {
+        let stdout_task = tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             let mut line = String::new();
             loop {
@@ -222,9 +241,10 @@ impl StdioTransport {
             close_stdio_rpc(&rpc_reader, "MCP stdio connection closed");
         });
 
+        let mut readers = vec![stdout_task.abort_handle()];
         if let Some(stderr) = stderr {
             let srv = server_name.to_string();
-            tokio::spawn(async move {
+            let stderr_task = tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr);
                 let mut line = String::new();
                 while let Ok(n) = reader.read_line(&mut line).await {
@@ -238,6 +258,7 @@ impl StdioTransport {
                     line.clear();
                 }
             });
+            readers.push(stderr_task.abort_handle());
         }
 
         Ok(Self {
@@ -245,6 +266,7 @@ impl StdioTransport {
             rpc,
             writer: AsyncMutex::new(Some(stdin)),
             child: Mutex::new(Some(child)),
+            readers,
         })
     }
 
@@ -281,17 +303,13 @@ impl StdioTransport {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.rpc.lock().unwrap().insert_pending(id, tx)?;
-
+        let pending = PendingGuard { rpc: &self.rpc, id };
         let req = rpc_payload(Some(id), method, params);
-
-        if let Err(err) = self.write_line(&req).await {
-            let _ = self.rpc.lock().unwrap().take_pending(id);
-            return Err(err);
-        }
+        self.write_line(&req).await?;
 
         tokio::select! {
             _ = cancel.cancelled() => {
-                let _ = self.rpc.lock().unwrap().take_pending(id);
+                drop(pending);
                 let _ = tokio::time::timeout(
                     Duration::from_millis(200),
                     self.notify("notifications/cancelled", Some(json!({ "requestId": id }))),
@@ -300,7 +318,6 @@ impl StdioTransport {
                 Err(McpError::Cancelled)
             }
             _ = tokio::time::sleep(timeout) => {
-                let _ = self.rpc.lock().unwrap().take_pending(id);
                 Err(McpError::Timeout(timeout.as_millis() as u64))
             }
             awaited = rx => {
@@ -317,14 +334,40 @@ impl StdioTransport {
         self.write_line(&msg).await
     }
 
-    async fn close(&self) {
+    fn stop(&self) -> Option<Child> {
         close_stdio_rpc(&self.rpc, "MCP stdio transport closed");
-        // Killing first also releases a writer blocked on a full stdin pipe.
-        let child = self.child.lock().unwrap().take();
-        if let Some(mut child) = child {
-            let _ = child.kill().await;
+        for reader in &self.readers {
+            reader.abort();
+        }
+        let mut child = self
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()?;
+        #[cfg(unix)]
+        if let Some(pid) = child.id()
+            && let Ok(pgid) = libc::pid_t::try_from(pid)
+            && pgid > 1
+        {
+            // SAFETY: 子进程独占进程组，尚未 wait 回收。
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+        let _ = child.start_kill();
+        Some(child)
+    }
+
+    async fn close(&self) {
+        if let Some(mut child) = self.stop() {
+            let _ = child.wait().await;
         }
         drop(self.writer.lock().await.take());
+    }
+}
+impl Drop for StdioTransport {
+    fn drop(&mut self) {
+        drop(self.stop());
     }
 }
 

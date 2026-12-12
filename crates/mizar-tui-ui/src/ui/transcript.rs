@@ -26,7 +26,7 @@ use crate::timeline_rail::{
     compute_rail_geometry, render_timeline_rail,
 };
 
-fn prepare_item(app: &mut AppState, idx: usize, width: usize) -> Option<Arc<Vec<RenderedLine>>> {
+fn prepare_item(app: &mut AppState, idx: usize, width: usize) -> Option<Arc<[RenderedLine]>> {
     let theme = &app.theme;
     let streaming = idx + 1 == app.items.len() && app.is_busy();
     let item = &app.items[idx];
@@ -152,7 +152,7 @@ fn prepare_item(app: &mut AppState, idx: usize, width: usize) -> Option<Arc<Vec<
             }
         }
     };
-    let rows = Arc::new(lines);
+    let rows: Arc<[RenderedLine]> = lines.into();
     cache.insert_lines(idx, key, Arc::clone(&rows));
     Some(rows)
 }
@@ -347,9 +347,13 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
             let y = content_area.y + row_off as u16;
             let rl = welcome.lines.get(line_idx).unwrap_or(&empty_rl);
             let (end, _) = buf.set_line(content_area.x, y, &rl.line, content_area.width);
-            app.frame
-                .link_map
-                .push_line_links(y, content_area.x, content_area.width, 0, &rl.links);
+            Arc::make_mut(&mut app.frame.link_map).push_line_links(
+                y,
+                content_area.x,
+                content_area.width,
+                0,
+                &rl.links,
+            );
             app.frame.selection_geom.push_row(
                 SelectionPane::Chat,
                 y,
@@ -391,7 +395,7 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
             };
             let y = content_area.y + row_off as u16;
             let (end, _) = buf.set_line(content_area.x, y, &rl.line, content_area.width);
-            app.frame.link_map.push_line_links(
+            Arc::make_mut(&mut app.frame.link_map).push_line_links(
                 y,
                 content_area.x,
                 content_area.width,

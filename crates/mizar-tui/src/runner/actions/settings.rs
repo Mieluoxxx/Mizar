@@ -218,7 +218,8 @@ pub(super) fn open_external_link(app: &mut AppState, raw_url: &str) {
 }
 
 fn spawn_system_opener(target: &std::ffi::OsStr) -> std::io::Result<()> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
+    use tokio::process::Command;
 
     let mut cmd = if cfg!(target_os = "macos") {
         Command::new("open")
@@ -229,10 +230,14 @@ fn spawn_system_opener(target: &std::ffi::OsStr) -> std::io::Result<()> {
     } else {
         Command::new("xdg-open")
     };
-    cmd.arg(target)
+    let mut child = cmd
+        .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
+        .spawn()?;
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+    Ok(())
 }

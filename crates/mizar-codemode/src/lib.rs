@@ -67,6 +67,14 @@ impl Plugin for CodemodePlugin {
         Box::pin(async move {
             let tools = ctx.tools()?;
             let session_store = Arc::new(store::SessionStore::default());
+            let cleanup = Arc::clone(&session_store);
+            ctx.on(
+                mizar_session::EVENT_SESSION_UNLOADED,
+                move |ev: &mizar_session::SessionUnloadedPayload| {
+                    let sid = &ev.session_id;
+                    cleanup.unload(sid);
+                },
+            )?;
             let worker_sem = Arc::new(Semaphore::new(config.max_workers.max(1)));
             let only_mode = config.only_mode;
             let inline_budget = config.inline_budget;

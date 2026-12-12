@@ -5,9 +5,10 @@
 //! - 同步帧补刷：对两帧间链接归属变化但被 `Buffer::diff` 跳过的 cell，在同一 `BSU..ESU` 帧内补画；
 
 use mizar_client_core::ui_text;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use mizar_tui_ui::editor::display_width;
 use mizar_tui_ui::hyperlink::ScreenLinkMap;
@@ -37,12 +38,12 @@ struct LinkEmitState {
 /// 供 `ManagedTerminal` 与 `HyperlinkBackend` 共享的帧级超链接状态句柄。
 #[derive(Clone, Default)]
 pub(super) struct LinkEmitHandle {
-    inner: Arc<Mutex<LinkEmitState>>,
+    inner: Rc<RefCell<LinkEmitState>>,
 }
 
 impl LinkEmitHandle {
     pub(super) fn begin_screen_frame(&self, map: Arc<ScreenLinkMap>, track_drawn: bool) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.borrow_mut();
         guard.drawn_cells.clear();
         guard.track_drawn = track_drawn;
         guard.map = map;
@@ -88,7 +89,7 @@ impl HyperlinkBackend {
         }
 
         let drawn = {
-            let mut guard = self.links.inner.lock().unwrap();
+            let mut guard = self.links.inner.borrow_mut();
             std::mem::take(&mut guard.drawn_cells)
         };
 
@@ -137,7 +138,7 @@ impl Backend for HyperlinkBackend {
         let mut expected_next: Option<Position> = None;
         let mut active_link: Option<(Arc<str>, u64)> = None;
 
-        let mut state = self.links.inner.lock().unwrap();
+        let mut state = self.links.inner.borrow_mut();
         let LinkEmitState {
             map,
             track_drawn,
