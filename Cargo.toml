@@ -20,6 +20,7 @@ ignore = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 libc = "0.2"
 ratatui = "0.30"
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "charset", "http2", "system-proxy"] }
 rquickjs = { version = "0.15", features = ["futures", "parallel"] }
 serde = { version = "1", features = ["derive"] }

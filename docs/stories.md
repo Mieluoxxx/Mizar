@@ -254,3 +254,17 @@
 | 携带 `metadata` 调用 `turn.run`，并调用 `session.append_notice` 追加合成上下文，再使用 `beforeSeq` / `limit` / `ifVersion` 查询 `session.history`。 | `User.metadata` 落盘并在 `session.history` 原样返回但不发给 LLM；`ContextNotice` 携带 `seq` 与 `source`；分页正确返回 `oldestSeq` 与 `hasMore`，未变更时 `ifVersion` 返回 `{ unchanged: true }`。 |
 | 在会话空闲与活跃两种状态下分别调用 `turn.steer`，并在动态工具的 `tool.invoke` 响应中返回 `yieldTurn: true`。 | 空闲时 `turn.steer` 返回 `{ accepted: false, reason: "idle" }`；活跃时返回 `{ accepted: true }` 且在步边界（含纯文本末步收尾前）原子消费绝不丢失；工具返回 `yieldTurn: true` 后写完本步工具结果即以 `reason: "yielded"` 结束回合，不再发送额外模型请求。 |
 | 调用无会话 `llm.complete`、以及 `session.context_pressure` 与 `compaction.set_config`。 | `llm.complete` 返回 `{ text, usage, provider, model }` 且不创建任何会话；`session.context_pressure` 返回准确 token 估算与窗口指标；`compaction.set_config` 热更新全局阈值并立即反映在后续 `session.context_pressure` 中。 |
+
+## S21. TUI 图片粘贴与输入区内联缩略图预览（Agent + Computer Use）
+
+- **前置条件**：在支持 Kitty / iTerm2 / Sixel 图形协议的真实终端（如 Ghostty、Kitty、iTerm2、WezTerm）与仅支持真彩字符的普通终端中分别启动本地构建的 `mizar`，准备多张本地图片（含透明 PNG、空格文件名路径与剪贴板截图）。
+- **操作步骤**：
+  1. 在普通提示词后通过 `Ctrl+V` 粘贴剪贴板图片，再拖放或通过终端粘贴本地图片路径（单个含未转义空格的绝对路径、带引号的多路径、反斜杠转义、`file://` URI 各试一次）。
+  2. 在多行输入框拖选文本后插入三张大图，缩略图生成期间继续打字、用 `Backspace` 删除最后一张并用 `Ctrl+Z` 撤销，改变窗口大小、切换主题、打开再关闭弹窗，来回切换 F3。重新选择文本并复制到纯文本编辑器检查。
+  3. 按 `Ctrl+G` 打开外部编辑器，保留一个图片令牌、删除另一个并保存。回到 TUI 后撤销。使用支持图片的本地模型提交，检查附件顺序和发送后的清理。
+  4. 分别在 `! open `、`!! open `、`/export `、`@` 后粘贴同一个图片路径，只观察草稿，不执行。另在普通提示词中一次粘贴混合图片路径和非图片路径的文本。禁用 `tui-clipboard` 后再粘贴图片路径。
+- **可观测结果**：
+  - 剪贴板图片与拖拽/粘贴的本地图片路径均自动转为 `[Image #N]` 原子蓝色令牌（普通文本粘贴不被误拦截），输入框文本下方同步展开带细边框的横向正方形缩略图预览条，图形协议终端以像素级图片呈现，不支持图形协议的终端自动回退为 Halfblocks 彩色缩略图。
+  - 缩略图异步出现，不覆盖弹窗，编辑顺序正确。删除、撤销、调整布局、切换主题或 F3 后没有过期图片回填；旧选区失效，新复制的文字不含 ESC 序列、图片数据或 Kitty 占位符。
+  - 外部编辑器保留的图片令牌仍关联原始附件，移除的令牌不再显示缩略图，撤销后恢复。提交的附件按正文顺序排列，发送后预览条清空。
+  - 命令参数、文件引用、混合路径和禁用剪贴板扩展后的终端文本粘贴均保留原文，不转成图片或额外的 @ 引用。

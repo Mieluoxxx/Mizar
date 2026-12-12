@@ -3,10 +3,12 @@
 //! 本 crate 不依赖 `tokio`、`cordis`、`mizar-session`、`mizar-agent-loop` 或任何模型/工具运行时。
 
 pub mod app;
+pub mod diff_view;
 pub mod editor;
 pub mod emphasis;
 pub mod features;
 pub mod hyperlink;
+pub mod image_preview;
 pub mod markdown;
 pub mod overlay;
 pub mod selection;
@@ -29,6 +31,7 @@ pub use app::{
 };
 pub use emphasis::EmphasisConfig;
 pub use features::TuiFeatures;
+pub use image_preview::ImagePreviewStore;
 pub use overlay::SessionPickerItem;
 pub use terminal::ScreenMode;
 pub use theme::{TerminalColors, Theme, ThemePreset};

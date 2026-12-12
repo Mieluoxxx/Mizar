@@ -7,11 +7,9 @@ use std::time::Duration;
 use cordis::{
     BoxError, BoxFuture, Cleanup, Context, CordisError, Inject, LogLevel, LogSink, Plugin,
 };
-use crossterm::event::EventStream;
 use mizar_agent_spine::{CompactionContextExt, SpinePluginsContextExt};
 use mizar_client::approval::{ApprovalSnapshot, register_approval_hook_with};
 use mizar_client::mentions::{FileMentionsConfig, FileMentionsPlugin};
-use mizar_client::workspace::collect_user_skill_names;
 use mizar_client_core::{HostExtensionFlags, PLUGIN_TUI_EMPHASIS};
 use mizar_llm::{LlmContextExt, ReasoningEffort};
 use mizar_session::{
@@ -27,12 +25,12 @@ use mizar_tui_ui::app::{
 };
 use mizar_tui_ui::emphasis::{EmphasisConfig, reply_guidance_prompt};
 use mizar_tui_ui::overlay::{ApprovalDecision, SessionPickerItem, SettingEntry};
-use mizar_tui_ui::terminal::{ProgramStatusState, ScreenMode, TerminalGuard, emit_program_status};
+use mizar_tui_ui::terminal::{ProgramStatusState, ScreenMode, emit_program_status};
 use mizar_tui_ui::theme::ThemePreset;
-use tokio::sync::mpsc;
-use tokio::time::MissedTickBehavior;
+use tokio::sync::{mpsc, watch};
 
 mod actions;
+mod event_loop;
 mod hyperlink_backend;
 mod terminal_io;
 
@@ -52,11 +50,8 @@ pub use mizar_client::settings::{
     persist_setting_change, persist_setting_change_to, toggle_spine_module,
 };
 
-use actions::{ActionCtx, WorkspaceUpdate};
-use terminal_io::{
-    create_terminal, flush_inline_scrollback, handle_term_event_dirty, poll_term_event,
-    process_loop_ui_msg_dirty,
-};
+use event_loop::{EventLoopArgs, run_event_loop};
+use terminal_io::{handle_term_event_dirty, process_loop_ui_msg_dirty};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResumeTarget {
@@ -274,7 +269,7 @@ pub fn build_session_info_report(
         session,
         config.sessions_dir.as_deref(),
         app.active_context_window(),
-        app.last_prompt_tokens,
+        app.metrics.last_prompt_tokens,
         &app.side_panel_data.context,
     )
 }
@@ -292,7 +287,7 @@ pub fn build_session_info_report_at(
         persisted,
         sessions_dir,
         app.active_context_window(),
-        app.last_prompt_tokens,
+        app.metrics.last_prompt_tokens,
         &app.side_panel_data.context,
         now_ms,
     )
@@ -303,11 +298,11 @@ fn settings_snapshot_from_app(app: &AppState) -> SettingsViewSnapshot {
         show_thinking: app.show_thinking,
         verbose_expanded: app.verbose_expanded,
         side_panel_open: app.side_panel.open,
-        mouse_capture_enabled: app.mouse_capture_enabled,
+        mouse_capture_enabled: app.viewport.mouse_capture_enabled,
         approval_mode: app.approval_mode,
         reasoning_effort: app.reasoning_effort,
         theme_preset_id: app.theme_preset.name().to_string(),
-        screen_mode_id: app.screen_mode.as_str().to_string(),
+        screen_mode_id: app.viewport.screen_mode.as_str().to_string(),
     }
 }
 
@@ -521,17 +516,27 @@ fn drain_ui_channel<T>(
     (next_action, dirty)
 }
 
-/// 在已装配 `AgentSpinePlugin` 与模型适配器的 `Context` 上启动 TUI，并在恢复终端后返回当前会话摘要。
-pub async fn run_tui_with_summary(
-    ctx: Context,
-    config: TuiConfig,
-) -> Result<TuiExitSummary, Box<dyn std::error::Error>> {
-    let ext_flags = HostExtensionFlags::from_disabled_plugins(&config.disabled_plugins);
-    if !ext_flags.tui {
-        return Err("TUI 已被配置 disabledPlugins 中的 \"tui\" 禁用".into());
-    }
+struct BootstrappedTui {
+    app: AppState,
+    active_session: Arc<Session>,
+    active_sid: Arc<RwLock<String>>,
+    loop_tx: mpsc::UnboundedSender<LoopClientMsg>,
+    loop_rx: mpsc::UnboundedReceiver<LoopClientMsg>,
+    ui_tx: mpsc::UnboundedSender<UiEvent>,
+    ui_rx: mpsc::UnboundedReceiver<UiEvent>,
+    skill_changes: watch::Receiver<u64>,
+    approval_snap: Arc<RwLock<ApprovalSnapshot>>,
+    _logger_restore: LoggerRestoreGuard,
+}
 
-    wait_for_services(&ctx).await?;
+/// 在子 Fiber 作用域 `scope_ctx` 上初始化会话、装配 `AppState` 并挂载全部短寿命订阅与 TUI 扩展插件。
+async fn bootstrap_tui_session(
+    ctx: &Context,
+    scope_ctx: &Context,
+    config: &TuiConfig,
+    ext_flags: &HostExtensionFlags,
+) -> Result<BootstrappedTui, Box<dyn std::error::Error>> {
+    wait_for_services(ctx).await?;
     let sessions = ctx.sessions()?;
     let mut resume_notice: Option<(NoticeLevel, String)> = None;
     let mut startup_picker_items: Option<Vec<SessionPickerItem>> = None;
@@ -566,8 +571,8 @@ pub async fn run_tui_with_summary(
     };
     let providers = ctx.llm().map(|l| l.provider_infos()).unwrap_or_default();
 
-    let (loop_tx, mut loop_rx) = mpsc::unbounded_channel::<LoopClientMsg>();
-    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiEvent>();
+    let (loop_tx, loop_rx) = mpsc::unbounded_channel::<LoopClientMsg>();
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel::<UiEvent>();
 
     // 重定向 Cordis 日志，确保任何插件输出都不会污染终端 stdout
     let log_tx = ui_tx.clone();
@@ -576,16 +581,16 @@ pub async fn run_tui_with_summary(
             let _ = log_tx.send(UiEvent::Log(to_ui_log_record(record)));
         }
     });
-    let _logger_restore = LoggerRestoreGuard { ctx: ctx.clone() };
+    let logger_restore = LoggerRestoreGuard { ctx: ctx.clone() };
 
-    let mut active_session = Arc::clone(&initial_session);
+    let active_session = Arc::clone(&initial_session);
     let active_sid = Arc::new(RwLock::new(active_session.id.clone()));
-    let mut handles = {
+    {
         let bus_tx = loop_tx.clone();
-        subscribe_session_events_into(&ctx, Arc::clone(&active_sid), move |ev| {
+        let _ = subscribe_session_events_into(scope_ctx, Arc::clone(&active_sid), move |ev| {
             let _ = bus_tx.send(LoopClientMsg::Bus(ev));
-        })?
-    };
+        })?;
+    }
 
     let mut app = AppState::new(
         config.workspace.clone(),
@@ -601,7 +606,7 @@ pub async fn run_tui_with_summary(
         app.default_context_window = cfg.default_context_window;
     }
     app.session_title = active_session.header().title;
-    app.set_features(TuiFeatures::from(&ext_flags));
+    app.set_features(TuiFeatures::from(ext_flags));
 
     let sources = SelectionSources {
         model_from_env: config.model_from_env,
@@ -653,15 +658,16 @@ pub async fn run_tui_with_summary(
             app.overlay.open_session_picker(items);
         }
     }
-    let (skills_changed, mut skill_changes) = tokio::sync::watch::channel(0_u64);
-    handles.push(ctx.on_signal(EVENT_SKILLS_CHANGE, move || {
+
+    let (skills_changed, skill_changes) = watch::channel(0_u64);
+    let _ = scope_ctx.on_signal(EVENT_SKILLS_CHANGE, move || {
         skills_changed.send_modify(|rev| *rev = rev.wrapping_add(1));
-    })?);
+    })?;
     {
         let tx_tools = ui_tx.clone();
-        handles.push(ctx.on_signal(EVENT_TOOLS_CHANGE, move || {
+        let _ = scope_ctx.on_signal(EVENT_TOOLS_CHANGE, move || {
             let _ = tx_tools.send(UiEvent::ToolsUpdated);
-        })?);
+        })?;
     }
     if let Ok(plugins) = ctx.spine_plugins() {
         for err_msg in plugins.startup_errors() {
@@ -676,7 +682,7 @@ pub async fn run_tui_with_summary(
     }
 
     app.approval_mode = config.approval_mode;
-    app.screen_mode = config.screen_mode;
+    app.viewport.screen_mode = config.screen_mode;
     if let Some(v) = config.show_thinking {
         app.show_thinking = v;
     }
@@ -689,16 +695,15 @@ pub async fn run_tui_with_summary(
     if !app.features.side_panel {
         app.side_panel.open = false;
     }
-    app.mouse_capture_enabled = config
+    app.viewport.mouse_capture_enabled = config
         .mouse_capture
         .unwrap_or(config.screen_mode == ScreenMode::Fullscreen);
     if let Some(preset) = config.theme_preset {
         app.set_theme_preset(preset);
     }
 
-    let mut plugin_fibers = Vec::new();
     if ext_flags.tui_emphasis && ctx.system_prompt().is_ok() {
-        plugin_fibers.push(ctx.plugin(TuiEmphasisPlugin, app.emphasis).await?);
+        let _ = scope_ctx.plugin(TuiEmphasisPlugin, app.emphasis).await?;
     }
 
     // 共享审批快照（供 tools/pre-execute 异步瀑布流无锁读取当前审批策略）
@@ -708,19 +713,19 @@ pub async fn run_tui_with_summary(
     }));
     if ext_flags.approval_gate {
         let approval_tx = loop_tx.clone();
-        handles.push(register_approval_hook_with(
-            &ctx,
+        let _ = register_approval_hook_with(
+            scope_ctx,
             Arc::clone(&active_sid),
             Arc::clone(&approval_snap),
             move |ev| {
                 let _ = approval_tx.send(LoopClientMsg::Bus(ev));
             },
-        )?);
+        )?;
     }
     if ext_flags.file_mentions {
         let mention_tx = loop_tx.clone();
-        plugin_fibers.push(
-            ctx.plugin(
+        let _ = scope_ctx
+            .plugin(
                 FileMentionsPlugin,
                 FileMentionsConfig::with_callback(
                     config.workspace.clone(),
@@ -730,205 +735,29 @@ pub async fn run_tui_with_summary(
                     },
                 ),
             )
-            .await?,
-        );
+            .await?;
     }
 
-    let mut task_state = RunController::default();
-    let loop_res: Result<(), Box<dyn std::error::Error>> = async {
-        // 进入终端 raw mode（Fullscreen / Inline 双模支持），并注入 OSC 10/11/4 + DA1 探测到的终端自适应色板
-        let _terminal_guard =
-            TerminalGuard::enter_with_mode(app.screen_mode, app.mouse_capture_enabled)?;
-        app.apply_terminal_colors(_terminal_guard.probed_colors.clone());
+    Ok(BootstrappedTui {
+        app,
+        active_session,
+        active_sid,
+        loop_tx,
+        loop_rx,
+        ui_tx,
+        ui_rx,
+        skill_changes,
+        approval_snap,
+        _logger_restore: logger_restore,
+    })
+}
 
-        let mut terminal = create_terminal(app.screen_mode)?;
-
-        let mut term_stream = Some(EventStream::new());
-        let mut panel_jobs = tokio::task::JoinSet::new();
-        let mut paste_jobs = actions::PasteJobs::new();
-        let mut skill_jobs = tokio::task::JoinSet::new();
-        let mut last_skills = None;
-        {
-            let (workspace, session) = (app.workspace.clone(), app.session_id.clone());
-            let rev = app.workspace_revision;
-            let open = app.features.side_panel && app.side_panel.open;
-            let ctx = ctx.clone();
-            panel_jobs.spawn(async move {
-                let data = WorkspaceUpdate::collect(&ctx, &workspace, &session, open).await;
-                (rev, workspace, session, data)
-            });
-        }
-        let mut spinner_tick = tokio::time::interval(Duration::from_millis(90));
-        spinner_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut reveal_tick = tokio::time::interval(Duration::from_millis(33));
-        reveal_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
-        let mut needs_redraw = true;
-        let mut last_reported_persistence_error: Option<String> = None;
-
-        let ensure_bin = interactive_bin_resolver(&ctx);
-        let mut bin_tasks = tokio::task::JoinSet::new();
-        for tool in ["fd", "rg"] {
-            bin_tasks.spawn(ensure_bin(tool));
-        }
-
-        let update_check_task = if config.check_for_updates {
-            let tx_update = ui_tx.clone();
-            Some(tokio::spawn(async move {
-                if let Some(latest_tag) = crate::update::check_for_new_version().await {
-                    let _ = tx_update.send(UiEvent::Notice {
-                        level: NoticeLevel::Info,
-                        text: crate::update::format_update_notice(&latest_tag),
-                    });
-                }
-            }))
-        } else {
-            None
-        };
-
-        let run_loop_res: Result<(), Box<dyn std::error::Error>> = async {
-            let mut approval_version = (app.approval_mode, app.approval_revision);
-            while !app.should_quit {
-                needs_redraw |= app.advance_animations(std::time::Instant::now());
-                let more_scrollback = if app.screen_mode == ScreenMode::Inline
-                    && !app.is_running_activity()
-                    && app.inline_committed_items < app.items().len()
-                {
-                    // `insert_before` 会经由 `crossterm::cursor::position()` 读取 DSR/CPR；
-                    // 先释放 `EventStream` 避免其后台线程占住 `INTERNAL_EVENT_READER` 导致超时崩溃。
-                    let had_stream = term_stream.take().is_some();
-                    let flush_res = flush_inline_scrollback(&mut terminal, &mut app);
-                    if had_stream {
-                        term_stream = Some(EventStream::new());
-                    }
-                    flush_res?
-                } else {
-                    false
-                };
-                if needs_redraw && !more_scrollback {
-                    terminal.draw_synced(&mut app)?;
-                    needs_redraw = false;
-                }
-
-                let skills_key = (app.skills_revision, *skill_changes.borrow_and_update());
-                if last_skills != Some(skills_key) {
-                    last_skills = Some(skills_key);
-                    skill_jobs.abort_all();
-                    let ctx = ctx.clone();
-                    let workspace = app.workspace.clone();
-                    let session = app.session_id.clone();
-                    skill_jobs.spawn(async move {
-                        let skills = collect_user_skill_names(&ctx, &workspace).await;
-                        (skills_key, workspace, session, skills)
-                    });
-                }
-                let (action, step_dirty) = tokio::select! {
-                    () = tokio::task::yield_now(), if more_scrollback => (AppAction::None, true),
-                    Some(Ok((rev, ws, sid, data))) = panel_jobs.join_next(), if !panel_jobs.is_empty() => {
-                        let current = rev == app.workspace_revision && ws == app.workspace && sid == app.session_id;
-                        if current { data.apply(&mut app); }
-                        (AppAction::None, current)
-                    }
-                    _ = skill_changes.changed() => (AppAction::None, false),
-                    Some(Ok((key, ws, sid, skills))) = skill_jobs.join_next(), if !skill_jobs.is_empty() => {
-                        let current = key == (app.skills_revision, *skill_changes.borrow()) && ws == app.workspace && sid == app.session_id;
-                        if current { app.user_skill_names = skills; }
-                        (AppAction::None, current)
-                    }
-                    Some(result) = paste_jobs.join_next(), if !paste_jobs.is_empty() => {
-                        if term_stream.is_none() { term_stream = Some(EventStream::new()); }
-                        match result {
-                            Ok((session, paste)) if session == app.session_generation => actions::apply_prepared_paste(&mut app, paste),
-                            Err(err) => actions::apply_prepared_paste(&mut app, Err(crate::clipboard::ClipboardError::CommandFailed(err.to_string()))),
-                            _ => {}
-                        }
-                        (AppAction::None, true)
-                    }
-                    // Queue subsequent keystrokes behind the paste to preserve its insertion point.
-                    maybe_term = poll_term_event(term_stream.as_mut()), if paste_jobs.is_empty() => {
-                        drain_term_events(&mut app, maybe_term, term_stream.is_some())
-                    }
-                    maybe_loop = loop_rx.recv() => {
-                        drain_ui_channel(&mut app, &mut task_state, maybe_loop, &mut loop_rx, |m| m)
-                    }
-                    maybe_ui = ui_rx.recv() => {
-                        drain_ui_channel(&mut app, &mut task_state, maybe_ui, &mut ui_rx, LoopClientMsg::Bus)
-                    }
-                    _ = reveal_tick.tick(), if app.terminal_focused && (app.reveal.has_pending() || app.effort_ignition_at.is_some()) => {
-                        let ticked = app.reveal.tick();
-                        (AppAction::None, ticked || app.effort_ignition_at.is_some())
-                    }
-                    _ = spinner_tick.tick(), if app.is_running_activity() || (!app.terminal_focused && (app.reveal.has_pending() || app.effort_ignition_at.is_some())) => {
-                        let mut dirty = false;
-                        if app.is_running_activity() {
-                            app.spinner_tick = app.spinner_tick.wrapping_add(1);
-                            dirty = true;
-                        }
-                        if !app.terminal_focused {
-                            dirty |= app.reveal.tick() || app.effort_ignition_at.is_some();
-                        }
-                        (AppAction::None, dirty)
-                    }
-                };
-
-                needs_redraw |= step_dirty || action != AppAction::None;
-
-                ActionCtx {
-                    ctx: &ctx,
-                    config: &config,
-                    app: &mut app,
-                    active_session: &mut active_session,
-                    terminal: &mut terminal,
-                    term_stream: &mut term_stream,
-                    paste_jobs: &mut paste_jobs,
-                    active_sid: &active_sid,
-                    loop_tx: &loop_tx,
-                    task_state: &mut task_state,
-                }
-                .handle(action)
-                .await;
-
-                if let Some(backend) = ctx.session_persistence()
-                    && let Some(err) = backend.last_error()
-                    && last_reported_persistence_error.as_deref() != Some(err.as_str())
-                {
-                    app.push_notice(NoticeLevel::Error, format!("会话持久化写入失败：{err}"));
-                    app.set_flash(format!("会话持久化写入失败：{err}"));
-                    last_reported_persistence_error = Some(err);
-                    needs_redraw = true;
-                }
-
-                let version = (app.approval_mode, app.approval_revision);
-                if version != approval_version && let Ok(mut guard) = approval_snap.write() {
-                    guard.mode = app.approval_mode;
-                    if version.1 != approval_version.1 { guard.always_allowed.clone_from(&app.always_allowed_tools); }
-                    approval_version = version;
-                }
-            }
-            Ok(())
-        }
-        .await;
-
-        if let Some(task) = update_check_task {
-            task.abort();
-        }
-        bin_tasks.shutdown().await;
-        run_loop_res
-    }
-    .await;
-
-    app.overlay.resolve_all_approvals(ApprovalDecision::Deny);
-    emit_program_status(ProgramStatusState::Idle, None, None);
-    task_state.abort_for_session_switch();
-    for fiber in plugin_fibers.into_iter().rev() {
-        fiber.dispose().await;
-    }
-    for handle in handles.into_iter().rev() {
-        handle.dispose().await;
-    }
-    loop_res?;
-
-    let persisted = if let Some(backend) = ctx.session_persistence() {
+async fn flush_session_on_exit(
+    ctx: &Context,
+    config: &TuiConfig,
+    active_session: &Session,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    if let Some(backend) = ctx.session_persistence() {
         let flush_res = backend.flush_async(None).await;
         let err_msg = flush_res
             .err()
@@ -938,16 +767,64 @@ pub async fn run_tui_with_summary(
             return Err(format!("会话持久化落盘失败：{err}").into());
         }
         let header = active_session.header();
-        header.event_count > 0 || header.parent_id.is_some()
+        Ok(header.event_count > 0 || header.parent_id.is_some())
     } else {
         if config.sessions_dir.is_some() {
             eprintln!("error: 会话持久化初始化失败，当前会话未落盘");
         }
-        false
+        Ok(false)
+    }
+}
+
+/// 在已装配 `AgentSpinePlugin` 与模型适配器的 `Context` 上启动 TUI，并在恢复终端后返回当前会话摘要。
+pub async fn run_tui_with_summary(
+    ctx: Context,
+    config: TuiConfig,
+) -> Result<TuiExitSummary, Box<dyn std::error::Error>> {
+    let ext_flags = HostExtensionFlags::from_disabled_plugins(&config.disabled_plugins);
+    if !ext_flags.tui {
+        return Err("TUI 已被配置 disabledPlugins 中的 \"tui\" 禁用".into());
+    }
+
+    let tui_scope = ctx.try_scope("tui-session")?;
+    let scope_ctx = tui_scope.ctx();
+
+    let mut boot = match bootstrap_tui_session(&ctx, &scope_ctx, &config, &ext_flags).await {
+        Ok(boot) => boot,
+        Err(err) => {
+            tui_scope.dispose().await;
+            return Err(err);
+        }
     };
 
+    let mut task_state = RunController::default();
+    let loop_res = run_event_loop(EventLoopArgs {
+        ctx: &ctx,
+        config: &config,
+        app: &mut boot.app,
+        active_session: &mut boot.active_session,
+        active_sid: &boot.active_sid,
+        loop_tx: &boot.loop_tx,
+        loop_rx: &mut boot.loop_rx,
+        ui_tx: &boot.ui_tx,
+        ui_rx: &mut boot.ui_rx,
+        skill_changes: &mut boot.skill_changes,
+        approval_snap: &boot.approval_snap,
+        task_state: &mut task_state,
+    })
+    .await;
+
+    boot.app
+        .overlay
+        .resolve_all_approvals(ApprovalDecision::Deny);
+    emit_program_status(ProgramStatusState::Idle, None, None);
+    task_state.abort_for_session_switch();
+    tui_scope.dispose().await;
+    loop_res?;
+
+    let persisted = flush_session_on_exit(&ctx, &config, &boot.active_session).await?;
     Ok(TuiExitSummary {
-        session_id: app.session_id.clone(),
+        session_id: boot.app.session_id.clone(),
         persisted,
     })
 }

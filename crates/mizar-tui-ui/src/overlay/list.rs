@@ -1,0 +1,270 @@
+//! 浮层共享列表导航、模糊过滤与斜杠命令索引。
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use mizar_client_core::{ModelPickerItem, SessionPickerItem, SettingEntry, SkillPickerItem};
+use mizar_llm_types::ReasoningEffort;
+
+#[derive(Debug, Clone)]
+pub struct SlashEntry {
+    pub command: String,
+    pub description: String,
+    pub takes_arg: bool,
+}
+
+const BUILTIN_SLASH_COMMANDS: &[(&str, &str, bool)] = &[
+    ("help", "打开快捷键与命令帮助面板", false),
+    ("resume", "恢复历史会话（打开会话选择器或指定 ID）", true),
+    ("rename", "重命名当前会话标题（留空由模型重新生成）", true),
+    (
+        "settings",
+        "打开交互式配置面板（实时生效并自动保存）",
+        false,
+    ),
+    ("model", "交互切换模型 / Provider (Ctrl+L)", true),
+    ("effort", "调整思考强度 (Tab 切换 / off..max)", true),
+    ("compact", "手动压缩当前会话上下文（可附聚焦说明）", true),
+    (
+        "session",
+        "查看当前会话 ID、存储、事件构成与压缩边界",
+        false,
+    ),
+    ("theme", "切换 Oklab / 自适应主题", true),
+    ("trace", "打开全屏三泳道轨迹分析 (Ctrl+T)", false),
+    ("panel", "展开/折叠右侧分栏面板 (Ctrl+B)", false),
+    ("approval", "切换危险工具交互审批模式 (auto / ask)", true),
+    ("thinking", "显示/隐藏推理过程 (Ctrl+O)", false),
+    ("tools", "查看已声明工具", false),
+    ("mcp", "查看 MCP 服务连接状态", false),
+    ("skills", "打开交互式技能选择器 / 列表", false),
+    (
+        "instructions",
+        "查看已加载的 AGENTS.md / CLAUDE.md 指令",
+        false,
+    ),
+    ("tree", "查看会话时间线与分叉回溯树", false),
+    ("view", "切换双模视图 (fullscreen / inline)", true),
+    ("mouse", "切换鼠标追踪 / 放行原生划词 (F2)", false),
+    ("stats", "查看会话统计摘要", false),
+    ("export", "导出会话轨迹 JSONL", true),
+    ("clear", "开启全新会话 (/new)", false),
+    ("exit", "退出终端界面", false),
+];
+
+pub fn builtin_slash_entries(skill_names: &[String]) -> Vec<SlashEntry> {
+    BUILTIN_SLASH_COMMANDS
+        .iter()
+        .map(|&(cmd, desc, takes_arg)| SlashEntry {
+            command: cmd.into(),
+            description: desc.into(),
+            takes_arg,
+        })
+        .chain(skill_names.iter().map(|sk| SlashEntry {
+            command: sk.clone(),
+            description: "用户技能".into(),
+            takes_arg: true,
+        }))
+        .collect()
+}
+
+pub struct SessionMatches {
+    pub(super) indices: Vec<usize>,
+    pub(super) cwd_width: usize,
+}
+
+impl SessionMatches {
+    pub(super) fn new(items: &[SessionPickerItem], query: &str) -> Self {
+        let indices = filter_session_picker_indices(items, query);
+        let cwd_width = indices
+            .iter()
+            .map(|&i| crate::editor::display_width(&items[i].cwd_tail))
+            .max()
+            .unwrap_or(6)
+            .clamp(6, 20);
+        Self { indices, cwd_width }
+    }
+}
+
+pub struct HistoryMatches {
+    history: std::sync::Arc<Vec<String>>,
+    filtered: Option<Vec<usize>>,
+}
+impl HistoryMatches {
+    pub(super) fn new(history: std::sync::Arc<Vec<String>>) -> Self {
+        Self {
+            history,
+            filtered: None,
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.filtered.as_ref().map_or(self.history.len(), Vec::len)
+    }
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub(super) fn get(&self, row: usize) -> Option<&String> {
+        let i = match &self.filtered {
+            Some(hits) => *hits.get(row)?,
+            None => self.history.len().checked_sub(row + 1)?,
+        };
+        self.history.get(i)
+    }
+    pub(super) fn filter(&mut self, query: &str) {
+        let q = query.trim().to_ascii_lowercase();
+        self.filtered = Some(
+            self.history
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, h)| q.is_empty() || h.to_ascii_lowercase().contains(&q))
+                .take(10)
+                .map(|(i, _)| i)
+                .collect(),
+        );
+    }
+}
+
+/// 可搜索列表选择器的共享按键归约结果。
+pub(super) enum ListNavOutcome {
+    Close,
+    Moved,
+    Submit,
+    QueryChanged,
+    ClearedQuery,
+    Unhandled,
+}
+
+/// 统一处理可搜索列表选择器的 `Esc / ↑ / ↓ / Enter / 查询编辑` 导航，消除各选择器重复按键分支。
+pub(super) fn handle_searchable_list_key(
+    key: KeyEvent,
+    query: &mut String,
+    selected: &mut usize,
+    item_count: usize,
+    esc_clears_query: bool,
+) -> ListNavOutcome {
+    match key.code {
+        KeyCode::Esc if esc_clears_query && !query.is_empty() => {
+            query.clear();
+            *selected = 0;
+            ListNavOutcome::ClearedQuery
+        }
+        KeyCode::Esc => ListNavOutcome::Close,
+        KeyCode::Up => {
+            *selected = selected.saturating_sub(1);
+            ListNavOutcome::Moved
+        }
+        KeyCode::Down => {
+            move_sel_down(selected, item_count);
+            ListNavOutcome::Moved
+        }
+        KeyCode::Enter => ListNavOutcome::Submit,
+        _ => {
+            if edit_query_key(key, query, selected) {
+                ListNavOutcome::QueryChanged
+            } else {
+                ListNavOutcome::Unhandled
+            }
+        }
+    }
+}
+
+pub(super) fn move_sel_down(selected: &mut usize, len: usize) {
+    if len > 0 {
+        *selected = (*selected + 1).min(len - 1);
+    }
+}
+
+pub(super) fn edit_query_key(key: KeyEvent, query: &mut String, selected: &mut usize) -> bool {
+    match key.code {
+        KeyCode::Backspace => {
+            query.pop();
+            *selected = 0;
+            true
+        }
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            query.push(c);
+            *selected = 0;
+            true
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn filter_models<'a>(
+    items: &'a [ModelPickerItem],
+    query: &str,
+) -> Vec<&'a ModelPickerItem> {
+    let q = query.to_ascii_lowercase();
+    items
+        .iter()
+        .filter(|it| query.is_empty() || it.label.to_ascii_lowercase().contains(&q))
+        .collect()
+}
+
+pub(super) fn filter_skills<'a>(
+    items: &'a [SkillPickerItem],
+    query: &str,
+) -> Vec<&'a SkillPickerItem> {
+    let q = query.to_ascii_lowercase();
+    items
+        .iter()
+        .filter(|s| {
+            query.is_empty()
+                || s.name.to_ascii_lowercase().contains(&q)
+                || s.description.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+pub fn all_efforts() -> [ReasoningEffort; 7] {
+    [
+        ReasoningEffort::Off,
+        ReasoningEffort::Minimal,
+        ReasoningEffort::Low,
+        ReasoningEffort::Medium,
+        ReasoningEffort::High,
+        ReasoningEffort::XHigh,
+        ReasoningEffort::Max,
+    ]
+}
+
+pub(super) fn filter_slash(skill_names: &[String], query: &str) -> Vec<SlashEntry> {
+    let q = query.trim().to_ascii_lowercase();
+    builtin_slash_entries(skill_names)
+        .into_iter()
+        .filter(|e| q.is_empty() || e.command.to_ascii_lowercase().contains(&q))
+        .take(10)
+        .collect()
+}
+
+pub(super) fn filter_setting_indices(items: &[SettingEntry], query: &str) -> Vec<usize> {
+    let q = query.trim().to_ascii_lowercase();
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            q.is_empty()
+                || item.key.to_ascii_lowercase().contains(&q)
+                || item.category.to_ascii_lowercase().contains(&q)
+                || item.label.to_ascii_lowercase().contains(&q)
+                || item.description.to_ascii_lowercase().contains(&q)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+pub fn filter_session_picker_indices(items: &[SessionPickerItem], query: &str) -> Vec<usize> {
+    let q = query.trim().to_ascii_lowercase();
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            q.is_empty()
+                || item.title.to_ascii_lowercase().contains(&q)
+                || item.cwd_tail.to_ascii_lowercase().contains(&q)
+                || item.session_id.to_ascii_lowercase().contains(&q)
+                || item.updated_at.to_ascii_lowercase().contains(&q)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}

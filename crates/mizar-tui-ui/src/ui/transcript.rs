@@ -156,12 +156,14 @@ fn prepare_item(
                     .as_ref()
                     .is_some_and(|s| s.generation == meta.generation);
             let vis_reason = if app.show_thinking {
-                app.reveal
+                app.metrics
+                    .reveal
                     .visible_slice(RevealSlot::AssistantReasoning(idx), reasoning)
             } else {
                 ""
             };
             let vis_text = app
+                .metrics
                 .reveal
                 .visible_slice(RevealSlot::AssistantText(idx), text);
             let folded = if !app.show_thinking && !reasoning.is_empty() {
@@ -262,7 +264,7 @@ fn prepare_item(
             }
         }
     };
-    if visible || idx + MAX_CACHED_RENDER_ITEMS >= app.items.len() && app.auto_scroll {
+    if visible || idx + MAX_CACHED_RENDER_ITEMS >= app.items.len() && app.viewport.auto_scroll {
         let rows = Arc::new(lines);
         cache.insert_lines(idx, key, Arc::clone(&rows));
         Some(rows)
@@ -274,15 +276,15 @@ fn prepare_item(
 
 pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut AppState) {
     let total_items = app.items.len();
-    let start_item = if app.screen_mode == ScreenMode::Inline {
-        app.inline_committed_items.min(total_items)
+    let start_item = if app.viewport.screen_mode == ScreenMode::Inline {
+        app.viewport.inline_committed_items.min(total_items)
     } else {
         0
     };
     let first_turn = app.user_items.partition_point(|&idx| idx < start_item);
     let user_turn_count = app.user_items.len() - first_turn;
     let reserve_rail = app.features.timeline_rail
-        && app.screen_mode == ScreenMode::Fullscreen
+        && app.viewport.screen_mode == ScreenMode::Fullscreen
         && area.width >= RAIL_MIN_TERMINAL_WIDTH
         && area.height >= 3
         && user_turn_count >= RAIL_MIN_TURNS;
@@ -293,11 +295,14 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
         area.width
     };
     let content_area = Rect::new(area.x, area.y, content_w, area.height);
-    app.selection_geom.chat_rect = Some(content_area);
+    app.frame.selection_geom.chat_rect = Some(content_area);
 
     let width_usize = content_area.width.max(1) as usize;
 
-    if app.screen_mode == ScreenMode::Inline && !app.items.is_empty() && start_item >= total_items {
+    if app.viewport.screen_mode == ScreenMode::Inline
+        && !app.items.is_empty()
+        && start_item >= total_items
+    {
         let hint = Line::from(vec![
             Span::styled(
                 " ↑ 历史回复已归档至终端原生滚动区 ",
@@ -315,7 +320,7 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
     }
 
     // 全屏模式始终在顶部保留欢迎页序言；Inline 模式仅在空会话时于视口内渲染欢迎页
-    let welcome = (app.screen_mode == ScreenMode::Fullscreen || app.items.is_empty())
+    let welcome = (app.viewport.screen_mode == ScreenMode::Fullscreen || app.items.is_empty())
         .then(|| cached_welcome_section(app, width_usize, usize::from(content_area.height)));
     let welcome_total_lines = welcome
         .as_ref()
@@ -341,10 +346,10 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
         prepare_item(app, idx, width_usize, false);
     }
     let total_lines = welcome_total_lines + app.item_cache.top(total_items);
-    let scroll_top = if app.items.is_empty() && app.auto_scroll {
-        app.last_viewport_height = content_area.height;
-        app.last_total_lines = total_lines;
-        app.scroll_from_top = 0;
+    let scroll_top = if app.items.is_empty() && app.viewport.auto_scroll {
+        app.viewport.last_viewport_height = content_area.height;
+        app.viewport.last_total_lines = total_lines;
+        app.viewport.scroll_from_top = 0;
         0
     } else {
         app.effective_scroll(content_area.height, total_lines)
@@ -356,7 +361,7 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
         } else {
             app.item_cache.item_at(scroll_top - welcome_total_lines) + 1
         };
-        app.timeline_snap = build_timeline_snapshot(
+        app.frame.timeline_snap = build_timeline_snapshot(
             &app.user_items[first_turn..],
             welcome_total_lines,
             scroll_top,
@@ -368,12 +373,12 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
 
     // 顶部吸顶轮次条（仅当活动 turn 首行已滚出视口上方且视口足够高时显示）
     let show_sticky = content_area.height >= 6
-        && app.timeline_snap.pinned_idx.is_some()
+        && app.frame.timeline_snap.pinned_idx.is_some()
         && total_lines > content_area.height as usize;
 
     let buf = frame.buffer_mut();
     let sticky_rows: usize = if show_sticky {
-        if let Some(pinned_idx) = app.timeline_snap.pinned_idx
+        if let Some(pinned_idx) = app.frame.timeline_snap.pinned_idx
             && let ChatItem::User { text } = &app.items[app.user_items[first_turn + pinned_idx]]
         {
             let sticky_rect = Rect::new(content_area.x, content_area.y, content_area.width, 1);
@@ -425,9 +430,10 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
                 .and_then(|w| w.lines.get(line_idx))
                 .unwrap_or(&empty_rl);
             let (end, _) = buf.set_line(content_area.x, y, &rl.line, content_area.width);
-            app.link_map
+            app.frame
+                .link_map
                 .push_line_links(y, content_area.x, content_area.width, 0, &rl.links);
-            app.selection_geom.push_row(
+            app.frame.selection_geom.push_row(
                 SelectionPane::Chat,
                 y,
                 content_area.x,
@@ -468,14 +474,14 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
             };
             let y = content_area.y + row_off as u16;
             let (end, _) = buf.set_line(content_area.x, y, &rl.line, content_area.width);
-            app.link_map.push_line_links(
+            app.frame.link_map.push_line_links(
                 y,
                 content_area.x,
                 content_area.width,
                 scope_id,
                 &rl.links,
             );
-            app.selection_geom.push_row(
+            app.frame.selection_geom.push_row(
                 SelectionPane::Chat,
                 y,
                 content_area.x,
@@ -494,7 +500,7 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
     {
         let y = content_area.y + (chip_line_idx - scroll_top) as u16;
         for chip in &welcome.chip_spans {
-            app.launchpad_hit_rects.push((
+            app.frame.launchpad_hit_rects.push((
                 chip.action.clone(),
                 Rect::new(content_area.x + chip.x_offset, y, chip.width, 1),
             ));
@@ -509,20 +515,21 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
             RAIL_WIDTH,
             area.height,
         );
-        let at_bottom = app.auto_scroll || scroll_top >= max_scroll;
-        if let Some(geo) = compute_rail_geometry(rail_area, &app.timeline_snap, at_bottom) {
-            app.timeline_snap
+        let at_bottom = app.viewport.auto_scroll || scroll_top >= max_scroll;
+        if let Some(geo) = compute_rail_geometry(rail_area, &app.frame.timeline_snap, at_bottom) {
+            app.frame
+                .timeline_snap
                 .save_targets(geo.window_start..geo.window_end, |turn| {
                     welcome_total_lines + app.item_cache.top(app.user_items[first_turn + turn])
                 });
             render_timeline_rail(
                 frame.buffer_mut(),
                 &geo,
-                &app.timeline_snap,
-                app.hovered_rail_row,
+                &app.frame.timeline_snap,
+                app.frame.hovered_rail_row,
                 &app.theme,
             );
-            app.rail_geo = Some(geo);
+            app.frame.rail_geo = Some(geo);
         }
     }
 }

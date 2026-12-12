@@ -9,12 +9,15 @@ description = "纯终端工作台 UI 层：主题(Oklab)、pi-emphasis 语法、
 workspace = true
 
 [dependencies]
+base64 = { workspace = true }
 crossterm = { workspace = true }
 futures = { workspace = true }
+image = { workspace = true }
 mizar-client-core = { workspace = true }
 mizar-llm-types = { workspace = true }
 mizar-trajectory-core = { workspace = true }
 ratatui = { workspace = true }
+ratatui-image = { workspace = true }
 serde_json = { workspace = true }
 similar = { workspace = true }
 unicode-width = { workspace = true }

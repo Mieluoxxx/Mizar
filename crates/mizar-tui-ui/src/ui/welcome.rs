@@ -42,7 +42,7 @@ pub(super) fn cached_welcome_section(
     let layout = (
         width,
         height,
-        app.welcome_revision,
+        app.revisions.welcome,
         app.reasoning_effort,
         app.approval_mode,
     );

@@ -1,0 +1,385 @@
+//! 输入提交收口、本地 `!`/`!!` Bash 模式与 `/` 斜杠命令分派。
+
+use std::path::PathBuf;
+
+use mizar_llm_types::{ImageAttachment, MAX_IMAGES_PER_MESSAGE, ReasoningEffort};
+
+use crate::app::{ActivityState, AppAction, AppState, ApprovalMode, NoticeLevel};
+use crate::terminal::ScreenMode;
+use crate::theme::ThemePreset;
+
+/// 本地命令和内置斜杠命令消费的是参数文本，不接收模型附件。
+fn builtin_command(text: &str) -> Option<&str> {
+    let cmd = text.trim_start().strip_prefix('/')?.trim_start();
+    let name = cmd.split_whitespace().next()?;
+    is_builtin_slash_cmd(&name.to_ascii_lowercase()).then_some(cmd)
+}
+
+impl AppState {
+    /// 拖放路径和显式粘贴共用相同的输入语义，不能把命令参数或 @ 引用改写成图片令牌。
+    pub fn accepts_image_paste(&self) -> bool {
+        self.bash_mode().is_none()
+            && builtin_command(self.input.text()).is_none()
+            && self.input.active_mention_caret().is_none()
+    }
+
+    pub(super) fn prepare_submit(&mut self, immediate: bool) -> AppAction {
+        let preview = self.input.text().trim();
+        if preview.is_empty() {
+            self.input.take();
+            // 草稿为空时队列才是「主人现在想发的东西」：立即发送插队发队首，
+            // 普通回车在空闲时直接发队首，运行中则保留排队等本轮收尾。
+            if self.queue.selected_id().is_some() {
+                return AppAction::None;
+            }
+            if !self.queue.is_empty() {
+                if immediate {
+                    return self.steer_queue_head();
+                }
+                if !self.is_running_activity() {
+                    return self.submit_queue_head();
+                }
+            }
+            return AppAction::None;
+        }
+
+        let bash = self.bash_mode();
+        if (bash.is_some() || builtin_command(preview).is_some()) && self.input.has_images() {
+            self.set_flash("命令不能携带图片附件，请先移除图片或改为普通消息");
+            return AppAction::None;
+        }
+        if let Some(mode) = bash {
+            let expanded = self.input.expand_text();
+            let cmd = mode.extract_command(&expanded);
+            if cmd.is_empty() {
+                self.set_flash("请输入要在 Bash 中执行的命令（或按 Esc 退出）");
+                return AppAction::None;
+            }
+            if self.is_busy() {
+                self.set_flash("模型正在生成中，请等待回合结束或按 Esc 取消后再运行 Bash 命令");
+                return AppAction::None;
+            }
+            if self.is_bash_running() {
+                self.set_flash("已有 Bash 命令正在运行，请先按 Esc 取消");
+                return AppAction::None;
+            }
+            if self.is_compacting() {
+                self.set_flash("上下文正在压缩中，请等待完成或按 Esc 取消后再运行 Bash 命令");
+                return AppAction::None;
+            }
+
+            let raw = self.input.take();
+            let trimmed = raw.trim();
+            let command = mode.extract_command(trimmed).to_string();
+            self.overlay.active = None;
+            self.dismissed_mention = None;
+            self.input.push_history(trimmed);
+            self.scroll_to_bottom();
+            return AppAction::RunLocalBash {
+                command,
+                exclude_from_context: mode.exclude_from_context(),
+            };
+        }
+
+        if self.is_bash_running() || matches!(self.activity, ActivityState::Compacting { .. }) {
+            let is_safe_slash = preview
+                .strip_prefix('/')
+                .and_then(|s| s.split_whitespace().next())
+                .is_some_and(|c| {
+                    matches!(
+                        c.to_ascii_lowercase().as_str(),
+                        "exit" | "quit" | "q" | "help" | "h" | "view" | "mouse" | "session"
+                    )
+                });
+            if !is_safe_slash {
+                let hint = if self.is_bash_running() {
+                    "Bash 命令正在运行，请等待完成或按 Esc 取消后再发送"
+                } else {
+                    "上下文正在压缩中，请等待完成或按 Esc 取消后再发送"
+                };
+                self.set_flash(hint);
+                return AppAction::None;
+            }
+        }
+
+        let image_count = self.input.image_count();
+        if image_count > 0 {
+            if image_count > MAX_IMAGES_PER_MESSAGE {
+                let msg = format!(
+                    "单条消息最多附加 {MAX_IMAGES_PER_MESSAGE} 张图片，请先删减多余图片后再发送"
+                );
+                self.set_flash(msg.clone());
+                self.push_notice(NoticeLevel::Warn, msg);
+                return AppAction::None;
+            }
+            if !self.active_model_supports_images() {
+                self.reject_unsupported_images_notice();
+                return AppAction::None;
+            }
+        }
+
+        let (raw, images) = self.input.take_with_images();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return AppAction::None;
+        }
+        self.overlay.active = None;
+        self.dismissed_mention = None;
+        self.input.push_history(trimmed);
+        self.scroll_to_bottom();
+
+        // 技能手势、绝对路径与未知 / 前缀仍作为普通消息提交。
+        if let Some(cmd_line) = builtin_command(trimmed) {
+            return self.handle_slash_command(cmd_line);
+        }
+
+        if self.is_busy() && !immediate {
+            self.enqueue_prompt_with_images(trimmed.to_string(), images);
+            return AppAction::None;
+        }
+        let raw_images: Vec<ImageAttachment> = images.into_iter().map(|(_, img)| img).collect();
+        if self.is_busy() {
+            self.set_flash("⚡ 正在中断当前回合并立即发送…");
+            return Self::prompt_action(trimmed.to_string(), raw_images, true);
+        }
+
+        self.push_user_message(trimmed);
+        Self::prompt_action(trimmed.to_string(), raw_images, false)
+    }
+
+    pub(super) fn handle_slash_command(&mut self, cmd_line: &str) -> AppAction {
+        let mut parts = cmd_line.splitn(2, char::is_whitespace);
+        let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
+        let arg = parts.next().map(str::trim).filter(|s| !s.is_empty());
+
+        match cmd.as_str() {
+            "exit" | "quit" | "q" => {
+                self.should_quit = true;
+                AppAction::Quit
+            }
+            "help" | "h" => {
+                self.overlay.open_help();
+                AppAction::None
+            }
+            "settings" | "config" => AppAction::OpenSettings(arg.map(ToString::to_string)),
+            "tools" => AppAction::ShowTools,
+            "mcp" => AppAction::ShowMcp,
+            "skills" => match arg {
+                Some("list") => AppAction::ShowSkills,
+                _ => AppAction::OpenSkillPicker,
+            },
+            "instructions" => AppAction::ShowInstructions,
+            "tree" => AppAction::OpenSessionTree,
+            "view" => {
+                let next = match arg {
+                    Some("inline") => ScreenMode::Inline,
+                    Some("fullscreen" | "full") => ScreenMode::Fullscreen,
+                    None => match self.viewport.screen_mode {
+                        ScreenMode::Fullscreen => ScreenMode::Inline,
+                        ScreenMode::Inline => ScreenMode::Fullscreen,
+                    },
+                    Some(other) => {
+                        self.push_notice(
+                            NoticeLevel::Warn,
+                            format!("未知视图模式 `{other}`，可选：fullscreen / inline"),
+                        );
+                        return AppAction::None;
+                    }
+                };
+                AppAction::SwitchScreenMode(next)
+            }
+            "mouse" => {
+                let next = match arg {
+                    Some("on" | "true") => true,
+                    Some("off" | "false") => false,
+                    _ => !self.viewport.mouse_capture_enabled,
+                };
+                self.viewport.mouse_capture_enabled = next;
+                AppAction::SetMouseCapture(next)
+            }
+            "trace" => {
+                if !self.features.trajectory_view {
+                    return AppAction::None;
+                }
+                AppAction::OpenTrajectoryScene(self.trajectory_scene.mode)
+            }
+            "panel" => self.toggle_side_panel(true),
+            "theme" => match arg {
+                None => {
+                    self.overlay.open_theme_picker(self.theme_preset);
+                    AppAction::None
+                }
+                Some(name) => {
+                    if let Some(preset) = ThemePreset::parse(name) {
+                        self.set_theme_preset(preset);
+                        self.set_flash(format!("✓ 主题已切换为 {}", preset.name()));
+                    } else {
+                        self.push_notice(
+                            NoticeLevel::Warn,
+                            format!(
+                                "未知主题 `{name}`，可选：auto / mist-dark / mist-light / sakura-dark / system / ansi16"
+                            ),
+                        );
+                    }
+                    AppAction::None
+                }
+            },
+            "approval" => match arg {
+                None => {
+                    self.push_notice(
+                        NoticeLevel::Info,
+                        format!(
+                            "当前工具审批模式：{}（可用 `/approval auto` 或 `/approval ask` 切换）",
+                            self.approval_mode.as_str()
+                        ),
+                    );
+                    AppAction::None
+                }
+                Some("auto" | "off") => {
+                    self.approval_mode = ApprovalMode::Auto;
+                    self.push_notice(NoticeLevel::Info, "工具审批模式已设为：auto（自动放行）");
+                    AppAction::None
+                }
+                Some("ask" | "on") => {
+                    self.approval_mode = ApprovalMode::Ask;
+                    self.push_notice(
+                        NoticeLevel::Info,
+                        "工具审批模式已设为：ask（写文件与 Shell 将弹窗确认）",
+                    );
+                    AppAction::None
+                }
+                Some(other) => {
+                    self.push_notice(
+                        NoticeLevel::Warn,
+                        format!("未知审批模式 `{other}`，可选：auto / ask"),
+                    );
+                    AppAction::None
+                }
+            },
+            "clear" | "new" => {
+                if self.is_running_activity() {
+                    self.push_notice(NoticeLevel::Warn, "请先按 Esc 中断当前任务再开启新会话");
+                    AppAction::None
+                } else {
+                    AppAction::NewSession
+                }
+            }
+            "thinking" => {
+                self.show_thinking = !self.show_thinking;
+                self.item_cache.clear();
+                let state = if self.show_thinking {
+                    "开启"
+                } else {
+                    "隐藏"
+                };
+                self.push_notice(NoticeLevel::Info, format!("思考过程显示已{state}"));
+                AppAction::None
+            }
+            "model" => match arg {
+                None => self.open_model_selector(),
+                other => AppAction::ShowOrSwitchModel(other.map(ToString::to_string)),
+            },
+            "effort" => match arg {
+                None => {
+                    self.overlay.open_effort_picker(self.reasoning_effort);
+                    AppAction::None
+                }
+                Some(raw_effort) => {
+                    if let Some(parsed) = parse_effort(raw_effort) {
+                        self.set_effort(parsed);
+                    } else {
+                        self.push_notice(
+                            NoticeLevel::Warn,
+                            format!(
+                                "未知推理强度 `{raw_effort}`，可选：off / minimal / low / medium / high / xhigh / max"
+                            ),
+                        );
+                    }
+                    AppAction::None
+                }
+            },
+            "stats" => AppAction::ShowStats,
+            "session" => AppAction::ShowSessionInfo,
+            "compact" => {
+                if self.is_running_activity() {
+                    self.push_notice(
+                        NoticeLevel::Warn,
+                        "当前已有任务或压缩正在运行，请先等待完成或按 Esc 取消后再执行 /compact",
+                    );
+                    AppAction::None
+                } else {
+                    AppAction::CompactSession(arg.map(ToString::to_string))
+                }
+            }
+            "resume" => {
+                if self.is_running_activity() {
+                    self.push_notice(
+                        NoticeLevel::Warn,
+                        "当前已有任务正在运行，请等待完成或按 Esc 取消后再切换会话",
+                    );
+                    AppAction::None
+                } else {
+                    match arg.map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(session_id) => AppAction::ResumeSession(session_id.to_string()),
+                        None => AppAction::OpenSessionPicker,
+                    }
+                }
+            }
+            "rename" => AppAction::RenameSession(
+                arg.map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+            ),
+            "export" => AppAction::ExportTrajectory(arg.map(PathBuf::from)),
+            _ => AppAction::None,
+        }
+    }
+}
+
+fn is_builtin_slash_cmd(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "exit"
+            | "quit"
+            | "q"
+            | "help"
+            | "h"
+            | "resume"
+            | "rename"
+            | "settings"
+            | "config"
+            | "tools"
+            | "mcp"
+            | "skills"
+            | "instructions"
+            | "clear"
+            | "new"
+            | "thinking"
+            | "model"
+            | "effort"
+            | "stats"
+            | "session"
+            | "compact"
+            | "export"
+            | "trace"
+            | "tree"
+            | "view"
+            | "mouse"
+            | "panel"
+            | "theme"
+            | "approval"
+    )
+}
+
+pub(super) fn parse_effort(raw: &str) -> Option<ReasoningEffort> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Some(ReasoningEffort::Off),
+        "minimal" => Some(ReasoningEffort::Minimal),
+        "low" => Some(ReasoningEffort::Low),
+        "medium" => Some(ReasoningEffort::Medium),
+        "high" => Some(ReasoningEffort::High),
+        "xhigh" => Some(ReasoningEffort::XHigh),
+        "max" => Some(ReasoningEffort::Max),
+        _ => None,
+    }
+}
