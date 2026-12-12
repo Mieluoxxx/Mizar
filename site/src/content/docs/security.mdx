@@ -18,7 +18,7 @@ Mizar 的权限控制由两条互不正交的防线构成：**路径作用范围
 
 ## 轴一：工作区路径锁（`restrictToWorkspace`）
 
-在 `settings.json` 中设置 `"restrictToWorkspace": true` 后，全部内置文件工具（`mizar-tools-coding` 的 `read`、`write`、`edit`、`grep`、`find` 以及 `mizar-tool-fs` 的 `read_file`、`list_dir`）的解析函数都会将目标路径严格钉死在当前工作区根目录之内：
+在 `settings.json` 中设置 `"restrictToWorkspace": true` 后，全部内置文件工具（`mizar-tools-coding` 的 `read`、`write`、`edit`、`grep`、`find`）的解析函数都会将目标路径严格钉死在当前工作区根目录之内：
 
 - **符号链接防逃逸保护（`resolve_canonical_target`）**：不仅检查字面路径前缀，还会自顶向下逐段解析真实符号链接目标，即便针对尚不存在的新建文件路径，也会沿着最近的已有祖先目录完成规范化（`canonicalize`）再拼接剩余子路径验证是否在工作区边界内。同时内置 **40 跳符号链接循环深度防护**，防止恶意软链形成死循环或绕出仓库目录。
 - **Shell 工具盲区警示**：`restrictToWorkspace` **仅对文件类内置工具生效，不会对 `bash` 启动的 OS 子进程注入 seccomp / sandbox-exec / chroot 隔离**。也就是说，如果同时允许模型调用 `bash`，模型仍可通过 `cat /etc/passwd` 或 `rm ../other-repo` 等命令越过工作区边界。
@@ -28,7 +28,7 @@ Mizar 的权限控制由两条互不正交的防线构成：**路径作用范围
 在终端宿主层中由 `mizar-client` 的 `ApprovalGatePlugin` 挂载在 `tools/pre-execute` 管线上：
 
 - **触发方式**：启动传入 `--approve`、配置 `ui.approvalMode: "ask"`，或在工作台内随时运行 `/approval ask` 开启（`/approval auto` 切回免审）。
-- **拦截对象**：放行只读工具（`read`、`grep`、`find`、`list_dir`、`get_time`），拦截所有产生副作用或可变执行的非只读工具——包含 **`write`、`edit`、`bash`、`codemode` 以及外部非只读 MCP 工具**（注意：`codemode` 沙箱内部触发的嵌套写工具同样会过审批）。
+- **拦截对象**：放行只读工具（`read`、`grep`、`find`），拦截所有产生副作用或可变执行的非只读工具——包含 **`write`、`edit`、`bash`、`codemode` 以及外部非只读 MCP 工具**（注意：`codemode` 沙箱内部触发的嵌套写工具同样会过审批）。
 - **四选交互决策**：
   1. **单次放行**：仅批准当前这次调用。
   2. **本工具始终放行**：将当前工具名加入本次会话免审白名单。

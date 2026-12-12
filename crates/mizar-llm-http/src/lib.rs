@@ -126,14 +126,9 @@ pub fn build_http_client() -> reqwest::Client {
 }
 
 /// 获取进程级复用的共享 `reqwest::Client`（跨适配器、跨热重载复用连接池与 HTTP/2 连接）。
-pub fn default_http_client() -> reqwest::Client {
+pub fn shared_http_client() -> reqwest::Client {
     static SHARED: OnceLock<reqwest::Client> = OnceLock::new();
     SHARED.get_or_init(build_http_client).clone()
-}
-
-/// 返回进程级共享的 `reqwest::Client`，复用底层连接池、TLS 配置与系统代理状态。
-pub fn shared_http_client() -> reqwest::Client {
-    default_http_client()
 }
 
 /// 协议流式解码器接口，由各个具体协议适配器实现（纯解析逻辑，便于单元测试）。
@@ -163,11 +158,11 @@ pub trait SseStreamDecoder: Send + 'static {
     }
 }
 
-pub struct SseRequest<B = Value> {
+pub struct SseRequest {
     pub client: reqwest::Client,
     pub url: String,
     pub headers: Vec<(String, String)>,
-    pub body: B,
+    pub body: Vec<u8>,
     pub cancel: CancellationToken,
     pub idle_timeout: Duration,
 }
@@ -455,30 +450,8 @@ impl SseBody {
 }
 
 /// 共用 SSE 流式请求驱动：处理取消、HTTP 错误归类、空闲超时与帧解码。
-pub fn spawn_sse_stream<D: SseStreamDecoder>(req_spec: SseRequest, decoder: D) -> BoxChunkStream {
-    let SseRequest {
-        client,
-        url,
-        headers,
-        body,
-        cancel,
-        idle_timeout,
-    } = req_spec;
-    spawn_encoded_sse_stream(
-        SseRequest {
-            client,
-            url,
-            headers,
-            body: serde_json::to_vec(&body).expect("JSON request"),
-            cancel,
-            idle_timeout,
-        },
-        decoder,
-    )
-}
-
 pub fn spawn_encoded_sse_stream<D: SseStreamDecoder>(
-    req_spec: SseRequest<Vec<u8>>,
+    req_spec: SseRequest,
     decoder: D,
 ) -> BoxChunkStream {
     let (tx, mut rx) = mpsc::channel(CHUNK_QUEUE_CAPACITY + 1);
@@ -502,7 +475,7 @@ pub fn spawn_encoded_sse_stream<D: SseStreamDecoder>(
 type ChunkSender = mpsc::Sender<Result<StreamChunk, LlmError>>;
 
 async fn drive_sse_stream(
-    req_spec: SseRequest<Vec<u8>>,
+    req_spec: SseRequest,
     decoder: impl SseStreamDecoder,
     tx: &ChunkSender,
 ) -> Result<(), LlmError> {

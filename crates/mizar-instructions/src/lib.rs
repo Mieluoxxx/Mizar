@@ -22,7 +22,7 @@ pub use config::{
     default_instruction_candidates, default_local_instruction_candidates,
     default_project_root_markers,
 };
-pub use digest::{sha256_hex, trimmed_instruction_digest};
+pub use digest::trimmed_instruction_digest;
 pub use files::{
     DiscoveredFile, DiscoveryResult, discover_instructions, find_project_root, resolve_agents_home,
     resolve_mizar_home,

@@ -168,6 +168,11 @@ impl AppState {
             }
             UiEvent::ToolsUpdated => {}
             UiEvent::Log(record) => {
+                let is_internal_diag = (record.level == UiLogLevel::Warn && record.name == "tools")
+                    || (record.level == UiLogLevel::Error && record.name == "agent-loop");
+                if is_internal_diag && !self.show_diagnostics {
+                    return;
+                }
                 let level = match record.level {
                     UiLogLevel::Error => NoticeLevel::Error,
                     UiLogLevel::Warn => NoticeLevel::Warn,

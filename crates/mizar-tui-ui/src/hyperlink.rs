@@ -128,11 +128,6 @@ impl ScreenLinkMap {
         None
     }
 
-    pub fn url_and_group_at(&self, col: u16, row: u16) -> Option<(&str, u64)> {
-        self.hit_test(col, row)
-            .map(|h| (h.url.as_ref(), h.group_id))
-    }
-
     pub fn has_group(&self, group_id: u64) -> bool {
         self.hits.iter().any(|h| h.group_id == group_id)
     }

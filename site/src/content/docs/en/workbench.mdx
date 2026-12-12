@@ -93,7 +93,7 @@ Typing `/` opens interactive completion. Alongside these **24 built-in commands*
 - **6 Built-in Themes**: `auto` (adapts to terminal `COLORFGBG` dark/light detection), `mist-dark`, `mist-light`, `sakura-dark`, `system`, and `ansi16`. Ensure `COLORTERM=truecolor` in non-TTY test harnesses to enable 24-bit color.
 - **`pi-emphasis` Grammar**: Interactive TUI renders markers like `[[Done]]`, `[[Failed]]`, and `[[Needs you]]` as semantic status pills while preserving clean raw Markdown in JSONL storage, clipboard copy, and `/export`. Disable individual layers via environment variables:
   - `MIZAR_TUI_EMPHASIS=0`: Disable emphasis rendering globally
-  - `MIZAR_TUI_ROUND_CAPS=0` (or `PI_EMPHASIS_ROUND_CAPS=0`): Disable rounded pill borders
-  - `MIZAR_TUI_PILL_ICONS=0` (or `PI_EMPHASIS_PILL_ICONS=0`): Hide Nerd Font pill icons
-  - `MIZAR_TUI_EMPHASIS_GUIDANCE=0` (or `PI_EMPHASIS_GUIDANCE=0`): Do not append emphasis reply guidance to system prompt
+  - `MIZAR_TUI_ROUND_CAPS=0`: Disable rounded pill borders
+  - `MIZAR_TUI_PILL_ICONS=0`: Hide Nerd Font pill icons
+  - `MIZAR_TUI_EMPHASIS_GUIDANCE=0`: Do not append emphasis reply guidance to system prompt
   - `MIZAR_TUI_PROGRAM_STATUS=0`: Disable terminal title/progress reporting

@@ -735,7 +735,7 @@ impl TrajectoryRuntime {
             }
         }
 
-        // 2. 补充仅在持久化数据库中的历史会话（不把冷会话全部灌入内存缓存）
+        // 2. 补充仅存在于持久化后端的历史会话（不把冷会话全部灌入内存缓存）
         if let Some(backend) = self.ctx.session_persistence()
             && let Ok(headers) = backend.list_sessions(&SessionListQuery {
                 cwd: None,

@@ -1,8 +1,9 @@
-//! MCP 服务器配置解析（兼容标准 `mcpServers` JSON 结构及 `pi` 的 `exposure` / `toolExposure` 分级控制）。
+//! MCP 服务器配置解析（`mcpServers` 及 `exposure` / `toolExposure` 分级控制）。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use mizar_tools::config::CONFIG_DIR_NAME;
 use mizar_tools::{ToolExposure, wildcard_matches};
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +12,6 @@ use serde::{Deserialize, Serialize};
 pub enum McpExposure {
     #[default]
     Codemode,
-    #[serde(alias = "codemode-deferred")]
     Deferred,
     Direct,
     Hidden,
@@ -51,11 +51,11 @@ pub struct McpServerConfig {
     pub enabled: bool,
     #[serde(default)]
     pub exposure: McpExposure,
-    #[serde(default, alias = "tool_exposure")]
+    #[serde(default)]
     pub tool_exposure: HashMap<String, McpExposure>,
     #[serde(default)]
     pub description: Option<String>,
-    #[serde(default, alias = "timeout_ms")]
+    #[serde(default)]
     pub timeout_ms: Option<u64>,
 }
 
@@ -67,27 +67,6 @@ impl McpServerConfig {
     pub(crate) fn uses_exposure(&self, exposure: McpExposure) -> bool {
         self.enabled
             && (self.exposure == exposure || self.tool_exposure.values().any(|&v| v == exposure))
-    }
-
-    pub fn stdio(command: impl Into<String>, args: Vec<String>) -> Self {
-        Self {
-            command: Some(command.into()),
-            args,
-            enabled: true,
-            ..Default::default()
-        }
-    }
-
-    pub fn http(url: impl Into<String>) -> Self {
-        Self {
-            url: Some(url.into()),
-            enabled: true,
-            ..Default::default()
-        }
-    }
-
-    pub fn is_override_only(&self) -> bool {
-        self.command.is_none() && self.url.is_none()
     }
 
     pub fn resolve_tool_exposure(&self, raw_tool_name: &str) -> McpExposure {
@@ -136,11 +115,11 @@ struct RawMcpEntry {
     enabled: Option<bool>,
     #[serde(default)]
     exposure: Option<McpExposure>,
-    #[serde(default, alias = "tool_exposure")]
+    #[serde(default)]
     tool_exposure: Option<HashMap<String, McpExposure>>,
     #[serde(default)]
     description: Option<String>,
-    #[serde(default, alias = "timeout_ms", alias = "timeout")]
+    #[serde(default)]
     timeout_ms: Option<u64>,
 }
 
@@ -200,28 +179,6 @@ pub struct LoadedMcpConfig {
     pub errors: Vec<String>,
 }
 
-/// 解析 `${VAR}` 环境变量占位符。
-pub fn expand_env_vars(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(start) = rest.find("${") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        if let Some(end) = after.find('}') {
-            let var_name = &after[..end];
-            if let Ok(val) = std::env::var(var_name) {
-                out.push_str(&val);
-            }
-            rest = &after[end + 1..];
-        } else {
-            out.push_str("${");
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
 pub fn sanitize_mcp_identifier(raw: &str) -> String {
     let out: String = raw
         .chars()
@@ -259,24 +216,10 @@ fn read_mcp_file(path: &Path) -> Result<Option<RawMcpFile>, String> {
     Ok(Some(parsed))
 }
 
-pub const CONFIG_DIR_NAME: &str = ".mizar";
-
-/// 全局配置目录（支持 `MIZAR_HOME` 环境变量覆盖，默认 `~/.mizar`）。
-pub fn resolve_global_config_dir() -> Option<PathBuf> {
-    if let Ok(custom) = std::env::var("MIZAR_HOME") {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    dirs::home_dir().map(|home| home.join(CONFIG_DIR_NAME))
-}
-
-pub fn load_mcp_config(workspace: &Path) -> LoadedMcpConfig {
-    load_mcp_config_with_global(workspace, resolve_global_config_dir().as_deref())
-}
-
-pub fn load_mcp_config_with_global(workspace: &Path, global_dir: Option<&Path>) -> LoadedMcpConfig {
+pub(crate) fn load_mcp_config_with_global(
+    workspace: &Path,
+    global_dir: Option<&Path>,
+) -> LoadedMcpConfig {
     let mut map: HashMap<String, LoadedMcpEntry> = HashMap::new();
     let mut errors = Vec::new();
     let mut auto_enable_codemode = true;

@@ -93,7 +93,7 @@ Mizar 的终端界面由纯前端状态机 `mizar-tui-ui` 与跨端宿主层 `mi
 - **内置 6 套主题**：`auto`（根据终端 `COLORFGBG` 与明暗检测自动适配 `mist-dark` / `mist-light`）、`mist-dark`、`mist-light`、`sakura-dark`、`system`、`ansi16`。在无 TTY 或 CI 子进程环境下如需验证 24-bit 色彩，建议设置 `COLORTERM=truecolor`。
 - **`pi-emphasis` 视觉语法**：交互模式默认启用闭环视觉高亮，模型输出中的 `[[Done]]`、`[[Failed]]`、`[[Needs you]]` 等状态标签会被渲染为语义胶囊，而 JSONL 会话存储、剪贴板复制与 `/export` 导出仍保留纯净 Markdown。可通过环境变量按需关闭：
   - `MIZAR_TUI_EMPHASIS=0`：全局关闭视觉强调渲染
-  - `MIZAR_TUI_ROUND_CAPS=0`（或 `PI_EMPHASIS_ROUND_CAPS=0`）：关闭圆角胶囊边界
-  - `MIZAR_TUI_PILL_ICONS=0`（或 `PI_EMPHASIS_PILL_ICONS=0`）：隐藏 Nerd Font 图标前缀
-  - `MIZAR_TUI_EMPHASIS_GUIDANCE=0`（或 `PI_EMPHASIS_GUIDANCE=0`）：禁止向系统提示词注入回复视觉规范段落
+  - `MIZAR_TUI_ROUND_CAPS=0`：关闭圆角胶囊边界
+  - `MIZAR_TUI_PILL_ICONS=0`：隐藏 Nerd Font 图标前缀
+  - `MIZAR_TUI_EMPHASIS_GUIDANCE=0`：禁止向系统提示词注入回复视觉规范段落
   - `MIZAR_TUI_PROGRAM_STATUS=0`：关闭终端程序标题栏/进度状态汇报

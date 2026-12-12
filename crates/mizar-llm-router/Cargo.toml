@@ -8,13 +8,16 @@ description = "多提供方声明式路由与模型目录服务（灵感来自 N
 [lints]
 workspace = true
 
+[features]
+mock = ["dep:mizar-llm-mock"]
+
 [dependencies]
 cordis = { workspace = true }
 mizar-llm = { workspace = true }
 mizar-llm-completions = { workspace = true }
 mizar-llm-http = { workspace = true }
 mizar-llm-messages = { workspace = true }
-mizar-llm-mock = { workspace = true }
+mizar-llm-mock = { workspace = true, optional = true }
 mizar-llm-responses = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::emphasis::EmphasisConfig;
@@ -18,13 +18,11 @@ mod table;
 mod tree;
 mod wrap;
 
-// 保留拆分前的公开路径，新的调用可直接使用 crate::diff_view。
-pub use crate::diff_view::{DiffPreview, render_diff_preview, render_diff_rich};
 pub use block::render_markdown_rich;
 pub use inline::{parse_inline_rich, render_inline_line_rich, wrap_spans_with_bare_links};
 pub(crate) use streaming::StreamingMarkdown;
 pub(crate) use table::{clip_spans_to_width, spans_display_width};
-pub use wrap::{wrap_styled_spans, wrap_styled_spans_rich};
+pub use wrap::wrap_styled_spans_rich;
 
 use inline::parse_inline_segments;
 use links::{make_direct_link_span, try_parse_angle_autolink, try_parse_bare_url, try_parse_link};
@@ -175,29 +173,4 @@ pub fn extend_rendered_lines_reindexed(dst: &mut Vec<RenderedLine>, src: Vec<Ren
         .max()
         .unwrap_or(0);
     extend_rendered_lines_with_base(dst, src, &mut base);
-}
-
-/// 兼容旧接口：使用默认主题与关闭胶囊装饰的简化渲染。
-pub fn render_markdown_lines(
-    text: &str,
-    max_width: usize,
-    base_style: Style,
-    accent_color: Color,
-) -> Vec<Line<'static>> {
-    let mut theme = Theme::ansi16();
-    theme.accent = accent_color;
-    theme.link = accent_color;
-    if let Some(fg) = base_style.fg {
-        theme.text = fg;
-    }
-    let cfg = EmphasisConfig {
-        enabled: false,
-        round_caps: false,
-        icons: false,
-        guidance: false,
-    };
-    render_markdown_rich(text, max_width, &theme, &cfg)
-        .into_iter()
-        .map(|r| r.line)
-        .collect()
 }

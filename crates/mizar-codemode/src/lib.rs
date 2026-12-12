@@ -21,7 +21,7 @@ pub use declarations::{
     CODEMODE_TOOL_NAME, DEFAULT_CODEMODE_INLINE_BUDGET, create_codemode_description,
     prepare_codemode_loadout, to_codemode_identifier,
 };
-pub use sandbox::{CodemodeNestedCall, DEFAULT_CODEMODE_TIMEOUT_MS, execute_codemode_script};
+pub use sandbox::{CodemodeNestedCall, DEFAULT_CODEMODE_TIMEOUT_MS};
 
 #[derive(Debug, Clone)]
 pub struct CodemodeConfig {

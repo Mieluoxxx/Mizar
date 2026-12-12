@@ -16,7 +16,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::update::{
     DOWNLOAD_TIMEOUT, StagingDirGuard, current_version, extract_tag_from_location_or_url,
-    is_truthy_env,
+    is_offline_enabled,
 };
 
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -102,8 +102,8 @@ impl Tool {
                 version: None,
             });
         }
-        if is_truthy_env("MIZAR_OFFLINE") || is_truthy_env("PI_OFFLINE") {
-            return Err("离线模式已跳过下载（MIZAR_OFFLINE / PI_OFFLINE）".into());
+        if is_offline_enabled() {
+            return Err("离线模式已跳过下载（MIZAR_OFFLINE）".into());
         }
 
         flight.get_or_init(|| self.install()).await.clone()

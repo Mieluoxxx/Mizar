@@ -1,6 +1,6 @@
 //! 前端无关的 Mizar 客户端宿主运行时与官方扩展插件集。
 //!
-//! 供 `mizar-tui` 与桌面端（Merak）共同复用，严禁引入 `ratatui`、`crossterm` 或 `mizar-tui-ui`。
+//! 供 `mizar-tui` 与桌面端（Merak）共同复用，严禁引入 `ratatui`、`termina` 或 `mizar-tui-ui`。
 
 pub mod approval;
 pub mod events;
@@ -39,7 +39,7 @@ pub use session_view::{
 };
 pub use settings::{
     ModuleToggleOutcome, SettingsViewSnapshot, apply_runtime_setting_change,
-    build_settings_entries, persist_setting_change, persist_setting_change_to, toggle_spine_module,
+    build_settings_entries, persist_setting_change_to, toggle_spine_module,
 };
 pub use workspace::{
     WorkspacePanelSnapshot, collect_git_branch_status, collect_git_summary,

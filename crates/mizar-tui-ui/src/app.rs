@@ -113,6 +113,7 @@ pub struct AppState {
     pub reasoning_effort: Option<ReasoningEffort>,
     pub show_thinking: bool,
     pub verbose_expanded: bool,
+    pub show_diagnostics: bool,
     pub approval_mode: ApprovalMode,
     pub always_allowed_tools: HashSet<String>,
 
@@ -198,6 +199,7 @@ impl AppState {
             reasoning_effort,
             show_thinking: true,
             verbose_expanded: false,
+            show_diagnostics: false,
             approval_mode: ApprovalMode::Auto,
             always_allowed_tools: HashSet::new(),
             viewport: ViewportState::default(),
@@ -234,11 +236,6 @@ impl AppState {
             last_step_outcome: None,
             last_program_status: None,
         }
-    }
-
-    pub fn with_features(mut self, features: TuiFeatures) -> Self {
-        self.set_features(features);
-        self
     }
 
     /// 运行时更新插件化特性开关，并同步控制 `emphasis`、侧栏、轨迹场景与选区状态。
@@ -315,10 +312,6 @@ impl AppState {
         } else if matches!(self.activity, ActivityState::Agent { .. }) {
             self.set_idle_state();
         }
-    }
-
-    pub fn set_local_bash_state(&mut self) {
-        self.activity = ActivityState::LocalBash;
     }
 
     pub fn set_compacting_state(&mut self, status: impl Into<String>) {

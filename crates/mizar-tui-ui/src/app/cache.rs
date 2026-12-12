@@ -82,9 +82,6 @@ impl TranscriptRenderCache {
     pub fn is_empty(&self) -> bool {
         self.heights.is_empty()
     }
-    pub fn height_count(&self) -> usize {
-        self.heights.len()
-    }
     pub(crate) fn measured_end(&self) -> usize {
         self.first + self.sums.len()
     }

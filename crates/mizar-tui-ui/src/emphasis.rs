@@ -40,9 +40,9 @@ impl EmphasisConfig {
         let off = |k: &str| matches!(std::env::var(k).as_deref(), Ok("0" | "false" | "off"));
         Self {
             enabled: !off("MIZAR_TUI_EMPHASIS"),
-            round_caps: !off("MIZAR_TUI_ROUND_CAPS") && !off("PI_EMPHASIS_ROUND_CAPS"),
-            icons: !off("MIZAR_TUI_PILL_ICONS") && !off("PI_EMPHASIS_PILL_ICONS"),
-            guidance: !off("MIZAR_TUI_EMPHASIS_GUIDANCE") && !off("PI_EMPHASIS_GUIDANCE"),
+            round_caps: !off("MIZAR_TUI_ROUND_CAPS"),
+            icons: !off("MIZAR_TUI_PILL_ICONS"),
+            guidance: !off("MIZAR_TUI_EMPHASIS_GUIDANCE"),
         }
     }
 }

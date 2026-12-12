@@ -5,7 +5,7 @@ use std::path::Path;
 use cordis::Context;
 use mizar_agent_spine::{
     CompactionContextExt, SpinePluginsContextExt, normalize_session_title_thinking_level,
-    patch_settings_file, persist_disabled_plugins, resolve_global_settings_path,
+    patch_settings_file, persist_plugin_toggle,
 };
 use mizar_client_core::{ApprovalMode, NoticeLevel, SettingEntry, SettingItemKind};
 use mizar_llm::ReasoningEffort;
@@ -16,6 +16,7 @@ use mizar_session_title::{SessionTitleContextExt, parse_model_ref};
 pub struct SettingsViewSnapshot {
     pub show_thinking: bool,
     pub verbose_expanded: bool,
+    pub show_diagnostics: bool,
     pub side_panel_open: bool,
     pub mouse_capture_enabled: bool,
     pub approval_mode: ApprovalMode,
@@ -29,6 +30,7 @@ impl Default for SettingsViewSnapshot {
         Self {
             show_thinking: true,
             verbose_expanded: false,
+            show_diagnostics: false,
             side_panel_open: false,
             mouse_capture_enabled: true,
             approval_mode: ApprovalMode::Auto,
@@ -165,6 +167,13 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
             "展开工具详情",
             "在对话流中展开工具参数、输出摘要与 diff 预览",
             snap.verbose_expanded,
+        ),
+        toggle_entry(
+            "ui.showDiagnostics",
+            "界面",
+            "显示内部诊断日志",
+            "在对话流中显示工具执行失败与回合错误的底层 trace 诊断日志（[tools] / [agent-loop]）",
+            snap.show_diagnostics,
         ),
         toggle_entry(
             "ui.sidePanelOpen",
@@ -305,7 +314,7 @@ pub async fn toggle_spine_module(
             let disabled = plugins.disabled_ids();
             let mut notices = Vec::new();
             if let Some(path) = settings_path {
-                if let Err(err) = persist_disabled_plugins(path, &disabled) {
+                if let Err(err) = persist_plugin_toggle(path, plugin_id, enabled) {
                     notices.push((
                         NoticeLevel::Warn,
                         format!("模块 `{plugin_id}` 已实时切换，但写入 settings.json 失败：{err}"),
@@ -314,9 +323,7 @@ pub async fn toggle_spine_module(
             } else {
                 notices.push((
                     NoticeLevel::Warn,
-                    format!(
-                        "模块 `{plugin_id}` 已实时切换，但无法解析 ~/.mizar/settings.json 路径"
-                    ),
+                    format!("模块 `{plugin_id}` 已实时切换，但未设置配置文件路径"),
                 ));
             }
             let state_word = if enabled { "启用" } else { "禁用" };
@@ -414,77 +421,74 @@ fn remove_nested_json(
     }
 }
 
-/// 将单条设置原子写入默认的 `~/.mizar/settings.json` 文件。
-pub fn persist_setting_change(key: &str, value: &str) -> Result<(), String> {
-    let path = resolve_global_settings_path()
-        .ok_or_else(|| "无法解析 ~/.mizar/settings.json 路径".to_string())?;
-    persist_setting_change_to(&path, key, value)
-}
-
 /// 将单条设置原子写入指定的 `settings.json` 文件。
 pub fn persist_setting_change_to(path: &Path, key: &str, value: &str) -> Result<(), String> {
     use serde_json::Value;
 
-    patch_settings_file(path, |root| match key {
-        "reasoningEffort" if value == "default" => {
-            root.remove("reasoningEffort");
-        }
-        "reasoningEffort" => {
-            root.insert(
-                "reasoningEffort".to_string(),
-                Value::String(value.to_string()),
-            );
-        }
-        "ui.theme" | "ui.screenMode" | "ui.approvalMode" => {
-            upsert_nested_json(
-                root,
-                "ui",
-                &key["ui.".len()..],
-                Value::String(value.to_string()),
-            );
-        }
-        "ui.showThinking" | "ui.verboseExpanded" | "ui.sidePanelOpen" | "ui.mouseCapture" => {
-            upsert_nested_json(
-                root,
-                "ui",
-                &key["ui.".len()..],
-                Value::Bool(value == "true"),
-            );
-        }
-        "compaction.maxContextTokens" => match parse_max_context_tokens_label(value) {
-            Some(cap) => upsert_nested_json(root, "compaction", "maxContextTokens", cap.into()),
-            None => remove_nested_json(root, "compaction", "maxContextTokens"),
-        },
-        k if let Some(field) = k.strip_prefix("compaction.") => {
-            upsert_nested_json(root, "compaction", field, Value::Bool(value == "true"));
-        }
-        "sessionTitle.enabled" => {
-            upsert_nested_json(
-                root,
-                "sessionTitle",
-                "enabled",
-                Value::Bool(value == "true"),
-            );
-        }
-        "sessionTitle.model" => {
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                remove_nested_json(root, "sessionTitle", "model");
-            } else {
+    patch_settings_file(path, |root| {
+        match key {
+            "reasoningEffort" if value == "default" => {
+                root.remove("reasoningEffort");
+            }
+            "reasoningEffort" => {
+                root.insert(
+                    "reasoningEffort".to_string(),
+                    Value::String(value.to_string()),
+                );
+            }
+            "ui.theme" | "ui.screenMode" | "ui.approvalMode" => {
+                upsert_nested_json(
+                    root,
+                    "ui",
+                    &key["ui.".len()..],
+                    Value::String(value.to_string()),
+                );
+            }
+            "ui.showThinking" | "ui.verboseExpanded" | "ui.showDiagnostics"
+            | "ui.sidePanelOpen" | "ui.mouseCapture" => {
+                upsert_nested_json(
+                    root,
+                    "ui",
+                    &key["ui.".len()..],
+                    Value::Bool(value == "true"),
+                );
+            }
+            "compaction.maxContextTokens" => match parse_max_context_tokens_label(value) {
+                Some(cap) => upsert_nested_json(root, "compaction", "maxContextTokens", cap.into()),
+                None => remove_nested_json(root, "compaction", "maxContextTokens"),
+            },
+            k if let Some(field) = k.strip_prefix("compaction.") => {
+                upsert_nested_json(root, "compaction", field, Value::Bool(value == "true"));
+            }
+            "sessionTitle.enabled" => {
                 upsert_nested_json(
                     root,
                     "sessionTitle",
-                    "model",
-                    Value::String(trimmed.to_string()),
+                    "enabled",
+                    Value::Bool(value == "true"),
                 );
             }
+            "sessionTitle.model" => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    remove_nested_json(root, "sessionTitle", "model");
+                } else {
+                    upsert_nested_json(
+                        root,
+                        "sessionTitle",
+                        "model",
+                        Value::String(trimmed.to_string()),
+                    );
+                }
+            }
+            "sessionTitle.thinkingLevel" => upsert_nested_json(
+                root,
+                "sessionTitle",
+                "thinkingLevel",
+                Value::String(value.trim().to_ascii_lowercase()),
+            ),
+            _ => return Err(format!("未知设置：{key}")),
         }
-        "sessionTitle.thinkingLevel" => upsert_nested_json(
-            root,
-            "sessionTitle",
-            "thinkingLevel",
-            Value::String(value.trim().to_ascii_lowercase()),
-        ),
-        _ => {}
+        Ok(())
     })
 }

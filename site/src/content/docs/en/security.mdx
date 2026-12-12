@@ -18,7 +18,7 @@ Mizar enforces runtime safety across two orthogonal axes: **workspace path scopi
 
 ## Axis 1: Workspace Path Scope (`restrictToWorkspace`)
 
-Enabling `"restrictToWorkspace": true` in `settings.json` confines all built-in file tools (`read`, `write`, `edit`, `grep`, `find` in `mizar-tools-coding`, plus `read_file` / `list_dir` in `mizar-tool-fs`) to the workspace root:
+Enabling `"restrictToWorkspace": true` in `settings.json` confines all built-in file tools (`read`, `write`, `edit`, `grep`, `find` in `mizar-tools-coding`) to the workspace root:
 
 - **Symlink Escape Defense (`resolve_canonical_target`)**: Canonicalizes paths down the tree — even for not-yet-created target files, by canonicalizing the nearest existing ancestor and validating remaining segments stay inside the canonical workspace root — backed by a **40-hop symlink loop guard**.
 - **Shell Tool Caveat**: `restrictToWorkspace` **constrains file tools ONLY and does NOT sandbox `bash` subprocesses**. If `bash` remains enabled, commands can still touch paths outside the workspace via absolute paths or `../`.
@@ -28,7 +28,7 @@ Enabling `"restrictToWorkspace": true` in `settings.json` confines all built-in 
 Implemented by `ApprovalGatePlugin` (`mizar-client`) on the `tools/pre-execute` waterfall:
 
 - **Activation**: Pass `--approve` on launch, set `ui.approvalMode: "ask"`, or toggle interactively via `/approval ask` (`/approval auto` restores auto-run).
-- **Gated Tools**: Read-only tools (`read`, `grep`, `find`, `list_dir`, `get_time`) run without prompts. Every mutating or execution tool — **`write`, `edit`, `bash`, `codemode`, and mutating MCP tools** — requires approval (including nested mutating tool calls triggered inside `codemode`).
+- **Gated Tools**: Read-only tools (`read`, `grep`, `find`) run without prompts. Every mutating or execution tool — **`write`, `edit`, `bash`, `codemode`, and mutating MCP tools** — requires approval (including nested mutating tool calls triggered inside `codemode`).
 - **Four Approval Actions**:
   1. **Allow once**: Approve this single invocation.
   2. **Always allow tool**: Whitelist this tool name for the current session.

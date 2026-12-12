@@ -34,7 +34,7 @@ mod event_loop;
 mod hyperlink_backend;
 mod terminal_io;
 
-pub use actions::{apply_clipboard_content, resume_session_into_app};
+pub use actions::resume_session_into_app;
 pub use mizar_client::events::{
     ActiveTask, ActiveTaskKind, LoopClientMsg, PendingPrompt, RunController, WaitServicesError,
     subscribe_session_events, subscribe_session_events_into, to_ui_log_record, to_ui_status,
@@ -47,7 +47,7 @@ pub use mizar_client::session_view::{
 };
 pub use mizar_client::settings::{
     ModuleToggleOutcome, SettingsViewSnapshot, apply_runtime_setting_change,
-    persist_setting_change, persist_setting_change_to, toggle_spine_module,
+    persist_setting_change_to, toggle_spine_module,
 };
 
 use event_loop::{EventLoopArgs, run_event_loop};
@@ -144,6 +144,8 @@ pub fn format_resume_command(
 #[derive(Debug, Clone)]
 pub struct TuiConfig {
     pub workspace: PathBuf,
+    pub settings_path: Option<PathBuf>,
+    pub inherited_disabled_plugins: Vec<String>,
     pub max_steps: Option<usize>,
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -159,6 +161,7 @@ pub struct TuiConfig {
     pub screen_mode: ScreenMode,
     pub show_thinking: Option<bool>,
     pub verbose_expanded: Option<bool>,
+    pub show_diagnostics: Option<bool>,
     pub side_panel_open: Option<bool>,
     pub mouse_capture: Option<bool>,
     pub resume_session: Option<ResumeTarget>,
@@ -173,6 +176,8 @@ impl TuiConfig {
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
         Self {
             workspace: workspace.into(),
+            settings_path: None,
+            inherited_disabled_plugins: Vec::new(),
             max_steps: None,
             provider: None,
             model: None,
@@ -185,6 +190,7 @@ impl TuiConfig {
             screen_mode: ScreenMode::Fullscreen,
             show_thinking: None,
             verbose_expanded: None,
+            show_diagnostics: None,
             side_panel_open: None,
             mouse_capture: None,
             resume_session: None,
@@ -274,29 +280,11 @@ pub fn build_session_info_report(
     )
 }
 
-/// 以显式持久化标记、路径与当前时间戳构造 `/session` 报告（`AppState` 薄包装，便于确定性测试）。
-pub fn build_session_info_report_at(
-    session: &Session,
-    app: &AppState,
-    persisted: bool,
-    sessions_dir: Option<&Path>,
-    now_ms: u128,
-) -> String {
-    mizar_client::session_view::build_session_info_report_at(
-        session,
-        persisted,
-        sessions_dir,
-        app.active_context_window(),
-        app.metrics.last_prompt_tokens,
-        &app.side_panel_data.context,
-        now_ms,
-    )
-}
-
 fn settings_snapshot_from_app(app: &AppState) -> SettingsViewSnapshot {
     SettingsViewSnapshot {
         show_thinking: app.show_thinking,
         verbose_expanded: app.verbose_expanded,
+        show_diagnostics: app.show_diagnostics,
         side_panel_open: app.side_panel.open,
         mouse_capture_enabled: app.viewport.mouse_capture_enabled,
         approval_mode: app.approval_mode,
@@ -427,11 +415,6 @@ pub(super) fn process_loop_ui_msg(
     AppAction::None
 }
 
-/// 在已装配 `AgentSpinePlugin` 与模型适配器的 `Context` 上启动全屏 TUI。
-pub async fn run_tui(ctx: Context, config: TuiConfig) -> Result<(), Box<dyn std::error::Error>> {
-    run_tui_with_summary(ctx, config).await.map(|_| ())
-}
-
 pub fn interactive_bin_resolver(ctx: &Context) -> EnsureBinFn {
     let logger = ctx.logger_named("install-tools");
     Arc::new(move |name| {
@@ -453,21 +436,23 @@ pub fn interactive_bin_resolver(ctx: &Context) -> EnsureBinFn {
 
 fn drain_term_events(
     app: &mut AppState,
-    first: Option<std::io::Result<crossterm::event::Event>>,
-    has_stream: bool,
+    first: Option<std::io::Result<termina::Event>>,
+    session: &terminal_io::TerminalSession,
 ) -> (AppAction, bool) {
     match first {
         Some(Ok(ev)) => {
-            let (mut next_action, mut dirty) = handle_term_event_dirty(app, ev);
+            let (mut next_action, mut dirty) = handle_term_event_dirty(app, ev, session);
             // 使用非阻塞 poll(0)+read() 排空底层就绪的连发键盘/滚动/鼠标事件，
             // 绝不向 EventStream 注入 noop_waker（否则会占住后台 wake_task 导致后续输入失活）。
             while next_action == AppAction::None
-                && has_stream
-                && matches!(crossterm::event::poll(Duration::ZERO), Ok(true))
+                && matches!(
+                    session.reader.poll(Some(Duration::ZERO), |_| true),
+                    Ok(true)
+                )
             {
-                match crossterm::event::read() {
+                match session.reader.read(|_| true) {
                     Ok(more) => {
-                        let (act, ev_dirty) = handle_term_event_dirty(app, more);
+                        let (act, ev_dirty) = handle_term_event_dirty(app, more, session);
                         dirty |= ev_dirty;
                         if act != AppAction::None {
                             next_action = act;
@@ -688,6 +673,9 @@ async fn bootstrap_tui_session(
     }
     if let Some(v) = config.verbose_expanded {
         app.verbose_expanded = v;
+    }
+    if let Some(v) = config.show_diagnostics {
+        app.show_diagnostics = v;
     }
     if let Some(v) = config.side_panel_open {
         app.side_panel.open = v && app.features.side_panel;

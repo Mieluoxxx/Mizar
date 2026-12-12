@@ -381,10 +381,6 @@ fn clean_transcript_options(
     }
 }
 
-pub fn serialize_transcript_for_summary(cut: &CutPlan) -> String {
-    serialize_transcript_with_budget(cut, TRANSCRIPT_TOTAL_MAX_CHARS)
-}
-
 struct Transcript {
     text: String,
     remaining: usize,

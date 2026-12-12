@@ -25,7 +25,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use crate::bridge_plugin::{
-    ActiveRun, BridgeState, DynamicSectionEntry, RegisterToolParams, SectionContent,
+    ActiveRoute, ActiveRun, BridgeState, DynamicSectionEntry, RegisterToolParams, SectionContent,
     register_dynamic_tool, run_cleanup, serialize_tool_info, unregister_dynamic_tool,
 };
 use crate::rpc::{RpcError, rpc_params};
@@ -228,6 +228,7 @@ fn serialize_mcp_status(s: McpServerStatus) -> Value {
 }
 
 async fn handle_runtime_info(state: Arc<BridgeState>) -> Result<Value, RpcError> {
+    let route = state.route.read().unwrap();
     let providers = provider_infos(&state);
     let tools = state
         .ctx
@@ -246,10 +247,10 @@ async fn handle_runtime_info(state: Arc<BridgeState>) -> Result<Value, RpcError>
         "bridgeVersion": bridge_version(),
         "workspace": state.workspace.display().to_string(),
         "isolated": state.isolated,
-        "mockMode": state.mock_mode,
+        "mockMode": route.mock_mode,
         "toolsMode": state.tools_mode.as_str(),
-        "activeProvider": state.active_provider,
-        "activeModel": state.active_model,
+        "activeProvider": route.provider,
+        "activeModel": route.model,
         "providers": providers,
         "tools": tools,
         "mcpStatuses": mcp_statuses,
@@ -262,10 +263,21 @@ async fn handle_router_reload(state: Arc<BridgeState>, params: Value) -> Result<
         .ctx
         .get::<LlmRouter>("llmRouter")
         .ok_or_else(|| RpcError::internal("llmRouter service unavailable"))?;
+    let llm = state
+        .ctx
+        .llm()
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    // 配置、默认提供方与 Bridge 快照作为一次更新发布，禁止空配置清空可用路由。
+    let mut current = state.route.write().unwrap();
+    let resolved = mizar_agent_spine::ResolvedLlmRouter::reselect(cfg, &current.provider)
+        .ok_or_else(|| RpcError::invalid_params("providers must not be empty"))?;
+    let next = ActiveRoute::from_resolved(&resolved);
     router
-        .apply_config(cfg)
+        .apply_config(resolved.router)
         .map_err(|e| RpcError::internal(format!("router reload failed: {e}")))?;
-    Ok(json!({ "providers": provider_infos(&state) }))
+    llm.set_default_provider(Some(resolved.active_provider));
+    *current = next;
+    Ok(json!({ "providers": llm.provider_infos() }))
 }
 
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -329,21 +341,8 @@ async fn handle_llm_complete(state: Arc<BridgeState>, params: Value) -> Result<V
         .llm()
         .map_err(|e| RpcError::internal(format!("llm unavailable: {e}")))?;
 
-    let req_provider = p
-        .provider
-        .or_else(|| llm.default_provider())
-        .or_else(|| Some(state.active_provider.clone()));
-    let req_model = p.model.or_else(|| {
-        if req_provider.as_deref() == Some(state.active_provider.as_str()) {
-            state.active_model.clone()
-        } else {
-            None
-        }
-    });
-    let route = llm.model_route(req_provider.as_deref(), req_model.as_deref());
-    let resolved_provider = req_provider
-        .clone()
-        .unwrap_or_else(|| state.active_provider.clone());
+    let (resolved_provider, req_model) = state.resolve_route(p.provider, p.model);
+    let route = llm.model_route(Some(&resolved_provider), req_model.as_deref());
     let resolved_model = route
         .as_ref()
         .and_then(|r| r.model.as_ref().map(|m| m.id.clone()))
@@ -355,7 +354,7 @@ async fn handle_llm_complete(state: Arc<BridgeState>, params: Value) -> Result<V
         tools: Vec::new(),
         model: req_model,
         supports_images: None,
-        provider: req_provider,
+        provider: Some(resolved_provider.clone()),
         system: p.system,
         max_tokens: p.max_tokens,
         temperature: p.temperature,
@@ -702,12 +701,13 @@ async fn handle_session_compact(state: Arc<BridgeState>, params: Value) -> Resul
     let sessions = sessions_service(&state)?;
     let session = require_session(&sessions, &p.session_id)?;
     let compaction = compaction_service(&state)?;
+    let (provider, model) = state.resolve_route(p.provider, p.model);
     let report = compaction
         .compact_now(
             session,
             ManualCompactOptions {
-                provider: p.provider,
-                model: p.model,
+                provider: Some(provider),
+                model,
                 focus: p.focus,
             },
             state.stop_runs.child_token(),
@@ -743,9 +743,8 @@ async fn handle_session_context_pressure(
     let sessions = sessions_service(&state)?;
     let compaction = compaction_service(&state)?;
     let session = require_session(&sessions, &p.session_id)?;
-    let provider = p.provider.as_deref().or(Some(&state.active_provider));
-    let model = p.model.as_deref().or(state.active_model.as_deref());
-    let report = compaction.inspect_context(&session, provider, model);
+    let (provider, model) = state.resolve_route(p.provider, p.model);
+    let report = compaction.inspect_context(&session, Some(&provider), model.as_deref());
     Ok(json!({
         "estimatedTokens": report.estimated_tokens,
         "contextWindow": report.context_window,
@@ -1159,9 +1158,10 @@ async fn handle_turn_run(state: Arc<BridgeState>, params: Value) -> Result<Value
         );
     }
 
+    let (provider, model) = state.resolve_route(p.provider, p.model);
     let opts = RunOptions {
-        provider: p.provider,
-        model: p.model,
+        provider: Some(provider),
+        model,
         max_steps: p.max_steps,
         max_tokens: p.max_tokens,
         temperature: p.temperature,
@@ -1216,10 +1216,12 @@ async fn handle_turn_run(state: Arc<BridgeState>, params: Value) -> Result<Value
                     let pairs = cfg.redaction_pairs();
                     mizar_tools::redact_secrets_in_diagnostic(&mut diag, &pairs);
                 }
-                state_task
-                    .ctx
-                    .logger_named("bridge.turn")
-                    .error(diag.format_for_log());
+                let logger = state_task.ctx.logger_named("bridge.turn");
+                if err.is_cancelled() {
+                    logger.debug(diag.format_for_log());
+                } else {
+                    logger.error(diag.format_for_log());
+                }
                 state_task.peer.notify_params(
                     "turn.completed",
                     rpc_params! {

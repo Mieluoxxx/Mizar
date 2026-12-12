@@ -1,64 +1,101 @@
 //! 终端 I/O 与帧渲染节流：同步缓冲输出、双模终端重建、Inline 原生滚屏冲刷与脏帧门控。
 
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::rc::Rc;
+use std::sync::Arc;
 
-use crossterm::event::{Event as TermEvent, EventStream, KeyEventKind, MouseEventKind};
 use futures::StreamExt;
 use mizar_client::events::{LoopClientMsg, RunController};
 use mizar_tui_ui::app::{AppAction, AppState, ChatItem, UiEvent};
 use mizar_tui_ui::hyperlink::ScreenLinkMap;
 use mizar_tui_ui::markdown::RenderedLine;
-use mizar_tui_ui::terminal::{BEGIN_SYNCHRONIZED_OUTPUT, END_SYNCHRONIZED_OUTPUT, ScreenMode};
+use mizar_tui_ui::terminal::{
+    BEGIN_SYNCHRONIZED_OUTPUT, END_SYNCHRONIZED_OUTPUT, QUERY_TERMINAL_COLORS, ScreenMode,
+    TerminalGuard,
+};
+use mizar_tui_ui::theme::Rgb8;
 use mizar_tui_ui::ui::{
     build_item_lines_for_scrollback_at, build_welcome_lines_for_scrollback, render,
 };
 use ratatui::{Terminal, TerminalOptions, Viewport};
+use termina::escape::csi::{Csi, Mode};
+use termina::escape::osc::{ColorOrQuery, DynamicColorNumber, Osc};
+use termina::event::{KeyEventKind, MouseEventKind};
+use termina::{Event as TermEvent, EventReader, EventStream};
 
 use super::hyperlink_backend::HyperlinkBackend;
 
-/// 将单帧 `BSU + ratatui 差分序列 + OSC 8 补刷 + ESU` 聚合到本地连续缓冲，避免逐格加锁与多次系统调用。
-#[derive(Clone)]
+/// 全程只有一个终端和解析队列。切屏、编辑器和 OSC 5522 只暂停异步等待，
+/// 下次 select 轮询时再从同一 reader 恢复，不丢已解析的事件。
+pub(super) struct TerminalSession {
+    stream: RefCell<Option<EventStream>>,
+    pub(super) reader: EventReader,
+    pub(super) guard: RefCell<TerminalGuard>,
+    query_colors: Cell<bool>,
+}
+
+impl TerminalSession {
+    pub(super) fn new(guard: TerminalGuard) -> Rc<Self> {
+        Rc::new(Self {
+            stream: RefCell::default(),
+            reader: guard.event_reader(),
+            guard: RefCell::new(guard),
+            query_colors: Cell::new(false),
+        })
+    }
+
+    pub(super) fn pause(&self) {
+        self.stream.take();
+    }
+
+    pub(super) async fn next_event(&self) -> Option<io::Result<TermEvent>> {
+        std::future::poll_fn(|cx| {
+            self.stream
+                .borrow_mut()
+                .get_or_insert_with(|| EventStream::new(self.reader.clone(), |_| true))
+                .poll_next_unpin(cx)
+        })
+        .await
+    }
+}
+
+/// 聚合 BSU、差分、OSC 8 补刷与 ESU。后端独占缓冲，无需逐格上锁。
 pub(super) struct FrameWriter {
-    bytes: Arc<Mutex<Vec<u8>>>,
-    defer_flush: Arc<AtomicBool>,
+    pub(super) bytes: Vec<u8>,
+    defer_flush: bool,
 }
 
 impl FrameWriter {
-    pub(super) fn lock_bytes(&self) -> MutexGuard<'_, Vec<u8>> {
-        self.bytes.lock().unwrap()
-    }
-}
-
-impl Write for FrameWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.bytes.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        if self.defer_flush.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        let mut bytes = self.bytes.lock().unwrap();
+    /// 查询光标时即使在同步帧内也必须先发出 DSR。
+    pub(super) fn flush_pending(&mut self) -> io::Result<()> {
         let mut out = io::stdout().lock();
-        let result = if bytes.is_empty() {
-            Ok(())
-        } else {
-            let r = out.write_all(&bytes);
-            bytes.clear();
-            r
-        };
+        let result = out.write_all(&self.bytes);
+        self.bytes.clear();
         result?;
         out.flush()
     }
 }
 
+impl Write for FrameWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.defer_flush {
+            Ok(())
+        } else {
+            self.flush_pending()
+        }
+    }
+}
+
 pub(super) struct ManagedTerminal {
     pub(super) terminal: Terminal<HyperlinkBackend>,
-    defer_flush: Arc<AtomicBool>,
+    pub(super) session: Rc<TerminalSession>,
     prev_links: Arc<ScreenLinkMap>,
     inline_scope_seq: u32,
 }
@@ -75,11 +112,13 @@ impl ManagedTerminal {
     }
 
     pub(super) fn draw_synced(&mut self, app: &mut AppState) -> io::Result<()> {
-        self.terminal
-            .backend_mut()
-            .writer_mut()
-            .write_all(BEGIN_SYNCHRONIZED_OUTPUT.as_bytes())?;
-        self.defer_flush.store(true, Ordering::Relaxed);
+        let writer = self.terminal.backend_mut().writer_mut();
+        // 同一批通知只发一组查询；响应由 EventStream 异步接收，绘制绝不等颜色回包。
+        if self.session.query_colors.take() {
+            writer.write_all(QUERY_TERMINAL_COLORS.as_bytes())?;
+        }
+        writer.write_all(BEGIN_SYNCHRONIZED_OUTPUT.as_bytes())?;
+        writer.defer_flush = true;
 
         let link_handle = self.terminal.backend().link_state();
         let prev_links = Arc::clone(&self.prev_links);
@@ -109,8 +148,8 @@ impl ManagedTerminal {
             Ok(())
         };
 
-        self.defer_flush.store(false, Ordering::Relaxed);
         let writer = self.terminal.backend_mut().writer_mut();
+        writer.defer_flush = false;
         let end_res = writer
             .write_all(END_SYNCHRONIZED_OUTPUT.as_bytes())
             .and_then(|()| writer.flush());
@@ -120,18 +159,11 @@ impl ManagedTerminal {
     }
 }
 
-pub(super) type BufferedTerminal = ManagedTerminal;
-
-pub(super) async fn poll_term_event(
-    stream: Option<&mut EventStream>,
-) -> Option<std::io::Result<TermEvent>> {
-    match stream {
-        Some(s) => s.next().await,
-        None => std::future::pending().await,
-    }
-}
-
-pub(super) fn handle_term_event_dirty(app: &mut AppState, ev: TermEvent) -> (AppAction, bool) {
+pub(super) fn handle_term_event_dirty(
+    app: &mut AppState,
+    ev: TermEvent,
+    session: &TerminalSession,
+) -> (AppAction, bool) {
     match ev {
         TermEvent::Key(key) => {
             if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
@@ -177,12 +209,40 @@ pub(super) fn handle_term_event_dirty(app: &mut AppState, ev: TermEvent) -> (App
             app.handle_paste(&data);
             (AppAction::None, true)
         }
-        TermEvent::Resize(_, _) => (AppAction::None, true),
-        TermEvent::FocusGained => {
+        TermEvent::Csi(Csi::Mode(Mode::ReportTheme(mode))) => {
+            session.query_colors.set(true);
+            let mut colors = app.probed_colors.clone();
+            colors.reported_theme = Some(mode);
+            app.apply_terminal_colors(colors);
+            (AppAction::None, true)
+        }
+        TermEvent::Osc(Osc::ChangeDynamicColors(slot, values)) => {
+            let mut colors = app.probed_colors.clone();
+            for (index, value) in values.into_iter().enumerate() {
+                let ColorOrQuery::Color(rgb) = value else {
+                    continue;
+                };
+                let color = Some(Rgb8::new(rgb.red, rgb.green, rgb.blue));
+                match (slot, index) {
+                    (DynamicColorNumber::TextForegroundColor, 0) => colors.foreground = color,
+                    (DynamicColorNumber::TextBackgroundColor, 0)
+                    | (DynamicColorNumber::TextForegroundColor, 1) => colors.background = color,
+                    _ => break,
+                }
+            }
+            let dirty = colors != app.probed_colors;
+            if dirty {
+                app.apply_terminal_colors(colors);
+            }
+            (AppAction::None, dirty)
+        }
+        TermEvent::Csi(_) | TermEvent::Osc(_) | TermEvent::Dcs(_) => (AppAction::None, false),
+        TermEvent::WindowResized(_) => (AppAction::None, true),
+        TermEvent::FocusIn => {
             app.terminal_focused = true;
             (AppAction::None, false)
         }
-        TermEvent::FocusLost => {
+        TermEvent::FocusOut => {
             app.terminal_focused = false;
             (AppAction::None, false)
         }
@@ -214,20 +274,26 @@ pub(super) fn process_loop_ui_msg_dirty(
     (AppAction::None, !can_defer_to_reveal)
 }
 
-pub(super) fn create_terminal(mode: ScreenMode) -> Result<BufferedTerminal, std::io::Error> {
-    let defer_flush = Arc::new(AtomicBool::new(false));
-    let backend = HyperlinkBackend::new(FrameWriter {
-        bytes: Arc::new(Mutex::new(Vec::with_capacity(64 * 1024))),
-        defer_flush: Arc::clone(&defer_flush),
-    });
+pub(super) fn create_terminal(
+    mode: ScreenMode,
+    session: &Rc<TerminalSession>,
+) -> io::Result<ManagedTerminal> {
+    let backend = HyperlinkBackend::new(
+        FrameWriter {
+            bytes: Vec::with_capacity(64 * 1024),
+            defer_flush: false,
+        },
+        Rc::clone(session),
+    );
     let terminal = match mode {
         ScreenMode::Fullscreen => {
             let mut t = Terminal::new(backend)?;
-            t.clear()?;
+            // 新副屏不需要保存原光标，避免无谓的 DSR 查询。
+            ratatui::backend::Backend::clear(t.backend_mut())?;
             t
         }
         ScreenMode::Inline => {
-            let (_, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+            let rows = session.guard.borrow().dimensions()?.rows;
             let viewport_h = rows.clamp(7, 14);
             Terminal::with_options(
                 backend,
@@ -239,7 +305,7 @@ pub(super) fn create_terminal(mode: ScreenMode) -> Result<BufferedTerminal, std:
     };
     Ok(ManagedTerminal {
         terminal,
-        defer_flush,
+        session: Rc::clone(session),
         prev_links: Arc::new(ScreenLinkMap::default()),
         inline_scope_seq: 1,
     })

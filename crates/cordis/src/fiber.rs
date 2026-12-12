@@ -265,7 +265,6 @@ async fn wait_watch_value(mut rx: watch::Receiver<bool>, target: bool) {
 }
 
 struct EffectInner {
-    #[allow(dead_code)]
     label: String,
     fiber: Weak<FiberInner>,
     lifecycle: EffectLifecycle<Cleanup>,
@@ -727,7 +726,8 @@ impl Fiber {
                             fiber.mutable.lock().unwrap().disposables.remove(sn);
                         }
                         if let Some(root) = fiber.root.upgrade() {
-                            root.logger.error(&err);
+                            root.logger
+                                .error(format_args!("effect {}: {err}", record.label));
                         }
                     }
                     let _ = record.done_tx.send(true);

@@ -85,7 +85,6 @@ fn apply_cli_overrides_to_route(
 ) {
     if let Some(proto) = effective_protocol {
         route.protocol = proto;
-        route.unsupported_api = None;
     }
     if let Some(url) = effective_base_url {
         route.base_url = Some(url.to_string());
@@ -96,7 +95,7 @@ fn apply_cli_overrides_to_route(
     route.model = Some(active_model.to_string());
     if let Some(m) = route.models.iter_mut().find(|m| m.id == active_model) {
         if let Some(proto) = effective_protocol {
-            m.api = Some(proto.as_str().to_string());
+            m.api = Some(proto);
         }
         if let Some(url) = effective_base_url {
             m.base_url = Some(url.to_string());
@@ -345,7 +344,6 @@ pub struct EnvLlmOverride {
     pub openai_api_key: Option<String>,
     pub anthropic_api_key: Option<String>,
     pub deepseek_api_key: Option<String>,
-    pub openrouter_api_key: Option<String>,
 }
 
 impl EnvLlmOverride {
@@ -370,7 +368,6 @@ impl EnvLlmOverride {
         let openai_api_key = clean("OPENAI_API_KEY");
         let anthropic_api_key = clean("ANTHROPIC_API_KEY");
         let deepseek_api_key = clean("DEEPSEEK_API_KEY");
-        let openrouter_api_key = clean("OPENROUTER_API_KEY");
         let (provider_api_key, provider_hint) = if let Some(k) = openai_api_key.clone() {
             (Some(k), Some(EnvProviderKind::Openai))
         } else if let Some(k) = anthropic_api_key.clone() {
@@ -391,7 +388,6 @@ impl EnvLlmOverride {
             openai_api_key,
             anthropic_api_key,
             deepseek_api_key,
-            openrouter_api_key,
         })
     }
 }
@@ -406,6 +402,26 @@ pub struct ResolvedLlmRouter {
 
 #[cfg(feature = "router")]
 impl ResolvedLlmRouter {
+    pub fn mock() -> Self {
+        let route = ProviderRouteConfig::mock();
+        Self {
+            active_provider: "mock".into(),
+            active_model: route.default_model_id(),
+            router: RouterConfig {
+                providers: [("mock".into(), route)].into(),
+            },
+        }
+    }
+
+    pub fn reselect(router: RouterConfig, previous: &str) -> Option<Self> {
+        let active_provider = select_configured_provider(&router, Some(previous), None)?;
+        let active_model = router.providers[&active_provider].default_model_id();
+        Some(Self {
+            router,
+            active_provider,
+            active_model,
+        })
+    }
     /// 验证激活的 provider / model / 协议与凭据是否完整就绪，返回解析后的原始凭据以供脱敏登记。
     pub fn validate_active_route(&self) -> Result<Option<String>, LlmError> {
         let Some(route) = self.router.providers.get(&self.active_provider) else {
@@ -414,18 +430,6 @@ impl ResolvedLlmRouter {
                 format!("provider \"{}\" not found in router", self.active_provider),
             ));
         };
-        if let Some(ref api) = route.unsupported_api {
-            return Err(LlmError::invalid_request(format!(
-                "unsupported api \"{api}\" on provider \"{}\"",
-                self.active_provider
-            )));
-        }
-        if route.protocol == ProtocolKind::Mock {
-            return Err(LlmError::invalid_request(format!(
-                "mock protocol is disabled in headless mode on provider \"{}\"",
-                self.active_provider
-            )));
-        }
         let Some(model_id) = self
             .active_model
             .as_deref()
@@ -437,17 +441,11 @@ impl ResolvedLlmRouter {
                 self.active_provider
             )));
         };
-        if let Some(m) = route.models.iter().find(|m| m.id == model_id)
-            && let Some(ref m_api) = m.api
-        {
-            match parse_protocol_api(m_api) {
-                Ok(ProtocolKind::Mock) | Err(_) => {
-                    return Err(LlmError::invalid_request(format!(
-                        "unsupported api \"{m_api}\" on model \"{model_id}\""
-                    )));
-                }
-                Ok(_) => {}
-            }
+        if route.protocol_for(Some(model_id)) == ProtocolKind::Mock {
+            return Err(LlmError::invalid_request(format!(
+                "mock protocol is disabled in headless mode on provider \"{}\"",
+                self.active_provider
+            )));
         }
         mizar_llm_router::resolve_credential(
             &self.active_provider,
@@ -590,7 +588,6 @@ impl LoadedMizarConfig {
                     "messages" | "anthropic" | "anthropic-messages" => {
                         ProviderRouteConfig::anthropic_messages("API_KEY")
                     }
-                    "deepseek" => ProviderRouteConfig::deepseek_completions("API_KEY"),
                     _ => match env_hint {
                         Some(EnvProviderKind::Deepseek) => {
                             ProviderRouteConfig::deepseek_completions("DEEPSEEK_API_KEY")

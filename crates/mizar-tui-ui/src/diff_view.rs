@@ -8,11 +8,6 @@ use crate::editor::truncate_right_display;
 use crate::markdown::{RenderedLine, clip_spans_to_width, wrap_styled_spans_rich};
 use crate::theme::Theme;
 
-/// 使用 `similar` 进行行内词级 Diff 渲染（隔离共同前导缩进，宽屏可切分双栏）。
-pub fn render_diff_rich(diff_text: &str, max_width: usize, theme: &Theme) -> Vec<RenderedLine> {
-    render_diff_preview(diff_text, max_width, theme, usize::MAX).lines
-}
-
 pub struct DiffPreview {
     pub lines: Vec<RenderedLine>,
     pub total_visual_rows: usize,

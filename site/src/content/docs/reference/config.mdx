@@ -18,7 +18,7 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时全部跳�
 
 1. **全局配置**：`~/.mizar/settings.json`（可通过 `MIZAR_HOME` 重定向）
 2. **项目配置**：`<workspace>/.mizar/settings.json`
-3. **运行期写回**：在 TUI 中通过 `/settings` 开关模块、主题、思考强度或审批模式时，会原子更新对应字段回配置文件。
+3. **运行期写回**：`/settings` 显示启动时选定的文件：有项目设置文件就写项目，否则写全局。模块开关只改目标 ID；项目不能启用被全局禁用的模块。
 
 合并原则为双轨制：
 - **标量与嵌套对象**（如 `defaultModel`、`compaction.triggerRatio`、`ui.theme`）：项目层深度逐字段覆写全局层。
@@ -34,7 +34,7 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时全部跳�
 | :--- | :--- | :--- | :--- |
 | `defaultProvider` | `string` | `null` | 默认提供方 ID（对应内置名或 `models.json` 键名） |
 | `defaultModel` | `string` | `null` | 默认模型 ID |
-| `reasoningEffort` | `string` | `null` | 默认思考强度（兼容别名 `defaultThinkingLevel`）：`off`..`max` |
+| `reasoningEffort` | `string` | `null` | 默认思考强度：`off`..`max` |
 | `maxSteps` | `number` | `null`（不限） | 单轮内最大工具步数上限 |
 | `personality` | `string` | `null` | 在身份定位之后插入显式配置的沟通风格文本（省略、空串或纯空白均占 `0` 字节） |
 | `toolsPreset` | `string` | `"minimal"` | 工具集预设：`"minimal"` \| `"minimal-coding"` \| `"all"` \| `"read-only"` \| `"readonly"` |
@@ -137,7 +137,7 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时全部跳�
 
 加入 `disabledPlugins` 后会在装配或运行期停止对应 Fiber（可在 TUI `/settings` 实时热启停）：
 
-`compaction`、`tool-time`、`tool-fs`、`tools-coding`、`tool-search`、`codemode`、`mcp`、`skills`、`instructions`、`session-title`、`trajectory`、`repeat-guard`
+`compaction`、`tools-coding`、`tool-search`、`codemode`、`mcp`、`skills`、`instructions`、`session-title`、`trajectory`、`repeat-guard`
 
 ### 2. 官方宿主 / TUI 扩展 ID（10 个 `KNOWN_HOST_EXTENSION_IDS`）
 

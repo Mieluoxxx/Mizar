@@ -2,32 +2,37 @@
 //!
 //! 不需要 API Key，用几条规则模拟「决定调工具 → 拿到结果 → 回答」。
 
-use std::sync::Arc;
 use std::time::Duration;
 
-use cordis::{BoxError, BoxFuture, Cleanup, Context, Inject, Plugin};
 use futures::channel::mpsc;
 use mizar_llm::{
-    BoxChunkStream, FinishReason, GenerateOptions, LlmAdapter, LlmContextExt, LlmError, Message,
-    ModelInfo, ProviderInfo, StreamChunk, ToolCall, now_millis,
+    BoxChunkStream, FinishReason, GenerateOptions, LlmAdapter, LlmError, Message, ModelInfo,
+    ProviderInfo, StreamChunk, ToolCall, now_millis,
 };
 
 pub struct MockAdapter;
 
-const MOCK_TOOL_RULES: &[(&[&str], &str, &str)] = &[
-    (&["时间", "几点", "日期"], "get_time", "{}"),
-    (&["文件", "目录", "项目"], "list_dir", r#"{"path":"."}"#),
-    (&["文件", "目录", "项目"], "find", r#"{"pattern":"*"}"#),
-    (
-        &["搜索", "查找", "grep"],
-        "grep",
-        r#"{"pattern":"Cargo","literal":true}"#,
-    ),
-];
-
-fn contains_any(text: &str, patterns: &[&str]) -> bool {
-    patterns.iter().any(|p| text.contains(p))
+struct MockToolRule {
+    name: &'static str,
+    keywords: &'static [&'static str],
+    arguments: &'static str,
+    example: &'static str,
 }
+
+const MOCK_TOOL_RULES: &[MockToolRule] = &[
+    MockToolRule {
+        name: "find",
+        keywords: &["文件", "目录", "项目"],
+        arguments: r#"{"pattern":"*"}"#,
+        example: "项目里有哪些文件",
+    },
+    MockToolRule {
+        name: "grep",
+        keywords: &["搜索", "查找", "grep"],
+        arguments: r#"{"pattern":"Cargo","literal":true}"#,
+        example: "搜索 Cargo",
+    },
+];
 
 impl LlmAdapter for MockAdapter {
     fn info(&self) -> Option<ProviderInfo> {
@@ -49,7 +54,9 @@ impl LlmAdapter for MockAdapter {
     fn stream(&self, options: GenerateOptions) -> BoxChunkStream {
         let (tx, rx) = mpsc::unbounded();
         tokio::spawn(async move {
-            let has = |name: &str| options.tools.iter().any(|t| t.name == name);
+            let rules = MOCK_TOOL_RULES
+                .iter()
+                .filter(|rule| options.tools.iter().any(|tool| tool.name == rule.name));
             let reply = match options.messages.last().map(AsRef::as_ref) {
                 Some(Message::Tool { content, .. }) => format!(
                     "工具返回了结果：\n\n{content}\n\n（这是离线假模型的回答。设置环境变量 API_KEY 后会改用真实模型。）"
@@ -77,16 +84,17 @@ impl LlmAdapter for MockAdapter {
                             _ => None,
                         })
                         .unwrap_or_else(|| msg.text_content());
-                    if let Some((_, name, args)) = MOCK_TOOL_RULES
-                        .iter()
-                        .find(|(patterns, name, _)| has(name) && contains_any(&content, patterns))
-                    {
+                    if let Some(rule) = rules.clone().find(|rule| {
+                        rule.keywords
+                            .iter()
+                            .any(|keyword| content.contains(keyword))
+                    }) {
                         let _ = tx.unbounded_send(Ok(StreamChunk::tool_call(
                             0,
                             ToolCall {
                                 id: format!("call_{}", now_millis()),
-                                name: (*name).to_string(),
-                                arguments: (*args).to_string(),
+                                name: rule.name.to_string(),
+                                arguments: rule.arguments.to_string(),
                             },
                         )));
                         let _ = tx.unbounded_send(Ok(StreamChunk::Finish {
@@ -99,10 +107,21 @@ impl LlmAdapter for MockAdapter {
                         format!(
                             "已收到 {image_count} 张图片（当前为离线假模型，无法真实识图；设置环境变量 API_KEY 后会改用真实模型）。"
                         )
-                    } else if has("find") || has("grep") || has("read") {
-                        "你好，我是离线假模型。当前环境已挂载编码工具，可以试试：\n- 问我「项目里有哪些文件」（触发 `find`）\n- 问我「搜索 Cargo」（触发 `grep`）\n\n设置环境变量 API_KEY 后，就会换成真正的模型。".to_string()
                     } else {
-                        "你好，我是离线假模型，只会两件事：\n- 问我「现在几点」，我会调用 get_time\n- 问我「项目里有哪些文件」，我会调用 list_dir\n\n设置环境变量 API_KEY 后，就会换成真正的模型。".to_string()
+                        let mut reply = String::from("你好，我是离线假模型。");
+                        let mut rules = rules.peekable();
+                        if rules.peek().is_none() {
+                            reply.push_str("当前没有可演示的工具。");
+                        } else {
+                            reply.push_str("可以试试：");
+                            for rule in rules {
+                                reply.push_str(&format!(
+                                    "\n- 问我「{}」（触发 `{}`）",
+                                    rule.example, rule.name
+                                ));
+                            }
+                        }
+                        reply
                     }
                 }
                 None => String::new(),
@@ -134,36 +153,5 @@ impl LlmAdapter for MockAdapter {
             }));
         });
         Box::pin(rx)
-    }
-}
-
-#[derive(Default, Clone, Copy)]
-pub struct MockPlugin;
-
-impl Plugin for MockPlugin {
-    type Config = ();
-
-    fn name(&self) -> Option<&str> {
-        Some("llm-mock")
-    }
-
-    fn inject(&self) -> Inject {
-        Inject::from(["llm"])
-    }
-
-    fn apply(
-        &self,
-        ctx: Context,
-        _config: Self::Config,
-    ) -> BoxFuture<'static, Result<Option<Cleanup>, BoxError>> {
-        Box::pin(async move {
-            let llm = ctx.llm()?;
-            ctx.effect("llm-mock.registerAdapter", || {
-                Ok::<_, mizar_llm::LlmError>(Some(
-                    llm.register_adapter("mock", Arc::new(MockAdapter))?,
-                ))
-            })?;
-            Ok(None)
-        })
     }
 }

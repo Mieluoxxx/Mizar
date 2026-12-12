@@ -11,7 +11,7 @@ order: 10
 
 | 症状 / 报错 | 常见原因 | 解决方案 |
 | :--- | :--- | :--- |
-| `no LLM provider or route configured` | 既无环境变量密钥，也无 `models.json` 且未指定 `--provider mock` | 导出 `API_KEY` + `BASE_URL` + `MODEL`，或用 `mizar --provider mock --model mock-v1` |
+| `no LLM provider or route configured` | 既无环境变量密钥，也无 `models.json` 且未指定 `--mock` | 导出 `API_KEY` + `BASE_URL` + `MODEL`，或用 `mizar --mock --read-only` |
 | `unknown provider "<name>"` | `--provider` 名称既不是四大内置提供方，也不在 `models.json` 中 | 检查 `models.json` 键名拼写，或配合 `--protocol` 与 `--base-url` 临时指定路由 |
 | 企业内网 / HTTPS 代理报 TLS 证书验证失败 | 自签名根证书未注入 Rust `reqwest` 客户端信任链 | 导出 `SSL_CERT_FILE`、`CURL_CA_BUNDLE`、`REQUESTS_CA_BUNDLE` 或 `NODE_EXTRA_CA_CERTS` 指向企业 `.pem` 根证书 |
 | 内网无外网时启动停顿等待检查更新 | 启动后台检查 GitHub Releases 超时（6s） | 设置 `export MIZAR_OFFLINE=1` 或 `export MIZAR_SKIP_VERSION_CHECK=1` |

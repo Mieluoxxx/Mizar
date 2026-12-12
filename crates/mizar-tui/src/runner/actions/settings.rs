@@ -3,15 +3,13 @@
 use std::path::Path;
 
 use cordis::Context;
-use crossterm::event::EventStream;
-use mizar_agent_spine::resolve_global_settings_path;
 use mizar_client::settings::{
-    apply_runtime_setting_change, persist_setting_change, toggle_spine_module,
+    apply_runtime_setting_change, persist_setting_change_to, toggle_spine_module,
 };
 use mizar_tui_ui::app::{AppState, NoticeLevel, truncate_display};
 use mizar_tui_ui::hyperlink::{parse_local_file_path, sanitize_link_url};
 use mizar_tui_ui::selection::copy_to_clipboard;
-use mizar_tui_ui::terminal::{ScreenMode, set_mouse_capture_enabled, switch_terminal_modes};
+use mizar_tui_ui::terminal::ScreenMode;
 
 use super::{ActionCtx, request_panel_refresh};
 use crate::clipboard;
@@ -67,15 +65,18 @@ impl ActionCtx<'_> {
         if previous == ScreenMode::Inline {
             self.terminal.clear_inline_viewport()?;
         }
-        // Inline 初始化和 Fullscreen 的 clear 都可能查询光标，不能与 EventStream 并发读 stdin。
-        let had_stream = self.term_stream.take().is_some();
-        let rebuilt =
-            switch_terminal_modes(next_mode, capture).and_then(|()| create_terminal(next_mode));
+        let session = &self.terminal.session;
+        session.pause();
+        let switched = session
+            .guard
+            .borrow_mut()
+            .switch_terminal_modes(next_mode, capture);
+        let rebuilt = switched.and_then(|()| create_terminal(next_mode, session));
         if rebuilt.is_err() {
-            let _ = switch_terminal_modes(previous, self.app.viewport.mouse_capture_enabled);
-        }
-        if had_stream {
-            *self.term_stream = Some(EventStream::new());
+            let _ = session
+                .guard
+                .borrow_mut()
+                .switch_terminal_modes(previous, self.app.viewport.mouse_capture_enabled);
         }
         self.app.selection.clear();
         self.app.item_cache.clear();
@@ -107,7 +108,12 @@ impl ActionCtx<'_> {
             "ui.mouseCapture" => {
                 let enabled = value == "true";
                 self.app.viewport.mouse_capture_enabled = enabled;
-                let _ = set_mouse_capture_enabled(enabled);
+                let _ = self
+                    .terminal
+                    .session
+                    .guard
+                    .borrow_mut()
+                    .set_mouse_capture_enabled(enabled);
             }
             "ui.sidePanelOpen" => {
                 if self.app.features.side_panel && self.app.side_panel.open {
@@ -124,9 +130,12 @@ impl ActionCtx<'_> {
     pub(super) fn open_settings(&mut self, initial_query: Option<String>) {
         self.app.pending_settings_model_pick = None;
         let items = crate::runner::build_settings_entries(self.ctx, self.app);
-        let save_hint = resolve_global_settings_path()
+        let save_hint = self
+            .config
+            .settings_path
+            .as_deref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "~/.mizar/settings.json".to_string());
+            .unwrap_or_else(|| "仅本次会话".to_string());
         self.app
             .overlay
             .open_settings(items, initial_query, save_hint);
@@ -134,11 +143,23 @@ impl ActionCtx<'_> {
 
     pub(super) async fn apply_setting(&mut self, key: String, value: String) {
         if let Some(plugin_id) = key.strip_prefix("plugin.") {
-            let settings_path = resolve_global_settings_path();
+            if value == "true"
+                && self
+                    .config
+                    .inherited_disabled_plugins
+                    .iter()
+                    .any(|id| id == plugin_id)
+            {
+                self.app.overlay.set_setting_toggle(&key, false);
+                self.app.set_flash(format!(
+                    "{plugin_id} 在全局 disabledPlugins 中已禁用，请先在全局配置中移除"
+                ));
+                return;
+            }
             apply_module_toggle_setting(
                 self.ctx,
                 self.app,
-                settings_path.as_deref(),
+                self.config.settings_path.as_deref(),
                 plugin_id,
                 value == "true",
             )
@@ -146,7 +167,9 @@ impl ActionCtx<'_> {
             return;
         }
         self.apply_host_setting_change(&key, &value);
-        if let Err(err) = persist_setting_change(&key, &value) {
+        if let Some(path) = self.config.settings_path.as_deref()
+            && let Err(err) = persist_setting_change_to(path, &key, &value)
+        {
             self.app.push_notice(
                 NoticeLevel::Warn,
                 format!("配置 `{key}` 已实时生效，但写入 settings.json 失败：{err}"),
@@ -170,7 +193,13 @@ impl ActionCtx<'_> {
 
     pub(super) fn set_mouse_capture(&mut self, enabled: bool) {
         self.app.viewport.mouse_capture_enabled = enabled;
-        if let Err(err) = set_mouse_capture_enabled(enabled) {
+        if let Err(err) = self
+            .terminal
+            .session
+            .guard
+            .borrow_mut()
+            .set_mouse_capture_enabled(enabled)
+        {
             self.app
                 .push_notice(NoticeLevel::Error, format!("切换鼠标捕捉失败：{err}"));
         } else if enabled {

@@ -95,6 +95,7 @@ pub struct UiSettings {
     pub screen_mode: Option<String>,
     pub show_thinking: Option<bool>,
     pub verbose_expanded: Option<bool>,
+    pub show_diagnostics: Option<bool>,
     pub side_panel_open: Option<bool>,
     pub mouse_capture: Option<bool>,
     pub approval_mode: Option<String>,
@@ -105,7 +106,6 @@ pub struct UiSettings {
 pub struct SettingsConfig {
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
-    #[serde(alias = "defaultThinkingLevel")]
     pub reasoning_effort: Option<ReasoningEffort>,
     pub max_steps: Option<usize>,
     pub personality: Option<String>,
@@ -115,7 +115,7 @@ pub struct SettingsConfig {
     #[serde(default)]
     pub exclude_tools: Vec<String>,
     /// 声明式屏蔽的内置可选 Cordis 模块 ID 列表（受保护核心模块不可禁用）。
-    #[serde(default, rename = "disabledPlugins")]
+    #[serde(default)]
     pub disabled_plugins: Vec<String>,
     pub restrict_to_workspace: Option<bool>,
     pub sessions_dir: Option<PathBuf>,
@@ -222,6 +222,7 @@ impl SettingsConfig {
             overlay_opt(&mut dst.screen_mode, ui.screen_mode);
             overlay_opt(&mut dst.show_thinking, ui.show_thinking);
             overlay_opt(&mut dst.verbose_expanded, ui.verbose_expanded);
+            overlay_opt(&mut dst.show_diagnostics, ui.show_diagnostics);
             overlay_opt(&mut dst.side_panel_open, ui.side_panel_open);
             overlay_opt(&mut dst.mouse_capture, ui.mouse_capture);
             overlay_opt(&mut dst.approval_mode, ui.approval_mode);
@@ -229,15 +230,10 @@ impl SettingsConfig {
     }
 }
 
-/// 解析全局 `settings.json` 路径（默认 `~/.mizar/settings.json`，受 `MIZAR_HOME` 覆盖）。
-pub fn resolve_global_settings_path() -> Option<PathBuf> {
-    crate::config::resolve_global_config_dir().map(|dir| dir.join("settings.json"))
-}
-
 /// 原子化增量修补 `settings.json`：仅更新调用方修改的键，完好保留其他手写字段。
 pub fn patch_settings_file(
     path: &Path,
-    patch: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+    patch: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut root_map = if path.exists() {
         let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -261,7 +257,7 @@ pub fn patch_settings_file(
         serde_json::Map::new()
     };
 
-    patch(&mut root_map);
+    patch(&mut root_map)?;
 
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -282,10 +278,23 @@ pub fn patch_settings_file(
     Ok(())
 }
 
-/// 原子回写 `settings.json` 中的 `"disabledPlugins"` 字段（自动排序去重并保留其余手写字段）。
-pub fn persist_disabled_plugins(path: &Path, disabled: &[String]) -> Result<(), String> {
-    let normalized = normalize_disabled_plugins(disabled.iter().cloned());
+/// 只修改本层的目标 ID，不把项目与全局合并后的运行时快照写回磁盘。
+pub fn persist_plugin_toggle(path: &Path, id: &str, enabled: bool) -> Result<(), String> {
     patch_settings_file(path, |root| {
-        root.insert("disabledPlugins".to_string(), serde_json::json!(normalized));
+        let mut ids = root
+            .remove("disabledPlugins")
+            .map(serde_json::from_value::<Vec<String>>)
+            .transpose()
+            .map_err(|e| format!("disabledPlugins: {e}"))?
+            .unwrap_or_default();
+        ids.retain(|s| s.trim() != id);
+        if !enabled {
+            ids.push(id.to_owned());
+        }
+        root.insert(
+            "disabledPlugins".into(),
+            serde_json::json!(normalize_disabled_plugins(ids)),
+        );
+        Ok(())
     })
 }

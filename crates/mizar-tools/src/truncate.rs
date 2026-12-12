@@ -140,58 +140,6 @@ pub fn truncate_head(content: &str, max_lines: usize, max_bytes: usize) -> Trunc
     }
 }
 
-/// 尾部截断：用于 `bash` 等命令输出，保留最近输出；若最后一行本身超过 `max_bytes` 则保留其合法 UTF-8 尾部。
-pub fn truncate_tail(content: &str, max_lines: usize, max_bytes: usize) -> TruncateResult {
-    let total_bytes = content.len();
-    let lines: Vec<&str> = content.split('\n').collect();
-    let total_lines = lines.len();
-
-    if total_lines <= max_lines && total_bytes <= max_bytes {
-        return TruncateResult::unchanged(content, total_lines, total_bytes);
-    }
-
-    let mut selected: Vec<&str> = Vec::new();
-    let mut bytes_used = 0usize;
-    let mut truncated_by = TruncatedBy::Lines;
-    let mut last_line_partial = false;
-
-    for line in lines.iter().rev() {
-        if selected.len() >= max_lines {
-            truncated_by = TruncatedBy::Lines;
-            break;
-        }
-        let add_bytes = line.len() + usize::from(!selected.is_empty());
-        if bytes_used + add_bytes > max_bytes {
-            truncated_by = TruncatedBy::Bytes;
-            if selected.is_empty() {
-                let tail = slice_utf8_tail(line, max_bytes);
-                selected.push(tail);
-                last_line_partial = true;
-            }
-            break;
-        }
-        selected.push(*line);
-        bytes_used += add_bytes;
-    }
-
-    selected.reverse();
-    let output_lines = selected.len();
-    let joined = selected.join("\n");
-    let output_bytes = joined.len();
-
-    TruncateResult {
-        content: joined,
-        truncated: true,
-        truncated_by: Some(truncated_by),
-        total_lines,
-        total_bytes,
-        output_lines,
-        output_bytes,
-        last_line_partial,
-        first_line_exceeds_limit: false,
-    }
-}
-
 /// 截断单行过长文本（按字节数），保证输出总字节数不超过 `max_bytes` 且落在合法 UTF-8 边界。
 pub fn truncate_line_bytes(line: &str, max_bytes: usize) -> (String, bool) {
     if line.len() <= max_bytes {

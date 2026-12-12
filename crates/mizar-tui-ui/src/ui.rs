@@ -19,7 +19,7 @@ mod tool_card;
 mod transcript;
 mod welcome;
 
-pub use transcript::{build_item_lines_for_scrollback, build_item_lines_for_scrollback_at};
+pub use transcript::build_item_lines_for_scrollback_at;
 pub(crate) use welcome::WelcomeCache;
 pub use welcome::build_welcome_lines_for_scrollback;
 

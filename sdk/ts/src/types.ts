@@ -53,20 +53,20 @@ export interface ImageAttachment {
 }
 
 export interface TokenUsage {
-  input_tokens: number;
-  output_tokens: number;
-  total_tokens?: number;
-  cache_read_tokens?: number;
-  cache_write_tokens?: number;
-  reasoning_tokens?: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  reasoningTokens?: number;
 }
 
 export interface ModelInfo {
   id: string;
   name: string;
-  context_window?: number;
-  max_tokens?: number;
-  reasoning_efforts?: ReasoningEffort[];
+  contextWindow?: number;
+  maxTokens?: number;
+  reasoningEfforts?: ReasoningEffort[];
   input?: string[];
 }
 
@@ -83,8 +83,8 @@ export type ToolExecutionMode = "sequential" | "parallel";
 export interface ToolNamespace {
   name: string;
   aliases?: string[];
-  description?: string;
-  instructions?: string;
+  description?: string | null;
+  instructions?: string | null;
 }
 
 export interface ToolAnnotations {
@@ -165,7 +165,7 @@ export interface SessionHeader {
   compactedUpToSeq?: number;
 }
 
-export type BridgeToolsMode = "none" | "legacy" | "coding";
+export type BridgeToolsMode = "none" | "coding";
 
 export interface BridgeReadyEvent {
   protocolVersion: string;
@@ -173,7 +173,7 @@ export interface BridgeReadyEvent {
   workspace: string;
   isolated: boolean;
   mockMode: boolean;
-  toolsMode?: BridgeToolsMode;
+  toolsMode: BridgeToolsMode;
   activeProvider: string;
   activeModel: string | null;
 }
@@ -184,7 +184,7 @@ export interface RuntimeInfoResponse {
   workspace: string;
   isolated: boolean;
   mockMode: boolean;
-  toolsMode?: BridgeToolsMode;
+  toolsMode: BridgeToolsMode;
   activeProvider: string;
   activeModel: string | null;
   providers: ProviderInfo[];

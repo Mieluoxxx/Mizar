@@ -248,21 +248,6 @@ pub(in crate::runner) fn apply_prepared_paste(app: &mut AppState, result: Prepar
     }
 }
 
-pub async fn apply_clipboard_content(
-    app: &mut AppState,
-    workspace: &Path,
-    result: Result<clipboard::ClipboardContent, clipboard::ClipboardError>,
-) {
-    if !app.features.clipboard {
-        app.set_flash(CLIPBOARD_DISABLED_FLASH);
-        return;
-    }
-    let available = mizar_llm::MAX_IMAGES_PER_MESSAGE.saturating_sub(app.input.image_count());
-    let target = PasteTarget::for_app(app);
-    let paste = prepare_paste(workspace.to_owned(), available, target, result).await;
-    apply_prepared_paste(app, paste);
-}
-
 pub(in crate::runner) type PasteJobs = tokio::task::JoinSet<(u64, PreparedPaste)>;
 
 impl ActionCtx<'_> {
@@ -272,7 +257,7 @@ impl ActionCtx<'_> {
             return;
         }
         if candidate.is_none() && clipboard::native_unreachable() {
-            *self.term_stream = None;
+            self.terminal.session.pause();
         }
         let workspace = self.app.workspace.clone();
         let generation = self.app.revisions.session;

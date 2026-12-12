@@ -20,7 +20,7 @@ use mizar_client_core::{
 };
 use mizar_llm::{ImageAttachment, LlmContextExt, MAX_IMAGES_PER_MESSAGE};
 use mizar_session::SessionEvent;
-use mizar_tools_coding::path_utils::resolve_read_path;
+use mizar_tools_coding::path_utils::resolve_read_path_with_extra;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -329,7 +329,7 @@ async fn try_resolve_mention(
     raw: &str,
     restrict_to_workspace: bool,
 ) -> Option<(PathBuf, std::fs::Metadata)> {
-    let path = resolve_read_path(workspace, raw, restrict_to_workspace)
+    let path = resolve_read_path_with_extra(workspace, raw, restrict_to_workspace, &[])
         .await
         .ok()?;
     let meta = tokio::fs::metadata(&path).await.ok()?;

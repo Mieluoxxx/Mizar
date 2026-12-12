@@ -108,21 +108,9 @@ impl Plugin for ApprovalGatePlugin {
 
 /// 判断给定工具在 `Ask` 模式下是否需要向用户请求交互审批（只读工具自动豁免）。
 pub fn tool_needs_approval(ctx: &Context, tool_name: &str) -> bool {
-    if let Some(rt) = ctx.get::<ToolRuntime>("tools")
-        && let Some(info) = rt.list_all().into_iter().find(|i| i.name == tool_name)
-    {
-        return !info.annotations.read_only;
-    }
-    !matches!(
-        tool_name,
-        "read"
-            | "grep"
-            | "find"
-            | "ls"
-            | "tool_search"
-            | "mcp_list_resources"
-            | "mcp_read_resource"
-    )
+    !ctx.get::<ToolRuntime>("tools").is_some_and(|rt| {
+        rt.has_matching_tool(|tool| tool.name == tool_name && tool.annotations.read_only)
+    })
 }
 
 /// 注册 `tools/pre-execute` 审批瀑布流钩子，并通过 `mpsc::UnboundedSender<ClientEvent>` 投递弹窗请求。

@@ -4,10 +4,10 @@ Official zero-runtime-dependency TypeScript SDK for driving the Mizar long-lived
 
 ## Installation
 
-Install directly from a Mizar GitHub Release tarball (for example `v0.2.10`):
+Install directly from a Mizar GitHub Release tarball (for example `v0.3.0`):
 
 ```sh
-pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.2.10/mizar-sdk-v0.2.10.tgz
+pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.3.0/mizar-sdk-v0.3.0.tgz
 ```
 
 Pre-download and SHA-256 verify the matching `mizar` binary for your platform:
@@ -18,6 +18,8 @@ pnpm exec mizar-sdk install
 
 ## Quick Start
 
+Configure a provider before starting the Bridge, or pass `mock: true` for an offline demo. Missing routes no longer select a mock automatically. `reloadRouter` replaces the provider table; pass a nonempty `providers` object with `api`, `name` and `authHeader` as applicable. After reloading, query `runtime.info` for the current provider and model rather than reusing the startup handshake.
+
 ```ts
 import { MizarClient, ensureMizarBinary } from "@mizar/sdk";
 
@@ -25,7 +27,7 @@ await ensureMizarBinary();
 
 const client = new MizarClient({
   workspace: process.cwd(),
-  toolsMode: "coding", // "none" | "legacy" | "coding"
+  toolsMode: "coding", // "none" | "coding"
   onUnexpectedExit: ({ code, signal }) => {
     console.error(`mizar bridge exited unexpectedly: code=${code} signal=${signal}`);
   },

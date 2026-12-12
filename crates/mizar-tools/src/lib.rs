@@ -5,6 +5,7 @@
 //! - `tools/execute`      → 执行：可包一层超时、监控
 //! - `tools/post-execute` → 执行后：可改写结果或追加上下文提醒
 
+pub mod config;
 pub mod mutation_queue;
 pub mod truncate;
 pub use truncate::write_temp_bytes;
@@ -78,13 +79,13 @@ pub enum ToolExecutionMode {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct ToolAnnotations {
-    #[serde(rename = "readOnlyHint", alias = "read_only")]
+    #[serde(rename = "readOnlyHint")]
     pub read_only: bool,
-    #[serde(rename = "destructiveHint", alias = "destructive")]
+    #[serde(rename = "destructiveHint")]
     pub destructive: bool,
-    #[serde(rename = "idempotentHint", alias = "idempotent")]
+    #[serde(rename = "idempotentHint")]
     pub idempotent: bool,
-    #[serde(rename = "openWorldHint", alias = "open_world")]
+    #[serde(rename = "openWorldHint")]
     pub open_world: bool,
 }
 
@@ -1850,7 +1851,12 @@ impl ToolRuntime {
         if result.is_error
             && let Some(ref diag) = result.error
         {
-            self.ctx.logger_named("tools").warn(diag.format_for_log());
+            let logger = self.ctx.logger_named("tools");
+            if cancel.is_cancelled() || diag.code == "tool.cancelled" {
+                logger.debug(diag.format_for_log());
+            } else {
+                logger.warn(diag.format_for_log());
+            }
         }
 
         if result.images.len() > MAX_IMAGES_PER_MESSAGE {

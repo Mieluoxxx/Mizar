@@ -5,10 +5,10 @@ group: getting-started
 order: 1
 ---
 
-Mizar 是基于自研 **Cordis 微内核（34 个 Cargo Crate：29 个运行时/插件 + 5 个纯核心）** 构建的 Rust 终端 AI 编程 Agent，唯一可执行入口为 `mizar`。系统围绕「流式推理 → 并行/串行工具执行 → 只追加 JSONL 会话持久化 → KV Cache 前缀稳定」主循环设计，同时提供交互式双模 TUI 工作台、确定性无头 `exec` 模式以及长驻 stdio JSON-RPC 2.0 桥接模式 `mizar bridge`。
+Mizar 是基于自研 **Cordis 微内核（32 个 Cargo Crate：27 个运行时/插件 + 5 个纯核心）** 构建的 Rust 终端 AI 编程 Agent，唯一可执行入口为 `mizar`。系统围绕「流式推理 → 并行/串行工具执行 → 只追加 JSONL 会话持久化 → KV Cache 前缀稳定」主循环设计，同时提供交互式双模 TUI 工作台、确定性无头 `exec` 模式以及长驻 stdio JSON-RPC 2.0 桥接模式 `mizar bridge`。
 
 <Callout type="info" title="架构对齐说明">
-  本手册对应当前 **34-Crate Cordis 微内核架构（v0.2.10）**：对齐 Cordis 论文不变量（<code>arXiv:2608.25512</code>）、默认 <code>MinimalCoding</code> 4 核心工具、按需激活 QuickJS <code>codemode</code>（含事务 <code>store()</code> 与失败恢复摘要）、<code>&lt;available_skills&gt;</code> <code>&lt;location&gt;</code> 技能指针、热缓存感知尾部剪枝与 <code>Compaction B-5</code> 护栏、宽容单会话 JSONL + SHA-256 Blob + OS 内核 <code>flock</code> 写租约、Fullscreen/Inline 成对 OSC 8 超链接、全链路 <code>traceId</code> 错误诊断，以及支持多会话隔离、内核密钥脱敏与步间插话的 <code>mizar bridge</code>（JSON-RPC 2.0 v1.0 / 27 RPC）。
+  本手册对应当前 **32-Crate Cordis 微内核架构（v0.3.0）**：对齐 Cordis 论文不变量（<code>arXiv:2608.25512</code>）、默认 <code>MinimalCoding</code> 4 核心工具、按需激活 QuickJS <code>codemode</code>（含事务 <code>store()</code> 与失败恢复摘要）、<code>&lt;available_skills&gt;</code> <code>&lt;location&gt;</code> 技能指针、热缓存感知尾部剪枝与 <code>Compaction B-5</code> 护栏、宽容单会话 JSONL + SHA-256 Blob + OS 内核 <code>flock</code> 写租约、Fullscreen/Inline 成对 OSC 8 超链接、全链路 <code>traceId</code> 错误诊断，以及支持多会话隔离、内核密钥脱敏与步间插话的 <code>mizar bridge</code>（JSON-RPC 2.0 v1.0 / 27 RPC）。
 </Callout>
 
 ## 安装
@@ -35,7 +35,7 @@ cargo install --locked --path crates/mizar-tui`,
       lang: 'sh',
       code: `mizar update --check      # 仅检查最新版本
 mizar update              # 升级至最新正式版
-mizar update -v 0.2.10 -f  # 强制切换到指定版本
+mizar update -v 0.3.0 -f  # 强制切换到指定版本
 mizar install-tools       # 预装或校验托管 rg 与 fd`,
     },
   ]}
@@ -47,7 +47,7 @@ mizar install-tools       # 预装或校验托管 rg 与 fd`,
 
 <Steps>
   <li>
-    <strong>选择凭据方式（免 Key 演示或直连模型）</strong>：无 API Key 时可用内置离线 Mock 快速验证工具链；直连模型只需导出对应环境变量或配置 <code>~/.mizar/models.json</code>。
+    <strong>选择凭据方式（免 Key 演示或直连模型）</strong>：无 API Key 时可用 <code>--mock</code> 快速验证工具链；直连模型只需导出对应环境变量或配置 <code>~/.mizar/models.json</code>。
   </li>
   <li>
     <strong>启动终端或无头命令</strong>：不带提示词参数直接运行 <code>mizar</code> 进入交互式全屏工作台；传入 <code>exec</code> 或 <code>-p</code> 则运行单轮无头任务并打印最终结果。
@@ -62,7 +62,7 @@ mizar install-tools       # 预装或校验托管 rg 与 fd`,
     {
       label: '免 Key 离线演示',
       lang: 'sh',
-      code: `mizar --provider mock --model mock-v1`,
+      code: `mizar --mock --read-only`,
     },
     {
       label: 'DeepSeek / OpenAI',
@@ -91,7 +91,7 @@ mizar exec "解释 Cargo.toml 中的工作区结构"`,
 | `mizar bridge [OPTIONS]` | 桌面端、编辑器与自定义多会话宿主（配套 `@mizar/sdk`） | 严格 `\n` 切分 NDJSON JSON-RPC 2.0（v1.0）：27 正向 RPC、14 事件流、反向 `tool.invoke` / `yieldTurn` 与 `turn.steer` | 支持 `--tools-mode`、每会话隔离 `cwd`/`env`、内核 `secretEnv` 脱敏、差量工具策略与空闲 `session.unload` |
 
 <Callout type="tip" title="无显式路由时的行为">
-  交互式 <code>mizar</code> 在未配置任何凭据或 <code>~/.mizar/models.json</code> 时会自动回退到内置离线 Mock 演示路由；而无头 <code>mizar exec</code> 则严格返回 <code>NoRouteConfigured</code>，绝不静默发送空密钥请求。
+  未配置模型路由时启动报错。离线演示请用 <code>mizar --mock</code> 或 <code>mizar bridge --mock</code>；无头 <code>exec</code> 必须配置真实路由。
 </Callout>
 
 ## 继续阅读

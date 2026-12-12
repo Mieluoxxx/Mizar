@@ -19,7 +19,10 @@ use mizar_agent_spine::{
 };
 use mizar_client::mentions::{FileMentionsConfig, FileMentionsPlugin};
 use mizar_client_core::{ClientEvent, HostExtensionFlags, NoticeLevel};
-use mizar_llm::{ErrorDiagnostic, LlmError, LlmErrorCode, ReasoningEffort, ToDiagnostic};
+use mizar_llm::{
+    ErrorDiagnostic, LlmError, LlmErrorCode, ReasoningEffort, ToDiagnostic,
+    sanitize_diagnostic_text,
+};
 use mizar_llm_router::LlmRouter;
 use mizar_mcp::McpManager;
 use mizar_session::{
@@ -70,7 +73,6 @@ pub struct ExecConfig {
     pub isolated: bool,
     pub no_persist: bool,
     pub no_instructions: bool,
-    pub approve: bool,
     pub preset: Option<CodingToolsPreset>,
     pub include_tools: Option<Vec<String>>,
     pub exclude_tools: Vec<String>,
@@ -132,14 +134,8 @@ fn validate_non_blank_prompt(text: String, source: &str) -> Result<String, Strin
     Ok(text)
 }
 
-pub use mizar_llm::sanitize_diagnostic_text;
-
 /// 格式化单行诊断错误，保留 error code / HTTP status / provider message / retry_after_ms，
 /// 并兼容 Harbor `BaseInstalledAgent.ERROR_PATTERNS`（末尾匹配优先 `LastMatchWins`）。
-pub fn format_llm_error_diagnostic(err: &LlmError, secrets: &[String]) -> String {
-    format_sanitized_llm_error(err, sanitize_diagnostic_text(&err.message, secrets))
-}
-
 fn format_sanitized_llm_error(err: &LlmError, sanitized_msg: String) -> String {
     let lower = sanitized_msg.to_ascii_lowercase();
 
@@ -200,11 +196,6 @@ fn configure_exec_logger(app: &Context, secrets: Arc<[String]>) {
 }
 
 fn validate_exec_flags(cfg: &ExecConfig) -> Result<(), &'static str> {
-    if cfg.approve {
-        return Err(
-            "--approve is incompatible with non-interactive exec mode (code=invalid_request)",
-        );
-    }
     if let Some(ref target) = cfg.resume_session {
         if matches!(target, ResumeTarget::Picker) {
             return Err(
@@ -520,7 +511,7 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
     let app = Context::new();
     configure_exec_logger(&app, Arc::clone(&log_secrets));
 
-    let ext_flags = HostExtensionFlags::default();
+    let ext_flags = HostExtensionFlags::from_disabled_plugins(&spine_cfg.disabled_plugins);
     let restrict_to_workspace = match &spine_cfg.tools_mode {
         AgentToolsMode::Coding { coding, .. } => coding.restrict_to_workspace,
         _ => false,

@@ -77,28 +77,6 @@ fn build_item_lines(
     }
 }
 
-/// 将单条已稳定完成的对话项渲染为可推送至 Inline 原生 scrollback 的渲染行序列（含超链接元数据）。
-pub fn build_item_lines_for_scrollback(
-    item: &ChatItem,
-    extra: Option<&ToolExtraMeta>,
-    width: usize,
-    theme: &Theme,
-    emphasis: &EmphasisConfig,
-    show_thinking: bool,
-    verbose_expanded: bool,
-) -> Vec<RenderedLine> {
-    build_item_lines(
-        item,
-        extra,
-        ToolGroupCtx { is_group_end: true },
-        width,
-        theme,
-        emphasis,
-        show_thinking,
-        verbose_expanded,
-    )
-}
-
 /// 在完整条目切片上下文中将第 `idx` 条渲染为 Inline scrollback 行序列，保持连续工具卡片分组去空行与超链接元数据一致。
 #[allow(clippy::too_many_arguments)]
 pub fn build_item_lines_for_scrollback_at(

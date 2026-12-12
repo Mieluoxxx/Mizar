@@ -16,7 +16,7 @@
 | **`mizar-llm-types`** | 纯 Schema / SSE Core | 定义统一消息、`ContentBlock`、`BlockAssembler`、错误分类、全栈可追溯错误诊断 `ErrorDiagnostic` / `ToDiagnostic`（含凭据脱敏）与流式 `SseParser`（零 `tokio` / `cordis` / `reqwest`） | 无 |
 | **`mizar-image`** | 共享图片处理库 | 按文件头识别 PNG、JPEG、WebP、GIF。解码前校验 1 亿像素上限，再校正 EXIF 方向、提取动图首帧，按 2048 像素长边和 5 MB base64 预算生成 `ImageAttachment` | `mizar-llm-types` |
 | **`mizar-trajectory-core`** | 纯轨迹建模与检测 | 轨迹事件模型、折叠快照、三泳道时间轴建模与异常检测规则（零 `tokio` / `cordis` / 运行时插件依赖） | `mizar-llm-types` |
-| **`mizar-client-core`** | 纯客户端契约与算法层 | 跨 TUI 与 Merak Desktop 共享的纯数据结构与算法：`HostExtensionFlags`（10 个官方扩展开关与 `"tui"` 级联派生）、`PromptQueue`（ID 稳定的待发送队列）、`TpsLedger`（解码吞吐账本）、`WorkspaceFileCache`（`.gitignore` 感知后台索引）、`ClientEvent` 统一事件、`mentions` 解析、`reveal` 平滑吐字、`tool_format` 摘要与纯 DTO（零 `tokio` / `cordis` / `reqwest` / `rquickjs` / `ratatui` / `crossterm`） | `mizar-llm-types` |
+| **`mizar-client-core`** | 纯客户端契约与算法层 | 跨 TUI 与 Merak Desktop 共享的纯数据结构与算法：`HostExtensionFlags`（10 个官方扩展开关与 `"tui"` 级联派生）、`PromptQueue`（ID 稳定的待发送队列）、`TpsLedger`（解码吞吐账本）、`WorkspaceFileCache`（`.gitignore` 感知后台索引）、`ClientEvent` 统一事件、`mentions` 解析、`reveal` 平滑吐字、`tool_format` 摘要与纯 DTO（零 `tokio` / `cordis` / `reqwest` / `rquickjs` / `ratatui` / `termina`） | `mizar-llm-types` |
 | **`mizar-tui-ui`** | 纯终端工作台前端 | `AppState` 状态机、`TuiFeatures` 插件特性开关、`pi-emphasis` 视觉语法、虚拟化 Markdown/代码渲染、`diff_view` 差异视图、`image_preview` 缩略图缓存、双栏侧栏、TimelineRail、Overlay、主题与轨迹全屏视图（零 `tokio` / `cordis` / `reqwest` / `rquickjs`） | `mizar-client-core`、`mizar-llm-types`、`mizar-trajectory-core` |
 
 ---
@@ -44,9 +44,9 @@ HTTP 传输实现收敛在 `mizar-llm-http`，其余协议与路由插件运行�
 | **`mizar-llm-completions`** | `CompletionsPlugin` | `"llm-completions"` | **OpenAI Chat Completions 兼容协议适配器**：支持 OpenAI、DeepSeek、OpenRouter、Qwen、vLLM 等端点及 `CompletionsCompat` 方言开关（思考格式、`max_tokens` 字段等） | `["llm"]` | `cordis`、`mizar-llm`、`mizar-llm-http` |
 | **`mizar-llm-responses`** | `ResponsesPlugin` | `"llm-responses"` | **OpenAI Responses 协议适配器**：对接 `/responses` 接口，默认将 `System` 作为 `developer` 内联 `input` 首位以命中 Prompt Cache（`supportsDeveloperRole: false` 降级为 `system`，可选顶层 `instructions`），受 `supportsStore`/`supportsTemperature`/`supportsReasoningEffort`/`supportsPromptCacheKey` 门控字段，保序回放 `outputItems` 并解析文本、思考摘要、函数调用与 `usage` 流式事件 | `["llm"]` | `cordis`、`mizar-llm`、`mizar-llm-http` |
 | **`mizar-llm-messages`** | `MessagesPlugin` | `"llm-messages"` | **Anthropic Messages 协议适配器**：对接 `/v1/messages`，自动处理 `system` 抽取、连续 `tool_result` 合并、`thinking` 签名与前缀摘要校验，并在计算 `prefixDigest` 后注入 `system` / 末尾 `tools`（受 `supportsCacheControlOnTools` 门控）/ 末尾 `user` 块的 `cache_control` 断点以保住签名思考回放 | `["llm"]` | `cordis`、`mizar-llm`、`mizar-llm-http` |
-| **`mizar-llm-mock`** | `MockPlugin` | `"llm-mock"` | **离线假模型适配器**：无需 API Key，按关键词规则模拟 `get_time` / `list_dir` 工具调用与逐字流式输出，用于演示与无网测试 | `["llm"]` | `cordis`、`mizar-llm` |
+| **`mizar-llm-mock`** | `MockAdapter` | 由 `LlmRouter` 装配 | **离线演示**：TUI 或 Bridge 显式指定 `--mock`，只演示已声明的 `find` / `grep`。宿主默认启用 `mock` feature，构建时可用 `--no-default-features` 排除该依赖。 | 无独立插件 | `mizar-llm` |
 | **`mizar-llm-retry`** | 策略与流收集库 | — | 提供 `RetryConfig`、带抖动的退避、可取消等待和 `collect_with_retry`。主循环、压缩器和标题生成各自持有请求的重试预算 | — | `mizar-llm` |
-| **`mizar-llm-router`** | `LlmRouter` | `"llmRouter"`（服务） | **多提供方声明式路由与热重载插件**：将多路由配置（`~/.mizar/models.json`）映射到上述协议适配器，支持 `protocol` 选择、`api_key_env` 与 `$VAR` / `${VAR}` / `!command` 动态解析、`models` / `modelOverrides` 目录、请求头扩展钩子，并暴露 `apply_config` 原子热更新接口（**当前无内置文件监听**，需宿主在配置变更时主动调用） | `["llm"]` | `cordis`、`mizar-llm`、`mizar-llm-http`、`mizar-llm-completions`、`mizar-llm-responses`、`mizar-llm-messages`、`mizar-llm-mock` |
+| **`mizar-llm-router`** | `LlmRouter` | `"llmRouter"`（服务） | **多提供方声明式路由与热重载插件**：将多路由配置（`~/.mizar/models.json`）映射到上述协议适配器，支持 `api` 选择、`apiKeyEnv` 与 `$VAR` / `${VAR}` / `!command` 动态解析、`models` / `modelOverrides` 目录、请求头扩展钩子，并暴露 `apply_config` 原子热更新接口（**当前无内置文件监听**，需宿主在配置变更时主动调用） | `["llm"]` | `cordis`、`mizar-llm`、`mizar-llm-http`、`mizar-llm-completions`、`mizar-llm-responses`、`mizar-llm-messages`、`mizar-llm-mock` |
 
 视觉模型接收用户和工具图片。Anthropic 将工具的文本和图片放在 `tool_result.content` 数组，Responses 使用 `function_call_output.output` 数组。Chat Completions 先发出同一批的所有 `role: "tool"` 回执，再用一条 `role: "user"` 消息按顺序附图。纯文本工具回执沿用原来的字符串格式。目标模型仅支持文本时，三种协议都在序列化前将图片替换为 `[image omitted: current model does not support image input]`。
 
@@ -60,7 +60,7 @@ HTTP 传输实现收敛在 `mizar-llm-http`，其余协议与路由插件运行�
 
 ## 四、工具插件
 
-以下插件中，4.1–4.4 向 `"tools"` 运行时注册可执行工具并注入 `"tools"` 服务；**4.5 `mizar-skills`、4.6 `mizar-instructions` 与 4.7 `mizar-compaction` 是例外**：`mizar-skills` 不注册工具（仅读取声明表按需注入 `<available_skills>` 与展开 `/<name>` 手势），`mizar-instructions` 仅在启动期向 `"systemPrompt"` 注入静态工作区指令段落，`mizar-compaction` 提供 `"compaction"` 服务并通过步前与工具管线执行缓存感知尾部剪枝、上下文压缩与压后护栏。
+以下插件中，4.1–4.3 向 `"tools"` 运行时注册可执行工具并注入 `"tools"` 服务；**4.4 `mizar-skills`、4.5 `mizar-instructions` 与 4.6 `mizar-compaction` 是例外**：`mizar-skills` 不注册工具（仅读取声明表按需注入 `<available_skills>` 与展开 `/<name>` 手势），`mizar-instructions` 仅在启动期向 `"systemPrompt"` 注入静态工作区指令段落，`mizar-compaction` 提供 `"compaction"` 服务并通过步前与工具管线执行缓存感知尾部剪枝、上下文压缩与压后护栏。
 
 工具的可达性由 `mizar-tools` 的 **`ToolExposure`** 统一控制：
 
@@ -74,14 +74,18 @@ HTTP 传输实现收敛在 `mizar-llm-http`，其余协议与路由插件运行�
 
 激活与排除的优先级依次为（`mizar-tools` 的 `is_default_active`）：**`global_active_overrides`** > **`include_tools` 通配白名单** > **`auto_default_active`**（MCP 按配置激活 `codemode`，`tool_search` 随可搜索工具激活） > 工具的 `default_active`；任何情况下 `ToolExposure::Hidden` 与命中 `exclude_tools` 的工具都不可激活。显式激活过的工具会在下一次模型调用时重新参与声明，而 `Codemode` / `Deferred` 工具即使未激活也仍可被脚本或 `tool_search` 调用（`resolve_callable_infos`）。
 
-### 4.1 最小只读套件（Legacy 模式）
+<a id="tool-migration"></a>
 
-| Crate | 插件结构体 | 插件名 | 注册工具 | `inject` | 作用 | 内部 Crate 依赖 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`mizar-tool-time`** | `ToolTimePlugin` | `"tool-time"` | `get_time` | `["tools"]` | 返回格式化的本地当前日期与时间 | `cordis`、`mizar-tools` |
-| **`mizar-tool-fs`** | `ToolFsPlugin` | `"tool-fs"` | `list_dir`、`read_file` | `["tools"]` | 只读文件工具，内建路径防逃逸检查（限制在 `root` 目录内）、UTF-8 安全字节截断（`max_bytes` 默认 20 000） | `cordis`、`mizar-tools` |
+**0.3.0 工具迁移**
 
-### 4.2 核心编码工具集
+- 路由：TUI 与 Bridge 缺少路由时退出，不隐式进入演示。`models.json` 与 `router.reload` 采用 `api`、`name`、`authHeader` 和 `compat.supportsUsageInStreaming`，模型级 `api` 也使用完整协议名。重载保留同名提供方，否则选 `default` 或按名称排序的首项，模型按新提供方的 `model` 或 `models[0].id` 选择。空表或解析失败不替换当前路由。
+- 工具：`edit` 只接受非空 `edits[]`，使用 `oldText`、`newText` 和可选 `replaceAll`。Codemode 只用插件持有的共享会话存储。SSE 入口 `spawn_encoded_sse_stream` 接受字节请求体；JSONL 使用持久化服务，Markdown 使用富文本接口。
+
+- Rust：移除对 `legacy` feature 和 `AgentToolsMode::Legacy` 的引用。`AgentSpineConfig::new(workspace)` 不预装工具；启用 `coding` feature 后，用 `AgentSpineConfig::coding(workspace).with_coding_preset(CodingToolsPreset::ReadOnly)` 选择只读编码工具。工作区限制需另设 `coding.restrict_to_workspace = true`。
+- Bridge / SDK：默认 `none` 不挂载编码工具。需要只读能力时可由宿主按需注册；`coding` 会启用全部六个编码工具，包括写入和命令执行。旧模式参数报错，不自动转换。
+- 配置：从 `disabledPlugins` 移除 `tool-fs`、`tool-time`，否则启动时会按未知模块告警并忽略。更新工具策略与提示词：读文件用 `read`，查找文件用 `find`；二者参数与输出不同于 `read_file`、`list_dir`。需要 `get_time` 的宿主自行提供时间。旧会话无需改写。
+
+### 4.1 核心编码工具集
 
 | Crate | 插件结构体 | 插件名 | 注册工具 | `inject` | 作用 | 内部 Crate 依赖 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -89,18 +93,18 @@ HTTP 传输实现收敛在 `mizar-llm-http`，其余协议与路由插件运行�
 
 `<tools>` 按声明顺序列出工具与 `prompt_snippet`。`<rules>` 根据 `bash`、`grep`、`find` 的可用性给出搜索建议，再按原顺序收集各工具的 `prompt_guidelines` 并去重，最后提示并行执行独立调用、简洁回复和写清文件路径。
 
-`grep` 先在 `$MIZAR_HOME/bin`（默认 `~/.mizar/bin`）查找可执行的 `rg`，再查系统 `PATH`。两处都缺失时才调用宿主提供的 `ensure_bin`。`bash` 把同一托管目录追加在子进程 `PATH` 末尾，保留系统工具优先级。独立 `find` 使用 Rust 的 `ignore` 遍历目录。`fd` 供 shell 命令使用，本地解析兼容 Debian 的 `fdfind`。
+`grep` 先在 `$MIZAR_HOME/bin`（默认 `~/.mizar/bin`）查找可执行的 `rg`，再查系统 `PATH`。两处都缺失时才调用宿主提供的 `ensure_bin`。`bash` 把同一托管目录追加在子进程 `PATH` 末尾，保留系统工具优先级。独立 `find` 优先使用 `fd`，不可用时由 Rust 的 `ignore` 遍历目录。`fd` 也供 shell 命令使用，本地解析兼容 Debian 的 `fdfind`。
 
 文本 `read` 对大于 1 MiB 的普通文件按请求范围渐进建行号索引。未到 EOF、尚无完整索引时，响应省略 `total_lines`，使用 `has_more` 和 `next_offset` 继续读取。需要精确总行数的调用方可传 `exact_total: true`。小文件、到达 EOF 或已知总行数时仍返回精确计数。
 
-### 4.3 工具发现与 JS 编排
+### 4.2 工具发现与 JS 编排
 
 | Crate | 插件结构体 | 插件名 | 注册工具 | `inject` | 作用 | 内部 Crate 依赖 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`mizar-tool-search`** | `ToolSearchPlugin` | `"tool-search"` | `tool_search` | `["tools"]` | **BM25 工具发现**：对 `Codemode` / `Deferred` 暴露等级的工具建索引（名称权重 4.0、命名空间 2.0），命中后按会话（或全局）激活，使其出现在下一次模型调用的声明中。存在可搜索工具时自动激活，`default_limit` 默认 8 | `cordis`、`mizar-tools` |
 | **`mizar-codemode`** | `CodemodePlugin` | `"codemode"` | `codemode` | `["tools"]` | 可选 QuickJS 编排工具。默认休眠，`--tools codemode`、`codemode.enabled: true`、`onlyMode` 或 MCP 静态配置可激活。工具进入会话声明时，`<rules>` 收录它用 `Promise.allSettled` 批量调用、串联工具和裁剪输出的指南。显式 `enabled: false` 禁用工具。混合模式使用固定声明，MCP 工具由 `searchTools()`、`describeTool()` 和 `describeNamespace()` 发现。`onlyMode` 隐藏直连声明，按命名空间轮询列出预算内的本地直连工具（默认 3000 token）。脚本接收图片元数据，宿主随外层结果附图。默认 2 个并发工作位，超时 120 秒，取消传递给嵌套调用 | `cordis`、`mizar-tool-search`、`mizar-tools` |
 
-### 4.4 MCP 接入
+### 4.3 MCP 接入
 
 | Crate | 服务结构体 | 提供服务名 | 注册工具 | `inject` | 作用 | 内部 Crate 依赖 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -108,19 +112,19 @@ HTTP 传输实现收敛在 `mizar-llm-http`，其余协议与路由插件运行�
 
 混合模式下，后台握手完成前后，`codemode` 的声明和 `<mcp_servers>` 的字节相同。`tool_search` 有独立的自动激活条件，发现可搜索工具后仍可能加入声明。无头 `exec` 显式选择直连 MCP 工具时会等待远端工具清单，确保第一步即可调用。
 
-### 4.5 技能系统
+### 4.4 技能系统
 
 | Crate | 服务 / 插件结构体 | 提供服务名 / 插件名 | 注册工具 | `inject` | 作用 | 内部 Crate 依赖 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`mizar-skills`** | `SkillRegistry` + `SkillsPlugin` | `"skills"` / `"skills-plugin"` | —（不注册工具） | `["tools", "skills"]` | **渐进式技能发现与目录注入**：扫描分层技能根（项目 `.agents/skills` → 自定义目录 → 用户 `~/.agents/skills` → 内置包），解析 `SKILL.md` frontmatter，按 rank 升序仲裁同名技能；当会话声明了 `read` 或 `bash` 时通过合成消息注入含 `<location>`（`SKILL.md` 绝对路径）的 `<available_skills>` 目录并支持热失效——监听 `write` / `edit` 写入命中技能目录时自动刷新缓存，广播 `skills/change`；同时保留 `/<name>` 手势直接展开 `<skill_content>` | `cordis`、`mizar-agent-loop`、`mizar-llm`、`mizar-session`、`mizar-tools` |
 
-### 4.6 工作区指令系统
+### 4.5 工作区指令系统
 
 | Crate | 服务结构体 | 提供服务名 / 插件名 | 注册工具 | `inject` | 作用 | 内部 Crate 依赖 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`mizar-instructions`** | `AgentInstructions` | `"agentInstructions"` / `"agent-instructions"` | —（不注册工具） | `["systemPrompt"]` | **启动期静态 `AGENTS.md` / `CLAUDE.md` 发现与系统提示词注入**：启动期一次性扫描 `~/.mizar/`（`MIZAR_HOME`）与 `~/.agents/`（`MIZAR_AGENTS_HOME`）以及由 `.git` 项目根到工作区的祖先链；默认候选 `AGENTS.md` / `CLAUDE.md` 与 `.local.md` 变体。同组按去空白 SHA-256 摘要去重、不同内容并存；超预算时**优先淘汰最宽泛的祖先**以保住近目录指令，并在正文做 UTF-8 安全截断。默认 `max_bytes` 65 536、`max_source_bytes` 1 MiB；通过 `ctx.effect` 向 `SystemPrompt` 注入静态只读段落，运行期不做每步磁盘 `stat`，保持 KV Cache 前缀稳定 | `cordis`、`mizar-agent-loop`、`mizar-session`、`mizar-system-prompt`、`mizar-tools` |
 
-### 4.7 上下文压缩
+### 4.6 上下文压缩
 
 | Crate | 服务 / 插件结构体 | 提供服务名 / 插件名 | 注册工具 | `inject` | 作用 | 内部 Crate 依赖 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -152,10 +156,10 @@ HTTP 传输实现收敛在 `mizar-llm-http`，其余协议与路由插件运行�
 
 | Crate | 插件 / 入口 | 插件名 / 形态 | 作用 | 运行时服务依赖（`inject`） | 内部 Crate 依赖 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`mizar-agent-spine`** | `AgentSpinePlugin` / `SpinePlugins` | `"agent-spine"` / 提供服务 `"spinePlugins"` | **核心装配套件与模块控制器**：先挂载核心内核服务（含按 `jsonl` feature 与 `sessions_dir` 挂载的 `sessionPersistence`），再按顺序通过 `SpinePlugins`（`SpinePluginsContextExt`）管理内置可选模块（`compaction`、`tool-time`、`tool-fs`、`tools-coding`、`tool-search`、`codemode`、`mcp`、`skills`、`instructions`、`session-title`、`trajectory`、`repeat-guard`）的 `Fiber` 生命周期与运行期热启停（`set_enabled`）；对 `llm` / `sessions` / `tools` / `systemPrompt` / `agentLoop` / `spinePlugins`实施 Gate 2 自保护（严禁禁用），同时识别 `KNOWN_HOST_EXTENSION_IDS` 10 个官方宿主/TUI 扩展 ID 以避免 `disabledPlugins` 误报未知模块警告。支持 Cargo features（`legacy` / `coding` / `compaction` / `jsonl` / `session-title` / `trajectory` / `router`）裁剪（`--no-default-features` 仅拉起核心服务），并将配置加载与路由解析拆分为 `config.rs` + `config/{settings,route}.rs`（提供 `load_mizar_config` / `patch_settings_file` / `persist_disabled_plugins` 原子读写） | 无（自身负责装配与控制） | `cordis`、`mizar-agent-loop`、`mizar-llm`、`mizar-session`、`mizar-system-prompt`、`mizar-tools` 及按 Cargo features 选配的后端 crate |
-| **`mizar-client`** | `FileMentionsPlugin`、`ApprovalGatePlugin` 与宿主运行时模块 | `"file-mentions"` / `"approval-gate"`（前端无关宿主运行时） | **跨端宿主运行时（零 `ratatui` / `crossterm` / `mizar-tui-ui`）**：供 `mizar-tui` 与未来桌面端 Merak 共用。内置两个标准 Cordis 插件——`FileMentionsPlugin`（`mentions`：在 `agent/pre-step` 展开 `@` 文件/目录/图片引用为 `ContextNotice`）与 `ApprovalGatePlugin`（`approval`：在 `tools/pre-execute` 拦截高危工具执行并等待决策）；并提供前端无关运行时子模块：`images`（重导出 `mizar-image` 的共享管线）、`session_view`（只读会话投影/模型选择优先级解析/会话信息报告）、`settings`（设置条目构建、热更新与 `SpinePlugins` 启停原子写回）、`local_bash`（`!` / `!!` 本地 Shell 执行与会话审计）、`events`（核心服务等待、事件订阅与 `LoopClientMsg` / `RunController` 代次控制）以及 `workspace`（`WorkspacePanelSnapshot` 工具/MCP/指令/Git/轨迹聚合） | `FileMentionsPlugin` 依赖 `["llm"]`；`ApprovalGatePlugin` 依赖 `["tools"]`；其余运行时工具按需访问 `agentLoop`、`sessions`、`spinePlugins`、`compaction`、`sessionTitle`、`instructions`、`mcp`、`skills`、`trajectory` | `cordis`、`mizar-agent-loop`、`mizar-agent-spine`、`mizar-client-core`、`mizar-image`、`mizar-instructions`、`mizar-llm`、`mizar-mcp`、`mizar-session`、`mizar-session-title`、`mizar-skills`、`mizar-tools`、`mizar-tools-coding`、`mizar-trajectory` |
-| **`mizar-bridge`** | `BridgePlugin`（`mizar bridge` 后端库） | `"mizar-bridge-plugin"` / 无终端 UI 依赖 | **长驻 stdio NDJSON JSON-RPC 2.0 桥接宿主运行时**（零 `ratatui` / `crossterm` / `mizar-tui-ui`）：复用 `AgentSpinePlugin` 统一装配核心服务与 JSONL 持久化，支持 `--tools-mode <none\|legacy\|coding>` 按需挂载内置工具（`coding` 模式仅补挂 `CodingToolsPlugin` 避免与连接级 MCP 冲突），挂载 `ToolSearchPlugin`、`CodemodePlugin`、`SkillRegistry` / `SkillsPlugin`，并在专属子作用域 `try_scope("bridge-connection")` 下挂载 `BridgePlugin` 与 `McpManager`（`mcp.reload` 同样留在连接作用域内），向外部宿主（如 Megrez）暴露 v1.0（`protocolVersion: "1.0"`）26 个正向 RPC（含每会话 `session.configure` / `session.set_tool_policy` / `session.unload` / `session.append_notice` / 分页冷读 `session.history` / `session.context_pressure` / `compaction.set_config` / `turn.steer` / `llm.complete`）、14 个推送事件（含全链路 `ErrorDiagnostic` / `errorDetail` 与会话级 `secretEnv` 自动脱敏）及反向 `tool.invoke`（支持 `yieldTurn`），支持动态提示词段落/动态工具注册、MCP 热重载与 `runtime.shutdown` / stdin EOF / `SIGTERM` 优雅退出；所有内部日志强制脱敏路由至 `stderr`，`stdout` 独占合法 JSON-RPC 帧 | 注入 `["llm", "sessions", "tools", "systemPrompt", "agentLoop"]`；按需访问 `"compaction"`、`"mcp"`、`"llmRouter"` | `cordis`、`futures`、`mizar-agent-loop`、`mizar-agent-spine`、`mizar-codemode`、`mizar-compaction`、`mizar-llm`、`mizar-llm-router`、`mizar-llm-types`、`mizar-mcp`、`mizar-session`、`mizar-session-jsonl`、`mizar-skills`、`mizar-system-prompt`、`mizar-tool-search`、`mizar-tools`、`mizar-tools-coding`、`mizar-trajectory` |
-| **`mizar-tui`** | 可执行文件 `mizar`（含 `TuiEmphasisPlugin`） | 终端与无头 CLI 入口 / `"tui-emphasis"` | **薄终端宿主适配器**：解析 CLI 参数并装配 `AgentSpinePlugin`，同时提供交互式 TUI、非交互无头单次执行（`mizar exec` / `-p` / `--prompt-file`）与长驻 JSON-RPC 桥接子命令（`mizar bridge`）。TUI 模式（`runner.rs` + `runner/{event_loop,hyperlink_backend,terminal_io,actions}.rs` 与 `runner/actions/*`）将事件订阅、审批门禁、`@` 引用展开、图片处理、本地 Bash、会话投影与配置热写回全部委托给 `mizar-client` / `mizar-client-core`，自身专注终端 I/O、系统/OSC 5522 剪贴板（`clipboard`）、`mizar-tui-ui` 渲染桥接，以及按 `HostExtensionFlags` 控制 `TuiEmphasisPlugin`（`tui_reply_guidance` 系统提示词挂载）、`FileMentionsPlugin`、审批钩子与各前端特性开关（若 `disabledPlugins` 包含 `"tui"` 则直接拒绝启动而不进入终端 raw mode），支持欢迎画布、`!` / `!!` 本地 Bash 模式、可取消的 `/compact [focus]` 进度压缩、`/resume` 交互式会话选择器与 `/rename [title]` 改名/重生成，以及 `/settings`（`/config`）实时切换；无头 `exec` 模式复用同套装配，支持 `--provider` / `--model` / `--protocol`（`--api-format`）/ `--base-url` / `--reasoning-effort` / `--max-steps` / `--timeout` / `--isolated`，校验路由与凭据，标准错误报告重试；TUI 与无头模式都支持 `--context-window <tokens>`，TUI 的 `/session` 与侧栏使用生效窗口。文本模式仅在成功时向标准输出写答案。`exec --json`、`--output-format json` 和 `--output-format ndjson` 使用下述事件流。CLI 同时支持 `--workspace/-C`、`--minimal`、`--read-only`、`--tools/-t`、`--exclude-tools/-xt`、`--inline`、`--approve`、`--continue/-c`、`--resume/-r [id]`、`--no-persist`、`--no-instructions`、`--theme`、`mizar bridge`、`mizar update` 与 `mizar install-tools` | `["agentLoop", "sessions", "llm"]`（启动前 `wait_for_services` 探测；`TuiEmphasisPlugin` 注入 `["systemPrompt"]`；按需访问 `spinePlugins`、`compaction`、`sessionTitle`、`skills`、`mcp`、`instructions`、`trajectory`、`llmRouter`、`tools`） | `mizar-bridge`、`mizar-client`、`mizar-client-core`、`mizar-tui-ui`、`mizar-agent-spine` 及宿主桥接 crate |
+| **`mizar-agent-spine`** | `AgentSpinePlugin` / `SpinePlugins` | `"agent-spine"` / 提供服务 `"spinePlugins"` | **核心装配套件与模块控制器**：先挂载核心内核服务（含按 `jsonl` feature 与 `sessions_dir` 挂载的 `sessionPersistence`），再按顺序通过 `SpinePlugins`（`SpinePluginsContextExt`）管理内置可选模块（`compaction`、`tools-coding`、`tool-search`、`codemode`、`mcp`、`skills`、`instructions`、`session-title`、`trajectory`、`repeat-guard`）的 `Fiber` 生命周期与运行期热启停（`set_enabled`）；对 `llm` / `sessions` / `tools` / `systemPrompt` / `agentLoop` / `spinePlugins`实施 Gate 2 自保护（严禁禁用），同时识别 `KNOWN_HOST_EXTENSION_IDS` 10 个官方宿主/TUI 扩展 ID 以避免 `disabledPlugins` 误报未知模块警告。支持 Cargo features（`coding` / `compaction` / `jsonl` / `session-title` / `trajectory` / `router`）裁剪（`--no-default-features` 仅拉起核心服务），并将配置加载与路由解析拆分为 `config.rs` + `config/{settings,route}.rs`（提供 `load_mizar_config` / `patch_settings_file` / `persist_disabled_plugins` 原子读写） | 无（自身负责装配与控制） | `cordis`、`mizar-agent-loop`、`mizar-llm`、`mizar-session`、`mizar-system-prompt`、`mizar-tools` 及按 Cargo features 选配的后端 crate |
+| **`mizar-client`** | `FileMentionsPlugin`、`ApprovalGatePlugin` 与宿主运行时模块 | `"file-mentions"` / `"approval-gate"`（前端无关宿主运行时） | **跨端宿主运行时（零 `ratatui` / `termina` / `mizar-tui-ui`）**：供 `mizar-tui` 与未来桌面端 Merak 共用。内置两个标准 Cordis 插件——`FileMentionsPlugin`（`mentions`：在 `agent/pre-step` 展开 `@` 文件/目录/图片引用为 `ContextNotice`）与 `ApprovalGatePlugin`（`approval`：在 `tools/pre-execute` 拦截高危工具执行并等待决策）；并提供前端无关运行时子模块：`images`（重导出 `mizar-image` 的共享管线）、`session_view`（只读会话投影/模型选择优先级解析/会话信息报告）、`settings`（设置条目构建、热更新与 `SpinePlugins` 启停原子写回）、`local_bash`（`!` / `!!` 本地 Shell 执行与会话审计）、`events`（核心服务等待、事件订阅与 `LoopClientMsg` / `RunController` 代次控制）以及 `workspace`（`WorkspacePanelSnapshot` 工具/MCP/指令/Git/轨迹聚合） | `FileMentionsPlugin` 依赖 `["llm"]`；`ApprovalGatePlugin` 依赖 `["tools"]`；其余运行时工具按需访问 `agentLoop`、`sessions`、`spinePlugins`、`compaction`、`sessionTitle`、`instructions`、`mcp`、`skills`、`trajectory` | `cordis`、`mizar-agent-loop`、`mizar-agent-spine`、`mizar-client-core`、`mizar-image`、`mizar-instructions`、`mizar-llm`、`mizar-mcp`、`mizar-session`、`mizar-session-title`、`mizar-skills`、`mizar-tools`、`mizar-tools-coding`、`mizar-trajectory` |
+| **`mizar-bridge`** | `BridgePlugin`（`mizar bridge` 后端库） | `"mizar-bridge-plugin"` / 无终端 UI 依赖 | **长驻 stdio NDJSON JSON-RPC 2.0 桥接宿主运行时**（零 `ratatui` / `termina` / `mizar-tui-ui`）：复用 `AgentSpinePlugin` 统一装配核心服务与 JSONL 持久化，支持 `--tools-mode <none\|coding>` 按需挂载内置工具（`coding` 模式仅补挂 `CodingToolsPlugin` 避免与连接级 MCP 冲突），挂载 `ToolSearchPlugin`、`CodemodePlugin`、`SkillRegistry` / `SkillsPlugin`，并在专属子作用域 `try_scope("bridge-connection")` 下挂载 `BridgePlugin` 与 `McpManager`（`mcp.reload` 同样留在连接作用域内），向外部宿主（如 Megrez）暴露 v1.0（`protocolVersion: "1.0"`）27 个正向 RPC（含每会话 `session.configure` / `session.set_tool_policy` / `session.unload` / `session.append_notice` / 分页冷读 `session.history` / `session.context_pressure` / `compaction.set_config` / `turn.steer` / `llm.complete`）、14 个推送事件（含全链路 `ErrorDiagnostic` / `errorDetail` 与会话级 `secretEnv` 自动脱敏）及反向 `tool.invoke`（支持 `yieldTurn`），支持动态提示词段落/动态工具注册、MCP 热重载与 `runtime.shutdown` / stdin EOF / `SIGTERM` 优雅退出；所有内部日志强制脱敏路由至 `stderr`，`stdout` 独占合法 JSON-RPC 帧 | 注入 `["llm", "sessions", "tools", "systemPrompt", "agentLoop"]`；按需访问 `"compaction"`、`"mcp"`、`"llmRouter"` | `cordis`、`futures`、`mizar-agent-loop`、`mizar-agent-spine`、`mizar-codemode`、`mizar-compaction`、`mizar-llm`、`mizar-llm-router`、`mizar-llm-types`、`mizar-mcp`、`mizar-session`、`mizar-skills`、`mizar-system-prompt`、`mizar-tool-search`、`mizar-tools`、`mizar-tools-coding` |
+| **`mizar-tui`** | 可执行文件 `mizar`（含 `TuiEmphasisPlugin`） | 终端与无头 CLI 入口 / `"tui-emphasis"` | **薄终端宿主适配器**：解析 CLI 参数并装配 `AgentSpinePlugin`，同时提供交互式 TUI、非交互无头单次执行（`mizar exec` / `-p` / `--prompt-file`）与长驻 JSON-RPC 桥接子命令（`mizar bridge`）。TUI 模式（`runner.rs` + `runner/{event_loop,hyperlink_backend,terminal_io,actions}.rs` 与 `runner/actions/*`）将事件订阅、审批门禁、`@` 引用展开、图片处理、本地 Bash、会话投影与配置热写回全部委托给 `mizar-client` / `mizar-client-core`，自身专注终端 I/O、系统/OSC 5522 剪贴板（`clipboard`）、`mizar-tui-ui` 渲染桥接，以及按 `HostExtensionFlags` 控制 `TuiEmphasisPlugin`（`tui_reply_guidance` 系统提示词挂载）、`FileMentionsPlugin`、审批钩子与各前端特性开关（若 `disabledPlugins` 包含 `"tui"` 则直接拒绝启动而不进入终端 raw mode），支持欢迎画布、`!` / `!!` 本地 Bash 模式、可取消的 `/compact [focus]` 进度压缩、`/resume` 交互式会话选择器与 `/rename [title]` 改名/重生成，以及 `/settings`（`/config`）实时切换；无头 `exec` 模式复用同套装配，支持 `--provider` / `--model` / `--protocol`/ `--base-url` / `--reasoning-effort` / `--max-steps` / `--timeout` / `--isolated`，校验路由与凭据，标准错误报告重试；TUI 与无头模式都支持 `--context-window <tokens>`，TUI 的 `/session` 与侧栏使用生效窗口。文本模式仅在成功时向标准输出写答案。`exec --json`、`--output-format json` 和 `--output-format ndjson` 使用下述事件流。CLI 同时支持 `--workspace/-C`、`--minimal`、`--read-only`、`--tools/-t`、`--exclude-tools/-xt`、`--inline`、`--approve`、`--continue/-c`、`--resume/-r [id]`、`--no-persist`、`--no-instructions`、`--theme`、`mizar bridge`、`mizar update` 与 `mizar install-tools` | `["agentLoop", "sessions", "llm"]`（启动前 `wait_for_services` 探测；`TuiEmphasisPlugin` 注入 `["systemPrompt"]`；按需访问 `spinePlugins`、`compaction`、`sessionTitle`、`skills`、`mcp`、`instructions`、`trajectory`、`llmRouter`、`tools`） | `mizar-bridge`、`mizar-client`、`mizar-client-core`、`mizar-tui-ui`、`mizar-agent-spine` 及宿主桥接 crate |
 
 `mizar-tui` 负责 `rg` 和 `fd` 的下载。交互式 TUI 挂载后在后台并发补齐两个工具。TUI 的 `grep` 通过 `AgentSpineConfig::with_ensure_bin` 复用同一次 `rg` 安装。无头 `exec` 只使用已有工具。`mizar install-tools [--force] [rg|fd ...]` 默认处理两者，显式指定名字可只装一项。`--force` 把指定工具重新安装到托管目录。命令打印来源、路径及 `--version` 输出。
 
@@ -163,7 +167,7 @@ HTTP 传输实现收敛在 `mizar-llm-http`，其余协议与路由插件运行�
 
 | 工具安装环境变量 | 取值及默认行为 |
 | --- | --- |
-| `MIZAR_OFFLINE`、`PI_OFFLINE` | 任一设为 `1`、`true` 或 `yes` 时只查本地，缺失时报告离线状态。 |
+| `MIZAR_OFFLINE` | 设为 `1`、`true`、`yes` 或 `on` 时只查本地，缺失时报告离线状态。 |
 | `MIZAR_GITHUB_BASE_URL` | 默认为 `https://github.com`。 |
 | `MIZAR_GITHUB_MIRROR` | 默认为 `https://ghfast.top`。镜像请求地址为 `{mirror}/{原始完整 URL}`。设为 `off`、`none` 或空串可关闭。 |
 | `MIZAR_BIN_SLOW_BPS`、`MIZAR_BIN_WARMUP_MS` | 默认预热 5,000 毫秒。直连平均速率低于 65,536 字节/秒时，转到已启用的镜像。 |
@@ -192,7 +196,7 @@ HTTP 传输实现收敛在 `mizar-llm-http`，其余协议与路由插件运行�
 │    ├─► crates/mizar-bridge（长驻 stdio JSON-RPC 2.0 桥接，零终端 UI 依赖）      │
 │    └────────────────────────┬───────────────────────┘                           │
 │                             v                                                   │
-│  crates/mizar-client（前端无关宿主运行时：零 ratatui / crossterm / mizar-tui-ui）│
+│  crates/mizar-client（前端无关宿主运行时：零 ratatui / termina / mizar-tui-ui）│
 │    ├─► crates/mizar-client-core ──► mizar-llm-types                             │
 │    └─► crates/mizar-agent-spine（feature-gated 装配层 + spinePlugins）          │
 └─────────────────────────────┬───────────────────────────────────────────────────┘
@@ -205,7 +209,6 @@ HTTP 传输实现收敛在 `mizar-llm-http`，其余协议与路由插件运行�
                                 v
 ┌─ 工具与上下文管理插件层 ───────────────────────────────────────────────────┐
 │  coding: mizar-tools-coding / mizar-tool-search / mizar-codemode           │
-│  legacy: mizar-tool-fs / mizar-tool-time                                   │
 │  extra : mizar-mcp / mizar-skills                                          │
 │  ctx   : mizar-compaction（compaction）/ mizar-instructions（SystemPrompt）│
 └───────────────────────────────┬────────────────────────────────────────────┘
@@ -220,21 +223,22 @@ HTTP 传输实现收敛在 `mizar-llm-http`，其余协议与路由插件运行�
 ```
 
 **编译隔离边界**：
-- `mizar-client-core`、`mizar-tui-ui`、`mizar-llm-types`、`mizar-trajectory-core`、`mizar-image` 均不依赖 `tokio`、`cordis`、`reqwest`、`rquickjs`（其中 `mizar-client-core` **亦禁止**依赖 `ratatui` / `crossterm`）；修改 UI 状态、渲染或交互逻辑时，只需重编极轻量的 `mizar-tui-ui` 与薄宿主 `mizar-tui`。
-- `mizar-client`、`mizar-client-core` 与 `mizar-bridge` **严禁引入 `ratatui`、`crossterm` 或 `mizar-tui-ui`**，确保未来 `Merak Desktop` 直嵌与无头桥接模式零终端依赖。
+- 终端 I/O 统一使用 `termina` 0.4：`mizar-tui-ui` 管理同步终端模式与启动探测；仅 `mizar-tui` 启用 `event-stream`，事件循环与 Inline 光标查询共享同一 `EventReader`。`ratatui` 与 `ratatui-image` 禁用默认后端，宿主直接实现支持 OSC 8 的 `Backend`。
+- `mizar-client-core`、`mizar-tui-ui`、`mizar-llm-types`、`mizar-trajectory-core`、`mizar-image` 均不依赖 `tokio`、`cordis`、`reqwest`、`rquickjs`（其中 `mizar-client-core` **亦禁止**依赖 `ratatui` / `termina`）；修改 UI 状态、渲染或交互逻辑时，只需重编极轻量的 `mizar-tui-ui` 与薄宿主 `mizar-tui`。
+- `mizar-client`、`mizar-client-core` 与 `mizar-bridge` **严禁引入 `ratatui`、`termina` 或 `mizar-tui-ui`**，确保未来 `Merak Desktop` 直嵌与无头桥接模式零终端依赖。
 
 ---
 
 ## 九、配置字段速查
 
-全局 `~/.mizar/` 与项目 `<workspace>/.mizar/` 会按目录顺序叠加，后者覆盖前者（`excludeTools`、`customDirs` 与 `disabledPlugins` 是合并/追加而非覆盖）。目录可用 `MIZAR_HOME` 改写。
+全局 `~/.mizar/` 与项目 `<workspace>/.mizar/` 会按目录顺序叠加，后者覆盖前者（`excludeTools`、`customDirs` 与 `disabledPlugins` 是合并/追加而非覆盖）。目录可用 `MIZAR_HOME` 改写。Spine 与 MCP 使用 `mizar_tools::config` 统一解析目录和环境变量。TUI `/settings` 在启动时有项目设置文件就写项目，否则写全局，面板显示目标。模块只增删当前 ID，项目不能启用全局禁用的模块。
 
 `settings.json`（`SettingsConfig`，camelCase，全部字段可选）：
 
 | 字段 | 类型 | 作用 |
 | :--- | :--- | :--- |
 | `defaultProvider` / `defaultModel` | string | 默认提供方与模型 |
-| `reasoningEffort`（别名 `defaultThinkingLevel`） | string | 思考强度 `off`..`max` |
+| `reasoningEffort` | string | 思考强度 `off`..`max` |
 | `maxSteps` | number | 单轮工具步数上限，省略则不限 |
 | `personality` | string | 在身份定位之后插入用户指定的沟通风格。省略、空串和纯空白均占 0 字节 |
 | `toolsPreset` | `minimal` / `minimal-coding` / `all` / `read-only` / `readonly` | 默认 `minimal`，可用 `--minimal` 或 `--read-only` 覆盖项目配置 |
@@ -249,7 +253,7 @@ HTTP 传输实现收敛在 `mizar-llm-http`，其余协议与路由插件运行�
 | `instructions` | object | `enabled` / `candidates` / `localCandidates` / `projectRootMarkers` / `maxBytes` / `maxSourceBytes` |
 | `compaction` | object | `enabled` / `autoCompact` / `defaultContextWindow`（未知模型默认窗口 `128000`）/ `maxContextTokens`（可选软上限，默认 `null`）/ `triggerRatio`（默认 `0.80`）/ `keepRecentTokens`（默认 `20000`）/ `supersedeReads` / `dropUseless` |
 | `sessionTitle` | object | `enabled`（默认 `true`）/ `model`（可选 `provider/model`，省略则跟随当前会话模型）/ `thinkingLevel`（默认 `"low"`） |
-| `ui` | object | `theme` / `screenMode` / `showThinking` / `verboseExpanded` / `sidePanelOpen` / `mouseCapture` / `approvalMode`（可通过 TUI `/settings` 交互修改并自动保存） |
+| `ui` | object | `theme` / `screenMode` / `showThinking` / `verboseExpanded` / `showDiagnostics` / `sidePanelOpen` / `mouseCapture` / `approvalMode`（可通过 TUI `/settings` 交互修改并自动保存） |
 
 ### 客户端宿主与 TUI 扩展模块 ID（`disabledPlugins`）
 

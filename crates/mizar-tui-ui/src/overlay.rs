@@ -159,10 +159,6 @@ impl OverlayState {
         self.geometry.last_box
     }
 
-    pub fn has_pending_approvals(&self) -> bool {
-        matches!(self.active, Some(OverlayKind::Approval(_))) || !self.approval_queue.is_empty()
-    }
-
     /// 若当前无激活浮层且审批队列非空，将队首审批提升为激活弹窗并返回被请求的工具名。
     pub fn promote_next_approval(&mut self) -> Option<String> {
         if self.active.is_some() {
@@ -347,21 +343,6 @@ impl OverlayState {
             && let SettingItemKind::Toggle { value } = &mut item.kind
         {
             *value = new_value;
-        }
-    }
-
-    pub fn set_setting_model(
-        &mut self,
-        key: &str,
-        new_provider: Option<String>,
-        new_model: Option<String>,
-    ) {
-        if let Some(OverlayKind::SettingsModal { items, .. }) = &mut self.active
-            && let Some(item) = items.iter_mut().find(|entry| entry.key == key)
-            && let SettingItemKind::Model { provider, model } = &mut item.kind
-        {
-            *provider = new_provider;
-            *model = new_model;
         }
     }
 

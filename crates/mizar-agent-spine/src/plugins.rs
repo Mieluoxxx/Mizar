@@ -24,12 +24,8 @@ use mizar_mcp::{McpManager, McpPluginConfig};
 use mizar_session_title::{SessionTitleConfig, SessionTitleRuntime};
 #[cfg(feature = "coding")]
 use mizar_skills::{SkillRegistry, SkillRegistryConfig, SkillsConfig, SkillsPlugin};
-#[cfg(feature = "legacy")]
-use mizar_tool_fs::{ToolFsConfig, ToolFsPlugin};
 #[cfg(feature = "coding")]
 use mizar_tool_search::{ToolSearchConfig, ToolSearchPlugin};
-#[cfg(feature = "legacy")]
-use mizar_tool_time::ToolTimePlugin;
 #[cfg(feature = "coding")]
 use mizar_tools_coding::{CodingToolsConfig, CodingToolsPlugin};
 #[cfg(feature = "trajectory")]
@@ -78,8 +74,6 @@ const PROTECTED_MODULES: &[(&str, &str, &str)] = &[
 
 /// 所有已知的内置可选模块稳定 ID（含不同模式或 Cargo feature 下可能未激活的模块）。
 const KNOWN_OPTIONAL_IDS: &[&str] = &[
-    "tool-time",
-    "tool-fs",
     "tools-coding",
     "tool-search",
     "codemode",
@@ -136,10 +130,6 @@ pub enum SpinePluginError {
 
 #[derive(Clone)]
 pub(crate) enum ModuleSpec {
-    #[cfg(feature = "legacy")]
-    ToolTime,
-    #[cfg(feature = "legacy")]
-    ToolFs(ToolFsConfig),
     #[cfg(feature = "coding")]
     ToolsCoding(CodingToolsConfig),
     #[cfg(feature = "coding")]
@@ -165,18 +155,6 @@ pub(crate) enum ModuleSpec {
 impl ModuleSpec {
     fn meta(&self) -> (&'static str, &'static str, &'static str) {
         match *self {
-            #[cfg(feature = "legacy")]
-            Self::ToolTime => (
-                "tool-time",
-                "时间工具",
-                "提供只读当前时间查询工具 (get_time)",
-            ),
-            #[cfg(feature = "legacy")]
-            Self::ToolFs(_) => (
-                "tool-fs",
-                "只读文件工具",
-                "提供工作区只读列表与读文件工具 (list_dir / read_file)",
-            ),
             #[cfg(feature = "coding")]
             Self::ToolsCoding(_) => (
                 "tools-coding",
@@ -294,10 +272,6 @@ fn is_known_optional_id(id: &str) -> bool {
 fn mount_module_spawn(ctx: &Context, spec: &ModuleSpec) -> Result<Vec<Fiber>, CordisError> {
     let _ = ctx;
     match *spec {
-        #[cfg(feature = "legacy")]
-        ModuleSpec::ToolTime => Ok(vec![ctx.try_plugin(ToolTimePlugin, ())?]),
-        #[cfg(feature = "legacy")]
-        ModuleSpec::ToolFs(ref cfg) => Ok(vec![ctx.try_plugin(ToolFsPlugin, cfg.clone())?]),
         #[cfg(feature = "coding")]
         ModuleSpec::ToolsCoding(ref cfg) => {
             Ok(vec![ctx.try_plugin(CodingToolsPlugin, cfg.clone())?])

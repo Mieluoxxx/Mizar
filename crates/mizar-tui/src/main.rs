@@ -12,7 +12,7 @@
 //! - `--prompt-file <path>`：从文件读取无头任务文本（可用于 root 或 `exec`）
 //! - `--provider <id>`：指定提供方（覆盖配置与环境变量）
 //! - `--model <id>`：指定模型 ID（覆盖配置与环境变量）
-//! - `--protocol <api>` / `--api-format <api>`：指定协议（`completions` / `responses` / `messages` 等）
+//! - `--protocol <api>`：指定协议（`completions` / `responses` / `messages` 等）
 //! - `--base-url <url>`：覆盖 API 基址
 //! - `--reasoning-effort <level>`：推理强度（`off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`）
 //! - `--max-steps <n>`：限制单轮最大工具循环步数
@@ -38,7 +38,7 @@
 //! - `mcp.json`：MCP Server 配置
 //!
 //! 环境变量（优先覆盖配置文件）：
-//! - `API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `DEEPSEEK_API_KEY`（TUI 未配置时回落离线假模型；无头模式严禁回落假模型）
+//! - `API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `DEEPSEEK_API_KEY`（离线演示需显式指定 `--mock`）
 //! - `PROTOCOL`：`completions`（默认）/ `responses` / `messages`
 //! - `BASE_URL`、`MODEL`、`WORKSPACE`、`MIZAR_HOME`
 //! - `MIZAR_SKIP_VERSION_CHECK` / `MIZAR_OFFLINE`：跳过启动时版本检查（`MIZAR_OFFLINE` 同时禁用更新下载）
@@ -51,10 +51,9 @@ use std::path::PathBuf;
 use cordis::{Context, Service};
 use mizar_agent_spine::{
     AgentSpineConfig, AgentSpinePlugin, AgentToolsMode, CliLlmOverride, EnvLlmOverride,
-    load_mizar_config, parse_context_window, resolve_default_sessions_dir,
+    ResolvedLlmRouter, load_mizar_config, parse_context_window, resolve_default_sessions_dir,
 };
 use mizar_llm::ReasoningEffort;
-use mizar_llm_mock::MockPlugin;
 use mizar_llm_router::LlmRouter;
 use mizar_tools_coding::CodingToolsPreset;
 use mizar_tui::exec::{
@@ -80,6 +79,7 @@ struct CliArgs {
     include_tools: Option<Vec<String>>,
     exclude_tools: Vec<String>,
     inline: bool,
+    mock: bool,
     approve: bool,
     no_persist: bool,
     no_instructions: bool,
@@ -151,7 +151,6 @@ Options:
       --provider <id>           Model provider ID override
       --model <id>              Model ID override
       --protocol <api>          Protocol override (completions, responses, messages)
-      --api-format <api>        Alias for --protocol
       --base-url <url>          Base URL override
       --reasoning-effort <lvl>  Reasoning effort (off, minimal, low, medium, high, xhigh, max)
       --max-steps <n>           Maximum agent loop steps (>= 1)
@@ -162,7 +161,7 @@ Options:
       --json                    Shorthand for --output-format ndjson
       --trace-out <path>        Export structured trajectory JSON on exit (env: MIZAR_TRACE_OUT)
       --isolated                Skip personal global config, MCP, skills, instructions, and sessions
-      --minimal                 Use the default coding preset (read, bash, edit, write)
+{mock_help}      --minimal                 Use the default coding preset (read, bash, edit, write)
       --read-only               Enable read-only preset (read, grep, find)
   -t, --tools <a,b,...>         Tool allowlist (comma-separated, supports *)
  -xt, --exclude-tools <a,b,...> Tool denylist (comma-separated, supports *)
@@ -175,7 +174,8 @@ Options:
       --theme <preset>          Theme preset (auto, mist-dark, mist-light, sakura-dark, system, ansi16)
   -h, --help                    Print help
   -V, --version                 Print version",
-        current_version()
+        current_version(),
+        mock_help = if cfg!(feature = "mock") { "      --mock                    Use the offline demo model (TUI only)\n" } else { "" }
     )
 }
 
@@ -326,6 +326,13 @@ fn parse_cli_args<I: Iterator<Item = String>>(
             "--workspace" | "-C" => {
                 out.workspace = Some(PathBuf::from(take_value(flag, inline, args)?));
             }
+            "--mock" => {
+                reject_inline(flag, inline)?;
+                if !cfg!(feature = "mock") {
+                    return Err("--mock is disabled in this build".into());
+                }
+                out.mock = true;
+            }
             "--minimal" => {
                 reject_inline(flag, inline)?;
                 out.preset = Some(CodingToolsPreset::MinimalCoding);
@@ -396,9 +403,8 @@ fn parse_cli_args<I: Iterator<Item = String>>(
             "--model" => {
                 out.model = Some(take_non_empty(flag, inline, args, "--model 不能为空")?);
             }
-            "--protocol" | "--api-format" => {
-                let msg = format!("{flag} 不能为空");
-                out.protocol = Some(take_non_empty(flag, inline, args, &msg)?);
+            "--protocol" => {
+                out.protocol = Some(take_non_empty(flag, inline, args, "--protocol 不能为空")?);
             }
             "--base-url" => {
                 out.base_url = Some(take_non_empty(flag, inline, args, "--base-url 不能为空")?);
@@ -541,6 +547,7 @@ async fn async_main(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
             .approve
             .then_some("--approve")
             .or_else(|| cli.inline.then_some("--inline"))
+            .or_else(|| cli.mock.then_some("--mock"))
         {
             report_exec_input_error(
                 format,
@@ -577,7 +584,6 @@ async fn async_main(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
             isolated: cli.isolated,
             no_persist: cli.no_persist,
             no_instructions: cli.no_instructions,
-            approve: cli.approve,
             preset: cli.preset,
             include_tools: cli.include_tools,
             exclude_tools: cli.exclude_tools,
@@ -646,11 +652,24 @@ async fn async_main(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let resolved_llm = loaded_cfg.resolve_llm_router_with_env(env);
-    if let Some(ref resolved) = resolved_llm {
-        spine_cfg.agent.provider = Some(resolved.active_provider.clone());
-        spine_cfg.agent.model = resolved.active_model.clone();
-    }
+    let resolved = if cli.mock {
+        ResolvedLlmRouter::mock()
+    } else if let Some(resolved) = loaded_cfg.resolve_llm_router_with_env(env) {
+        resolved
+    } else {
+        for error in &loaded_cfg.errors {
+            eprintln!("error: {error}");
+        }
+        let hint = if cfg!(feature = "mock") {
+            " or use --mock"
+        } else {
+            ""
+        };
+        eprintln!("error: no LLM provider or route configured; configure models.json{hint}");
+        std::process::exit(1);
+    };
+    spine_cfg.agent.provider = Some(resolved.active_provider.clone());
+    spine_cfg.agent.model = resolved.active_model.clone();
 
     let mut tui_cfg = TuiConfig::new(workspace);
     tui_cfg.max_steps = spine_cfg.agent.max_steps;
@@ -663,6 +682,8 @@ async fn async_main(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
     tui_cfg.model_from_env = env_non_empty("MODEL").is_some();
     tui_cfg.model_from_settings = loaded_cfg.settings.default_model.is_some();
     tui_cfg.disabled_plugins = loaded_cfg.settings.disabled_plugins.clone();
+    tui_cfg.settings_path = loaded_cfg.settings_path;
+    tui_cfg.inherited_disabled_plugins = loaded_cfg.inherited_disabled_plugins;
     if let Some(ui) = &loaded_cfg.settings.ui {
         if let Some(ref theme_name) = ui.theme {
             tui_cfg.theme_preset = mizar_tui_ui::theme::ThemePreset::parse(theme_name);
@@ -675,6 +696,7 @@ async fn async_main(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
         tui_cfg.show_thinking = ui.show_thinking;
         tui_cfg.verbose_expanded = ui.verbose_expanded;
+        tui_cfg.show_diagnostics = ui.show_diagnostics;
         tui_cfg.side_panel_open = ui.side_panel_open;
         tui_cfg.mouse_capture = ui.mouse_capture;
         if let Some(ref approval) = ui.approval_mode {
@@ -704,20 +726,9 @@ async fn async_main(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     app.plugin(AgentSpinePlugin, spine_cfg);
 
-    if let Some(resolved) = resolved_llm {
-        app.plugin(LlmRouter::plugin(), resolved.router);
-        tui_cfg.provider = Some(resolved.active_provider);
-        tui_cfg.model = resolved.active_model;
-    } else {
-        app.plugin(MockPlugin, ());
-        tui_cfg.provider = Some("mock".to_string());
-        tui_cfg.model = Some("mock-v1".to_string());
-        tui_cfg.startup_notices.push((
-            NoticeLevel::Warn,
-            "未检测到 API_KEY 或 ~/.mizar/models.json，当前使用离线假模型（试试「项目里有哪些文件」或「搜索 Cargo」，输入 /tools 查看工具）"
-                .to_string(),
-        ));
-    }
+    app.plugin(LlmRouter::plugin(), resolved.router);
+    tui_cfg.provider = Some(resolved.active_provider);
+    tui_cfg.model = resolved.active_model;
 
     let run_res = run_tui_with_summary(app.clone(), tui_cfg).await;
     app.fiber().dispose().await;

@@ -24,9 +24,10 @@ The `mizar` binary exposes five entrypoints sharing the same config resolution, 
 | `-C`, `--workspace <dir>` | Path (default `.`) | Global | Override workspace root directory (fallback: `WORKSPACE` env var) |
 | `-p`, `--prompt <text>` | String | Global / `exec` | Provide a single prompt and run headlessly |
 | `--prompt-file <path>` | File path | Global / `exec` | Read prompt from file and run headlessly (conflicts with `--prompt`/`<prompt>`) |
-| `--provider <name>` | Provider ID | Global | Override provider (`openai`, `openai-responses`, `anthropic`, `deepseek`, `mock`, or `models.json` key) |
+| `--provider <name>` | Provider ID | Global | Override provider (`openai`, `openai-responses`, `anthropic`, `deepseek`, or `models.json` key) |
+| `--mock` | Boolean flag | TUI | Run the offline demo explicitly. `exec` rejects this flag. |
 | `--model <id>` | Model ID | Global | Override active model ID |
-| `--protocol`, `--api-format <kind>` | `completions` \| `responses` \| `messages` | Global | Select protocol adapter (accepts `openai-completions`, `openai-responses`, `anthropic-messages`) |
+| `--protocol <kind>` | `completions` \| `responses` \| `messages` | Global | Select protocol adapter (accepts `openai-completions`, `openai-responses`, `anthropic-messages`) |
 | `--base-url <url>` | URL string | Global | Override API endpoint URL |
 | `--reasoning-effort <level>` | `off` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` | Global | Override reasoning effort |
 | `--max-steps <n>` | Positive integer (unlimited) | Global | Maximum tool steps allowed per turn; triggers `code=max_steps` on overflow |
@@ -106,8 +107,8 @@ Each line is a flushed JSON object carrying `type` and `ts_ms`: `session`, `step
 | `-C`, `--workspace <dir>` | Path (default `.`) | Workspace root directory |
 | `--sessions-dir <dir\|none>` | `MIZAR_SESSIONS_DIR` / `~/.mizar/sessions` | JSONL sessions directory, or `none` / `off` / `memory` to disable (disabled by default when `--isolated`) |
 | `--isolated` | Boolean flag | Skip user `~/.mizar` global config, MCP, skills, and sessions |
-| `--mock` | Boolean flag | Force offline mock LLM route |
-| `--tools-mode <mode>` | `none` (default) / `legacy` / `coding` | Select built-in tool assembly (`coding` enables the coding toolset, `codemode`, `skills`, `instructions`, and per-session `session.configure` workspaces) |
+| `--mock` | Boolean flag | Use the offline demo route. Without this flag, configure a provider before starting. |
+| `--tools-mode <mode>` | `none` (default) / `coding` | `none` omits built-in coding tools. `coding` adds `read`, `bash`, `edit`, `write`, `grep`, and `find`. Both modes support host tools, `codemode`, and `tool_search`. |
 | `--identity <text>` | String | Override system identity prompt (defaults to `DEFAULT_IDENTITY`) |
 | `--identity-file <path>` | File path | Read system identity prompt from file |
 | `--personality <text>` | String | Optional system personality prompt section |
@@ -133,7 +134,7 @@ Each line is a flushed JSON object carrying `type` and `ts_ms`: `session`, `step
 Each GitHub Release also publishes the zero-runtime-dependency `@mizar/sdk` tarball (`mizar-sdk-<tag>.tgz`, source in `sdk/ts/`), providing a strict `\n`-delimited NDJSON parser, typed methods for all 27 RPCs (including `toolsMode`, `configureSession`, `setSessionToolPolicy`, `steerTurn`, `unloadSession`, and `llmComplete`) and 14 events, reverse `tool.invoke` callbacks, `onUnexpectedExit`, and SHA-256 verified binary resolution (`mizar-sdk install` / `ensureMizarBinary`):
 
 ```sh title="Install and provision @mizar/sdk"
-pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.2.10/mizar-sdk-v0.2.10.tgz
+pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.3.0/mizar-sdk-v0.3.0.tgz
 pnpm exec mizar-sdk install   # Download and SHA-256 verify matching mizar binary
 ```
 
@@ -180,7 +181,7 @@ await client.stop();
 | `MIZAR_AGENTS_HOME` | Global agent directory, default `~/.agents` (`AGENTS.md`, `skills`) |
 | `MIZAR_SESSIONS_DIR` | Override JSONL sessions directory (default `~/.mizar/sessions`); set to `none`, `off`, `memory`, or empty to disable |
 | `MIZAR_CONTEXT_WINDOW` | Override context window size (lower priority than `--context-window`, higher than model catalog) |
-| `MIZAR_CACHE_RETENTION` / `PI_CACHE_RETENTION` | Override default cache retention policy (`none` / `short` / `long`) |
+| `MIZAR_CACHE_RETENTION` | Override default cache retention policy (`none` / `short` / `long`) |
 | `MIZAR_LLM_IDLE_TIMEOUT_SECS` | Override HTTP / SSE idle progress timeout in seconds |
 | `MIZAR_BUNDLED_SKILL_DIR` | Override bundled skills directory (lower priority than `skills.bundledDir`) |
 | `MIZAR_TRACE_OUT` | Default output path for `mizar exec` `TrajectoryExport` JSON |
@@ -201,7 +202,7 @@ await client.stop();
 
 | Variable | Description |
 | :--- | :--- |
-| `MIZAR_OFFLINE` / `PI_OFFLINE` | When `1`/`true`/`yes`/`on`, disables startup update checks and `mizar install-tools` downloads |
+| `MIZAR_OFFLINE` | When `1`/`true`/`yes`/`on`, disables startup update checks and `mizar install-tools` downloads |
 | `MIZAR_SKIP_VERSION_CHECK` | When `1`/`true`/`yes`/`on`, skips startup async release check |
 | `MIZAR_RELEASE_BASE_URL` | Override `mizar update` download base URL (default `https://github.com/Mieluoxxx/Mizar`) |
 | `MIZAR_GITHUB_BASE_URL` | Override `mizar install-tools` / TUI download base URL (default `https://github.com`) |
@@ -218,7 +219,7 @@ await client.stop();
 | `SHELL` | Fallback shell for `bash` tool when `/bin/bash`, `/usr/bin/bash`, and `/bin/sh` are absent |
 | `VISUAL` / `EDITOR` | External editor binary |
 | `MIZAR_TUI_EMPHASIS` | Set `0`/`false`/`off` to disable `pi-emphasis` visual rendering |
-| `MIZAR_TUI_ROUND_CAPS` / `PI_EMPHASIS_ROUND_CAPS` | Set `0`/`false`/`off` to turn off rounded pill caps |
-| `MIZAR_TUI_PILL_ICONS` / `PI_EMPHASIS_PILL_ICONS` | Set `0`/`false`/`off` to hide Nerd Font pill icons |
-| `MIZAR_TUI_EMPHASIS_GUIDANCE` / `PI_EMPHASIS_GUIDANCE` | Set `0`/`false`/`off` to omit emphasis prompt guidance |
+| `MIZAR_TUI_ROUND_CAPS` | Set `0`/`false`/`off` to turn off rounded pill caps |
+| `MIZAR_TUI_PILL_ICONS` | Set `0`/`false`/`off` to hide Nerd Font pill icons |
+| `MIZAR_TUI_EMPHASIS_GUIDANCE` | Set `0`/`false`/`off` to omit emphasis prompt guidance |
 | `MIZAR_TUI_PROGRAM_STATUS` | Controls terminal window/progress status reporting |

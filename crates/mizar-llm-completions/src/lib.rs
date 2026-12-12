@@ -53,7 +53,6 @@ pub enum MaxTokensField {
 pub struct CompletionsCompat {
     pub thinking_format: ThinkingFormat,
     pub max_tokens_field: MaxTokensField,
-    #[serde(alias = "supportsUsageInStreaming")]
     pub include_usage: bool,
     pub send_session_affinity_headers: Option<bool>,
     pub session_affinity_mode: Option<SessionAffinityMode>,

@@ -6,7 +6,6 @@
 
 use std::collections::BTreeMap;
 
-use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use mizar_trajectory_core::{
     RecordKind, Severity, TimelineMode, TrajectoryRecord, TrajectoryReport,
 };
@@ -15,6 +14,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use termina::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 
 use crate::editor::char_width;
 use crate::selection::rect_contains;
@@ -218,7 +218,7 @@ impl TrajectorySceneState {
     pub fn handle_key(&mut self, key: KeyEvent) -> TrajectoryKeyOutcome {
         if self.search_active {
             match key.code {
-                KeyCode::Esc => {
+                KeyCode::Escape => {
                     self.search_active = false;
                     return TrajectoryKeyOutcome::Consumed;
                 }
@@ -245,7 +245,7 @@ impl TrajectorySceneState {
         }
 
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
+            KeyCode::Escape | KeyCode::Char('q') => {
                 self.open = false;
                 TrajectoryKeyOutcome::Closed
             }

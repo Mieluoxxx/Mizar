@@ -11,8 +11,7 @@ use mizar_agent_spine::resolve_default_sessions_dir;
 use crate::bridge_plugin::BridgeState;
 use crate::handlers::dispatch_rpc;
 use crate::rpc::{RpcError, RpcPeer, rpc_params};
-
-pub use runtime::{BridgeCliConfig, BridgeToolsMode, StartedRuntime, start_runtime};
+use crate::runtime::{BridgeCliConfig, BridgeToolsMode, start_runtime};
 
 pub const BRIDGE_PROTOCOL_VERSION: &str = "1.0";
 
@@ -68,8 +67,7 @@ Options:
   -C, --workspace <dir>         Workspace directory (defaults to current directory)
       --sessions-dir <dir|none> JSONL sessions directory, or none/off/memory to disable
       --isolated                Skip personal ~/.mizar config, MCP, skills, and sessions
-      --mock                    Force offline mock LLM route
-      --tools-mode <mode>       Built-in tool suite: none (default), legacy, or coding
+{mock_help}      --tools-mode <mode>       Built-in tool suite: none (default) or coding
       --identity <text>         Override system identity prompt
       --identity-file <path>    Read system identity prompt from file
       --personality <text>      Optional system personality prompt section
@@ -77,7 +75,12 @@ Options:
   -V, --version                 Print version and exit
   -h, --help                    Print help and exit",
         bridge_version(),
-        BRIDGE_PROTOCOL_VERSION
+        BRIDGE_PROTOCOL_VERSION,
+        mock_help = if cfg!(feature = "mock") {
+            "      --mock                    Force offline mock LLM route\n"
+        } else {
+            ""
+        }
     )
 }
 
@@ -110,6 +113,9 @@ fn parse_bridge_cli_args(args: &[String]) -> Result<BridgeCliAction, String> {
             "--mock" => {
                 if inline.is_some() {
                     return Err("--mock does not take a value".to_string());
+                }
+                if !cfg!(feature = "mock") {
+                    return Err("--mock is disabled in this build".into());
                 }
                 mock = true;
             }
@@ -225,8 +231,8 @@ pub async fn run_bridge_cli(args: &[String]) -> Result<(), String> {
         }
     });
 
-    let shutdown = Arc::clone(&peer.shutdown);
-    let started = start_runtime(cfg, peer.clone(), Arc::clone(&shutdown)).await?;
+    let started = start_runtime(cfg, peer.clone()).await?;
+    let route = started.state.route.read().unwrap().clone();
     let _ = state_slot.set(Arc::clone(&started.state));
 
     peer.notify_params(
@@ -236,16 +242,16 @@ pub async fn run_bridge_cli(args: &[String]) -> Result<(), String> {
             bridge_version: bridge_version(),
             workspace: started.state.workspace.to_string_lossy(),
             isolated: started.state.isolated,
-            mock_mode: started.state.mock_mode,
+            mock_mode: route.mock_mode,
             tools_mode: started.state.tools_mode.as_str(),
-            active_provider: &started.active_provider,
-            active_model: &started.active_model,
+            active_provider: &route.provider,
+            active_model: &route.model,
         },
     );
 
     let reader_result = tokio::select! {
         result = &mut reader_handle => Some(result),
-        _ = shutdown.notified() => None,
+        _ = peer.shutdown.notified() => None,
         _ = wait_for_shutdown_signal() => None,
     };
     peer.stop_reading.cancel();

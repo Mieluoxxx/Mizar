@@ -21,7 +21,7 @@ use mizar_tools::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::rpc::{RpcPeer, rpc_params};
@@ -65,16 +65,33 @@ struct HistoryVersion {
     token: String,
 }
 
-pub struct BridgeState {
+#[derive(Clone)]
+pub(crate) struct ActiveRoute {
+    pub provider: String,
+    pub model: Option<String>,
+    pub mock_mode: bool,
+}
+
+impl ActiveRoute {
+    pub fn from_resolved(resolved: &mizar_agent_spine::ResolvedLlmRouter) -> Self {
+        let route = &resolved.router.providers[&resolved.active_provider];
+        let protocol = route.protocol_for(resolved.active_model.as_deref());
+        Self {
+            provider: resolved.active_provider.clone(),
+            model: resolved.active_model.clone(),
+            mock_mode: protocol == mizar_llm_router::ProtocolKind::Mock,
+        }
+    }
+}
+
+pub(crate) struct BridgeState {
     pub ctx: Context,
     pub scope_ctx: Context,
     pub peer: RpcPeer,
     pub workspace: PathBuf,
     pub isolated: bool,
-    pub mock_mode: bool,
     pub tools_mode: crate::runtime::BridgeToolsMode,
-    pub active_provider: String,
-    pub active_model: Option<String>,
+    pub(crate) route: RwLock<ActiveRoute>,
     pub mcp_fiber: AsyncMutex<Option<Fiber>>,
     pub dynamic_tools: Mutex<HashMap<String, Cleanup>>,
     pub prompt_sections: Mutex<HashMap<String, DynamicSectionEntry>>,
@@ -82,24 +99,20 @@ pub struct BridgeState {
     pub active_runs: Mutex<HashMap<String, ActiveRun>>,
     pub(crate) run_tasks: Mutex<tokio::task::JoinSet<()>>,
     pub(crate) stop_runs: CancellationToken,
-    pub shutdown: Arc<Notify>,
     history_versions: Mutex<HashMap<String, HistoryVersion>>,
 }
 
 impl BridgeState {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub(crate) fn new(
         ctx: Context,
         scope_ctx: Context,
         peer: RpcPeer,
         workspace: PathBuf,
         isolated: bool,
-        mock_mode: bool,
         tools_mode: crate::runtime::BridgeToolsMode,
-        active_provider: String,
-        active_model: Option<String>,
+        route: ActiveRoute,
         mcp_fiber: Option<Fiber>,
-        shutdown: Arc<Notify>,
     ) -> Arc<Self> {
         Arc::new(Self {
             ctx,
@@ -107,10 +120,8 @@ impl BridgeState {
             peer,
             workspace,
             isolated,
-            mock_mode,
             tools_mode,
-            active_provider,
-            active_model,
+            route: RwLock::new(route),
             mcp_fiber: AsyncMutex::new(mcp_fiber),
             dynamic_tools: Mutex::new(HashMap::new()),
             prompt_sections: Mutex::new(HashMap::new()),
@@ -118,9 +129,24 @@ impl BridgeState {
             active_runs: Mutex::new(HashMap::new()),
             run_tasks: Mutex::default(),
             stop_runs: CancellationToken::new(),
-            shutdown,
             history_versions: Mutex::default(),
         })
+    }
+
+    // 显式跨提供方时不能沿用当前默认模型。
+    pub(crate) fn resolve_route(
+        &self,
+        provider: Option<String>,
+        model: Option<String>,
+    ) -> (String, Option<String>) {
+        let route = self.route.read().unwrap();
+        let provider = provider.unwrap_or_else(|| route.provider.clone());
+        let model = if provider == route.provider {
+            model.or_else(|| route.model.clone())
+        } else {
+            model
+        };
+        (provider, model)
     }
 
     pub(crate) fn history_version(

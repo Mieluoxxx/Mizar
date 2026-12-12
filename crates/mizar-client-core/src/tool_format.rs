@@ -121,16 +121,12 @@ pub fn is_read_only_compact_tool(name: &str) -> bool {
     matches!(
         name,
         "read"
-            | "read_file"
-            | "list_dir"
-            | "ls"
             | "grep"
             | "find"
             | "tool_search"
             | "list_mcp_resources"
             | "list_mcp_resource_templates"
             | "read_mcp_resource"
-            | "get_time"
     )
 }
 
@@ -177,10 +173,7 @@ pub fn format_bash_display(output: &str, exit_code: Option<i32>, cancelled: bool
 
 /// 判断工具的主要参数是否为路径（窄宽度时优先保留首部前缀与尾部文件名）。
 pub fn is_path_arg_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "read" | "read_file" | "list_dir" | "ls" | "edit" | "write" | "read_mcp_resource"
-    )
+    matches!(name, "read" | "edit" | "write" | "read_mcp_resource")
 }
 
 fn is_diff_header(line: &str) -> bool {
@@ -494,23 +487,11 @@ pub fn extract_inline_meta(
                 Some(plural_unit(content.lines().count(), "line", "lines"))
             }
         }
-        "read_file"
-        | "read_mcp_resource"
-        | "list_mcp_resources"
-        | "list_mcp_resource_templates" => {
+        "read_mcp_resource" | "list_mcp_resources" | "list_mcp_resource_templates" => {
             if content.trim().is_empty() {
                 Some("empty".to_string())
             } else {
                 Some(plural_unit(content.lines().count(), "line", "lines"))
-            }
-        }
-        "list_dir" | "ls" => {
-            let trimmed = content.trim();
-            if trimmed.is_empty() || trimmed == "（空目录）" {
-                Some("empty".to_string())
-            } else {
-                let n = content.lines().filter(|l| !l.trim().is_empty()).count();
-                Some(plural_unit(n, "item", "items"))
             }
         }
         "grep" => {
@@ -566,14 +547,6 @@ pub fn extract_inline_meta(
             .and_then(Value::as_array)
             .filter(|arr| !arr.is_empty())
             .map(|arr| plural_unit(arr.len(), "call", "calls")),
-        "get_time" => {
-            let t = content.trim();
-            if !t.is_empty() && !t.contains('\n') {
-                Some(t.to_string())
-            } else {
-                None
-            }
-        }
         _ => None,
     }
 }

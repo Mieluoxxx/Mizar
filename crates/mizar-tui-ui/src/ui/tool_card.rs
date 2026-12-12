@@ -129,46 +129,14 @@ fn resolve_inline_meta(
         return format_diff_stat(adds, dels);
     }
 
-    let full_text = tool_body(output_preview, extra);
-
-    if matches!(status, ToolState::Done) && is_read_only_compact_tool(name) {
-        let trimmed = full_text.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let plural = |n: usize, singular: &str, plural: &str| -> String {
-            if n == 1 {
-                format!("1 {singular}")
-            } else {
-                format!("{n} {plural}")
-            }
-        };
-        return match name {
-            "get_time" if !trimmed.contains('\n') => Some(trimmed.to_string()),
-            "find" => Some(if trimmed.starts_with("No files found") {
-                "0 files".to_string()
-            } else {
-                let n = full_text.lines().filter(|l| !l.trim().is_empty()).count();
-                plural(n, "file", "files")
-            }),
-            "list_dir" | "ls" => Some(if trimmed == "（空目录）" {
-                "empty".to_string()
-            } else {
-                let n = full_text.lines().filter(|l| !l.trim().is_empty()).count();
-                plural(n, "item", "items")
-            }),
-            _ => Some(if trimmed == "(empty file)" {
-                "empty".to_string()
-            } else {
-                plural(full_text.lines().count(), "line", "lines")
-            }),
-        };
+    if status != ToolState::Done {
+        return None;
     }
-
-    if name == "bash" && matches!(status, ToolState::Done) {
-        return extract_inline_meta(name, full_text, None, false);
+    let body = tool_body(output_preview, extra);
+    if body.trim().is_empty() && is_read_only_compact_tool(name) {
+        return None;
     }
-    None
+    extract_inline_meta(name, body, None, false)
 }
 
 fn collapsed_header_budget(
@@ -286,7 +254,7 @@ fn classify_tool_expand(name: &str) -> ToolExpandKind {
         ToolExpandKind::ReadOnly
     } else if matches!(name, "edit" | "write") {
         ToolExpandKind::FileChange
-    } else if matches!(name, "bash" | "shell" | "exec" | "run_command") {
+    } else if name == "bash" {
         ToolExpandKind::Command
     } else {
         ToolExpandKind::Other

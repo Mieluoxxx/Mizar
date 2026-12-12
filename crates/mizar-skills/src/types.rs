@@ -153,8 +153,6 @@ pub struct SkillProviderObservation {
     pub complete: bool,
 }
 
-pub use mizar_llm::escape_xml_attr;
-
 pub fn escape_xml_text(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -197,7 +195,7 @@ pub fn render_skill_content(def: &SkillDefinition) -> String {
     let mut lines = Vec::new();
     lines.push(format!(
         "<skill_content name=\"{}\">",
-        escape_xml_attr(&def.summary.name)
+        mizar_llm::escape_xml_attr(&def.summary.name)
     ));
     lines.push("<skill_resources>".to_string());
     lines.extend(render_resource_hint(&def.summary));

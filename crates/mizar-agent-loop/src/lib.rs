@@ -15,7 +15,10 @@ use mizar_llm::{
     ToDiagnostic, TokenUsage, ToolCall, cordis_error_diagnostic, next_error_trace_id, now_millis,
 };
 use mizar_llm_retry::{RetryConfig, RetryDecision, collect_attempt, sleep_cancellable};
-use mizar_session::{PersistenceError, Session, SessionEvent, SessionTraceEvent, TraceSeverity};
+use mizar_session::{
+    ENVIRONMENT_CONTEXT_SOURCE, PersistenceError, Session, SessionEvent, SessionTraceEvent,
+    TraceSeverity,
+};
 use mizar_system_prompt::SystemPromptContextExt;
 use mizar_tools::{
     ToolExecution, ToolExecutionMode, ToolResult, ToolRuntime, ToolUpdate, ToolUpdateCallback,
@@ -46,7 +49,6 @@ pub const EVENT_AGENT_TURN_END: &str = "agent/turn-end";
 pub const EVENT_AGENT_STEP_START: &str = "agent/step-start";
 pub const EVENT_AGENT_STEP_FIRST_TOKEN: &str = "agent/step-first-token";
 pub const EVENT_AGENT_STEP_END: &str = "agent/step-end";
-pub use mizar_session::ENVIRONMENT_CONTEXT_SOURCE;
 
 fn ensure_environment_context(session: &Arc<Session>) {
     if session.has_visible_context_notice(ENVIRONMENT_CONTEXT_SOURCE) {
@@ -407,6 +409,10 @@ impl AgentError {
             session_id: session_id.into(),
             trace_id: next_error_trace_id(),
         }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Llm(err) if err.code == LlmErrorCode::Cancelled)
     }
 }
 
@@ -942,9 +948,12 @@ impl AgentLoop {
             let diag = err
                 .to_diagnostic()
                 .with_ctx("sessionId", session.id.clone());
-            self.ctx
-                .logger_named("agent-loop")
-                .error(diag.format_for_log());
+            let logger = self.ctx.logger_named("agent-loop");
+            if err.is_cancelled() {
+                logger.debug(diag.format_for_log());
+            } else {
+                logger.error(diag.format_for_log());
+            }
         }
         final_res
     }

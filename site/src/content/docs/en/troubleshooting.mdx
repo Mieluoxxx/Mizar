@@ -11,7 +11,7 @@ When investigating failures, start with `CORDIS_LOG=debug mizar exec "ping"` to 
 
 | Symptom | Cause | Fix |
 | :--- | :--- | :--- |
-| `no LLM provider or route configured` | No env credentials, no `models.json`, and no `--provider mock` | Export `API_KEY` + `BASE_URL` + `MODEL`, or run `mizar --provider mock --model mock-v1` |
+| `no LLM provider or route configured` | No env credentials, no `models.json`, and no `--mock` | Export `API_KEY` + `BASE_URL` + `MODEL`, or run `mizar --mock --read-only` |
 | `unknown provider "<name>"` | `--provider` matches neither built-ins nor `models.json` keys | Verify `models.json` provider key, or add `--protocol` and `--base-url` |
 | Corporate HTTPS proxy TLS verification error | Private CA root missing from Rust `reqwest` client trust store | Export `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, or `NODE_EXTRA_CA_CERTS` pointing to your `.pem` bundle |
 | Slow startup in air-gapped networks | Background GitHub release check timing out (6s) | Set `export MIZAR_OFFLINE=1` or `export MIZAR_SKIP_VERSION_CHECK=1` |

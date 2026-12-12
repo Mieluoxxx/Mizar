@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mizar_llm_types::ImageAttachment;
-pub use mizar_llm_types::sha256_hex;
+use mizar_llm_types::{ImageAttachment, sha256_hex};
 use mizar_session::{PersistenceResult, SessionEvent};
 
 pub const BLOB_REF_PREFIX: &str = "blob:sha256:";
@@ -98,11 +97,6 @@ impl BlobStore {
             }
         }
         Ok(Cow::Owned(cloned))
-    }
-
-    /// 还原事件中引用外置 Blob 的图片；若对应文件缺失或损坏，仅剔除该图片并告警，不中断会话恢复。
-    pub fn restore_event(&self, event: &mut SessionEvent, logger: Option<&cordis::Logger>) {
-        self.resolve_images(event, logger, &mut HashMap::new(), true);
     }
 
     pub(crate) fn resolve_images(

@@ -1,4 +1,4 @@
-//! 支持 OSC 8 终端原生超链接的 `ratatui::backend::Backend` 薄封装。
+//! 基于 termina 的 ratatui 后端，支持 OSC 8 终端原生超链接。
 //!
 //! 链接元数据独立保存在 `LinkEmitHandle` 中，`ratatui::Buffer` 仅存纯可见字符：
 //! - Fullscreen / Inline 视口绘制：按 `(x, y)` 查 `ScreenLinkMap` 动态收发 `\x1b]8;id=mizar-{group};{url}\x1b\\`；
@@ -9,20 +9,23 @@ use std::collections::{HashSet, VecDeque};
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
-use crossterm::cursor::MoveTo;
-use crossterm::queue;
-use crossterm::style::{
-    Attribute as CrosstermAttribute, Color as CrosstermColor, Colors as CrosstermColors,
-    SetAttribute, SetBackgroundColor, SetColors, SetForegroundColor,
-};
 use mizar_tui_ui::editor::display_width;
 use mizar_tui_ui::hyperlink::{LineLink, ScreenLinkMap};
-use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
+use mizar_tui_ui::terminal::private_mode;
+use ratatui::backend::{Backend, ClearType, WindowSize};
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::{Position, Size};
 use ratatui::style::{Color, Modifier};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+use termina::escape::csi::{
+    Csi, Cursor, DecPrivateModeCode, Edit, EraseInDisplay, EraseInLine, Sgr, SgrAttributes,
+    SgrModifiers,
+};
+use termina::style::{ColorSpec, RgbColor};
+use termina::{Event, OneBased};
 
-use super::terminal_io::FrameWriter;
+use super::terminal_io::{FrameWriter, TerminalSession};
 
 enum LinkEmitMode {
     Screen(Arc<ScreenLinkMap>),
@@ -77,16 +80,15 @@ impl LinkEmitHandle {
 
 pub(super) struct HyperlinkBackend {
     writer: FrameWriter,
-    inner: CrosstermBackend<FrameWriter>,
+    session: Rc<TerminalSession>,
     links: LinkEmitHandle,
 }
 
 impl HyperlinkBackend {
-    pub(super) fn new(writer: FrameWriter) -> Self {
-        let inner = CrosstermBackend::new(writer.clone());
+    pub(super) fn new(writer: FrameWriter, session: Rc<TerminalSession>) -> Self {
         Self {
             writer,
-            inner,
+            session,
             links: LinkEmitHandle::default(),
         }
     }
@@ -172,8 +174,7 @@ impl Backend for HyperlinkBackend {
         } = &mut *state;
         let mut inline_row_y: Option<u16> = None;
         let mut current_inline_row: Option<(u32, Vec<LineLink>)> = None;
-        let mut buf = self.writer.lock_bytes();
-        let writer: &mut Vec<u8> = &mut buf;
+        let writer = &mut self.writer.bytes;
         let mut drew_any = false;
 
         for (x, y, cell) in content {
@@ -223,7 +224,7 @@ impl Backend for HyperlinkBackend {
                 active_link = None;
             }
             if need_move {
-                queue!(writer, MoveTo(x, y))?;
+                write!(writer, "{}", move_to(x, y))?;
             }
             // 携带图形转义序列的单元格（Kitty/iTerm2/Sixel）不可按可见列宽推算光标，
             // 置空预期位置以强制下格显式 MoveTo，且防止同行右侧空格被误跳过；
@@ -244,20 +245,22 @@ impl Backend for HyperlinkBackend {
                 });
             }
 
-            if cell.modifier != modifier {
-                queue_modifier_diff(writer, modifier, cell.modifier)?;
-                modifier = cell.modifier;
-            }
-            if cell.fg != fg || cell.bg != bg {
-                queue!(
-                    writer,
-                    SetColors(CrosstermColors::new(
-                        to_crossterm_color(cell.fg),
-                        to_crossterm_color(cell.bg),
-                    ))
-                )?;
-                fg = cell.fg;
-                bg = cell.bg;
+            if (fg, bg, modifier) != (cell.fg, cell.bg, cell.modifier) {
+                // 移除属性时先复位再重放，避免粗体/暗淡共用 SGR 22 等互斥问题。
+                if !cell.modifier.contains(modifier) {
+                    write!(writer, "{}", Csi::Sgr(Sgr::Reset))?;
+                    (fg, bg, modifier) = (Color::Reset, Color::Reset, Modifier::empty());
+                }
+                let attrs = SgrAttributes {
+                    foreground: (fg != cell.fg).then(|| color_spec(cell.fg)),
+                    background: (bg != cell.bg).then(|| color_spec(cell.bg)),
+                    modifiers: sgr_modifiers(cell.modifier - modifier),
+                    ..Default::default()
+                };
+                if !attrs.is_empty() {
+                    write!(writer, "{}", Csi::Sgr(Sgr::Attributes(attrs)))?;
+                }
+                (fg, bg, modifier) = (cell.fg, cell.bg, cell.modifier);
             }
 
             if active_link != next_link
@@ -275,22 +278,25 @@ impl Backend for HyperlinkBackend {
         }
 
         if drew_any {
-            queue!(
-                writer,
-                SetForegroundColor(CrosstermColor::Reset),
-                SetBackgroundColor(CrosstermColor::Reset),
-                SetAttribute(CrosstermAttribute::Reset),
-            )?;
+            write!(writer, "{}", Csi::Sgr(Sgr::Reset))?;
         }
         Ok(())
     }
 
     fn hide_cursor(&mut self) -> io::Result<()> {
-        self.inner.hide_cursor()
+        write!(
+            self.writer,
+            "{}",
+            private_mode(DecPrivateModeCode::ShowCursor, false)
+        )
     }
 
     fn show_cursor(&mut self) -> io::Result<()> {
-        self.inner.show_cursor()
+        write!(
+            self.writer,
+            "{}",
+            private_mode(DecPrivateModeCode::ShowCursor, true)
+        )
     }
 
     fn get_cursor_position(&mut self) -> io::Result<Position> {
@@ -301,114 +307,136 @@ impl Backend for HyperlinkBackend {
             // insert_before 仅为 clear 后复位而查询光标。临时滚动批次没有用户光标，
             // 先显式停在已知坐标，下一帧会重设输入光标；初始化和 resize 仍走真实查询。
             let parked = Position::new(0, 0);
-            self.inner.set_cursor_position(parked)?;
+            self.set_cursor_position(parked)?;
             return Ok(parked);
         }
-        self.inner.get_cursor_position()
+        // Inline 初始化和 resize 需要真实位置。暂停异步等待以释放 reader 的锁；
+        // 两次使用相同的过滤器，让按键、鼠标和主题通知按原顺序留给事件循环。
+        self.session.pause();
+        write!(
+            self.writer,
+            "{}",
+            Csi::Cursor(Cursor::RequestActivePositionReport)
+        )?;
+        self.writer.flush_pending()?;
+        let reader = &self.session.reader;
+        let is_position = |event: &Event| {
+            matches!(
+                event,
+                Event::Csi(Csi::Cursor(Cursor::ActivePositionReport { .. }))
+            )
+        };
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            // EventStream 析构时的 wake 也可能使 poll 提前返回 false。
+            if reader.poll(Some(remaining), is_position)?
+                && let Event::Csi(Csi::Cursor(Cursor::ActivePositionReport { line, col })) =
+                    reader.read(is_position)?
+            {
+                return Ok(Position::new(col.get_zero_based(), line.get_zero_based()));
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "等待终端光标位置超时",
+        ))
     }
 
     fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
-        self.inner.set_cursor_position(position)
+        let Position { x, y } = position.into();
+        write!(self.writer, "{}", move_to(x, y))
     }
 
     fn clear(&mut self) -> io::Result<()> {
-        self.inner.clear()
+        self.clear_region(ClearType::All)
     }
 
     fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
-        self.inner.clear_region(clear_type)
+        let edit = match clear_type {
+            ClearType::All => Edit::EraseInDisplay(EraseInDisplay::EraseDisplay),
+            ClearType::AfterCursor => Edit::EraseInDisplay(EraseInDisplay::EraseToEndOfDisplay),
+            ClearType::BeforeCursor => Edit::EraseInDisplay(EraseInDisplay::EraseToStartOfDisplay),
+            ClearType::CurrentLine => Edit::EraseInLine(EraseInLine::EraseLine),
+            ClearType::UntilNewLine => Edit::EraseInLine(EraseInLine::EraseToEndOfLine),
+        };
+        write!(self.writer, "{}", Csi::Edit(edit))
     }
 
     fn append_lines(&mut self, n: u16) -> io::Result<()> {
-        self.inner.append_lines(n)
+        self.writer
+            .bytes
+            .extend(std::iter::repeat_n(b'\n', usize::from(n)));
+        self.flush()
     }
 
     fn size(&self) -> io::Result<Size> {
-        self.inner.size()
+        let ws = self.session.guard.borrow().dimensions()?;
+        Ok(Size::new(ws.cols, ws.rows))
     }
 
     fn window_size(&mut self) -> io::Result<WindowSize> {
-        self.inner.window_size()
+        let ws = self.session.guard.borrow().dimensions()?;
+        Ok(WindowSize {
+            columns_rows: Size::new(ws.cols, ws.rows),
+            pixels: Size::new(
+                ws.pixel_width.unwrap_or_default(),
+                ws.pixel_height.unwrap_or_default(),
+            ),
+        })
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Backend::flush(&mut self.inner)
+        self.writer.flush()
     }
 }
 
-fn to_crossterm_color(color: Color) -> CrosstermColor {
+fn move_to(x: u16, y: u16) -> Csi {
+    Csi::Cursor(Cursor::Position {
+        line: OneBased::from_zero_based(y),
+        col: OneBased::from_zero_based(x),
+    })
+}
+
+fn color_spec(color: Color) -> ColorSpec {
     match color {
-        Color::Reset => CrosstermColor::Reset,
-        Color::Black => CrosstermColor::Black,
-        Color::Red => CrosstermColor::DarkRed,
-        Color::Green => CrosstermColor::DarkGreen,
-        Color::Yellow => CrosstermColor::DarkYellow,
-        Color::Blue => CrosstermColor::DarkBlue,
-        Color::Magenta => CrosstermColor::DarkMagenta,
-        Color::Cyan => CrosstermColor::DarkCyan,
-        Color::Gray => CrosstermColor::Grey,
-        Color::DarkGray => CrosstermColor::DarkGrey,
-        Color::LightRed => CrosstermColor::Red,
-        Color::LightGreen => CrosstermColor::Green,
-        Color::LightYellow => CrosstermColor::Yellow,
-        Color::LightBlue => CrosstermColor::Blue,
-        Color::LightMagenta => CrosstermColor::Magenta,
-        Color::LightCyan => CrosstermColor::Cyan,
-        Color::White => CrosstermColor::White,
-        Color::Rgb(r, g, b) => CrosstermColor::Rgb { r, g, b },
-        Color::Indexed(i) => CrosstermColor::AnsiValue(i),
+        Color::Reset => ColorSpec::Reset,
+        Color::Black => ColorSpec::BLACK,
+        Color::Red => ColorSpec::RED,
+        Color::Green => ColorSpec::GREEN,
+        Color::Yellow => ColorSpec::YELLOW,
+        Color::Blue => ColorSpec::BLUE,
+        Color::Magenta => ColorSpec::MAGENTA,
+        Color::Cyan => ColorSpec::CYAN,
+        Color::Gray => ColorSpec::WHITE,
+        Color::DarkGray => ColorSpec::BRIGHT_BLACK,
+        Color::LightRed => ColorSpec::BRIGHT_RED,
+        Color::LightGreen => ColorSpec::BRIGHT_GREEN,
+        Color::LightYellow => ColorSpec::BRIGHT_YELLOW,
+        Color::LightBlue => ColorSpec::BRIGHT_BLUE,
+        Color::LightMagenta => ColorSpec::BRIGHT_MAGENTA,
+        Color::LightCyan => ColorSpec::BRIGHT_CYAN,
+        Color::White => ColorSpec::BRIGHT_WHITE,
+        Color::Rgb(r, g, b) => RgbColor::new(r, g, b).into(),
+        Color::Indexed(i) => ColorSpec::PaletteIndex(i),
     }
 }
 
-fn queue_modifier_diff<W: Write>(writer: &mut W, from: Modifier, to: Modifier) -> io::Result<()> {
-    let removed = from - to;
-    if removed.contains(Modifier::REVERSED) {
-        queue!(writer, SetAttribute(CrosstermAttribute::NoReverse))?;
-    }
-    if removed.contains(Modifier::BOLD) {
-        queue!(writer, SetAttribute(CrosstermAttribute::NormalIntensity))?;
-        if to.contains(Modifier::DIM) {
-            queue!(writer, SetAttribute(CrosstermAttribute::Dim))?;
+fn sgr_modifiers(modifiers: Modifier) -> SgrModifiers {
+    let mut flags = SgrModifiers::NONE;
+    for (key, flag) in [
+        (Modifier::BOLD, SgrModifiers::INTENSITY_BOLD),
+        (Modifier::DIM, SgrModifiers::INTENSITY_DIM),
+        (Modifier::ITALIC, SgrModifiers::ITALIC),
+        (Modifier::UNDERLINED, SgrModifiers::UNDERLINE_SINGLE),
+        (Modifier::SLOW_BLINK, SgrModifiers::BLINK_SLOW),
+        (Modifier::RAPID_BLINK, SgrModifiers::BLINK_RAPID),
+        (Modifier::REVERSED, SgrModifiers::REVERSE),
+        (Modifier::HIDDEN, SgrModifiers::INVISIBLE),
+        (Modifier::CROSSED_OUT, SgrModifiers::STRIKE_THROUGH),
+    ] {
+        if modifiers.contains(key) {
+            flags |= flag;
         }
     }
-    if removed.contains(Modifier::ITALIC) {
-        queue!(writer, SetAttribute(CrosstermAttribute::NoItalic))?;
-    }
-    if removed.contains(Modifier::UNDERLINED) {
-        queue!(writer, SetAttribute(CrosstermAttribute::NoUnderline))?;
-    }
-    if removed.contains(Modifier::DIM) {
-        queue!(writer, SetAttribute(CrosstermAttribute::NormalIntensity))?;
-        if to.contains(Modifier::BOLD) {
-            queue!(writer, SetAttribute(CrosstermAttribute::Bold))?;
-        }
-    }
-    if removed.contains(Modifier::CROSSED_OUT) {
-        queue!(writer, SetAttribute(CrosstermAttribute::NotCrossedOut))?;
-    }
-    if removed.contains(Modifier::SLOW_BLINK) || removed.contains(Modifier::RAPID_BLINK) {
-        queue!(writer, SetAttribute(CrosstermAttribute::NoBlink))?;
-    }
-    if removed.contains(Modifier::HIDDEN) {
-        queue!(writer, SetAttribute(CrosstermAttribute::NoHidden))?;
-    }
-
-    const ADDED_ATTRS: &[(Modifier, CrosstermAttribute)] = &[
-        (Modifier::REVERSED, CrosstermAttribute::Reverse),
-        (Modifier::BOLD, CrosstermAttribute::Bold),
-        (Modifier::ITALIC, CrosstermAttribute::Italic),
-        (Modifier::UNDERLINED, CrosstermAttribute::Underlined),
-        (Modifier::DIM, CrosstermAttribute::Dim),
-        (Modifier::CROSSED_OUT, CrosstermAttribute::CrossedOut),
-        (Modifier::SLOW_BLINK, CrosstermAttribute::SlowBlink),
-        (Modifier::RAPID_BLINK, CrosstermAttribute::RapidBlink),
-        (Modifier::HIDDEN, CrosstermAttribute::Hidden),
-    ];
-    let added = to - from;
-    for &(flag, attr) in ADDED_ATTRS {
-        if added.contains(flag) {
-            queue!(writer, SetAttribute(attr))?;
-        }
-    }
-    Ok(())
+    flags
 }
