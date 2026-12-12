@@ -58,7 +58,11 @@ impl<K: Eq + std::hash::Hash + Clone, L> Drop for SlotLease<'_, K, L> {
     fn drop(&mut self) {
         // 先在表锁外卸掉内部锁引用，避免持表锁期间触发外部状态清理
         drop(self.lock.take());
-        let mut map = self.table.entries.lock().unwrap();
+        let mut map = self
+            .table
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = map.get_mut(&self.key) {
             entry.waiters -= 1;
             if entry.waiters == 0 {

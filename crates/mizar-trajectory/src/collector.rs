@@ -460,7 +460,9 @@ impl TrajectoryRuntime {
             return;
         }
         let mut buffers = self.buffers.lock().unwrap();
-        let buf = buffers.get_mut(&session.id).expect("session buffer exists");
+        let Some(buf) = buffers.get_mut(&session.id) else {
+            return;
+        };
         if !buf.managed_session.ptr_eq(&source) || end <= buf.inc_last_entry_count {
             return;
         }
@@ -486,7 +488,12 @@ impl TrajectoryRuntime {
     ) -> Option<R> {
         if let Some(session) = self.resolve_session(session_id) {
             self.sync_managed_session(&session);
-            return self.buffers.lock().unwrap().get_mut(session_id).map(f);
+            let mut buffers = self.buffers.lock().unwrap();
+            let buf = buffers.get_mut(session_id)?;
+            return buf
+                .managed_session
+                .ptr_eq(&Arc::downgrade(&session))
+                .then(|| f(buf));
         }
         let mut buffers = self.buffers.lock().unwrap();
         let buf = buffers.get_mut(session_id)?;
@@ -630,9 +637,14 @@ impl TrajectoryRuntime {
                 .as_ref()
                 .expect("detector initialized")
                 .findings_with_guards(folder.records());
-            Ok((buf.revision, folder.snapshot(), findings))
+            Ok((
+                buf.managed_session.clone(),
+                buf.revision,
+                folder.snapshot(),
+                findings,
+            ))
         })?;
-        let (revision, snapshot, findings) = match snapshot {
+        let (source, revision, snapshot, findings) = match snapshot {
             Ok(parts) => parts,
             Err(hit) => return Some(hit),
         };
@@ -642,7 +654,16 @@ impl TrajectoryRuntime {
             timeline,
             findings,
         });
+        // 折叠期间可能已卸载或重新加载同一 ID。按 buffers → reports 的顺序核对来源再发布。
+        let buffers = self.buffers.lock().unwrap();
+        if !buffers
+            .get(session_id)
+            .is_some_and(|b| b.revision == revision && b.managed_session.ptr_eq(&source))
+        {
+            return Some(report);
+        }
         let mut reports = self.reports.lock().unwrap();
+        drop(buffers);
         for cached in reports
             .iter()
             .filter(|r| r.report.snapshot.session_id == session_id)
@@ -868,6 +889,24 @@ impl Service for TrajectoryRuntime {
         let rt = Arc::clone(&self);
         let ctx = ctx.clone();
         Box::pin(async move {
+            let cleanup = Arc::clone(&rt);
+            ctx.on(
+                mizar_session::EVENT_SESSION_UNLOADED,
+                move |ev: &mizar_session::SessionUnloadedPayload| {
+                    let sid = &ev.session_id;
+                    cleanup.buffers.lock().unwrap().remove(sid);
+                    cleanup
+                        .reports
+                        .lock()
+                        .unwrap()
+                        .retain(|item| item.report.snapshot.session_id != *sid);
+                    cleanup
+                        .export_files
+                        .lock()
+                        .unwrap()
+                        .retain(|(id, _)| id != sid);
+                },
+            )?;
             let rt_created = Arc::clone(&rt);
             ctx.on(EVENT_SESSION_CREATED, move |ev: &SessionCreatedPayload| {
                 let mut buffers = rt_created.buffers.lock().unwrap();

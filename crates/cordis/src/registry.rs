@@ -576,12 +576,12 @@ impl RegistryService {
         let key = plugin.key();
         let inject = plugin.inject();
 
-        let runtime = {
+        let name = normalize_plugin_name(plugin.name());
+        let (runtime, inserted) = {
             let mut state = self.state.lock().unwrap();
             if let Some(existing) = state.runtimes.iter().find(|r| r.key == key) {
-                Arc::clone(existing)
+                (Arc::clone(existing), false)
             } else {
-                let name = normalize_plugin_name(plugin.name());
                 state.last_runtime_order += 1;
                 let rt = Arc::new(PluginRuntime {
                     order: state.last_runtime_order,
@@ -591,11 +591,18 @@ impl RegistryService {
                     fibers: Mutex::new(DisposableList::new()),
                 });
                 state.runtimes.push(Arc::clone(&rt));
-                rt
+                (rt, true)
             }
         };
 
         let raw_config: Arc<dyn Any + Send + Sync> = Arc::new(config);
-        Fiber::new_child(ctx, raw_config, inject, runtime)
+        let child = Fiber::new_child(ctx, raw_config, inject, runtime.clone());
+        if inserted && child.is_err() {
+            let mut state = self.state.lock().unwrap();
+            if runtime.is_empty() {
+                state.runtimes.retain(|rt| !Arc::ptr_eq(rt, &runtime));
+            }
+        }
+        child
     }
 }

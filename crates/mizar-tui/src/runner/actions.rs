@@ -35,6 +35,7 @@ pub(super) struct ActionCtx<'a> {
     pub(super) active_sid: &'a Arc<RwLock<String>>,
     pub(super) loop_tx: &'a mpsc::UnboundedSender<LoopClientMsg>,
     pub(super) task_state: &'a mut RunController,
+    pub(super) jobs: &'a mut tokio::task::JoinSet<()>,
 }
 
 pub(super) fn populate_tools_and_mcps(ctx: &Context, app: &mut AppState) {
@@ -83,6 +84,16 @@ impl WorkspaceUpdate {
                 app.side_panel.changed();
             }
         }
+    }
+}
+
+pub(super) async fn drain_session_jobs(jobs: &mut tokio::task::JoinSet<()>) {
+    let drain = async { while jobs.join_next().await.is_some() {} };
+    if tokio::time::timeout(std::time::Duration::from_secs(2), drain)
+        .await
+        .is_err()
+    {
+        jobs.shutdown().await;
     }
 }
 

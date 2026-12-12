@@ -63,7 +63,14 @@ pub async fn run_bridge(cfg: BridgeCliConfig) -> Result<(), String> {
         }
     });
 
-    let started = start_runtime(cfg, peer.clone()).await?;
+    let started = match start_runtime(cfg, peer.clone()).await {
+        Ok(started) => started,
+        Err(err) => {
+            peer.stop_reading.cancel();
+            let _ = reader_handle.await;
+            return Err(err);
+        }
+    };
     let route = started.state.route.read().unwrap().clone();
     let _ = state_slot.set(Arc::clone(&started.state));
 

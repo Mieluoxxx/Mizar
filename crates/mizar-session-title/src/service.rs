@@ -1,7 +1,7 @@
 //! `SessionTitleRuntime` Cordis 服务（`"sessionTitle"`）：
 //! 监听用户每轮输入事件，在后台异步生成并维护简洁的 `MMDD｜TYPE｜Topic` 会话标题。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -64,21 +64,44 @@ struct SessionTitleState {
     last_triggered_turn: Option<u64>,
 }
 
-struct InFlightGuard {
-    in_flight: Arc<Mutex<HashSet<String>>>,
-    session_id: String,
+struct TitleTask {
+    cancel: CancellationToken,
+    handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        self.in_flight.lock().unwrap().remove(&self.session_id);
+impl TitleTask {
+    fn cancel(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.cancel.cancel();
+        let handle = self.handle.lock().unwrap().take();
+        if let Some(task) = &handle {
+            task.abort();
+        }
+        handle
     }
 }
-
+type Tasks = Arc<Mutex<HashMap<String, Arc<TitleTask>>>>;
+struct InFlightGuard {
+    in_flight: Tasks,
+    session_id: String,
+    task: Arc<TitleTask>,
+}
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut tasks = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if tasks
+            .get(&self.session_id)
+            .is_some_and(|t| Arc::ptr_eq(t, &self.task))
+        {
+            tasks.remove(&self.session_id);
+        }
+    }
+}
 pub struct SessionTitleRuntime {
     ctx: Context,
     config: Arc<Mutex<SessionTitleConfig>>,
-    in_flight: Arc<Mutex<HashSet<String>>>,
+    in_flight: Tasks,
     states: Arc<Mutex<HashMap<String, SessionTitleState>>>,
     dispose_token: CancellationToken,
 }
@@ -100,10 +123,19 @@ impl SessionTitleRuntime {
 
     fn try_lock_session(&self, session_id: &str) -> Result<InFlightGuard, SessionTitleError> {
         let mut guard = self.in_flight.lock().unwrap();
-        if !guard.insert(session_id.to_string()) {
+        if self.dispose_token.is_cancelled() {
+            return Err(SessionTitleError::Llm(LlmError::cancelled()));
+        }
+        if guard.contains_key(session_id) {
             return Err(SessionTitleError::AlreadyRunning);
         }
+        let task = Arc::new(TitleTask {
+            cancel: self.dispose_token.child_token(),
+            handle: Mutex::new(None),
+        });
+        guard.insert(session_id.to_owned(), task.clone());
         Ok(InFlightGuard {
+            task,
             in_flight: Arc::clone(&self.in_flight),
             session_id: session_id.to_string(),
         })
@@ -189,6 +221,9 @@ impl SessionTitleRuntime {
         // 先释放 `states` 锁再允许 `in_flight_guard` 退出析构，避免嵌套持锁。
         let prev_triggered_turn = {
             let mut states = self.states.lock().unwrap();
+            if in_flight_guard.task.cancel.is_cancelled() {
+                return;
+            }
             let st = states.entry(session.id.clone()).or_default();
             if st.last_triggered_turn == Some(ev.turn)
                 || st
@@ -211,12 +246,17 @@ impl SessionTitleRuntime {
         } else {
             ev.ts_ms
         };
-        let cancel = self.dispose_token.child_token();
+        let task = in_flight_guard.task.clone();
+        let cancel = task.cancel.clone();
         let turn_num = ev.turn;
         let session_id_for_rollback = session.id.clone();
 
-        handle.spawn(async move {
-            let _guard = in_flight_guard;
+        let mut slot = task.handle.lock().unwrap();
+        if cancel.is_cancelled() {
+            return;
+        }
+        *slot = Some(handle.spawn(async move {
+            let guard = in_flight_guard;
             if let Err(err) = rt
                 .run_generation_and_apply(GenerationParams {
                     session,
@@ -233,7 +273,8 @@ impl SessionTitleRuntime {
             {
                 {
                     let mut states = rt.states.lock().unwrap();
-                    if let Some(st) = states.get_mut(&session_id_for_rollback)
+                    if !guard.task.cancel.is_cancelled()
+                        && let Some(st) = states.get_mut(&session_id_for_rollback)
                         && st.last_triggered_turn == Some(turn_num)
                     {
                         st.last_triggered_turn = prev_triggered_turn;
@@ -243,7 +284,7 @@ impl SessionTitleRuntime {
                     .logger_named("session-title")
                     .debug(format!("后台生成会话标题未应用: {err}"));
             }
-        });
+        }));
     }
 
     /// 显式立即重生成当前会话标题（供 `/rename` 无参调用）。
@@ -254,7 +295,7 @@ impl SessionTitleRuntime {
         model: Option<String>,
     ) -> Result<String, SessionTitleError> {
         let cfg = self.config();
-        let _guard = self.try_lock_session(&session.id)?;
+        let guard = self.try_lock_session(&session.id)?;
 
         let sel = session.latest_selection();
         let fallback_provider = provider.or_else(|| sel.as_ref().and_then(|s| s.provider.clone()));
@@ -270,7 +311,7 @@ impl SessionTitleRuntime {
         let header = session.header();
         let ts_ms = header.created_at_ms;
         let expected_title = header.title.clone();
-        let cancel = self.dispose_token.child_token();
+        let cancel = guard.task.cancel.clone();
 
         self.run_generation_and_apply(GenerationParams {
             session,
@@ -318,14 +359,20 @@ impl SessionTitleRuntime {
         let mut retries_used = 0;
         let assembler = collect_with_retry(&llm, opts, &retry, &mut retries_used, |_| {}).await?;
 
-        if params.cancel.is_cancelled() {
-            return Err(SessionTitleError::Llm(LlmError::cancelled()));
-        }
-
         let raw_output = assembler.text();
         let parsed = parse_model_title_output(&raw_output)
             .ok_or_else(|| SessionTitleError::InvalidOutput(raw_output.trim().to_string()))?;
         let formatted = format_session_title(params.ts_ms, &parsed);
+        if params.cancel.is_cancelled()
+            || !self
+                .ctx
+                .sessions()
+                .ok()
+                .and_then(|s| s.get_loaded(&params.session.id))
+                .is_some_and(|s| Arc::ptr_eq(&s, &params.session))
+        {
+            return Err(SessionTitleError::Llm(LlmError::cancelled()));
+        }
 
         match params.session.compare_and_set_title_auto(
             params.expected_title.as_deref(),
@@ -334,6 +381,9 @@ impl SessionTitleRuntime {
         ) {
             Ok(applied) => {
                 let mut states = self.states.lock().unwrap();
+                if params.cancel.is_cancelled() {
+                    return Ok(applied);
+                }
                 let st = states.entry(params.session.id.clone()).or_default();
                 st.last_auto_title = Some(applied.clone());
                 Ok(applied)
@@ -375,7 +425,7 @@ impl Service for SessionTitleRuntime {
         Ok(Arc::new(Self {
             ctx: ctx.clone(),
             config: Arc::new(Mutex::new(config)),
-            in_flight: Arc::new(Mutex::new(HashSet::new())),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
             states: Arc::new(Mutex::new(HashMap::new())),
             dispose_token: CancellationToken::new(),
         }))
@@ -386,6 +436,21 @@ impl Service for SessionTitleRuntime {
         Box::pin(async move {
             let rt = Arc::clone(&self);
             let c = ctx.clone();
+            let tasks = self.in_flight.clone();
+            let states = self.states.clone();
+            ctx.on(
+                mizar_session::EVENT_SESSION_UNLOADED,
+                move |ev: &mizar_session::SessionUnloadedPayload| {
+                    let sid = &ev.session_id;
+                    let task = tasks.lock().unwrap().remove(sid);
+                    if let Some(task) = task {
+                        drop(task.cancel());
+                    }
+                    states.lock().unwrap().remove(sid);
+                },
+            )?;
+            let tasks = self.in_flight.clone();
+            let states = self.states.clone();
             let cancel_on_dispose = self.dispose_token.clone();
             ctx.effect("session-title.turn-input", move || {
                 let h = c.on(EVENT_AGENT_TURN_INPUT, move |ev: &AgentTurnInputEvent| {
@@ -393,6 +458,13 @@ impl Service for SessionTitleRuntime {
                 })?;
                 Ok::<_, CordisError>(Some(Cleanup::async_fn(move || async move {
                     cancel_on_dispose.cancel();
+                    let pending = std::mem::take(&mut *tasks.lock().unwrap());
+                    let handles: Vec<_> =
+                        pending.values().filter_map(|task| task.cancel()).collect();
+                    for task in handles {
+                        let _ = task.await;
+                    }
+                    states.lock().unwrap().clear();
                     h.dispose().await;
                 })))
             })?;

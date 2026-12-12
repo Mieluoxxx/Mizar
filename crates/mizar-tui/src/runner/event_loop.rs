@@ -8,7 +8,7 @@ use cordis::Context;
 use mizar_client::approval::ApprovalSnapshot;
 use mizar_client::events::{LoopClientMsg, RunController};
 use mizar_client::workspace::collect_user_skill_names;
-use mizar_session::{Session, SessionPersistenceContextExt};
+use mizar_session::{Session, SessionContextExt, SessionPersistenceContextExt};
 use mizar_tui_ui::app::{AppAction, AppState, NoticeLevel, UiEvent};
 use mizar_tui_ui::terminal::TerminalGuard;
 use tokio::sync::{mpsc, watch};
@@ -58,6 +58,7 @@ pub(super) async fn run_event_loop(
     let session = TerminalSession::new(terminal_guard);
     let mut terminal = create_terminal(&session)?;
     let mut panel_jobs = tokio::task::JoinSet::new();
+    let mut jobs = tokio::task::JoinSet::new();
     let mut paste_jobs = PasteJobs::new();
     let mut preview_jobs = tokio::task::JoinSet::new();
     let mut skill_jobs = tokio::task::JoinSet::new();
@@ -132,6 +133,7 @@ pub(super) async fn run_event_loop(
                 });
             }
             let (action, step_dirty) = tokio::select! {
+                Some(_) = jobs.join_next(), if !jobs.is_empty() => continue,
                 Some(Ok((rev, ws, sid, data))) = panel_jobs.join_next(), if !panel_jobs.is_empty() => {
                     let current = rev == revision && ws == app.workspace && sid == app.session_id;
                     if current { data.apply(app); }
@@ -190,7 +192,19 @@ pub(super) async fn run_event_loop(
 
             needs_redraw |= step_dirty || action != AppAction::None;
 
+            let switching = matches!(
+                &action,
+                AppAction::NewSession | AppAction::ResumeSession(_) | AppAction::ForkSessionAtSeq(_)
+            );
+            let old_id = if switching {
+                panel_jobs.shutdown().await;
+                panel_revision = None;
+                ctx.session_persistence().map(|_| active_session.id.clone())
+            } else {
+                None
+            };
             ActionCtx {
+                jobs: &mut jobs,
                 ctx,
                 config,
                 app,
@@ -203,6 +217,20 @@ pub(super) async fn run_event_loop(
             }
             .handle(action)
             .await;
+            // 切换成功后才卸载；分叉仍可读取父会话，恢复失败时保留当前会话。
+            if let Some(id) = old_id && id != active_session.id && let Ok(sessions) = ctx.sessions() {
+                let result = tokio::task::spawn_blocking(move || sessions.unload(&id)).await;
+                let error = match result {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(err)) => Some(err.to_string()),
+                    Err(err) => Some(err.to_string()),
+                };
+                if let Some(err) = error {
+                    app.push_notice(NoticeLevel::Error, ui_format!(
+                        "卸载旧会话失败：{err}", "Could not unload previous session: {err}"
+                    ));
+                }
+            }
 
             if let Some(backend) = ctx.session_persistence()
                 && let Some(err) = backend.last_error()
@@ -229,6 +257,10 @@ pub(super) async fn run_event_loop(
     }
     .await;
 
+    task_state.abort_for_session_switch();
+    app.overlay
+        .resolve_all_approvals(mizar_tui_ui::overlay::ApprovalDecision::Deny);
+    super::actions::drain_session_jobs(&mut jobs).await;
     if let Some(task) = update_check_task {
         task.abort();
     }

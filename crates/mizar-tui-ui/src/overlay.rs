@@ -263,7 +263,7 @@ impl OverlayState {
         });
     }
 
-    pub fn open_history_search(&mut self, history: std::sync::Arc<Vec<String>>) {
+    pub fn open_history_search(&mut self, history: std::sync::Arc<[std::sync::Arc<str>]>) {
         let matches = HistoryMatches::new(history);
         self.active = Some(OverlayKind::HistorySearch {
             query: String::new(),

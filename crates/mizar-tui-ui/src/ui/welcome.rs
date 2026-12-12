@@ -400,7 +400,7 @@ fn push_banner_run(
 }
 
 /// 将双色调 ANSI Shadow 艺术字逐行写入欢迎页（实心主面在 OKLab 空间从 `link` 渐变至 `accent`，立体阴影复用 `accent_soft`）。
-fn append_welcome_banner<'a>(lines: &mut Vec<Line<'a>>, theme: &Theme) {
+fn append_welcome_banner(lines: &mut Vec<Line<'_>>, theme: &Theme) {
     let face_base = Style::default().add_modifier(Modifier::BOLD);
     let shadow_style = Style::default().fg(theme.accent_soft);
     let total_rows = WELCOME_ASCII_LOGO.len();

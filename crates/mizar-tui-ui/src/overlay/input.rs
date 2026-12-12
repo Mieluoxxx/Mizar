@@ -215,9 +215,10 @@ impl OverlayState {
                     .get(idx)
                     .copied()
                     .map(OverlayAction::CommitTheme),
-                OverlayKind::HistorySearch { matches, .. } => {
-                    matches.get(idx).cloned().map(OverlayAction::ApplyHistory)
-                }
+                OverlayKind::HistorySearch { matches, .. } => matches
+                    .get(idx)
+                    .map(str::to_owned)
+                    .map(OverlayAction::ApplyHistory),
                 OverlayKind::SkillPicker { items, query, .. } => filter_skills(items, query)
                     .get(idx)
                     .map(|it| OverlayAction::InsertSkillSlash(it.name.clone())),
@@ -343,7 +344,7 @@ fn handle_history_key(
         ListNavOutcome::Close => Some(OverlayAction::Close),
         ListNavOutcome::Submit => matches
             .get(*selected)
-            .cloned()
+            .map(str::to_owned)
             .map(OverlayAction::ApplyHistory)
             .or(Some(OverlayAction::Close)),
         ListNavOutcome::QueryChanged => {

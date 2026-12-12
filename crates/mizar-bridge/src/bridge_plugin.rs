@@ -93,6 +93,8 @@ pub(crate) struct BridgeState {
     pub tools_mode: crate::runtime::BridgeToolsMode,
     pub(crate) route: RwLock<ActiveRoute>,
     pub mcp_fiber: AsyncMutex<Option<Fiber>>,
+    pub tool_updates: AsyncMutex<()>,
+    pub session_lifecycle: Arc<tokio::sync::RwLock<()>>,
     pub dynamic_tools: Mutex<HashMap<String, Cleanup>>,
     pub prompt_sections: Mutex<HashMap<String, DynamicSectionEntry>>,
     pub active_tool_calls: Mutex<HashMap<String, ToolCallContext>>,
@@ -123,6 +125,8 @@ impl BridgeState {
             tools_mode,
             route: RwLock::new(route),
             mcp_fiber: AsyncMutex::new(mcp_fiber),
+            tool_updates: AsyncMutex::new(()),
+            session_lifecycle: Arc::default(),
             dynamic_tools: Mutex::new(HashMap::new()),
             prompt_sections: Mutex::new(HashMap::new()),
             active_tool_calls: Mutex::new(HashMap::new()),
@@ -243,6 +247,27 @@ struct ToolInvokeResponse {
     yield_turn: bool,
 }
 
+pub(crate) struct ActiveRunGuard {
+    pub state: Arc<BridgeState>,
+    pub session_id: String,
+    pub run_id: String,
+}
+impl Drop for ActiveRunGuard {
+    fn drop(&mut self) {
+        let mut runs = self
+            .state
+            .active_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if runs
+            .get(&self.session_id)
+            .is_some_and(|r| r.run_id == self.run_id)
+        {
+            runs.remove(&self.session_id);
+        }
+    }
+}
+
 struct ActiveToolCallGuard {
     state: Arc<BridgeState>,
     call_id: String,
@@ -253,7 +278,7 @@ impl Drop for ActiveToolCallGuard {
         self.state
             .active_tool_calls
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.call_id);
     }
 }
@@ -434,7 +459,7 @@ struct EventForwarder<'a> {
 impl EventForwarder<'_> {
     fn on<E: 'static>(
         &self,
-        event: &'static str,
+        event: &str,
         handler: impl Fn(&RpcPeer, &E) + Send + Sync + 'static,
     ) -> Result<(), CordisError> {
         let peer = self.peer.clone();

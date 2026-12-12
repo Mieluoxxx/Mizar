@@ -92,7 +92,7 @@ impl BlobStore {
         if let Some(images) = event_images_mut(&mut cloned) {
             for img in images {
                 if is_inline_image(img) {
-                    img.data = Arc::new(self.store_base64(&img.data)?);
+                    img.data = Arc::from(self.store_base64(&img.data)?);
                 }
             }
         }
@@ -103,7 +103,7 @@ impl BlobStore {
         &self,
         event: &mut SessionEvent,
         logger: Option<&cordis::Logger>,
-        cache: &mut HashMap<String, Arc<String>>,
+        cache: &mut HashMap<String, Arc<str>>,
         hydrate: bool,
     ) {
         let Some(images) = event_images_mut(event) else {
@@ -118,7 +118,7 @@ impl BlobStore {
                 std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     match self.load_base64_hex(hex) {
-                        Ok(data) => slot.insert(Arc::new(data)),
+                        Ok(data) => slot.insert(Arc::from(data)),
                         Err(reason) => {
                             let msg = format!(
                                 "图片附件 {} 读取失败，已从会话事件中剔除：{reason}",

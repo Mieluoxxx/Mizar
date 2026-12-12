@@ -204,11 +204,11 @@ impl SessionMatches {
 }
 
 pub struct HistoryMatches {
-    history: std::sync::Arc<Vec<String>>,
+    history: std::sync::Arc<[std::sync::Arc<str>]>,
     filtered: Option<Vec<usize>>,
 }
 impl HistoryMatches {
-    pub(super) fn new(history: std::sync::Arc<Vec<String>>) -> Self {
+    pub(super) fn new(history: std::sync::Arc<[std::sync::Arc<str>]>) -> Self {
         Self {
             history,
             filtered: None,
@@ -221,12 +221,12 @@ impl HistoryMatches {
     pub(super) fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    pub(super) fn get(&self, row: usize) -> Option<&String> {
+    pub(super) fn get(&self, row: usize) -> Option<&str> {
         let i = match &self.filtered {
             Some(hits) => *hits.get(row)?,
             None => self.history.len().checked_sub(row + 1)?,
         };
-        self.history.get(i)
+        self.history.get(i).map(AsRef::as_ref)
     }
     pub(super) fn filter(&mut self, query: &str) {
         let q = query.trim().to_ascii_lowercase();

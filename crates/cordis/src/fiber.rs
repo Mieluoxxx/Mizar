@@ -511,7 +511,12 @@ impl Fiber {
             })))
         })?;
 
-        child.mutable.lock().unwrap().self_dispose = Some(dispose_handle);
+        {
+            let mut m = child.mutable.lock().unwrap();
+            if m.state != FiberState::Disposed {
+                m.self_dispose = Some(dispose_handle);
+            }
+        }
 
         let fiber = Fiber(child);
         root_arc.events.emit(
@@ -1070,7 +1075,15 @@ impl FiberInner {
     }
 
     fn detach_from_registry(&self) {
-        let serial = self.mutable.lock().unwrap().registry_serial.take();
+        let (serial, shadows, handle) = {
+            let mut m = self.mutable.lock().unwrap();
+            (
+                m.registry_serial.take(),
+                std::mem::take(&mut m.shadow_store),
+                m.self_dispose.take(),
+            )
+        };
+        drop((shadows, handle));
         if let (Some(sn), Some(rt), Some(root)) = (serial, &self.runtime, self.root.upgrade()) {
             root.registry.detach(rt, self, sn);
         }

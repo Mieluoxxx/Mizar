@@ -242,7 +242,7 @@ impl ReflectService {
                     fiber: fiber.downgrade(),
                     dependents: Arc::clone(&dependents),
                 };
-                state.store.insert(key.clone(), impl_.clone());
+                state.store.insert(key, impl_.clone());
                 (reg_id, impl_)
             };
 

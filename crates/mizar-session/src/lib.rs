@@ -33,6 +33,7 @@ pub const ENVIRONMENT_CONTEXT_SOURCE: &str = "environment-context";
 pub const EVENT_SESSION_EVENT: &str = "session/event";
 pub const EVENT_SESSION_CREATED: &str = "session/created";
 pub const EVENT_SESSION_LOADED: &str = "session/loaded";
+pub const EVENT_SESSION_UNLOADED: &str = "session/unloaded";
 pub const EVENT_SESSION_TITLE_UPDATED: &str = "session/title-updated";
 
 #[derive(Clone)]
@@ -52,6 +53,11 @@ pub struct SessionLoadedPayload {
 }
 
 #[derive(Clone)]
+pub struct SessionUnloadedPayload {
+    pub session_id: String,
+}
+
+#[derive(Clone)]
 pub struct SessionTitleUpdatedPayload {
     pub session: Arc<Session>,
     pub title: Option<String>,
@@ -59,6 +65,7 @@ pub struct SessionTitleUpdatedPayload {
 }
 
 struct SessionInner {
+    retired: bool,
     header: SessionHeader,
     log: Vec<SessionEntry>,
     min_last_seq: u64,
@@ -344,7 +351,7 @@ pub fn repair_dangling_tool_calls(loaded: &mut LoadedSession) -> Vec<SessionEntr
 impl Session {
     pub fn new(ctx: Context, id: impl Into<String>) -> Self {
         let id = id.into();
-        let header = SessionHeader::new(id.clone(), now_millis());
+        let header = SessionHeader::new(id, now_millis());
         Self::from_parts(ctx, header, Vec::new())
     }
 
@@ -378,6 +385,7 @@ impl Session {
         let min_last_seq = min_last_seq.max(log.last().map_or(0, |e| e.seq));
         let turn_init = infer_turn_counter(&log);
         let mut inner = SessionInner {
+            retired: false,
             header,
             min_last_seq,
             log: Vec::with_capacity(log.len()),
@@ -629,7 +637,8 @@ impl Session {
         }
         let outcome = {
             let mut inner = self.inner.lock().unwrap();
-            if (respect_ownership && inner.header.title_source == Some(TitleSource::Manual))
+            if inner.retired
+                || (respect_ownership && inner.header.title_source == Some(TitleSource::Manual))
                 || inner.header.title.as_deref() != expected_title
             {
                 CasOutcome::Skipped(inner.header.title.clone())
@@ -1197,11 +1206,38 @@ impl SessionStore {
         let Some(session) = self.sessions.lock().unwrap().get(id).cloned() else {
             return Ok(false);
         };
-        session.flush()?;
-        self.sessions.lock().unwrap().remove(id);
-        if let Some(backend) = self.ctx.session_persistence() {
-            backend.release_session_lock(id)?;
+        // 与标题 CAS 使用同一把锁：已入队的更新由 flush 排空，之后拒绝旧实例回写。
+        {
+            let mut inner = session.inner.lock().unwrap();
+            if inner.retired {
+                return Ok(false);
+            }
+            inner.retired = true;
         }
+        let release = session.flush().and_then(|()| {
+            if let Some(backend) = self.ctx.session_persistence() {
+                backend.release_session_lock(id)?;
+            }
+            Ok(())
+        });
+        if let Err(err) = release {
+            session.inner.lock().unwrap().retired = false;
+            return Err(err);
+        }
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            if !sessions.get(id).is_some_and(|s| Arc::ptr_eq(s, &session)) {
+                return Ok(false);
+            }
+            sessions.remove(id);
+        }
+
+        self.ctx.emit(
+            EVENT_SESSION_UNLOADED,
+            SessionUnloadedPayload {
+                session_id: id.to_owned(),
+            },
+        );
         Ok(true)
     }
 
@@ -1488,9 +1524,9 @@ impl Service for SessionStore {
         Box::pin(async move {
             // 服务卸载前刷新持久化屏障，再清掉内存会话缓存
             ctx.effect("sessions.clear", || {
-                Ok::<_, CordisError>(Some(Cleanup::sync(move || {
+                Ok::<_, CordisError>(Some(Cleanup::async_fn(move || async move {
                     if let Some(s) = store.upgrade() {
-                        let _ = s.flush(None);
+                        let _ = s.flush_async(None).await;
                         s.clear();
                     }
                 })))

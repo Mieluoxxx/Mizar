@@ -552,6 +552,14 @@ where
     let processed_seq_by_session: Arc<Mutex<HashMap<String, u64>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let ctx_hook = ctx.clone();
+    let cleanup = Arc::clone(&processed_seq_by_session);
+    ctx.on(
+        mizar_session::EVENT_SESSION_UNLOADED,
+        move |ev: &mizar_session::SessionUnloadedPayload| {
+            let sid = &ev.session_id;
+            cleanup.lock().unwrap().remove(sid);
+        },
+    )?;
 
     ctx.on_serial::<AgentPreStepEvent, (), _, _>(
         EVENT_AGENT_PRE_STEP,

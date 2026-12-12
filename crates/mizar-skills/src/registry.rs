@@ -207,7 +207,7 @@ where
 struct CachedCollect {
     entries: HashMap<String, IndexedCandidate>,
     providers: HashMap<u64, (Option<u64>, Arc<SkillProviderObservation>)>,
-    summaries: Arc<Vec<SkillSummary>>,
+    summaries: Arc<[SkillSummary]>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -450,7 +450,7 @@ impl SkillRegistry {
             let collected = Arc::new(CachedCollect {
                 entries: winners,
                 providers: observations,
-                summaries: Arc::new(summaries),
+                summaries: summaries.into(),
             });
             let current = if complete {
                 self.catalog
@@ -468,7 +468,7 @@ impl SkillRegistry {
     pub(crate) async fn shared_summaries(
         &self,
         options: &SkillLookupOptions,
-    ) -> (Arc<Vec<SkillSummary>>, bool) {
+    ) -> (Arc<[SkillSummary]>, bool) {
         let (collected, complete) = self.collect(options).await;
         (collected.summaries.clone(), complete)
     }
@@ -476,7 +476,7 @@ impl SkillRegistry {
     pub async fn snapshot(&self, options: SkillLookupOptions) -> SkillCatalogSnapshot {
         let (skills, complete) = self.shared_summaries(&options).await;
         SkillCatalogSnapshot {
-            skills: Arc::unwrap_or_clone(skills),
+            skills: skills.to_vec(),
             complete,
         }
     }

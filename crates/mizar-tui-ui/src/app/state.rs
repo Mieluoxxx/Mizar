@@ -127,7 +127,7 @@ pub enum AppAction {
 pub struct FrameGeometry {
     pub selection_geom: SelectionGeometry,
     pub launchpad_hit_rects: Vec<(LaunchpadQuickAction, Rect)>,
-    pub link_map: ScreenLinkMap,
+    pub link_map: std::sync::Arc<ScreenLinkMap>,
     pub hovered_link_group: Option<u64>,
     pub rail_geo: Option<RailGeometry>,
     pub hovered_rail_row: Option<u16>,
@@ -141,7 +141,7 @@ impl Default for FrameGeometry {
         Self {
             selection_geom: SelectionGeometry::default(),
             launchpad_hit_rects: Vec::new(),
-            link_map: ScreenLinkMap::default(),
+            link_map: Default::default(),
             hovered_link_group: None,
             rail_geo: None,
             hovered_rail_row: None,
@@ -158,7 +158,11 @@ impl FrameGeometry {
         self.last_frame_width = width;
         self.selection_geom.clear();
         self.launchpad_hit_rects.clear();
-        self.link_map.clear();
+        if let Some(map) = std::sync::Arc::get_mut(&mut self.link_map) {
+            map.clear();
+        } else {
+            self.link_map = Default::default();
+        }
         self.rail_geo = None;
         self.timeline_snap = TimelineSnapshot::default();
     }

@@ -417,7 +417,7 @@ pub fn create_read_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
                         let shown = truncation.output_lines;
                         let end_line = offset + shown.saturating_sub(1);
                         let next = end_line + 1;
-                        let mut text = truncation.content.clone();
+                        let mut text = truncation.content;
                         match truncation.truncated_by {
                             Some(TruncatedBy::Bytes) => {
                                 text.push_str(&format!(
@@ -438,14 +438,14 @@ pub fn create_read_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
                         let end_line = offset + selected_lines.len().saturating_sub(1);
                         let next = end_line + 1;
                         let remaining = total_lines.map_or_else(|| "more lines".to_owned(), |n| format!("{} more lines", n-end_line));
-                        let mut text = truncation.content.clone();
+                        let mut text = truncation.content;
                         text.push_str(&format!(
                             "\n\n[Showing lines {offset}-{end_line}{of_total} ({remaining}, limit={lim}). Use offset={next} to continue.]"
                         ));
                         (text, true, end_line, Some(next))
                     } else {
                         let end_line = offset + truncation.output_lines.saturating_sub(1);
-                        (truncation.content.clone(), false, end_line, None)
+                        (truncation.content, false, end_line, None)
                     };
 
                 if any_line_truncated {

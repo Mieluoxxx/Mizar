@@ -302,11 +302,8 @@ function exit(msg) {
 }
 
 function store(key, value) {
-    if (value === undefined) {
-        __host_store_set(String(key), null);
-    } else {
-        __host_store_set(String(key), JSON.stringify(value));
-    }
+    const error = __host_store_set(String(key), value === undefined ? null : JSON.stringify(value));
+    if (error) throw new Error(error);
 }
 
 function load(key) {
@@ -498,7 +495,7 @@ pub(crate) async fn run_script(
                     "__host_store_get",
                     Func::from(move |key: String| -> Option<String> {
                         let value = store_get.lock().unwrap().get(&key)?;
-                        serde_json::to_string(value.as_ref()).ok()
+                        Some(value.to_string())
                     }),
                 )
                 .map_err(|e| e.to_string())?;
@@ -507,11 +504,7 @@ pub(crate) async fn run_script(
                 .set(
                     "__host_store_set",
                     Func::from(move |key: String, json_opt: Option<String>| {
-                        let value = match json_opt {
-                            None => None,
-                            Some(raw) => match serde_json::from_str(&raw) { Ok(v) => Some(Arc::new(v)), Err(_) => return },
-                        };
-                        store_set.lock().unwrap().changes.insert(key, value);
+                        store_set.lock().unwrap().set(key, json_opt).err()
                     }),
                 )
                 .map_err(|e| e.to_string())?;
@@ -593,7 +586,7 @@ pub(crate) async fn run_script(
                         let mut structured = res.structured_content;
                         if !res.images.is_empty() {
                             if let Some(value) = &mut structured {
-                                let payloads: Vec<_> = res.images.iter().map(|image| image.data.as_str()).collect();
+                                let payloads: Vec<_> = res.images.iter().map(|image| image.data.as_ref()).collect();
                                 mizar_tools::omit_image_data(value, &payloads);
                             } else {
                                 let metadata: Vec<_> = res.images.iter().map(|image| json!({
@@ -727,11 +720,11 @@ pub(crate) async fn run_script(
 
     let (is_error, returned_val, error_msg) = match outcome {
         ScriptOutcome::Completed { returned_json } => {
-            session_store.commit(session_key, &store_state);
+            session_store.commit(session_key, &store_state)?;
             (false, returned_json, None)
         }
         ScriptOutcome::Exited { message } => {
-            session_store.commit(session_key, &store_state);
+            session_store.commit(session_key, &store_state)?;
             if let Some(msg) = message.filter(|m| !m.trim().is_empty()) {
                 logs_snapshot.push(msg);
             }

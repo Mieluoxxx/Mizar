@@ -48,7 +48,10 @@ struct InFlightGuard {
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.in_flight.lock().unwrap().remove(&self.session_id);
+        self.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.session_id);
     }
 }
 
@@ -60,6 +63,10 @@ struct CompactionTraceGuard<'a> {
 
 impl Drop for CompactionTraceGuard<'_> {
     fn drop(&mut self) {
+        // 展开栈时不再调用可能重入或 panic 的事件监听器；独立资源守卫仍会释放。
+        if std::thread::panicking() {
+            return;
+        }
         let report = &self.report;
         self.session.append_trace(SessionTraceEvent::CompactionEnd {
             status: report.outcome.as_str().to_string(),
@@ -674,6 +681,16 @@ impl Service for CompactionRuntime {
     fn init(self: Arc<Self>, ctx: &Context) -> BoxFuture<'static, Result<(), CordisError>> {
         let ctx = ctx.clone();
         Box::pin(async move {
+            let guards = Arc::clone(&self.file_guards);
+            let meta = Arc::clone(&self.sessions_meta);
+            ctx.on(
+                mizar_session::EVENT_SESSION_UNLOADED,
+                move |ev: &mizar_session::SessionUnloadedPayload| {
+                    let sid = &ev.session_id;
+                    guards.unload(sid);
+                    meta.lock().unwrap().remove(sid);
+                },
+            )?;
             // 1. 步前自动执行 cache-aware 尾部剪枝与水位检查（priority = -20）
             let rt = Arc::clone(&self);
             register_effect(&ctx, "compaction.pre-step", || {

@@ -78,11 +78,12 @@ pub async fn resume_session_into_app(
 }
 
 impl ActionCtx<'_> {
-    async fn prepare_session_switch(&mut self, flush_err_prefix: &str) {
+    async fn prepare_session_switch(&mut self, flush_err_prefix: &str) -> bool {
         self.app
             .overlay
             .resolve_all_approvals(ApprovalDecision::Deny);
         self.task_state.abort_for_session_switch();
+        super::drain_session_jobs(self.jobs).await;
         if self.app.is_running_activity() {
             self.app.set_idle_state();
         }
@@ -94,7 +95,9 @@ impl ActionCtx<'_> {
                     "{flush_err_prefix}could not save session: {err}"
                 ),
             );
+            return false;
         }
+        true
     }
 
     pub(super) fn compact_session(&mut self, focus: Option<String>) {
@@ -140,7 +143,7 @@ impl ActionCtx<'_> {
             focus,
         };
         let tx = self.loop_tx.clone();
-        tokio::spawn(async move {
+        self.jobs.spawn(async move {
             match compaction
                 .compact_now(Arc::clone(&session), opts, cancel)
                 .await
@@ -169,8 +172,12 @@ impl ActionCtx<'_> {
     }
 
     pub(super) async fn new_session(&mut self) {
-        self.prepare_session_switch(ui_text("切换会话前", "Before switching sessions: "))
-            .await;
+        if !self
+            .prepare_session_switch(ui_text("切换会话前", "Before switching sessions: "))
+            .await
+        {
+            return;
+        }
         if let Ok(sessions) = self.ctx.sessions() {
             let next = sessions.create(None);
             let title = next.header().title;
@@ -201,8 +208,12 @@ impl ActionCtx<'_> {
     }
 
     pub(super) async fn resume_session(&mut self, target_id: String) {
-        self.prepare_session_switch(ui_text("切换会话前", "Before switching sessions: "))
-            .await;
+        if !self
+            .prepare_session_switch(ui_text("切换会话前", "Before switching sessions: "))
+            .await
+        {
+            return;
+        }
         let _ = resume_session_into_app(
             self.ctx,
             self.config,
@@ -256,7 +267,7 @@ impl ActionCtx<'_> {
             "正在重新生成会话标题…",
             "Generating session title...",
         ));
-        tokio::spawn(async move {
+        self.jobs.spawn(async move {
             match st.regenerate_now(session, provider, model).await {
                 Ok(new_title) => {
                     let _ = tx.send(LoopClientMsg::Bus(UiEvent::Flash(ui_format!(
@@ -290,8 +301,12 @@ impl ActionCtx<'_> {
     }
 
     pub(super) async fn fork_session(&mut self, target_seq: u64) {
-        self.prepare_session_switch(ui_text("分叉前", "Before forking: "))
-            .await;
+        if !self
+            .prepare_session_switch(ui_text("分叉前", "Before forking: "))
+            .await
+        {
+            return;
+        }
         if let Ok(sessions) = self.ctx.sessions() {
             match sessions.fork(
                 &self.app.session_id,

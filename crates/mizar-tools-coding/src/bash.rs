@@ -77,13 +77,26 @@ pub(crate) fn clamp_tool_timeout(timeout_secs: Option<f64>) -> Result<f64, Strin
 
 pub fn kill_process_tree(child: &mut tokio::process::Child) {
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        // 以独立进程组启动时，向 `-pid` 发 SIGKILL 可一并清理后台子进程
+    if let Some(pid) = child.id()
+        && let Ok(pgid) = libc::pid_t::try_from(pid)
+        && pgid > 1
+    {
+        // SAFETY: 仅向以当前未回收子进程为首的独立进程组发信号。
         unsafe {
-            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            libc::kill(-pgid, libc::SIGKILL);
         }
     }
     let _ = child.start_kill();
+}
+
+struct ProcessGroupGuard(tokio::process::Child);
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if self.0.id().is_some() {
+            kill_process_tree(&mut self.0);
+        }
+    }
 }
 
 /// 有界输出收集器：<= 64KB 留存内存，超出立即转流式落盘防 OOM，同时维护首/尾 32KB 滑动窗口实现 O(1) 预览。
@@ -353,7 +366,8 @@ async fn run_bash<F: FnMut(&str) + Send>(
 
     let shell = resolve_shell();
     let mut cmd = Command::new(&shell);
-    cmd.arg("-c")
+    cmd.kill_on_drop(true)
+        .arg("-c")
         .arg(command)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -376,9 +390,11 @@ async fn run_bash<F: FnMut(&str) + Send>(
     cmd.process_group(0);
 
     let started = Instant::now();
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn shell `{shell}`: {e}"))?;
+    let mut guard = ProcessGroupGuard(
+        cmd.spawn()
+            .map_err(|e| format!("Failed to spawn shell `{shell}`: {e}"))?,
+    );
+    let child = &mut guard.0;
 
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
@@ -413,14 +429,14 @@ async fn run_bash<F: FnMut(&str) + Send>(
                 aborted = true;
                 drop(stdout.take());
                 drop(stderr.take());
-                kill_process_tree(&mut child);
+                kill_process_tree(child);
                 break;
             }
             _ = &mut timeout_fut, if deadline.is_some() => {
                 timed_out = true;
                 drop(stdout.take());
                 drop(stderr.take());
-                kill_process_tree(&mut child);
+                kill_process_tree(child);
                 break;
             }
             _ = &mut drain_grace_fut, if wait_done => {

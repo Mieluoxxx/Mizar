@@ -116,7 +116,7 @@ pub struct ImageAttachment {
     /// 标准 MIME 类型，如 `"image/png"` / `"image/jpeg"` / `"image/webp"` / `"image/gif"`。
     pub media_type: String,
     /// 不含 `data:` 前缀的纯 base64 编码字节。
-    pub data: std::sync::Arc<String>,
+    pub data: std::sync::Arc<str>,
     /// 最终像素宽度（用于上下文预算估算与回放展示）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
@@ -129,7 +129,7 @@ impl ImageAttachment {
     pub fn new(media_type: impl Into<String>, data: impl Into<String>) -> Self {
         Self {
             media_type: media_type.into(),
-            data: std::sync::Arc::new(data.into()),
+            data: std::sync::Arc::from(data.into()),
             width: None,
             height: None,
         }

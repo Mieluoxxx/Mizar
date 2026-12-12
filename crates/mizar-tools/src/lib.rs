@@ -871,7 +871,7 @@ struct ToolState {
     policy_version: u64,
     catalog: Option<Arc<ToolCatalog>>,
     stable_hooks: HashSet<String>,
-    declarations: HashMap<Option<String>, Arc<Vec<ToolRuntimeInfo>>>,
+    declarations: HashMap<Option<String>, Arc<[ToolRuntimeInfo]>>,
     /// 显式全局覆盖（例如手动覆盖默认激活或无会话上下文下动态启用）。
     global_active_overrides: HashMap<String, bool>,
     /// 由激活来源撤销，避免工具热重载时丢失仍生效的自动激活配置。
@@ -1498,20 +1498,17 @@ impl ToolRuntime {
 
     /// 给模型看的会话级声明工具清单（执行 `prepare_loadout`、动态替换描述并过滤 `hidden_declarations`）。
     pub fn list_declared(&self, session_id: Option<&str>) -> Vec<ToolSchema> {
-        match Arc::try_unwrap(self.declared_infos(session_id)) {
-            Ok(infos) => infos
-                .into_iter()
-                .map(ToolRuntimeInfo::into_schema)
-                .collect(),
-            Err(infos) => infos.iter().map(ToolRuntimeInfo::to_schema).collect(),
-        }
+        self.declared_infos(session_id)
+            .iter()
+            .map(ToolRuntimeInfo::to_schema)
+            .collect()
     }
 
     pub fn list_declared_infos(&self, session_id: Option<&str>) -> Vec<ToolRuntimeInfo> {
-        Arc::unwrap_or_clone(self.declared_infos(session_id))
+        self.declared_infos(session_id).to_vec()
     }
 
-    pub fn declared_infos(&self, session_id: Option<&str>) -> Arc<Vec<ToolRuntimeInfo>> {
+    pub fn declared_infos(&self, session_id: Option<&str>) -> Arc<[ToolRuntimeInfo]> {
         let key = session_id.map(str::to_owned);
         let (hooks, loadout, versions, stable) = {
             let st = self.state.lock().unwrap();
@@ -1560,19 +1557,17 @@ impl ToolRuntime {
             }
         }
 
-        let infos: Arc<Vec<_>> = Arc::new(
-            loadout
-                .declared
-                .into_iter()
-                .filter(|info| !hidden.contains(&info.name))
-                .map(|mut info| {
-                    if let Some(desc) = description_overrides.remove(&info.name) {
-                        info.description = desc;
-                    }
-                    info
-                })
-                .collect(),
-        );
+        let infos: Arc<[ToolRuntimeInfo]> = loadout
+            .declared
+            .into_iter()
+            .filter(|info| !hidden.contains(&info.name))
+            .map(|mut info| {
+                if let Some(desc) = description_overrides.remove(&info.name) {
+                    info.description = desc;
+                }
+                info
+            })
+            .collect();
         if stable {
             let mut st = self.state.lock().unwrap();
             if versions == (st.catalog_version, st.policy_version) {
@@ -1652,7 +1647,7 @@ impl ToolRuntime {
             .session_id
             .as_deref()
             .and_then(|sid| self.session_config(sid));
-        let redaction_pairs: Arc<Vec<(String, String)>> = Arc::new(
+        let redaction_pairs: Arc<[(String, String)]> = Arc::from(
             session_cfg
                 .as_ref()
                 .map(|cfg| cfg.redaction_pairs())
@@ -1671,16 +1666,19 @@ impl ToolRuntime {
             }
             other => other,
         };
-        let decision: PreExecuteDecision = self
-            .ctx
-            .waterfall(
-                EVENT_TOOLS_PRE_EXECUTE,
-                exec.clone(),
-                |_| -> BoxFuture<'static, PreExecuteDecision> {
-                    Box::pin(async { PreExecuteDecision::allow() })
-                },
-            )
-            .await;
+        let decision: PreExecuteDecision = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => PreExecuteDecision::deny("cancelled"),
+            decision = async {
+                self.ctx.waterfall(
+                    EVENT_TOOLS_PRE_EXECUTE,
+                    exec.clone(),
+                    |_| -> BoxFuture<'static, PreExecuteDecision> {
+                        Box::pin(async { PreExecuteDecision::allow() })
+                    },
+                ).await
+            } => decision,
+        };
 
         let result = if !decision.allow {
             let reason = decision.reason.as_deref().unwrap_or("policy denied call");
@@ -1734,7 +1732,6 @@ impl ToolRuntime {
                                 ));
                             };
                             let args = exec.args.clone();
-                            let exec_for_err = exec.clone();
                             let call_ctx = ToolCallContext {
                                 exec,
                                 cancel,
@@ -1745,15 +1742,13 @@ impl ToolRuntime {
                             match (tool.execute)(args, call_ctx).await {
                                 Ok(output) => ToolResult::from_output(output),
                                 Err(err) => {
-                                    let diag = attach_exec_ctx(
-                                        ErrorDiagnostic::new(
-                                            "tool.execution_failed",
-                                            format!("Tool '{}' failed: {err}", exec_for_err.name),
-                                        )
-                                        .with_error_chain(&*err)
-                                        .with_hint("Inspect the error message and adjust arguments before retrying."),
-                                        &exec_for_err,
-                                    );
+                                    // 后置处理统一从原始请求补齐 tool/sessionId/callId。
+                                    let diag = ErrorDiagnostic::new(
+                                        "tool.execution_failed",
+                                        format!("Tool '{}' failed: {err}", tool.name),
+                                    )
+                                    .with_error_chain(&*err)
+                                    .with_hint("Inspect the error message and adjust arguments before retrying.");
                                     ToolResult::from_diagnostic(diag)
                                 }
                             }

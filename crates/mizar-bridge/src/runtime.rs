@@ -116,101 +116,107 @@ pub(crate) async fn start_runtime(
     spine_cfg.personality = cfg.personality;
     let sessions_dir = cfg.sessions_dir.filter(|_| !cfg.isolated);
     spine_cfg.sessions_dir = sessions_dir.clone();
-    mount_plugin(&app, "AgentSpinePlugin", AgentSpinePlugin, spine_cfg)?;
+    let result = async {
+        mount_plugin(&app, "AgentSpinePlugin", AgentSpinePlugin, spine_cfg)?;
 
-    if cfg.tools_mode == BridgeToolsMode::Coding {
-        // 桥接进程自身已独立挂载 ToolSearch / Codemode / Skills / bridge-scope MCP，
-        // 这里仅补挂内置编码工具插件，避免与热重载 MCP 或服务名冲突。
-        let mut coding_cfg = CodingToolsConfig::new(&workspace);
-        coding_cfg.preset = CodingToolsPreset::All;
-        coding_cfg.managed_bins = !cfg.isolated;
-        mount_plugin(&app, "CodingToolsPlugin", CodingToolsPlugin, coding_cfg)?;
+        if cfg.tools_mode == BridgeToolsMode::Coding {
+            // 桥接进程自身已独立挂载 ToolSearch / Codemode / Skills / bridge-scope MCP，
+            // 这里仅补挂内置编码工具插件，避免与热重载 MCP 或服务名冲突。
+            let mut coding_cfg = CodingToolsConfig::new(&workspace);
+            coding_cfg.preset = CodingToolsPreset::All;
+            coding_cfg.managed_bins = !cfg.isolated;
+            mount_plugin(&app, "CodingToolsPlugin", CodingToolsPlugin, coding_cfg)?;
+        }
+
+        mount_plugin(&app, "LlmRouter", LlmRouter::plugin(), resolved.router)?;
+        mount_plugin(
+            &app,
+            "ToolSearchPlugin",
+            ToolSearchPlugin,
+            Default::default(),
+        )?;
+        mount_plugin(&app, "CodemodePlugin", CodemodePlugin, Default::default())?;
+        mount_plugin(
+            &app,
+            "SkillRegistry",
+            SkillRegistry::plugin(),
+            Default::default(),
+        )?;
+
+        let mut skills_cfg = SkillsConfig::new(&workspace);
+        skills_cfg.include_user_roots = !cfg.isolated;
+        mount_plugin(&app, "SkillsPlugin", SkillsPlugin, skills_cfg)?;
+
+        let bridge_scope = app
+            .try_scope("bridge-connection")
+            .map_err(|e| format!("failed to create bridge scope: {e}"))?;
+        let scope_ctx = bridge_scope.ctx();
+
+        let mcp_cfg = McpPluginConfig {
+            workspace: workspace.clone(),
+            global_config_dir: None,
+            skip_global_config: cfg.isolated,
+            load_config_files: !cfg.isolated,
+            only_servers: None,
+            servers: Default::default(),
+            auto_enable_codemode: true,
+            background_connect: true,
+        };
+        let mcp_fiber = mount_plugin(&scope_ctx, "McpManager", McpManager::plugin(), mcp_cfg)?;
+
+        let state = BridgeState::new(
+            app.clone(),
+            scope_ctx.clone(),
+            peer,
+            workspace,
+            cfg.isolated,
+            cfg.tools_mode,
+            route,
+            Some(mcp_fiber),
+        );
+
+        mount_plugin(
+            &scope_ctx,
+            "BridgePlugin",
+            BridgePlugin {
+                state: Arc::clone(&state),
+            },
+            (),
+        )?;
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            app.wait_services_ready(&["agentLoop", "sessions", "llm", "systemPrompt"]),
+        )
+        .await
+        .map_err(|_| "timed out waiting for core services".to_string())?
+        .map_err(|e| format!("core services failed to become ready: {e}"))?;
+        app.wait_all_settled().await;
+
+        if let Some(ref dir) = sessions_dir
+            && app
+                .get::<SessionPersistenceHandle>(SERVICE_SESSION_PERSISTENCE)
+                .is_none()
+        {
+            return Err(format!(
+                "session persistence failed to initialize for {}",
+                dir.display()
+            ));
+        }
+
+        if let Some(llm) = app.get::<LlmRuntime>("llm") {
+            llm.set_default_provider(Some(resolved.active_provider));
+        }
+
+        Ok(StartedRuntime {
+            app: app.clone(),
+            bridge_scope,
+            state,
+        })
     }
-
-    mount_plugin(&app, "LlmRouter", LlmRouter::plugin(), resolved.router)?;
-    mount_plugin(
-        &app,
-        "ToolSearchPlugin",
-        ToolSearchPlugin,
-        Default::default(),
-    )?;
-    mount_plugin(&app, "CodemodePlugin", CodemodePlugin, Default::default())?;
-    mount_plugin(
-        &app,
-        "SkillRegistry",
-        SkillRegistry::plugin(),
-        Default::default(),
-    )?;
-
-    let mut skills_cfg = SkillsConfig::new(&workspace);
-    skills_cfg.include_user_roots = !cfg.isolated;
-    mount_plugin(&app, "SkillsPlugin", SkillsPlugin, skills_cfg)?;
-
-    let bridge_scope = app
-        .try_scope("bridge-connection")
-        .map_err(|e| format!("failed to create bridge scope: {e}"))?;
-    let scope_ctx = bridge_scope.ctx();
-
-    let mcp_cfg = McpPluginConfig {
-        workspace: workspace.clone(),
-        global_config_dir: None,
-        skip_global_config: cfg.isolated,
-        load_config_files: !cfg.isolated,
-        only_servers: None,
-        servers: Default::default(),
-        auto_enable_codemode: true,
-        background_connect: true,
-    };
-    let mcp_fiber = mount_plugin(&scope_ctx, "McpManager", McpManager::plugin(), mcp_cfg)?;
-
-    let state = BridgeState::new(
-        app.clone(),
-        scope_ctx.clone(),
-        peer,
-        workspace,
-        cfg.isolated,
-        cfg.tools_mode,
-        route,
-        Some(mcp_fiber),
-    );
-
-    mount_plugin(
-        &scope_ctx,
-        "BridgePlugin",
-        BridgePlugin {
-            state: Arc::clone(&state),
-        },
-        (),
-    )?;
-
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        app.wait_services_ready(&["agentLoop", "sessions", "llm", "systemPrompt"]),
-    )
-    .await
-    .map_err(|_| "timed out waiting for core services".to_string())?
-    .map_err(|e| format!("core services failed to become ready: {e}"))?;
-    app.wait_all_settled().await;
-
-    if let Some(ref dir) = sessions_dir
-        && app
-            .get::<SessionPersistenceHandle>(SERVICE_SESSION_PERSISTENCE)
-            .is_none()
-    {
+    .await;
+    if result.is_err() {
         app.fiber().dispose().await;
-        return Err(format!(
-            "session persistence failed to initialize for {}",
-            dir.display()
-        ));
     }
-
-    if let Some(llm) = app.get::<LlmRuntime>("llm") {
-        llm.set_default_provider(Some(resolved.active_provider));
-    }
-
-    Ok(StartedRuntime {
-        app,
-        bridge_scope,
-        state,
-    })
+    result
 }

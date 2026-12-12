@@ -8,7 +8,7 @@
 use std::future::Future;
 use std::io::{self, Write};
 #[cfg(unix)]
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, BorrowedFd};
 #[cfg(target_os = "macos")]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
@@ -786,12 +786,15 @@ pub fn read_osc5522_from_tty() -> Result<ClipboardContent, ClipboardError> {
         .read(true)
         .write(true)
         .open("/dev/tty");
-    let (mut writer, read_fd): (Box<dyn Write>, i32) = match &tty_file {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    let mut tty;
+    let (writer, read_fd): (&mut dyn Write, _) = match &tty_file {
         Ok(f) => {
-            let fd = f.as_raw_fd();
-            (Box::new(f.try_clone()?), fd)
+            tty = f;
+            (&mut tty, f.as_fd())
         }
-        Err(_) => (Box::new(io::stdout()), io::stdin().as_raw_fd()),
+        Err(_) => (&mut stdout, stdin.as_fd()),
     };
 
     // 第 1 步：以 `.` 探测当前可用 MIME 列表
@@ -849,23 +852,10 @@ pub fn read_osc5522_from_tty() -> Result<ClipboardContent, ClipboardError> {
 }
 
 #[cfg(unix)]
-fn collect_osc5522_response(fd: i32, timeout: Duration) -> Result<Vec<u8>, ClipboardError> {
-    #[repr(C)]
-    struct PollFd {
-        fd: i32,
-        events: i16,
-        revents: i16,
-    }
-    const POLLIN_EVENT: i16 = 0x0001;
-    unsafe extern "C" {
-        fn poll(
-            fds: *mut PollFd,
-            nfds: std::os::raw::c_uint,
-            timeout: std::os::raw::c_int,
-        ) -> std::os::raw::c_int;
-        fn read(fd: std::os::raw::c_int, buf: *mut std::os::raw::c_void, count: usize) -> isize;
-    }
-
+fn collect_osc5522_response(
+    fd: BorrowedFd<'_>,
+    timeout: Duration,
+) -> Result<Vec<u8>, ClipboardError> {
     let deadline = Instant::now() + timeout;
     let mut raw_buf = Vec::with_capacity(4096);
     let mut scanned = 0;
@@ -878,20 +868,12 @@ fn collect_osc5522_response(fd: i32, timeout: Duration) -> Result<Vec<u8>, Clipb
             .saturating_duration_since(Instant::now())
             .as_millis()
             .min(i32::MAX as u128) as i32;
-        let mut pfd = PollFd {
-            fd,
-            events: POLLIN_EVENT,
-            revents: 0,
-        };
-        let ready = unsafe { poll(&mut pfd, 1, rem_ms) };
-        if ready <= 0 {
-            break;
+        match mizar_tui_ui::terminal::read_tty_chunk(fd, &mut chunk, rem_ms) {
+            Ok(0) => break,
+            Ok(n) => raw_buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
         }
-        let n = unsafe { read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
-        if n <= 0 {
-            break;
-        }
-        raw_buf.extend_from_slice(&chunk[..n as usize]);
         for pkt in extract_packets_from(&mut raw_buf, &mut scanned) {
             match pkt.status.as_deref() {
                 Some("OK") => {

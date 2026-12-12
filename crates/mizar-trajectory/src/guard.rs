@@ -226,7 +226,15 @@ impl Plugin for RepeatToolGuardPlugin {
             )?;
 
             // 用户新一轮提问开始时重置重复链，跨轮次的合理复查不当作死循环
-            let chains_reset = Arc::clone(&chains);
+            let chains_unload = Arc::clone(&chains);
+            ctx.on(
+                mizar_session::EVENT_SESSION_UNLOADED,
+                move |ev: &mizar_session::SessionUnloadedPayload| {
+                    let sid = &ev.session_id;
+                    chains_unload.lock().unwrap().remove(sid);
+                },
+            )?;
+            let chains_reset = chains;
             ctx.on(EVENT_AGENT_TURN_START, move |ev: &AgentTurnStartEvent| {
                 chains_reset.lock().unwrap().remove(&ev.session.id);
             })?;
