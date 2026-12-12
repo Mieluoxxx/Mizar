@@ -98,6 +98,10 @@ pub(crate) struct StreamingMarkdown {
     committed_max_group: u32,
     blocks: Vec<(usize, Box<[RenderedLine]>)>,
     tail: Vec<RenderedLine>,
+    tail_start: usize,
+    table: Option<super::table::StreamingTable>,
+    // 临时分块预览的字节位置、已绘制行数和链接组号。
+    preview: (usize, usize, u32),
 }
 
 impl StreamingMarkdown {
@@ -111,6 +115,69 @@ impl StreamingMarkdown {
         self.blocks
             .get(i)
             .map_or_else(|| &self.tail[row - start], |(_, rows)| &rows[row - start])
+    }
+
+    /// 未闭合的长列表、树或超长单行只重算尾块；闭合或回合结束后走完整语义排版。
+    fn update_tail(
+        &mut self,
+        text: &str,
+        width: usize,
+        theme: &Theme,
+        emphasis: &EmphasisConfig,
+    ) -> usize {
+        let tail = &text[self.committed..];
+        if self.tail_start != self.committed {
+            self.table = None;
+            self.preview = (0, 0, 0);
+            self.tail_start = self.committed;
+        }
+        if self.in_table && self.fence.is_none() {
+            let table = self.table.get_or_insert_with(Default::default);
+            if let Some(dirty) = table.update(tail, width, theme, emphasis, &mut self.tail) {
+                self.preview = (0, 0, 0);
+                shift_rendered_lines_links(&mut self.tail[dirty..], self.committed_max_group);
+                return dirty;
+            }
+        }
+        self.table = None;
+        let (mut start, keep, mut group) = self.preview;
+        self.tail.truncate(keep);
+        group = group.max(self.committed_max_group);
+        while tail.len() - start > 8192 {
+            let edge = tail.floor_char_boundary(start + 4096);
+            let end = tail[start..edge]
+                .rfind('\n')
+                .map_or(edge, |i| start + i + 1);
+            let mut rows = self.render_tail_chunk(
+                tail[start..end]
+                    .strip_suffix('\n')
+                    .unwrap_or(&tail[start..end]),
+                width,
+                theme,
+                emphasis,
+            );
+            group = shift_rendered_lines_links(&mut rows, group);
+            self.tail.extend(rows);
+            start = end;
+            self.preview = (start, self.tail.len(), group);
+        }
+        let mut rows = self.render_tail_chunk(&tail[start..], width, theme, emphasis);
+        shift_rendered_lines_links(&mut rows, group);
+        self.tail.extend(rows);
+        keep
+    }
+
+    fn render_tail_chunk(
+        &self,
+        tail: &str,
+        width: usize,
+        theme: &Theme,
+        emphasis: &EmphasisConfig,
+    ) -> Vec<RenderedLine> {
+        match &self.fence {
+            Some(fence) => fence.render_line(tail, width, theme).0,
+            None => render_markdown_rich(tail, width, theme, emphasis),
+        }
     }
 
     pub(crate) fn update(
@@ -199,18 +266,14 @@ impl StreamingMarkdown {
             ));
             self.committed = safe;
         }
-        let tail = &text[self.committed..];
-        self.tail = match &self.fence {
-            Some(fence) => fence.render_line(tail, width, theme).0,
-            None => render_markdown_rich(tail, width, theme, emphasis),
-        };
+
         if !rows.is_empty() {
             self.committed_max_group =
                 shift_rendered_lines_links(&mut rows, self.committed_max_group);
         }
-        let _ = shift_rendered_lines_links(&mut self.tail, self.committed_max_group);
+        let dirty = self.update_tail(text, width, theme, emphasis);
         if thinking {
-            for row in rows.iter_mut().chain(&mut self.tail) {
+            for row in rows.iter_mut().chain(&mut self.tail[dirty..]) {
                 for span in &mut row.line.spans {
                     span.style = span.style.fg(theme.text_dim).add_modifier(Modifier::ITALIC);
                 }

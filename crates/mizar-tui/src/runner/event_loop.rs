@@ -68,16 +68,7 @@ pub(super) async fn run_event_loop(
     let mut preview_jobs = tokio::task::JoinSet::new();
     let mut skill_jobs = tokio::task::JoinSet::new();
     let mut last_skills = None;
-    {
-        let (workspace, session) = (app.workspace.clone(), app.session_id.clone());
-        let rev = app.revisions.workspace;
-        let open = app.features.side_panel && app.side_panel.open;
-        let ctx = ctx.clone();
-        panel_jobs.spawn(async move {
-            let data = WorkspaceUpdate::collect(&ctx, &workspace, &session, open).await;
-            (rev, workspace, session, data)
-        });
-    }
+    let mut panel_revision = None;
     let mut spinner_tick = tokio::time::interval(Duration::from_millis(90));
     spinner_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut reveal_tick = tokio::time::interval(Duration::from_millis(33));
@@ -114,14 +105,7 @@ pub(super) async fn run_event_loop(
                 && !app.is_running_activity()
                 && app.viewport.inline_committed_items < app.items().len()
             {
-                // `insert_before` 会经由 `crossterm::cursor::position()` 读取 DSR/CPR；
-                // 先释放 `EventStream` 避免其后台线程占住 `INTERNAL_EVENT_READER` 导致超时崩溃。
-                let had_stream = term_stream.take().is_some();
-                let flush_res = flush_inline_scrollback(&mut terminal, app);
-                if had_stream {
-                    term_stream = Some(EventStream::new());
-                }
-                flush_res?
+                flush_inline_scrollback(&mut terminal, app)?
             } else {
                 false
             };
@@ -135,6 +119,18 @@ pub(super) async fn run_event_loop(
                 preview_jobs.spawn_blocking(job);
             }
 
+            // 合并同一批刷新请求；慢 Git 只占一个后台任务，不锁住输入、重绘或新回合。
+            let open = app.features.side_panel && app.side_panel.open;
+            let revision = (app.revisions.workspace, open);
+            if panel_jobs.is_empty() && panel_revision != Some(revision) {
+                panel_revision = Some(revision);
+                let (workspace, session) = (app.workspace.clone(), app.session_id.clone());
+                let ctx = ctx.clone();
+                panel_jobs.spawn(async move {
+                    let data = WorkspaceUpdate::collect(&ctx, &workspace, &session, open).await;
+                    (revision, workspace, session, data)
+                });
+            }
             let skills_key = (app.revisions.skills, *skill_changes.borrow_and_update());
             if last_skills != Some(skills_key) {
                 last_skills = Some(skills_key);
@@ -150,7 +146,7 @@ pub(super) async fn run_event_loop(
             let (action, step_dirty) = tokio::select! {
                 () = tokio::task::yield_now(), if more_scrollback => (AppAction::None, true),
                 Some(Ok((rev, ws, sid, data))) = panel_jobs.join_next(), if !panel_jobs.is_empty() => {
-                    let current = rev == app.revisions.workspace && ws == app.workspace && sid == app.session_id;
+                    let current = rev == revision && ws == app.workspace && sid == app.session_id;
                     if current { data.apply(app); }
                     (AppAction::None, current)
                 }

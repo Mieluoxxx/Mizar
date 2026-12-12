@@ -154,14 +154,12 @@ fn is_utc_stamp(bytes: &[u8]) -> bool {
         && bytes[15] == b'Z'
 }
 
-pub(crate) fn matches_session_file(file_name: &str, target_id: &str) -> bool {
-    let Some(stem) = file_name.strip_suffix(".jsonl") else {
-        return false;
-    };
+pub(crate) fn session_file_id(file_name: &str) -> Option<&str> {
+    let stem = file_name.strip_suffix(".jsonl")?;
     if stem.len() > 17 && stem.as_bytes()[16] == b'_' && is_utc_stamp(&stem.as_bytes()[..16]) {
-        return &stem[17..] == target_id;
+        return Some(&stem[17..]);
     }
-    stem == target_id
+    Some(stem)
 }
 
 fn deserialize_tolerant_format_version<'de, D>(deserializer: D) -> Result<u32, D::Error>
@@ -426,7 +424,7 @@ pub fn apply_header_patch(header: &mut SessionHeader, patch: &SessionHeaderPatch
     header.compacted_up_to_seq = header.compacted_up_to_seq.max(patch.compacted_up_to_seq);
 }
 
-fn parse_u128_value(val: &Value) -> Option<u128> {
+pub(crate) fn parse_u128_value(val: &Value) -> Option<u128> {
     if let Some(v) = val.as_u64() {
         return Some(u128::from(v));
     }
@@ -449,21 +447,24 @@ struct SeqEnvelope {
     _event: serde::de::IgnoredAny,
 }
 
-fn for_each_jsonl_line(file: File, mut visit: impl FnMut(&str)) -> std::io::Result<()> {
+fn for_each_jsonl_line(file: File, mut visit: impl FnMut(u64, &str)) -> std::io::Result<()> {
     let mut reader = BufReader::new(file);
     let mut raw_buf = Vec::new();
+    let mut offset = 0u64;
     loop {
         raw_buf.clear();
         // 按字节读行，避免崩溃截断的半个 UTF-8 序列中断整文件恢复
         if reader.read_until(b'\n', &mut raw_buf)? == 0 {
             break;
         }
+        let start = offset;
+        offset += raw_buf.len() as u64;
         let Ok(line) = std::str::from_utf8(&raw_buf) else {
             continue;
         };
         let trimmed = line.trim().trim_start_matches('\u{FEFF}');
         if !trimmed.is_empty() {
-            visit(trimmed);
+            visit(start, trimmed);
         }
     }
     Ok(())
@@ -472,7 +473,7 @@ fn for_each_jsonl_line(file: File, mut visit: impl FnMut(&str)) -> std::io::Resu
 pub fn read_session_seqs(path: &Path) -> PersistenceResult<HashSet<u64>> {
     let file = File::open(path)?;
     let mut seqs = HashSet::new();
-    for_each_jsonl_line(file, |trimmed| {
+    for_each_jsonl_line(file, |_, trimmed| {
         let seq = match serde_json::from_str::<SeqEnvelope>(trimmed) {
             Ok(SeqEnvelope {
                 record: SeqRecord::Entry,
@@ -554,6 +555,17 @@ pub(crate) fn scan_session_file(
     load_entries: bool,
     up_to_seq: Option<u64>,
 ) -> PersistenceResult<Option<(LoadedSession, FileSummary)>> {
+    scan_with_offsets(path, blobs, logger, load_entries, up_to_seq, None)
+}
+
+pub(crate) fn scan_with_offsets(
+    path: &Path,
+    blobs: Option<&BlobStore>,
+    logger: Option<&cordis::Logger>,
+    load_entries: bool,
+    up_to_seq: Option<u64>,
+    mut offsets: Option<&mut crate::history::Offsets>,
+) -> PersistenceResult<Option<(LoadedSession, FileSummary)>> {
     let file = match File::open(path) {
         Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -573,7 +585,7 @@ pub(crate) fn scan_session_file(
     let mut observed_max_ts = 0u128;
     let mut observed_compacted: Option<u64> = None;
 
-    for_each_jsonl_line(file, |trimmed| {
+    for_each_jsonl_line(file, |offset, trimmed| {
         if let Some(limit) = up_to_seq
             && let Ok(SeqEnvelope {
                 record: SeqRecord::Entry,
@@ -647,7 +659,9 @@ pub(crate) fn scan_session_file(
                         {
                             latest_selection = Some((seq, selection));
                         }
-                        if load_entries {
+                        if let Some(index) = offsets.as_deref_mut() {
+                            index.observe(seq, offset, &event);
+                        } else if load_entries {
                             if let Some(store) = blobs {
                                 store.resolve_images(&mut event, logger, &mut blob_cache, true);
                             }

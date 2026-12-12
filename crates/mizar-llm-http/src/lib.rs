@@ -1,3 +1,6 @@
+mod wire;
+pub use wire::WireArray;
+
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -160,11 +163,11 @@ pub trait SseStreamDecoder: Send + 'static {
     }
 }
 
-pub struct SseRequest {
+pub struct SseRequest<B = Value> {
     pub client: reqwest::Client,
     pub url: String,
     pub headers: Vec<(String, String)>,
-    pub body: Value,
+    pub body: B,
     pub cancel: CancellationToken,
     pub idle_timeout: Duration,
 }
@@ -453,6 +456,31 @@ impl SseBody {
 
 /// 共用 SSE 流式请求驱动：处理取消、HTTP 错误归类、空闲超时与帧解码。
 pub fn spawn_sse_stream<D: SseStreamDecoder>(req_spec: SseRequest, decoder: D) -> BoxChunkStream {
+    let SseRequest {
+        client,
+        url,
+        headers,
+        body,
+        cancel,
+        idle_timeout,
+    } = req_spec;
+    spawn_encoded_sse_stream(
+        SseRequest {
+            client,
+            url,
+            headers,
+            body: serde_json::to_vec(&body).expect("JSON request"),
+            cancel,
+            idle_timeout,
+        },
+        decoder,
+    )
+}
+
+pub fn spawn_encoded_sse_stream<D: SseStreamDecoder>(
+    req_spec: SseRequest<Vec<u8>>,
+    decoder: D,
+) -> BoxChunkStream {
     let (tx, mut rx) = mpsc::channel(CHUNK_QUEUE_CAPACITY + 1);
     tokio::spawn(async move {
         // 即使消费者暂停且数据队列已满，取消或终态错误也能入队并立即释放 HTTP 任务。
@@ -474,7 +502,7 @@ pub fn spawn_sse_stream<D: SseStreamDecoder>(req_spec: SseRequest, decoder: D) -
 type ChunkSender = mpsc::Sender<Result<StreamChunk, LlmError>>;
 
 async fn drive_sse_stream(
-    req_spec: SseRequest,
+    req_spec: SseRequest<Vec<u8>>,
     decoder: impl SseStreamDecoder,
     tx: &ChunkSender,
 ) -> Result<(), LlmError> {
@@ -491,8 +519,7 @@ async fn drive_sse_stream(
         .header("Content-Type", "application/json")
         .header("Accept", "text/event-stream")
         .headers(build_header_map(&headers)?)
-        .json(&body);
-    drop(body);
+        .body(body);
     let idle = std::env::var("MIZAR_LLM_IDLE_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<i64>().ok())

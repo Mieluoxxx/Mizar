@@ -52,6 +52,12 @@ HTTP 传输实现收敛在 `mizar-llm-http`，其余协议与路由插件运行�
 
 ---
 
+### 回合历史与协议编码
+
+- `TurnHistory` 只在一个 Agent 回合中持有；每步追加新增可见事件，发生 Compaction 或 Prune 后按最新窗口重建。普通断流重试沿用同一步的历史，溢出恢复后重新取快照。
+- `mizar-llm-types::RequestMessage` 共享不可变消息。协议、路由、模型、图片能力都一致时，`mizar-llm-http::WireArray` 复用其中已编码的独立 JSON 片段。Messages 仍按当前前缀校验思考签名，最后才注入 cache_control。HTTP 仍发送完整请求。
+- Rust 接入迁移：`GenerateOptions.messages` 的元素由 `Message` 改为 `RequestMessage`，构造用 `message.into()`，模式匹配用 `message.as_ref()`。`ImageAttachment.data` 改用 `Arc<String>`；推荐使用 `ImageAttachment::new`。JSON 和图片 Blob 格式不变。
+
 ## 四、工具插件
 
 以下插件中，4.1–4.4 向 `"tools"` 运行时注册可执行工具并注入 `"tools"` 服务；**4.5 `mizar-skills`、4.6 `mizar-instructions` 与 4.7 `mizar-compaction` 是例外**：`mizar-skills` 不注册工具（仅读取声明表按需注入 `<available_skills>` 与展开 `/<name>` 手势），`mizar-instructions` 仅在启动期向 `"systemPrompt"` 注入静态工作区指令段落，`mizar-compaction` 提供 `"compaction"` 服务并通过步前与工具管线执行缓存感知尾部剪枝、上下文压缩与压后护栏。
@@ -84,6 +90,8 @@ HTTP 传输实现收敛在 `mizar-llm-http`，其余协议与路由插件运行�
 `<tools>` 按声明顺序列出工具与 `prompt_snippet`。`<rules>` 根据 `bash`、`grep`、`find` 的可用性给出搜索建议，再按原顺序收集各工具的 `prompt_guidelines` 并去重，最后提示并行执行独立调用、简洁回复和写清文件路径。
 
 `grep` 先在 `$MIZAR_HOME/bin`（默认 `~/.mizar/bin`）查找可执行的 `rg`，再查系统 `PATH`。两处都缺失时才调用宿主提供的 `ensure_bin`。`bash` 把同一托管目录追加在子进程 `PATH` 末尾，保留系统工具优先级。独立 `find` 使用 Rust 的 `ignore` 遍历目录。`fd` 供 shell 命令使用，本地解析兼容 Debian 的 `fdfind`。
+
+文本 `read` 对大于 1 MiB 的普通文件按请求范围渐进建行号索引。未到 EOF、尚无完整索引时，响应省略 `total_lines`，使用 `has_more` 和 `next_offset` 继续读取。需要精确总行数的调用方可传 `exact_total: true`。小文件、到达 EOF 或已知总行数时仍返回精确计数。
 
 ### 4.3 工具发现与 JS 编排
 
@@ -129,6 +137,8 @@ HTTP 传输实现收敛在 `mizar-llm-http`，其余协议与路由插件运行�
 
 ---
 
+按 ID 查找时用目录版本刷新各桶文件名索引，重名仍按最新会话头仲裁。派生索引在列举会话或退出时合并落盘，不在 JSONL 刷盘屏障前定时写入。Bridge 归档分页首次按宽容读取规则建立可见事件偏移表；只恢复选中页未剪枝的附件。最近 8 份目录在进程内复用，至少 1 MiB 的日志还会生成可删除的同名 `.jsonl.offsets-v1` 文件，按日志大小、修改时间及索引自身的 SHA-256 校验，不替代原日志。分页的 `beforeSeq` 使用上一页的 `oldestSeq`：压缩检查点在逻辑首位，不按其写入序号排序。其他存储后端可实现 `SessionPersistence::load_history`，缺省回退到完整加载。
+
 ## 六、Agent 编排与观测
 
 | Crate | 插件 / 服务结构体 | 插件名 / 提供服务 | 作用 | 运行时服务依赖（`inject`） | 内部 Crate 依赖 |
@@ -166,6 +176,8 @@ HTTP 传输实现收敛在 `mizar-llm-http`，其余协议与路由插件运行�
 ---
 
 ### TUI 宿主与 UI 的边界
+
+- 全屏历史先按估计行高定位，精排视口和邻近行，回看以消息和行内偏移为锚点。流式表格缓存完整行和列宽，长未闭合块使用分块预览，结束后按完整 Markdown 排版。Inline 仅在原生滚动写入批次内使用已知临时光标位置，初次定位仍查询终端。Git 快照由后台任务合并刷新。
 
 - 每次交互式运行建立 `tui-session` 子作用域，集中回收该会话的订阅与插件。`runner/actions/paste.rs` 在后台读取图片，`runner/event_loop.rs` 最多并发执行两个缩略图任务。UI 在绘制时登记需求，不执行文件 I/O 或解码；嵌入宿主需要取出 `ImagePreviewStore::next_job()`，后台执行后将结果交给 `complete`，返回 true 时重绘。
 - Rust 接入迁移：`AppState` 的屏幕与滚动字段移至 `viewport`，统计与动画移至 `metrics`，命中区域与缓冲移至 `frame`，版本计数移至 `revisions`。例如 `app.screen_mode` 改为 `app.viewport.screen_mode`。原 `markdown` 中的 Diff 公开接口仍可用。处理 `AppAction` 的宿主应处理新增的 `PastePathCandidate(String)`，未识别时保留原文。

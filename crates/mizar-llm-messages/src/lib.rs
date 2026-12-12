@@ -22,8 +22,9 @@ use mizar_llm::{
     resolve_cache_retention,
 };
 use mizar_llm_http::{
-    DEFAULT_IDLE_TIMEOUT, SseRequest, SseStreamDecoder, discover_models_or_cached, ensure_v1_root,
-    error_chunk_stream, provider_info, resolve_credential, shared_http_client, spawn_sse_stream,
+    DEFAULT_IDLE_TIMEOUT, SseRequest, SseStreamDecoder, WireArray, discover_models_or_cached,
+    ensure_v1_root, error_chunk_stream, provider_info, resolve_credential, shared_http_client,
+    spawn_encoded_sse_stream,
 };
 use serde_json::{Value, json};
 
@@ -90,15 +91,45 @@ fn wire_message(role: &str, blocks: Vec<Value>) -> Value {
     Value::from_iter([("role", role.into()), ("content", Value::Array(blocks))])
 }
 
-fn push_user_block(wire_messages: &mut Vec<Value>, block: Value) {
-    if let Some(last) = wire_messages.last_mut()
-        && last.get("role").and_then(Value::as_str) == Some("user")
-        && let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut)
-    {
-        arr.push(block);
-        return;
+fn user_blocks(message: &Message) -> Vec<Value> {
+    match message {
+        Message::User { content, images } => {
+            let mut blocks: Vec<_> = images.iter().map(image_block).collect();
+            if images.is_empty() || !content.is_empty() {
+                blocks.push(json!({"type":"text", "text":content}));
+            }
+            blocks
+        }
+        Message::Tool {
+            content,
+            tool_call_id,
+            is_error,
+            images,
+        } => {
+            let text = if content.is_empty() {
+                "(no output)"
+            } else {
+                content.as_str()
+            };
+            let output = if images.is_empty() {
+                json!(text)
+            } else {
+                let mut parts = vec![json!({"type": "text", "text": text})];
+                parts.extend(images.iter().map(image_block));
+                Value::Array(parts)
+            };
+            let mut block = json!({
+                "type": "tool_result",
+                "tool_use_id": tool_call_id,
+            });
+            block["content"] = output;
+            if *is_error {
+                block["is_error"] = json!(true);
+            }
+            vec![block]
+        }
+        _ => Vec::new(),
     }
-    wire_messages.push(wire_message("user", vec![block]));
 }
 
 fn parse_tool_input_json(raw: &str) -> Value {
@@ -162,14 +193,9 @@ impl<'a> MessagePrefix<'a> {
     }
 
     // 仅在追加 assistant 之前或整批结束时调用，此时最后一个 user/tool 合并块也已封口。
-    fn digest(&mut self, messages: &[Value]) -> String {
-        for message in &messages[self.written..] {
-            if self.written != 0 {
-                self.hash.update(b",");
-            }
-            serde_json::to_writer(&mut self.hash, message).expect("JSON message is serializable");
-            self.written += 1;
-        }
+    fn digest(&mut self, messages: &WireArray) -> String {
+        self.hash.update(&messages.contents()[self.written..]);
+        self.written = messages.contents().len();
         let mut full = self.hash;
         full.update(br#"],"system":"#);
         serde_json::to_writer(&mut full, self.system).expect("system string is serializable");
@@ -186,6 +212,16 @@ pub fn build_request_body(
     options: &GenerateOptions,
     model: &str,
 ) -> (Value, String) {
+    let (mut body, messages, digest) = request_parts(config, options, model);
+    body["messages"] = Value::Array(messages.into_values());
+    (body, digest)
+}
+
+fn request_parts(
+    config: &MessagesConfig,
+    options: &GenerateOptions,
+    model: &str,
+) -> (Value, WireArray, String) {
     let system_text = options.joined_system();
 
     let mut wire_tools: Vec<Value> = options
@@ -200,61 +236,30 @@ pub fn build_request_body(
         })
         .collect();
 
-    let mut wire_messages: Vec<Value> = Vec::new();
+    let mut wire_messages = WireArray::default();
+    let mut user = WireArray::default();
     let mut prefix = MessagePrefix::new(&system_text, &wire_tools);
 
     for msg in &options.messages {
-        match options.message_for_model(msg).as_ref() {
+        match msg.as_ref() {
             Message::System { .. } => {}
-            Message::User { content, images } => {
-                if images.is_empty() {
-                    push_user_block(
-                        &mut wire_messages,
-                        json!({ "type": "text", "text": content }),
-                    );
-                } else {
-                    for img in images {
-                        push_user_block(&mut wire_messages, image_block(img));
-                    }
-                    if !content.is_empty() {
-                        push_user_block(
-                            &mut wire_messages,
-                            json!({ "type": "text", "text": content }),
-                        );
-                    }
-                }
-            }
-            Message::Tool {
-                content,
-                tool_call_id,
-                is_error,
-                images,
-            } => {
-                let text = if content.is_empty() {
-                    "(no output)"
-                } else {
-                    content.as_str()
-                };
-                let output = if images.is_empty() {
-                    json!(text)
-                } else {
-                    let mut parts = vec![json!({"type": "text", "text": text})];
-                    parts.extend(images.iter().map(image_block));
-                    Value::Array(parts)
-                };
-                let mut block = json!({
-                    "type": "tool_result",
-                    "tool_use_id": tool_call_id,
-                });
-                block["content"] = output;
-                if *is_error {
-                    block["is_error"] = json!(true);
-                }
-                push_user_block(&mut wire_messages, block);
+            Message::User { .. } | Message::Tool { .. } => {
+                user.append(
+                    msg,
+                    PROTOCOL_MESSAGES,
+                    &config.provider,
+                    model,
+                    options,
+                    user_blocks,
+                );
             }
             Message::Assistant { blocks, replay } => {
                 if blocks.is_empty() {
                     continue;
+                }
+                if !user.is_empty() {
+                    wire_messages.push_blocks("user", &user);
+                    user = WireArray::default();
                 }
                 let replay = replay.as_ref().filter(|r| {
                     let Some(expected) = r.response.get("prefixDigest").and_then(Value::as_str)
@@ -324,6 +329,9 @@ pub fn build_request_body(
         }
     }
 
+    if !user.is_empty() {
+        wire_messages.push_blocks("user", &user);
+    }
     let request_prefix_digest = prefix.digest(&wire_messages);
 
     // 必须在前后摘要算完之后再注入 cache_control，避免缓存策略差异破坏签名 thinking 回放匹配。
@@ -342,18 +350,7 @@ pub fn build_request_body(
         {
             last_tool.insert("cache_control".to_string(), ctrl.clone());
         }
-        if let Some(last_user) = wire_messages
-            .iter_mut()
-            .rev()
-            .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
-            && let Some(last_block) = last_user
-                .get_mut("content")
-                .and_then(Value::as_array_mut)
-                .and_then(|blocks| blocks.last_mut())
-                .and_then(Value::as_object_mut)
-        {
-            last_block.insert("cache_control".to_string(), ctrl.clone());
-        }
+        wire_messages.set_user_cache_control(ctrl);
     }
 
     let mut max_tokens = options.max_tokens.unwrap_or(config.default_max_tokens);
@@ -388,7 +385,7 @@ pub fn build_request_body(
         "max_tokens": max_tokens,
         "stream": true,
     });
-    body["messages"] = Value::Array(wire_messages);
+
     if !system_text.is_empty() {
         body["system"] = if let Some(ctrl) = cache_ctrl {
             Value::Array(vec![Value::from_iter([
@@ -417,7 +414,7 @@ pub fn build_request_body(
         body["temperature"] = json!(temp);
     }
 
-    (body, request_prefix_digest)
+    (body, wire_messages, request_prefix_digest)
 }
 
 enum BlockKindState {
@@ -1031,12 +1028,13 @@ impl LlmAdapter for MessagesAdapter {
             .model
             .clone()
             .unwrap_or_else(|| self.config.model.clone());
-        let (body, req_digest) = build_request_body(&self.config, &options, &model);
+        let (body, messages, req_digest) = request_parts(&self.config, &options, &model);
+        let body = messages.finish(body, "messages");
         let url = format!("{}/messages", ensure_v1_root(&self.config.base_url));
         let headers = self.build_headers(api_key.as_deref(), &options.headers);
         let decoder = MessagesSseDecoder::new(self.config.provider.clone(), model, req_digest);
 
-        spawn_sse_stream(
+        spawn_encoded_sse_stream(
             SseRequest {
                 client: self.client.clone(),
                 url,

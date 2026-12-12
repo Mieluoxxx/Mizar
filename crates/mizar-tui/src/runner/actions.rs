@@ -89,16 +89,8 @@ impl WorkspaceUpdate {
     }
 }
 
-pub(super) async fn populate_side_panel_data(ctx: &Context, app: &mut AppState) {
+pub(super) fn request_panel_refresh(app: &mut AppState) {
     app.revisions.workspace = app.revisions.workspace.wrapping_add(1);
-    WorkspaceUpdate::collect(
-        ctx,
-        &app.workspace,
-        &app.session_id,
-        app.features.side_panel && app.side_panel.open,
-    )
-    .await
-    .apply(app);
 }
 
 impl ActionCtx<'_> {
@@ -143,7 +135,7 @@ impl ActionCtx<'_> {
             AppAction::RefreshSidePanelTools => self.refresh_side_panel_tools(),
             AppAction::OpenTrajectoryScene(mode) => self.open_trajectory_scene(mode),
             AppAction::OpenSkillPicker => self.open_skill_picker().await,
-            AppAction::RefreshSidePanelData => populate_side_panel_data(self.ctx, self.app).await,
+            AppAction::RefreshSidePanelData => request_panel_refresh(self.app),
             AppAction::OpenSettings(initial_query) => self.open_settings(initial_query),
             AppAction::ApplySetting { key, value } => self.apply_setting(key, value).await,
             AppAction::SwitchScreenMode(next_mode) => self.change_screen_mode(next_mode),

@@ -15,7 +15,7 @@ use mizar_session_title::SessionTitleContextExt;
 use mizar_tui_ui::app::{AppState, NoticeLevel, SessionSelection, UiEvent};
 use mizar_tui_ui::overlay::ApprovalDecision;
 
-use super::{ActionCtx, populate_side_panel_data};
+use super::{ActionCtx, request_panel_refresh};
 use crate::runner::TuiConfig;
 
 pub async fn resume_session_into_app(
@@ -58,7 +58,7 @@ pub async fn resume_session_into_app(
 
     app.restore_session_view(project_resume_view(&next));
     *active_session = next;
-    populate_side_panel_data(ctx, app).await;
+    request_panel_refresh(app);
     app.set_flash(format!("✓ 已恢复会话 ({})", short_id(target_id)));
     true
 }
@@ -148,7 +148,7 @@ impl ActionCtx<'_> {
             *self.active_sid.write().unwrap() = next.id.clone();
             self.app.reset_for_new_session(next.id.clone(), title);
             *self.active_session = next;
-            populate_side_panel_data(self.ctx, self.app).await;
+            request_panel_refresh(self.app);
         }
     }
 
@@ -246,7 +246,7 @@ impl ActionCtx<'_> {
                     self.app
                         .restore_session_view(project_fork_view(&next, target_seq));
                     *self.active_session = next;
-                    populate_side_panel_data(self.ctx, self.app).await;
+                    request_panel_refresh(self.app);
                 }
                 Err(err) => {
                     self.app

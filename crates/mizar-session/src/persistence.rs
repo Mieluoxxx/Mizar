@@ -66,6 +66,44 @@ impl ToDiagnostic for PersistenceError {
     }
 }
 
+/// 未驻留的历史快照。版本匹配时不构造消息，也不加载附件。
+pub struct ArchivedHistory {
+    pub header: SessionHeader,
+    pub last_seq: u64,
+    pub version: Option<String>,
+    pub page: Option<crate::HistoryPage>,
+}
+
+impl ArchivedHistory {
+    pub fn read(
+        header: SessionHeader,
+        last_seq: u64,
+        requested: Option<&str>,
+        read: impl FnOnce() -> PersistenceResult<crate::HistoryPage>,
+    ) -> PersistenceResult<Self> {
+        let version = requested.map(|_| {
+            format!(
+                "cold:{}:{}:{}:{}",
+                header.updated_at_ms,
+                last_seq,
+                header.event_count,
+                header.compacted_up_to_seq.unwrap_or(0)
+            )
+        });
+        let page = if requested.is_some() && requested == version.as_deref() {
+            None
+        } else {
+            Some(read()?)
+        };
+        Ok(Self {
+            header,
+            last_seq,
+            version,
+            page,
+        })
+    }
+}
+
 /// 会话存储后端需要实现的最小持久化契约。
 ///
 /// 约定：
@@ -78,6 +116,27 @@ pub trait SessionPersistence: Send + Sync + 'static {
     fn update_header(&self, session_id: &str, patch: SessionHeaderPatch) -> PersistenceResult<()>;
 
     fn load_session(&self, session_id: &str) -> PersistenceResult<Option<LoadedSession>>;
+
+    fn load_history(
+        &self,
+        id: &str,
+        before: Option<u64>,
+        limit: Option<usize>,
+        version: Option<&str>,
+    ) -> PersistenceResult<Option<ArchivedHistory>> {
+        let Some(loaded) = self.load_session(id)? else {
+            return Ok(None);
+        };
+        let last_seq = loaded
+            .entries
+            .last()
+            .map_or(0, |e| e.seq)
+            .max(loaded.max_persisted_seq.unwrap_or(0));
+        ArchivedHistory::read(loaded.header, last_seq, version, || {
+            Ok(crate::project_history_page(&loaded.entries, before, limit))
+        })
+        .map(Some)
+    }
 
     fn load_header(&self, session_id: &str) -> PersistenceResult<Option<SessionHeader>> {
         Ok(self.load_session(session_id)?.map(|loaded| loaded.header))

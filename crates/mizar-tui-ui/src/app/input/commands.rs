@@ -266,7 +266,7 @@ impl AppState {
             }
             "thinking" => {
                 self.show_thinking = !self.show_thinking;
-                self.item_cache.clear();
+                self.item_cache.invalidate_layout();
                 let state = if self.show_thinking {
                     "开启"
                 } else {

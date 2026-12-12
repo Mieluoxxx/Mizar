@@ -619,6 +619,7 @@ pub(crate) fn run_indexed_writer(
                     let _ = reply.send(res);
                 }
                 WriteCmd::Shutdown(reply) => {
+                    state.index.save_dirty();
                     let _ = reply.send(write_res);
                     break;
                 }

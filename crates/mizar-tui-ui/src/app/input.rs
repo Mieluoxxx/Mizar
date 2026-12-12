@@ -43,7 +43,7 @@ impl AppState {
         if clear_selection {
             self.selection.clear();
         }
-        self.item_cache.clear();
+        self.item_cache.invalidate_layout();
         if self.side_panel.open {
             AppAction::RefreshSidePanelData
         } else {
@@ -147,7 +147,7 @@ impl AppState {
             }
             KeyCode::Char('o') if ctrl => {
                 self.show_thinking = !self.show_thinking;
-                self.item_cache.clear();
+                self.item_cache.invalidate_layout();
                 let state = if self.show_thinking {
                     "展开"
                 } else {

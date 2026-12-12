@@ -1023,6 +1023,7 @@ impl AgentLoop {
             },
         );
 
+        let mut history = mizar_session::TurnHistory::default();
         let mut step = 0usize;
         let mut steps_executed = 0usize;
         let mut last_step_outcome: Option<StepOutcome> = None;
@@ -1105,7 +1106,7 @@ impl AgentLoop {
                 usage: None,
             };
 
-            let (mut history_len, mut history) = session.derive_messages_snapshot();
+            history.refresh(&session);
             let mut declared_names: HashSet<String> =
                 tool_list.iter().map(|t| t.name.clone()).collect();
             let retry = &self.config.retry;
@@ -1114,15 +1115,18 @@ impl AgentLoop {
             let mut recovered_overflow = false;
             let (usage, finish_reason, blocks, replay, text, calls) = 'attempt: loop {
                 let final_attempt = step_retries == retry.max_retries;
-                let mut messages = Vec::with_capacity(history.len() + 1);
-                messages.push(Message::System {
-                    content: if final_attempt {
-                        std::mem::take(&mut prompt_text)
-                    } else {
-                        prompt_text.clone()
-                    },
-                });
-                messages.append(&mut history);
+                let mut messages = Vec::with_capacity(history.messages().len() + 1);
+                messages.push(
+                    Message::System {
+                        content: if final_attempt {
+                            std::mem::take(&mut prompt_text)
+                        } else {
+                            prompt_text.clone()
+                        },
+                    }
+                    .into(),
+                );
+                messages.extend_from_slice(history.messages());
                 let request = GenerateOptions {
                     messages,
                     tools: if final_attempt {
@@ -1225,7 +1229,7 @@ impl AgentLoop {
                     self.set_short_cutoffs(&session.id, 0);
                     // 压缩会改变可见历史并重置工具激活态，系统提示与声明工具必须同步自同一轮压缩之后刷新。
                     prompt_text = system_prompt.build_for_session(Some(&session.id));
-                    (history_len, history) = session.derive_messages_snapshot();
+                    history.refresh(&session);
                     tool_list = tools.list_declared(Some(&session.id));
                     declared_names = tool_list.iter().map(|t| t.name.clone()).collect();
                     Some((Duration::ZERO, "context_window_exceeded"))
@@ -1233,7 +1237,7 @@ impl AgentLoop {
                     && let Some(err) = &error
                     && let RetryDecision::Wait(delay) = retry.decide(err, step_retries)
                 {
-                    history = session.derive_messages_at(history_len);
+                    // 普通重试复用同一步的冻结快照，步间插话只在下一步生效。
                     Some((delay, err.code.as_str()))
                 } else {
                     None

@@ -15,9 +15,9 @@ use mizar_llm::{
     push_session_affinity_headers, resolve_cache_retention,
 };
 use mizar_llm_http::{
-    DEFAULT_IDLE_TIMEOUT, SseRequest, SseStreamDecoder, discover_models_or_cached,
-    error_chunk_stream, provider_info, resolve_credential, shared_http_client, spawn_sse_stream,
-    trim_base_url,
+    DEFAULT_IDLE_TIMEOUT, SseRequest, SseStreamDecoder, WireArray, discover_models_or_cached,
+    error_chunk_stream, provider_info, resolve_credential, shared_http_client,
+    spawn_encoded_sse_stream, trim_base_url,
 };
 use serde_json::{Value, json};
 
@@ -563,7 +563,10 @@ pub fn build_request_body(
     options: &GenerateOptions,
     model: &str,
 ) -> Value {
-    build_request_body_with(config, options, model, make_strict_json_schema)
+    let (mut body, input) =
+        build_request_body_with(config, options, model, make_strict_json_schema);
+    body["input"] = Value::Array(input.into_values());
+    body
 }
 
 fn build_request_body_with(
@@ -571,7 +574,7 @@ fn build_request_body_with(
     options: &GenerateOptions,
     model: &str,
     mut strict_schema: impl FnMut(&Value) -> Option<Value>,
-) -> Value {
+) -> (Value, WireArray) {
     let instructions = options.joined_system();
     let instruction_role = if config.supports_developer_role {
         "developer"
@@ -580,7 +583,7 @@ fn build_request_body_with(
     };
 
     let mut body = json!({ "model": model, "stream": true });
-    let mut input: Vec<Value> = Vec::new();
+    let mut input = WireArray::default();
     if !instructions.is_empty() {
         if config.use_top_level_instructions {
             body["instructions"] = Value::String(instructions);
@@ -591,17 +594,18 @@ fn build_request_body_with(
             input.push(item);
         }
     }
-    input.extend(
-        options
-            .messages
-            .iter()
-            .filter(|m| !matches!(m, Message::System { .. }))
-            .flat_map(|m| {
-                to_wire_with_replay(&options.message_for_model(m), &config.provider, model)
-            }),
-    );
-
-    body["input"] = Value::Array(input);
+    for msg in &options.messages {
+        if !matches!(msg.as_ref(), Message::System { .. }) {
+            input.append(
+                msg,
+                PROTOCOL_RESPONSES,
+                &config.provider,
+                model,
+                options,
+                |message| to_wire_with_replay(message, &config.provider, model),
+            );
+        }
+    }
     if config.supports_store {
         body["store"] = json!(false);
     }
@@ -655,7 +659,7 @@ fn build_request_body_with(
             .collect();
         body["tools"] = Value::Array(tools);
     }
-    body
+    (body, input)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1825,9 +1829,10 @@ impl LlmAdapter for ResponsesAdapter {
         };
 
         let model = options.model.clone().unwrap_or_else(|| self.model.clone());
-        let body = build_request_body_with(&self.config, &options, &model, |schema| {
+        let (body, input) = build_request_body_with(&self.config, &options, &model, |schema| {
             self.strict_schemas.lock().unwrap().convert(schema)
         });
+        let body = input.finish(body, "input");
         let url = format!("{}/responses", trim_base_url(&self.base_url));
         let headers = self.build_headers(
             api_key.as_deref(),
@@ -1836,7 +1841,7 @@ impl LlmAdapter for ResponsesAdapter {
         );
         let decoder = ResponsesSseDecoder::new(self.config.provider.clone(), model);
 
-        spawn_sse_stream(
+        spawn_encoded_sse_stream(
             SseRequest {
                 client: self.client.clone(),
                 url,

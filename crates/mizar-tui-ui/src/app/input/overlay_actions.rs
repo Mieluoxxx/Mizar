@@ -293,16 +293,16 @@ impl AppState {
                     }
                     "ui.showThinking" => {
                         self.show_thinking = value == "true";
-                        self.item_cache.clear();
+                        self.item_cache.invalidate_layout();
                     }
                     "ui.verboseExpanded" => {
                         self.verbose_expanded = value == "true";
-                        self.item_cache.clear();
+                        self.item_cache.invalidate_layout();
                     }
                     "ui.sidePanelOpen" => {
                         self.side_panel.open = self.features.side_panel && value == "true";
                         self.selection.clear();
-                        self.item_cache.clear();
+                        self.item_cache.invalidate_layout();
                     }
                     "ui.mouseCapture" => {
                         self.viewport.mouse_capture_enabled = value == "true";
