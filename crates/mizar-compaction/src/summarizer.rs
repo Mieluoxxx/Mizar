@@ -90,6 +90,7 @@ where
     let mut reuse_prefix = params.reuse_prefix_cache && !params.current_visible_messages.is_empty();
     let mut budget = TRANSCRIPT_TOTAL_MAX_CHARS;
     let mut reasoning_effort = Some(ReasoningEffort::Off);
+    let mut retried_output = false;
 
     loop {
         if params.cancel.is_cancelled() {
@@ -114,7 +115,18 @@ where
                         used_prefix_cache: reuse_prefix,
                     });
                 }
-                Err(err) => (err.with_http_hints(assembler.response_hints()), true),
+                Err(err) => {
+                    if !retried_output
+                        && (assembler.finish() == FinishReason::MaxTokens
+                            || err.code == LlmErrorCode::EmptyResponse)
+                    {
+                        retried_output = true;
+                        reuse_prefix = false;
+                        budget /= 2;
+                        continue;
+                    }
+                    (err.with_http_hints(assembler.response_hints()), true)
+                }
             },
             // 收集器已停止重试的瞬时错误不能借换提示词再次请求。
             Err(err) if err.is_retryable() => return Err(err),
@@ -277,6 +289,16 @@ fn describe_boundary_entry(entry: &SessionEntry) -> String {
     }
 }
 
+fn summary_limit(params: &SummarizeParams<'_>) -> u32 {
+    params
+        .llm
+        .model_route(params.provider.as_deref(), params.model.as_deref())
+        .and_then(|route| route.model?.max_tokens)
+        .filter(|&n| n > 0)
+        .unwrap_or(16_384)
+        .min(32_768)
+}
+
 fn prefix_reuse_options(
     params: &SummarizeParams<'_>,
     reasoning_effort: Option<ReasoningEffort>,
@@ -322,7 +344,7 @@ fn prefix_reuse_options(
         supports_images: None,
         provider: params.provider.clone(),
         system: None,
-        max_tokens: Some(4_096),
+        max_tokens: Some(summary_limit(params)),
         temperature: None,
         reasoning_effort,
         headers: Vec::new(),
@@ -373,7 +395,7 @@ fn clean_transcript_options(
         supports_images: None,
         provider: params.provider.clone(),
         system: None,
-        max_tokens: Some(4_096),
+        max_tokens: Some(summary_limit(params)),
         temperature: None,
         reasoning_effort,
         headers: Vec::new(),
@@ -498,6 +520,7 @@ fn write_transcript_entry(out: &mut Transcript, entry: &SessionEntry) -> fmt::Re
         | SessionEvent::Compaction { .. }
         | SessionEvent::ToolResultPrune { .. }
         | SessionEvent::BashExecution { .. }
+        | SessionEvent::ActiveTools { .. }
         | SessionEvent::Selection { .. }
         | SessionEvent::Trace { .. } => Ok(()),
     }

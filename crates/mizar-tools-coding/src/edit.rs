@@ -98,6 +98,10 @@ pub fn create_edit_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
                     // 先计算 diff 再落盘，防止生成阶段出错留下半成品状态。
                     let (diff, first_changed_line, compact) =
                         render_diff(&raw_path, &applied.base_content, &applied.new_content, 4);
+                    const MAX_PATCH_CONTENT_BYTES: usize = 1024 * 1024;
+                    let patch_contents = (applied.base_content.len() <= MAX_PATCH_CONTENT_BYTES
+                        && applied.new_content.len() <= MAX_PATCH_CONTENT_BYTES)
+                        .then(|| (applied.base_content.clone(), applied.new_content.clone()));
 
                     let mut final_text = if line_ending == "\r\n" {
                         applied.new_content.replace('\n', "\r\n")
@@ -112,12 +116,13 @@ pub fn create_edit_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
                         first_changed_line,
                         applied.used_fuzzy_match,
                         applied.replacements_applied,
+                        patch_contents,
                     ))
                 })
                 .await
                 .map_err(|e| -> cordis::BoxError { e.into() })?;
 
-                let (diff, (compact_diff, diff_truncated), first_changed_line, used_fuzzy_match, replacements_applied) = result;
+                let (diff, (compact_diff, diff_truncated), first_changed_line, used_fuzzy_match, replacements_applied, patch_contents) = result;
                 let base_meta = json!({
                     "path": raw_path,
                     "edits_applied": edit_count,
@@ -129,6 +134,12 @@ pub fn create_edit_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
                 structured["diff_truncated"] = Value::Bool(diff_truncated);
                 let mut details = base_meta;
                 details["diff"] = Value::String(diff);
+                details["abs_path"] = Value::String(target.display().to_string());
+                details["operation"] = Value::String("modify".to_owned());
+                if let Some((old_content, new_content)) = patch_contents {
+                    details["old_content"] = Value::String(old_content);
+                    details["new_content"] = Value::String(new_content);
+                }
 
                 let mut summary = if replacements_applied == edit_count {
                     format!("Successfully replaced {edit_count} block(s) in {raw_path}.")

@@ -74,7 +74,7 @@ fn map_to_session_severity(s: Severity) -> TraceSeverity {
 }
 
 enum ProjectedEntry {
-    Event(TraceEvent),
+    Event(Box<TraceEvent>),
     BlockedCall(String),
 }
 
@@ -94,7 +94,7 @@ impl ProjectedEntry {
                 {
                     *blocked = blocked_ids.remove(tool_call_id);
                 }
-                Some(ev)
+                Some(*ev)
             }
         }
     }
@@ -175,7 +175,9 @@ fn project_entry(session_id: &str, entry: &SessionEntry) -> Option<ProjectedEntr
                 text,
             }
         }
-        SessionEvent::ToolResultPrune { .. } | SessionEvent::Selection { .. } => return None,
+        SessionEvent::ToolResultPrune { .. }
+        | SessionEvent::ActiveTools { .. }
+        | SessionEvent::Selection { .. } => return None,
         SessionEvent::Trace { detail } => match detail {
             SessionTraceEvent::TurnStart { turn } => TraceEventKind::TurnStart { turn: *turn },
             SessionTraceEvent::TurnEnd { turn, reason } => TraceEventKind::TurnEnd {
@@ -269,12 +271,12 @@ fn project_entry(session_id: &str, entry: &SessionEntry) -> Option<ProjectedEntr
         },
     };
 
-    Some(ProjectedEntry::Event(TraceEvent {
+    Some(ProjectedEntry::Event(Box::new(TraceEvent {
         seq: entry.seq,
         ts_ms: entry.ts,
         session_id: session_id.to_string(),
         kind,
-    }))
+    })))
 }
 
 /// 将任意 `SessionEntry` 切片映射为 `Vec<TraceEvent>`（单源派生，不额外复制底层存储）。

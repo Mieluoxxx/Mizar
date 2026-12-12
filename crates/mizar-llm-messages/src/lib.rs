@@ -111,7 +111,7 @@ fn user_blocks(message: &Message) -> Vec<Value> {
             } else {
                 content.as_str()
             };
-            let output = if images.is_empty() {
+            let output = if *is_error || images.is_empty() {
                 json!(text)
             } else {
                 let mut parts = vec![json!({"type": "text", "text": text})];
@@ -238,12 +238,27 @@ fn request_parts(
 
     let mut wire_messages = WireArray::default();
     let mut user = WireArray::default();
+    let mut error_images = Vec::new();
     let mut prefix = MessagePrefix::new(&system_text, &wire_tools);
 
     for msg in &options.messages {
         match msg.as_ref() {
             Message::System { .. } => {}
             Message::User { .. } | Message::Tool { .. } => {
+                if let Message::Tool {
+                    is_error: true,
+                    images,
+                    ..
+                } = msg.as_ref()
+                {
+                    if options.supports_images != Some(false) {
+                        error_images.extend(images.iter().map(image_block));
+                    }
+                } else if matches!(msg.as_ref(), Message::User { .. }) {
+                    for image in error_images.drain(..) {
+                        user.push(image);
+                    }
+                }
                 user.append(
                     msg,
                     PROTOCOL_MESSAGES,
@@ -254,8 +269,18 @@ fn request_parts(
                 );
             }
             Message::Assistant { blocks, replay } => {
-                if blocks.is_empty() {
+                if blocks.is_empty()
+                    || (blocks
+                        .iter()
+                        .all(|b| matches!(b, ContentBlock::Reasoning { .. }))
+                        && !replay
+                            .as_ref()
+                            .is_some_and(|r| r.matches(PROTOCOL_MESSAGES, &config.provider, model)))
+                {
                     continue;
+                }
+                for image in error_images.drain(..) {
+                    user.push(image);
                 }
                 if !user.is_empty() {
                     wire_messages.push_blocks("user", &user);
@@ -321,7 +346,7 @@ fn request_parts(
                 }
 
                 if assistant_blocks.is_empty() {
-                    assistant_blocks.push(json!({ "type": "text", "text": "" }));
+                    continue;
                 }
 
                 wire_messages.push(wire_message("assistant", assistant_blocks));
@@ -329,6 +354,9 @@ fn request_parts(
         }
     }
 
+    for image in error_images {
+        user.push(image);
+    }
     if !user.is_empty() {
         wire_messages.push_blocks("user", &user);
     }
@@ -572,28 +600,13 @@ impl MessagesSseDecoder {
             return Ok(());
         }
         for entry in self.blocks.values() {
-            let BlockKindState::ToolUse {
-                id,
-                name,
-                fallback_input,
-                partial_json,
-            } = &entry.state
-            else {
+            let BlockKindState::ToolUse { id, name, .. } = &entry.state else {
                 continue;
             };
             if !entry.closed {
                 return Err(LlmError::transport("message_stop with unfinished tool_use"));
             }
-            let valid_input = if partial_json.is_empty() {
-                fallback_input.is_object()
-            } else {
-                matches!(serde_json::from_str(partial_json), Ok(Value::Object(_)))
-            };
-            if !valid_input {
-                return Err(LlmError::malformed(
-                    "messages tool input must be a JSON object",
-                ));
-            }
+
             if id.is_empty() || name.is_empty() {
                 return Err(LlmError::transport(
                     "messages stream ended before tool id or name",
@@ -622,7 +635,7 @@ impl SseStreamDecoder for MessagesSseDecoder {
             return Ok(true);
         }
 
-        let payload: Value = serde_json::from_str(data).map_err(|e| {
+        let payload: Value = mizar_llm_http::parse_stream_frame(data).map_err(|e| {
             classify_non_json_sse_frame(data)
                 .unwrap_or_else(|| LlmError::malformed(format!("invalid messages SSE json: {e}")))
         })?;

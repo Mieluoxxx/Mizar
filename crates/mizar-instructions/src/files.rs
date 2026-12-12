@@ -187,6 +187,15 @@ fn oversized_warning(path: &Path, len: u64, max_source_bytes: usize) -> String {
     )
 }
 
+fn path_key(path: &Path) -> PathBuf {
+    if cfg!(any(target_os = "macos", windows))
+        && let Some(path) = path.to_str()
+    {
+        return PathBuf::from(path.to_lowercase());
+    }
+    path.to_owned()
+}
+
 fn read_candidate_file(
     path: &Path,
     max_source_bytes: usize,
@@ -212,7 +221,7 @@ fn read_candidate_file(
         return ReadCandidate::SkipWarn(oversized_warning(path, len, max_source_bytes));
     }
     let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical(path));
-    if seen.contains(&canonical_path) {
+    if seen.contains(&path_key(&canonical_path)) {
         return ReadCandidate::MissingOrEmpty;
     }
     let raw_bytes = match std::fs::read(&canonical_path) {
@@ -279,7 +288,7 @@ impl DiscoveryState<'_> {
                     digest,
                     bytes,
                 } => {
-                    self.seen_canonical.insert(canonical_path.clone());
+                    self.seen_canonical.insert(path_key(&canonical_path));
                     if !digest_dedup.insert(digest.clone()) {
                         continue;
                     }

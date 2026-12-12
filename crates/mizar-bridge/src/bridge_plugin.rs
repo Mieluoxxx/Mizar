@@ -204,6 +204,7 @@ pub struct RegisterToolParams {
     pub description: String,
     #[serde(default = "default_object_schema")]
     pub parameters: Value,
+    pub output_schema: Option<Value>,
     #[serde(default)]
     pub exposure: Option<ToolExposure>,
     #[serde(default)]
@@ -379,6 +380,7 @@ pub fn build_dynamic_tool_definition(
         },
     );
 
+    def.output_schema = spec.output_schema;
     if let Some(exposure) = spec.exposure {
         def = def.with_exposure(exposure);
     }
@@ -646,6 +648,8 @@ pub fn serialize_tool_info(info: &mizar_tools::ToolRuntimeInfo) -> Value {
         "name": info.name,
         "description": info.description,
         "parameters": info.parameters,
+        "outputSchema": info.output_schema,
+        "declarable": info.declarable,
         "exposure": info.exposure,
         "executionMode": info.execution_mode,
         "annotations": info.annotations,

@@ -41,7 +41,16 @@ pub struct TraceExportMeta {
 
 /// 汇总后的 token 与缓存用量。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct TraceUsageSummary {
+    pub cache_hit_rate: Option<u64>,
+    pub history_reuse_rate: Option<u64>,
+    pub history_tokens: u64,
+    pub history_reused_tokens: u64,
+    pub cache_missed_tokens: u64,
+    pub cache_miss_count: u64,
+    pub cache_cold_starts: u64,
+    pub cache_model_switch_misses: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
@@ -64,6 +73,28 @@ impl TraceUsageSummary {
             .reasoning_tokens
             .saturating_add(usage.reasoning_tokens.unwrap_or(0));
         self.total_tokens = self.total_tokens.saturating_add(usage.grand_total());
+        self.history_tokens = self.history_tokens.saturating_add(usage.history_tokens);
+        self.history_reused_tokens = self
+            .history_reused_tokens
+            .saturating_add(usage.history_reused_tokens);
+        self.cache_missed_tokens = self
+            .cache_missed_tokens
+            .saturating_add(usage.cache_missed_tokens);
+        self.cache_miss_count = self.cache_miss_count.saturating_add(usage.cache_miss_count);
+        self.cache_cold_starts = self
+            .cache_cold_starts
+            .saturating_add(usage.cache_cold_starts);
+        self.cache_model_switch_misses = self
+            .cache_model_switch_misses
+            .saturating_add(usage.cache_model_switch_misses);
+        self.cache_hit_rate = TokenUsage::percent(
+            self.cache_read_tokens,
+            self.input_tokens
+                .saturating_add(self.cache_read_tokens)
+                .saturating_add(self.cache_write_tokens),
+        );
+        self.history_reuse_rate =
+            TokenUsage::percent(self.history_reused_tokens, self.history_tokens);
     }
 }
 

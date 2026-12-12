@@ -1,5 +1,6 @@
 //! 唯一的命令树；只有终端宿主需要知道 clap。
 use clap::{Args, Parser, Subcommand};
+use mizar_acp::{AcpApprovalMode, AcpCliConfig};
 use mizar_agent_spine::{CliLlmOverride, host::HostOptions, resolve_default_sessions_dir};
 use mizar_bridge::{BridgeCliConfig, BridgeToolsMode};
 use mizar_llm::ReasoningEffort;
@@ -38,6 +39,8 @@ pub enum Command {
     Exec(Box<ExecArgs>),
     /// Long-lived NDJSON JSON-RPC 2.0 bridge over stdio
     Bridge(BridgeArgs),
+    /// Agent Client Protocol v2 (ACP v2) server over stdio
+    Acp(AcpArgs),
     /// Check or install a release
     Update {
         /// Install a specific release (e.g. v1.2.3)
@@ -110,8 +113,8 @@ pub struct CommonAgentArgs {
     /// Only read, grep and find. No codemode; MCP requires --only-mcp
     #[arg(long)]
     read_only: bool,
-    /// Tool allowlist (repeatable, comma-separated, supports *)
-    #[arg(short='t',long,value_delimiter=',',value_parser=nonempty)]
+    /// Absolute allowlist (supports *) or relative +name,-name changes, never mixed
+    #[arg(short='t',long,value_delimiter=',',allow_hyphen_values=true,value_parser=nonempty)]
     tools: Vec<String>,
     /// Tool denylist (-xt, repeatable, comma-separated, supports *)
     #[arg(long,value_delimiter=',',value_parser=nonempty)]
@@ -222,6 +225,46 @@ pub struct BridgeArgs {
     /// Print binary version and exit
     #[arg(short = 'V', long)]
     pub version: bool,
+}
+
+#[derive(Args)]
+pub struct AcpArgs {
+    /// Existing workspace (default: WORKSPACE or cwd)
+    #[arg(short = 'C', long)]
+    workspace: Option<PathBuf>,
+    /// JSONL directory, or none/off/memory
+    #[arg(long)]
+    sessions_dir: Option<String>,
+    /// Skip personal configuration and keep sessions in memory
+    #[arg(long)]
+    isolated: bool,
+    /// Use the offline model
+    #[cfg(feature = "mock")]
+    #[arg(long)]
+    mock: bool,
+    /// Built-in coding tools preset: minimal, all, read-only
+    #[arg(long, value_parser = preset_parser)]
+    tools_preset: Option<CodingToolsPreset>,
+    /// Default tool approval mode: auto, ask, read_only
+    #[arg(long, value_parser = AcpApprovalMode::parse)]
+    approval_mode: Option<AcpApprovalMode>,
+    /// Print ACP protocol version and exit
+    #[arg(long)]
+    pub protocol_version: bool,
+    /// Print binary version and exit
+    #[arg(short = 'V', long)]
+    pub version: bool,
+}
+
+fn preset_parser(raw: &str) -> Result<CodingToolsPreset, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "minimal" | "minimal-coding" => Ok(CodingToolsPreset::MinimalCoding),
+        "all" => Ok(CodingToolsPreset::All),
+        "read-only" | "readonly" | "read_only" => Ok(CodingToolsPreset::ReadOnly),
+        other => Err(format!(
+            "invalid --tools-preset \"{other}\": expected minimal, all, or read-only"
+        )),
+    }
 }
 
 fn release_version(s: &str) -> Result<String, String> {
@@ -427,6 +470,36 @@ impl BridgeArgs {
     }
 }
 
+impl AcpArgs {
+    pub fn config(self) -> Result<AcpCliConfig, String> {
+        let workspace = workspace(self.workspace)?;
+        let sessions_dir = match self.sessions_dir {
+            _ if self.isolated => None,
+            Some(s)
+                if matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "none" | "off" | "memory"
+                ) =>
+            {
+                None
+            }
+            Some(s) => Some(s.into()),
+            None => resolve_default_sessions_dir(),
+        };
+        Ok(AcpCliConfig {
+            workspace,
+            sessions_dir,
+            isolated: self.isolated,
+            #[cfg(feature = "mock")]
+            mock: self.mock,
+            #[cfg(not(feature = "mock"))]
+            mock: false,
+            preset: self.tools_preset,
+            approval_mode: self.approval_mode,
+        })
+    }
+}
+
 pub fn parse() -> Result<Cli, i32> {
     let mut args: Vec<OsString> = std::env::args_os().collect();
     // clap 的 short 只能是单字符；只规范化这个复合拼写，不消费值。
@@ -437,7 +510,14 @@ pub fn parse() -> Result<Cli, i32> {
             *arg = format!("--exclude-tools={v}").into();
         }
     }
-    Cli::try_parse_from(&args).map_err(|e| {
+    Cli::try_parse_from(&args).and_then(|cli| {
+        let agent = match &cli.command { Some(Command::Exec(exec)) => &exec.agent, _ => &cli.agent };
+        let relative = |s: &String| s.starts_with(['+', '-']);
+        if agent.tools.iter().any(relative) && agent.tools.iter().any(|s| !relative(s) || s.len() == 1 || s[1..].starts_with(['+', '-']) || s.contains('*')) {
+            return Err(clap::Error::raw(clap::error::ErrorKind::ArgumentConflict, "--tools: use either an absolute allowlist or +name/-name modifiers, without mixing or relative wildcards\n"));
+        }
+        Ok(cli)
+    }).map_err(|e| {
         if !e.use_stderr() {
             return if e.print().is_ok() { 0 } else { 141 };
         }

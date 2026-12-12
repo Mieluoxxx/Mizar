@@ -44,13 +44,26 @@ pub fn create_write_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefin
                 let bytes = content.len();
                 let lines = content.lines().count();
 
-                with_file_mutation_queue(&target, || async {
+                const MAX_PATCH_CONTENT_BYTES: usize = 1024 * 1024;
+                let (operation, old_content) = with_file_mutation_queue(&target, || async {
+                    let (operation, old_content) = match tokio::fs::metadata(&target).await {
+                        Ok(meta) => {
+                            let old = if meta.len() <= MAX_PATCH_CONTENT_BYTES as u64 {
+                                tokio::fs::read_to_string(&target).await.ok()
+                            } else {
+                                None
+                            };
+                            ("modify", old)
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => ("add", None),
+                        Err(_) => ("modify", None),
+                    };
                     if let Some(parent) = target.parent() {
                         tokio::fs::create_dir_all(parent).await?;
                     }
-                    let result = tokio::fs::write(&target, content).await;
+                    let result = tokio::fs::write(&target, &content).await;
                     crate::read::invalidate_index(&target).await;
-                    result
+                    result.map(|()| (operation, old_content))
                 })
                 .await?;
 
@@ -59,11 +72,20 @@ pub fn create_write_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefin
                     "bytes": bytes,
                     "lines": lines,
                 });
+                let mut details = meta.clone();
+                details["abs_path"] = Value::String(target.display().to_string());
+                details["operation"] = Value::String(operation.to_owned());
+                if content.len() <= MAX_PATCH_CONTENT_BYTES {
+                    details["new_content"] = Value::String(content);
+                }
+                if let Some(old) = old_content {
+                    details["old_content"] = Value::String(old);
+                }
                 Ok(ToolOutput::text(format!(
                     "Successfully wrote {bytes} bytes ({lines} lines) to {raw_path}"
                 ))
-                .with_structured(meta.clone())
-                .with_details(meta))
+                .with_structured(meta)
+                .with_details(details))
             }
         },
     )

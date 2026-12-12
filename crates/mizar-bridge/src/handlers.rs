@@ -1233,6 +1233,7 @@ async fn handle_turn_run(state: Arc<BridgeState>, params: Value) -> Result<Value
                         reason: report.reason.as_str(),
                         last_step_outcome: report.last_step_outcome.map(|o| o.as_str()),
                         steps: report.steps,
+                        usage: &report.usage,
                     },
                 );
             }

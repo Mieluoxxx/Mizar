@@ -422,6 +422,7 @@ async fn collect_gesture_notices(
                 | SessionEvent::Compaction { .. }
                 | SessionEvent::ToolResultPrune { .. }
                 | SessionEvent::BashExecution { .. }
+                | SessionEvent::ActiveTools { .. }
                 | SessionEvent::Selection { .. }
                 | SessionEvent::Trace { .. } => break,
             }

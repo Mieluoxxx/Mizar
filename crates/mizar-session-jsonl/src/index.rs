@@ -235,6 +235,20 @@ impl DirectoryIndex {
         bucket.dirty = true;
     }
 
+    pub fn forget_file(&self, path: &Path) {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+        else {
+            return;
+        };
+        self.names.lock().unwrap().remove(dir);
+        let bucket = self.bucket(dir);
+        if let Ok(mut bucket) = bucket.try_lock()
+            && bucket.files.remove(name).is_some()
+        {
+            bucket.dirty = true;
+        }
+    }
+
     fn visit_bucket(
         &self,
         dir: &Path,

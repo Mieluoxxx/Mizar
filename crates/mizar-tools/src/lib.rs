@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 pub const EVENT_TOOLS_PRE_EXECUTE: &str = "tools/pre-execute";
 pub const EVENT_TOOLS_EXECUTE: &str = "tools/execute";
 pub const EVENT_TOOLS_POST_EXECUTE: &str = "tools/post-execute";
+pub const EVENT_SESSION_TOOLS_CHANGED: &str = "tools/session-changed";
 pub const EVENT_TOOLS_CHANGE: &str = "tools/change";
 pub const EVENT_TOOLS_RESULT: &str = "tools/result";
 
@@ -576,6 +577,7 @@ impl std::ops::DerefMut for ToolResultEvent {
 /// 已注册工具的只读元数据视图（供 `tool_search`、`codemode`、`prepare_loadout` 与系统提示词读取）。
 #[derive(Debug, Clone)]
 pub struct ToolRuntimeInfo {
+    pub declarable: bool,
     pub name: String,
     pub description: String,
     pub parameters: Value,
@@ -642,6 +644,7 @@ pub struct ToolDefinition {
     pub default_active: Option<bool>,
     pub prompt_snippet: Option<String>,
     pub prompt_guidelines: Vec<String>,
+    pub declarable: bool,
     pub prepare_loadout: Option<PrepareLoadoutFn>,
     pub execute: ToolRichExecFn,
 }
@@ -704,6 +707,7 @@ impl ToolDefinition {
             default_active: None,
             prompt_snippet: None,
             prompt_guidelines: Vec::new(),
+            declarable: true,
             prepare_loadout: None,
             execute: Arc::new(move |args, call_ctx| Box::pin(execute(args, call_ctx))),
         }
@@ -763,6 +767,7 @@ impl ToolDefinition {
             description: self.description.clone(),
             parameters: self.parameters.clone(),
             output_schema: self.output_schema.clone(),
+            declarable: self.declarable,
             exposure: self.exposure,
             execution_mode: self.execution_mode,
             annotations: self.annotations,
@@ -928,7 +933,7 @@ impl ToolState {
     }
 
     fn is_activatable(tool: &ToolDefinition, excluded: bool) -> bool {
-        !excluded && tool.exposure != ToolExposure::Hidden
+        !excluded && tool.declarable && tool.exposure != ToolExposure::Hidden
     }
 
     fn is_activatable_name(&self, name: &str) -> bool {
@@ -1036,25 +1041,17 @@ impl ToolState {
         out
     }
 
-    fn callable_ids(&self, active_defs: &[&ToolDefinition]) -> Vec<usize> {
-        let names: HashSet<_> = active_defs.iter().map(|t| t.name.as_str()).collect();
+    fn callable_ids(&self, session_id: Option<&str>) -> Vec<usize> {
         self.tools
             .iter()
             .enumerate()
-            .filter(|(_, t)| {
-                !self.is_excluded(&t.name)
-                    && match t.exposure {
-                        ToolExposure::Direct => names.contains(t.name.as_str()),
-                        ToolExposure::Codemode | ToolExposure::Deferred => true,
-                        _ => false,
-                    }
-            })
+            .filter(|(_, t)| self.is_callable_in_sandbox(session_id, &t.name))
             .map(|(i, _)| i)
             .collect()
     }
 
-    fn resolve_callable_infos(&self, active_defs: &[&ToolDefinition]) -> Vec<ToolRuntimeInfo> {
-        self.callable_ids(active_defs)
+    fn resolve_callable_infos(&self, session_id: Option<&str>) -> Vec<ToolRuntimeInfo> {
+        self.callable_ids(session_id)
             .into_iter()
             .map(|i| self.tools[i].info())
             .collect()
@@ -1084,7 +1081,12 @@ impl ToolState {
     }
 }
 
+/// 由发布者持有；刷新或卸载时释放旧代，等待方不会误等下一代。
+pub type NamespacePublisher = tokio::sync::watch::Sender<Option<Result<(), String>>>;
+pub type NamespaceStatus = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
+
 pub struct ToolRuntime {
+    namespaces: Mutex<HashMap<String, Weak<NamespacePublisher>>>,
     ctx: Context,
     state: Mutex<ToolState>,
 }
@@ -1203,18 +1205,41 @@ impl ToolRuntime {
             st.stable_hooks.remove(name);
             st.global_active_overrides.remove(name);
         }
-        for policy in st.session_policies.values_mut() {
-            match policy {
-                SessionToolPolicy::IncrementalAdded(list) | SessionToolPolicy::Explicit(list) => {
-                    list.retain(|n| !names.contains(n))
-                }
-                // Delta 为声明式叠加规则，热重载注销/重注册 MCP 工具时保留原策略以防策略回退。
-                SessionToolPolicy::Delta { .. } => {}
-            }
-        }
+        // 暂时卸载不等于用户取消激活；实际声明始终基于当前注册表与过滤策略。
         st.catalog_changed();
         drop(st);
         self.ctx.emit(EVENT_TOOLS_CHANGE, ());
+    }
+
+    pub fn pending_namespace(&self, name: String) -> Arc<NamespacePublisher> {
+        let publisher = Arc::new(tokio::sync::watch::channel(None).0);
+        let mut namespaces = self.namespaces.lock().unwrap();
+        namespaces.retain(|_, v| v.strong_count() > 0);
+        namespaces.insert(name, Arc::downgrade(&publisher));
+        drop(namespaces);
+        self.ctx.emit(EVENT_TOOLS_CHANGE, ());
+        publisher
+    }
+
+    pub fn unpublish_namespace(&self, name: &str, publisher: &Arc<NamespacePublisher>) {
+        let mut namespaces = self.namespaces.lock().unwrap();
+        if namespaces
+            .get(name)
+            .is_some_and(|current| current.ptr_eq(&Arc::downgrade(publisher)))
+        {
+            namespaces.remove(name);
+            drop(namespaces);
+            self.ctx.emit(EVENT_TOOLS_CHANGE, ());
+        }
+    }
+
+    pub fn namespace_statuses(&self) -> Vec<(String, NamespaceStatus)> {
+        self.namespaces
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(name, publisher)| Some((name.clone(), publisher.upgrade()?.subscribe())))
+            .collect()
     }
 
     pub fn catalog_version(&self) -> u64 {
@@ -1256,7 +1281,7 @@ impl ToolRuntime {
         session_id: Option<&str>,
     ) -> (Arc<ToolCatalog>, u64, Vec<usize>) {
         let mut st = self.state.lock().unwrap();
-        let ids = st.callable_ids(&st.resolve_active_defs(session_id));
+        let ids = st.callable_ids(session_id);
         (st.catalog(), st.policy_version, ids)
     }
 
@@ -1303,7 +1328,36 @@ impl ToolRuntime {
         });
     }
 
-    /// 获取某会话当前激活的工具名列表（含默认激活工具与动态激活工具）。
+    /// 尚未连接的 MCP 工具先保留名字；实际声明和执行始终重新检查策略。
+    pub fn restore_active_tools(&self, session_id: &str, names: Vec<String>) {
+        self.update_policy(|st| {
+            st.session_policies
+                .insert(session_id.to_owned(), SessionToolPolicy::Explicit(names));
+            true
+        });
+    }
+
+    /// 等待中的远端工具尚未注册；不能让首轮快照覆盖之前保存的激活意图。
+    pub fn active_tool_snapshot(&self, session_id: &str) -> Vec<String> {
+        let st = self.state.lock().unwrap();
+        if let Some(SessionToolPolicy::Explicit(names)) = st.session_policies.get(session_id) {
+            return names
+                .iter()
+                .filter(|name| {
+                    !st.is_excluded(name)
+                        && st
+                            .find(name)
+                            .is_none_or(|def| ToolState::is_activatable(def, false))
+                })
+                .cloned()
+                .collect();
+        }
+        st.resolve_active_defs(Some(session_id))
+            .into_iter()
+            .map(|t| t.name.clone())
+            .collect()
+    }
+
     pub fn get_active_tools(&self, session_id: &str) -> Vec<String> {
         let st = self.state.lock().unwrap();
         st.resolve_active_defs(Some(session_id))
@@ -1346,6 +1400,8 @@ impl ToolRuntime {
             }
             valid
         };
+        self.ctx
+            .emit(EVENT_SESSION_TOOLS_CHANGED, session_id.to_owned());
         self.ctx.emit(EVENT_TOOLS_CHANGE, ());
         result
     }
@@ -1394,6 +1450,8 @@ impl ToolRuntime {
                 .map(|t| t.name.clone())
                 .collect()
         };
+        self.ctx
+            .emit(EVENT_SESSION_TOOLS_CHANGED, session_id.to_owned());
         self.ctx.emit(EVENT_TOOLS_CHANGE, ());
         active
     }
@@ -1480,6 +1538,8 @@ impl ToolRuntime {
             newly_added
         };
         if !added.is_empty() {
+            self.ctx
+                .emit(EVENT_SESSION_TOOLS_CHANGED, session_id.to_owned());
             self.ctx.emit(EVENT_TOOLS_CHANGE, ());
         }
         added
@@ -1528,7 +1588,7 @@ impl ToolRuntime {
                 (vec![], vec![])
             } else {
                 (
-                    st.resolve_callable_infos(&active),
+                    st.resolve_callable_infos(session_id),
                     st.tools.iter().map(|t| t.info()).collect(),
                 )
             };
@@ -1583,8 +1643,7 @@ impl ToolRuntime {
     /// 供 `codemode` 沙箱使用的可调用工具列表（包含当前活跃 `Direct` 工具以及所有 `Codemode`/`Deferred` 工具）。
     pub fn list_callable(&self, session_id: Option<&str>) -> Vec<ToolRuntimeInfo> {
         let st = self.state.lock().unwrap();
-        let active_defs = st.resolve_active_defs(session_id);
-        st.resolve_callable_infos(&active_defs)
+        st.resolve_callable_infos(session_id)
     }
 
     /// 全局已注册且未被 `exclude` 屏蔽的全部工具元数据（供 `tool_search` 建立检索索引）。
@@ -1902,6 +1961,7 @@ impl Service for ToolRuntime {
     fn create(ctx: &Context, _config: Self::Config) -> Result<Arc<Self>, CordisError> {
         Ok(Arc::new(Self {
             ctx: ctx.clone(),
+            namespaces: Mutex::default(),
             state: Mutex::new(ToolState::default()),
         }))
     }

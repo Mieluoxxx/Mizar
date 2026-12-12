@@ -9,6 +9,7 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
+agent-client-protocol = { version = "5.9", default-features = false, features = ["stdio", "unstable_protocol_v2"] }
 clap = { version = "4", features = ["derive", "wrap_help"] }
 axum = "0.8"
 base64 = "0.23"
@@ -26,6 +27,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 rquickjs = { version = "0.15", features = ["futures", "parallel"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+sha2 = "0.10"
 similar = "3"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
@@ -63,6 +65,7 @@ mizar-trajectory-core = { path = "crates/mizar-trajectory-core" }
 mizar-trajectory = { path = "crates/mizar-trajectory" }
 mizar-client-core = { path = "crates/mizar-client-core" }
 mizar-client = { path = "crates/mizar-client" }
+mizar-acp = { path = "crates/mizar-acp", default-features = false }
 mizar-bridge = { path = "crates/mizar-bridge", default-features = false }
 mizar-tui-ui = { path = "crates/mizar-tui-ui" }
 mizar-tui = { path = "crates/mizar-tui" }

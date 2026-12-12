@@ -9,6 +9,7 @@ description = "核心编码工具集（read / write / edit / bash / grep / find�
 workspace = true
 
 [dependencies]
+base64 = { workspace = true }
 cordis = { workspace = true }
 dirs = { workspace = true }
 mizar-image = { workspace = true }

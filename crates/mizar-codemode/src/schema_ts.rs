@@ -106,13 +106,8 @@ pub fn resolve_schema_ref<'a>(ref_str: &str, root: &'a Value) -> Option<&'a Valu
     if ref_str == "#" {
         return matches!(root, Value::Bool(_) | Value::Object(_)).then_some(root);
     }
-    let tail = ref_str.strip_prefix("#/")?;
-    let mut current = root;
-    for segment in tail.split('/').filter(|s| !s.is_empty()) {
-        let decoded = percent_decode(segment)?;
-        let key = decoded.replace("~1", "/").replace("~0", "~");
-        current = current.as_object()?.get(&key)?;
-    }
+    let path = percent_decode(ref_str.strip_prefix('#')?)?;
+    let current = root.pointer(&path)?;
     matches!(current, Value::Bool(_) | Value::Object(_)).then_some(current)
 }
 
@@ -170,6 +165,11 @@ fn to_type(schema: &Value, ctx: &mut SchemaContext<'_>) -> String {
         return "unknown".to_string();
     };
 
+    if obj.get("title").and_then(Value::as_str) == Some("McpContent")
+        && !std::ptr::eq(ctx.root, schema)
+    {
+        return "McpContent".into();
+    }
     if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) {
         if ctx.resolving.contains(ref_str) || ctx.expansions >= MAX_REF_EXPANSIONS {
             return "unknown".to_string();
@@ -615,5 +615,5 @@ pub fn describe_output(name: &str, output_schema: Option<&Value>) -> String {
         return format!("`{ty}`");
     }
     let quoted = serde_json::to_string(name).unwrap_or_else(|_| format!("\"{name}\""));
-    format!("a value; `await describeTool({quoted})` shows its type")
+    format!("a value; `await api({quoted})` shows its type")
 }

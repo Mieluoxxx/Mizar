@@ -312,6 +312,14 @@ impl SessionPersistence for JsonlSessionPersistence {
         })
     }
 
+    fn delete_session(&self, session_id: &str) -> PersistenceResult<bool> {
+        validate_session_id(session_id)?;
+        self.request_sync(|reply| WriteCmd::DeleteSession {
+            session_id: session_id.to_string(),
+            reply,
+        })
+    }
+
     fn fork_session(
         &self,
         from_session_id: &str,

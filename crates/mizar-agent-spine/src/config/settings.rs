@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 pub struct CodemodeSettings {
     pub enabled: Option<bool>,
     pub only_mode: Option<bool>,
-    pub inline_budget: Option<usize>,
+    pub max_workers: Option<usize>,
     pub timeout_ms: Option<u64>,
 }
 
@@ -193,7 +193,7 @@ impl SettingsConfig {
                 overlay_opt(&mut dst.enabled, cm.enabled);
             }
             overlay_opt(&mut dst.only_mode, cm.only_mode);
-            overlay_opt(&mut dst.inline_budget, cm.inline_budget);
+            overlay_opt(&mut dst.max_workers, cm.max_workers);
             overlay_opt(&mut dst.timeout_ms, cm.timeout_ms);
         });
         overlay_nested(&mut self.tool_search, other.tool_search, |dst, ts| {

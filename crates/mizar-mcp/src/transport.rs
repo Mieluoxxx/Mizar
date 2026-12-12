@@ -23,6 +23,8 @@ use crate::config::McpServerConfig;
 pub enum McpError {
     #[error("MCP transport error: {0}")]
     Transport(String),
+    #[error("initialize rejected: {0}")]
+    InitializeRejected(String),
     #[error("MCP protocol error ({code}): {message}")]
     Rpc { code: i64, message: String },
     #[error("MCP request timed out after {0}ms")]
@@ -38,6 +40,11 @@ pub enum McpTransport {
 }
 
 impl McpTransport {
+    pub(crate) fn set_version(&self, version: &str) {
+        if let Self::Http(t) = self {
+            *t.version.lock().unwrap() = Some(version.to_string());
+        }
+    }
     pub async fn connect(
         server_name: &str,
         config: &McpServerConfig,
@@ -310,6 +317,7 @@ impl StdioTransport {
         tokio::select! {
             _ = cancel.cancelled() => {
                 drop(pending);
+                if method == "initialize" || req["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] == crate::client::STATELESS { return Err(McpError::Cancelled); }
                 let _ = tokio::time::timeout(
                     Duration::from_millis(200),
                     self.notify("notifications/cancelled", Some(json!({ "requestId": id }))),
@@ -382,6 +390,7 @@ pub struct HttpTransport {
     client: reqwest::Client,
     url: String,
     headers: HashMap<String, String>,
+    version: Mutex<Option<String>>,
     session: Mutex<HttpSessionState>,
     next_id: AtomicI64,
 }
@@ -397,6 +406,7 @@ impl HttpTransport {
             client,
             url: expand_env_vars(url),
             headers,
+            version: Mutex::default(),
             session: Mutex::new(HttpSessionState::Handshake),
             next_id: AtomicI64::new(1),
         })
@@ -444,11 +454,28 @@ impl HttpTransport {
             .header("Accept", "application/json, text/event-stream")
             .header("Content-Type", "application/json")
             .timeout(timeout);
-        if let HttpSessionState::Established(ref sid) = *self.session.lock().unwrap() {
+        let version = self.version.lock().unwrap().clone();
+        let stateless = version.as_deref() == Some(crate::client::STATELESS);
+        if let Some(version) = &version {
+            req = req.header("Mcp-Protocol-Version", version);
+        }
+        if stateless {
+            req = req.header("Mcp-Method", body["method"].as_str().unwrap_or_default());
+            if let Some(name) = body["params"]["name"].as_str() {
+                req = req.header("Mcp-Name", name);
+            }
+        } else if let HttpSessionState::Established(ref sid) = *self.session.lock().unwrap() {
             req = req.header("Mcp-Session-Id", sid);
         }
         for (k, v) in &self.headers {
-            req = req.header(k, v);
+            if !(version.is_some() && k.eq_ignore_ascii_case("mcp-protocol-version")
+                || stateless
+                    && ["mcp-method", "mcp-name", "mcp-session-id"]
+                        .iter()
+                        .any(|v| k.eq_ignore_ascii_case(v)))
+            {
+                req = req.header(k, v);
+            }
         }
 
         let fut = async {
@@ -458,12 +485,13 @@ impl HttpTransport {
                 .await
                 .map_err(|e| McpError::Transport(format!("HTTP error: {e}")))?;
 
-            if let Some(sid) = resp
-                .headers()
-                .get("mcp-session-id")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            if !stateless
+                && let Some(sid) = resp
+                    .headers()
+                    .get("mcp-session-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
             {
                 *self.session.lock().unwrap() = HttpSessionState::Established(sid.to_string());
             }
@@ -481,6 +509,9 @@ impl HttpTransport {
                     .text()
                     .await
                     .map_err(|e| McpError::Transport(format!("failed reading HTTP body: {e}")))?;
+                if status.as_u16() == 400 && body["method"] == "initialize" {
+                    return Err(McpError::InitializeRejected(text));
+                }
                 return Err(McpError::Transport(format!(
                     "HTTP {}: {}",
                     status.as_u16(),

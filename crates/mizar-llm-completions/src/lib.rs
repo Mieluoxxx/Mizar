@@ -258,7 +258,15 @@ fn request_parts(
     }) {
         let mut attachments = Vec::new();
         for msg in batch {
-            if matches!(msg.as_ref(), Message::Assistant { blocks, .. } if blocks.is_empty()) {
+            if let Message::Assistant { blocks, replay } = msg.as_ref()
+                && (blocks.is_empty()
+                    || (blocks
+                        .iter()
+                        .all(|b| matches!(b, ContentBlock::Reasoning { .. }))
+                        && !replay.as_ref().is_some_and(|r| {
+                            r.matches(PROTOCOL_COMPLETIONS, &config.provider, model)
+                        })))
+            {
                 continue;
             }
             messages.append(
@@ -356,7 +364,9 @@ fn request_parts(
             }
         }
     }
-    if let Some(choice) = options.tool_choice {
+    if !options.tools.is_empty()
+        && let Some(choice) = options.tool_choice
+    {
         body["tool_choice"] = json!(choice);
     }
     if !options.tools.is_empty() {
@@ -423,6 +433,7 @@ impl WireUsage {
             cache_read_tokens: cached.filter(|&n| n > 0),
             cache_write_tokens: None,
             reasoning_tokens: reasoning,
+            ..Default::default()
         })
     }
 }
@@ -598,7 +609,7 @@ impl SseStreamDecoder for CompletionsSseDecoder {
             return Ok(true);
         }
 
-        let payload: Value = serde_json::from_str(data).map_err(|e| {
+        let payload: Value = mizar_llm_http::parse_stream_frame(data).map_err(|e| {
             classify_non_json_sse_frame(data).unwrap_or_else(|| {
                 LlmError::malformed(format!("invalid completions SSE json: {e}"))
             })
@@ -722,30 +733,12 @@ impl SseStreamDecoder for CompletionsSseDecoder {
         let drop_tools = matches!(reason, FinishReason::MaxTokens | FinishReason::Error { .. });
         if !drop_tools {
             for block in &self.blocks {
-                if let ContentBlock::ToolCall {
-                    name,
-                    id,
-                    arguments,
-                } = block
+                if let ContentBlock::ToolCall { name, id, .. } = block
+                    && (id.is_empty() || name.is_empty())
                 {
-                    if id.is_empty() || name.is_empty() {
-                        return Err(LlmError::transport(
-                            "completions stream ended before tool id or name",
-                        ));
-                    }
-                    match serde_json::from_str(arguments) {
-                        Ok(Value::Object(_)) => {}
-                        Err(e) if e.is_eof() => {
-                            return Err(LlmError::transport(format!(
-                                "completions tool arguments truncated: {e}"
-                            )));
-                        }
-                        _ => {
-                            return Err(LlmError::malformed(
-                                "completions tool arguments must be a JSON object",
-                            ));
-                        }
-                    }
+                    return Err(LlmError::transport(
+                        "completions stream ended before tool id or name",
+                    ));
                 }
             }
         }

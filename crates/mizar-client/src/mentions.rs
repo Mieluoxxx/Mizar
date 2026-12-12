@@ -595,7 +595,7 @@ where
                                 | SessionEvent::Compaction { .. }
                                 | SessionEvent::ToolResultPrune { .. }
                                 | SessionEvent::BashExecution { .. }
-                                | SessionEvent::Selection { .. }
+                                | SessionEvent::ActiveTools { .. } | SessionEvent::Selection { .. }
                                 | SessionEvent::Trace { .. } => break,
                             }
                         }

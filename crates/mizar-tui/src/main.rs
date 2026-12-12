@@ -81,6 +81,24 @@ async fn dispatch(cli: Cli) -> i32 {
                 Err(e) => return usage(e),
             }
         }
+        Some(Command::Acp(args)) => {
+            if args.protocol_version || args.version {
+                let value = if args.protocol_version {
+                    mizar_acp::ACP_PROTOCOL_VERSION.to_string()
+                } else {
+                    format!("mizar {}", mizar_acp::acp_version())
+                };
+                return if writeln!(io::stdout(), "{value}").is_err() {
+                    141
+                } else {
+                    0
+                };
+            }
+            match args.config() {
+                Ok(cfg) => mizar_acp::run_acp(cfg).await,
+                Err(e) => return usage(e),
+            }
+        }
         Some(Command::Update {
             version,
             force,

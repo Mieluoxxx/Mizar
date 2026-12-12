@@ -94,6 +94,7 @@ pub struct AgentSpineConfig {
     pub tools_mode: AgentToolsMode,
     /// 可选：全局工具白名单（支持 `*` 通配）。
     pub include_tools: Option<Vec<String>>,
+    pub enable_tools: Vec<String>,
     /// 可选：全局工具黑名单（支持 `*` 通配，例如 `mcp__fff__multi_grep`）。
     pub exclude_tools: Vec<String>,
     /// 是否启用轨迹采集与异常检测服务（默认开启）。
@@ -125,6 +126,7 @@ impl AgentSpineConfig {
             agent: AgentLoopConfig::default(),
             tools_mode: AgentToolsMode::None,
             include_tools: None,
+            enable_tools: Vec::new(),
             exclude_tools: Vec::new(),
             #[cfg(feature = "trajectory")]
             trajectory: Some(TrajectoryConfig::default()),
@@ -226,20 +228,48 @@ impl Plugin for AgentSpinePlugin {
                 }
             })?;
             ctx.try_plugin(ToolRuntime::plugin(), ())?;
-            if config.include_tools.is_some() || !config.exclude_tools.is_empty() {
-                let inc = config.include_tools;
-                let exc = config.exclude_tools;
-                ctx.try_inject(["tools"], move |c| {
-                    let inc = inc.clone();
-                    let exc = exc.clone();
-                    async move {
-                        if let Ok(rt) = c.tools() {
-                            rt.set_tool_selection(inc, exc);
-                        }
-                        Ok::<_, cordis::CordisError>(())
+            let inc = config.include_tools;
+            let exc = config.exclude_tools;
+            let enable = config.enable_tools;
+            ctx.try_inject(["tools", "sessions"], move |c| {
+                let inc = inc.clone();
+                let exc = exc.clone();
+                let enable = enable.clone();
+                async move {
+                    let rt = c.tools()?;
+                    let sessions = c.sessions()?;
+                    if inc.is_none() {
+                        let restore = rt.clone();
+                        let additions = enable.clone();
+                        c.on(
+                            mizar_session::EVENT_SESSION_LOADED,
+                            move |ev: &mizar_session::SessionLoadedPayload| {
+                                if let Some(mut names) = ev.session.active_tools() {
+                                    for name in &additions {
+                                        if !names.contains(name) {
+                                            names.push(name.clone());
+                                        }
+                                    }
+                                    restore.restore_active_tools(&ev.session.id, names);
+                                }
+                            },
+                        )?;
                     }
-                })?;
-            }
+                    rt.set_tool_selection(inc, exc);
+                    for name in enable {
+                        rt.set_global_active_override(&name, true);
+                    }
+                    c.on(
+                        mizar_tools::EVENT_SESSION_TOOLS_CHANGED,
+                        move |id: &String| {
+                            if let Some(session) = sessions.get_loaded(id) {
+                                session.record_active_tools(rt.active_tool_snapshot(id));
+                            }
+                        },
+                    )?;
+                    Ok::<_, cordis::CordisError>(())
+                }
+            })?;
             ctx.try_plugin(
                 SystemPrompt::plugin(),
                 SystemPromptConfig {

@@ -76,6 +76,7 @@ struct SessionInner {
     window_start: usize,
     pruned_map: HashMap<u64, String>,
     latest_selection: Option<SessionSelection>,
+    active_tools: Option<Vec<String>>,
     latest_env_seq: Option<u64>,
     other_notice_seqs: HashMap<String, u64>,
     visible_version: u64,
@@ -125,6 +126,7 @@ impl SessionInner {
                         .insert(item.target_seq, item.replacement.clone());
                 }
             }
+            SessionEvent::ActiveTools { names } => self.active_tools = Some(names.clone()),
             SessionEvent::Selection { .. } => self.latest_selection = entry.event.as_selection(),
             SessionEvent::ContextNotice { source, .. } if source == ENVIRONMENT_CONTEXT_SOURCE => {
                 self.latest_env_seq = Some(entry.seq)
@@ -349,6 +351,71 @@ pub fn repair_dangling_tool_calls(loaded: &mut LoadedSession) -> Vec<SessionEntr
 }
 
 impl Session {
+    /// 仅比较同一段未压缩历史的相邻请求。没有缓存活动证据时不推断浪费。
+    pub fn measure_cache(
+        &self,
+        usage: &mut mizar_llm::TokenUsage,
+        replay: Option<&mizar_llm::ReplayEnvelope>,
+    ) {
+        let prompt = usage.prompt_tokens();
+        if prompt == 0 {
+            return;
+        }
+        let read = usage.cache_read_tokens.unwrap_or_default();
+        self.with_all_entries(|entries| {
+            let mut previous = None;
+            let mut observed = read > 0 || usage.cache_write_tokens.unwrap_or_default() > 0;
+            for entry in entries.iter().rev() {
+                match &entry.event {
+                    SessionEvent::Compaction { .. } | SessionEvent::ToolResultPrune { .. } => break,
+                    SessionEvent::Assistant {
+                        usage: Some(u),
+                        replay,
+                        ..
+                    } if u.prompt_tokens() > 0 => {
+                        previous = Some((u, replay.as_ref()));
+                        observed |= u.cache_read_tokens.unwrap_or_default() > 0
+                            || u.cache_write_tokens.unwrap_or_default() > 0
+                            || u.history_tokens > 0;
+                        break;
+                    }
+                    SessionEvent::Assistant { .. } => break,
+                    _ => (),
+                }
+            }
+            let Some((prev, prior)) = previous else {
+                usage.cache_cold_starts = u64::from(read == 0);
+                return;
+            };
+            if !observed {
+                return;
+            }
+            usage.history_tokens = prev.prompt_tokens().min(prompt);
+            usage.history_reused_tokens = read.min(usage.history_tokens);
+            let missed = usage.history_tokens - usage.history_reused_tokens;
+            if missed > 1024 {
+                usage.cache_missed_tokens = missed;
+                usage.cache_miss_count = 1;
+                if let Some((a, b)) = prior.zip(replay) {
+                    let changed = a.response["responseModel"].as_str().unwrap_or(&a.model)
+                        != b.response["responseModel"].as_str().unwrap_or(&b.model);
+                    usage.cache_model_switch_misses =
+                        u64::from(a.provider != b.provider || changed);
+                }
+            }
+        });
+        usage.update_rates();
+    }
+
+    pub fn active_tools(&self) -> Option<Vec<String>> {
+        self.inner.lock().unwrap().active_tools.clone()
+    }
+
+    pub fn record_active_tools(self: &Arc<Self>, names: Vec<String>) {
+        if self.inner.lock().unwrap().active_tools.as_ref() != Some(&names) {
+            self.append(SessionEvent::ActiveTools { names });
+        }
+    }
     pub fn new(ctx: Context, id: impl Into<String>) -> Self {
         let id = id.into();
         let header = SessionHeader::new(id, now_millis());
@@ -395,6 +462,7 @@ impl Session {
             window_start: 0,
             pruned_map: HashMap::new(),
             latest_selection: None,
+            active_tools: None,
             latest_env_seq: None,
             other_notice_seqs: HashMap::new(),
             visible_version: 0,
@@ -1099,6 +1167,7 @@ fn project_entry_message(
             Some(Message::user(content))
         }
         SessionEvent::ToolResultPrune { .. }
+        | SessionEvent::ActiveTools { .. }
         | SessionEvent::Selection { .. }
         | SessionEvent::Trace { .. } => None,
     }
@@ -1239,6 +1308,18 @@ impl SessionStore {
             },
         );
         Ok(true)
+    }
+
+    /// 卸载并永久删除指定会话（先停用内存实例与写租约，再由持久化后端移除磁盘记录）。
+    /// 调用方须先确认该会话无活跃回合。
+    pub fn delete(&self, id: &str) -> PersistenceResult<bool> {
+        let was_loaded = self.unload(id)?;
+        let deleted_persisted = if let Some(backend) = self.ctx.session_persistence() {
+            backend.delete_session(id)?
+        } else {
+            false
+        };
+        Ok(was_loaded || deleted_persisted)
     }
 
     /// 仅用于未加载的归档；调用方应优先使用已驻留会话的实时版本。

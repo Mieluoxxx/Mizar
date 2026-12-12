@@ -40,6 +40,8 @@ pub struct ResponsesConfig {
     pub supports_store: bool,
     pub supports_temperature: bool,
     pub supports_reasoning_effort: bool,
+    pub supports_configuration_update: bool,
+    pub supports_additional_tools: bool,
     pub supports_prompt_cache_key: bool,
     pub send_session_affinity_headers: Option<bool>,
     pub session_affinity_mode: Option<SessionAffinityMode>,
@@ -66,6 +68,8 @@ impl Default for ResponsesConfig {
             supports_store: true,
             supports_temperature: true,
             supports_reasoning_effort: true,
+            supports_configuration_update: false,
+            supports_additional_tools: false,
             supports_prompt_cache_key: true,
             send_session_affinity_headers: None,
             session_affinity_mode: None,
@@ -137,7 +141,9 @@ fn to_wire_inner(message: &Message, replay_target: Option<(&str, &str)>) -> Vec<
                                 .and_then(Value::as_str)
                                 .is_some_and(|cid| block_call_ids.contains(cid)) =>
                         {
-                            items.push(item.clone());
+                            let mut call = item.clone();
+                            call["status"] = json!("completed");
+                            items.push(call);
                         }
                         _ => {}
                     }
@@ -164,6 +170,7 @@ fn to_wire_inner(message: &Message, replay_target: Option<(&str, &str)>) -> Vec<
                     } => {
                         items.push(json!({
                             "type": "function_call",
+                            "status": "completed",
                             "call_id": id,
                             "name": name,
                             "arguments": arguments,
@@ -172,9 +179,6 @@ fn to_wire_inner(message: &Message, replay_target: Option<(&str, &str)>) -> Vec<
                 }
             }
 
-            if items.is_empty() && !blocks.is_empty() {
-                items.push(assistant_text_item(""));
-            }
             items
         }
         Message::User { content, images } => {
@@ -345,6 +349,7 @@ fn normalize_function_call_item(
 ) -> Value {
     let mut obj = serde_json::Map::new();
     obj.insert("type".to_string(), json!("function_call"));
+    obj.insert("status".to_string(), json!("completed"));
     if item_id.starts_with("fc_") {
         obj.insert("id".to_string(), json!(item_id));
     }
@@ -594,7 +599,93 @@ fn build_request_body_with(
             input.push(item);
         }
     }
-    for msg in &options.messages {
+    let history = options
+        .messages
+        .iter()
+        .enumerate()
+        .filter_map(|(index, msg)| {
+            let Message::Assistant {
+                replay: Some(r), ..
+            } = msg.as_ref()
+            else {
+                return None;
+            };
+            r.matches(PROTOCOL_RESPONSES, &config.provider, model)
+                .then_some((index, &r.response))
+        })
+        .collect::<Vec<_>>();
+    // 历史只记录生效时的名称，不从旧会话复活已撤销的工具。
+    let mut additions = HashMap::<usize, Vec<Value>>::new();
+    let mut declared = HashSet::new();
+    let mut baseline = None;
+    let mut previous = None;
+    let end = options.messages.len();
+    let mut changes = HashMap::new();
+    if config.supports_configuration_update
+        && config.supports_reasoning_effort
+        && let Some(current) = options.reasoning_effort
+    {
+        for (pos, effort) in history
+            .iter()
+            .filter_map(|(i, r)| Some((*i, r["requestEffort"].as_str()?)))
+            .chain(std::iter::once((end, effort_str(current))))
+        {
+            if previous.is_some_and(|prev| prev != effort) {
+                changes.insert(
+                    pos,
+                    json!({"type":"configuration_update","reasoning":{"effort":effort}}),
+                );
+            }
+            baseline.get_or_insert(effort);
+            previous = Some(effort);
+        }
+    }
+    let tools: Vec<Value> = options
+        .tools
+        .iter()
+        .map(|tool| {
+            let strict = if config.supports_strict_mode {
+                strict_schema(&tool.parameters)
+            } else {
+                None
+            };
+            convert_responses_tool(tool, strict)
+        })
+        .collect();
+    if !tools.is_empty() && config.supports_additional_tools {
+        for (pos, names) in history
+            .iter()
+            .filter_map(|(i, r)| Some((*i, r["requestTools"].as_array()?)))
+        {
+            let at = if declared.is_empty() { 0 } else { pos };
+            for name in names.iter().filter_map(Value::as_str) {
+                if !declared.contains(name)
+                    && let Some(tool) = tools.iter().find(|tool| tool["name"] == name)
+                {
+                    declared.insert(name.to_owned());
+                    additions.entry(at).or_default().push(tool.clone());
+                }
+            }
+        }
+        let at = if declared.is_empty() { 0 } else { end };
+        for tool in tools {
+            if !declared.contains(tool["name"].as_str().unwrap_or_default()) {
+                additions.entry(at).or_default().push(tool);
+            }
+        }
+    } else if !tools.is_empty() {
+        body["tools"] = Value::Array(tools);
+    }
+    for index in 0..=end {
+        if let Some(tools) = additions.remove(&index) {
+            input.push(json!({"type":"additional_tools", "role":"developer", "tools":tools}));
+        }
+        if let Some(update) = changes.remove(&index) {
+            input.push(update);
+        }
+        let Some(msg) = options.messages.get(index) else {
+            break;
+        };
         if !matches!(msg.as_ref(), Message::System { .. }) {
             input.append(
                 msg,
@@ -636,31 +727,18 @@ fn build_request_body_with(
     if config.supports_reasoning_effort
         && let Some(requested_effort) = options.reasoning_effort
     {
-        let effort = effort_str(requested_effort);
-        if requested_effort == ReasoningEffort::Off {
+        let effort = baseline.unwrap_or_else(|| effort_str(requested_effort));
+        if effort == "none" {
             body["reasoning"] = json!({ "effort": effort });
         } else {
             body["reasoning"] = json!({ "effort": effort, "summary": "auto" });
             body["include"] = json!(["reasoning.encrypted_content"]);
         }
     }
-    if let Some(choice) = options.tool_choice {
+    if !options.tools.is_empty()
+        && let Some(choice) = options.tool_choice
+    {
         body["tool_choice"] = json!(choice);
-    }
-    if !options.tools.is_empty() {
-        let tools: Vec<Value> = options
-            .tools
-            .iter()
-            .map(|tool| {
-                let strict = if config.supports_strict_mode {
-                    strict_schema(&tool.parameters)
-                } else {
-                    None
-                };
-                convert_responses_tool(tool, strict)
-            })
-            .collect();
-        body["tools"] = Value::Array(tools);
     }
     (body, input)
 }
@@ -768,12 +846,19 @@ fn classify_incomplete_finish(reason: Option<&str>) -> FinishReason {
     }
 }
 
-fn validate_function_call(
-    item: &Value,
-    call_id: &str,
-    name: &str,
-    args: &str,
-) -> Result<(), LlmError> {
+/// done 快照可补齐增量，但不能把已收到的坏尾部截成可执行对象。
+fn reconcile_arguments(acc: &mut String, final_args: &str) {
+    if acc.is_empty() || final_args.starts_with(acc.as_str()) {
+        final_args.clone_into(acc);
+    } else if serde_json::from_str::<Value>(acc)
+        .ok()
+        .is_none_or(|v| serde_json::from_str::<Value>(final_args).ok() != Some(v))
+    {
+        acc.push_str(" [conflicting argument snapshots]");
+    }
+}
+
+fn validate_function_call(item: &Value, call_id: &str, name: &str) -> Result<(), LlmError> {
     if item
         .get("status")
         .and_then(Value::as_str)
@@ -785,15 +870,7 @@ fn validate_function_call(
             "responses stream ended with unfinished function_call",
         ));
     }
-    match serde_json::from_str(args) {
-        Ok(Value::Object(_)) => Ok(()),
-        Err(e) if e.is_eof() => Err(LlmError::transport(format!(
-            "responses tool arguments truncated: {e}"
-        ))),
-        _ => Err(LlmError::malformed(
-            "responses tool arguments must be a JSON object",
-        )),
-    }
+    Ok(())
 }
 
 fn join_item_texts(item: &Value, key: &str) -> String {
@@ -830,6 +907,7 @@ pub struct ResponsesSseDecoder {
     provider: String,
     model: String,
     response_id: Option<String>,
+    replay_metadata: Value,
     next_index: usize,
     active_slots: HashMap<SlotKey, ActiveSlot>,
     item_id_to_slot: HashMap<String, SlotKey>,
@@ -848,6 +926,7 @@ impl ResponsesSseDecoder {
             provider: provider.into(),
             model: model.into(),
             response_id: None,
+            replay_metadata: json!({}),
             next_index: 0,
             active_slots: HashMap::new(),
             item_id_to_slot: HashMap::new(),
@@ -1061,6 +1140,7 @@ impl ResponsesSseDecoder {
             cache_read_tokens: cached.filter(|&n| n > 0),
             cache_write_tokens: cache_write.filter(|&n| n > 0),
             reasoning_tokens: reasoning,
+            ..Default::default()
         })
     }
 }
@@ -1083,12 +1163,15 @@ impl SseStreamDecoder for ResponsesSseDecoder {
             return Ok(true);
         }
 
-        let payload: Value = serde_json::from_str(data).map_err(|e| {
+        let payload: Value = mizar_llm_http::parse_stream_frame(data).map_err(|e| {
             classify_non_json_sse_frame(data)
                 .unwrap_or_else(|| LlmError::malformed(format!("invalid responses SSE json: {e}")))
         })?;
         if payload.get("error").is_some_and(|err| !err.is_null()) {
             return Err(classify_inband_error_value(&payload));
+        }
+        if let Some(model) = payload.pointer("/response/model").and_then(Value::as_str) {
+            self.replay_metadata["responseModel"] = json!(model);
         }
         let event_type = payload
             .get("type")
@@ -1322,7 +1405,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                     && let Some(ActiveSlot::FunctionCall { arguments, .. }) =
                         self.active_slots.get_mut(&key)
                 {
-                    *arguments = final_args.to_string();
+                    reconcile_arguments(arguments, final_args);
                 }
             }
             "response.output_item.done" => {
@@ -1486,7 +1569,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                                 name = n.to_string();
                             }
                             if let Some(args) = non_empty_str(item, "arguments") {
-                                arguments = args.to_string();
+                                reconcile_arguments(&mut arguments, args);
                             }
                             if !had_slot
                                 && !emit(StreamChunk::BlockStart {
@@ -1496,9 +1579,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                             {
                                 return Ok(true);
                             }
-                            if let Err(err) =
-                                validate_function_call(item, &call_id, &name, &arguments)
-                            {
+                            if let Err(err) = validate_function_call(item, &call_id, &name) {
                                 // 只有响应终态才能区分正常的长度截断与上游损坏。
                                 self.tool_error.get_or_insert(err);
                                 return Ok(false);
@@ -1677,7 +1758,8 @@ impl SseStreamDecoder for ResponsesSseDecoder {
             .map(|entry| entry.item)
             .collect();
 
-        let mut replay_response = json!({ "id": self.response_id });
+        let mut replay_response = self.replay_metadata.take();
+        replay_response["id"] = json!(self.response_id);
         if let Some(obj) = replay_response.as_object_mut()
             && !output_items.is_empty()
         {
@@ -1842,7 +1924,15 @@ impl LlmAdapter for ResponsesAdapter {
             &options.headers,
             options.session_id.as_deref(),
         );
-        let decoder = ResponsesSseDecoder::new(self.config.provider.clone(), model);
+        let mut decoder = ResponsesSseDecoder::new(self.config.provider.clone(), model);
+        if self.config.supports_configuration_update && self.config.supports_reasoning_effort {
+            decoder.replay_metadata["requestEffort"] =
+                json!(options.reasoning_effort.map(effort_str));
+        }
+        if self.config.supports_additional_tools {
+            decoder.replay_metadata["requestTools"] =
+                json!(options.tools.iter().map(|t| &t.name).collect::<Vec<_>>());
+        }
 
         spawn_encoded_sse_stream(
             SseRequest {

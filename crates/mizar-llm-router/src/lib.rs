@@ -318,6 +318,12 @@ fn build_protocol_adapter(spec: AdapterBuildSpec<'_>) -> Arc<dyn LlmAdapter> {
                         .unwrap_or(false),
                     supports_strict_mode: compat_cfg.supports_strict_mode.unwrap_or(false),
                     supports_store: compat_cfg.supports_store.unwrap_or(true),
+                    supports_configuration_update: compat_cfg
+                        .supports_configuration_update
+                        .unwrap_or(false),
+                    supports_additional_tools: compat_cfg
+                        .supports_additional_tools
+                        .unwrap_or(false),
                     supports_temperature: compat_cfg.supports_temperature.unwrap_or(true),
                     supports_reasoning_effort: compat_cfg.supports_reasoning_effort.unwrap_or(true),
                     supports_prompt_cache_key: compat_cfg.supports_prompt_cache_key.unwrap_or(true),

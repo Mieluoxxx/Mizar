@@ -11,6 +11,7 @@ pub enum HostProfile {
     InteractiveTui,
     HeadlessExec,
     Bridge,
+    Acp,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -86,7 +87,7 @@ pub fn assemble_host(
         spine
     };
     #[cfg(feature = "session-title")]
-    if profile != HostProfile::InteractiveTui {
+    if !matches!(profile, HostProfile::InteractiveTui | HostProfile::Acp) {
         spine.session_title = None;
     }
     let ask = profile != HostProfile::Bridge
@@ -149,7 +150,20 @@ fn apply_resources(spine: &mut AgentSpineConfig, opts: &HostOptions) {
     if !opts.only_mcp.is_empty() {
         mcp.only_servers = Some(opts.only_mcp.clone());
     }
-    if !opts.tools.is_empty() {
+    if opts
+        .tools
+        .first()
+        .is_some_and(|name| name.starts_with(['+', '-']))
+    {
+        for modifier in &opts.tools {
+            let name = &modifier[1..];
+            if modifier.starts_with('+') {
+                spine.enable_tools.push(name.to_owned());
+            } else {
+                spine.exclude_tools.push(name.to_owned());
+            }
+        }
+    } else if !opts.tools.is_empty() {
         spine.include_tools = Some(opts.tools.clone());
     }
     if read_only {

@@ -273,14 +273,15 @@ fn parse_timeout_override(code: &str, default_ms: u64) -> u64 {
 
 const PRELUDE_JS: &str = r#"
 Object.defineProperty(globalThis, "ALL_TOOLS", {
-    get: (() => { let value; return () => value ??= JSON.parse(__host_all_tools()); })(),
+    get: () => JSON.parse(__host_all_tools()),
     set() { throw new TypeError("ALL_TOOLS is read-only"); }
 });
 
+function __number(_key, v) { return typeof v === "number" && !Number.isFinite(v) ? String(v) : v; }
 function __formatArg(v) {
     if (typeof v === "string") return v;
     if (v === undefined) return "undefined";
-    try { return JSON.stringify(v, null, 2); } catch { return String(v); }
+    try { return JSON.stringify(v, __number, 2); } catch { return String(v); }
 }
 
 const console = {
@@ -338,12 +339,20 @@ async function __callTool(prop, args) {
     return resp.value;
 }
 
-const tools = new Proxy({}, {
-    get(_target, prop) {
-        if (typeof prop !== "string") return undefined;
-        return (args) => __callTool(prop, args);
-    }
-});
+async function api(name = "", options = {}) {
+    if (typeof name === "object" && name) { options = name; name = options.namespace || ""; }
+    return await __host_api(String(name), Math.max(1, Math.floor(options.page || 1)));
+}
+function __members(path) {
+    return new Proxy((args) => __callTool(path, args), {
+        get(_target, prop) {
+            if (prop === Symbol.toPrimitive) return () => path;
+            if (typeof prop !== "string" || prop === "then") return undefined;
+            return __members(path ? path + "." + prop : prop);
+        }
+    });
+}
+const tools = __members("");
 "#;
 
 async fn resolve_job_error(
@@ -399,7 +408,6 @@ pub(crate) async fn run_script(
 
     let session_key = call_ctx.session_id().unwrap_or("__default__").to_string();
 
-    let (catalog, callable) = callable_catalog(&tools_rt, call_ctx.session_id());
     let store_state = Arc::new(Mutex::new(session_store.begin(&session_key)));
     let logs = Arc::new(Mutex::new(ScriptLogs::default()));
     let nested_calls = Arc::new(Mutex::new(Vec::<CodemodeNestedCall>::new()));
@@ -439,13 +447,29 @@ pub(crate) async fn run_script(
     let nested_cancel = script_cancel.clone();
     let exit_host = Arc::clone(&exit_signal);
 
+    let waiting = Arc::new(crate::discovery::Waiting::default());
     let deadline = tokio::time::Instant::from_std(started) + timeout;
     let eval_outcome: Result<Result<Option<String>, String>, JobError> = {
         let mut eval_fut = Box::pin(qctx.async_with(async |ctx| {
             let globals = ctx.globals();
-            let all = callable.clone();
-            let cat = catalog.clone();
+            let api_wait = waiting.clone();
+            let call_wait = waiting.clone();
+            let api_rt = tools_host.clone();
+            let api_session = parent_session.clone();
+            let discover = Function::new(ctx.clone(), Async(move |name: String, page: usize| {
+                let wait = api_wait.clone();
+                let rt = api_rt.clone();
+                let session = api_session.clone();
+                async move {
+                    if let Err(error) = wait.wait(&rt, &name).await { return error; }
+                    crate::discovery::api(&rt, session.as_deref(), &name, page)
+                }
+            })).map_err(|e| e.to_string())?;
+            globals.set("__host_api", discover).map_err(|e| e.to_string())?;
+            let all_rt = tools_host.clone();
+            let all_session = parent_session.clone();
             globals.set("__host_all_tools", Func::from(move || {
+                let (cat, all) = callable_catalog(&all_rt, all_session.as_deref());
                 let all: Vec<_> = all.ids.iter().map(|&id| {
                     let t = &cat.tools()[id];
                     let mut value = metadata(t);
@@ -509,26 +533,29 @@ pub(crate) async fn run_script(
                 )
                 .map_err(|e| e.to_string())?;
 
-            let cat = catalog.clone();
-            let view = callable.clone();
+            let rt = tools_host.clone();
+            let session = parent_session.clone();
             globals.set("__host_search_tools", Func::from(move |query: String, limit: usize, ns: Option<String>| {
+                let (cat, view) = callable_catalog(&rt, session.as_deref());
                 let ids = match ns { None => &view.ids[..], Some(ns) => view.namespaces.get(&ns).map_or(&[][..], Vec::as_slice) };
                 let hits = search_index(&cat).rank(&Bm25Ranker::default(), &query, ids.iter().copied(), limit.clamp(1,32));
                 let out: Vec<_> = hits.into_iter().map(|(id, _)| metadata(&cat.tools()[id])).collect();
                 serde_json::to_string(&out).unwrap()
             })).map_err(|e| e.to_string())?;
 
-            let cat = catalog.clone();
-            let view = callable.clone();
+            let rt = tools_host.clone();
+            let session = parent_session.clone();
             globals.set("__host_describe_tool", Func::from(move |name: String| -> Option<String> {
-                let t = &cat.tools()[*view.describe.get(&name)?];
+                let (cat, view) = callable_catalog(&rt, session.as_deref());
+                let t = &cat.tools()[view.resolve(&name)?];
                 let mut desc = metadata(t); desc["guidelines"] = json!(t.prompt_guidelines);
                 serde_json::to_string(&desc).ok()
             })).map_err(|e| e.to_string())?;
 
-            let cat = catalog.clone();
-            let view = callable.clone();
+            let rt = tools_host.clone();
+            let session = parent_session.clone();
             globals.set("__host_describe_namespace", Func::from(move |name: String| -> Option<String> {
+                let (cat, view) = callable_catalog(&rt, session.as_deref());
                 let ids = view.namespaces.get(&name)?;
                 let ns = cat.tools()[ids[0]].namespace.as_ref()?;
                 Some(json!({"name": ns.name, "description": ns.description, "instructions": ns.instructions,
@@ -538,19 +565,29 @@ pub(crate) async fn run_script(
             let call_fn = Function::new(
                 ctx.clone(),
                 Async(move |raw_name: String, args_json: String| {
+                    let wait = call_wait.clone();
                     let tools = Arc::clone(&tools_host);
                     let session = parent_session.clone();
                     let updates = updates.clone();
-                    let raw_name = callable.dispatch.get(&raw_name).map(|&i| catalog.tools()[i].name.clone()).unwrap_or(raw_name);
+
                     let child_cancel = nested_cancel.clone();
                     let nested = Arc::clone(&nested_host);
                     let attachments = Arc::clone(&attachments_host);
                     let seq = Arc::clone(&seq_host);
                     async move {
+                        if !callable_catalog(&tools, session.as_deref()).1.describe.contains_key(&raw_name) && let Err(error) = wait.wait(&tools, &raw_name).await {
+                            return Ok(json!({"ok":false,"error":error}).to_string());
+                        }
+                        let (catalog, view) = callable_catalog(&tools, session.as_deref());
+                        let Some(id) = view.resolve(&raw_name) else {
+                            return Ok(json!({"ok":false,"error":format!("Unknown or ambiguous tool {raw_name}; check await api({raw_name:?})")}).to_string());
+                        };
+                        let raw_name = catalog.tools()[id].name.clone();
                         let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
                         let call_id = format!("cm/{n}");
-                        let parsed_args: Value =
-                            serde_json::from_str(&args_json).unwrap_or_else(|_| json!({}));
+                        let Ok(parsed_args) = serde_json::from_str::<Value>(&args_json) else {
+                            return Ok(json!({"ok":false,"error":"Invalid JSON tool arguments"}).to_string());
+                        };
                         let args_preview = preview_json(&parsed_args, ARGS_PREVIEW_CHARS);
 
                         let (slot, preview) = {
@@ -623,7 +660,7 @@ pub(crate) async fn run_script(
                 .map_err(|e| format!("Prelude error: {e}"))?;
 
             let wrapped = format!(
-                "(async () => {{\n  try {{\n    const __v = await (async () => {{\n{code}\n    }})();\n    __host_clear_exit();\n    return __v === undefined ? null : JSON.stringify(__v);\n  }} catch (__e) {{\n    if (!(__e && __e.__codemodeExit === true)) {{\n      __host_clear_exit();\n    }}\n    throw __e;\n  }}\n}})()"
+                "(async () => {{\n  try {{\n    const __v = await (async (api, tools, text, store, load, exit, console) => {{\n{code}\n    }})(api, tools, text, store, load, exit, console);\n    __host_clear_exit();\n    return __v === undefined ? null : JSON.stringify(__v, __number);\n  }} catch (__e) {{\n    if (!(__e && __e.__codemodeExit === true)) {{\n      __host_clear_exit();\n    }}\n    throw __e;\n  }}\n}})()"
             );
             let mut opts = EvalOptions::default();
             opts.promise = false;
@@ -631,7 +668,12 @@ pub(crate) async fn run_script(
             let promise: Promise = ctx
                 .eval_with_options(wrapped, opts)
                 .catch(&ctx)
-                .map_err(|e| format!("{e}"))?;
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    if msg.contains("redefinition of parameter") || msg.contains("redeclaration") || msg.contains("already been declared") {
+                        format!("{msg}. Rename the local binding; do not shadow sandbox globals (api, tools, text, store, load, exit, console).")
+                    } else { msg }
+                })?;
 
             let awaited: JsValue = promise
                 .into_future::<JsValue>()
@@ -730,11 +772,18 @@ pub(crate) async fn run_script(
             }
             (false, None, None)
         }
-        ScriptOutcome::Aborted => (true, None, Some("Script aborted".to_string())),
+        ScriptOutcome::Aborted => (
+            true,
+            None,
+            Some(format!("Script aborted{}", waiting.detail())),
+        ),
         ScriptOutcome::TimedOut { timeout_ms } => (
             true,
             None,
-            Some(format!("Script timed out after {timeout_ms}ms")),
+            Some(format!(
+                "Script timed out after {timeout_ms}ms{}",
+                waiting.detail()
+            )),
         ),
         ScriptOutcome::Failed { message } => (true, None, Some(message)),
     };

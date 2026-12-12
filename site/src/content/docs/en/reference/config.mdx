@@ -52,7 +52,7 @@ All JSON keys use **camelCase**:
 | :--- | :--- | :--- | :--- |
 | `codemode.enabled` | `boolean` | `null` (on-demand) | Explicit opt-in (`true`) or opt-out (`false`); defaults to `onlyMode` or static MCP config |
 | `codemode.onlyMode` | `boolean` | `false` | Hide `Direct` coding schemas from model so all tool calls go through `codemode` JS |
-| `codemode.inlineBudget` | `number` | `3000` | Max inline character budget for tool synopsis descriptions |
+| `codemode.maxWorkers` | `number` | `2` | Process-wide QuickJS concurrency cap; `MIZAR_CODEMODE_MAX_WORKERS` takes precedence. |
 | `codemode.timeoutMs` | `number` | `120000` | QuickJS execution timeout in milliseconds |
 
 ### `toolSearch` — MCP BM25 Lazy Discovery
@@ -164,6 +164,7 @@ Loads `~/.mizar/mcp.json` and `<workspace>/.mizar/mcp.json`. Workspace entries t
 | `mcpServers.<name>.url` | `string` | `null` | Streamable HTTP / SSE server endpoint URL |
 | `mcpServers.<name>.headers` | `Record<string, string>` | `{}` | Extra HTTP headers (e.g. `Authorization`) |
 | `mcpServers.<name>.enabled` | `boolean` | `true` | Connect and register tools from this server |
+| `mcpServers.<name>.protocol` | `"auto"` \| `"2026-07-28"` | `"auto"` | Auto tries initialize first, then server/discover on rejection. The explicit revision skips initialize and sends per-request metadata and Mcp-Protocol-Version over HTTP. |
 | `mcpServers.<name>.exposure` | `"codemode"` \| `"deferred"` \| `"direct"` \| `"hidden"` | `"codemode"` | Server-wide default exposure tier |
 | `mcpServers.<name>.toolExposure` | `Record<string, Exposure>` | `{}` | Per-tool or glob override (longest specific match wins) |
 | `mcpServers.<name>.description` | `string` | `null` | Human-readable note |

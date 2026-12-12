@@ -56,6 +56,8 @@ pub struct CompatConfig {
     pub supports_store: Option<bool>,
     pub supports_developer_role: Option<bool>,
     pub supports_reasoning_effort: Option<bool>,
+    pub supports_configuration_update: Option<bool>,
+    pub supports_additional_tools: Option<bool>,
     pub supports_strict_mode: Option<bool>,
     pub use_top_level_instructions: Option<bool>,
 }
@@ -125,6 +127,12 @@ impl CompatConfig {
             supports_developer_role: overlay
                 .supports_developer_role
                 .or(self.supports_developer_role),
+            supports_configuration_update: overlay
+                .supports_configuration_update
+                .or(self.supports_configuration_update),
+            supports_additional_tools: overlay
+                .supports_additional_tools
+                .or(self.supports_additional_tools),
             supports_reasoning_effort: overlay
                 .supports_reasoning_effort
                 .or(self.supports_reasoning_effort),
