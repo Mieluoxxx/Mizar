@@ -17,9 +17,9 @@ use mizar_llm::{
     resolve_cache_retention,
 };
 use mizar_llm_http::{
-    DEFAULT_IDLE_TIMEOUT, SseRequest, SseStreamDecoder, discover_models_or_cached,
-    error_chunk_stream, provider_info, resolve_credential, shared_http_client, spawn_sse_stream,
-    trim_base_url,
+    DEFAULT_IDLE_TIMEOUT, SseRequest, SseStreamDecoder, WireArray, discover_models_or_cached,
+    error_chunk_stream, provider_info, resolve_credential, shared_http_client,
+    spawn_encoded_sse_stream, trim_base_url,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -234,25 +234,44 @@ pub fn build_request_body(
     options: &GenerateOptions,
     model: &str,
 ) -> Value {
-    let mut messages = Vec::new();
+    let (mut body, messages) = request_parts(config, options, model);
+    body["messages"] = Value::Array(messages.into_values());
+    body
+}
+
+fn request_parts(
+    config: &CompletionsConfig,
+    options: &GenerateOptions,
+    model: &str,
+) -> (Value, WireArray) {
+    let mut messages = WireArray::default();
     if let Some(sys) = &options.system
         && !sys.is_empty()
     {
         messages.push(json!({ "role": "system", "content": sys }));
     }
     // 并行调用须先收齐所有工具回执，中途插入用户图片会破坏协议配对。
-    for batch in options
-        .messages
-        .chunk_by(|a, b| matches!((a, b), (Message::Tool { .. }, Message::Tool { .. })))
-    {
+    for batch in options.messages.chunk_by(|a, b| {
+        matches!(
+            (a.as_ref(), b.as_ref()),
+            (Message::Tool { .. }, Message::Tool { .. })
+        )
+    }) {
         let mut attachments = Vec::new();
         for msg in batch {
-            let message = options.message_for_model(msg);
-            if matches!(message.as_ref(), Message::Assistant { blocks, .. } if blocks.is_empty()) {
+            if matches!(msg.as_ref(), Message::Assistant { blocks, .. } if blocks.is_empty()) {
                 continue;
             }
-            messages.push(to_wire(&message, &config.provider, model));
-            if let Message::Tool { images, .. } = message.as_ref()
+            messages.append(
+                msg,
+                PROTOCOL_COMPLETIONS,
+                &config.provider,
+                model,
+                options,
+                |message| vec![to_wire(message, &config.provider, model)],
+            );
+            if options.supports_images != Some(false)
+                && let Message::Tool { images, .. } = msg.as_ref()
                 && !images.is_empty()
             {
                 if attachments.is_empty() {
@@ -272,7 +291,6 @@ pub fn build_request_body(
         "model": model,
         "stream": true,
     });
-    body["messages"] = Value::Array(messages);
 
     let retention =
         resolve_cache_retention(options.cache_retention.or(config.default_cache_retention));
@@ -347,7 +365,7 @@ pub fn build_request_body(
             .collect();
         body["tools"] = Value::Array(tools);
     }
-    body
+    (body, messages)
 }
 
 #[derive(Debug, Deserialize)]
@@ -890,7 +908,8 @@ impl LlmAdapter for CompletionsAdapter {
             .model
             .clone()
             .unwrap_or_else(|| self.config.model.clone());
-        let body = build_request_body(&self.config, &options, &model);
+        let (body, messages) = request_parts(&self.config, &options, &model);
+        let body = messages.finish(body, "messages");
         let url = format!("{}/chat/completions", trim_base_url(&self.config.base_url));
         let headers = self.build_headers(
             api_key.as_deref(),
@@ -899,7 +918,7 @@ impl LlmAdapter for CompletionsAdapter {
         );
         let decoder = CompletionsSseDecoder::new(self.config.provider.clone(), model);
 
-        spawn_sse_stream(
+        spawn_encoded_sse_stream(
             SseRequest {
                 client: self.client.clone(),
                 url,

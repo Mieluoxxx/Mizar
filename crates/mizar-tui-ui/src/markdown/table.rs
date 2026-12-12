@@ -307,6 +307,7 @@ fn render_table_fallback_plain(
     parsed_rows: &[Vec<Vec<RichSpan>>],
     max_width: usize,
     border_style: Style,
+    header: bool,
 ) -> Vec<RenderedLine> {
     let mut out = Vec::new();
     for (r_idx, row_spans) in parsed_rows.iter().enumerate() {
@@ -329,7 +330,7 @@ fn render_table_fallback_plain(
                 out.push(clip_rendered_line(rl, max_width).0);
             }
         }
-        if r_idx == 0 {
+        if header && r_idx == 0 {
             out.push(RenderedLine::hard(Line::from(Span::styled(
                 "─".repeat(max_width),
                 border_style,
@@ -344,121 +345,245 @@ pub(super) fn render_table_block(
     max_width: usize,
     ctx: &mut InlineCtx<'_>,
 ) -> Vec<RenderedLine> {
-    let header = split_table_row(rows[0]);
-    let delim = split_table_row(rows[1]);
-    let cols = header.len().max(delim.len()).max(1);
-    let aligns: Vec<ColAlign> = (0..cols)
-        .map(|i| {
-            delim
-                .get(i)
-                .map(|s| parse_col_align(s))
-                .unwrap_or(ColAlign::Left)
-        })
-        .collect();
-
-    // 先解析每一格的富文本 Span，再基于真实渲染宽度计算列宽与对齐填充，
-    // 防止剥除 `` ` `` / `**` 或展开 `[[Pill]]` 后破坏右侧 `│` 边框对齐。
-    let mut parsed_rows: Vec<Vec<Vec<RichSpan>>> = Vec::with_capacity(rows.len() - 1);
-    let header_style = Style::default()
-        .fg(ctx.theme.accent)
-        .add_modifier(Modifier::BOLD);
-    parsed_rows.push(parse_table_row_spans(&header, cols, header_style, ctx));
-    let body_style = Style::default().fg(ctx.theme.text);
+    let mut table = TableRows::new(rows[0], rows[1], ctx);
     for raw in &rows[2..] {
-        let cells = split_table_row(raw);
-        parsed_rows.push(parse_table_row_spans(&cells, cols, body_style, ctx));
+        table.append(raw, ctx);
     }
-
-    let border_style = Style::default().fg(ctx.theme.border);
-    let padded_chrome = cols * 3 + 1;
-    let compact_chrome = cols + 1;
-    let pad_x = if max_width >= padded_chrome + cols {
-        1usize
-    } else if max_width >= compact_chrome + cols {
-        0usize
-    } else {
-        return render_table_fallback_plain(&parsed_rows, max_width, border_style);
-    };
-
-    let chrome = cols + 1 + cols * pad_x * 2;
-    let avail = max_width.saturating_sub(chrome);
-
-    let header_widths: Vec<usize> = (0..cols)
-        .map(|c| rich_spans_display_width(&parsed_rows[0][c]).max(1))
-        .collect();
-    let mut nat_widths = vec![1usize; cols];
-    for r in &parsed_rows {
-        for (c, cell_spans) in r.iter().enumerate() {
-            nat_widths[c] = nat_widths[c].max(rich_spans_display_width(cell_spans));
-        }
-    }
-    let col_widths = allocate_table_col_widths(&nat_widths, &header_widths, avail);
-
-    let make_border = |left: &str, mid: &str, right: &str| -> RenderedLine {
-        let mut s = String::from(left);
-        for (i, w) in col_widths.iter().enumerate() {
-            if i > 0 {
-                s.push_str(mid);
-            }
-            s.push_str(&"─".repeat(*w + pad_x * 2));
-        }
-        s.push_str(right);
-        RenderedLine::hard(Line::from(Span::styled(s, border_style)))
-    };
-
     let mut out = Vec::new();
-    out.push(make_border("┌", "┬", "┐"));
+    table.render(max_width, ctx, &mut out);
+    out
+}
 
-    for (r_idx, row_spans) in parsed_rows.iter().enumerate() {
-        let is_header = r_idx == 0;
-        let wrapped_cells: Vec<Vec<WrappedCellLine>> = (0..cols)
-            .map(|c_idx| wrap_table_cell(&row_spans[c_idx], col_widths[c_idx]))
+/// 已闭合单元格只解析一次；列宽分配变化时才重新折行历史行。
+#[derive(Debug, Clone, Default)]
+struct TableRows {
+    aligns: Vec<ColAlign>,
+    parsed: Vec<Vec<Vec<RichSpan>>>,
+    natural: Vec<usize>,
+    widths: Vec<usize>,
+    painted: usize,
+    before_last: usize,
+}
+
+impl TableRows {
+    fn new(header: &str, delim: &str, ctx: &mut InlineCtx<'_>) -> Self {
+        let header = split_table_row(header);
+        let delim = split_table_row(delim);
+        let cols = header.len().max(delim.len()).max(1);
+        let aligns: Vec<ColAlign> = (0..cols)
+            .map(|i| {
+                delim
+                    .get(i)
+                    .map(|s| parse_col_align(s))
+                    .unwrap_or(ColAlign::Left)
+            })
             .collect();
-        let row_height = wrapped_cells.iter().map(Vec::len).max().unwrap_or(1).max(1);
-
-        for sub_row in 0..row_height {
-            let mut spans = vec![Span::styled("│", border_style)];
-            let mut row_links: Vec<LineLink> = Vec::new();
-            let mut col_cursor = 1usize;
-            for c_idx in 0..cols {
-                let w = col_widths[c_idx];
-                if let Some((cell_line_spans, cell_links, cw)) = wrapped_cells[c_idx].get(sub_row) {
-                    let pad = w.saturating_sub(*cw);
-                    let (left_pad, right_pad) = match aligns[c_idx] {
-                        ColAlign::Left => (0, pad),
-                        ColAlign::Right => (pad, 0),
-                        ColAlign::Center => (pad / 2, pad - pad / 2),
-                    };
-                    if pad_x + left_pad > 0 {
-                        spans.push(Span::raw(" ".repeat(pad_x + left_pad)));
-                    }
-                    let cell_col_offset =
-                        (col_cursor + pad_x + left_pad).min(u16::MAX as usize) as u16;
-                    for link in cell_links {
-                        row_links.push(link.shifted(cell_col_offset));
-                    }
-                    spans.extend(cell_line_spans.iter().cloned());
-                    if right_pad + pad_x > 0 {
-                        spans.push(Span::raw(" ".repeat(right_pad + pad_x)));
-                    }
-                } else {
-                    spans.push(Span::raw(" ".repeat(pad_x + w + pad_x)));
-                }
-                spans.push(Span::styled("│", border_style));
-                col_cursor += pad_x + w + pad_x + 1;
-            }
-            out.push(RenderedLine {
-                line: Line::from(spans),
-                soft_wrapped: false,
-                links: row_links,
-            });
-        }
-
-        if is_header {
-            out.push(make_border("├", "┼", "┤"));
+        let header_style = Style::default()
+            .fg(ctx.theme.accent)
+            .add_modifier(Modifier::BOLD);
+        let first = parse_table_row_spans(&header, cols, header_style, ctx);
+        let natural = first
+            .iter()
+            .map(|spans| rich_spans_display_width(spans).max(1))
+            .collect();
+        Self {
+            aligns,
+            parsed: vec![first],
+            natural,
+            ..Default::default()
         }
     }
 
-    out.push(make_border("└", "┴", "┘"));
-    out
+    fn append(&mut self, raw: &str, ctx: &mut InlineCtx<'_>) {
+        let cells = split_table_row(raw);
+        let row = parse_table_row_spans(
+            &cells,
+            self.aligns.len(),
+            Style::default().fg(ctx.theme.text),
+            ctx,
+        );
+        for (natural, cell) in self.natural.iter_mut().zip(&row) {
+            *natural = (*natural).max(rich_spans_display_width(cell));
+        }
+        self.parsed.push(row);
+    }
+
+    fn render(
+        &mut self,
+        max_width: usize,
+        ctx: &InlineCtx<'_>,
+        out: &mut Vec<RenderedLine>,
+    ) -> usize {
+        let parsed_rows = &self.parsed;
+        let aligns = &self.aligns;
+        let cols = aligns.len();
+        let border_style = Style::default().fg(ctx.theme.border);
+        let padded_chrome = cols * 3 + 1;
+        let compact_chrome = cols + 1;
+        let pad_x = if max_width >= padded_chrome + cols {
+            1usize
+        } else if max_width >= compact_chrome + cols {
+            0usize
+        } else {
+            let start = out.len();
+            for (idx, row) in parsed_rows.iter().enumerate().skip(self.painted) {
+                self.before_last = out.len();
+                out.extend(render_table_fallback_plain(
+                    std::slice::from_ref(row),
+                    max_width,
+                    border_style,
+                    idx == 0,
+                ));
+            }
+            self.painted = parsed_rows.len();
+            return start;
+        };
+
+        let chrome = cols + 1 + cols * pad_x * 2;
+        let avail = max_width.saturating_sub(chrome);
+
+        let header_widths: Vec<usize> = (0..cols)
+            .map(|c| rich_spans_display_width(&parsed_rows[0][c]).max(1))
+            .collect();
+        let col_widths = allocate_table_col_widths(&self.natural, &header_widths, avail);
+        if self.widths != col_widths {
+            self.widths.clone_from(&col_widths);
+            out.clear();
+            self.painted = 0;
+        }
+        let start = out.len();
+        let make_border = |left: &str, mid: &str, right: &str| -> RenderedLine {
+            let mut s = String::from(left);
+            for (i, w) in col_widths.iter().enumerate() {
+                if i > 0 {
+                    s.push_str(mid);
+                }
+                s.push_str(&"─".repeat(*w + pad_x * 2));
+            }
+            s.push_str(right);
+            RenderedLine::hard(Line::from(Span::styled(s, border_style)))
+        };
+        if self.painted == 0 {
+            out.push(make_border("┌", "┬", "┐"));
+        }
+        for (r_idx, row_spans) in parsed_rows.iter().enumerate().skip(self.painted) {
+            self.before_last = out.len();
+            let is_header = r_idx == 0;
+            let wrapped_cells: Vec<Vec<WrappedCellLine>> = (0..cols)
+                .map(|c_idx| wrap_table_cell(&row_spans[c_idx], col_widths[c_idx]))
+                .collect();
+            let row_height = wrapped_cells.iter().map(Vec::len).max().unwrap_or(1).max(1);
+
+            for sub_row in 0..row_height {
+                let mut spans = vec![Span::styled("│", border_style)];
+                let mut row_links: Vec<LineLink> = Vec::new();
+                let mut col_cursor = 1usize;
+                for c_idx in 0..cols {
+                    let w = col_widths[c_idx];
+                    if let Some((cell_line_spans, cell_links, cw)) =
+                        wrapped_cells[c_idx].get(sub_row)
+                    {
+                        let pad = w.saturating_sub(*cw);
+                        let (left_pad, right_pad) = match aligns[c_idx] {
+                            ColAlign::Left => (0, pad),
+                            ColAlign::Right => (pad, 0),
+                            ColAlign::Center => (pad / 2, pad - pad / 2),
+                        };
+                        if pad_x + left_pad > 0 {
+                            spans.push(Span::raw(" ".repeat(pad_x + left_pad)));
+                        }
+                        let cell_col_offset =
+                            (col_cursor + pad_x + left_pad).min(u16::MAX as usize) as u16;
+                        for link in cell_links {
+                            row_links.push(link.shifted(cell_col_offset));
+                        }
+                        spans.extend(cell_line_spans.iter().cloned());
+                        if right_pad + pad_x > 0 {
+                            spans.push(Span::raw(" ".repeat(right_pad + pad_x)));
+                        }
+                    } else {
+                        spans.push(Span::raw(" ".repeat(pad_x + w + pad_x)));
+                    }
+                    spans.push(Span::styled("│", border_style));
+                    col_cursor += pad_x + w + pad_x + 1;
+                }
+                out.push(RenderedLine {
+                    line: Line::from(spans),
+                    soft_wrapped: false,
+                    links: row_links,
+                });
+            }
+
+            if is_header {
+                out.push(make_border("├", "┼", "┤"));
+            }
+        }
+        self.painted = parsed_rows.len();
+        out.push(make_border("└", "┴", "┘"));
+        start
+    }
+}
+
+/// 以块内字节偏移为边界，半行不修改已确认行的列宽和链接编号。
+#[derive(Debug, Clone, Default)]
+pub(super) struct StreamingTable {
+    rows: TableRows,
+    consumed: usize,
+    next_group: u32,
+    stable_height: usize,
+}
+
+impl StreamingTable {
+    pub fn update(
+        &mut self,
+        text: &str,
+        width: usize,
+        theme: &crate::theme::Theme,
+        emphasis: &crate::emphasis::EmphasisConfig,
+        out: &mut Vec<RenderedLine>,
+    ) -> Option<usize> {
+        let mut ctx = InlineCtx {
+            theme,
+            emphasis,
+            next_link_group: &mut self.next_group,
+        };
+        if self.consumed == 0 {
+            let (header, rest) = text.split_once('\n')?;
+            let (delim, rest) = rest.split_once('\n')?;
+            if !is_table_pair(header, delim) {
+                return None;
+            }
+            self.rows = TableRows::new(header, delim, &mut ctx);
+            self.consumed = text.len() - rest.len();
+        }
+        while let Some((line, _)) = text[self.consumed..].split_once('\n') {
+            if !line.contains('|') {
+                return None;
+            }
+            self.rows.append(line, &mut ctx);
+            self.consumed += line.len() + 1;
+        }
+        out.truncate(self.stable_height);
+        let pending = &text[self.consumed..];
+        let pending_row = pending.contains('|');
+        let natural = self.rows.natural.clone();
+        let group = *ctx.next_link_group;
+        if pending_row {
+            self.rows.append(pending, &mut ctx);
+        }
+        let dirty = self.rows.render(width, &ctx, out);
+        if pending_row {
+            self.stable_height = self.rows.before_last;
+            self.rows.parsed.pop();
+            self.rows.painted -= 1;
+            self.rows.natural = natural;
+            *ctx.next_link_group = group;
+        } else {
+            self.stable_height = out.len() - usize::from(!self.rows.widths.is_empty());
+            let mut suffix = super::block::render_markdown_rich(pending, width, theme, emphasis);
+            super::shift_rendered_lines_links(&mut suffix, group);
+            out.extend(suffix);
+        }
+        Some(dirty)
+    }
 }

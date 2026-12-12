@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Default)]
 pub struct GenerateOptions {
-    pub messages: Vec<Message>,
+    pub messages: Vec<mizar_llm_types::RequestMessage>,
     pub tools: Vec<ToolSchema>,
     pub model: Option<String>,
     pub supports_images: Option<bool>,
@@ -55,7 +55,7 @@ impl GenerateOptions {
             parts.push(sys.as_str());
         }
         for message in &self.messages {
-            if let Message::System { content } = message
+            if let Message::System { content } = message.as_ref()
                 && !content.is_empty()
             {
                 parts.push(content.as_str());

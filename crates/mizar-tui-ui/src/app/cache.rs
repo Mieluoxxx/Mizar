@@ -1,6 +1,6 @@
 //! 对话流的常驻行高索引、视口富文本缓存与正在追加的 Markdown。
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::emphasis::EmphasisConfig;
@@ -65,7 +65,7 @@ pub struct TranscriptRenderCache {
     heights: HashMap<usize, (ItemRenderKey, usize)>,
     entries: HashMap<usize, (CachedItemLines, u64)>,
     pub(crate) stream: Option<AssistantRows>,
-    pub(crate) dirty: BTreeSet<usize>,
+    pub(crate) welcome_rows: usize,
     layout: Option<(usize, usize, EmphasisConfig, bool, bool)>,
     first: usize,
     sums: Vec<usize>,
@@ -89,6 +89,28 @@ impl TranscriptRenderCache {
         self.first + self.sums.len()
     }
 
+    pub(crate) fn measured_height(&self, idx: usize) -> Option<usize> {
+        self.heights.get(&idx).map(|(_, h)| *h)
+    }
+
+    pub(crate) fn anchor(&self, scroll: usize) -> Option<(usize, usize)> {
+        let row = scroll.checked_sub(self.welcome_rows)?;
+        let i = self.item_at(row);
+        (i < self.measured_end()).then(|| (i, row - self.top(i)))
+    }
+
+    pub(crate) fn invalidate_layout(&mut self) {
+        // 下次 configure 前保留旧高度，用于求取回看锚点。
+        self.layout = None;
+    }
+
+    pub(crate) fn append_estimate(&mut self, height: usize) {
+        let i = self.sums.len() + 1;
+        let base = self.first + (i & (i - 1));
+        self.sums
+            .push(self.top(self.measured_end()) - self.top(base) + height);
+    }
+
     pub(crate) fn configure(
         &mut self,
         first: usize,
@@ -109,7 +131,6 @@ impl TranscriptRenderCache {
         for i in end.max(self.first)..self.measured_end() {
             self.heights.remove(&i);
             self.entries.remove(&i);
-            self.dirty.remove(&i);
         }
         self.sums.truncate(end.saturating_sub(self.first));
         self.stream = None;
@@ -117,7 +138,6 @@ impl TranscriptRenderCache {
 
     pub fn invalidate_item(&mut self, idx: usize) {
         if idx >= self.first && idx < self.measured_end() {
-            self.dirty.insert(idx);
             self.heights.remove(&idx);
             self.entries.remove(&idx);
         }
@@ -157,8 +177,7 @@ impl TranscriptRenderCache {
     pub fn record_height_only(&mut self, idx: usize, key: ItemRenderKey, height: usize) {
         let mut i = idx - self.first + 1;
         if i == self.sums.len() + 1 {
-            let base = self.first + (i & (i - 1));
-            self.sums.push(self.top(idx) - self.top(base) + height);
+            self.append_estimate(height);
         } else {
             let old = self.top(idx + 1) - self.top(idx);
             if height != old {

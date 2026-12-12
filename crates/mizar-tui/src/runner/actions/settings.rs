@@ -13,7 +13,7 @@ use mizar_tui_ui::hyperlink::{parse_local_file_path, sanitize_link_url};
 use mizar_tui_ui::selection::copy_to_clipboard;
 use mizar_tui_ui::terminal::{ScreenMode, set_mouse_capture_enabled, switch_terminal_modes};
 
-use super::{ActionCtx, populate_side_panel_data};
+use super::{ActionCtx, request_panel_refresh};
 use crate::clipboard;
 use crate::runner::build_settings_entries;
 use crate::runner::terminal_io::create_terminal;
@@ -40,7 +40,7 @@ async fn apply_module_toggle_setting(
     if outcome.ok {
         app.revisions.skills = app.revisions.skills.wrapping_add(1);
         if app.features.side_panel {
-            populate_side_panel_data(ctx, app).await;
+            request_panel_refresh(app);
         }
     }
     app.overlay
@@ -94,7 +94,7 @@ impl ActionCtx<'_> {
         Ok(true)
     }
 
-    async fn apply_host_setting_change(&mut self, key: &str, value: &str) {
+    fn apply_host_setting_change(&mut self, key: &str, value: &str) {
         match key {
             "ui.screenMode" => {
                 let next_mode = if value == "inline" {
@@ -111,7 +111,7 @@ impl ActionCtx<'_> {
             }
             "ui.sidePanelOpen" => {
                 if self.app.features.side_panel && self.app.side_panel.open {
-                    populate_side_panel_data(self.ctx, self.app).await;
+                    request_panel_refresh(self.app);
                 }
             }
             k if k.starts_with("compaction.") || k.starts_with("sessionTitle.") => {
@@ -145,7 +145,7 @@ impl ActionCtx<'_> {
             .await;
             return;
         }
-        self.apply_host_setting_change(&key, &value).await;
+        self.apply_host_setting_change(&key, &value);
         if let Err(err) = persist_setting_change(&key, &value) {
             self.app.push_notice(
                 NoticeLevel::Warn,

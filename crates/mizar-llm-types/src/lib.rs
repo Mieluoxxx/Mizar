@@ -9,6 +9,7 @@ pub mod sse;
 pub mod types;
 pub mod util;
 
+mod request;
 pub use assembler::BlockAssembler;
 pub use diagnostic::{
     ErrorDiagnostic, ToDiagnostic, env_secret_values, is_secret_key, next_error_trace_id,
@@ -19,6 +20,7 @@ pub use error::{
     classify_non_json_sse_frame, is_context_window_exceeded, is_empty_response_error,
     is_quota_exceeded,
 };
+pub use request::RequestMessage;
 pub use sse::{SseEvent, SseParser, prefix_digest};
 pub use types::{
     CacheRetention, ContentBlock, ContentBlockKind, FinishReason, ImageAttachment,

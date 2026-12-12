@@ -294,6 +294,16 @@ impl Backend for HyperlinkBackend {
     }
 
     fn get_cursor_position(&mut self) -> io::Result<Position> {
+        if matches!(
+            self.links.inner.lock().unwrap().mode,
+            LinkEmitMode::InlineRows(_)
+        ) {
+            // insert_before 仅为 clear 后复位而查询光标。临时滚动批次没有用户光标，
+            // 先显式停在已知坐标，下一帧会重设输入光标；初始化和 resize 仍走真实查询。
+            let parked = Position::new(0, 0);
+            self.inner.set_cursor_position(parked)?;
+            return Ok(parked);
+        }
         self.inner.get_cursor_position()
     }
 

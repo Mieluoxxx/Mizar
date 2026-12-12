@@ -50,7 +50,7 @@ impl LlmAdapter for MockAdapter {
         let (tx, rx) = mpsc::unbounded();
         tokio::spawn(async move {
             let has = |name: &str| options.tools.iter().any(|t| t.name == name);
-            let reply = match options.messages.last() {
+            let reply = match options.messages.last().map(AsRef::as_ref) {
                 Some(Message::Tool { content, .. }) => format!(
                     "工具返回了结果：\n\n{content}\n\n（这是离线假模型的回答。设置环境变量 API_KEY 后会改用真实模型。）"
                 ),
@@ -59,14 +59,14 @@ impl LlmAdapter for MockAdapter {
                         .messages
                         .iter()
                         .rev()
-                        .take_while(|m| matches!(m, Message::User { .. }))
+                        .take_while(|m| matches!(m.as_ref(), Message::User { .. }))
                         .map(|m| m.images().len())
                         .sum();
                     let content = options
                         .messages
                         .iter()
                         .rev()
-                        .find_map(|m| match m {
+                        .find_map(|m| match m.as_ref() {
                             Message::User { content, .. }
                                 if !content.trim_start().starts_with("<system-reminder>")
                                     && !content.trim_start().starts_with("<skill_content")

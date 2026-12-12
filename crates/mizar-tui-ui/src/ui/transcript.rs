@@ -12,8 +12,7 @@ use super::chrome::render_inline_pills;
 use super::tool_card::{ToolGroupCtx, build_tool_lines, compute_tool_group_ctx};
 use super::welcome::cached_welcome_section;
 use crate::app::{
-    AppState, AssistantRows, ChatItem, ItemRenderKey, MAX_CACHED_RENDER_ITEMS, NoticeLevel,
-    ToolExtraMeta, truncate_display,
+    AppState, AssistantRows, ChatItem, ItemRenderKey, NoticeLevel, ToolExtraMeta, truncate_display,
 };
 use crate::emphasis::EmphasisConfig;
 use crate::markdown::{
@@ -131,13 +130,9 @@ pub fn build_item_lines_for_scrollback_at(
     )
 }
 
-fn prepare_item(
-    app: &mut AppState,
-    idx: usize,
-    width: usize,
-    visible: bool,
-) -> Option<Arc<Vec<RenderedLine>>> {
+fn prepare_item(app: &mut AppState, idx: usize, width: usize) -> Option<Arc<Vec<RenderedLine>>> {
     let theme = &app.theme;
+    let streaming = idx + 1 == app.items.len() && app.is_busy();
     let item = &app.items[idx];
     let meta = &app.item_meta[idx];
     let cache = &mut app.item_cache;
@@ -150,11 +145,14 @@ fn prepare_item(
     };
     let lines = match item {
         ChatItem::Assistant { reasoning, text } => {
-            let streaming = idx + 1 == app.items.len()
-                || cache
+            if !streaming
+                && cache
                     .stream
                     .as_ref()
-                    .is_some_and(|s| s.generation == meta.generation);
+                    .is_some_and(|s| s.generation == meta.generation)
+            {
+                cache.stream = None;
+            }
             let vis_reason = if app.show_thinking {
                 app.metrics
                     .reveal
@@ -218,9 +216,6 @@ fn prepare_item(
             if let Some(lines) = cache.get_lines(idx, &key) {
                 return Some(lines);
             }
-            if !visible && cache.get_height(idx, &key).is_some() {
-                return None;
-            }
             build_assistant_lines(
                 reasoning,
                 vis_reason,
@@ -234,9 +229,6 @@ fn prepare_item(
         _ => {
             if let Some(lines) = cache.get_lines(idx, &key) {
                 return Some(lines);
-            }
-            if !visible && cache.get_height(idx, &key).is_some() {
-                return None;
             }
             match item {
                 ChatItem::User { text } => build_user_lines(text, width, theme),
@@ -264,14 +256,20 @@ fn prepare_item(
             }
         }
     };
-    if visible || idx + MAX_CACHED_RENDER_ITEMS >= app.items.len() && app.viewport.auto_scroll {
-        let rows = Arc::new(lines);
-        cache.insert_lines(idx, key, Arc::clone(&rows));
-        Some(rows)
-    } else {
-        cache.record_height_only(idx, key, lines.len());
-        None
+    let rows = Arc::new(lines);
+    cache.insert_lines(idx, key, Arc::clone(&rows));
+    Some(rows)
+}
+
+fn measure_row(app: &mut AppState, idx: usize, width: usize) -> usize {
+    // 流式末项长度不通过 revision 驱动，必须单独检查显影进度。
+    if let Some(height) = app.item_cache.measured_height(idx)
+        && !(idx + 1 == app.items.len() && matches!(app.items[idx], ChatItem::Assistant { .. }))
+    {
+        return height;
     }
+    prepare_item(app, idx, width);
+    app.item_cache.measured_height(idx).unwrap_or_default()
 }
 
 pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut AppState) {
@@ -325,6 +323,10 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
     let welcome_total_lines = welcome
         .as_ref()
         .map_or(0, |w| w.lines.len() + usize::from(start_item < total_items));
+    // 在重新估算前记录锚点：窗口宽度、侧栏或折叠状态变化后仍显示同一条消息。
+    let anchor = (!app.viewport.auto_scroll)
+        .then(|| app.item_cache.anchor(app.viewport.scroll_from_top))
+        .flatten();
     app.item_cache.configure(
         start_item,
         width_usize,
@@ -332,18 +334,72 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
         app.show_thinking,
         app.verbose_expanded,
     );
-    let measured = app.item_cache.measured_end();
-    for idx in std::mem::take(&mut app.item_cache.dirty) {
-        prepare_item(app, idx, width_usize, false);
+    app.item_cache.welcome_rows = welcome_total_lines;
+    // 初次只写入常量成本的高度估计，不解析屏幕以外的 Markdown、Diff 或工具详情。
+    for idx in app.item_cache.measured_end()..total_items {
+        let estimated = match &app.items[idx] {
+            ChatItem::User { text } | ChatItem::Notice { text, .. } => 2 + text.len() / width_usize,
+            ChatItem::Assistant { text, reasoning } => {
+                let bytes = text.len()
+                    + if app.show_thinking {
+                        reasoning.len()
+                    } else {
+                        0
+                    };
+                2 + bytes / width_usize
+            }
+            ChatItem::ToolCall { .. } => {
+                if app.verbose_expanded {
+                    6
+                } else {
+                    2
+                }
+            }
+        };
+        app.item_cache.append_estimate(estimated);
     }
-    for idx in measured..total_items {
-        prepare_item(app, idx, width_usize, false);
-    }
-    if measured == total_items
-        && let Some(idx) = total_items.checked_sub(1)
-        && matches!(app.items[idx], ChatItem::Assistant { .. })
-    {
-        prepare_item(app, idx, width_usize, false);
+    let view = usize::from(content_area.height);
+    let mut budget = view + view.min(12);
+    if app.viewport.auto_scroll {
+        // 从底部向上按真实高度填满一屏，绝不依赖尚未校正的历史估值。
+        for idx in (start_item..total_items).rev() {
+            budget = budget.saturating_sub(measure_row(app, idx, width_usize));
+            if budget == 0 {
+                break;
+            }
+        }
+    } else {
+        let anchor = anchor.filter(|&(i, _)| (start_item..total_items).contains(&i));
+        let (first, within) = anchor.unwrap_or_else(|| {
+            let row = app
+                .viewport
+                .scroll_from_top
+                .saturating_sub(welcome_total_lines);
+            let idx = app.item_cache.item_at(row);
+            (idx, row.saturating_sub(app.item_cache.top(idx)))
+        });
+        let mut local = within;
+        for idx in first..total_items {
+            let actual = measure_row(app, idx, width_usize);
+            if idx == first {
+                local = within.min(actual.saturating_sub(1));
+            }
+            budget = budget.saturating_sub(if idx == first { actual - local } else { actual });
+            if budget == 0 {
+                break;
+            }
+        }
+        // 回看时预热上方邻近条目；接近末尾则补足不足一屏的剩余空间。
+        let mut above = budget.max(4);
+        for idx in (start_item..first).rev() {
+            above = above.saturating_sub(measure_row(app, idx, width_usize));
+            if above == 0 {
+                break;
+            }
+        }
+        if anchor.is_some() || app.viewport.scroll_from_top >= welcome_total_lines {
+            app.viewport.scroll_from_top = welcome_total_lines + app.item_cache.top(first) + local;
+        }
     }
     let total_lines = welcome_total_lines + app.item_cache.top(total_items);
     let scroll_top = if app.items.is_empty() && app.viewport.auto_scroll {
@@ -456,7 +512,7 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
             .saturating_mul(2)
             .saturating_add(1)
             .min(u32::MAX as usize - 1) as u32;
-        let rows = prepare_item(app, idx, width_usize, true);
+        let rows = prepare_item(app, idx, width_usize);
         let stream = app.item_cache.stream.as_ref();
         let count = rows
             .as_ref()

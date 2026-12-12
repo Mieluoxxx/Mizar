@@ -2,6 +2,7 @@
 
 pub mod blob;
 pub mod format;
+mod history;
 mod index;
 mod lease;
 pub mod writer;
@@ -19,7 +20,7 @@ use mizar_session::{
 use tokio::sync::oneshot;
 
 use crate::blob::BlobStore;
-use crate::format::{FileSummary, read_session_file, validate_session_id};
+use crate::format::{FileSummary, validate_session_id};
 use crate::index::{DirectoryIndex, FileStamp};
 use crate::writer::{BarrierReply, WriteCmd, run_indexed_writer};
 
@@ -46,6 +47,7 @@ pub struct JsonlSessionPersistence {
     sessions_dir: PathBuf,
     blobs: BlobStore,
     index: Arc<DirectoryIndex>,
+    history: history::HistoryCache,
     tx: mpsc::Sender<WriteCmd>,
     lifecycle: Mutex<WriterLifecycle>,
     last_error: Arc<Mutex<Option<String>>>,
@@ -112,6 +114,7 @@ impl JsonlSessionPersistence {
             sessions_dir,
             blobs,
             index,
+            history: history::HistoryCache::default(),
             tx,
             lifecycle: Mutex::new(WriterLifecycle::Open(handle)),
             last_error,
@@ -168,6 +171,22 @@ impl JsonlSessionPersistence {
         reply_rx.recv().map_err(|_| PersistenceError::Closed)?
     }
 
+    // 唯一匹配时直接解析目标文件，不为取得路径额外完整扫描一次。重复 ID 仍选最新会话。
+    fn flushed_path(&self, id: &str) -> PersistenceResult<Option<PathBuf>> {
+        validate_session_id(id)?;
+        self.flush(Some(id))?;
+        let mut paths = self
+            .index
+            .paths(&self.sessions_dir, self.blobs.blobs_dir(), id)?;
+        if paths.len() <= 1 {
+            return Ok(paths.pop());
+        }
+        Ok(self
+            .index
+            .find(&self.sessions_dir, self.blobs.blobs_dir(), id)?
+            .map(|(path, _, _)| path))
+    }
+
     fn find_flushed(
         &self,
         session_id: &str,
@@ -200,10 +219,35 @@ impl SessionPersistence for JsonlSessionPersistence {
     }
 
     fn load_session(&self, session_id: &str) -> PersistenceResult<Option<LoadedSession>> {
-        let Some((path, _, _)) = self.find_flushed(session_id)? else {
+        let Some(path) = self.flushed_path(session_id)? else {
             return Ok(None);
         };
-        read_session_file(&path, Some(&self.blobs), self.logger.as_ref(), true)
+        let stamp = FileStamp::at(&path);
+        let Some((loaded, summary)) =
+            format::scan_session_file(&path, Some(&self.blobs), self.logger.as_ref(), true, None)?
+        else {
+            return Ok(None);
+        };
+        if loaded.header.id != session_id {
+            return Ok(None);
+        }
+        if stamp == FileStamp::at(&path) && loaded.skipped_events == 0 {
+            self.index.publish(&path, stamp, &summary);
+        }
+        Ok(Some(loaded))
+    }
+
+    fn load_history(
+        &self,
+        id: &str,
+        before: Option<u64>,
+        limit: Option<usize>,
+        version: Option<&str>,
+    ) -> PersistenceResult<Option<mizar_session::persistence::ArchivedHistory>> {
+        let Some(path) = self.flushed_path(id)? else {
+            return Ok(None);
+        };
+        self.history.read(&path, self, id, before, limit, version)
     }
 
     fn load_header(&self, session_id: &str) -> PersistenceResult<Option<SessionHeader>> {

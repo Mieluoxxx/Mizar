@@ -315,7 +315,7 @@ fn prefix_reuse_options(
     messages.push(Message::user(instruction));
 
     GenerateOptions {
-        messages,
+        messages: messages.into_iter().map(Into::into).collect(),
         tools: params.declared_tools.clone(),
         model: params.model.clone(),
         supports_images: None,
@@ -362,8 +362,9 @@ fn clean_transcript_options(
         messages: vec![
             Message::System {
                 content: SYSTEM.to_string(),
-            },
-            Message::user(prompt),
+            }
+            .into(),
+            Message::user(prompt).into(),
         ],
         tools: Vec::new(),
         model: params.model.clone(),

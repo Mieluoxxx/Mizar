@@ -134,6 +134,42 @@ impl SessionInner {
     }
 }
 
+/// 由一次 turn 持有。可见窗口改变时整体撤销；普通追加只投影新条目。
+#[derive(Default)]
+pub struct TurnHistory {
+    owner: std::sync::Weak<Session>,
+    mutation: u64,
+    projected: usize,
+    messages: Vec<mizar_llm::RequestMessage>,
+}
+
+impl TurnHistory {
+    pub fn refresh(&mut self, session: &Arc<Session>) {
+        session.with_visible_projection(|log, indices, pruned, version| {
+            let owner = Arc::downgrade(session);
+            if !self.owner.ptr_eq(&owner)
+                || self.mutation != version
+                || self.projected > indices.len()
+            {
+                self.owner = owner;
+                self.mutation = version;
+                self.messages.clear();
+                self.projected = 0;
+            }
+            for &idx in &indices[self.projected..] {
+                if let Some(message) = project_entry_message(&log[idx], pruned) {
+                    self.messages.push(message.into());
+                }
+            }
+            self.projected = indices.len();
+        });
+    }
+
+    pub fn messages(&self) -> &[mizar_llm::RequestMessage] {
+        &self.messages
+    }
+}
+
 pub struct Session {
     pub id: String,
     inner: Mutex<SessionInner>,
@@ -945,6 +981,28 @@ pub fn project_history_page(
     project_history_page_from_indices(log, &indices, &pruned_map, before_seq, limit)
 }
 
+/// 按可见顺序截取历史页。首项可能是晚于保留消息写入的检查点，只有尾部保证按 seq 升序。
+pub fn history_page_slice<T>(
+    rows: &[T],
+    before: Option<u64>,
+    limit: Option<usize>,
+    seq: impl Fn(&T) -> u64,
+) -> (&[T], bool) {
+    let end = match (before, rows) {
+        (Some(b), [head, tail @ ..]) => {
+            // 检查点自身是终止游标；在首条保留消息之前仍须返回检查点。
+            let first = seq(head);
+            if b == first || (b < first && tail.first().is_none_or(|row| b < seq(row))) {
+                return (&[], false);
+            }
+            1 + tail.partition_point(|row| seq(row) < b)
+        }
+        _ => rows.len(),
+    };
+    let start = end.saturating_sub(limit.unwrap_or(end));
+    (&rows[start..end], start > 0)
+}
+
 fn project_history_page_from_indices(
     log: &[SessionEntry],
     indices: &[usize],
@@ -952,30 +1010,20 @@ fn project_history_page_from_indices(
     before_seq: Option<u64>,
     limit: Option<usize>,
 ) -> HistoryPage {
-    let mut all = Vec::with_capacity(indices.len());
-    for &idx in indices {
+    let (page, has_more) = history_page_slice(indices, before_seq, limit, |&i| log[i].seq);
+    let mut all = Vec::with_capacity(page.len());
+    for &idx in page {
         let entry = &log[idx];
-        if before_seq.is_some_and(|before| entry.seq >= before) {
-            continue;
+        if let Some((message, source, metadata)) = project_entry_for_history(entry, pruned_map) {
+            all.push(HistoryMessage {
+                seq: entry.seq,
+                ts: entry.ts,
+                message,
+                source,
+                metadata,
+            });
         }
-        let Some((message, source, metadata)) = project_entry_for_history(entry, pruned_map) else {
-            continue;
-        };
-        all.push(HistoryMessage {
-            seq: entry.seq,
-            ts: entry.ts,
-            message,
-            source,
-            metadata,
-        });
     }
-    let has_more = match limit {
-        Some(lim) if all.len() > lim => {
-            all = all.split_off(all.len() - lim);
-            true
-        }
-        _ => false,
-    };
     let oldest_seq = all.first().map(|m| m.seq);
     HistoryPage {
         messages: all,
@@ -1155,6 +1203,20 @@ impl SessionStore {
             backend.release_session_lock(id)?;
         }
         Ok(true)
+    }
+
+    /// 仅用于未加载的归档；调用方应优先使用已驻留会话的实时版本。
+    pub fn archived_history(
+        &self,
+        id: &str,
+        before: Option<u64>,
+        limit: Option<usize>,
+        version: Option<&str>,
+    ) -> PersistenceResult<Option<persistence::ArchivedHistory>> {
+        let Some(storage) = self.ctx.session_persistence() else {
+            return Ok(None);
+        };
+        storage.load_history(id, before, limit, version)
     }
 
     /// 只读加载或快照指定会话（不写入内存缓存，也不执行悬挂工具调用修复/落盘）。

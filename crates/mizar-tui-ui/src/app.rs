@@ -261,7 +261,7 @@ impl AppState {
             self.frame.rail_geo = None;
             self.frame.hovered_rail_row = None;
         }
-        self.item_cache.clear();
+        self.item_cache.invalidate_layout();
         self.revisions.bump_welcome();
     }
 
@@ -395,7 +395,7 @@ impl AppState {
         };
         self.image_previews
             .set_background_rgb(panel_bg, self.probed_colors.background);
-        self.item_cache.clear();
+        self.item_cache.invalidate_layout();
         self.revisions.bump_welcome();
     }
 

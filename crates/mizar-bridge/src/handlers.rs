@@ -17,7 +17,7 @@ use mizar_mcp::{
 };
 use mizar_session::{
     HistoryPage, PersistenceError, Session, SessionContextExt, SessionCreateOptions, SessionEvent,
-    SessionHeader, SessionListQuery, SessionStore, project_history_page,
+    SessionHeader, SessionListQuery, SessionStore,
 };
 use mizar_system_prompt::{PromptSection, SystemPromptContextExt};
 use mizar_tools::{SessionToolConfig, ToolRuntime, ToolsContextExt};
@@ -351,7 +351,7 @@ async fn handle_llm_complete(state: Arc<BridgeState>, params: Value) -> Result<V
 
     let cancel = state.stop_runs.child_token();
     let opts = GenerateOptions {
-        messages,
+        messages: messages.into_iter().map(Into::into).collect(),
         tools: Vec::new(),
         model: req_model,
         supports_images: None,
@@ -633,31 +633,18 @@ async fn handle_session_history(state: Arc<BridgeState>, params: Value) -> Resul
             }
         }
 
-        // 未驻留内存的归档/已卸载会话直接只读冷读磁盘 JSONL，不水合进 RAM、不获取写锁。
-        let loaded = sessions
-            .inspect_readonly(&p.session_id)
+        // 归档只读分页由存储层执行，不创建驻留会话或获取写租约。
+        let requested = p.if_version.as_deref().filter(|_| !is_paginated);
+        let archived = sessions
+            .archived_history(&p.session_id, p.before_seq, p.limit, requested)
+            .map_err(persistence_rpc_error)?
             .ok_or_else(|| RpcError::app(-32004, format!("session not found: {}", p.session_id)))?;
-        let seq = loaded
-            .entries
-            .last()
-            .map_or(0, |e| e.seq)
-            .max(loaded.max_persisted_seq.unwrap_or(0));
-        let version = if p.if_version.is_some() && !is_paginated {
-            Some(format!(
-                "cold:{}:{}:{}:{}",
-                loaded.header.updated_at_ms,
-                seq,
-                loaded.header.event_count,
-                loaded.header.compacted_up_to_seq.unwrap_or(0),
-            ))
-        } else {
-            None
-        };
-        if version.is_some() && version == p.if_version {
-            return Ok(unchanged_history_response(seq, version));
-        }
-        let page = project_history_page(&loaded.entries, p.before_seq, p.limit);
-        Ok(history_page_response(loaded.header, page, seq, version))
+        Ok(match archived.page {
+            Some(page) => {
+                history_page_response(archived.header, page, archived.last_seq, archived.version)
+            }
+            None => unchanged_history_response(archived.last_seq, archived.version),
+        })
     })
     .await
 }

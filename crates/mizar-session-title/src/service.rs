@@ -296,7 +296,7 @@ impl SessionTitleRuntime {
         let llm = self.require_llm()?;
 
         let opts = GenerateOptions {
-            messages: params.messages,
+            messages: params.messages.into_iter().map(Into::into).collect(),
             tools: Vec::new(),
             model: params.model,
             supports_images: None,

@@ -1,0 +1,74 @@
+//! 单次回合内共享不可变消息和协议片段。缓存不跨会话，不保留请求头或凭据。
+use crate::Message;
+use std::sync::{Arc, OnceLock};
+
+#[derive(Clone)]
+pub struct RequestMessage(Arc<Inner>);
+
+struct Inner {
+    message: Message,
+    wire: OnceLock<Encoded>,
+}
+
+struct Encoded {
+    protocol: &'static str,
+    provider: String,
+    model: String,
+    images: bool,
+    array: Arc<Vec<u8>>,
+}
+
+impl From<Message> for RequestMessage {
+    fn from(message: Message) -> Self {
+        Self(Arc::new(Inner {
+            message,
+            wire: OnceLock::new(),
+        }))
+    }
+}
+
+impl AsRef<Message> for RequestMessage {
+    fn as_ref(&self) -> &Message {
+        &self.0.message
+    }
+}
+
+impl std::ops::Deref for RequestMessage {
+    type Target = Message;
+    fn deref(&self) -> &Self::Target {
+        self.as_ref()
+    }
+}
+
+impl RequestMessage {
+    /// 仅用于不依赖相邻消息的编码。协议、路由或图片能力变化时不得复用旧编码。
+    pub fn wire_array(
+        &self,
+        protocol: &'static str,
+        provider: &str,
+        model: &str,
+        images: bool,
+        build: impl FnOnce() -> Vec<serde_json::Value>,
+    ) -> Arc<Vec<u8>> {
+        if let Some(hit) = self.0.wire.get()
+            && hit.protocol == protocol
+            && hit.provider == provider
+            && hit.model == model
+            && hit.images == images
+        {
+            return Arc::clone(&hit.array);
+        }
+        let array = Arc::new(serde_json::to_vec(&build()).expect("JSON values are serializable"));
+        // 一次性请求不保留冗余缓冲；每条消息至多缓存一种路由。
+        if Arc::strong_count(&self.0) > 1 && self.0.wire.get().is_none() {
+            let _ = self.0.wire.set(Encoded {
+                protocol,
+                provider: provider.into(),
+                model: model.into(),
+                images,
+                array: Arc::clone(&array),
+            });
+        }
+        array
+    }
+}

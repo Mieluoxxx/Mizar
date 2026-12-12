@@ -3,14 +3,14 @@ use std::collections::HashMap;
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use mizar_session::{PersistenceResult, SessionHeader, SessionListQuery};
 use serde::{Deserialize, Serialize};
 
 use crate::format::{
-    FileSummary, canonicalize_cwd, encode_cwd_bucket, matches_session_file, scan_session_file,
+    FileSummary, canonicalize_cwd, encode_cwd_bucket, scan_session_file, session_file_id,
     validate_session_id,
 };
 
@@ -73,7 +73,7 @@ impl Bucket {
     fn refresh_sidecar(&mut self, dir: &Path) {
         let path = dir.join(SIDECAR);
         let stamp = FileStamp::at(&path);
-        if stamp != self.sidecar_stamp {
+        if stamp != self.sidecar_stamp && !self.dirty {
             self.files = Self::read_sidecar(&path);
             self.sidecar_stamp = stamp;
             self.dirty = false;
@@ -135,9 +135,74 @@ impl Bucket {
 }
 
 #[derive(Default)]
-pub(crate) struct DirectoryIndex(Mutex<HashMap<PathBuf, Bucket>>);
+struct Names {
+    stamp: Option<FileStamp>,
+    by_id: HashMap<String, Vec<PathBuf>>,
+}
+
+#[derive(Default)]
+pub(crate) struct DirectoryIndex {
+    buckets: Mutex<HashMap<PathBuf, Arc<Mutex<Bucket>>>>,
+    names: Mutex<HashMap<PathBuf, Names>>,
+}
 
 impl DirectoryIndex {
+    fn bucket(&self, dir: &Path) -> Arc<Mutex<Bucket>> {
+        Arc::clone(
+            self.buckets
+                .lock()
+                .unwrap()
+                .entry(dir.to_owned())
+                .or_default(),
+        )
+    }
+
+    // 按 ID 查询只检查分桶目录版本；目录变化时只列文件名，不读取无关日志。
+    pub fn paths(&self, root: &Path, blobs: &Path, id: &str) -> PersistenceResult<Vec<PathBuf>> {
+        if !root.exists() {
+            return Ok(Vec::new());
+        }
+        let mut paths = Vec::new();
+        let mut names = self.names.lock().unwrap();
+        for item in fs::read_dir(root)? {
+            let dir = item?.path();
+            if dir == blobs
+                || dir.file_name().and_then(|n| n.to_str()) == Some(crate::lease::LOCKS_DIR_NAME)
+                || !dir.is_dir()
+            {
+                continue;
+            }
+            let stamp = FileStamp::at(&dir);
+            let bucket = names.entry(dir.clone()).or_default();
+            if stamp.is_none() || stamp != bucket.stamp {
+                let mut by_id = HashMap::<String, Vec<PathBuf>>::new();
+                for entry in fs::read_dir(&dir)? {
+                    let entry = entry?;
+                    if let Some(key) = entry.file_name().to_str().and_then(session_file_id) {
+                        by_id.entry(key.to_owned()).or_default().push(entry.path());
+                    }
+                }
+                *bucket = Names { stamp, by_id };
+            }
+            if let Some(matches) = bucket.by_id.get(id) {
+                paths.extend(matches.iter().filter(|p| p.is_file()).cloned());
+            }
+        }
+        Ok(paths)
+    }
+
+    pub fn save_dirty(&self) {
+        let buckets: Vec<_> = self
+            .buckets
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(p, b)| (p.clone(), Arc::clone(b)))
+            .collect();
+        for (dir, bucket) in buckets {
+            bucket.lock().unwrap().save(&dir);
+        }
+    }
     pub fn publish(&self, path: &Path, stamp: Option<FileStamp>, summary: &FileSummary) {
         let (Some(dir), Some(name), Some(stamp)) = (
             path.parent(),
@@ -146,9 +211,19 @@ impl DirectoryIndex {
         ) else {
             return;
         };
-        let mut cache = self.0.lock().unwrap();
-        let bucket = cache.entry(dir.to_owned()).or_default();
+        let bucket = self.bucket(dir);
+        // 扫描中的桶会自行核对文件版本，写线程不为派生缓存等待目录扫描。
+        let Ok(mut bucket) = bucket.try_lock() else {
+            return;
+        };
         bucket.refresh_sidecar(dir);
+        if bucket
+            .files
+            .get(name)
+            .is_some_and(|item| item.stamp == stamp)
+        {
+            return;
+        }
         bucket.files.insert(
             name.to_owned(),
             IndexedFile {
@@ -158,7 +233,6 @@ impl DirectoryIndex {
             },
         );
         bucket.dirty = true;
-        bucket.save(dir);
     }
 
     fn visit_bucket(
@@ -169,8 +243,8 @@ impl DirectoryIndex {
         if !dir.is_dir() {
             return Ok(());
         }
-        let mut cache = self.0.lock().unwrap();
-        let bucket = cache.entry(dir.to_owned()).or_default();
+        let bucket = self.bucket(dir);
+        let mut bucket = bucket.lock().unwrap();
         bucket.refresh_sidecar(dir);
         for item in fs::read_dir(dir)? {
             let item = item?;
@@ -218,11 +292,11 @@ impl DirectoryIndex {
                 }
             }
         }
-        bucket.files.retain(|_, file| {
-            let keep = std::mem::take(&mut file.visited);
-            bucket.dirty |= !keep;
-            keep
-        });
+        let before = bucket.files.len();
+        bucket
+            .files
+            .retain(|_, file| std::mem::take(&mut file.visited));
+        bucket.dirty |= bucket.files.len() != before;
         bucket.save(dir);
         Ok(())
     }
@@ -259,16 +333,43 @@ impl DirectoryIndex {
     ) -> PersistenceResult<Option<(PathBuf, FileSummary, Option<FileStamp>)>> {
         validate_session_id(id)?;
         let mut best: Option<(PathBuf, FileSummary, Option<FileStamp>)> = None;
-        self.visit(root, blobs, None, |dir, name, summary, stamp| {
+        for path in self.paths(root, blobs, id)? {
+            let (Some(dir), Some(name)) =
+                (path.parent(), path.file_name().and_then(|n| n.to_str()))
+            else {
+                continue;
+            };
+            let stamp = FileStamp::at(&path);
+            let bucket = self.bucket(dir);
+            let hit = {
+                let mut bucket = bucket.lock().unwrap();
+                bucket.refresh_sidecar(dir);
+                bucket
+                    .files
+                    .get(name)
+                    .filter(|hit| Some(hit.stamp) == stamp)
+                    .map(|hit| hit.summary.clone())
+            };
+            let summary = if let Some(summary) = hit {
+                summary
+            } else {
+                let Ok(Some((_, summary))) = scan_session_file(&path, None, None, false, None)
+                else {
+                    continue;
+                };
+                if FileStamp::at(&path) == stamp {
+                    self.publish(&path, stamp, &summary);
+                }
+                summary
+            };
             if summary.header.id == id
-                && name.to_str().is_some_and(|n| matches_session_file(n, id))
                 && best.as_ref().is_none_or(|(_, prev, _)| {
                     prev.header.updated_at_ms <= summary.header.updated_at_ms
                 })
             {
-                best = Some((dir.join(name), summary.clone(), stamp));
+                best = Some((path, summary, stamp));
             }
-        })?;
+        }
         Ok(best)
     }
 
