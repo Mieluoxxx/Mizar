@@ -4,6 +4,7 @@
 //! - 1 列分割线与面板标题分隔线对齐绘制 `├` 丁字接头，支持鼠标拖拽调整宽度；
 //! - 内置 4 个页签：Context（分段上下文条 + TPS/TTFT）、Files（会话涉及文件）、Tools（工具与 MCP）、Stats（轨迹与告警）。
 
+use mizar_client_core::{ui_format, ui_text};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -346,7 +347,10 @@ pub fn render_side_panel(
         buf.set_stringn(
             area.x,
             hint_y,
-            " Ctrl+B 关/焦点 · 点页签切换 · 拖分割线调宽",
+            ui_text(
+                " Ctrl+B 关/焦点 · 点页签切换 · 拖分割线调宽",
+                " Ctrl+B: toggle · drag to resize",
+            ),
             area.width as usize,
             Style::default().fg(theme.text_dim),
         );
@@ -370,7 +374,7 @@ fn build_context_lines(
 
     out.push(Line::from(vec![
         Span::styled(
-            "上下文占用 ",
+            ui_text("上下文占用 ", "Context "),
             Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
@@ -436,7 +440,7 @@ fn build_context_lines(
 
     out.push(Line::default());
     out.push(Line::from(Span::styled(
-        "实时生成仪表",
+        ui_text("实时生成仪表", "Generation"),
         Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
     )));
     let tps_str = ctx
@@ -482,15 +486,20 @@ fn build_context_lines(
     }
     let cache_rate = ctx.cache_hit_rate();
     let cache_detail = if ctx.cache_write_tokens > 0 {
-        format!(
+        ui_format!(
             "{} 读 / {} 写",
-            ctx.cache_read_tokens, ctx.cache_write_tokens
+            "{} read / {} written",
+            ctx.cache_read_tokens,
+            ctx.cache_write_tokens
         )
     } else {
         format!("{}", ctx.cache_read_tokens)
     };
     out.push(Line::from(vec![
-        Span::styled("缓存命中: ", Style::default().fg(theme.text_muted)),
+        Span::styled(
+            ui_text("缓存命中: ", "Cache hits: "),
+            Style::default().fg(theme.text_muted),
+        ),
         Span::styled(
             format!("{cache_rate:.1}% ({cache_detail})"),
             Style::default().fg(theme.success),
@@ -499,7 +508,7 @@ fn build_context_lines(
     if !instructions.is_empty() {
         out.push(Line::default());
         out.push(Line::from(Span::styled(
-            format!("指令文件 ({})", instructions.len()),
+            ui_format!("指令文件 ({})", "Instructions ({})", instructions.len()),
             Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
         )));
         for row in instructions {
@@ -561,14 +570,21 @@ fn file_row(data: &SidePanelData, row: usize, theme: &Theme) -> Line<'static> {
     let git_heading = 2 + data.files.len().max(1);
     let dim = Style::default().fg(theme.text_dim);
     if row == 0 {
-        return panel_heading("会话访问/变更文件", data.files.len(), theme);
+        return panel_heading(
+            ui_text("会话访问/变更文件", "Files accessed"),
+            data.files.len(),
+            theme,
+        );
     }
     if row == git_heading - 1 {
         return Line::default();
     }
     if row < git_heading {
         let Some(f) = data.files.get(row - 1) else {
-            return Line::styled("  暂无文件读取或编辑记录", dim);
+            return Line::styled(
+                ui_text("  暂无文件读取或编辑记录", "  No files read or edited"),
+                dim,
+            );
         };
         let color = match f.op.as_str() {
             "edit" | "write" => theme.warning,
@@ -581,7 +597,11 @@ fn file_row(data: &SidePanelData, row: usize, theme: &Theme) -> Line<'static> {
         ]);
     }
     if row == git_heading {
-        return panel_heading("工作区 Git 状态", data.git_changes.len(), theme);
+        return panel_heading(
+            ui_text("工作区 Git 状态", "Git status"),
+            data.git_changes.len(),
+            theme,
+        );
     }
     let stat = data.git_diff_stat.trim();
     let mut i = row - git_heading - 1;
@@ -592,7 +612,13 @@ fn file_row(data: &SidePanelData, row: usize, theme: &Theme) -> Line<'static> {
         i -= 1;
     }
     let Some(g) = data.git_changes.get(i) else {
-        return Line::styled("  工作区干净 / 非 Git 仓库", dim);
+        return Line::styled(
+            ui_text(
+                "  工作区干净 / 非 Git 仓库",
+                "  Clean or not a Git repository",
+            ),
+            dim,
+        );
     };
     let color = match g.op.as_str() {
         "M" | "AM" | "MM" => theme.warning,
@@ -610,17 +636,24 @@ fn tool_row(data: &SidePanelData, row: usize, theme: &Theme) -> Line<'static> {
     let tool_heading = 2 + data.mcps.len().max(1);
     let text = Style::default().fg(theme.text);
     if row == 0 {
-        return panel_heading("MCP 服务", data.mcps.len(), theme);
+        return panel_heading(ui_text("MCP 服务", "MCP servers"), data.mcps.len(), theme);
     }
     if row == tool_heading - 1 {
         return Line::default();
     }
     if row == tool_heading {
-        return panel_heading("已注册工具", data.tools.len(), theme);
+        return panel_heading(
+            ui_text("已注册工具", "Registered tools"),
+            data.tools.len(),
+            theme,
+        );
     }
     if row < tool_heading {
         let Some(m) = data.mcps.get(row - 1) else {
-            return Line::styled("  未配置 MCP Server", Style::default().fg(theme.text_dim));
+            return Line::styled(
+                ui_text("  未配置 MCP Server", "  No MCP servers configured"),
+                Style::default().fg(theme.text_dim),
+            );
         };
         return Line::from(vec![
             Span::styled(
@@ -656,7 +689,7 @@ fn build_stats_lines(
 ) -> Vec<Line<'static>> {
     let mut out = vec![
         Line::from(Span::styled(
-            "累计用量与异常",
+            ui_text("累计用量与异常", "Usage and issues"),
             Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
         )),
         Line::default(),
@@ -683,7 +716,7 @@ fn build_stats_lines(
         ]),
         Line::default(),
         Line::from(Span::styled(
-            format!("轨迹告警 ({})", findings.len()),
+            ui_format!("轨迹告警 ({})", "Trace alerts ({})", findings.len()),
             Style::default()
                 .fg(theme.warning)
                 .add_modifier(Modifier::BOLD),
@@ -691,7 +724,10 @@ fn build_stats_lines(
     ];
     if findings.is_empty() {
         out.push(Line::from(Span::styled(
-            "  暂无异常发现 (Ctrl+T 查看完整轨迹)",
+            ui_text(
+                "  暂无异常发现 (Ctrl+T 查看完整轨迹)",
+                "  No issues (Ctrl+T: trace)",
+            ),
             Style::default().fg(theme.text_dim),
         )));
     } else {

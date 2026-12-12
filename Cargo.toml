@@ -9,6 +9,7 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
+clap = { version = "4", features = ["derive", "wrap_help"] }
 axum = "0.8"
 base64 = "0.23"
 chrono = "0.4"

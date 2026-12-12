@@ -1,11 +1,11 @@
 //! 输入提交收口、本地 `!`/`!!` Bash 模式与 `/` 斜杠命令分派。
 
+use mizar_client_core::{ui_format, ui_text};
 use std::path::PathBuf;
 
 use mizar_llm_types::{ImageAttachment, MAX_IMAGES_PER_MESSAGE, ReasoningEffort};
 
 use crate::app::{ActivityState, AppAction, AppState, ApprovalMode, NoticeLevel};
-use crate::terminal::ScreenMode;
 use crate::theme::ThemePreset;
 
 /// 本地命令和内置斜杠命令消费的是参数文本，不接收模型附件。
@@ -45,26 +45,41 @@ impl AppState {
 
         let bash = self.bash_mode();
         if (bash.is_some() || builtin_command(preview).is_some()) && self.input.has_images() {
-            self.set_flash("命令不能携带图片附件，请先移除图片或改为普通消息");
+            self.set_flash(ui_text(
+                "命令不能携带图片附件，请先移除图片或改为普通消息",
+                "Remove images before running a command",
+            ));
             return AppAction::None;
         }
         if let Some(mode) = bash {
             let expanded = self.input.expand_text();
             let cmd = mode.extract_command(&expanded);
             if cmd.is_empty() {
-                self.set_flash("请输入要在 Bash 中执行的命令（或按 Esc 退出）");
+                self.set_flash(ui_text(
+                    "请输入要在 Bash 中执行的命令（或按 Esc 退出）",
+                    "Enter a Bash command or press Esc to exit",
+                ));
                 return AppAction::None;
             }
             if self.is_busy() {
-                self.set_flash("模型正在生成中，请等待回合结束或按 Esc 取消后再运行 Bash 命令");
+                self.set_flash(ui_text(
+                    "模型正在生成中，请等待回合结束或按 Esc 取消后再运行 Bash 命令",
+                    "Wait for the response or press Esc before running Bash",
+                ));
                 return AppAction::None;
             }
             if self.is_bash_running() {
-                self.set_flash("已有 Bash 命令正在运行，请先按 Esc 取消");
+                self.set_flash(ui_text(
+                    "已有 Bash 命令正在运行，请先按 Esc 取消",
+                    "Bash already running. Press Esc to cancel.",
+                ));
                 return AppAction::None;
             }
             if self.is_compacting() {
-                self.set_flash("上下文正在压缩中，请等待完成或按 Esc 取消后再运行 Bash 命令");
+                self.set_flash(ui_text(
+                    "上下文正在压缩中，请等待完成或按 Esc 取消后再运行 Bash 命令",
+                    "Wait for compaction or press Esc before running Bash",
+                ));
                 return AppAction::None;
             }
 
@@ -88,14 +103,20 @@ impl AppState {
                 .is_some_and(|c| {
                     matches!(
                         c.to_ascii_lowercase().as_str(),
-                        "exit" | "quit" | "q" | "help" | "h" | "view" | "mouse" | "session"
+                        "exit" | "quit" | "q" | "help" | "h" | "mouse" | "session"
                     )
                 });
             if !is_safe_slash {
                 let hint = if self.is_bash_running() {
-                    "Bash 命令正在运行，请等待完成或按 Esc 取消后再发送"
+                    ui_text(
+                        "Bash 命令正在运行，请等待完成或按 Esc 取消后再发送",
+                        "Wait for Bash or press Esc before sending",
+                    )
                 } else {
-                    "上下文正在压缩中，请等待完成或按 Esc 取消后再发送"
+                    ui_text(
+                        "上下文正在压缩中，请等待完成或按 Esc 取消后再发送",
+                        "Wait for compaction or press Esc before sending",
+                    )
                 };
                 self.set_flash(hint);
                 return AppAction::None;
@@ -105,8 +126,9 @@ impl AppState {
         let image_count = self.input.image_count();
         if image_count > 0 {
             if image_count > MAX_IMAGES_PER_MESSAGE {
-                let msg = format!(
-                    "单条消息最多附加 {MAX_IMAGES_PER_MESSAGE} 张图片，请先删减多余图片后再发送"
+                let msg = ui_format!(
+                    "单条消息最多附加 {MAX_IMAGES_PER_MESSAGE} 张图片，请先删减多余图片后再发送",
+                    "Remove extra images (limit: {MAX_IMAGES_PER_MESSAGE})"
                 );
                 self.set_flash(msg.clone());
                 self.push_notice(NoticeLevel::Warn, msg);
@@ -139,7 +161,10 @@ impl AppState {
         }
         let raw_images: Vec<ImageAttachment> = images.into_iter().map(|(_, img)| img).collect();
         if self.is_busy() {
-            self.set_flash("⚡ 正在中断当前回合并立即发送…");
+            self.set_flash(ui_text(
+                "⚡ 正在中断当前回合并立即发送…",
+                "Interrupting and sending now...",
+            ));
             return Self::prompt_action(trimmed.to_string(), raw_images, true);
         }
 
@@ -170,23 +195,12 @@ impl AppState {
             },
             "instructions" => AppAction::ShowInstructions,
             "tree" => AppAction::OpenSessionTree,
-            "view" => {
-                let next = match arg {
-                    Some("inline") => ScreenMode::Inline,
-                    Some("fullscreen" | "full") => ScreenMode::Fullscreen,
-                    None => match self.viewport.screen_mode {
-                        ScreenMode::Fullscreen => ScreenMode::Inline,
-                        ScreenMode::Inline => ScreenMode::Fullscreen,
-                    },
-                    Some(other) => {
-                        self.push_notice(
-                            NoticeLevel::Warn,
-                            format!("未知视图模式 `{other}`，可选：fullscreen / inline"),
-                        );
-                        return AppAction::None;
-                    }
-                };
-                AppAction::SwitchScreenMode(next)
+            "mouse" if crate::terminal::is_linux_console() => {
+                self.set_flash(ui_text(
+                    "文本控制台不支持鼠标捕获",
+                    "Mouse capture unavailable on this console",
+                ));
+                AppAction::None
             }
             "mouse" => {
                 let next = match arg {
@@ -212,53 +226,71 @@ impl AppState {
                 Some(name) => {
                     if let Some(preset) = ThemePreset::parse(name) {
                         self.set_theme_preset(preset);
-                        self.set_flash(format!("✓ 主题已切换为 {}", preset.name()));
+                        self.set_flash(ui_format!("✓ 主题已切换为 {}", "Theme: {}", preset.name()));
                     } else {
                         self.push_notice(
                             NoticeLevel::Warn,
-                            format!(
-                                "未知主题 `{name}`，可选：auto / mist-dark / mist-light / sakura-dark / system / ansi16"
+                            ui_format!("未知主题 `{name}`，可选：auto / mist-dark / mist-light / sakura-dark / system / ansi16", "Unknown theme `{name}`. Use auto / mist-dark / mist-light / sakura-dark / system / ansi16"
                             ),
                         );
                     }
                     AppAction::None
                 }
             },
-            "approval" => match arg {
-                None => {
-                    self.push_notice(
+            "approval" => {
+                match arg {
+                    None => {
+                        self.push_notice(
                         NoticeLevel::Info,
-                        format!(
-                            "当前工具审批模式：{}（可用 `/approval auto` 或 `/approval ask` 切换）",
+                        ui_format!("当前工具审批模式：{}（可用 `/approval auto` 或 `/approval ask` 切换）", "Approval: {} (use `/approval auto` or `/approval ask`)",
                             self.approval_mode.as_str()
                         ),
                     );
-                    AppAction::None
+                        AppAction::None
+                    }
+                    Some("auto" | "off") => {
+                        self.approval_mode = ApprovalMode::Auto;
+                        self.push_notice(
+                            NoticeLevel::Info,
+                            ui_text(
+                                "工具审批模式已设为：auto（自动放行）",
+                                "Approval: auto (allow tools)",
+                            ),
+                        );
+                        AppAction::None
+                    }
+                    Some("ask" | "on") => {
+                        self.approval_mode = ApprovalMode::Ask;
+                        self.push_notice(
+                            NoticeLevel::Info,
+                            ui_text(
+                                "工具审批模式已设为：ask（写文件与 Shell 将弹窗确认）",
+                                "Approval: ask (confirm file writes and shell commands)",
+                            ),
+                        );
+                        AppAction::None
+                    }
+                    Some(other) => {
+                        self.push_notice(
+                            NoticeLevel::Warn,
+                            ui_format!(
+                                "未知审批模式 `{other}`，可选：auto / ask",
+                                "Unknown approval mode `{other}`. Use auto / ask"
+                            ),
+                        );
+                        AppAction::None
+                    }
                 }
-                Some("auto" | "off") => {
-                    self.approval_mode = ApprovalMode::Auto;
-                    self.push_notice(NoticeLevel::Info, "工具审批模式已设为：auto（自动放行）");
-                    AppAction::None
-                }
-                Some("ask" | "on") => {
-                    self.approval_mode = ApprovalMode::Ask;
-                    self.push_notice(
-                        NoticeLevel::Info,
-                        "工具审批模式已设为：ask（写文件与 Shell 将弹窗确认）",
-                    );
-                    AppAction::None
-                }
-                Some(other) => {
-                    self.push_notice(
-                        NoticeLevel::Warn,
-                        format!("未知审批模式 `{other}`，可选：auto / ask"),
-                    );
-                    AppAction::None
-                }
-            },
+            }
             "clear" | "new" => {
                 if self.is_running_activity() {
-                    self.push_notice(NoticeLevel::Warn, "请先按 Esc 中断当前任务再开启新会话");
+                    self.push_notice(
+                        NoticeLevel::Warn,
+                        ui_text(
+                            "请先按 Esc 中断当前任务再开启新会话",
+                            "Press Esc to stop the current task first",
+                        ),
+                    );
                     AppAction::None
                 } else {
                     AppAction::NewSession
@@ -268,11 +300,14 @@ impl AppState {
                 self.show_thinking = !self.show_thinking;
                 self.item_cache.invalidate_layout();
                 let state = if self.show_thinking {
-                    "开启"
+                    ui_text("开启", "on")
                 } else {
-                    "隐藏"
+                    ui_text("隐藏", "off")
                 };
-                self.push_notice(NoticeLevel::Info, format!("思考过程显示已{state}"));
+                self.push_notice(
+                    NoticeLevel::Info,
+                    ui_format!("思考过程显示已{state}", "Show reasoning: {state}"),
+                );
                 AppAction::None
             }
             "model" => match arg {
@@ -290,8 +325,7 @@ impl AppState {
                     } else {
                         self.push_notice(
                             NoticeLevel::Warn,
-                            format!(
-                                "未知推理强度 `{raw_effort}`，可选：off / minimal / low / medium / high / xhigh / max"
+                            ui_format!("未知推理强度 `{raw_effort}`，可选：off / minimal / low / medium / high / xhigh / max", "Unknown effort `{raw_effort}`. Use off / minimal / low / medium / high / xhigh / max"
                             ),
                         );
                     }
@@ -304,7 +338,7 @@ impl AppState {
                 if self.is_running_activity() {
                     self.push_notice(
                         NoticeLevel::Warn,
-                        "当前已有任务或压缩正在运行，请先等待完成或按 Esc 取消后再执行 /compact",
+                        ui_text("当前已有任务或压缩正在运行，请先等待完成或按 Esc 取消后再执行 /compact", "Wait or press Esc before running /compact"),
                     );
                     AppAction::None
                 } else {
@@ -315,7 +349,10 @@ impl AppState {
                 if self.is_running_activity() {
                     self.push_notice(
                         NoticeLevel::Warn,
-                        "当前已有任务正在运行，请等待完成或按 Esc 取消后再切换会话",
+                        ui_text(
+                            "当前已有任务正在运行，请等待完成或按 Esc 取消后再切换会话",
+                            "Wait or press Esc before switching sessions",
+                        ),
                     );
                     AppAction::None
                 } else {
@@ -363,7 +400,6 @@ fn is_builtin_slash_cmd(cmd: &str) -> bool {
             | "export"
             | "trace"
             | "tree"
-            | "view"
             | "mouse"
             | "panel"
             | "theme"

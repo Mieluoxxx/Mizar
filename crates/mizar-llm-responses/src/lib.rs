@@ -644,6 +644,9 @@ fn build_request_body_with(
             body["include"] = json!(["reasoning.encrypted_content"]);
         }
     }
+    if let Some(choice) = options.tool_choice {
+        body["tool_choice"] = json!(choice);
+    }
     if !options.tools.is_empty() {
         let tools: Vec<Value> = options
             .tools

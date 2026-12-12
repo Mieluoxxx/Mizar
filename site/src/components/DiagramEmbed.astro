@@ -1,6 +1,5 @@
 ---
 import ConfigPrecedenceDiagram from './diagrams/ConfigPrecedenceDiagram.astro';
-import TuiModesDiagram from './diagrams/TuiModesDiagram.astro';
 import ToolExposureDiagram from './diagrams/ToolExposureDiagram.astro';
 import SessionTraceDiagram from './diagrams/SessionTraceDiagram.astro';
 import SecurityMatrixDiagram from './diagrams/SecurityMatrixDiagram.astro';
@@ -10,7 +9,6 @@ import { getLocaleFromUrl, type Locale } from '../lib/url';
 interface Props {
   id:
     | 'config-precedence'
-    | 'tui-modes'
     | 'tool-exposure'
     | 'session-trace'
     | 'security-matrix'
@@ -25,7 +23,6 @@ const locale = Astro.props.locale ?? getLocaleFromUrl(Astro.url);
 ---
 
 {id === 'config-precedence' && <ConfigPrecedenceDiagram caption={caption} locale={locale} />}
-{id === 'tui-modes' && <TuiModesDiagram caption={caption} locale={locale} />}
 {id === 'tool-exposure' && <ToolExposureDiagram caption={caption} locale={locale} />}
 {id === 'session-trace' && <SessionTraceDiagram caption={caption} locale={locale} />}
 {id === 'security-matrix' && <SecurityMatrixDiagram caption={caption} locale={locale} />}

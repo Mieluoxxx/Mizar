@@ -238,44 +238,6 @@ pub struct UpdateOptions {
     pub version: Option<String>,
     pub force: bool,
     pub check_only: bool,
-    pub help: bool,
-}
-
-pub fn format_update_help() -> &'static str {
-    "\
-Update mizar to the latest GitHub Release
-
-Usage: mizar update [OPTIONS]
-
-Options:
-  -v, --version <ver>   Install a specific release version (e.g. v0.1.1 or 0.1.1)
-  -f, --force           Reinstall even if already on target version or in dev/managed path
-      --check           Only check whether a newer version is available
-  -h, --help            Print this help message"
-}
-
-pub fn parse_update_args_from<I>(args: I) -> Result<UpdateOptions, String>
-where
-    I: IntoIterator<Item = String>,
-{
-    let mut opts = UpdateOptions::default();
-    let mut iter = args.into_iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "-v" | "--version" => {
-                let val = iter
-                    .next()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| format!("缺少 {arg} 的参数值"))?;
-                opts.version = Some(val);
-            }
-            "-f" | "--force" => opts.force = true,
-            "--check" => opts.check_only = true,
-            "-h" | "--help" => opts.help = true,
-            other => return Err(format!("未知参数：{other}")),
-        }
-    }
-    Ok(opts)
 }
 
 pub fn detect_release_target() -> Result<&'static str, String> {
@@ -567,12 +529,7 @@ pub async fn run_update_with_base_and_exe(
     Ok(())
 }
 
-pub async fn run_update_cli(args: &[String]) -> Result<(), String> {
-    let opts = parse_update_args_from(args.iter().cloned())?;
-    if opts.help {
-        println!("{}", format_update_help());
-        return Ok(());
-    }
+pub async fn run_update_cli(opts: UpdateOptions) -> Result<(), String> {
     let exe_path = env::current_exe().map_err(|e| format!("无法获取当前可执行文件路径：{e}"))?;
     let base_url = release_base_url();
     run_update_with_base_and_exe(&opts, &base_url, &exe_path).await

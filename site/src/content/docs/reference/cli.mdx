@@ -25,27 +25,32 @@ order: 7
 | `-p`, `--prompt <text>` | 字符串 | 全局 / `exec` | 直接提供单轮提示词并进入无头执行 |
 | `--prompt-file <path>` | 文件路径 | 全局 / `exec` | 从文件读取提示词并进入无头执行（不可与 `--prompt` / `<prompt>` 冲突） |
 | `--provider <name>` | 提供方 ID | 全局 | 覆盖默认提供方（内置 `openai` / `openai-responses` / `anthropic` / `deepseek` 或 `models.json` 自定义 key） |
-| `--mock` | 布尔标志 | TUI | 显式启动离线演示。`exec` 不接受该选项。 |
+| `--mock` | 开关 | 通用 | 离线演示 |
 | `--model <id>` | 模型 ID | 全局 | 覆盖当前激活模型 ID |
 | `--protocol <kind>` | `completions` \| `responses` \| `messages` | 全局 | 指定协议适配器（支持别名 `openai-completions`、`openai-responses`、`anthropic-messages`） |
 | `--base-url <url>` | URL 字符串 | 全局 | 覆盖 API 根地址 |
 | `--reasoning-effort <level>` | `off` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` | 全局 | 设置推理/思考强度 |
-| `--max-steps <n>` | 正整数（默认不限） | 全局 | 单轮对话内允许的最大工具步数上限；超限返回 `code=max_steps` |
+| `--max-steps <n>` | 正整数 | 通用 | 每轮模型请求上限，含重试与收尾 |
 | `--max-tokens <n>` | 正整数 | 全局 | 覆盖单次模型响应的最大输出 Token 数 |
 | `--context-window <tokens>` | 正整数（`>= 1`） | 全局（TUI / `exec`） | 覆盖模型上下文总窗口大小（优先于 `MIZAR_CONTEXT_WINDOW` 与模型目录） |
 | `--timeout <secs>` | 秒数 | `exec` | 无头执行整轮超时；超时终止并返回退出码 `124` |
-| `--output-format <fmt>` | `text`（默认）\| `json` \| `ndjson` | `exec` | 控制无头输出格式；`json` 与 `ndjson` 均逐行刷新 NDJSON 事件流，`result` 末行输出 |
-| `--json` | 布尔标志 | `exec` | `--output-format ndjson` 的简写别名 |
+| `--output-format <fmt>` | `text`、`json`、`ndjson` | exec | 最终文本（默认）、单个结果对象或实时事件流 |
+| `--json`、`--ndjson` | 开关 | exec | 均为 NDJSON 简写 |
+| `-q`、`--quiet` / `-v`、`--verbose` | 互斥 | exec | 关闭进度或在 stderr 展开详情 |
+| `-o`、`--output-file <path>` | 路径 | exec | 预打开，仅在有正文时覆盖内容 |
+| `--system-prompt`、`--append-system-prompt` | 文本或文件路径 | exec | 替换身份提示或追加系统指令 |
 | `--trace-out <path>` | 文件路径 | `exec` | 退出时将结构化 `TrajectoryExport` JSON 原子写入目标路径（优先于 `MIZAR_TRACE_OUT`） |
-| `--isolated` | 布尔标志 | 全局 | 忽略全局与项目级磁盘配置文件，以纯净内存态启动 |
+| `--isolated` | 开关 | 通用 | 跳过个人目录，强制关闭持久化；项目设置仍生效，sessionsDir 除外 |
 | `--minimal` | 布尔标志 | 全局 | 使用默认 `MinimalCoding` 预设（仅保留 `read` / `bash` / `edit` / `write`） |
-| `--read-only` | 布尔标志 | 全局 | 使用 `ReadOnly` 预设（仅保留 `read` / `grep` / `find`） |
-| `-t`, `--tools <csv>` | 逗号分隔工具名 | 全局 | 显式启用或约束允许的工具列表 |
+| `--read-only` | 开关 | 通用 | 仅 read、grep、find，默认关闭 codemode 和 MCP，与 `--minimal` 互斥 |
+| `-t`、`--tools <csv>` | 工具模式 | 通用 | 白名单；-t 与 -xt 均可重复、逗号分隔并支持 `*` |
+| `--no-mcp` / `--only-mcp <csv>` | 互斥 | 通用 | 关闭 MCP 或只连接指定服务，后者可给只读模式增加例外 |
+| `--no-codemode`、`--no-skills`、`--no-mentions` | 开关 | 通用 | 分别关闭 JS 编排、技能发现和 @path 展开 |
 | `-xt`, `--exclude-tools <csv>` | 逗号分隔通配符 | 全局 | 叠加屏蔽工具列表（升为 `Hidden`，在常规声明和 `codemode` 中同步隐藏） |
-| `--inline` | 布尔标志 | TUI | 启动即进入 Inline 行内原生滚动模式 |
-| `--approve` | 布尔标志 | TUI | 强制开启非只读工具交互审批闸门（等效 `ui.approvalMode: "ask"`） |
-| `-c`, `--continue` | 布尔标志 | TUI / `exec` | 自动续接当前工作区最近一次保存的历史会话 |
-| `-r`, `--resume [id]` | 可选会话 ID | TUI / `exec` | 不带 ID 时打开交互式历史选择器（TUI），带 ID 时直接恢复对应会话 |
+| `--approve` / `--no-approve` | 互斥 | 通用 | 单次覆写。ask 在 TUI 弹窗，exec 放行只读、拒绝高危调用 |
+| `-c`、`--continue` | 开关 | 通用 | 恢复最近工作区会话；没有历史时 exec 报错 |
+| `-s`、`--session <ID>` | ID | 通用 | 精确恢复指定会话 |
+| `-r`、`--resume` | 开关 | TUI | 只打开选择器；三种恢复选项互斥 |
 | `--no-persist` | 布尔标志 | 全局 | 禁用 JSONL 会话落盘（仅在内存中维护本次会话） |
 | `--no-instructions` | 布尔标志 | 全局 | 跳过启动期 `AGENTS.md` / `CLAUDE.md` 指令发现与注入 |
 | `--theme <name>` | 主题名（默认 `auto`） | TUI | 设置初始主题：`auto` \| `mist-dark` \| `mist-light` \| `sakura-dark` \| `system` \| `ansi16` |
@@ -54,9 +59,13 @@ order: 7
 
 ## `mizar exec` 自动化输出契约
 
-### NDJSON 流式事件 Schema（`--json` / `--output-format ndjson` / `--output-format json`）
+非终端环境使用 `exec`（别名 `e`）或 `-p`。exec 专属参数只能放在子命令后。工作区必须是已有目录。`-` 强制读 stdin。管道输入必读（UTF-8、最多 8 MiB，计入超时），有显式提示词时追加到 `<stdin>` 标签内，不触发斜杠命令。
 
-每行一条带 `type` 与 `ts_ms` 的 JSON 对象，每行写入后立即 `flush`：依次发出 `session`、`step_start`、`tool_call`（`arguments_preview` 脱敏且至多 `512` 字符）、`tool_result`（含各工具独立耗时 `duration_ms` 与 `images` 数）、`retry`（同时向 `stderr` 输出 `[W retry]`）、`compaction`、`step_end`（含单步六项 `usage`），并在持久化写入屏障后输出唯一的终态 `result`（参数校验失败仅输出单行 `reason="invalid_request"`）：
+文本模式 stdout 只写正文，默认仅 stderr 连到终端时显示进度。`--output-format json` 在成功、参数错、启动错和运行失败时都只输出一个 `result` 对象，`exit_code` 等于进程状态。预算至少两步且走到最后一步时只生成交接总结。预算为 1 仍可执行工具但不再请求模型。发生 `max_steps` 且已持久化时，stderr 给出保留权限的 `mizar exec -s ID ... "继续"`。
+
+### NDJSON（`--json`、`--ndjson`、`--output-format ndjson`）
+
+每行一条带 `type` 与 `ts_ms` 的 JSON 对象，每行写入后立即 `flush`：依次发出 `session`、`step_start`、`tool_call`（`arguments_preview` 脱敏且至多 `512` 字符）、`tool_result`（含各工具独立耗时 `duration_ms` 与 `images` 数）、`retry`、`compaction`、`step_end`（含单步六项 `usage`），并在持久化写入屏障后输出唯一的终态 `result`（参数校验失败仅输出单行 `reason="invalid_request"`）：
 
 ```json title="stdout (--json / --output-format ndjson 末行 result 示例)"
 {
@@ -88,7 +97,10 @@ order: 7
 | 退出码 | 语义 | 诊断文本特征（输出至 `stderr`） |
 | :--- | :--- | :--- |
 | `0` | 成功完成本轮推理与全部工具调用 | — |
-| `1` | 一般错误、存储失败、步数超限、输出截断或取消 | 包含 `code=storage`、`code=max_steps`、`code=max_tokens`、`code=cancelled`、`invalid_request` 或密钥脱敏后的错误详情 |
+| `1` | 启动、运行或存储失败 | 脱敏错误 |
+| `2` | 用法、输入或路径错误 | `invalid_request` |
+| `3` | 达到预算，保留正文 | `max_steps` 或 `truncated` |
+| `129` / `141` | SIGHUP / 断管 | 断管静默退出 |
 | `124` | 达到 `--timeout` 设定秒数 | `execution timed out after <secs>s (code=timeout)` |
 | `130` / `143` | 收到系统信号中断（如 `SIGINT` / `SIGTERM`） | `execution interrupted by signal (code=cancelled)` |
 
@@ -105,7 +117,7 @@ order: 7
 | 选项 | 参数值 / 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `-C`, `--workspace <dir>` | 路径（默认当前目录） | 指定工作区根目录 |
-| `--sessions-dir <dir\|none>` | 随 `MIZAR_SESSIONS_DIR` / `~/.mizar/sessions` | JSONL 会话目录；传 `none` / `off` / `memory` 禁用落盘（`--isolated` 未显式指定时默认关闭） |
+| `--sessions-dir <dir\|none>` | 随 `MIZAR_SESSIONS_DIR` / `~/.mizar/sessions` | JSONL 会话目录；传 `none` / `off` / `memory` 禁用落盘（`--isolated` 时始终禁用） |
 | `--isolated` | 布尔标志 | 跳过用户 `~/.mizar` 全局配置、MCP、Skills 与会话存储 |
 | `--mock` | 布尔标志 | 显式使用离线演示路由；未指定时需先配置模型。 |
 | `--tools-mode <mode>` | `none`（默认）/ `coding` | `none` 不挂载内置编码工具；`coding` 额外挂载 `read`、`bash`、`edit`、`write`、`grep`、`find`。两种模式都支持宿主工具、`codemode` 和 `tool_search`。 |
@@ -126,12 +138,12 @@ order: 7
   - 动态工具管理：`tools.register`（兼容 camelCase 缺省 `annotations`）、`tools.unregister`、`tools.list`、`tools.set_session_active`、`tool.emit_update`
   - MCP 管理：`mcp.reload`、`mcp.status`
   - 回合控制：`turn.run`（支持持久化 `metadata`）、`turn.steer`（步间原子插话，空闲返回 `accepted: false, reason: "idle"`）、`turn.cancel`
-- **14 个推送事件、反向 `tool.invoke` 与统一 `traceId`**：实时推送 `bridge.ready`、`turn.completed`、`compaction.end` 与 11 类 `agent.*` 流式事件；模型调用动态宿主工具时发送反向 `tool.invoke` RPC（支持超时、取消联动与 `yieldTurn: true` 让出回合返回 `reason: "yielded"`）；全部错误响应均携带脱敏后的 `error.data.traceId`。
+- **15 个推送事件、反向 `tool.invoke` 与统一 `traceId`**：实时推送 `bridge.ready`、`turn.completed`、`compaction.end` 与 12 类 `agent.*` 流式事件（含 `agent.turn_notice`）；模型调用动态宿主工具时发送反向 `tool.invoke` RPC（支持超时、取消联动与 `yieldTurn: true` 让出回合返回 `reason: "yielded"`）；全部错误响应均携带脱敏后的 `error.data.traceId`。
 - **优雅退出**：收到 `runtime.shutdown` RPC（返回 `{"ok": true}` 并刷新输出后退出）、关闭子进程 `stdin`（EOF）或收到 `SIGTERM` / `SIGINT` 时，自动取消在途回合、关闭 MCP 子进程并释放 Cordis 上下文，返回退出码 `0`。
 
 ### 官方 TypeScript SDK（`@mizar/sdk`）
 
-随 GitHub Releases 一同发布零外部运行时依赖的 `@mizar/sdk`（`mizar-sdk-<tag>.tgz`，源码位于 `sdk/ts/`），封装了严格按 `\n` 字节切分的 NDJSON 解析器、全部 27 个正向 RPC（含 `toolsMode`、`configureSession`、`setSessionToolPolicy`、`steerTurn`、`unloadSession`、`llmComplete`）、14 个事件流、反向 `tool.invoke` 回调、`onUnexpectedExit` 崩溃通知与按版本校验 SHA-256 的二进制下载器：
+随 GitHub Releases 一同发布零外部运行时依赖的 `@mizar/sdk`（`mizar-sdk-<tag>.tgz`，源码位于 `sdk/ts/`），封装了严格按 `\n` 字节切分的 NDJSON 解析器、全部 27 个正向 RPC（含 `toolsMode`、`configureSession`、`setSessionToolPolicy`、`steerTurn`、`unloadSession`、`llmComplete`）、15 个事件流、反向 `tool.invoke` 回调、`onUnexpectedExit` 崩溃通知与按版本校验 SHA-256 的二进制下载器：
 
 ```sh title="安装与初始化 @mizar/sdk"
 pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.3.0/mizar-sdk-v0.3.0.tgz

@@ -13,7 +13,7 @@ use crate::hyperlink::ScreenLinkMap;
 use crate::overlay::SettingEntry;
 use crate::reveal::RevealController;
 use crate::selection::SelectionGeometry;
-use crate::terminal::{ProgramStatusState, ScreenMode};
+use crate::terminal::ProgramStatusState;
 use crate::timeline_rail::{RailGeometry, TimelineSnapshot};
 use crate::tps::TpsLedger;
 
@@ -114,7 +114,6 @@ pub enum AppAction {
     ForkSessionAtSeq(u64),
     OpenExternalEditor,
     OpenUrl(String),
-    SwitchScreenMode(ScreenMode),
     SetMouseCapture(bool),
     ExportTrajectory(Option<PathBuf>),
     ShowOrSwitchModel(Option<String>),
@@ -170,15 +169,12 @@ impl FrameGeometry {
     }
 }
 
-/// 对话区滚动、虚拟化视口尺寸与 Fullscreen/Inline 双模屏状态。
+/// 对话区滚动与虚拟化视口尺寸。
 pub struct ViewportState {
     pub scroll_from_top: usize,
     pub auto_scroll: bool,
     pub last_viewport_height: u16,
     pub last_total_lines: usize,
-    pub screen_mode: ScreenMode,
-    pub inline_committed_items: usize,
-    pub inline_welcome_committed: bool,
     pub mouse_capture_enabled: bool,
 }
 
@@ -189,9 +185,6 @@ impl Default for ViewportState {
             auto_scroll: true,
             last_viewport_height: 0,
             last_total_lines: 0,
-            screen_mode: ScreenMode::Fullscreen,
-            inline_committed_items: 0,
-            inline_welcome_committed: false,
             mouse_capture_enabled: true,
         }
     }
@@ -256,8 +249,6 @@ impl ViewportState {
     }
 
     pub fn reset_for_session(&mut self) {
-        self.inline_committed_items = 0;
-        self.inline_welcome_committed = false;
         self.scroll_from_top = 0;
         self.auto_scroll = true;
     }

@@ -62,6 +62,10 @@ fn arguments_preview(raw: &str, secrets: &[String]) -> String {
 
 #[derive(Default)]
 pub(super) struct ExecStream {
+    format: super::ExecOutputFormat,
+    verbose: bool,
+    progress: bool,
+    limit: Option<usize>,
     step: usize,
     step_start: u128,
     step_ttft: Option<u128>,
@@ -79,9 +83,37 @@ pub(super) struct ExecStream {
 }
 
 impl ExecStream {
+    pub(super) fn configure(&mut self, cfg: &super::ExecConfig, limit: Option<usize>) {
+        use std::io::IsTerminal;
+        self.format = cfg.output_format;
+        self.verbose = cfg.verbose;
+        self.progress = self.format == super::ExecOutputFormat::Text
+            && !cfg.quiet
+            && (cfg.verbose || io::stderr().is_terminal());
+        self.limit = limit;
+    }
     pub(super) fn emit(&mut self, payload: Value, ts: u128) {
-        if self.write_error.is_none() {
+        if self.format == super::ExecOutputFormat::Ndjson && self.write_error.is_none() {
             self.write_error = write_event(payload, ts).err();
+            if self
+                .write_error
+                .as_ref()
+                .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+            {
+                std::process::exit(141);
+            }
+        } else if self.progress {
+            let limit = self.limit.map(|n| format!("/{n}")).unwrap_or_default();
+            let step = self.step;
+            if self.verbose {
+                eprintln!("[step {step}{limit}] {payload}");
+            } else if payload["type"] == "tool_call" {
+                let name = payload["name"].as_str().unwrap_or_default();
+                let args = payload["arguments_preview"].as_str().unwrap_or_default();
+                eprintln!("[step {step}{limit}] {name} {args:.120}");
+            } else if payload["type"] == "step_start" {
+                eprintln!("[step {step}{limit}] model");
+            }
         }
     }
 

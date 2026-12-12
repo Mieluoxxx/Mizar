@@ -4,6 +4,7 @@
 //! - 中部：`Timeline` 三泳道事件账本 与 `Hotspots` 工具耗时热点排行双视图；
 //! - 底部：固定高度 Inspector，展示单步 TTFT、耗时、Token、参数/结果与异常告警。
 
+use mizar_client_core::{ui_format, ui_text};
 use std::collections::BTreeMap;
 
 use mizar_trajectory_core::{
@@ -361,7 +362,13 @@ pub fn render_trajectory_scene(
 ) {
     frame.render_widget(Clear, area);
     if area.width < 20 || area.height < 12 {
-        frame.render_widget(Paragraph::new("终端尺寸过小，按 Esc 返回"), area);
+        frame.render_widget(
+            Paragraph::new(ui_text(
+                "终端尺寸过小，按 Esc 返回",
+                "Terminal too small. Esc to return.",
+            )),
+            area,
+        );
         return;
     }
 
@@ -390,9 +397,9 @@ fn render_header(
     theme: &Theme,
 ) {
     let mode_label = match state.mode {
-        TimelineMode::Duration => "压缩时长 (Duration)",
-        TimelineMode::Sequence => "事件序列 (Sequence)",
-        TimelineMode::Actual => "真实墙钟 (Actual)",
+        TimelineMode::Duration => ui_text("压缩时长 (Duration)", "Duration"),
+        TimelineMode::Sequence => ui_text("事件序列 (Sequence)", "Sequence"),
+        TimelineMode::Actual => ui_text("真实墙钟 (Actual)", "Wall clock"),
     };
     let tab_style = |active: bool| {
         if active {
@@ -422,11 +429,11 @@ fn render_header(
                 s.turns, s.steps, s.tool_calls, s.tool_errors, interrupted, avg_ttft
             )
         })
-        .unwrap_or_else(|| "暂无轨迹数据".to_string());
+        .unwrap_or_else(|| ui_text("暂无轨迹数据", "No trace data").to_string());
 
     let line1 = Line::from(vec![
         Span::styled(
-            " ◈ 会话轨迹分析 (Trajectory) ",
+            ui_text(" ◈ 会话轨迹分析 (Trajectory) ", " Session trace "),
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
@@ -437,7 +444,7 @@ fn render_header(
         Span::styled(" Hotspots ", hs_style),
         Span::styled(" │ ", Style::default().fg(theme.border)),
         Span::styled(
-            format!("[轴: {mode_label}]"),
+            ui_format!("[轴: {mode_label}]", "[Axis: {mode_label}]"),
             Style::default().fg(theme.info),
         ),
         Span::raw("  "),
@@ -468,7 +475,10 @@ fn render_waveband(
 ) {
     let block = Block::default()
         .title(Span::styled(
-            " 三泳道波形总览 (Lane0 输入/告警 · Lane1 模型 · Lane2 工具) ",
+            ui_text(
+                " 三泳道波形总览 (Lane0 输入/告警 · Lane1 模型 · Lane2 工具) ",
+                " Lanes: input/alerts, model, tools ",
+            ),
             Style::default().fg(theme.text_muted),
         ))
         .borders(Borders::ALL)
@@ -484,7 +494,7 @@ fn render_waveband(
     let Some(report) = &state.report else {
         frame.render_widget(
             Paragraph::new(Span::styled(
-                "暂无波形事件",
+                ui_text("暂无波形事件", "No events"),
                 Style::default().fg(theme.text_dim),
             )),
             inner,
@@ -562,7 +572,10 @@ fn render_ledger_or_hotspots(
     let Some(report) = &state.report else {
         frame.render_widget(
             Paragraph::new(Span::styled(
-                "当前会话尚未记录任何轨迹事件。",
+                ui_text(
+                    "当前会话尚未记录任何轨迹事件。",
+                    "No trace events in this session.",
+                ),
                 Style::default().fg(theme.text_muted),
             )),
             area,
@@ -576,7 +589,7 @@ fn render_ledger_or_hotspots(
             let filtered = &state.filtered;
             if filtered.is_empty() {
                 lines.push(Line::from(Span::styled(
-                    "  没有匹配的轨迹记录",
+                    ui_text("  没有匹配的轨迹记录", "  No matches"),
                     Style::default().fg(theme.text_muted),
                 )));
             } else {
@@ -602,7 +615,7 @@ fn render_ledger_or_hotspots(
             let spots = &state.hotspots;
             if spots.is_empty() {
                 lines.push(Line::from(Span::styled(
-                    "  暂无工具或模型耗时数据",
+                    ui_text("  暂无工具或模型耗时数据", "  No tool or model timing data"),
                     Style::default().fg(theme.text_muted),
                 )));
             } else {
@@ -716,7 +729,7 @@ fn render_inspector(
 ) {
     let block = Block::default()
         .title(Span::styled(
-            " 检查器 (Inspector) ",
+            ui_text(" 检查器 (Inspector) ", " Inspector "),
             Style::default().fg(theme.accent),
         ))
         .borders(Borders::ALL)
@@ -747,8 +760,9 @@ fn render_inspector(
     ]));
     if let Some(inp) = &rec.input_detail {
         lines.push(Line::from(Span::styled(
-            format!(
+            ui_format!(
                 "输入: {}",
+                "Input: {}",
                 clip_text(inp, inner.width.saturating_sub(6) as usize)
             ),
             Style::default().fg(theme.info),
@@ -756,8 +770,9 @@ fn render_inspector(
     }
     if let Some(out) = &rec.output_detail {
         lines.push(Line::from(Span::styled(
-            format!(
+            ui_format!(
                 "输出: {}",
+                "Output: {}",
                 clip_text(out, inner.width.saturating_sub(6) as usize)
             ),
             Style::default().fg(theme.text_muted),
@@ -771,7 +786,12 @@ fn render_inspector(
             Severity::Info => theme.info,
         };
         lines.push(Line::from(Span::styled(
-            format!("告警 ({}): {}", report.findings.len(), f.summary),
+            ui_format!(
+                "告警 ({}): {}",
+                "Alerts ({}): {}",
+                report.findings.len(),
+                f.summary
+            ),
             Style::default().fg(sev_col),
         )));
     }
@@ -780,14 +800,21 @@ fn render_inspector(
 
 fn render_hint_bar(frame: &mut Frame<'_>, area: Rect, state: &TrajectorySceneState, theme: &Theme) {
     let text = if state.search_active {
-        format!(" 搜索: {}█  (Enter 确认 / Esc 取消)", state.query)
+        ui_format!(
+            " 搜索: {}█  (Enter 确认 / Esc 取消)",
+            " Search: {}_  (Enter: apply, Esc: cancel)",
+            state.query
+        )
     } else {
         let q = if state.query.is_empty() {
             String::new()
         } else {
-            format!(" | 过滤: `{}`", state.query)
+            ui_format!(" | 过滤: `{}`", " - Filter: `{}`", state.query)
         };
-        format!(" ↑↓/jk 移动 · Tab 切换 Timeline/Hotspots · m 切换时间轴 · / 搜索 · Esc/q 返回{q}")
+        ui_format!(
+            " ↑↓/jk 移动 · Tab 切换 Timeline/Hotspots · m 切换时间轴 · / 搜索 · Esc/q 返回{q}",
+            " jk: move · Tab: view · m: axis · /: search · Esc/q: back{q}"
+        )
     };
     frame.render_widget(
         Paragraph::new(Span::styled(text, Style::default().fg(theme.text_muted))),

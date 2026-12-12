@@ -397,6 +397,9 @@ fn request_parts(
             Value::String(system_text)
         };
     }
+    if let Some(choice) = options.tool_choice {
+        body["tool_choice"] = json!({"type": choice});
+    }
     if !wire_tools.is_empty() {
         body["tools"] = Value::Array(wire_tools);
     }

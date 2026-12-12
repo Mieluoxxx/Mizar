@@ -1,5 +1,6 @@
 //! 浮层渲染总分发与通用列表框（内联补全框、居中选择器、会话选择器与分支树）。
 
+use mizar_client_core::{ui_format, ui_text};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -104,7 +105,10 @@ pub fn render_overlay(
                 frame,
                 full_area,
                 input_area,
-                " 命令补全 (Tab 填入 · Enter 执行) ",
+                ui_text(
+                    " 命令补全 (Tab 填入 · Enter 执行) ",
+                    " Commands (Tab: complete, Enter: run) ",
+                ),
                 &rows,
                 *selected,
                 box_w,
@@ -128,7 +132,10 @@ pub fn render_overlay(
                     (display, String::new())
                 })
                 .collect();
-            let title = format!(" 文件/目录引用: @{query} (Tab/Enter 插入 · Esc 隐藏) ");
+            let title = ui_format!(
+                " 文件/目录引用: @{query} (Tab/Enter 插入 · Esc 隐藏) ",
+                " Files: @{query} (Tab/Enter: insert, Esc: hide) "
+            );
             render_anchored_list(
                 frame, full_area, input_area, &title, &rows, *selected, max_w, 10, theme, state,
             );
@@ -139,7 +146,7 @@ pub fn render_overlay(
             selected,
         } => {
             let filtered = filter_models(items, query);
-            let title = format!(" 选择模型 [搜索: {query}] ");
+            let title = ui_format!(" 选择模型 [搜索: {query}] ", " Model [search: {query}] ");
             render_centered_rows(
                 frame,
                 full_area,
@@ -156,13 +163,25 @@ pub fn render_overlay(
                 .iter()
                 .map(|e| {
                     let desc = match e {
-                        mizar_llm_types::ReasoningEffort::Off => "关闭显式思考",
-                        mizar_llm_types::ReasoningEffort::Minimal => "极少推理 token",
-                        mizar_llm_types::ReasoningEffort::Low => "轻量快速推理",
-                        mizar_llm_types::ReasoningEffort::Medium => "均衡模式",
-                        mizar_llm_types::ReasoningEffort::High => "深度推理",
-                        mizar_llm_types::ReasoningEffort::XHigh => "超长推理预算",
-                        mizar_llm_types::ReasoningEffort::Max => "最大推理深度",
+                        mizar_llm_types::ReasoningEffort::Off => {
+                            ui_text("关闭显式思考", "Disable explicit reasoning")
+                        }
+                        mizar_llm_types::ReasoningEffort::Minimal => {
+                            ui_text("极少推理 token", "Minimal reasoning")
+                        }
+                        mizar_llm_types::ReasoningEffort::Low => {
+                            ui_text("轻量快速推理", "Fast reasoning")
+                        }
+                        mizar_llm_types::ReasoningEffort::Medium => ui_text("均衡模式", "Balanced"),
+                        mizar_llm_types::ReasoningEffort::High => {
+                            ui_text("深度推理", "Deep reasoning")
+                        }
+                        mizar_llm_types::ReasoningEffort::XHigh => {
+                            ui_text("超长推理预算", "Extra reasoning budget")
+                        }
+                        mizar_llm_types::ReasoningEffort::Max => {
+                            ui_text("最大推理深度", "Maximum reasoning depth")
+                        }
                     };
                     (format!("{e:?}").to_lowercase(), desc.to_string())
                 })
@@ -170,7 +189,7 @@ pub fn render_overlay(
             render_centered_list(
                 frame,
                 full_area,
-                " 选择思考强度 (Reasoning Effort) ",
+                ui_text(" 选择思考强度 (Reasoning Effort) ", " Reasoning effort "),
                 &rows,
                 *selected,
                 theme,
@@ -182,12 +201,17 @@ pub fn render_overlay(
                 .iter()
                 .map(|p| {
                     let desc = match p {
-                        ThemePreset::Auto => "跟随终端自动切换深浅雾蓝",
-                        ThemePreset::MistDark => "雾蓝深色 (默认)",
-                        ThemePreset::MistLight => "雾蓝浅色",
-                        ThemePreset::SakuraDark => "樱粉深色",
-                        ThemePreset::System => "OKHSL 终端色板自动拟合",
-                        ThemePreset::Ansi16 => "16 色高兼容回退",
+                        ThemePreset::Auto => ui_text(
+                            "跟随终端自动切换深浅雾蓝",
+                            "Follow terminal light/dark mode",
+                        ),
+                        ThemePreset::MistDark => ui_text("雾蓝深色 (默认)", "Dark mist (default)"),
+                        ThemePreset::MistLight => ui_text("雾蓝浅色", "Light mist"),
+                        ThemePreset::SakuraDark => ui_text("樱粉深色", "Dark sakura"),
+                        ThemePreset::System => {
+                            ui_text("OKHSL 终端色板自动拟合", "Match terminal palette (OKHSL)")
+                        }
+                        ThemePreset::Ansi16 => ui_text("16 色高兼容回退", "16-color compatibility"),
                     };
                     (p.name().to_string(), desc.to_string())
                 })
@@ -195,7 +219,10 @@ pub fn render_overlay(
             render_centered_list(
                 frame,
                 full_area,
-                " 切换主题 (上下即时预览 · Enter 确认) ",
+                ui_text(
+                    " 切换主题 (上下即时预览 · Enter 确认) ",
+                    " Theme (Up/Down: preview, Enter: apply) ",
+                ),
                 &rows,
                 *selected,
                 theme,
@@ -207,7 +234,10 @@ pub fn render_overlay(
             matches,
             selected,
         } => {
-            let title = format!(" 历史模糊搜索 (Ctrl+R): {query} ");
+            let title = ui_format!(
+                " 历史模糊搜索 (Ctrl+R): {query} ",
+                " History (Ctrl+R): {query} "
+            );
             render_centered_rows(
                 frame,
                 full_area,
@@ -225,7 +255,10 @@ pub fn render_overlay(
             selected,
         } => {
             let hits = filter_skills(items, query);
-            let title = format!(" 交互式技能选择器 [过滤: {query}] (Enter 填入) ");
+            let title = ui_format!(
+                " 交互式技能选择器 [过滤: {query}] (Enter 填入) ",
+                " Skills [filter: {query}] (Enter: insert) "
+            );
             render_centered_rows(
                 frame,
                 full_area,
@@ -263,11 +296,16 @@ pub fn render_overlay(
                     format!("  └─ #{} {}", e.seq, e.kind_tag)
                 };
                 let shifted: String = e.summary.chars().skip(*pan_x).collect();
-                let fork_hint = if e.can_fork { " [f 分叉]" } else { "" };
+                let fork_hint = if e.can_fork {
+                    ui_text(" [f 分叉]", " [f: fork]")
+                } else {
+                    ""
+                };
                 (branch, format!("{shifted}{fork_hint}"))
             };
-            let title = format!(
+            let title = ui_format!(
                 " 会话时间线与分支树 (/tree · ↑↓选行 · ←→平移 x={} · Enter/f 分叉) ",
+                " Session tree (Up/Down: select, Left/Right: x={}, Enter/f: fork) ",
                 *pan_x
             );
             render_centered_rows(
@@ -371,9 +409,16 @@ fn render_session_picker(
     let title_col_w = inner_w.saturating_sub(4 + cwd_col_w + 22).max(16);
 
     let title = if query.is_empty() {
-        " 恢复会话 (/resume · ↑↓ 选择 · 输入过滤 · Enter 确认 · Esc 取消) ".to_string()
+        ui_text(
+            " 恢复会话 (/resume · ↑↓ 选择 · 输入过滤 · Enter 确认 · Esc 取消) ",
+            " Resume (Up/Down: select, type to filter, Enter: open, Esc: close) ",
+        )
+        .to_string()
     } else {
-        format!(" 恢复会话 [过滤: {query}] (Enter 确认 · Esc 清空) ")
+        ui_format!(
+            " 恢复会话 [过滤: {query}] (Enter 确认 · Esc 清空) ",
+            " Resume [filter: {query}] (Enter: open, Esc: clear) "
+        )
     };
 
     draw_list_box(
@@ -450,7 +495,7 @@ fn draw_list_box(
     if count == 0 || inner.height == 0 {
         frame.render_widget(
             Paragraph::new(Span::styled(
-                "  (无匹配项)",
+                ui_text("  (无匹配项)", "  (No matches)"),
                 Style::default().fg(theme.text_dim),
             )),
             inner,

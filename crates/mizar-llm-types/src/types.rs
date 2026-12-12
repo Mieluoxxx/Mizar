@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 use crate::error::{HttpErrorHints, LlmError, LlmErrorCode};
 
@@ -387,6 +388,75 @@ impl Message {
                 .collect(),
             _ => Vec::new(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolChoice {
+    Auto,
+    None,
+}
+
+/// 纯数据请求；宿主绑定取消句柄，传输头、句柄与消息编码缓存均不序列化。
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompletionRequest<C = ()> {
+    pub messages: Vec<crate::RequestMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<ToolChoice>,
+    pub tools: Vec<ToolSchema>,
+    pub model: Option<String>,
+    pub supports_images: Option<bool>,
+    pub provider: Option<String>,
+    pub system: Option<String>,
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(skip)]
+    pub headers: Vec<(String, String)>,
+    pub session_id: Option<String>,
+    pub cache_retention: Option<CacheRetention>,
+    #[serde(skip)]
+    pub cancel: C,
+}
+
+impl<C> CompletionRequest<C> {
+    pub fn message_for_model<'a>(&self, message: &'a Message) -> Cow<'a, Message> {
+        if self.supports_images != Some(false) || message.images().is_empty() {
+            return Cow::Borrowed(message);
+        }
+        let mut text = message.text_content();
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str("[image omitted: current model does not support image input]");
+        match message {
+            Message::User { .. } => Cow::Owned(Message::user(text)),
+            Message::Tool {
+                tool_call_id,
+                is_error,
+                ..
+            } => Cow::Owned(Message::tool(tool_call_id, text, *is_error)),
+            _ => Cow::Borrowed(message),
+        }
+    }
+
+    pub fn joined_system(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(sys) = &self.system
+            && !sys.is_empty()
+        {
+            parts.push(sys.as_str());
+        }
+        for message in &self.messages {
+            if let Message::System { content } = message.as_ref()
+                && !content.is_empty()
+            {
+                parts.push(content.as_str());
+            }
+        }
+        parts.join("\n\n")
     }
 }
 

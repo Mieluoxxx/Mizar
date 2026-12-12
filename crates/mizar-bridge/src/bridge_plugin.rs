@@ -448,6 +448,11 @@ fn subscribe_events(ctx: &Context, state: Arc<BridgeState>) -> Result<(), Cordis
         ctx,
         peer: &state.peer,
     };
+    fwd.on(mizar_session::EVENT_SESSION_EVENT, |peer, ev: &mizar_session::SessionEventPayload| {
+        if let mizar_session::SessionEvent::Trace {detail:mizar_session::SessionTraceEvent::TurnNotice {turn,severity,text}}=&ev.entry.event {
+            peer.notify_params("agent.turn_notice",rpc_params!{session_id:&ev.session.id,turn:turn,severity:severity,text:text,ts_ms:ev.entry.ts,});
+        }
+    })?;
     fwd.on(EVENT_AGENT_TURN_START, |peer, ev: &AgentTurnStartEvent| {
         peer.notify_params(
             "agent.turn_start",

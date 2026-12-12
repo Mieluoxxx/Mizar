@@ -26,7 +26,7 @@ pub async fn execute_local_bash_for_session<F>(
     session: &Arc<Session>,
     call_id: String,
     command: String,
-    cwd: &Path,
+    (cwd, managed_bins): (&Path, bool),
     exclude_from_context: bool,
     cancel: CancellationToken,
     on_preview: F,
@@ -34,7 +34,7 @@ pub async fn execute_local_bash_for_session<F>(
 where
     F: FnMut(&str) + Send + 'static,
 {
-    let res = execute_bash_process(&command, cwd, None, cancel, on_preview).await;
+    let res = execute_bash_process(&command, cwd, None, cancel, on_preview, managed_bins).await;
 
     let (session_out, exit_code, cancelled) = match &res {
         Ok(out) => (out.session_output(), out.exit_code, out.cancelled),

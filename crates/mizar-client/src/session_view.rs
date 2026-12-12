@@ -1,5 +1,6 @@
 //! 只读会话投影、模型选择优先级解析与会话报告生成（零终端依赖）。
 
+use mizar_client_core::{ui_format, ui_text};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -228,17 +229,17 @@ fn format_local_ms(ts_ms: u128, fmt: &str, fallback: &str) -> String {
 
 fn format_relative_activity(updated_at_ms: u128, now_ms: u128) -> String {
     if updated_at_ms == 0 {
-        return "未知".to_string();
+        return ui_text("未知", "unknown").to_string();
     }
     let elapsed_secs = now_ms.saturating_sub(updated_at_ms) / 1_000;
     if elapsed_secs < 60 {
-        "刚刚".to_string()
+        ui_text("刚刚", "just now").to_string()
     } else if elapsed_secs < 3_600 {
-        format!("{} 分钟前", elapsed_secs / 60)
+        ui_format!("{} 分钟前", "{} min ago", elapsed_secs / 60)
     } else if elapsed_secs < 86_400 {
-        format!("{} 小时前", elapsed_secs / 3_600)
+        ui_format!("{} 小时前", "{} h ago", elapsed_secs / 3_600)
     } else {
-        format!("{} 天前", elapsed_secs / 86_400)
+        ui_format!("{} 天前", "{} d ago", elapsed_secs / 86_400)
     }
 }
 
@@ -377,26 +378,39 @@ pub fn build_session_info_report_at(
     });
 
     let log_only_events = total_events.saturating_sub(surface_events);
-    let title = non_empty_trimmed(header.title.as_deref()).unwrap_or("（未命名）");
-    let cwd = non_empty_trimmed(header.cwd.as_deref()).unwrap_or("（未记录）");
-    let created_str = format_local_ms(header.created_at_ms, "%Y-%m-%d %H:%M", "未知");
+    let title =
+        non_empty_trimmed(header.title.as_deref()).unwrap_or(ui_text("（未命名）", "(untitled)"));
+    let cwd =
+        non_empty_trimmed(header.cwd.as_deref()).unwrap_or(ui_text("（未记录）", "(not recorded)"));
+    let created_str = format_local_ms(
+        header.created_at_ms,
+        "%Y-%m-%d %H:%M",
+        ui_text("未知", "unknown"),
+    );
     let activity_str = format_relative_activity(header.updated_at_ms, now_ms);
 
     let mut lines = vec![
-        "会话信息".to_string(),
+        ui_text("会话信息", "Session info").to_string(),
         String::new(),
         format!("ID       {}", header.id),
-        format!("标题     {title}"),
-        format!("工作区   {cwd}"),
-        format!("创建     {created_str}  ·  最后活动 {activity_str}"),
+        ui_format!("标题     {title}", "Title    {title}"),
+        ui_format!("工作区   {cwd}", "Project  {cwd}"),
+        ui_format!(
+            "创建     {created_str}  ·  最后活动 {activity_str}",
+            "Created  {created_str}  ·  Last active {activity_str}"
+        ),
     ];
 
     if let Some(parent_id) = header.parent_id.as_deref().filter(|s| !s.is_empty()) {
         let lineage = match header.fork_seq {
-            Some(seq) => format!("分叉自 {} @ #{seq}", short_id(parent_id)),
-            None => format!("分叉自 {}", short_id(parent_id)),
+            Some(seq) => ui_format!(
+                "分叉自 {} @ #{seq}",
+                "forked from {} @ #{seq}",
+                short_id(parent_id)
+            ),
+            None => ui_format!("分叉自 {}", "forked from {}", short_id(parent_id)),
         };
-        lines.push(format!("谱系     {lineage}"));
+        lines.push(ui_format!("谱系     {lineage}", "Parent   {lineage}"));
     }
 
     lines.push(String::new());
@@ -409,17 +423,19 @@ pub fn build_session_info_report_at(
                     abbreviate_home_path(&path.display().to_string())
                 )
             }
-            None => "JSONL（已持久化）".to_string(),
+            None => ui_text("JSONL（已持久化）", "JSONL (saved)").to_string(),
         }
     } else {
-        "仅内存（未持久化）".to_string()
+        ui_text("仅内存（未持久化）", "in memory (not saved)").to_string()
     };
-    lines.push(format!("存储     {storage}"));
-    lines.push(format!(
-        "事件     {total_events} 条（surface {surface_events} / log-only {log_only_events}）"
+    lines.push(ui_format!("存储     {storage}", "Storage  {storage}"));
+    lines.push(ui_format!(
+        "事件     {total_events} 条（surface {surface_events} / log-only {log_only_events}）",
+        "Events   {total_events} (surface {surface_events} / log-only {log_only_events})"
     ));
-    lines.push(format!(
-        "对话     user {user_count}  ·  assistant {assistant_count}"
+    lines.push(ui_format!(
+        "对话     user {user_count}  ·  assistant {assistant_count}",
+        "Chat     user {user_count}  ·  assistant {assistant_count}"
     ));
 
     let mut tool_parts = vec![if tool_error_count > 0 {
@@ -429,7 +445,10 @@ pub fn build_session_info_report_at(
     }];
     if bash_count > 0 {
         tool_parts.push(if bash_local_count > 0 {
-            format!("bash {bash_count}（本地 {bash_local_count}）")
+            ui_format!(
+                "bash {bash_count}（本地 {bash_local_count}）",
+                "bash {bash_count} (local {bash_local_count})"
+            )
         } else {
             format!("bash {bash_count}")
         });
@@ -437,7 +456,11 @@ pub fn build_session_info_report_at(
     if !pruned_seqs.is_empty() {
         tool_parts.push(format!("prune {}", pruned_seqs.len()));
     }
-    lines.push(format!("工具     {}", join_mid_dot(&tool_parts)));
+    lines.push(ui_format!(
+        "工具     {}",
+        "Tools    {}",
+        join_mid_dot(&tool_parts)
+    ));
 
     const KNOWN_INJECTION_SOURCES: [(&str, &str); 5] = [
         ("agent-instructions", "instructions"),
@@ -465,27 +488,40 @@ pub fn build_session_info_report_at(
             .map(|(src, count)| format!("{src} {count}")),
     );
     let inj_summary = if inj_parts.is_empty() {
-        "无".to_string()
+        ui_text("无", "none").to_string()
     } else {
         inj_parts.join(" · ")
     };
-    lines.push(format!("注入     {inj_summary}"));
+    lines.push(ui_format!(
+        "注入     {inj_summary}",
+        "Injected {inj_summary}"
+    ));
 
     if let Some((first_kept_seq, tokens_before, tokens_after)) = latest_compaction {
         let mut comp_parts = vec![
-            format!("{compaction_count} 次"),
-            format!("最新保留自 #{first_kept_seq}"),
+            ui_format!("{compaction_count} 次", "{compaction_count} total"),
+            ui_format!(
+                "最新保留自 #{first_kept_seq}",
+                "kept since #{first_kept_seq}"
+            ),
         ];
         match (tokens_before, tokens_after) {
-            (Some(before), Some(after)) => comp_parts.push(format!(
+            (Some(before), Some(after)) => comp_parts.push(ui_format!(
                 "最近 {} → {}",
+                "last {} -> {}",
                 format_tokens(before),
                 format_tokens(after)
             )),
-            (Some(before), None) => comp_parts.push(format!("压前 {}", format_tokens(before))),
+            (Some(before), None) => {
+                comp_parts.push(ui_format!("压前 {}", "before {}", format_tokens(before)))
+            }
             _ => {}
         }
-        lines.push(format!("压缩     {}", comp_parts.join(" · ")));
+        lines.push(ui_format!(
+            "压缩     {}",
+            "Compact  {}",
+            comp_parts.join(" · ")
+        ));
     }
 
     let prompt_total = total_usage.prompt_tokens();
@@ -494,15 +530,17 @@ pub fn build_session_info_report_at(
     let cache_str = match (cache_read, cache_write) {
         (0, 0) => String::new(),
         (cr, 0) => format!("（cache {}）", format_tokens(cr)),
-        (0, cw) => format!("（cache {} 写）", format_tokens(cw)),
-        (cr, cw) => format!(
+        (0, cw) => ui_format!("（cache {} 写）", " (cache {} written)", format_tokens(cw)),
+        (cr, cw) => ui_format!(
             "（cache {} 读 / {} 写）",
+            " (cache {} read / {} written)",
             format_tokens(cr),
             format_tokens(cw)
         ),
     };
-    lines.push(format!(
+    lines.push(ui_format!(
         "Token    累计 ↑{}{}↓{}",
+        "Tokens   total in {}{} out {}",
         format_tokens(prompt_total),
         if cache_str.is_empty() {
             " "
@@ -534,8 +572,9 @@ pub fn build_session_info_report_at(
         )
     };
     let pct = (tokens as f64 / window as f64) * 100.0;
-    lines.push(format!(
+    lines.push(ui_format!(
         "上下文   {prefix}{} / {}（{pct:.1}%）",
+        "Context  {prefix}{} / {} ({pct:.1}%)",
         format_tokens(tokens),
         format_context_window(window)
     ));
@@ -560,9 +599,9 @@ pub fn project_session_view(
                 SessionEvent::User { text, images, .. } => {
                     let display = if !images.is_empty() && !text.contains("[Image #") {
                         if text.is_empty() {
-                            format!("[图片 {} 张]", images.len())
+                            ui_format!("[图片 {} 张]", "[Images: {}]", images.len())
                         } else {
-                            format!("[图片 {} 张]\n{text}", images.len())
+                            ui_format!("[图片 {} 张]\n{text}", "[Images: {}]\n{text}", images.len())
                         }
                     } else {
                         text.clone()
@@ -649,7 +688,11 @@ pub fn project_session_view(
                     SessionTraceEvent::TurnEnd { reason, .. } if reason == "truncated" => {
                         items.push(SessionReplayItem::Notice {
                             level: NoticeLevel::Warn,
-                            text: "输出因达到 max_tokens 上限被截断，回复可能不完整".to_string(),
+                            text: ui_text(
+                                "输出因达到 max_tokens 上限被截断，回复可能不完整",
+                                "Response truncated at max_tokens",
+                            )
+                            .to_string(),
                         });
                     }
                     _ => {}
@@ -684,8 +727,9 @@ pub fn project_resume_view(session: &Session) -> SessionViewData {
         .as_deref()
         .map(|t| format!(" · {t}"))
         .unwrap_or_default();
-    let finish_notice = format!(
+    let finish_notice = ui_format!(
         "已恢复历史会话 `{}`{}（共 {} 条表面事件）",
+        "Resumed session `{}`{} ({} visible events)",
         short_id(&session.id),
         title_suffix,
         header.surface_count,
@@ -695,8 +739,9 @@ pub fn project_resume_view(session: &Session) -> SessionViewData {
 
 /// 生成分叉会话的重放视图。
 pub fn project_fork_view(session: &Session, from_seq: u64) -> SessionViewData {
-    let finish_notice = format!(
+    let finish_notice = ui_format!(
         "🌿 已从事件 #{from_seq} 分叉至新会话 `{}`",
+        "Forked event #{from_seq} into session `{}`",
         short_id(&session.id),
     );
     project_session_view(session, finish_notice)
@@ -755,7 +800,12 @@ pub fn project_session_tree(session: &Session) -> Vec<SessionTreeEntry> {
                         let summary = if images.is_empty() {
                             truncate_display(text, 64)
                         } else {
-                            format!("[图×{}] {}", images.len(), truncate_display(text, 64))
+                            ui_format!(
+                                "[图×{}] {}",
+                                "[Images: {}] {}",
+                                images.len(),
+                                truncate_display(text, 64)
+                            )
                         };
                         Some(row("USER", summary, 0, true))
                     }
@@ -813,9 +863,9 @@ pub fn project_session_tree(session: &Session) -> Vec<SessionTreeEntry> {
                             ("BASH! ", "!")
                         };
                         let status_hint = if *cancelled {
-                            "[取消] "
+                            ui_text("[取消] ", "[cancelled] ")
                         } else if exit_code.is_some_and(|code| code != 0) {
-                            "[失败] "
+                            ui_text("[失败] ", "[failed] ")
                         } else {
                             ""
                         };
@@ -867,7 +917,7 @@ pub fn collect_session_picker_items(sessions: &SessionStore) -> Vec<SessionPicke
         .map(|h| {
             let title = non_empty_trimmed(h.title.as_deref())
                 .map(ToString::to_string)
-                .unwrap_or_else(|| format!("(无标题 #{})", short_id(&h.id)));
+                .unwrap_or_else(|| ui_format!("(无标题 #{})", "(untitled #{})", short_id(&h.id)));
             SessionPickerItem {
                 title,
                 cwd_tail: format_cwd_tail(h.cwd.as_deref()),

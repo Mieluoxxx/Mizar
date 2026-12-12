@@ -1,5 +1,6 @@
 //! TUI 核心状态机：会话投影、主题与 `pi-emphasis` 状态、插件开关、队列收口与生命周期管理。
 
+use mizar_client_core::ui_format;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -117,7 +118,7 @@ pub struct AppState {
     pub approval_mode: ApprovalMode,
     pub always_allowed_tools: HashSet<String>,
 
-    /// 滚动、虚拟化与 Fullscreen/Inline 双模屏状态。
+    /// 滚动与虚拟化视口状态。
     pub viewport: ViewportState,
     /// 用量、性能仪表、显影动画与 Toast 状态。
     pub metrics: MetricsState,
@@ -457,8 +458,9 @@ impl AppState {
         image: ImageAttachment,
     ) -> Option<String> {
         if self.input.image_count() >= MAX_IMAGES_PER_MESSAGE {
-            let msg = format!(
-                "单条消息最多附加 {MAX_IMAGES_PER_MESSAGE} 张图片（已达上限，无法继续添加）"
+            let msg = ui_format!(
+                "单条消息最多附加 {MAX_IMAGES_PER_MESSAGE} 张图片（已达上限，无法继续添加）",
+                "Maximum {MAX_IMAGES_PER_MESSAGE} images per message"
             );
             self.set_flash(msg.clone());
             self.push_notice(NoticeLevel::Warn, msg);
@@ -469,7 +471,7 @@ impl AppState {
         }
         let token = self.input.insert_image(summary_suffix, image);
         self.sync_input_completion_overlay();
-        self.set_flash(format!("已插入图片 {token}"));
+        self.set_flash(ui_format!("已插入图片 {token}", "Inserted image {token}"));
         Some(token)
     }
 
@@ -706,9 +708,12 @@ impl AppState {
             self.metrics.effort_ignition_at = Some(Instant::now());
         }
         let label = format!("{effort:?}").to_lowercase();
-        self.set_flash(format!("思考等级：{label}"));
+        self.set_flash(ui_format!("思考等级：{label}", "Effort: {label}"));
         if with_notice {
-            self.push_notice(NoticeLevel::Info, format!("推理强度已切换为：{label}"));
+            self.push_notice(
+                NoticeLevel::Info,
+                ui_format!("推理强度已切换为：{label}", "Reasoning effort: {label}"),
+            );
         }
     }
 

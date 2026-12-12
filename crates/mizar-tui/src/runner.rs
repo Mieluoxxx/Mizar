@@ -1,5 +1,6 @@
 //! 异步运行循环：将 Cordis / AgentLoop / Trajectory 事件接入终端界面，并按 `disabledPlugins` 条件挂载客户端与 TUI 扩展。
 
+use mizar_client_core::{ui_format, ui_text};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -25,7 +26,7 @@ use mizar_tui_ui::app::{
 };
 use mizar_tui_ui::emphasis::{EmphasisConfig, reply_guidance_prompt};
 use mizar_tui_ui::overlay::{ApprovalDecision, SessionPickerItem, SettingEntry};
-use mizar_tui_ui::terminal::{ProgramStatusState, ScreenMode, emit_program_status};
+use mizar_tui_ui::terminal::{ProgramStatusState, emit_program_status, is_linux_console};
 use mizar_tui_ui::theme::ThemePreset;
 use tokio::sync::{mpsc, watch};
 
@@ -121,10 +122,11 @@ fn resolve_resume_executable(current_exe: Option<&Path>, cwd: Option<&Path>) -> 
     "mizar".to_string()
 }
 
-/// 根据退出会话信息构造可直接复制执行的 `--resume` 恢复命令；未开启持久化或空会话 ID 时返回 `None`。
+/// 根据退出会话信息构造可直接复制执行的 `-s` 恢复命令；未开启持久化或空会话 ID 时返回 `None`。
 pub fn format_resume_command(
     summary: &TuiExitSummary,
-    explicit_workspace: Option<&Path>,
+    flags: &[String],
+    exec: bool,
     current_exe: Option<&Path>,
     cwd: Option<&Path>,
 ) -> Option<String> {
@@ -132,17 +134,21 @@ pub fn format_resume_command(
         return None;
     }
     let mut parts = vec![resolve_resume_executable(current_exe, cwd)];
-    if let Some(ws) = explicit_workspace {
-        parts.push("-C".to_string());
-        parts.push(shell_quote_arg(&ws.display().to_string()));
+    if exec {
+        parts.push("exec".into());
     }
-    parts.push("--resume".to_string());
+    parts.push("-s".into());
     parts.push(shell_quote_arg(&summary.session_id));
+    parts.extend(flags.iter().map(|s| shell_quote_arg(s)));
+    if exec {
+        parts.push(ui_text("\"继续\"", "\"continue\"").into());
+    }
     Some(parts.join(" "))
 }
 
 #[derive(Debug, Clone)]
 pub struct TuiConfig {
+    pub isolated: bool,
     pub workspace: PathBuf,
     pub settings_path: Option<PathBuf>,
     pub inherited_disabled_plugins: Vec<String>,
@@ -158,7 +164,6 @@ pub struct TuiConfig {
     pub reasoning_effort_from_settings: bool,
     pub approval_mode: ApprovalMode,
     pub theme_preset: Option<ThemePreset>,
-    pub screen_mode: ScreenMode,
     pub show_thinking: Option<bool>,
     pub verbose_expanded: Option<bool>,
     pub show_diagnostics: Option<bool>,
@@ -176,6 +181,7 @@ impl TuiConfig {
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
         Self {
             workspace: workspace.into(),
+            isolated: false,
             settings_path: None,
             inherited_disabled_plugins: Vec::new(),
             max_steps: None,
@@ -187,7 +193,6 @@ impl TuiConfig {
             reasoning_effort_from_settings: false,
             approval_mode: ApprovalMode::Auto,
             theme_preset: None,
-            screen_mode: ScreenMode::Fullscreen,
             show_thinking: None,
             verbose_expanded: None,
             show_diagnostics: None,
@@ -290,13 +295,17 @@ fn settings_snapshot_from_app(app: &AppState) -> SettingsViewSnapshot {
         approval_mode: app.approval_mode,
         reasoning_effort: app.reasoning_effort,
         theme_preset_id: app.theme_preset.name().to_string(),
-        screen_mode_id: app.viewport.screen_mode.as_str().to_string(),
     }
 }
 
 /// 基于 `AppState` 与 Cordis 运行时服务状态构建 `/settings` 条目列表（薄包装）。
 pub fn build_settings_entries(ctx: &Context, app: &AppState) -> Vec<SettingEntry> {
-    mizar_client::settings::build_settings_entries(ctx, &settings_snapshot_from_app(app))
+    let mut entries =
+        mizar_client::settings::build_settings_entries(ctx, &settings_snapshot_from_app(app));
+    if is_linux_console() {
+        entries.retain(|entry| entry.key != "ui.mouseCapture");
+    }
+    entries
 }
 
 fn pending_prompt_into_action(prompt: PendingPrompt) -> AppAction {
@@ -405,7 +414,11 @@ pub(super) fn process_loop_ui_msg(
         if !was_aborted && !turn_completed && !app.queue.is_empty() {
             app.push_notice(
                 NoticeLevel::Warn,
-                format!("上一轮未正常结束，已保留 {} 条排队消息", app.queue.len()),
+                ui_format!(
+                    "上一轮未正常结束，已保留 {} 条排队消息",
+                    "Last turn incomplete. Kept {} queued messages.",
+                    app.queue.len()
+                ),
             );
         }
         return AppAction::RefreshSidePanelData;
@@ -460,7 +473,10 @@ fn drain_term_events(
                         }
                     }
                     Err(err) => {
-                        app.push_notice(NoticeLevel::Error, format!("终端事件读取失败：{err}"));
+                        app.push_notice(
+                            NoticeLevel::Error,
+                            ui_format!("终端事件读取失败：{err}", "Terminal read failed: {err}"),
+                        );
                         dirty = true;
                         break;
                     }
@@ -469,7 +485,10 @@ fn drain_term_events(
             (next_action, dirty)
         }
         Some(Err(err)) => {
-            app.push_notice(NoticeLevel::Error, format!("终端事件读取失败：{err}"));
+            app.push_notice(
+                NoticeLevel::Error,
+                ui_format!("终端事件读取失败：{err}", "Terminal read failed: {err}"),
+            );
             (AppAction::None, true)
         }
         None => (AppAction::Quit, true),
@@ -530,24 +549,26 @@ async fn bootstrap_tui_session(
             startup_picker_items = Some(collect_session_picker_items(&sessions));
             (sessions.create(None), false)
         }
-        Some(ResumeTarget::Id(target_id)) => {
-            if let Some(found) = sessions.get(target_id) {
-                (found, true)
-            } else {
-                resume_notice = Some((
-                    NoticeLevel::Warn,
-                    format!("未找到历史会话 `{target_id}`，已开启新会话"),
-                ));
-                (sessions.create(None), false)
-            }
-        }
+        Some(ResumeTarget::Id(target_id)) => (
+            sessions.get(target_id).ok_or_else(|| {
+                ui_format!(
+                    "未找到历史会话 {target_id}",
+                    "Session not found: {target_id}"
+                )
+            })?,
+            true,
+        ),
         Some(ResumeTarget::LatestInWorkspace) => {
             if let Some(found) = latest_session_in_workspace(&sessions, &config.workspace) {
                 (found, true)
             } else {
                 resume_notice = Some((
                     NoticeLevel::Info,
-                    "当前工作区暂无可恢复的历史会话，已开启新会话".to_string(),
+                    ui_text(
+                        "当前工作区暂无可恢复的历史会话，已开启新会话",
+                        "No sessions in this workspace. Started a new one.",
+                    )
+                    .to_string(),
                 ));
                 (sessions.create(None), false)
             }
@@ -618,12 +639,13 @@ async fn bootstrap_tui_session(
         app.reasoning_effort = resolved.reasoning_effort;
         app.push_notice(
             NoticeLevel::Info,
-            format!(
+            ui_format!(
                 "已沿用{}的模型与思考强度：{}",
+                "Using model and effort from {}: {}",
                 if resumed {
-                    "本会话记录"
+                    ui_text("本会话记录", "this session")
                 } else {
-                    "上次会话"
+                    ui_text("上次会话", "the last session")
                 },
                 app.active_model_label()
             ),
@@ -638,7 +660,13 @@ async fn bootstrap_tui_session(
     }
     if let Some(items) = startup_picker_items {
         if items.is_empty() {
-            app.push_notice(NoticeLevel::Info, "暂无可恢复的历史会话，已开启新会话");
+            app.push_notice(
+                NoticeLevel::Info,
+                ui_text(
+                    "暂无可恢复的历史会话，已开启新会话",
+                    "No sessions found. Started a new one.",
+                ),
+            );
         } else {
             app.overlay.open_session_picker(items);
         }
@@ -663,11 +691,16 @@ async fn bootstrap_tui_session(
         app.push_notice(*level, msg.clone());
     }
     if config.sessions_dir.is_some() && ctx.session_persistence().is_none() {
-        app.push_notice(NoticeLevel::Error, "会话持久化初始化失败，当前会话未落盘");
+        app.push_notice(
+            NoticeLevel::Error,
+            ui_text(
+                "会话持久化初始化失败，当前会话未落盘",
+                "Storage initialization failed. Session not saved.",
+            ),
+        );
     }
 
     app.approval_mode = config.approval_mode;
-    app.viewport.screen_mode = config.screen_mode;
     if let Some(v) = config.show_thinking {
         app.show_thinking = v;
     }
@@ -683,9 +716,8 @@ async fn bootstrap_tui_session(
     if !app.features.side_panel {
         app.side_panel.open = false;
     }
-    app.viewport.mouse_capture_enabled = config
-        .mouse_capture
-        .unwrap_or(config.screen_mode == ScreenMode::Fullscreen);
+    app.viewport.mouse_capture_enabled =
+        !is_linux_console() && config.mouse_capture.unwrap_or(true);
     if let Some(preset) = config.theme_preset {
         app.set_theme_preset(preset);
     }
@@ -752,13 +784,21 @@ async fn flush_session_on_exit(
             .map(|e| e.to_string())
             .or_else(|| backend.last_error());
         if let Some(err) = err_msg {
-            return Err(format!("会话持久化落盘失败：{err}").into());
+            return Err(
+                ui_format!("会话持久化落盘失败：{err}", "Could not save session: {err}").into(),
+            );
         }
         let header = active_session.header();
         Ok(header.event_count > 0 || header.parent_id.is_some())
     } else {
         if config.sessions_dir.is_some() {
-            eprintln!("error: 会话持久化初始化失败，当前会话未落盘");
+            eprintln!(
+                "{}",
+                ui_text(
+                    "error: 会话持久化初始化失败，当前会话未落盘",
+                    "error: Storage initialization failed. Session not saved."
+                )
+            );
         }
         Ok(false)
     }
@@ -769,9 +809,21 @@ pub async fn run_tui_with_summary(
     ctx: Context,
     config: TuiConfig,
 ) -> Result<TuiExitSummary, Box<dyn std::error::Error>> {
+    use mizar_client_core::{UiLanguage, init_ui_language};
+    let language = match std::env::var("MIZAR_TUI_LANG").as_deref() {
+        Ok("zh") => UiLanguage::Chinese,
+        Ok("en") => UiLanguage::English,
+        _ if is_linux_console() => UiLanguage::English,
+        _ => UiLanguage::Chinese,
+    };
+    init_ui_language(language);
     let ext_flags = HostExtensionFlags::from_disabled_plugins(&config.disabled_plugins);
     if !ext_flags.tui {
-        return Err("TUI 已被配置 disabledPlugins 中的 \"tui\" 禁用".into());
+        return Err(ui_text(
+            "TUI 已被配置 disabledPlugins 中的 \"tui\" 禁用",
+            "TUI disabled by disabledPlugins",
+        )
+        .into());
     }
 
     let tui_scope = ctx.try_scope("tui-session")?;

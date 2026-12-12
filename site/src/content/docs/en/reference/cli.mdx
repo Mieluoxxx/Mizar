@@ -25,27 +25,32 @@ The `mizar` binary exposes five entrypoints sharing the same config resolution, 
 | `-p`, `--prompt <text>` | String | Global / `exec` | Provide a single prompt and run headlessly |
 | `--prompt-file <path>` | File path | Global / `exec` | Read prompt from file and run headlessly (conflicts with `--prompt`/`<prompt>`) |
 | `--provider <name>` | Provider ID | Global | Override provider (`openai`, `openai-responses`, `anthropic`, `deepseek`, or `models.json` key) |
-| `--mock` | Boolean flag | TUI | Run the offline demo explicitly. `exec` rejects this flag. |
+| `--mock` | Flag | Both | Offline demo |
 | `--model <id>` | Model ID | Global | Override active model ID |
 | `--protocol <kind>` | `completions` \| `responses` \| `messages` | Global | Select protocol adapter (accepts `openai-completions`, `openai-responses`, `anthropic-messages`) |
 | `--base-url <url>` | URL string | Global | Override API endpoint URL |
 | `--reasoning-effort <level>` | `off` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` | Global | Override reasoning effort |
-| `--max-steps <n>` | Positive integer (unlimited) | Global | Maximum tool steps allowed per turn; triggers `code=max_steps` on overflow |
+| `--max-steps <n>` | Positive integer | Both | Model request budget per turn, including retries and handoff |
 | `--max-tokens <n>` | Positive integer | Global | Override max output tokens per LLM response |
 | `--context-window <tokens>` | Positive integer (`>= 1`) | Global (TUI / `exec`) | Override model context window (takes precedence over `MIZAR_CONTEXT_WINDOW` and catalog) |
 | `--timeout <secs>` | Seconds | `exec` | Whole-turn execution timeout; exits with code `124` on expiry |
-| `--output-format <fmt>` | `text` (default) \| `json` \| `ndjson` | `exec` | Output format; `json` & `ndjson` emit line-flushed NDJSON events ending with `result` |
-| `--json` | Boolean flag | `exec` | Shorthand alias for `--output-format ndjson` |
+| `--output-format <fmt>` | `text`, `json`, `ndjson` | exec | Final text (default), one result object, or live event lines |
+| `--json`, `--ndjson` | Flag | exec | Both select NDJSON |
+| `-q`, `--quiet` / `-v`, `--verbose` | Exclusive | exec | Suppress progress or show details on stderr |
+| `-o`, `--output-file <path>` | Path | exec | Pre-open; replace contents only for nonempty answers |
+| `--system-prompt`, `--append-system-prompt` | Text or file path | exec | Replace identity or append instructions |
 | `--trace-out <path>` | File path | `exec` | Atomically write structured `TrajectoryExport` JSON on exit (overrides `MIZAR_TRACE_OUT`) |
-| `--isolated` | Boolean flag | Global | Skip loading global and workspace disk configs; run cleanly in memory |
+| `--isolated` | Flag | Both | Skip personal roots and persistence, even with project sessionsDir; project config still applies |
 | `--minimal` | Boolean flag | Global | Select default `MinimalCoding` preset (`read`, `bash`, `edit`, `write` only) |
-| `--read-only` | Boolean flag | Global | Select `ReadOnly` preset (`read`, `grep`, `find` only) |
-| `-t`, `--tools <csv>` | Comma-separated names | Global | Explicitly enable/constrain active tools |
+| `--read-only` | Flag | Both | Only read, grep and find. Disables codemode and MCP by default; conflicts with `--minimal` |
+| `-t`, `--tools <csv>` | Patterns | Both | Allowlist; -t and -xt accumulate and accept `*` |
+| `--no-mcp` / `--only-mcp <csv>` | Exclusive | Both | Disable MCP or connect only named servers, including explicit read-only exceptions |
+| `--no-codemode`, `--no-skills`, `--no-mentions` | Flags | Both | Independently disable JS orchestration, skill discovery or @path expansion |
 | `-xt`, `--exclude-tools <csv>` | Comma-separated globs | Global | Add tool exclusions (`Hidden` in both schemas and `codemode`) |
-| `--inline` | Boolean flag | TUI | Start directly in Inline scrollback viewport |
-| `--approve` | Boolean flag | TUI | Require interactive approval for non-read-only tools (`ui.approvalMode: "ask"`) |
-| `-c`, `--continue` | Boolean flag | TUI / `exec` | Resume the most recent session for the current workspace |
-| `-r`, `--resume [id]` | Optional session ID | TUI / `exec` | Open session picker in TUI when `id` is omitted, or resume matching ID |
+| `--approve` / `--no-approve` | Exclusive | Both | One-run override. Ask prompts in TUI; exec allows reads but denies risky calls |
+| `-c`, `--continue` | Flag | Both | Resume latest workspace session. Exec fails if none exists |
+| `-s`, `--session <ID>` | ID | Both | Resume exactly this session |
+| `-r`, `--resume` | Flag | TUI | Open picker; the three resume options conflict |
 | `--no-persist` | Boolean flag | Global | Disable JSONL session persistence (in-memory session only) |
 | `--no-instructions` | Boolean flag | Global | Skip startup `AGENTS.md` / `CLAUDE.md` discovery and injection |
 | `--theme <name>` | Theme name (`auto`) | TUI | Initial theme: `auto` \| `mist-dark` \| `mist-light` \| `sakura-dark` \| `system` \| `ansi16` |
@@ -54,9 +59,13 @@ The `mizar` binary exposes five entrypoints sharing the same config resolution, 
 
 ## `mizar exec` Automation Contract
 
-### NDJSON Stream Schema (`--json` / `--output-format ndjson` / `--output-format json`)
+Use `exec` (alias `e`) or `-p` outside a terminal. Exec-only flags follow the subcommand. The workspace must be an existing directory. Use `-` to force stdin. Piped stdin is always read (UTF-8, at most 8 MiB, covered by timeout); with an explicit prompt it is appended inside `<stdin>` tags. Pipe data never invokes slash commands.
 
-Each line is a flushed JSON object carrying `type` and `ts_ms`: `session`, `step_start`, `tool_call` (redacted `arguments_preview` of at most `512` chars), `tool_result` (individual `duration_ms` and `images`), `retry` (plus `[W retry]` on `stderr`), `compaction`, `step_end` (6-field `usage`), ending with a single `result` after the persistence barrier (or a single `invalid_request` line on input/validation errors):
+Text mode reserves stdout for the answer; progress defaults to terminal stderr only. `--output-format json` prints one `result` object on success and on usage, startup or runtime errors. `exit_code` matches process status. For budgets of at least two requests the final request, if reached, can only summarize. A single request allows tools but never a second request. A persisted `max_steps` stop prints a permission-preserving `mizar exec -s ID ... "continue"` command on stderr.
+
+### NDJSON (`--json`, `--ndjson`, `--output-format ndjson`)
+
+Each line is a flushed JSON object carrying `type` and `ts_ms`: `session`, `step_start`, `tool_call` (redacted `arguments_preview` of at most `512` chars), `tool_result` (individual `duration_ms` and `images`), `retry`, `compaction`, `step_end` (6-field `usage`), ending with a single `result` after the persistence barrier (or a single `invalid_request` line on input/validation errors):
 
 ```json title="stdout (--json / --output-format ndjson final result example)"
 {
@@ -88,7 +97,10 @@ Each line is a flushed JSON object carrying `type` and `ts_ms`: `session`, `step
 | Exit Code | Meaning | `stderr` Diagnostic Pattern |
 | :--- | :--- | :--- |
 | `0` | Completed turn cleanly | — |
-| `1` | Generic error, storage failure, max steps, truncation, or cancellation | Contains `code=storage`, `code=max_steps`, `code=max_tokens`, `code=cancelled`, `invalid_request`, or secret-redacted error text |
+| `1` | Startup, runtime or storage error | Redacted details |
+| `2` | Usage, path or input error | `invalid_request` |
+| `3` | Budget exhausted; answer preserved | `max_steps` or `truncated` |
+| `129` / `141` | SIGHUP / broken pipe | Broken pipe exits silently |
 | `124` | `--timeout` deadline exceeded | `execution timed out after <secs>s (code=timeout)` |
 | `130` / `143` | Interrupted by signal (`SIGINT` / `SIGTERM`) | `execution interrupted by signal (code=cancelled)` |
 
@@ -105,7 +117,7 @@ Each line is a flushed JSON object carrying `type` and `ts_ms`: `session`, `step
 | Flag | Value / Default | Description |
 | :--- | :--- | :--- |
 | `-C`, `--workspace <dir>` | Path (default `.`) | Workspace root directory |
-| `--sessions-dir <dir\|none>` | `MIZAR_SESSIONS_DIR` / `~/.mizar/sessions` | JSONL sessions directory, or `none` / `off` / `memory` to disable (disabled by default when `--isolated`) |
+| `--sessions-dir <dir\|none>` | `MIZAR_SESSIONS_DIR` / `~/.mizar/sessions` | JSONL sessions directory, or `none` / `off` / `memory` to disable (always disabled under `--isolated`) |
 | `--isolated` | Boolean flag | Skip user `~/.mizar` global config, MCP, skills, and sessions |
 | `--mock` | Boolean flag | Use the offline demo route. Without this flag, configure a provider before starting. |
 | `--tools-mode <mode>` | `none` (default) / `coding` | `none` omits built-in coding tools. `coding` adds `read`, `bash`, `edit`, `write`, `grep`, and `find`. Both modes support host tools, `codemode`, and `tool_search`. |
@@ -126,12 +138,12 @@ Each line is a flushed JSON object carrying `type` and `ts_ms`: `session`, `step
   - Dynamic tools: `tools.register` (partial camelCase `annotations`), `tools.unregister`, `tools.list`, `tools.set_session_active`, `tool.emit_update`
   - MCP management: `mcp.reload`, `mcp.status`
   - Turn control: `turn.run` (supports persisted `metadata`), `turn.steer` (atomic mid-turn injection; returns `accepted: false, reason: "idle"` when idle), `turn.cancel`
-- **14 Push Notifications, Reverse `tool.invoke` & `traceId`**: Streams `bridge.ready`, `turn.completed`, `compaction.end`, and 11 `agent.*` events; dynamically registered host tools execute via reverse `tool.invoke` RPC (supporting timeouts, cancellation, and `yieldTurn: true` ending the turn with `reason: "yielded"`); all RPC errors carry scrubbed `error.data.traceId`.
+- **15 Push Notifications, Reverse `tool.invoke` & `traceId`**: Streams `bridge.ready`, `turn.completed`, `compaction.end`, and 12 `agent.*` events including `agent.turn_notice`; dynamically registered host tools execute via reverse `tool.invoke` RPC (supporting timeouts, cancellation, and `yieldTurn: true` ending the turn with `reason: "yielded"`); all RPC errors carry scrubbed `error.data.traceId`.
 - **Graceful Shutdown**: Exits cleanly with code `0` on `runtime.shutdown` RPC (flushing `{"ok": true}` first), `stdin` EOF, or `SIGTERM` / `SIGINT`, cancelling active runs and disposing MCP/Cordis resources.
 
 ### Official TypeScript SDK (`@mizar/sdk`)
 
-Each GitHub Release also publishes the zero-runtime-dependency `@mizar/sdk` tarball (`mizar-sdk-<tag>.tgz`, source in `sdk/ts/`), providing a strict `\n`-delimited NDJSON parser, typed methods for all 27 RPCs (including `toolsMode`, `configureSession`, `setSessionToolPolicy`, `steerTurn`, `unloadSession`, and `llmComplete`) and 14 events, reverse `tool.invoke` callbacks, `onUnexpectedExit`, and SHA-256 verified binary resolution (`mizar-sdk install` / `ensureMizarBinary`):
+Each GitHub Release also publishes the zero-runtime-dependency `@mizar/sdk` tarball (`mizar-sdk-<tag>.tgz`, source in `sdk/ts/`), providing a strict `\n`-delimited NDJSON parser, typed methods for all 27 RPCs (including `toolsMode`, `configureSession`, `setSessionToolPolicy`, `steerTurn`, `unloadSession`, and `llmComplete`) and 15 events, reverse `tool.invoke` callbacks, `onUnexpectedExit`, and SHA-256 verified binary resolution (`mizar-sdk install` / `ensureMizarBinary`):
 
 ```sh title="Install and provision @mizar/sdk"
 pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.3.0/mizar-sdk-v0.3.0.tgz

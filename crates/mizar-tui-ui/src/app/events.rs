@@ -6,6 +6,7 @@ use super::{
 };
 use crate::reveal::RevealSlot;
 use crate::terminal::{ProgramStatusState, emit_terminal_progress};
+use mizar_client_core::{ui_format, ui_text};
 
 mod runtime;
 
@@ -151,7 +152,10 @@ impl AppState {
                 self.side_panel
                     .tab_changed(crate::side_panel::SidePanelTab::Stats);
                 self.anomalies.push(summary.clone());
-                self.push_notice(NoticeLevel::Warn, format!("轨迹告警：{summary}"));
+                self.push_notice(
+                    NoticeLevel::Warn,
+                    ui_format!("轨迹告警：{summary}", "Trace warning: {summary}"),
+                );
             }
             UiEvent::Flash(msg) => {
                 self.set_flash(msg);
@@ -207,20 +211,31 @@ impl AppState {
             }
             UiEvent::CompactionStarted { trigger } => {
                 let label = match trigger.as_str() {
-                    "manual" => "手动压缩中…",
-                    "overflow" => "溢出恢复压缩中…",
-                    "cold-cache" => "冷缓存整理中…",
-                    _ => "上下文压缩中…",
+                    "manual" => ui_text("手动压缩中…", "Compacting manually..."),
+                    "overflow" => ui_text("溢出恢复压缩中…", "Compacting after overflow..."),
+                    "cold-cache" => ui_text("冷缓存整理中…", "Cleaning cold cache..."),
+                    _ => ui_text("上下文压缩中…", "Compacting context..."),
                 };
                 self.set_compacting_state(label);
             }
             UiEvent::CompactionProgress { stage, delta_chars } => {
                 let status = match stage.as_str() {
-                    "pruned" => "压缩中 · 已剪枝大输出".to_string(),
-                    "prefill" => "压缩中 · prefill…".to_string(),
-                    "transcript" => "压缩中 · 整理记录…".to_string(),
-                    "summary" => format!("压缩中 · 摘要 {delta_chars} 字"),
-                    other => format!("压缩中 · {other}"),
+                    "pruned" => {
+                        ui_text("压缩中 · 已剪枝大输出", "Compacting · pruned large outputs")
+                            .to_string()
+                    }
+                    "prefill" => {
+                        ui_text("压缩中 · prefill…", "Compacting · prefill...").to_string()
+                    }
+                    "transcript" => {
+                        ui_text("压缩中 · 整理记录…", "Compacting · organizing history...")
+                            .to_string()
+                    }
+                    "summary" => ui_format!(
+                        "压缩中 · 摘要 {delta_chars} 字",
+                        "Compacting · {delta_chars} summary chars"
+                    ),
+                    other => ui_format!("压缩中 · {other}", "Compacting · {other}"),
                 };
                 self.set_compacting_state(status);
             }
@@ -283,20 +298,35 @@ impl AppState {
                 {
                     self.push_notice(
                         NoticeLevel::Warn,
-                        format!("第 {step} 步输出因达到 max_tokens 上限被截断，回复可能不完整"),
+                        ui_format!(
+                            "第 {step} 步输出因达到 max_tokens 上限被截断，回复可能不完整",
+                            "Step {step} truncated at max_tokens"
+                        ),
                     );
                 } else {
                     self.push_notice(
                         NoticeLevel::Warn,
-                        "输出因达到 max_tokens 上限被截断，回复可能不完整",
+                        ui_text(
+                            "输出因达到 max_tokens 上限被截断，回复可能不完整",
+                            "Response truncated at max_tokens",
+                        ),
                     );
                 }
             }
             UiTurnEndReason::MaxSteps => {
-                self.push_notice(NoticeLevel::Warn, "已达到最大执行步数上限，本轮提前结束");
+                self.push_notice(
+                    NoticeLevel::Warn,
+                    ui_text(
+                        "已达到最大执行步数上限，发送「继续」可获得新一轮预算继续推进",
+                        "Step limit reached. Send \"continue\" to resume.",
+                    ),
+                );
             }
             UiTurnEndReason::Cancelled => {
-                self.push_notice(NoticeLevel::Info, "已中断本轮生成");
+                self.push_notice(
+                    NoticeLevel::Info,
+                    ui_text("已中断本轮生成", "Generation interrupted"),
+                );
             }
             UiTurnEndReason::Error { .. } => {}
         }
@@ -330,7 +360,10 @@ impl AppState {
             return;
         };
         let seconds = delay_ms.div_ceil(1_000);
-        *retry_status = Some(format!("重试 {attempt}/{max_attempts} ({seconds}s)…"));
+        *retry_status = Some(ui_format!(
+            "重试 {attempt}/{max_attempts} ({seconds}s)…",
+            "Retry {attempt}/{max_attempts} ({seconds}s)..."
+        ));
         if reset_draft {
             *streaming_assistant_open = false;
             let draft = std::mem::take(&mut self.draft);

@@ -135,7 +135,6 @@ impl ActionCtx<'_> {
             AppAction::RefreshSidePanelData => request_panel_refresh(self.app),
             AppAction::OpenSettings(initial_query) => self.open_settings(initial_query),
             AppAction::ApplySetting { key, value } => self.apply_setting(key, value).await,
-            AppAction::SwitchScreenMode(next_mode) => self.change_screen_mode(next_mode),
             AppAction::SetMouseCapture(enabled) => self.set_mouse_capture(enabled),
             AppAction::OpenUrl(raw_url) => settings::open_external_link(self.app, &raw_url),
         }

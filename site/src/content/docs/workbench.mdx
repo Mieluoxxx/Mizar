@@ -1,25 +1,21 @@
 ---
 title: 终端工作台、快捷键与斜杠命令
-description: Fullscreen 与 Inline 双视口、右侧分栏、!/!! 本地 Bash、快捷键映射以及全部 24 个内置斜杠命令。
+description: 全屏 TUI、右侧分栏、!/!! 本地 Bash、快捷键映射以及全部 23 个内置斜杠命令。
 group: getting-started
 order: 2
 ---
 
-Mizar 的终端界面由纯前端状态机 `mizar-tui-ui` 与跨端宿主层 `mizar-client` 驱动，默认打开全屏交互工作台，同时支持把已完结轮次刷写回终端原生滚动区的行内模式。
+Mizar 使用全屏 TUI，按 `PageUp`、`PageDown` 回看消息。无需交互的单次任务可用 `mizar exec`。
 
-<DiagramEmbed
-  id="tui-modes"
-  caption="图 01：Fullscreen 默认双栏工作台（左）与 Inline 终端原生滚动视图（右），支持运行时 F3 / F2 热切换。"
-/>
+Linux 文本控制台（`TERM=linux` 或 `/dev/ttyN`）默认显示英文，自动主题使用 ANSI 16 色。可用 `MIZAR_TUI_LANG=en` 或 `MIZAR_TUI_LANG=zh` 指定界面语言，输入和回复不做翻译。
 
-## 双模视口与分栏诊断
+## 全屏工作台与分栏诊断
 
-- **Fullscreen（默认）**：占用 Alternate Screen，内置虚拟化 Markdown 渲染、词级 Diff、`TimelineRail`（终端宽度 `>= 60` 列且 `>= 2` 轮对话时自动出现，点击圆点直接跳转对应用户轮次）与右侧 `Ctrl+B` 分栏。
-- **Markdown 链接与终端原生 OSC 8 超链接**：支持行内、加粗/斜体嵌套与表格单元格中的 Markdown 链接渲染；链接元数据与 `ratatui::Buffer` 纯可见字符分离（不破坏中文宽字符列宽与划词复制），由 `HyperlinkBackend` 在 Fullscreen 帧差分与 Inline 原生 scrollback 中统一收发成对 `\x1b]8;id=mizar-...;{url}\x1b\\`，支持鼠标 Hover 高亮与点击打开，并严格拦截 `javascript:` 等危险协议。
+- **Fullscreen**：在支持时使用备用屏幕，内置虚拟化 Markdown 渲染、词级 Diff、`TimelineRail`（终端宽度 `>= 60` 列且 `>= 2` 轮对话时自动出现，点击圆点直接跳转对应用户轮次）与右侧 `Ctrl+B` 分栏。
+- **Markdown 链接与终端原生 OSC 8 超链接**：支持行内、加粗/斜体嵌套与表格单元格中的 Markdown 链接渲染；链接元数据与 `ratatui::Buffer` 纯可见字符分离（不破坏中文宽字符列宽与划词复制），由 `HyperlinkBackend` 在帧差分中收发成对 `\x1b]8;id=mizar-...;{url}\x1b\\`，支持鼠标 Hover 高亮与点击打开，并严格拦截 `javascript:` 等危险协议。
 - **四态工具圆灯与分级展开卡片**：每条工具调用均展示 4 态圆形状态灯——参数接收中显示灰色空心圈 `○`（`Drafting`），执行中就地转为黄色实心圆 `●`（`Running`），成功为绿色 `●`（`Done`），失败或被拦截为红色 `●`（`Error`/`Blocked`）。默认折叠状态下每张工具卡片严格占 **1 行标题**（零正文预览行）；在 `/settings` 中开启「展开工具详情」（`ui.verboseExpanded`）后按工具类型分级展开——`bash` 保留尾部输出、`read`/`grep` 仅预览头部、`edit`/`write` 优先展示彩色 diff 并抑制冗余回执，每张展开卡片以 `╰` 收口。截断或按 `Esc` 取消时未派发草稿自动收为红灯。
-- **底部四象限状态区**：输入框顶边左显示实时运行状态与瞬时吞吐速率、右显示当前模型 `[思考强度]` 与 `ctx` 占比；最底一行左显示工作区路径与 Git 分支/脏标（以及 `[Inline]` / `[原生选区]` / `[回看中]` 条件徽章或瞬时 Flash 通知，不展示审批徽章），右贴边展示全局快捷键提示。
+- **底部四象限状态区**：输入框顶边左显示实时运行状态与瞬时吞吐速率、右显示当前模型 `[思考强度]` 与 `ctx` 占比；最底一行左显示工作区路径与 Git 分支/脏标（以及 `[原生选区]` / `[回看中]` 条件徽章或瞬时 Flash 通知，不展示审批徽章），右贴边展示全局快捷键提示。
 - **后台搜索工具自动补齐**：TUI 启动时会在后台并发按需安装 `rg` 与 `fd` 至 `~/.mizar/bin`（直连慢速或停滞自动切换 `ghfast.top` 镜像），`grep` 复用同一次安装过程，也可通过 `mizar install-tools` 提前安装。
-- **Inline（`--inline` / `/view inline`）**：保留 7~14 行底部紧凑交互框，空闲时把已完成轮次推入终端原生 scrollback，支持终端自带 `Cmd+F` 搜索与原生划词，且默认关闭鼠标捕捉（`mouse_capture=false`）。
 - **右侧分栏面板（`Ctrl+B` / `/panel`）**：终端宽度 `>= 96` 列时显示，默认 42 列（最小 30 列，可用鼠标拖拽分隔线调宽），包含 `Ctx`（上下文占用与 TTFT / TPS）、`File`、`Tool`、`Stat` 等视图。
 - **鼠标划词放行（`F2` / `/mouse`）**：Fullscreen 下默认启用应用内拖拽复制；按 `F2` 临时暂停鼠标捕捉后，可直接用终端自身组合键（如 macOS `Option+Drag` / iTerm2 划词）复制跨区文本。
 
@@ -47,7 +43,6 @@ Mizar 的终端界面由纯前端状态机 `mizar-tui-ui` 与跨端宿主层 `mi
 | `Ctrl+B` | 展开/折叠右侧分栏面板 | 等价于 `/panel`（需终端宽 `>= 96` 列） |
 | `Ctrl+L` | 打开交互式模型与 Provider 选择器 | 等价于 `/model` |
 | `F2` | 切换鼠标捕捉（放行终端原生划词复制） | 等价于 `/mouse` |
-| `F3` | 热切换 Fullscreen / Inline 双模视口 | 等价于 `/view` |
 | `Ctrl+W` / `Ctrl+K` | 向前删词 / 删至行尾 | — |
 | `Ctrl+Z` / `Ctrl+Y` | 词级撤销 / KillRing 粘回（yank） | — |
 | `Ctrl+R` / `Ctrl+E` / `Ctrl+G` | 历史模糊搜索 / 就地展开折叠粘贴块 / 调用 `$EDITOR` 编辑草稿 | 受 `VISUAL` / `EDITOR` 环境变量影响 |
@@ -57,9 +52,9 @@ Mizar 的终端界面由纯前端状态机 `mizar-tui-ui` 与跨端宿主层 `mi
 | `PageUp` / `PageDown` / `Ctrl+U` / `Ctrl+Home` / `Ctrl+End` | 按页上下滚动 / 向上翻页 / 跳至对话顶部与底部 | `Esc` 可清除选区、关闭弹窗、中断生成或清空输入 |
 | `?`（空输入框） | 打开快捷键与命令帮助面板 | 等价于 `/help` |
 
-## 内置斜杠命令全表（24 个）
+## 内置斜杠命令全表（23 个）
 
-在输入框输入 `/` 即弹出实时模糊过滤面板；除下列 **24 个内置命令**外，已加载的技能也可通过 `/<skill-name>` 直接调用：
+在输入框输入 `/` 即弹出实时模糊过滤面板；除下列 **23 个内置命令**外，已加载的技能也可通过 `/<skill-name>` 直接调用：
 
 | 命令 | 别名 | 参数 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -81,12 +76,11 @@ Mizar 的终端界面由纯前端状态机 `mizar-tui-ui` 与跨端宿主层 `mi
 | `/skills` | — | 无 | 打开交互式技能列表与选择器 |
 | `/instructions` | — | 无 | 查看启动期静态加载的 `AGENTS.md` / `CLAUDE.md` 路径与字节预算 |
 | `/tree` | — | 无 | 查看会话时间线并在任意历史序列点分叉出新会话 |
-| `/view` | — | `[fullscreen\|inline]` | 热切换双模视口（`F3`） |
 | `/mouse` | — | 无 | 切换鼠标捕捉与原生划词模式（`F2`） |
 | `/stats` | — | 无 | 查看当前会话 Token、吞吐率与耗时统计 |
 | `/export` | — | `[path]` | 将当前会话轨迹导出为 JSONL 文件 |
 | `/clear` | `/new` | 无 | 开启全新空会话 |
-| `/exit` | `/quit`, `/q` | 无 | 退出工作台并在 stderr 打印恢复命令（`mizar --resume <id>`） |
+| `/exit` | `/quit`, `/q` | 无 | 退出工作台并打印保留启动权限的恢复命令（`mizar -s <id>`） |
 
 ## 主题与视觉强调（`pi-emphasis`）
 

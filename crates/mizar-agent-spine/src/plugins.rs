@@ -153,7 +153,7 @@ pub(crate) enum ModuleSpec {
 }
 
 impl ModuleSpec {
-    fn meta(&self) -> (&'static str, &'static str, &'static str) {
+    pub(crate) fn meta(&self) -> (&'static str, &'static str, &'static str) {
         match *self {
             #[cfg(feature = "coding")]
             Self::ToolsCoding(_) => (

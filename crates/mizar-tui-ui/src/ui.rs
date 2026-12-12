@@ -19,9 +19,7 @@ mod tool_card;
 mod transcript;
 mod welcome;
 
-pub use transcript::build_item_lines_for_scrollback_at;
 pub(crate) use welcome::WelcomeCache;
-pub use welcome::build_welcome_lines_for_scrollback;
 
 pub(crate) const BRAILLE_SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -209,7 +207,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
         paint_selection_overlay(frame.buffer_mut(), &app.selection, &app.theme);
         snapshot_buffer(&mut app.frame.last_buffer, frame.buffer_mut());
     } else if !app.frame.link_map.is_empty() || app.frame.last_buffer.is_some() {
-        // Inline 模式下仅在存在超链接或上一帧存在超链接（需要为移除的 OSC 8 补写本帧文本）时快照
+        // 禁用选区时仅在存在超链接或上一帧存在超链接（需要为移除的 OSC 8 补写本帧文本）时快照
         snapshot_buffer(&mut app.frame.last_buffer, frame.buffer_mut());
     }
 }

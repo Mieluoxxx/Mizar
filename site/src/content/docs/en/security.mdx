@@ -27,6 +27,8 @@ Enabling `"restrictToWorkspace": true` in `settings.json` confines all built-in 
 
 Implemented by `ApprovalGatePlugin` (`mizar-client`) on the `tools/pre-execute` waterfall:
 
+Project settings cannot relax global `ask`, tool allowlists or workspace restrictions. Under `ask`, exec starts normally but denies non-read-only calls at execution time. Use `--no-approve` for a trusted run only. Neither approval flag changes the settings file. Read-only mode disables MCP and codemode; `--only-mcp` explicitly adds selected servers, which may expose mutating tools.
+
 - **Activation**: Pass `--approve` on launch, set `ui.approvalMode: "ask"`, or toggle interactively via `/approval ask` (`/approval auto` restores auto-run).
 - **Gated Tools**: Read-only tools (`read`, `grep`, `find`) run without prompts. Every mutating or execution tool — **`write`, `edit`, `bash`, `codemode`, and mutating MCP tools** — requires approval (including nested mutating tool calls triggered inside `codemode`).
 - **Four Approval Actions**:

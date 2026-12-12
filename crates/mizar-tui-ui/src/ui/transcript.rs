@@ -1,6 +1,6 @@
-//! 对话流虚拟化渲染、Inline scrollback 行构建与流式 Markdown 增量前缀缓存。
+//! 对话流虚拟化渲染与流式 Markdown 增量前缀缓存。
 
-use std::collections::HashMap;
+use mizar_client_core::ui_format;
 use std::sync::Arc;
 
 use ratatui::Frame;
@@ -9,11 +9,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::chrome::render_inline_pills;
-use super::tool_card::{ToolGroupCtx, build_tool_lines, compute_tool_group_ctx};
+use super::tool_card::{build_tool_lines, compute_tool_group_ctx};
 use super::welcome::cached_welcome_section;
-use crate::app::{
-    AppState, AssistantRows, ChatItem, ItemRenderKey, NoticeLevel, ToolExtraMeta, truncate_display,
-};
+use crate::app::{AppState, AssistantRows, ChatItem, ItemRenderKey, NoticeLevel, truncate_display};
 use crate::emphasis::EmphasisConfig;
 use crate::markdown::{
     RenderedLine, extend_rendered_lines_reindexed, extend_rendered_lines_with_base,
@@ -22,91 +20,11 @@ use crate::markdown::{
 };
 use crate::reveal::RevealSlot;
 use crate::selection::SelectionPane;
-use crate::terminal::ScreenMode;
 use crate::theme::Theme;
 use crate::timeline_rail::{
     RAIL_MIN_TERMINAL_WIDTH, RAIL_MIN_TURNS, RAIL_WIDTH, build_timeline_snapshot,
     compute_rail_geometry, render_timeline_rail,
 };
-
-#[allow(clippy::too_many_arguments)]
-fn build_item_lines(
-    item: &ChatItem,
-    extra: Option<&ToolExtraMeta>,
-    group_ctx: ToolGroupCtx,
-    width: usize,
-    theme: &Theme,
-    emphasis: &EmphasisConfig,
-    show_thinking: bool,
-    verbose_expanded: bool,
-) -> Vec<RenderedLine> {
-    let w = width.max(12);
-    match item {
-        ChatItem::User { text } => build_user_lines(text, w, theme),
-        ChatItem::Assistant { reasoning, text } => build_assistant_lines(
-            reasoning,
-            if show_thinking {
-                reasoning.as_str()
-            } else {
-                ""
-            },
-            text.as_str(),
-            show_thinking,
-            w,
-            theme,
-            emphasis,
-        ),
-        ChatItem::ToolCall {
-            name,
-            args_summary,
-            status,
-            output_preview,
-            ..
-        } => build_tool_lines(
-            name,
-            args_summary,
-            *status,
-            output_preview,
-            extra,
-            verbose_expanded,
-            group_ctx,
-            w,
-            theme,
-        ),
-        ChatItem::Notice { level, text } => build_notice_lines(*level, text, w, theme, emphasis),
-    }
-}
-
-/// 在完整条目切片上下文中将第 `idx` 条渲染为 Inline scrollback 行序列，保持连续工具卡片分组去空行与超链接元数据一致。
-#[allow(clippy::too_many_arguments)]
-pub fn build_item_lines_for_scrollback_at(
-    items: &[ChatItem],
-    idx: usize,
-    tool_extras: &HashMap<String, ToolExtraMeta>,
-    width: usize,
-    theme: &Theme,
-    emphasis: &EmphasisConfig,
-    show_thinking: bool,
-    verbose_expanded: bool,
-) -> Vec<RenderedLine> {
-    let Some(item) = items.get(idx) else {
-        return Vec::new();
-    };
-    let (extra, group_ctx) = match item {
-        ChatItem::ToolCall { id, .. } => (tool_extras.get(id), compute_tool_group_ctx(items, idx)),
-        _ => (None, ToolGroupCtx { is_group_end: true }),
-    };
-    build_item_lines(
-        item,
-        extra,
-        group_ctx,
-        width,
-        theme,
-        emphasis,
-        show_thinking,
-        verbose_expanded,
-    )
-}
 
 fn prepare_item(app: &mut AppState, idx: usize, width: usize) -> Option<Arc<Vec<RenderedLine>>> {
     let theme = &app.theme;
@@ -252,15 +170,8 @@ fn measure_row(app: &mut AppState, idx: usize, width: usize) -> usize {
 
 pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut AppState) {
     let total_items = app.items.len();
-    let start_item = if app.viewport.screen_mode == ScreenMode::Inline {
-        app.viewport.inline_committed_items.min(total_items)
-    } else {
-        0
-    };
-    let first_turn = app.user_items.partition_point(|&idx| idx < start_item);
-    let user_turn_count = app.user_items.len() - first_turn;
+    let user_turn_count = app.user_items.len();
     let reserve_rail = app.features.timeline_rail
-        && app.viewport.screen_mode == ScreenMode::Fullscreen
         && area.width >= RAIL_MIN_TERMINAL_WIDTH
         && area.height >= 3
         && user_turn_count >= RAIL_MIN_TURNS;
@@ -275,38 +186,13 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
 
     let width_usize = content_area.width.max(1) as usize;
 
-    if app.viewport.screen_mode == ScreenMode::Inline
-        && !app.items.is_empty()
-        && start_item >= total_items
-    {
-        let hint = Line::from(vec![
-            Span::styled(
-                " ↑ 历史回复已归档至终端原生滚动区 ",
-                Style::default().fg(app.theme.text_dim),
-            ),
-            Span::styled("│ F3 切回全屏", Style::default().fg(app.theme.accent)),
-        ]);
-        frame.buffer_mut().set_line(
-            content_area.x,
-            content_area.y + content_area.height.saturating_sub(1),
-            &hint,
-            content_area.width,
-        );
-        return;
-    }
-
-    // 全屏模式始终在顶部保留欢迎页序言；Inline 模式仅在空会话时于视口内渲染欢迎页
-    let welcome = (app.viewport.screen_mode == ScreenMode::Fullscreen || app.items.is_empty())
-        .then(|| cached_welcome_section(app, width_usize, usize::from(content_area.height)));
-    let welcome_total_lines = welcome
-        .as_ref()
-        .map_or(0, |w| w.lines.len() + usize::from(start_item < total_items));
+    let welcome = cached_welcome_section(app, width_usize, usize::from(content_area.height));
+    let welcome_total_lines = welcome.lines.len() + usize::from(total_items > 0);
     // 在重新估算前记录锚点：窗口宽度、侧栏或折叠状态变化后仍显示同一条消息。
     let anchor = (!app.viewport.auto_scroll)
         .then(|| app.item_cache.anchor(app.viewport.scroll_from_top))
         .flatten();
     app.item_cache.configure(
-        start_item,
         width_usize,
         app.emphasis,
         app.show_thinking,
@@ -340,14 +226,14 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
     let mut budget = view + view.min(12);
     if app.viewport.auto_scroll {
         // 从底部向上按真实高度填满一屏，绝不依赖尚未校正的历史估值。
-        for idx in (start_item..total_items).rev() {
+        for idx in (0..total_items).rev() {
             budget = budget.saturating_sub(measure_row(app, idx, width_usize));
             if budget == 0 {
                 break;
             }
         }
     } else {
-        let anchor = anchor.filter(|&(i, _)| (start_item..total_items).contains(&i));
+        let anchor = anchor.filter(|&(i, _)| i < total_items);
         let (first, within) = anchor.unwrap_or_else(|| {
             let row = app
                 .viewport
@@ -369,7 +255,7 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
         }
         // 回看时预热上方邻近条目；接近末尾则补足不足一屏的剩余空间。
         let mut above = budget.max(4);
-        for idx in (start_item..first).rev() {
+        for idx in (0..first).rev() {
             above = above.saturating_sub(measure_row(app, idx, width_usize));
             if above == 0 {
                 break;
@@ -391,12 +277,12 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
     let max_scroll = total_lines.saturating_sub(usize::from(content_area.height));
     if app.features.timeline_rail {
         let first_below = if scroll_top < welcome_total_lines {
-            start_item
+            0
         } else {
             app.item_cache.item_at(scroll_top - welcome_total_lines) + 1
         };
         app.frame.timeline_snap = build_timeline_snapshot(
-            &app.user_items[first_turn..],
+            &app.user_items,
             welcome_total_lines,
             scroll_top,
             max_scroll,
@@ -413,7 +299,7 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
     let buf = frame.buffer_mut();
     let sticky_rows: usize = if show_sticky {
         if let Some(pinned_idx) = app.frame.timeline_snap.pinned_idx
-            && let ChatItem::User { text } = &app.items[app.user_items[first_turn + pinned_idx]]
+            && let ChatItem::User { text } = &app.items[app.user_items[pinned_idx]]
         {
             let sticky_rect = Rect::new(content_area.x, content_area.y, content_area.width, 1);
             let sticky_bg = if app.theme.card_bg != Color::Reset {
@@ -459,10 +345,7 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
                 break;
             }
             let y = content_area.y + row_off as u16;
-            let rl = welcome
-                .as_ref()
-                .and_then(|w| w.lines.get(line_idx))
-                .unwrap_or(&empty_rl);
+            let rl = welcome.lines.get(line_idx).unwrap_or(&empty_rl);
             let (end, _) = buf.set_line(content_area.x, y, &rl.line, content_area.width);
             app.frame
                 .link_map
@@ -527,8 +410,7 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
         item_start += count;
     }
 
-    if let Some(welcome) = welcome.as_ref()
-        && let Some(chip_line_idx) = welcome.chips_line_idx
+    if let Some(chip_line_idx) = welcome.chips_line_idx
         && chip_line_idx >= scroll_top + sticky_rows
         && chip_line_idx - scroll_top < view_h
     {
@@ -554,7 +436,7 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
             app.frame
                 .timeline_snap
                 .save_targets(geo.window_start..geo.window_end, |turn| {
-                    welcome_total_lines + app.item_cache.top(app.user_items[first_turn + turn])
+                    welcome_total_lines + app.item_cache.top(app.user_items[turn])
                 });
             render_timeline_rail(
                 frame.buffer_mut(),
@@ -672,7 +554,10 @@ fn waiting_line(theme: &Theme) -> RenderedLine {
 fn collapsed_reasoning(lines: usize, width: usize, theme: &Theme) -> Vec<RenderedLine> {
     wrap_styled_spans_rich(
         vec![Span::styled(
-            format!("┆ 思考过程已折叠 ({lines} 行，按 Ctrl+O 展开)"),
+            ui_format!(
+                "┆ 思考过程已折叠 ({lines} 行，按 Ctrl+O 展开)",
+                "Reasoning folded ({lines} lines, Ctrl+O to expand)"
+            ),
             Style::default()
                 .fg(theme.text_dim)
                 .add_modifier(Modifier::ITALIC),

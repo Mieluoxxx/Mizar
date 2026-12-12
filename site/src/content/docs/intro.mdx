@@ -5,10 +5,10 @@ group: getting-started
 order: 1
 ---
 
-Mizar 是基于自研 **Cordis 微内核（32 个 Cargo Crate：27 个运行时/插件 + 5 个纯核心）** 构建的 Rust 终端 AI 编程 Agent，唯一可执行入口为 `mizar`。系统围绕「流式推理 → 并行/串行工具执行 → 只追加 JSONL 会话持久化 → KV Cache 前缀稳定」主循环设计，同时提供交互式双模 TUI 工作台、确定性无头 `exec` 模式以及长驻 stdio JSON-RPC 2.0 桥接模式 `mizar bridge`。
+Mizar 是基于自研 **Cordis 微内核（32 个 Cargo Crate：27 个运行时/插件 + 5 个纯核心）** 构建的 Rust 终端 AI 编程 Agent，唯一可执行入口为 `mizar`。系统围绕「流式推理 → 并行/串行工具执行 → 只追加 JSONL 会话持久化 → KV Cache 前缀稳定」主循环设计，同时提供交互式全屏 TUI 工作台、确定性无头 `exec` 模式以及长驻 stdio JSON-RPC 2.0 桥接模式 `mizar bridge`。
 
 <Callout type="info" title="架构对齐说明">
-  本手册对应当前 **32-Crate Cordis 微内核架构（v0.3.0）**：对齐 Cordis 论文不变量（<code>arXiv:2608.25512</code>）、默认 <code>MinimalCoding</code> 4 核心工具、按需激活 QuickJS <code>codemode</code>（含事务 <code>store()</code> 与失败恢复摘要）、<code>&lt;available_skills&gt;</code> <code>&lt;location&gt;</code> 技能指针、热缓存感知尾部剪枝与 <code>Compaction B-5</code> 护栏、宽容单会话 JSONL + SHA-256 Blob + OS 内核 <code>flock</code> 写租约、Fullscreen/Inline 成对 OSC 8 超链接、全链路 <code>traceId</code> 错误诊断，以及支持多会话隔离、内核密钥脱敏与步间插话的 <code>mizar bridge</code>（JSON-RPC 2.0 v1.0 / 27 RPC）。
+  本手册对应当前 **32-Crate Cordis 微内核架构（v0.3.0）**：对齐 Cordis 论文不变量（<code>arXiv:2608.25512</code>）、默认 <code>MinimalCoding</code> 4 核心工具、按需激活 QuickJS <code>codemode</code>（含事务 <code>store()</code> 与失败恢复摘要）、<code>&lt;available_skills&gt;</code> <code>&lt;location&gt;</code> 技能指针、热缓存感知尾部剪枝与 <code>Compaction B-5</code> 护栏、宽容单会话 JSONL + SHA-256 Blob + OS 内核 <code>flock</code> 写租约、成对 OSC 8 超链接、全链路 <code>traceId</code> 错误诊断，以及支持多会话隔离、内核密钥脱敏与步间插话的 <code>mizar bridge</code>（JSON-RPC 2.0 v1.0 / 27 RPC）。
 </Callout>
 
 ## 安装
@@ -86,12 +86,12 @@ mizar exec "解释 Cargo.toml 中的工作区结构"`,
 
 | 运行入口 | 适用场景 | 交互与协议能力 | 上下文与持久化 |
 | :--- | :--- | :--- | :--- |
-| `mizar [OPTIONS]` | 日常研发、多轮重构、代码审查 | Fullscreen / Inline 双视口、OSC 8 原生超链接、`!` / `!!` 本地命令、`--approve` 审批弹窗 | 默认按 `cwd` 分桶惰性写入 `~/.mizar/sessions/`（受 OS `flock` 单写者保护，`--no-persist` 关闭） |
-| `mizar exec [OPTIONS] [<prompt>]` | CI 流水线、自动化评测、脚本批处理 | 无交互，支持纯文本或实时刷新的 NDJSON 事件流（`--json`） | 支持 `--isolated`、`--timeout`、`--context-window`、`--trace-out` 与标准退出码 |
-| `mizar bridge [OPTIONS]` | 桌面端、编辑器与自定义多会话宿主（配套 `@mizar/sdk`） | 严格 `\n` 切分 NDJSON JSON-RPC 2.0（v1.0）：27 正向 RPC、14 事件流、反向 `tool.invoke` / `yieldTurn` 与 `turn.steer` | 支持 `--tools-mode`、每会话隔离 `cwd`/`env`、内核 `secretEnv` 脱敏、差量工具策略与空闲 `session.unload` |
+| `mizar [OPTIONS]` | 日常研发、多轮重构、代码审查 | 全屏 TUI、OSC 8 原生超链接、`!` / `!!` 本地命令、`--approve` 审批弹窗 | 默认按 `cwd` 分桶惰性写入 `~/.mizar/sessions/`（受 OS `flock` 单写者保护，`--no-persist` 关闭） |
+| `mizar exec [OPTIONS] [<prompt>]` | CI 流水线、自动化评测、脚本批处理 | 无交互，支持纯文本、单对象 JSON（`--output-format json`）或实时刷新的 NDJSON 事件流（`--json`） | 支持 `--isolated`、`--timeout`、`--context-window`、`--trace-out` 与标准退出码 |
+| `mizar bridge [OPTIONS]` | 桌面端、编辑器与自定义多会话宿主（配套 `@mizar/sdk`） | 严格 `\n` 切分 NDJSON JSON-RPC 2.0（v1.0）：27 正向 RPC、15 事件流、反向 `tool.invoke` / `yieldTurn` 与 `turn.steer` | 支持 `--tools-mode`、每会话隔离 `cwd`/`env`、内核 `secretEnv` 脱敏、差量工具策略与空闲 `session.unload` |
 
 <Callout type="tip" title="无显式路由时的行为">
-  未配置模型路由时启动报错。离线演示请用 <code>mizar --mock</code> 或 <code>mizar bridge --mock</code>；无头 <code>exec</code> 必须配置真实路由。
+  未配置模型路由时启动报错。离线演示请用 <code>mizar --mock</code> 或 <code>mizar bridge --mock</code>；无头模式也支持 <code>mizar exec --mock</code>。
 </Callout>
 
 ## 继续阅读
@@ -99,7 +99,7 @@ mizar exec "解释 Cargo.toml 中的工作区结构"`,
 <CardGroup>
   <DocCard
     title="终端工作台"
-    description="掌握 Fullscreen / Inline 双视口、右侧诊断栏、!/!! 本地 Bash 与全量快捷键及 24 个斜杠命令。"
+    description="掌握 全屏 TUI、右侧诊断栏、!/!! 本地 Bash 与全量快捷键及 23 个斜杠命令。"
     slug="workbench"
   />
   <DocCard

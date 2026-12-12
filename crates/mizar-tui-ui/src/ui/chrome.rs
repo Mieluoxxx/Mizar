@@ -1,5 +1,6 @@
 //! 输入框、排队待发送条与底部状态栏渲染。
 
+use mizar_client_core::{ui_format, ui_text};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect, Size};
 use ratatui::style::{Modifier, Style};
@@ -14,7 +15,6 @@ use crate::app::{
 use crate::editor::display_width;
 use crate::markdown::spans_display_width;
 use crate::selection::SelectionPane;
-use crate::terminal::ScreenMode;
 use crate::theme::{Theme, mix_oklab};
 
 use crate::app::IGNITION_DURATION;
@@ -30,19 +30,25 @@ pub(super) fn render_queued_strip(frame: &mut Frame<'_>, area: Rect, app: &AppSt
         let hint = truncate_display(&items[0].text, avail_of(area, 16));
         lines.push(Line::from(vec![
             Span::styled(
-                format!(" ↳ 队列({count}) "),
+                ui_format!(" ↳ 队列({count}) ", " Queue ({count}) "),
                 Style::default()
                     .fg(theme.warning)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("{hint}  ↑ 选择 · Alt+↑ 直接撤回"),
+                ui_format!(
+                    "{hint}  ↑ 选择 · Alt+↑ 直接撤回",
+                    "{hint}  Up: select · Alt+Up: recall"
+                ),
                 Style::default().fg(theme.text_muted),
             ),
         ]));
     } else {
-        let marker = format!(" ↳ 队列({count}) ");
-        let help = " ↑↓ 选择 · ⏎ 编辑 · Alt+↑ 直接撤 · Del 丢弃 · Esc 关闭 ";
+        let marker = ui_format!(" ↳ 队列({count}) ", " Queue ({count}) ");
+        let help = ui_text(
+            " ↑↓ 选择 · ⏎ 编辑 · Alt+↑ 直接撤 · Del 丢弃 · Esc 关闭 ",
+            " Up/Down: select · Enter: edit · Alt+Up: recall · Del: drop · Esc: close ",
+        );
         let mut header = vec![Span::styled(
             marker.clone(),
             Style::default()
@@ -145,7 +151,10 @@ pub(super) fn render_input_box(
     match bash_mode {
         Some(BashInputMode::Context) => {
             left_spans.push(Span::styled(
-                " ! Bash (载入上下文 · Esc 退出) ",
+                ui_text(
+                    " ! Bash (载入上下文 · Esc 退出) ",
+                    " ! Bash (in context, Esc: exit) ",
+                ),
                 Style::default()
                     .fg(theme.success)
                     .add_modifier(Modifier::BOLD),
@@ -153,18 +162,23 @@ pub(super) fn render_input_box(
         }
         Some(BashInputMode::NoContext) => {
             left_spans.push(Span::styled(
-                " !! Bash (不载入上下文 · Esc 退出) ",
+                ui_text(
+                    " !! Bash (不载入上下文 · Esc 退出) ",
+                    " !! Bash (local only, Esc: exit) ",
+                ),
                 Style::default().fg(theme.text_muted),
             ));
         }
         None if app.compaction_status().is_some() => {
-            let detail = app.compaction_status().unwrap_or("上下文压缩中");
+            let detail = app
+                .compaction_status()
+                .unwrap_or(ui_text("上下文压缩中", "Compacting context"));
             left_spans.push(Span::styled(
                 format!(" {spinner} {detail}"),
                 Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
             ));
             left_spans.push(Span::styled(
-                " (Esc 取消) ",
+                ui_text(" (Esc 取消) ", " (Esc: cancel) "),
                 Style::default().fg(theme.text_dim),
             ));
         }
@@ -176,13 +190,15 @@ pub(super) fn render_input_box(
                     .add_modifier(Modifier::BOLD),
             ));
             left_spans.push(Span::styled(
-                " (Esc 取消) ",
+                ui_text(" (Esc 取消) ", " (Esc: cancel) "),
                 Style::default().fg(theme.text_dim),
             ));
         }
         None => match &app.activity {
             ActivityState::Agent { retry_status, .. } => {
-                let detail = retry_status.as_deref().unwrap_or("生成中");
+                let detail = retry_status
+                    .as_deref()
+                    .unwrap_or(ui_text("生成中", "Generating"));
                 left_spans.push(Span::styled(
                     format!(" {spinner} {detail}"),
                     Style::default()
@@ -197,7 +213,10 @@ pub(super) fn render_input_box(
                 }
                 if area.width >= 104 {
                     left_spans.push(Span::styled(
-                        " (Enter 排队 · Ctrl+Enter 插队 · Esc 暂停) ",
+                        ui_text(
+                            " (Enter 排队 · Ctrl+Enter 插队 · Esc 暂停) ",
+                            " (Enter: queue, Ctrl+Enter: send now, Esc: stop) ",
+                        ),
                         Style::default().fg(theme.text_dim),
                     ));
                 } else {
@@ -206,12 +225,24 @@ pub(super) fn render_input_box(
             }
             _ => {
                 let (status_text, status_color) = match &app.last_turn_end_reason {
-                    None | Some(UiTurnEndReason::Completed) => ("● 就绪", theme.success),
-                    Some(UiTurnEndReason::Yielded) => ("● 等待响应", theme.accent),
-                    Some(UiTurnEndReason::Truncated) => ("⚠ 输出截断", theme.warning),
-                    Some(UiTurnEndReason::MaxSteps) => ("⚠ 步数上限", theme.warning),
-                    Some(UiTurnEndReason::Cancelled) => ("● 已中断", theme.text_muted),
-                    Some(UiTurnEndReason::Error { .. }) => ("✗ 请求失败", theme.error),
+                    None | Some(UiTurnEndReason::Completed) => {
+                        (ui_text("● 就绪", "Ready"), theme.success)
+                    }
+                    Some(UiTurnEndReason::Yielded) => {
+                        (ui_text("● 等待响应", "Waiting"), theme.accent)
+                    }
+                    Some(UiTurnEndReason::Truncated) => {
+                        (ui_text("⚠ 输出截断", "Truncated"), theme.warning)
+                    }
+                    Some(UiTurnEndReason::MaxSteps) => {
+                        (ui_text("⚠ 步数上限", "Step limit"), theme.warning)
+                    }
+                    Some(UiTurnEndReason::Cancelled) => {
+                        (ui_text("● 已中断", "Interrupted"), theme.text_muted)
+                    }
+                    Some(UiTurnEndReason::Error { .. }) => {
+                        (ui_text("✗ 请求失败", "Request failed"), theme.error)
+                    }
                 };
                 left_spans.push(Span::styled(
                     format!(" {status_text}"),
@@ -222,13 +253,13 @@ pub(super) fn render_input_box(
                 let images = app.input.image_count();
                 if images > 0 {
                     left_spans.push(Span::styled(
-                        format!(" · 已附 {images} 图"),
+                        ui_format!(" · 已附 {images} 图", " · Images: {images}"),
                         Style::default().fg(theme.text_muted),
                     ));
                 }
                 if app.input.has_collapsed_pastes() {
                     left_spans.push(Span::styled(
-                        " · 粘贴块 Ctrl+E",
+                        ui_text(" · 粘贴块 Ctrl+E", " · Paste: Ctrl+E"),
                         Style::default().fg(theme.text_muted),
                     ));
                 }
@@ -344,8 +375,13 @@ pub(super) fn render_input_box(
     let buf = frame.buffer_mut();
 
     if is_empty {
-        let placeholder =
-            truncate_display("输入消息、/ 命令或 @ 文件引用…", text_rect.width as usize);
+        let placeholder = truncate_display(
+            ui_text(
+                "输入消息、/ 命令或 @ 文件引用…",
+                "Message, / command or @ file...",
+            ),
+            text_rect.width as usize,
+        );
         buf.set_stringn(
             text_rect.x,
             text_rect.y,
@@ -544,14 +580,24 @@ pub(super) fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &mut App
     // 右侧固定全局快捷键提示，随可用宽度逐级退场，至少保底 `? 帮助`
     let right_parts: Vec<&'static str> = if avail >= 86 {
         if app.features.side_panel {
-            vec!["Ctrl+O 思考", "Ctrl+B 侧栏", "? 帮助"]
+            vec![
+                ui_text("Ctrl+O 思考", "Ctrl+O Reasoning"),
+                ui_text("Ctrl+B 侧栏", "Ctrl+B Panel"),
+                ui_text("? 帮助", "? Help"),
+            ]
         } else {
-            vec!["Ctrl+O 思考", "? 帮助"]
+            vec![
+                ui_text("Ctrl+O 思考", "Ctrl+O Reasoning"),
+                ui_text("? 帮助", "? Help"),
+            ]
         }
     } else if avail >= 64 {
-        vec!["Ctrl+O 思考", "? 帮助"]
+        vec![
+            ui_text("Ctrl+O 思考", "Ctrl+O Reasoning"),
+            ui_text("? 帮助", "? Help"),
+        ]
     } else if avail >= 36 {
-        vec!["? 帮助"]
+        vec![ui_text("? 帮助", "? Help")]
     } else {
         Vec::new()
     };
@@ -594,14 +640,14 @@ pub(super) fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &mut App
         }
     } else {
         let mut badges: Vec<(&'static str, ratatui::style::Color)> = Vec::new();
-        if app.viewport.screen_mode == ScreenMode::Inline {
-            badges.push(("[Inline · F3]", theme.info));
-        }
-        if !app.viewport.mouse_capture_enabled {
-            badges.push(("[原生选区 · F2]", theme.info));
+        if !app.viewport.mouse_capture_enabled && !crate::terminal::is_linux_console() {
+            badges.push((
+                ui_text("[原生选区 · F2]", "[Native selection · F2]"),
+                theme.info,
+            ));
         }
         if !app.viewport.auto_scroll {
-            badges.push(("[回看中 · End]", theme.info));
+            badges.push((ui_text("[回看中 · End]", "[History · End]"), theme.info));
         }
 
         let mut chosen_badges = Vec::new();

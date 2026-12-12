@@ -21,7 +21,7 @@
 
 ---
 
-**Mizar** is a 32-crate Rust workspace built on the [`cordis`](docs/cordis-paradigm.md) plugin microkernel (`arXiv:2608.25512`), delivering a single `mizar` binary that serves three first-class modes: an interactive dual-viewport TUI workbench, a deterministic headless `exec` runner for CI/evals, and a multi-session stdio JSON-RPC 2.0 `bridge` host for external applications.
+**Mizar** is a 32-crate Rust workspace built on the [`cordis`](docs/cordis-paradigm.md) plugin microkernel (`arXiv:2608.25512`), delivering a single `mizar` binary that serves three first-class modes: an interactive fullscreen TUI workbench, a deterministic headless `exec` runner for CI/evals, and a multi-session stdio JSON-RPC 2.0 `bridge` host for external applications.
 
 ### Quick Start
 
@@ -37,6 +37,7 @@ Or build from source (requires **Rust 1.98.0+**, edition 2024, pinned in [`rust-
 
 ```sh
 # Offline TUI demo (no model credentials required)
+# Linux virtual consoles default to English. Override with MIZAR_TUI_LANG=en or zh.
 cargo run -p mizar-tui --bin mizar -- --mock --read-only
 
 # Connect directly with an API key
@@ -57,7 +58,7 @@ cargo install --locked --path crates/mizar-tui
 - **KV-Cache-First Context Engineering**: Built around strict prompt-prefix stability—a minimal 4-tool default (`read`/`bash`/`edit`/`write`), startup-static `AGENTS.md` / `CLAUDE.md` budgeting (`64 KiB`), on-demand `tool_search` and `<available_skills>` (`SKILL.md`) pointers, hot-cache-aware tail pruning, and `Compaction B-5` with post-compaction stale-write guards.
 - **Isolated QuickJS `codemode` & MCP**: Connect Stdio and Streamable HTTP/SSE MCP servers (including resources) via `mcp.json`, and batch or chain tools in a single turn inside an isolated `rquickjs` sandbox with transactional `store()`/`load()` state and structured failure-recovery receipts.
 - **Multi-Session Isolation & Traceable Reliability**: Tolerant append-only JSONL sessions with SHA-256 image blobs, OS `flock` single-writer leases, `/tree` branching, and end-to-end `traceId` diagnostics with automatic secret scrubbing. In `mizar bridge` v1.0, each session supports isolated `cwd`/`env`, kernel-level `secretEnv` redaction (`[secret:<KEY>]`), delta tool policies, mid-turn `turn.steer`, reverse `tool.invoke` / `yieldTurn`, and idle `session.unload`.
-- **Terminal-Native Workbench & Built-In Profiler**: Fullscreen and scrollback-preserving Inline viewports (`F3` / `--inline`) with paired OSC 8 clickable hyperlinks, `!` / `!!` local Bash (context-injected or zero-token), `@file#L1-40` mentions, OpenAI Completions / Responses / Anthropic Messages adapters, and an interactive `/trace` 3-lane profiler (`Ctrl+T`).
+- **Terminal-Native Workbench & Built-In Profiler**: A fullscreen TUI with paired OSC 8 clickable hyperlinks, `!` / `!!` local Bash (context-injected or zero-token), `@file#L1-40` mentions, OpenAI Completions / Responses / Anthropic Messages adapters, and an interactive `/trace` 3-lane profiler (`Ctrl+T`).
 
 ### Upgrading to 0.3.0
 

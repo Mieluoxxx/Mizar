@@ -16,7 +16,7 @@ use cordis::{
 use mizar_agent_loop::{AgentPreStepEvent, EVENT_AGENT_PRE_STEP};
 use mizar_client_core::{
     ClientEvent, FILE_MENTIONS_SOURCE, MentionToken, NoticeLevel, PLUGIN_FILE_MENTIONS,
-    extract_mentions,
+    extract_mentions, ui_format, ui_text,
 };
 use mizar_llm::{ImageAttachment, LlmContextExt, MAX_IMAGES_PER_MESSAGE};
 use mizar_session::SessionEvent;
@@ -293,7 +293,7 @@ fn read_file_attachment(
         let limit = mizar_image::MAX_IMAGE_INPUT_BYTES;
         let too_large = || {
             Some(FileAttachment::ImageError(
-                "图片文件超过 32 MiB 读取上限".to_string(),
+                ui_text("图片文件超过 32 MiB 读取上限", "Image exceeds 32 MiB").to_string(),
             ))
         };
         if len > limit as u64 {
@@ -622,11 +622,11 @@ where
                         ev.model.as_deref(),
                     )
                 {
-                    let model_name = ev.model.as_deref().unwrap_or("当前模型");
+                    let model_name = ev.model.as_deref().unwrap_or(ui_text("当前模型", "current model"));
                     emit(ClientEvent::Notice {
                         level: NoticeLevel::Error,
-                        text: format!(
-                            "当前模型 {model_name} 不支持图片输入，已取消 `@` 图片发送（{}）",
+                        text: ui_format!(
+                            "当前模型 {model_name} 不支持图片输入，已取消 `@` 图片发送（{}）", "{model_name} cannot accept images. Cancelled @ attachment: {}",
                             result.image_paths.join(", ")
                         ),
                     });
@@ -643,8 +643,8 @@ where
                     result.image_paths.truncate(allowed);
                     emit(ClientEvent::Notice {
                         level: NoticeLevel::Warn,
-                        text: format!(
-                            "单条消息最多附加 {MAX_IMAGES_PER_MESSAGE} 张图片，已跳过超出上限的 {skipped} 张 `@` 图片"
+                        text: ui_format!(
+                            "单条消息最多附加 {MAX_IMAGES_PER_MESSAGE} 张图片，已跳过超出上限的 {skipped} 张 `@` 图片", "Image limit: {MAX_IMAGES_PER_MESSAGE}. Skipped {skipped} @ images."
                         ),
                     });
                 }
@@ -666,21 +666,21 @@ where
                 }
 
                 if !result.attached.is_empty() {
-                    emit(ClientEvent::Flash(format!(
-                        "✓ 已附加 {} 个 @ 引用",
+                    emit(ClientEvent::Flash(ui_format!(
+                        "✓ 已附加 {} 个 @ 引用", "Attached {} @ references",
                         result.attached.len()
                     )));
                 }
                 if !result.errors.is_empty() {
                     emit(ClientEvent::Notice {
                         level: NoticeLevel::Error,
-                        text: format!("@ 图片处理失败：{}", result.errors.join("; ")),
+                        text: ui_format!("@ 图片处理失败：{}", "Image attachment failed: {}", result.errors.join("; ")),
                     });
                 }
                 if !result.missing.is_empty() {
                     emit(ClientEvent::Notice {
                         level: NoticeLevel::Warn,
-                        text: format!("未找到或无法读取 @ 引用：{}", result.missing.join(", ")),
+                        text: ui_format!("未找到或无法读取 @ 引用：{}", "Missing or unreadable @ references: {}", result.missing.join(", ")),
                     });
                 }
 

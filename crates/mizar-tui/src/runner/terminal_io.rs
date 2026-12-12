@@ -1,7 +1,6 @@
-//! 终端 I/O 与帧渲染节流：同步缓冲输出、双模终端重建、Inline 原生滚屏冲刷与脏帧门控。
+//! 终端 I/O 与帧渲染节流：同步缓冲输出、终端重建与脏帧门控。
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -10,16 +9,13 @@ use futures::StreamExt;
 use mizar_client::events::{LoopClientMsg, RunController};
 use mizar_tui_ui::app::{AppAction, AppState, ChatItem, UiEvent};
 use mizar_tui_ui::hyperlink::ScreenLinkMap;
-use mizar_tui_ui::markdown::RenderedLine;
 use mizar_tui_ui::terminal::{
-    BEGIN_SYNCHRONIZED_OUTPUT, END_SYNCHRONIZED_OUTPUT, QUERY_TERMINAL_COLORS, ScreenMode,
-    TerminalGuard,
+    BEGIN_SYNCHRONIZED_OUTPUT, END_SYNCHRONIZED_OUTPUT, QUERY_TERMINAL_COLORS, TerminalGuard,
+    is_linux_console,
 };
 use mizar_tui_ui::theme::Rgb8;
-use mizar_tui_ui::ui::{
-    build_item_lines_for_scrollback_at, build_welcome_lines_for_scrollback, render,
-};
-use ratatui::{Terminal, TerminalOptions, Viewport};
+use mizar_tui_ui::ui::render;
+use ratatui::Terminal;
 use termina::escape::csi::{Csi, Mode};
 use termina::escape::osc::{ColorOrQuery, DynamicColorNumber, Osc};
 use termina::event::{KeyEventKind, MouseEventKind};
@@ -27,7 +23,7 @@ use termina::{Event as TermEvent, EventReader, EventStream};
 
 use super::hyperlink_backend::HyperlinkBackend;
 
-/// 全程只有一个终端和解析队列。切屏、编辑器和 OSC 5522 只暂停异步等待，
+/// 全程只有一个终端和解析队列。编辑器和 OSC 5522 只暂停异步等待，
 /// 下次 select 轮询时再从同一 reader 恢复，不丢已解析的事件。
 pub(super) struct TerminalSession {
     stream: RefCell<Option<EventStream>>,
@@ -97,27 +93,19 @@ pub(super) struct ManagedTerminal {
     pub(super) terminal: Terminal<HyperlinkBackend>,
     pub(super) session: Rc<TerminalSession>,
     prev_links: Arc<ScreenLinkMap>,
-    inline_scope_seq: u32,
 }
 
 impl ManagedTerminal {
-    /// 离开 Inline 前只抹除当前活动视口，保留已提交到原生滚动缓冲的内容。
-    pub(super) fn clear_inline_viewport(&mut self) -> io::Result<()> {
-        use ratatui::backend::{Backend, ClearType};
-        let origin = self.terminal.get_frame().area().as_position();
-        let backend = self.terminal.backend_mut();
-        backend.set_cursor_position(origin)?;
-        backend.clear_region(ClearType::AfterCursor)?;
-        backend.flush()
-    }
-
     pub(super) fn draw_synced(&mut self, app: &mut AppState) -> io::Result<()> {
         let writer = self.terminal.backend_mut().writer_mut();
         // 同一批通知只发一组查询；响应由 EventStream 异步接收，绘制绝不等颜色回包。
-        if self.session.query_colors.take() {
+        let enhanced = !is_linux_console();
+        if self.session.query_colors.take() && enhanced {
             writer.write_all(QUERY_TERMINAL_COLORS.as_bytes())?;
         }
-        writer.write_all(BEGIN_SYNCHRONIZED_OUTPUT.as_bytes())?;
+        if enhanced {
+            writer.write_all(BEGIN_SYNCHRONIZED_OUTPUT.as_bytes())?;
+        }
         writer.defer_flush = true;
 
         let link_handle = self.terminal.backend().link_state();
@@ -127,6 +115,9 @@ impl ManagedTerminal {
             .terminal
             .draw(|frame| {
                 render(frame, app);
+                if !enhanced {
+                    return;
+                }
                 let map = Arc::new(app.frame.link_map.clone());
                 let track_drawn = !map.is_empty() || !prev_links.is_empty();
                 link_handle.begin_screen_frame(Arc::clone(&map), track_drawn);
@@ -150,9 +141,10 @@ impl ManagedTerminal {
 
         let writer = self.terminal.backend_mut().writer_mut();
         writer.defer_flush = false;
-        let end_res = writer
-            .write_all(END_SYNCHRONIZED_OUTPUT.as_bytes())
-            .and_then(|()| writer.flush());
+        if enhanced {
+            writer.write_all(END_SYNCHRONIZED_OUTPUT.as_bytes())?;
+        }
+        let end_res = writer.flush();
         draw_res?;
         patch_res?;
         end_res
@@ -274,10 +266,7 @@ pub(super) fn process_loop_ui_msg_dirty(
     (AppAction::None, !can_defer_to_reveal)
 }
 
-pub(super) fn create_terminal(
-    mode: ScreenMode,
-    session: &Rc<TerminalSession>,
-) -> io::Result<ManagedTerminal> {
+pub(super) fn create_terminal(session: &Rc<TerminalSession>) -> io::Result<ManagedTerminal> {
     let backend = HyperlinkBackend::new(
         FrameWriter {
             bytes: Vec::with_capacity(64 * 1024),
@@ -285,123 +274,11 @@ pub(super) fn create_terminal(
         },
         Rc::clone(session),
     );
-    let terminal = match mode {
-        ScreenMode::Fullscreen => {
-            let mut t = Terminal::new(backend)?;
-            // 新副屏不需要保存原光标，避免无谓的 DSR 查询。
-            ratatui::backend::Backend::clear(t.backend_mut())?;
-            t
-        }
-        ScreenMode::Inline => {
-            let rows = session.guard.borrow().dimensions()?.rows;
-            let viewport_h = rows.clamp(7, 14);
-            Terminal::with_options(
-                backend,
-                TerminalOptions {
-                    viewport: Viewport::Inline(viewport_h),
-                },
-            )?
-        }
-    };
+    let mut terminal = Terminal::new(backend)?;
+    ratatui::backend::Backend::clear(terminal.backend_mut())?;
     Ok(ManagedTerminal {
         terminal,
         session: Rc::clone(session),
         prev_links: Arc::new(ScreenLinkMap::default()),
-        inline_scope_seq: 1,
     })
-}
-
-fn next_inline_scope(managed: &mut ManagedTerminal) -> u32 {
-    let scope_id = managed.inline_scope_seq;
-    managed.inline_scope_seq = managed.inline_scope_seq.wrapping_add(1).max(1);
-    scope_id
-}
-
-fn insert_scrollback_batch(
-    managed: &mut ManagedTerminal,
-    batch: &[(u32, RenderedLine)],
-) -> io::Result<()> {
-    if batch.is_empty() {
-        return Ok(());
-    }
-    let link_handle = managed.terminal.backend().link_state();
-    let rows: VecDeque<_> = batch
-        .iter()
-        .map(|(scope_id, rl)| (*scope_id, rl.links.clone()))
-        .collect();
-    link_handle.set_inline_rows(rows);
-    let res = managed.terminal.insert_before(batch.len() as u16, |buf| {
-        for (row_off, (_, rl)) in batch.iter().enumerate() {
-            buf.set_line(
-                buf.area.x,
-                buf.area.y + row_off as u16,
-                &rl.line,
-                buf.area.width,
-            );
-        }
-    });
-    link_handle.restore_screen_mode();
-    res
-}
-
-pub(super) fn flush_inline_scrollback(
-    managed: &mut ManagedTerminal,
-    app: &mut AppState,
-) -> io::Result<bool> {
-    if app.viewport.inline_committed_items >= app.items().len() {
-        return Ok(false);
-    }
-    let size = managed.terminal.size()?;
-    let width = usize::from(size.width.max(20));
-    let batch_size = usize::from(size.height.saturating_sub(2).clamp(4, 24));
-
-    // 首次写入原生 scrollback 时先写入欢迎页序言（含 1 行尾空行），切回全屏再返 Inline 不重复追加
-    if !app.viewport.inline_welcome_committed {
-        let welcome_scope = next_inline_scope(managed);
-        let welcome_lines: Vec<(u32, RenderedLine)> =
-            build_welcome_lines_for_scrollback(app, width)
-                .into_iter()
-                .map(|rl| (welcome_scope, rl))
-                .collect();
-        for chunk in welcome_lines.chunks(batch_size) {
-            insert_scrollback_batch(managed, chunk)?;
-        }
-        app.viewport.inline_welcome_committed = true;
-    }
-
-    let mut batch: Vec<(u32, RenderedLine)> = Vec::with_capacity(batch_size);
-    let mut emitted = 0usize;
-    for idx in app.viewport.inline_committed_items..app.items().len() {
-        let scope_id = next_inline_scope(managed);
-        let lines = build_item_lines_for_scrollback_at(
-            app.items(),
-            idx,
-            &app.tool_extras,
-            width,
-            &app.theme,
-            &app.emphasis,
-            app.show_thinking,
-            app.verbose_expanded,
-        );
-        for rl in lines {
-            batch.push((scope_id, rl));
-            if batch.len() == batch_size {
-                insert_scrollback_batch(managed, &batch)?;
-                emitted += batch.len();
-                batch.clear();
-            }
-        }
-        if emitted >= batch_size * 4 {
-            if !batch.is_empty() {
-                insert_scrollback_batch(managed, &batch)?;
-            }
-            app.viewport.inline_committed_items = idx + 1;
-            return Ok(app.viewport.inline_committed_items < app.items().len());
-        }
-    }
-    if !batch.is_empty() {
-        insert_scrollback_batch(managed, &batch)?;
-    }
-    app.viewport.inline_committed_items = app.items().len();
-    Ok(false)
 }

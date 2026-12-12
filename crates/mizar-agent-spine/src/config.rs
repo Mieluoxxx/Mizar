@@ -230,6 +230,7 @@ impl LoadedMizarConfig {
         {
             mcp.global_config_dir = self.global_dir.clone();
             mcp.skip_global_config = self.isolated;
+            coding.managed_bins = !self.isolated;
             skills.include_user_roots = !self.isolated;
             instructions.mizar_home = self.global_dir.clone();
             instructions.include_default_global = !self.isolated;

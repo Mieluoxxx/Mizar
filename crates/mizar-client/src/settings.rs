@@ -1,5 +1,6 @@
 //! 前端无关设置条目构建、运行期配置热切换、原子落盘与内置模块启停控制器。
 
+use mizar_client_core::{ui_format, ui_text};
 use std::path::Path;
 
 use cordis::Context;
@@ -22,7 +23,6 @@ pub struct SettingsViewSnapshot {
     pub approval_mode: ApprovalMode,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub theme_preset_id: String,
-    pub screen_mode_id: String,
 }
 
 impl Default for SettingsViewSnapshot {
@@ -36,7 +36,6 @@ impl Default for SettingsViewSnapshot {
             approval_mode: ApprovalMode::Auto,
             reasoning_effort: None,
             theme_preset_id: "auto".to_string(),
-            screen_mode_id: "fullscreen".to_string(),
         }
     }
 }
@@ -119,6 +118,7 @@ fn choice_entry(
 
 /// 根据前端视图快照与 Cordis 运行时服务状态构建统一 `/settings` 条目列表。
 pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec<SettingEntry> {
+    let english = mizar_client_core::ui_language() == mizar_client_core::UiLanguage::English;
     const THEME_OPTS: &[&str] = &[
         "auto",
         "mist-dark",
@@ -127,7 +127,6 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
         "system",
         "ansi16",
     ];
-    const SCREEN_OPTS: &[&str] = &["fullscreen", "inline"];
     const APPROVAL_OPTS: &[&str] = &["auto", "ask"];
     const EFFORT_OPTS: &[&str] = &[
         "default", "off", "minimal", "low", "medium", "high", "xhigh", "max",
@@ -140,68 +139,84 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
     let mut items = vec![
         choice_entry(
             "ui.theme",
-            "界面",
-            "主题配色",
-            "切换 Oklab / 自适应终端主题，切换后即时刷新",
+            ui_text("界面", "UI"),
+            ui_text("主题配色", "Theme"),
+            ui_text(
+                "切换 Oklab / 自适应终端主题，切换后即时刷新",
+                "Change the color theme immediately",
+            ),
             THEME_OPTS,
             &snap.theme_preset_id,
         ),
-        choice_entry(
-            "ui.screenMode",
-            "界面",
-            "终端视图模式",
-            "fullscreen（全屏独立缓冲区）或 inline（内联保留终端滚屏历史）",
-            SCREEN_OPTS,
-            &snap.screen_mode_id,
-        ),
         toggle_entry(
             "ui.showThinking",
-            "界面",
-            "显示思考过程",
-            "在对话流中显示模型的推理思考块（快捷键 Ctrl+O）",
+            ui_text("界面", "UI"),
+            ui_text("显示思考过程", "Show reasoning"),
+            ui_text(
+                "在对话流中显示模型的推理思考块（快捷键 Ctrl+O）",
+                "Show reasoning in the transcript (Ctrl+O)",
+            ),
             snap.show_thinking,
         ),
         toggle_entry(
             "ui.verboseExpanded",
-            "界面",
-            "展开工具详情",
-            "在对话流中展开工具参数、输出摘要与 diff 预览",
+            ui_text("界面", "UI"),
+            ui_text("展开工具详情", "Expand tools"),
+            ui_text(
+                "在对话流中展开工具参数、输出摘要与 diff 预览",
+                "Show tool arguments, output and diffs",
+            ),
             snap.verbose_expanded,
         ),
         toggle_entry(
             "ui.showDiagnostics",
-            "界面",
-            "显示内部诊断日志",
-            "在对话流中显示工具执行失败与回合错误的底层 trace 诊断日志（[tools] / [agent-loop]）",
+            ui_text("界面", "UI"),
+            ui_text("显示内部诊断日志", "Show diagnostics"),
+            ui_text(
+                "在对话流中显示工具执行失败与回合错误的底层 trace 诊断日志（[tools] / [agent-loop]）",
+                "Show tool and agent loop error traces",
+            ),
             snap.show_diagnostics,
         ),
         toggle_entry(
             "ui.sidePanelOpen",
-            "界面",
-            "右侧信息分栏",
-            "展开或隐藏右侧上下文占用、文件变更与工具侧栏（快捷键 Ctrl+B）",
+            ui_text("界面", "UI"),
+            ui_text("右侧信息分栏", "Side panel"),
+            ui_text(
+                "展开或隐藏右侧上下文占用、文件变更与工具侧栏（快捷键 Ctrl+B）",
+                "Show context, files and tools (Ctrl+B)",
+            ),
             snap.side_panel_open,
         ),
         toggle_entry(
             "ui.mouseCapture",
-            "界面",
-            "鼠标追踪与点击",
-            "开启应用内鼠标滚动/点击；关闭后可直接使用终端原生划词复制（F2）",
+            ui_text("界面", "UI"),
+            ui_text("鼠标追踪与点击", "Mouse capture"),
+            ui_text(
+                "开启应用内鼠标滚动/点击；关闭后可直接使用终端原生划词复制（F2）",
+                "Toggle app scrolling and clicks vs native selection (F2)",
+            ),
             snap.mouse_capture_enabled,
         ),
         choice_entry(
             "ui.approvalMode",
-            "运行",
-            "危险工具审批模式",
-            "auto 自动放行；ask 在写文件与执行 Shell 前弹窗确认",
+            ui_text("运行", "Run"),
+            ui_text("危险工具审批模式", "Tool approval"),
+            ui_text(
+                "auto 自动放行；ask 在写文件与执行 Shell 前弹窗确认",
+                "auto: allow; ask: confirm file writes and shell commands",
+            ),
             APPROVAL_OPTS,
             snap.approval_mode.as_str(),
         ),
         choice_entry(
             "reasoningEffort",
-            "运行",
-            "默认思考强度",
-            "控制推理模型的思考预算（default 使用模型默认；也可用 Tab 快速循环）",
+            ui_text("运行", "Run"),
+            ui_text("默认思考强度", "Reasoning effort"),
+            ui_text(
+                "控制推理模型的思考预算（default 使用模型默认；也可用 Tab 快速循环）",
+                "Use model default or cycle with Tab",
+            ),
             EFFORT_OPTS,
             &current_effort,
         ),
@@ -212,23 +227,32 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
         items.extend([
             toggle_entry(
                 "compaction.enabled",
-                "压缩",
-                "启用上下文压缩",
-                "总开关：关闭后不会执行自动压缩或 /compact",
+                ui_text("压缩", "Context"),
+                ui_text("启用上下文压缩", "Enable compaction"),
+                ui_text(
+                    "总开关：关闭后不会执行自动压缩或 /compact",
+                    "Turn off to disable automatic and manual compaction",
+                ),
                 cfg.enabled,
             ),
             toggle_entry(
                 "compaction.autoCompact",
-                "压缩",
-                "自动检查点摘要",
-                "上下文达到有效窗口 80% 时自动生成结构化检查点摘要",
+                ui_text("压缩", "Context"),
+                ui_text("自动检查点摘要", "Auto compact"),
+                ui_text(
+                    "上下文达到有效窗口 80% 时自动生成结构化检查点摘要",
+                    "Create a checkpoint at 80% of the context window",
+                ),
                 cfg.auto_compact,
             ),
             choice_entry(
                 "compaction.maxContextTokens",
-                "压缩",
-                "上下文软上限",
-                "为超大窗口模型设置可选上限（默认 off，使用真实可用窗口）",
+                ui_text("压缩", "Context"),
+                ui_text("上下文软上限", "Context cap"),
+                ui_text(
+                    "为超大窗口模型设置可选上限（默认 off，使用真实可用窗口）",
+                    "Optional limit for large contexts (off uses the model window)",
+                ),
                 &["off", "200k", "400k"],
                 format_max_context_tokens_label(cfg.max_context_tokens),
             ),
@@ -241,16 +265,23 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
         items.extend([
             toggle_entry(
                 "sessionTitle.enabled",
-                "会话标题",
-                "自动生成会话标题",
-                "首轮输入及周期性自动概括会话主题，人工改名后不自动覆盖",
+                ui_text("会话标题", "Titles"),
+                ui_text("自动生成会话标题", "Generate titles"),
+                ui_text(
+                    "首轮输入及周期性自动概括会话主题，人工改名后不自动覆盖",
+                    "Summarize the session periodically unless renamed manually",
+                ),
                 cfg.enabled,
             ),
             SettingEntry {
                 key: "sessionTitle.model".into(),
-                category: "会话标题".into(),
-                label: "标题生成模型".into(),
-                description: "指定生成会话标题所用模型（Enter 选择，← 恢复跟随会话模型）".into(),
+                category: ui_text("会话标题", "Titles").into(),
+                label: ui_text("标题生成模型", "Title model").into(),
+                description: ui_text(
+                    "指定生成会话标题所用模型（Enter 选择，← 恢复跟随会话模型）",
+                    "Enter: choose a model; Left: follow session model",
+                )
+                .into(),
                 kind: SettingItemKind::Model {
                     provider: cfg.provider,
                     model: cfg.model,
@@ -258,9 +289,12 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
             },
             choice_entry(
                 "sessionTitle.thinkingLevel",
-                "会话标题",
-                "标题生成思考强度",
-                "控制后台生成标题时的推理强度，默认 low 兼顾速度与成本",
+                ui_text("会话标题", "Titles"),
+                ui_text("标题生成思考强度", "Title reasoning effort"),
+                ui_text(
+                    "控制后台生成标题时的推理强度，默认 low 兼顾速度与成本",
+                    "Reasoning effort for title generation (default: low)",
+                ),
                 &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
                 &current_thinking,
             ),
@@ -269,11 +303,32 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
 
     if let Ok(plugins) = ctx.spine_plugins() {
         items.extend(plugins.optional_modules().into_iter().map(|module| {
+            let (label, description) = if english {
+                let description = match module.id.as_str() {
+                    "tools-coding" => "Built-in file and shell tools",
+                    "tool-search" => "Discover and activate tools on demand",
+                    "codemode" => "Run tool workflows in QuickJS",
+                    "mcp" => "Connect external MCP servers",
+                    "skills" => "Discover global and project skills",
+                    "instructions" => "Load AGENTS.md and CLAUDE.md",
+                    "compaction" => "Prune and summarize context",
+                    "session-title" => "Generate titles in the background",
+                    "trajectory" => "Collect model and tool traces",
+                    "repeat-guard" => "Stop repeated failed calls",
+                    _ => "Toggle this plugin",
+                };
+                (module.id.clone(), description.to_owned())
+            } else {
+                (
+                    format!("{} ({})", module.label, module.id),
+                    module.description,
+                )
+            };
             toggle_entry(
                 format!("plugin.{}", module.id),
-                "模块",
-                format!("{} ({})", module.label, module.id),
-                module.description,
+                ui_text("模块", "Plugins"),
+                label,
+                description,
                 module.enabled,
             )
         }));
@@ -299,13 +354,18 @@ pub async fn toggle_spine_module(
             flash: None,
             notices: vec![(
                 NoticeLevel::Error,
-                "spinePlugins 控制器服务不可用".to_string(),
+                ui_text(
+                    "spinePlugins 控制器服务不可用",
+                    "Plugin controller unavailable",
+                )
+                .to_string(),
             )],
         };
     };
 
     let label = plugins
         .get(plugin_id)
+        .filter(|_| mizar_client_core::ui_language() == mizar_client_core::UiLanguage::Chinese)
         .map(|m| format!("{} ({})", m.label, m.id))
         .unwrap_or_else(|| plugin_id.to_string());
 
@@ -317,17 +377,27 @@ pub async fn toggle_spine_module(
                 if let Err(err) = persist_plugin_toggle(path, plugin_id, enabled) {
                     notices.push((
                         NoticeLevel::Warn,
-                        format!("模块 `{plugin_id}` 已实时切换，但写入 settings.json 失败：{err}"),
+                        ui_format!(
+                            "模块 `{plugin_id}` 已实时切换，但写入 settings.json 失败：{err}",
+                            "Changed `{plugin_id}` but could not save settings.json: {err}"
+                        ),
                     ));
                 }
             } else {
                 notices.push((
                     NoticeLevel::Warn,
-                    format!("模块 `{plugin_id}` 已实时切换，但未设置配置文件路径"),
+                    ui_format!(
+                        "模块 `{plugin_id}` 已实时切换，但未设置配置文件路径",
+                        "Changed `{plugin_id}` but no settings path is set"
+                    ),
                 ));
             }
-            let state_word = if enabled { "启用" } else { "禁用" };
-            let msg = format!("已{state_word}模块 {label}");
+            let state_word = if enabled {
+                ui_text("启用", "Enabled")
+            } else {
+                ui_text("禁用", "Disabled")
+            };
+            let msg = ui_format!("已{state_word}模块 {label}", "{state_word} plugin {label}");
             let flash = Some(format!("✓ {msg}"));
             notices.push((NoticeLevel::Info, msg));
             ModuleToggleOutcome {
@@ -346,10 +416,16 @@ pub async fn toggle_spine_module(
             enabled,
             label,
             disabled_ids: plugins.disabled_ids(),
-            flash: Some(format!("切换模块 `{plugin_id}` 失败")),
+            flash: Some(ui_format!(
+                "切换模块 `{plugin_id}` 失败",
+                "Could not change `{plugin_id}`"
+            )),
             notices: vec![(
                 NoticeLevel::Error,
-                format!("切换模块 `{plugin_id}` 失败：{err}"),
+                ui_format!(
+                    "切换模块 `{plugin_id}` 失败：{err}",
+                    "Could not change `{plugin_id}`: {err}"
+                ),
             )],
         },
     }
@@ -436,7 +512,7 @@ pub fn persist_setting_change_to(path: &Path, key: &str, value: &str) -> Result<
                     Value::String(value.to_string()),
                 );
             }
-            "ui.theme" | "ui.screenMode" | "ui.approvalMode" => {
+            "ui.theme" | "ui.approvalMode" => {
                 upsert_nested_json(
                     root,
                     "ui",
@@ -487,7 +563,7 @@ pub fn persist_setting_change_to(path: &Path, key: &str, value: &str) -> Result<
                 "thinkingLevel",
                 Value::String(value.trim().to_ascii_lowercase()),
             ),
-            _ => return Err(format!("未知设置：{key}")),
+            _ => return Err(ui_format!("未知设置：{key}", "Unknown setting: {key}")),
         }
         Ok(())
     })

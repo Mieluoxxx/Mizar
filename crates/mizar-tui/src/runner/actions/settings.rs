@@ -1,5 +1,6 @@
-//! 设置中心、宿主/模块热更新、双模终端切换、鼠标捕获与外部链接打开。
+//! 设置中心、宿主/模块热更新、鼠标捕获与外部链接打开。
 
+use mizar_client_core::{ui_format, ui_text};
 use std::path::Path;
 
 use cordis::Context;
@@ -9,12 +10,10 @@ use mizar_client::settings::{
 use mizar_tui_ui::app::{AppState, NoticeLevel, truncate_display};
 use mizar_tui_ui::hyperlink::{parse_local_file_path, sanitize_link_url};
 use mizar_tui_ui::selection::copy_to_clipboard;
-use mizar_tui_ui::terminal::ScreenMode;
 
 use super::{ActionCtx, request_panel_refresh};
 use crate::clipboard;
 use crate::runner::build_settings_entries;
-use crate::runner::terminal_io::create_terminal;
 
 async fn apply_module_toggle_setting(
     ctx: &Context,
@@ -26,7 +25,10 @@ async fn apply_module_toggle_setting(
     if app.is_running_activity() {
         app.overlay
             .set_setting_toggle(&format!("plugin.{plugin_id}"), !enabled);
-        let msg = "当前有正在执行的任务，请等待完成后再切换模块";
+        let msg = ui_text(
+            "当前有正在执行的任务，请等待完成后再切换模块",
+            "Wait for the task to finish before changing plugins",
+        );
         app.push_notice(NoticeLevel::Warn, msg);
         app.set_flash(msg);
         app.overlay
@@ -52,59 +54,8 @@ async fn apply_module_toggle_setting(
 }
 
 impl ActionCtx<'_> {
-    fn switch_screen_mode(
-        &mut self,
-        next_mode: ScreenMode,
-        sync_overlay_toggle: bool,
-    ) -> Result<bool, std::io::Error> {
-        if next_mode == self.app.viewport.screen_mode {
-            return Ok(false);
-        }
-        let previous = self.app.viewport.screen_mode;
-        let capture = next_mode == ScreenMode::Fullscreen;
-        if previous == ScreenMode::Inline {
-            self.terminal.clear_inline_viewport()?;
-        }
-        let session = &self.terminal.session;
-        session.pause();
-        let switched = session
-            .guard
-            .borrow_mut()
-            .switch_terminal_modes(next_mode, capture);
-        let rebuilt = switched.and_then(|()| create_terminal(next_mode, session));
-        if rebuilt.is_err() {
-            let _ = session
-                .guard
-                .borrow_mut()
-                .switch_terminal_modes(previous, self.app.viewport.mouse_capture_enabled);
-        }
-        self.app.selection.clear();
-        self.app.item_cache.clear();
-        self.app.image_previews.clear();
-        *self.terminal = rebuilt?;
-        self.app.viewport.screen_mode = next_mode;
-        self.app.viewport.mouse_capture_enabled = capture;
-        if sync_overlay_toggle {
-            self.app
-                .overlay
-                .set_setting_toggle("ui.mouseCapture", capture);
-        }
-        if next_mode == ScreenMode::Fullscreen {
-            self.app.scroll_to_bottom();
-        }
-        Ok(true)
-    }
-
     fn apply_host_setting_change(&mut self, key: &str, value: &str) {
         match key {
-            "ui.screenMode" => {
-                let next_mode = if value == "inline" {
-                    ScreenMode::Inline
-                } else {
-                    ScreenMode::Fullscreen
-                };
-                let _ = self.switch_screen_mode(next_mode, true);
-            }
             "ui.mouseCapture" => {
                 let enabled = value == "true";
                 self.app.viewport.mouse_capture_enabled = enabled;
@@ -135,7 +86,7 @@ impl ActionCtx<'_> {
             .settings_path
             .as_deref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "仅本次会话".to_string());
+            .unwrap_or_else(|| ui_text("仅本次会话", "This session only").to_string());
         self.app
             .overlay
             .open_settings(items, initial_query, save_hint);
@@ -151,8 +102,9 @@ impl ActionCtx<'_> {
                     .any(|id| id == plugin_id)
             {
                 self.app.overlay.set_setting_toggle(&key, false);
-                self.app.set_flash(format!(
-                    "{plugin_id} 在全局 disabledPlugins 中已禁用，请先在全局配置中移除"
+                self.app.set_flash(ui_format!(
+                    "{plugin_id} 在全局 disabledPlugins 中已禁用，请先在全局配置中移除",
+                    "Remove {plugin_id} from global disabledPlugins first"
                 ));
                 return;
             }
@@ -172,22 +124,11 @@ impl ActionCtx<'_> {
         {
             self.app.push_notice(
                 NoticeLevel::Warn,
-                format!("配置 `{key}` 已实时生效，但写入 settings.json 失败：{err}"),
+                ui_format!(
+                    "配置 `{key}` 已实时生效，但写入 settings.json 失败：{err}",
+                    "Applied `{key}` but could not save settings.json: {err}"
+                ),
             );
-        }
-    }
-
-    pub(super) fn change_screen_mode(&mut self, next_mode: ScreenMode) {
-        match self.switch_screen_mode(next_mode, false) {
-            Ok(true) => {
-                self.app
-                    .set_flash(format!("✓ 视图已切换为 {} (F3 切换)", next_mode.as_str()));
-            }
-            Ok(false) => {}
-            Err(err) => {
-                self.app
-                    .push_notice(NoticeLevel::Error, format!("切换终端视图失败：{err}"));
-            }
         }
     }
 
@@ -200,26 +141,39 @@ impl ActionCtx<'_> {
             .borrow_mut()
             .set_mouse_capture_enabled(enabled)
         {
-            self.app
-                .push_notice(NoticeLevel::Error, format!("切换鼠标捕捉失败：{err}"));
+            self.app.push_notice(
+                NoticeLevel::Error,
+                ui_format!("切换鼠标捕捉失败：{err}", "Mouse capture failed: {err}"),
+            );
         } else if enabled {
-            self.app.set_flash("🖱 已启用应用鼠标选区与滚动 (F2 切换)");
+            self.app.set_flash(ui_text(
+                "🖱 已启用应用鼠标选区与滚动 (F2 切换)",
+                "Mouse selection and scrolling on (F2 to toggle)",
+            ));
         } else {
-            self.app
-                .set_flash("🖱 已暂停鼠标追踪，终端原生划词复制可用 (F2 恢复)");
+            self.app.set_flash(ui_text(
+                "🖱 已暂停鼠标追踪，终端原生划词复制可用 (F2 恢复)",
+                "Native selection on (F2 to toggle)",
+            ));
         }
     }
 }
 
 pub(super) fn open_external_link(app: &mut AppState, raw_url: &str) {
     let Some(clean_url) = sanitize_link_url(raw_url) else {
-        app.set_flash("⚠ 已阻止打开不受支持的链接协议");
+        app.set_flash(ui_text(
+            "⚠ 已阻止打开不受支持的链接协议",
+            "Unsupported link scheme",
+        ));
         return;
     };
 
     if clipboard::native_unreachable() {
         let _ = copy_to_clipboard(&clean_url);
-        app.set_flash("↗ SSH 会话请用终端 Cmd+Click 打开（已复制链接）");
+        app.set_flash(ui_text(
+            "↗ SSH 会话请用终端 Cmd+Click 打开（已复制链接）",
+            "SSH: use terminal Cmd+Click (link copied)",
+        ));
         return;
     }
 
@@ -228,11 +182,15 @@ pub(super) fn open_external_link(app: &mut AppState, raw_url: &str) {
         .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
     {
         let Some(path) = parse_local_file_path(&clean_url) else {
-            app.set_flash("⚠ 无效的本地文件链接");
+            app.set_flash(ui_text("⚠ 无效的本地文件链接", "Invalid local file link"));
             return;
         };
         if !path.exists() {
-            app.set_flash(format!("⚠ 本地文件不存在：{}", path.display()));
+            app.set_flash(ui_format!(
+                "⚠ 本地文件不存在：{}",
+                "File not found: {}",
+                path.display()
+            ));
             return;
         }
         path.into_os_string()
@@ -244,13 +202,16 @@ pub(super) fn open_external_link(app: &mut AppState, raw_url: &str) {
     match spawn_res {
         Ok(()) => {
             let short = truncate_display(&clean_url, 64);
-            app.set_flash(format!("↗ 已打开 {short}"));
+            app.set_flash(ui_format!("↗ 已打开 {short}", "Opened {short}"));
         }
         Err(err) => {
             let _ = copy_to_clipboard(&clean_url);
             app.push_notice(
                 NoticeLevel::Warn,
-                format!("打开链接失败（已复制到剪贴板）：{err}"),
+                ui_format!(
+                    "打开链接失败（已复制到剪贴板）：{err}",
+                    "Could not open link (copied to clipboard): {err}"
+                ),
             );
         }
     }

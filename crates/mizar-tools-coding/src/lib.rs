@@ -46,6 +46,8 @@ pub struct CodingToolsConfig {
     /// 是否向 `SystemPrompt` 贡献可用工具与工作目录段落。
     pub inject_system_prompt: bool,
     pub ensure_bin: Option<EnsureBinFn>,
+    /// 是否查找个人配置目录下的托管工具。
+    pub managed_bins: bool,
 }
 
 impl fmt::Debug for CodingToolsConfig {
@@ -68,6 +70,7 @@ impl CodingToolsConfig {
             preset: CodingToolsPreset::default(),
             inject_system_prompt: true,
             ensure_bin: None,
+            managed_bins: true,
         }
     }
 }
@@ -78,17 +81,24 @@ pub fn build_coding_tools(config: &CodingToolsConfig) -> Vec<ToolDefinition> {
     let mut tools = vec![create_read_tool(cwd.clone(), restrict)];
     if config.preset != CodingToolsPreset::ReadOnly {
         tools.extend([
-            create_bash_tool(cwd.clone()),
+            create_bash_tool(cwd.clone(), config.managed_bins),
             create_edit_tool(cwd.clone(), restrict),
             create_write_tool(cwd.clone(), restrict),
         ]);
     }
     let search_active = config.preset != CodingToolsPreset::MinimalCoding;
     tools.push(
-        create_grep_tool(cwd.clone(), restrict, config.ensure_bin.clone())
-            .with_default_active(search_active),
+        create_grep_tool(
+            cwd.clone(),
+            restrict,
+            config.ensure_bin.clone(),
+            config.managed_bins,
+        )
+        .with_default_active(search_active),
     );
-    tools.push(create_find_tool(cwd, restrict).with_default_active(search_active));
+    tools.push(
+        create_find_tool(cwd, restrict, config.managed_bins).with_default_active(search_active),
+    );
     tools
 }
 

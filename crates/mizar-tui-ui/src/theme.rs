@@ -443,6 +443,9 @@ pub struct Theme {
 
 /// 粗略探测当前终端是否支持 24-bit TrueColor。
 pub fn detect_truecolor_support() -> bool {
+    if crate::terminal::is_linux_console() {
+        return false;
+    }
     if let Ok(ct) = std::env::var("COLORTERM") {
         let lower = ct.to_ascii_lowercase();
         if lower.contains("truecolor") || lower.contains("24bit") {

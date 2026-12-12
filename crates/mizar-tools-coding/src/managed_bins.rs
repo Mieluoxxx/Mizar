@@ -29,12 +29,16 @@ fn executable_in(dir: &Path, name: &str) -> Option<PathBuf> {
 }
 
 pub fn resolve_managed_bin(tool: &str) -> Option<PathBuf> {
+    resolve_bin(tool, true)
+}
+
+pub(crate) fn resolve_bin(tool: &str, managed: bool) -> Option<PathBuf> {
     let names: &[&str] = match tool {
         "rg" => &["rg"],
         "fd" => &["fd", "fdfind"],
         _ => return None,
     };
-    if let Some(path) = mizar_bin_dir().and_then(|dir| executable_in(&dir, tool)) {
+    if managed && let Some(path) = mizar_bin_dir().and_then(|dir| executable_in(&dir, tool)) {
         return Some(path);
     }
     let path = env::var_os("PATH")?;

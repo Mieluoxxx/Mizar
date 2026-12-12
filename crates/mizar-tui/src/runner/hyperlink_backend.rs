@@ -1,16 +1,16 @@
 //! 基于 termina 的 ratatui 后端，支持 OSC 8 终端原生超链接。
 //!
 //! 链接元数据独立保存在 `LinkEmitHandle` 中，`ratatui::Buffer` 仅存纯可见字符：
-//! - Fullscreen / Inline 视口绘制：按 `(x, y)` 查 `ScreenLinkMap` 动态收发 `\x1b]8;id=mizar-{group};{url}\x1b\\`；
+//! - 全屏绘制：按 `(x, y)` 查 `ScreenLinkMap` 动态收发 `\x1b]8;id=mizar-{group};{url}\x1b\\`；
 //! - 同步帧补刷：对两帧间链接归属变化但被 `Buffer::diff` 跳过的 cell，在同一 `BSU..ESU` 帧内补画；
-//! - Inline 原生 scrollback：按行序把 `LineLink` 套用到 `Terminal::insert_before` 写出的每一行。
 
-use std::collections::{HashSet, VecDeque};
+use mizar_client_core::ui_text;
+use std::collections::HashSet;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
 use mizar_tui_ui::editor::display_width;
-use mizar_tui_ui::hyperlink::{LineLink, ScreenLinkMap};
+use mizar_tui_ui::hyperlink::ScreenLinkMap;
 use mizar_tui_ui::terminal::private_mode;
 use ratatui::backend::{Backend, ClearType, WindowSize};
 use ratatui::buffer::{Buffer, Cell};
@@ -27,25 +27,11 @@ use termina::{Event, OneBased};
 
 use super::terminal_io::{FrameWriter, TerminalSession};
 
-enum LinkEmitMode {
-    Screen(Arc<ScreenLinkMap>),
-    InlineRows(VecDeque<(u32, Vec<LineLink>)>),
-}
-
+#[derive(Default)]
 struct LinkEmitState {
-    mode: LinkEmitMode,
+    map: Arc<ScreenLinkMap>,
     track_drawn: bool,
     drawn_cells: HashSet<(u16, u16)>,
-}
-
-impl Default for LinkEmitState {
-    fn default() -> Self {
-        Self {
-            mode: LinkEmitMode::Screen(Arc::new(ScreenLinkMap::default())),
-            track_drawn: false,
-            drawn_cells: HashSet::new(),
-        }
-    }
 }
 
 /// 供 `ManagedTerminal` 与 `HyperlinkBackend` 共享的帧级超链接状态句柄。
@@ -55,26 +41,11 @@ pub(super) struct LinkEmitHandle {
 }
 
 impl LinkEmitHandle {
-    fn reset_mode(&self, mode: LinkEmitMode, track_drawn: bool) {
+    pub(super) fn begin_screen_frame(&self, map: Arc<ScreenLinkMap>, track_drawn: bool) {
         let mut guard = self.inner.lock().unwrap();
         guard.drawn_cells.clear();
         guard.track_drawn = track_drawn;
-        guard.mode = mode;
-    }
-
-    pub(super) fn begin_screen_frame(&self, link_map: Arc<ScreenLinkMap>, track_drawn: bool) {
-        self.reset_mode(LinkEmitMode::Screen(link_map), track_drawn);
-    }
-
-    pub(super) fn set_inline_rows(&self, rows: VecDeque<(u32, Vec<LineLink>)>) {
-        self.reset_mode(LinkEmitMode::InlineRows(rows), false);
-    }
-
-    pub(super) fn restore_screen_mode(&self) {
-        self.reset_mode(
-            LinkEmitMode::Screen(Arc::new(ScreenLinkMap::default())),
-            false,
-        );
+        guard.map = map;
     }
 }
 
@@ -168,52 +139,22 @@ impl Backend for HyperlinkBackend {
 
         let mut state = self.links.inner.lock().unwrap();
         let LinkEmitState {
-            mode,
+            map,
             track_drawn,
             drawn_cells,
         } = &mut *state;
-        let mut inline_row_y: Option<u16> = None;
-        let mut current_inline_row: Option<(u32, Vec<LineLink>)> = None;
         let writer = &mut self.writer.bytes;
         let mut drew_any = false;
 
         for (x, y, cell) in content {
-            if let LinkEmitMode::InlineRows(queue) = mode
-                && inline_row_y != Some(y)
-            {
-                inline_row_y = Some(y);
-                current_inline_row = queue.pop_front();
-            }
-            // `Terminal::insert_before` 直接按平铺切片遍历，不跳过双宽字符右侧被 reset() 的占位空格；
-            // 跳过该占位格既可防止覆盖双宽字形右半，也能保持中文超链接在单段 OSC 8 内连续输出。
-            if matches!(expected_next, Some(p) if y == p.y && x < p.x && cell.symbol() == " ") {
-                continue;
-            }
             drew_any = true;
-            let next_link: Option<(Arc<str>, u64)> = match mode {
-                LinkEmitMode::Screen(map) => {
-                    if *track_drawn {
-                        drawn_cells.insert((x, y));
-                    }
-                    if map.is_empty() {
-                        None
-                    } else {
-                        map.hit_test(x, y).map(|h| (Arc::clone(&h.url), h.group_id))
-                    }
-                }
-                LinkEmitMode::InlineRows(_) => {
-                    current_inline_row.as_ref().and_then(|(scope, row_links)| {
-                        row_links
-                            .iter()
-                            .find(|l| x >= l.col_start && x < l.col_end)
-                            .map(|l| {
-                                (
-                                    Arc::clone(&l.url),
-                                    ((*scope as u64) << 32) | (l.group_id as u64),
-                                )
-                            })
-                    })
-                }
+            if *track_drawn {
+                drawn_cells.insert((x, y));
+            }
+            let next_link = if map.is_empty() {
+                None
+            } else {
+                map.hit_test(x, y).map(|h| (Arc::clone(&h.url), h.group_id))
             };
 
             let need_move = !matches!(expected_next, Some(p) if x == p.x && y == p.y);
@@ -300,18 +241,7 @@ impl Backend for HyperlinkBackend {
     }
 
     fn get_cursor_position(&mut self) -> io::Result<Position> {
-        if matches!(
-            self.links.inner.lock().unwrap().mode,
-            LinkEmitMode::InlineRows(_)
-        ) {
-            // insert_before 仅为 clear 后复位而查询光标。临时滚动批次没有用户光标，
-            // 先显式停在已知坐标，下一帧会重设输入光标；初始化和 resize 仍走真实查询。
-            let parked = Position::new(0, 0);
-            self.set_cursor_position(parked)?;
-            return Ok(parked);
-        }
-        // Inline 初始化和 resize 需要真实位置。暂停异步等待以释放 reader 的锁；
-        // 两次使用相同的过滤器，让按键、鼠标和主题通知按原顺序留给事件循环。
+        // 暂停异步读取，让光标回报以外的事件留给事件循环。
         self.session.pause();
         write!(
             self.writer,
@@ -338,7 +268,7 @@ impl Backend for HyperlinkBackend {
         }
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "等待终端光标位置超时",
+            ui_text("等待终端光标位置超时", "Cursor position query timed out"),
         ))
     }
 
@@ -360,13 +290,6 @@ impl Backend for HyperlinkBackend {
             ClearType::UntilNewLine => Edit::EraseInLine(EraseInLine::EraseToEndOfLine),
         };
         write!(self.writer, "{}", Csi::Edit(edit))
-    }
-
-    fn append_lines(&mut self, n: u16) -> io::Result<()> {
-        self.writer
-            .bytes
-            .extend(std::iter::repeat_n(b'\n', usize::from(n)));
-        self.flush()
     }
 
     fn size(&self) -> io::Result<Size> {

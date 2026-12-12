@@ -1,5 +1,6 @@
 //! 会话新建、恢复、重命名、手动压缩、分叉回溯与分支树查看。
 
+use mizar_client_core::{ui_format, ui_text};
 use std::sync::{Arc, RwLock};
 
 use cordis::Context;
@@ -27,11 +28,20 @@ pub async fn resume_session_into_app(
     target_id: &str,
 ) -> bool {
     let Ok(sessions) = ctx.sessions() else {
-        app.push_notice(NoticeLevel::Warn, "sessions 服务未就绪");
+        app.push_notice(
+            NoticeLevel::Warn,
+            ui_text("sessions 服务未就绪", "Sessions not ready"),
+        );
         return false;
     };
     let Some(next) = sessions.get(target_id) else {
-        app.push_notice(NoticeLevel::Warn, format!("未找到历史会话 `{target_id}`"));
+        app.push_notice(
+            NoticeLevel::Warn,
+            ui_format!(
+                "未找到历史会话 `{target_id}`",
+                "Session not found: `{target_id}`"
+            ),
+        );
         return false;
     };
     app.pending_settings_model_pick = None;
@@ -59,7 +69,11 @@ pub async fn resume_session_into_app(
     app.restore_session_view(project_resume_view(&next));
     *active_session = next;
     request_panel_refresh(app);
-    app.set_flash(format!("✓ 已恢复会话 ({})", short_id(target_id)));
+    app.set_flash(ui_format!(
+        "✓ 已恢复会话 ({})",
+        "Resumed session ({})",
+        short_id(target_id)
+    ));
     true
 }
 
@@ -75,7 +89,10 @@ impl ActionCtx<'_> {
         if let Err(err) = self.active_session.flush_async().await {
             self.app.push_notice(
                 NoticeLevel::Error,
-                format!("{flush_err_prefix}持久化落盘失败：{err}"),
+                ui_format!(
+                    "{flush_err_prefix}持久化落盘失败：{err}",
+                    "{flush_err_prefix}could not save session: {err}"
+                ),
             );
         }
     }
@@ -84,25 +101,36 @@ impl ActionCtx<'_> {
         if self.app.is_running_activity() {
             self.app.push_notice(
                 NoticeLevel::Warn,
-                "当前已有运行中的任务，请等待完成后再压缩",
+                ui_text(
+                    "当前已有运行中的任务，请等待完成后再压缩",
+                    "Wait for the task to finish before compacting",
+                ),
             );
             return;
         }
         let Ok(compaction) = self.ctx.compaction() else {
-            self.app
-                .push_notice(NoticeLevel::Warn, "compaction 服务未启用");
+            self.app.push_notice(
+                NoticeLevel::Warn,
+                ui_text("compaction 服务未启用", "Compaction disabled"),
+            );
             return;
         };
         if !compaction.config().enabled {
-            self.app
-                .push_notice(NoticeLevel::Info, "上下文压缩已在配置中禁用");
+            self.app.push_notice(
+                NoticeLevel::Info,
+                ui_text(
+                    "上下文压缩已在配置中禁用",
+                    "Compaction disabled in settings",
+                ),
+            );
             return;
         }
         let (run_id, cancel) = self.task_state.start(
             self.active_session.id.clone(),
             ActiveTaskKind::ManualCompaction,
         );
-        self.app.set_compacting_state("手动压缩中…");
+        self.app
+            .set_compacting_state(ui_text("手动压缩中…", "Compacting manually..."));
 
         let session = Arc::clone(self.active_session);
         let task_session_id = session.id.clone();
@@ -141,7 +169,8 @@ impl ActionCtx<'_> {
     }
 
     pub(super) async fn new_session(&mut self) {
-        self.prepare_session_switch("切换会话前").await;
+        self.prepare_session_switch(ui_text("切换会话前", "Before switching sessions: "))
+            .await;
         if let Ok(sessions) = self.ctx.sessions() {
             let next = sessions.create(None);
             let title = next.header().title;
@@ -154,21 +183,26 @@ impl ActionCtx<'_> {
 
     pub(super) fn open_session_picker(&mut self) {
         let Ok(sessions) = self.ctx.sessions() else {
-            self.app
-                .push_notice(NoticeLevel::Warn, "sessions 服务未就绪");
+            self.app.push_notice(
+                NoticeLevel::Warn,
+                ui_text("sessions 服务未就绪", "Sessions not ready"),
+            );
             return;
         };
         let items = collect_session_picker_items(&sessions);
         if items.is_empty() {
-            self.app
-                .push_notice(NoticeLevel::Info, "暂无可恢复的历史会话");
+            self.app.push_notice(
+                NoticeLevel::Info,
+                ui_text("暂无可恢复的历史会话", "No sessions to resume"),
+            );
         } else {
             self.app.overlay.open_session_picker(items);
         }
     }
 
     pub(super) async fn resume_session(&mut self, target_id: String) {
-        self.prepare_session_switch("切换会话前").await;
+        self.prepare_session_switch(ui_text("切换会话前", "Before switching sessions: "))
+            .await;
         let _ = resume_session_into_app(
             self.ctx,
             self.config,
@@ -184,13 +218,22 @@ impl ActionCtx<'_> {
         if self.active_session.set_title(new_title.clone()) {
             self.app.session_title = self.active_session.header().title;
             self.app.revisions.bump_welcome();
-            self.app
-                .set_flash(format!("✓ 会话标题已重命名为：{new_title}"));
-            self.app
-                .push_notice(NoticeLevel::Info, format!("会话标题已更新为：{new_title}"));
+            self.app.set_flash(ui_format!(
+                "✓ 会话标题已重命名为：{new_title}",
+                "Renamed session: {new_title}"
+            ));
+            self.app.push_notice(
+                NoticeLevel::Info,
+                ui_format!(
+                    "会话标题已更新为：{new_title}",
+                    "Updated session title: {new_title}"
+                ),
+            );
         } else {
-            self.app
-                .push_notice(NoticeLevel::Warn, "标题未变化或为空，未做修改");
+            self.app.push_notice(
+                NoticeLevel::Warn,
+                ui_text("标题未变化或为空，未做修改", "Title unchanged or empty"),
+            );
         }
     }
 
@@ -198,7 +241,10 @@ impl ActionCtx<'_> {
         let Ok(st) = self.ctx.session_title() else {
             self.app.push_notice(
                 NoticeLevel::Warn,
-                "session-title 服务未启用（可在 /settings 中开启）",
+                ui_text(
+                    "session-title 服务未启用（可在 /settings 中开启）",
+                    "Session titles disabled (enable in /settings)",
+                ),
             );
             return;
         };
@@ -206,22 +252,32 @@ impl ActionCtx<'_> {
         let provider = self.app.provider.clone();
         let model = self.app.model.clone();
         let tx = self.loop_tx.clone();
-        self.app.set_flash("正在重新生成会话标题…");
+        self.app.set_flash(ui_text(
+            "正在重新生成会话标题…",
+            "Generating session title...",
+        ));
         tokio::spawn(async move {
             match st.regenerate_now(session, provider, model).await {
                 Ok(new_title) => {
-                    let _ = tx.send(LoopClientMsg::Bus(UiEvent::Flash(format!(
-                        "✓ 标题已生成：{new_title}"
+                    let _ = tx.send(LoopClientMsg::Bus(UiEvent::Flash(ui_format!(
+                        "✓ 标题已生成：{new_title}",
+                        "Title: {new_title}"
                     ))));
                     let _ = tx.send(LoopClientMsg::Bus(UiEvent::Notice {
                         level: NoticeLevel::Info,
-                        text: format!("会话标题已重新生成为：{new_title}"),
+                        text: ui_format!(
+                            "会话标题已重新生成为：{new_title}",
+                            "New session title: {new_title}"
+                        ),
                     }));
                 }
                 Err(err) => {
                     let _ = tx.send(LoopClientMsg::Bus(UiEvent::Notice {
                         level: NoticeLevel::Warn,
-                        text: format!("无法重新生成会话标题：{err}"),
+                        text: ui_format!(
+                            "无法重新生成会话标题：{err}",
+                            "Could not generate title: {err}"
+                        ),
                     }));
                 }
             }
@@ -234,7 +290,8 @@ impl ActionCtx<'_> {
     }
 
     pub(super) async fn fork_session(&mut self, target_seq: u64) {
-        self.prepare_session_switch("分叉前").await;
+        self.prepare_session_switch(ui_text("分叉前", "Before forking: "))
+            .await;
         if let Ok(sessions) = self.ctx.sessions() {
             match sessions.fork(
                 &self.app.session_id,
@@ -249,8 +306,10 @@ impl ActionCtx<'_> {
                     request_panel_refresh(self.app);
                 }
                 Err(err) => {
-                    self.app
-                        .push_notice(NoticeLevel::Error, format!("分叉会话失败：{err}"));
+                    self.app.push_notice(
+                        NoticeLevel::Error,
+                        ui_format!("分叉会话失败：{err}", "Could not fork session: {err}"),
+                    );
                 }
             }
         }

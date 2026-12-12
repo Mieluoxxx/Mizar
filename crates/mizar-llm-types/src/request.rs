@@ -18,6 +18,17 @@ struct Encoded {
     array: Arc<Vec<u8>>,
 }
 
+impl serde::Serialize for RequestMessage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.as_ref().serialize(serializer)
+    }
+}
+impl<'de> serde::Deserialize<'de> for RequestMessage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Message::deserialize(deserializer).map(Into::into)
+    }
+}
+
 impl From<Message> for RequestMessage {
     fn from(message: Message) -> Self {
         Self(Arc::new(Inner {

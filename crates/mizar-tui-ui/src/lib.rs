@@ -31,7 +31,6 @@ pub use emphasis::EmphasisConfig;
 pub use features::TuiFeatures;
 pub use image_preview::ImagePreviewStore;
 pub use overlay::SessionPickerItem;
-pub use terminal::ScreenMode;
 pub use theme::{TerminalColors, Theme, ThemePreset};
 pub use tps::{TpsLedger, estimate_tokens_fraction};
-pub use ui::{build_item_lines_for_scrollback_at, build_welcome_lines_for_scrollback, render};
+pub use ui::render;
