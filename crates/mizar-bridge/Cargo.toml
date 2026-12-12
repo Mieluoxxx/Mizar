@@ -8,6 +8,10 @@ description = "Mizar 长驻 stdio NDJSON JSON-RPC 2.0 桥接宿主运行时"
 [lints]
 workspace = true
 
+[features]
+default = ["mock"]
+mock = ["mizar-llm-router/mock"]
+
 [dependencies]
 cordis = { workspace = true }
 futures = { workspace = true }
@@ -20,13 +24,11 @@ mizar-llm-router = { workspace = true }
 mizar-llm-types = { workspace = true }
 mizar-mcp = { workspace = true }
 mizar-session = { workspace = true }
-mizar-session-jsonl = { workspace = true }
 mizar-skills = { workspace = true }
 mizar-system-prompt = { workspace = true }
 mizar-tool-search = { workspace = true }
 mizar-tools = { workspace = true }
 mizar-tools-coding = { workspace = true }
-mizar-trajectory = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi-thread", "signal", "sync", "time"] }

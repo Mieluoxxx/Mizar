@@ -1,18 +1,11 @@
 //! 终端原始模式、同步输出（BSU/ESU）、Kitty 键盘增强、OSC 7501/9;4 状态协议与 OSC 11 探测。
 
 use std::io::{self, Write};
-use std::sync::Once;
 use std::time::{Duration, Instant};
-
-use crossterm::event::{
-    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-    EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+use termina::escape::csi::{
+    Csi, DecPrivateMode, DecPrivateModeCode, Keyboard, KittyKeyboardFlags, Mode,
 };
-use crossterm::execute;
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-};
+use termina::{EventReader, PlatformTerminal, Terminal, WindowSize};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -21,8 +14,7 @@ use crate::theme::{Rgb8, TerminalColors};
 
 pub const BEGIN_SYNCHRONIZED_OUTPUT: &str = "\x1b[?2026h";
 pub const END_SYNCHRONIZED_OUTPUT: &str = "\x1b[?2026l";
-pub const ENABLE_COLOR_SCHEME_NOTIFY: &str = "\x1b[?2031h";
-pub const DISABLE_COLOR_SCHEME_NOTIFY: &str = "\x1b[?2031l";
+pub const QUERY_TERMINAL_COLORS: &str = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScreenMode {
@@ -116,48 +108,58 @@ pub fn emit_terminal_progress(active: bool) {
     write_stdout_flush(seq.as_bytes());
 }
 
-/// 包裹同步输出序列（CSI ? 2026 h / l）以消除流式高刷或 resize 闪烁。
-pub fn write_begin_sync() {
-    let _ = io::stdout().write_all(BEGIN_SYNCHRONIZED_OUTPUT.as_bytes());
+pub fn private_mode(code: DecPrivateModeCode, enabled: bool) -> Csi {
+    let mode = DecPrivateMode::Code(code);
+    Csi::Mode(if enabled {
+        Mode::SetDecPrivateMode(mode)
+    } else {
+        Mode::ResetDecPrivateMode(mode)
+    })
 }
 
-pub fn write_end_sync() {
-    write_stdout_flush(END_SYNCHRONIZED_OUTPUT.as_bytes());
+fn write_mouse_modes(out: &mut impl Write, enabled: bool) -> io::Result<()> {
+    for code in [
+        DecPrivateModeCode::MouseTracking,
+        DecPrivateModeCode::ButtonEventMouse,
+        DecPrivateModeCode::AnyEventMouse,
+        DecPrivateModeCode::SGRMouse,
+    ] {
+        write!(out, "{}", private_mode(code, enabled))?;
+    }
+    Ok(())
 }
 
-fn leave_terminal_modes(out: &mut io::Stdout) {
-    let _ = disable_raw_mode();
-    let _ = execute!(
+fn write_input_modes(out: &mut impl Write, enabled: bool) -> io::Result<()> {
+    for code in [
+        DecPrivateModeCode::BracketedPaste,
+        DecPrivateModeCode::FocusTracking,
+        DecPrivateModeCode::Theme,
+    ] {
+        write!(out, "{}", private_mode(code, enabled))?;
+    }
+    Ok(())
+}
+
+fn leave_terminal_modes(out: &mut impl Write) -> io::Result<()> {
+    write!(
         out,
-        PopKeyboardEnhancementFlags,
-        DisableFocusChange,
-        DisableMouseCapture,
-        DisableBracketedPaste,
-        LeaveAlternateScreen,
-        crossterm::cursor::Show
-    );
+        "{END_SYNCHRONIZED_OUTPUT}{}",
+        Csi::Keyboard(Keyboard::PopFlags(1))
+    )?;
+    write_input_modes(out, false)?;
+    write_mouse_modes(out, false)?;
+    write!(
+        out,
+        "{}{}",
+        private_mode(DecPrivateModeCode::ClearAndEnableAlternateScreen, false),
+        private_mode(DecPrivateModeCode::ShowCursor, true)
+    )?;
+    out.flush()
 }
 
-/// 恢复终端到正常状态，保证异常退出或 panic 后终端仍可使用。
-pub fn restore_terminal() {
+fn clear_status() {
     emit_terminal_progress(false);
     emit_program_status(ProgramStatusState::Clear, None, None);
-    let mut out = io::stdout();
-    leave_terminal_modes(&mut out);
-    let _ = out.write_all(DISABLE_COLOR_SCHEME_NOTIFY.as_bytes());
-    let _ = out.flush();
-}
-
-/// 安装一次性 panic hook：先恢复终端状态，再输出 panic 信息。
-pub fn install_panic_hook() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let prev = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            restore_terminal();
-            prev(info);
-        }));
-    });
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -177,7 +179,7 @@ pub fn probe_terminal_capabilities(timeout: Duration) -> (TerminalColors, Termin
         || std::env::var_os("KONSOLE_VERSION").is_some_and(|s| !s.is_empty());
 
     let mut out = io::stdout();
-    let mut query = String::from("\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
+    let mut query = String::from(QUERY_TERMINAL_COLORS);
     for slot in 0..16u8 {
         query.push_str(&format!("\x1b]4;{slot};?\x1b\\"));
     }
@@ -252,18 +254,7 @@ pub fn probe_terminal_capabilities(timeout: Duration) -> (TerminalColors, Termin
 
 #[cfg(not(unix))]
 pub fn probe_terminal_capabilities(_timeout: Duration) -> (TerminalColors, TerminalGraphicsCaps) {
-    (
-        TerminalColors::default(),
-        TerminalGraphicsCaps {
-            kitty: false,
-            sixel: false,
-            cell_size: fallback_cell_size(),
-        },
-    )
-}
-
-pub fn probe_terminal_colors(timeout: Duration) -> TerminalColors {
-    probe_terminal_capabilities(timeout).0
+    (TerminalColors::default(), TerminalGraphicsCaps::default())
 }
 
 fn find_da1_params(raw: &str) -> Option<&str> {
@@ -284,7 +275,7 @@ fn parse_graphics_caps_response(raw: &str, skip_kitty_sixel: bool) -> TerminalGr
     let kitty = !skip_kitty_sixel && raw.contains("_Gi=31;OK");
     let sixel = !skip_kitty_sixel
         && find_da1_params(raw).is_some_and(|params| params.split(';').any(|p| p == "4"));
-    let cell_size = parse_cell_size_response(raw).or_else(fallback_cell_size);
+    let cell_size = parse_cell_size_response(raw);
     TerminalGraphicsCaps {
         kitty,
         sixel,
@@ -310,13 +301,9 @@ fn parse_cell_size_response(raw: &str) -> Option<(u16, u16)> {
     None
 }
 
-fn fallback_cell_size() -> Option<(u16, u16)> {
-    let ws = crossterm::terminal::window_size().ok()?;
-    if ws.width == 0 || ws.height == 0 || ws.columns == 0 || ws.rows == 0 {
-        return None;
-    }
-    let w = ws.width / ws.columns;
-    let h = ws.height / ws.rows;
+fn fallback_cell_size(ws: WindowSize) -> Option<(u16, u16)> {
+    let w = ws.pixel_width?.checked_div(ws.cols)?;
+    let h = ws.pixel_height?.checked_div(ws.rows)?;
     (w > 0 && h > 0).then_some((w, h))
 }
 
@@ -388,90 +375,102 @@ fn parse_hex_component(hex: &str) -> Option<u8> {
 
 /// RAII 终端守卫：支持 Fullscreen/Inline 双模进入、鼠标追踪开关与外部编辑器挂起恢复。
 pub struct TerminalGuard {
+    terminal: PlatformTerminal,
     pub probed_colors: TerminalColors,
     pub probed_graphics: TerminalGraphicsCaps,
 }
 
 impl TerminalGuard {
-    pub fn enter() -> io::Result<Self> {
-        Self::enter_with_mode(ScreenMode::Fullscreen, true)
-    }
-
     pub fn enter_with_mode(mode: ScreenMode, mouse_capture: bool) -> io::Result<Self> {
-        install_panic_hook();
-        enable_raw_mode()?;
-        let (probed_colors, probed_graphics) =
+        let mut terminal = PlatformTerminal::new()?;
+        terminal.set_panic_hook(|out| {
+            clear_status();
+            let _ = leave_terminal_modes(out);
+        });
+        terminal.enter_raw_mode()?;
+        // 探测完成前不启用主题通知，也不启动事件读取线程。
+        let (probed_colors, mut probed_graphics) =
             probe_terminal_capabilities(Duration::from_millis(250));
-
-        if let Err(err) = apply_terminal_modes(mode, mouse_capture) {
-            let _ = disable_raw_mode();
-            return Err(err);
+        if probed_graphics.cell_size.is_none() {
+            probed_graphics.cell_size = terminal.get_dimensions().ok().and_then(fallback_cell_size);
         }
-        Ok(Self {
+        let mut guard = Self {
+            terminal,
             probed_colors,
             probed_graphics,
-        })
+        };
+        guard.apply_terminal_modes(mode, mouse_capture)?;
+        Ok(guard)
     }
-}
 
-pub fn apply_terminal_modes(mode: ScreenMode, mouse_capture: bool) -> io::Result<()> {
-    let mut out = io::stdout();
-    match mode {
-        ScreenMode::Fullscreen => {
-            execute!(out, EnterAlternateScreen)?;
-            if mouse_capture {
-                execute!(out, EnableMouseCapture)?;
-            } else {
-                execute!(out, DisableMouseCapture)?;
-            }
-        }
-        ScreenMode::Inline => {
-            execute!(out, LeaveAlternateScreen, DisableMouseCapture)?;
-        }
+    pub fn event_reader(&self) -> EventReader {
+        self.terminal.event_reader()
     }
-    execute!(out, EnableBracketedPaste, EnableFocusChange)?;
-    // Kitty 键盘协议与 CSI 2031 深浅色通知为尽力增强（不支持的终端安全忽略）
-    let _ = execute!(
-        out,
-        PushKeyboardEnhancementFlags(
-            KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-                | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
-        )
-    );
-    let _ = out.write_all(ENABLE_COLOR_SCHEME_NOTIFY.as_bytes());
-    out.flush()
-}
 
-/// 切换缓冲区前先弹出当前屏幕的键盘协议标志，避免每次 F3 都叠加一次。
-pub fn switch_terminal_modes(mode: ScreenMode, mouse_capture: bool) -> io::Result<()> {
-    let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
-    apply_terminal_modes(mode, mouse_capture)
-}
-
-pub fn set_mouse_capture_enabled(enabled: bool) -> io::Result<()> {
-    let mut out = io::stdout();
-    if enabled {
-        execute!(out, EnableMouseCapture)?;
-    } else {
-        execute!(out, DisableMouseCapture)?;
+    pub fn dimensions(&self) -> io::Result<WindowSize> {
+        self.terminal.get_dimensions()
     }
-    out.flush()
-}
 
-pub fn suspend_for_external_editor() -> io::Result<()> {
-    let mut out = io::stdout();
-    leave_terminal_modes(&mut out);
-    out.flush()
-}
+    fn apply_terminal_modes(&mut self, mode: ScreenMode, mouse_capture: bool) -> io::Result<()> {
+        let fullscreen = mode == ScreenMode::Fullscreen;
+        let out = &mut self.terminal;
+        write!(
+            out,
+            "{}",
+            private_mode(
+                DecPrivateModeCode::ClearAndEnableAlternateScreen,
+                fullscreen
+            )
+        )?;
+        write_mouse_modes(out, fullscreen && mouse_capture)?;
+        write_input_modes(out, true)?;
+        let flags = KittyKeyboardFlags::DISAMBIGUATE_ESCAPE_CODES
+            | KittyKeyboardFlags::REPORT_EVENT_TYPES
+            | KittyKeyboardFlags::REPORT_ALTERNATE_KEYS;
+        write!(out, "{}", Csi::Keyboard(Keyboard::PushFlags(flags)))?;
+        out.flush()
+    }
 
-pub fn resume_after_external_editor(mode: ScreenMode, mouse_capture: bool) -> io::Result<()> {
-    enable_raw_mode()?;
-    apply_terminal_modes(mode, mouse_capture)
+    /// 切换缓冲区前先弹出当前屏幕的键盘协议标志，避免每次 F3 都叠加一次。
+    pub fn switch_terminal_modes(
+        &mut self,
+        mode: ScreenMode,
+        mouse_capture: bool,
+    ) -> io::Result<()> {
+        write!(self.terminal, "{}", Csi::Keyboard(Keyboard::PopFlags(1)))?;
+        self.apply_terminal_modes(mode, mouse_capture)
+    }
+
+    pub fn set_mouse_capture_enabled(&mut self, enabled: bool) -> io::Result<()> {
+        write_mouse_modes(&mut self.terminal, enabled)?;
+        self.terminal.flush()
+    }
+
+    pub fn suspend_for_external_editor(&mut self) -> io::Result<()> {
+        // 即使输出失败也必须恢复原始 termios。
+        let result = leave_terminal_modes(&mut self.terminal);
+        result.and(self.terminal.enter_cooked_mode())
+    }
+
+    pub fn resume_after_external_editor(
+        &mut self,
+        mode: ScreenMode,
+        mouse_capture: bool,
+    ) -> io::Result<()> {
+        self.terminal.enter_raw_mode()?;
+        self.apply_terminal_modes(mode, mouse_capture)
+    }
+
+    pub fn restore_terminal(&mut self) {
+        clear_status();
+        let _ = self.suspend_for_external_editor();
+    }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        restore_terminal();
+        if !std::thread::panicking() {
+            self.restore_terminal();
+        }
     }
 }

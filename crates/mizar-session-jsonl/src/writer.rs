@@ -508,23 +508,6 @@ fn resolve_busy(
     Ok(())
 }
 
-pub fn run_writer_loop(
-    sessions_dir: PathBuf,
-    blobs: BlobStore,
-    logger: Option<cordis::Logger>,
-    rx: mpsc::Receiver<WriteCmd>,
-    last_error: Arc<Mutex<Option<String>>>,
-) {
-    run_indexed_writer(
-        Arc::new(DirectoryIndex::default()),
-        sessions_dir,
-        blobs,
-        logger,
-        rx,
-        last_error,
-    );
-}
-
 pub(crate) fn run_indexed_writer(
     index: Arc<DirectoryIndex>,
     sessions_dir: PathBuf,

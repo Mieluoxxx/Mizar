@@ -6,15 +6,16 @@ use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
 
 use chrono::DateTime;
+use mizar_llm_types::sha256_hex;
 use mizar_session::{
     CwdPatch, LoadedSession, PersistenceError, PersistenceResult, SESSION_FORMAT_VERSION,
-    SessionEntry, SessionEvent, SessionHeader, SessionHeaderPatch, SessionListQuery,
-    SessionSelection, TitlePatch, TitleSource, TitleSourcePatch,
+    SessionEntry, SessionEvent, SessionHeader, SessionHeaderPatch, SessionSelection, TitlePatch,
+    TitleSource, TitleSourcePatch,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::blob::{BlobStore, sha256_hex};
+use crate::blob::BlobStore;
 
 const MAX_BUCKET_BYTES: usize = 120;
 const GLOBAL_BUCKET: &str = "_global";
@@ -318,22 +319,8 @@ fn push_json_line<T: Serialize>(buf: &mut Vec<u8>, value: &T) -> PersistenceResu
     Ok(())
 }
 
-pub fn serialize_session_header_line(header: &SessionHeader) -> PersistenceResult<String> {
-    Ok(serde_json::to_string(&session_header_line(header))?)
-}
-
 pub(crate) fn push_header(buf: &mut Vec<u8>, header: &SessionHeader) -> PersistenceResult<()> {
     push_json_line(buf, &session_header_line(header))
-}
-
-pub fn serialize_entry_line(entry: &SessionEntry, blobs: &BlobStore) -> PersistenceResult<String> {
-    let event = blobs.externalize_event(&entry.event)?;
-    Ok(serde_json::to_string(&EntryLineOut {
-        record: "entry",
-        seq: entry.seq,
-        ts: entry.ts,
-        event: &event,
-    })?)
 }
 
 pub(crate) fn push_entry(
@@ -351,14 +338,6 @@ pub(crate) fn push_entry(
             event: &event,
         },
     )
-}
-
-pub fn serialize_header_patch_line(
-    patch: &SessionHeaderPatch,
-) -> PersistenceResult<Option<String>> {
-    Ok(header_patch_line(patch)
-        .map(|line| serde_json::to_string(&line))
-        .transpose()?)
 }
 
 pub(crate) fn push_patch(buf: &mut Vec<u8>, patch: &SessionHeaderPatch) -> PersistenceResult<()> {
@@ -495,15 +474,6 @@ pub fn read_session_seqs(path: &Path) -> PersistenceResult<HashSet<u64>> {
         }
     })?;
     Ok(seqs)
-}
-
-pub fn read_session_file(
-    path: &Path,
-    blobs: Option<&BlobStore>,
-    logger: Option<&cordis::Logger>,
-    load_entries: bool,
-) -> PersistenceResult<Option<LoadedSession>> {
-    Ok(scan_session_file(path, blobs, logger, load_entries, None)?.map(|(loaded, _)| loaded))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -730,22 +700,4 @@ pub(crate) fn scan_with_offsets(
         },
         summary,
     )))
-}
-
-pub fn find_session_file(
-    sessions_dir: &Path,
-    blobs_dir: &Path,
-    session_id: &str,
-) -> PersistenceResult<Option<PathBuf>> {
-    Ok(crate::index::DirectoryIndex::default()
-        .find(sessions_dir, blobs_dir, session_id)?
-        .map(|(path, _, _)| path))
-}
-
-pub fn list_sessions_in_dir(
-    sessions_dir: &Path,
-    blobs_dir: &Path,
-    query: &SessionListQuery,
-) -> PersistenceResult<Vec<SessionHeader>> {
-    crate::index::DirectoryIndex::default().list(sessions_dir, blobs_dir, query)
 }

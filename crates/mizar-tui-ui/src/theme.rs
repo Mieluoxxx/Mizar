@@ -1,6 +1,7 @@
 //! Oklab / OKHSL 感知色彩引擎与终端自适应主题系统（融合 `pi` 对比度衍生与 `dsh-TUI` 雾蓝/樱粉语义色板）。
 
 use ratatui::style::Color;
+use termina::escape::csi::ThemeMode;
 
 /// 线性 sRGB <-> Oklab <-> OKHSL 色彩数学（基于 Björn Ottosson 参考实现）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +33,8 @@ impl Rgb8 {
 /// 终端探测得到的底层配色信息（`OSC 10` / `OSC 11` / `OSC 4`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TerminalColors {
+    /// DEC 2031 的显式偏好独立于 RGB，避免迟到的 OSC 11 回包把 Auto 切回旧主题。
+    pub reported_theme: Option<ThemeMode>,
     pub foreground: Option<Rgb8>,
     pub background: Option<Rgb8>,
     pub palette: Option<[Rgb8; 16]>,
@@ -471,8 +474,8 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
 
 impl Theme {
     pub fn from_preset(preset: ThemePreset, probed: Option<&TerminalColors>) -> Self {
-        let truecolor = detect_truecolor_support();
-        if !truecolor && matches!(preset, ThemePreset::Auto | ThemePreset::System) {
+        if matches!(preset, ThemePreset::Auto | ThemePreset::System) && !detect_truecolor_support()
+        {
             return Self::ansi16();
         }
         match preset {
@@ -482,8 +485,9 @@ impl Theme {
             ThemePreset::SakuraDark => Self::sakura_dark(),
             ThemePreset::Auto => {
                 let is_light = probed
-                    .and_then(|c| c.background)
-                    .map(Rgb8::is_light)
+                    .and_then(|c| c.reported_theme)
+                    .map(|mode| mode == ThemeMode::Light)
+                    .or_else(|| probed.and_then(|c| c.background).map(Rgb8::is_light))
                     .or_else(env_prefers_light)
                     .unwrap_or(false);
                 if is_light {

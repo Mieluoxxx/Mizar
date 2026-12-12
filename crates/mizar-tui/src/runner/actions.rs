@@ -4,7 +4,6 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use cordis::Context;
-use crossterm::event::EventStream;
 use mizar_client::events::{LoopClientMsg, RunController};
 use mizar_client::workspace::{
     WorkspacePanelSnapshot, collect_git_branch_status, collect_mcps_summary, collect_tools_summary,
@@ -15,7 +14,7 @@ use mizar_tui_ui::app::{AppAction, AppState};
 use tokio::sync::mpsc;
 
 use super::TuiConfig;
-use super::terminal_io::BufferedTerminal;
+use super::terminal_io::ManagedTerminal;
 
 mod inspect;
 mod paste;
@@ -23,7 +22,6 @@ mod prompt;
 mod session;
 mod settings;
 
-pub use paste::apply_clipboard_content;
 pub(super) use paste::{PasteJobs, apply_prepared_paste};
 pub use session::resume_session_into_app;
 
@@ -32,8 +30,7 @@ pub(super) struct ActionCtx<'a> {
     pub(super) config: &'a TuiConfig,
     pub(super) app: &'a mut AppState,
     pub(super) active_session: &'a mut Arc<Session>,
-    pub(super) terminal: &'a mut BufferedTerminal,
-    pub(super) term_stream: &'a mut Option<EventStream>,
+    pub(super) terminal: &'a mut ManagedTerminal,
     pub(super) paste_jobs: &'a mut PasteJobs,
     pub(super) active_sid: &'a Arc<RwLock<String>>,
     pub(super) loop_tx: &'a mpsc::UnboundedSender<LoopClientMsg>,

@@ -428,7 +428,7 @@ impl Session {
         {
             self.ctx
                 .logger_named("session")
-                .warn(format!("持久化{action}失败 (session={}): {err}", self.id));
+                .error(format!("持久化{action}失败 (session={}): {err}", self.id));
         }
     }
 
@@ -507,7 +507,7 @@ impl Session {
                 if let Err(err) = backend.append_events(&self.id, std::slice::from_ref(&entry)) {
                     self.ctx
                         .logger_named("session")
-                        .warn(format!("持久化追加事件失败 (session={}): {err}", self.id));
+                        .error(format!("持久化追加事件失败 (session={}): {err}", self.id));
                 }
                 if let Some(patch) = title_patch {
                     self.persist_header_patch(Some(backend), patch, "更新标题");
@@ -1167,7 +1167,7 @@ impl SessionStore {
         if let Some(backend) = self.ctx.session_persistence()
             && let Err(err) = backend.create_session(&header)
         {
-            self.ctx.logger_named("session").warn(format!(
+            self.ctx.logger_named("session").error(format!(
                 "持久化创建会话失败 (session={}): {err}",
                 session.id
             ));
@@ -1272,7 +1272,7 @@ impl SessionStore {
                 {
                     self.ctx
                         .logger_named("session")
-                        .warn(format!("持久化写入崩溃恢复条目失败 (session={id}): {err}"));
+                        .error(format!("持久化写入崩溃恢复条目失败 (session={id}): {err}"));
                 }
                 let session = Arc::new(Session::from_loaded(self.ctx.clone(), loaded));
                 let (stored, inserted) = {
@@ -1298,7 +1298,7 @@ impl SessionStore {
             Err(err) => {
                 self.ctx
                     .logger_named("session")
-                    .warn(format!("从持久化后端加载会话失败 (session={id}): {err}"));
+                    .error(format!("从持久化后端加载会话失败 (session={id}): {err}"));
                 None
             }
         }

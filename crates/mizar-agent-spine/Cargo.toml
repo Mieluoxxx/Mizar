@@ -9,8 +9,7 @@ description = "核心套件插件，一次性装配 Agent 核心服务与按需�
 workspace = true
 
 [features]
-default = ["legacy", "coding", "jsonl", "trajectory", "router", "compaction", "session-title"]
-legacy = ["dep:mizar-tool-fs", "dep:mizar-tool-time"]
+default = ["coding", "jsonl", "trajectory", "router", "compaction", "session-title"]
 coding = [
     "dep:mizar-tools-coding",
     "dep:mizar-tool-search",
@@ -27,7 +26,6 @@ router = ["dep:mizar-llm-router"]
 
 [dependencies]
 cordis = { workspace = true }
-dirs = { workspace = true }
 mizar-agent-loop = { workspace = true }
 mizar-codemode = { workspace = true, optional = true }
 mizar-compaction = { workspace = true, optional = true }
@@ -40,9 +38,7 @@ mizar-session-title = { workspace = true, optional = true }
 mizar-skills = { workspace = true, optional = true }
 mizar-instructions = { workspace = true, optional = true }
 mizar-system-prompt = { workspace = true }
-mizar-tool-fs = { workspace = true, optional = true }
 mizar-tool-search = { workspace = true, optional = true }
-mizar-tool-time = { workspace = true, optional = true }
 mizar-tools = { workspace = true }
 mizar-tools-coding = { workspace = true, optional = true }
 mizar-trajectory = { workspace = true, optional = true }

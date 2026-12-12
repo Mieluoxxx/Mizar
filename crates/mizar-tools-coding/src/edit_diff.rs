@@ -64,14 +64,6 @@ pub fn normalize_to_lf(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-pub fn restore_line_endings(text: &str, ending: &str) -> String {
-    if ending == "\r\n" {
-        text.replace('\n', "\r\n")
-    } else {
-        text.to_string()
-    }
-}
-
 fn map_fuzzy_char(ch: char) -> char {
     match ch {
         '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
@@ -530,16 +522,6 @@ pub fn apply_edits_to_normalized_content(
     })
 }
 
-pub fn generate_diff(
-    path: &str,
-    old_content: &str,
-    new_content: &str,
-    context_lines: usize,
-) -> (String, Option<usize>) {
-    let (full, line, _) = render_diff(path, old_content, new_content, context_lines);
-    (full, line)
-}
-
 struct CompactDiff {
     text: String,
     shown: usize,
@@ -643,19 +625,4 @@ pub(crate) fn render_diff(
         writer.compact.line(&writer.full[writer.start..]);
     }
     (writer.full, first, writer.compact.finish())
-}
-
-pub fn format_compact_diff(
-    unified_diff: &str,
-    max_lines: usize,
-    max_bytes: usize,
-) -> (String, bool) {
-    if unified_diff.trim().is_empty() {
-        return (String::new(), false);
-    }
-    let mut compact = CompactDiff::new(max_lines, max_bytes);
-    for line in unified_diff.lines() {
-        compact.line(line);
-    }
-    compact.finish()
 }

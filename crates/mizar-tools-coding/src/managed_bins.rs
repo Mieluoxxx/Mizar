@@ -8,14 +8,7 @@ pub type EnsureBinFn =
     Arc<dyn Fn(&'static str) -> BoxFuture<'static, Option<PathBuf>> + Send + Sync>;
 
 pub fn mizar_bin_dir() -> Option<PathBuf> {
-    let home = env::var("MIZAR_HOME").ok();
-    let root = home
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|dir| dir.join(".mizar")))?;
-    std::path::absolute(root.join("bin")).ok()
+    std::path::absolute(mizar_tools::config::resolve_global_config_dir()?.join("bin")).ok()
 }
 
 fn executable_in(dir: &Path, name: &str) -> Option<PathBuf> {

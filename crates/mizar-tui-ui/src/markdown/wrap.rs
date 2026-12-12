@@ -11,19 +11,6 @@ use crate::hyperlink::LineLink;
 use super::inline::is_cjk_char;
 use super::{LinkMeta, RenderedLine, RichSpan};
 
-/// 兼容旧签名的折行封装。
-pub fn wrap_styled_spans(
-    spans: Vec<Span<'static>>,
-    prefix_first: Option<Span<'static>>,
-    prefix_cont: Option<Span<'static>>,
-    max_width: usize,
-) -> Vec<Line<'static>> {
-    wrap_styled_spans_rich(spans, prefix_first, prefix_cont, max_width)
-        .into_iter()
-        .map(|r| r.line)
-        .collect()
-}
-
 /// 按终端显示列宽对富文本 `Span` 折行，并准确记录每一行是否为软换行续行。
 pub fn wrap_styled_spans_rich(
     spans: Vec<Span<'static>>,

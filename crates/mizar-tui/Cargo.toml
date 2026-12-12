@@ -12,11 +12,15 @@ workspace = true
 name = "mizar"
 path = "src/main.rs"
 
+[features]
+default = ["mock"]
+mock = ["mizar-bridge/mock", "mizar-llm-router/mock"]
+
 [dependencies]
 base64 = { workspace = true }
 chrono = { workspace = true }
 cordis = { workspace = true }
-crossterm = { workspace = true, features = ["event-stream"] }
+termina = { workspace = true, features = ["event-stream"] }
 mizar-agent-loop = { workspace = true }
 mizar-agent-spine = { workspace = true }
 mizar-bridge = { workspace = true }
@@ -24,7 +28,6 @@ mizar-client = { workspace = true }
 mizar-client-core = { workspace = true }
 mizar-instructions = { workspace = true }
 mizar-llm = { workspace = true }
-mizar-llm-mock = { workspace = true }
 mizar-llm-router = { workspace = true }
 mizar-mcp = { workspace = true }
 mizar-session = { workspace = true }

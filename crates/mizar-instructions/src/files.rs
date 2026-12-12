@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
-pub use mizar_tools::normalize_lexical;
+use mizar_tools::normalize_lexical;
 
 use crate::config::{InstructionScopeKind, InstructionsConfig};
 use crate::digest::trimmed_instruction_digest;

@@ -154,7 +154,7 @@
 | 操作 | 可观测结果 |
 | --- | --- |
 | 从系统 `PATH` 中移除 `rg`、`fd`、`fdfind`，保留 `tar`。运行 `mizar install-tools` 两次，再运行 `mizar install-tools --force rg`。用临时用户主目录，分别取消设置 `MIZAR_HOME` 和设为空串后重装。 | 首次两个包并发下载，CLI 打印直连来源、各自的路径及版本。第二次复用本地文件，端点无新请求。强制重装只请求 `rg`。显式指定的目录优先，省略或空串时安装在临时用户的 `~/.mizar/bin`。 |
-| 仅在系统 `PATH` 提供 `fdfind` 并运行 `mizar install-tools fd`。再用空缓存和无工具的 `PATH` 分别设置 `MIZAR_OFFLINE=1` 与 `PI_OFFLINE=yes` 运行安装。 | 第一组复用系统程序，随后在 `bash` 内执行 `fd --version` 成功。离线缺包时命令报告离线并退出非零。三组均无下载请求。 |
+| 仅在系统 `PATH` 提供 `fdfind` 并运行 `mizar install-tools fd`。再用空缓存和无工具的 `PATH` 分别设置 `MIZAR_OFFLINE=1` 与 `MIZAR_OFFLINE=yes` 运行安装。 | 第一组复用系统程序，随后在 `bash` 内执行 `fd --version` 成功。离线缺包时命令报告离线并退出非零。三组均无下载请求。 |
 | 让直连返回响应头，每 50 毫秒发一小块，保持速率低于 `MIZAR_BIN_SLOW_BPS=65536`。设 `MIZAR_BIN_WARMUP_MS=300`、`MIZAR_BIN_STALL_MS=1800`，运行 `mizar install-tools --force rg`。再改为预热 10 秒、停滞 250 毫秒，让服务发一个字节后暂停。 | 第一组预热后在数据持续到达时切源，第二组在停滞时限切源。镜像收到的路径为 `/{原始完整下载 URL}`，与 `ghfast.top` 的拼接格式一致。CLI 打印镜像来源和版本，落盘文件可执行。 |
 | 让直连 `latest` 返回 503，镜像返回合法重定向。另让直连包返回 502 或超过 10 秒才发响应头。然后设 `MIZAR_GITHUB_MIRROR=off`、`none` 或空串，重复失败请求。 | 版本查询和下载各自先试直连。版本查询通过镜像恢复后仍直连下载包。包请求失败时从镜像重新下载。关闭镜像时只有直连请求，失败原因可见。 |
 | 记录已装 `rg` 的 SHA-256。强制重装时让源分别返回 HTML 和损坏的压缩包。再让直连返回 502，镜像返回能解压但 `--version` 退出非零或标准输出为空的文件。 | 每次安装均退出非零。错误指出解压或 `--version` 失败。原文件的摘要和版本保持一致，`bin` 中没有遗留压缩包或暂存目录。 |
@@ -205,7 +205,8 @@
 | 操作 | 可观测结果 |
 | --- | --- |
 | 分别运行 `mizar bridge --protocol-version`、`mizar bridge --version` 与 `mizar bridge --help`。 | `--protocol-version` 仅向 stdout 输出 `1.0` 并以退出码 0 退出；`--version` 输出 `mizar <version>`；`--help` 列出桥接选项并退出 0。 |
-| 启动 `mizar bridge --isolated --mock --sessions-dir none`，检查首帧并依次调用 `runtime.info`、`session.create`、`prompt.set_section`、`tools.register`、`tools.list`。 | stdout 每行均为合法 JSON-RPC 2.0 帧（所有内部日志仅出现在 stderr）；首帧为 `bridge.ready` 通知，含 `protocolVersion == "1.0"`、`mockMode == true`、`activeProvider == "mock"`；`runtime.info` 同含 `protocolVersion == "1.0"`、`bridgeVersion` 与完整工具清单；注册的动态工具立即出现在 `tools.list` 中。 |
+| 启动 `mizar bridge --isolated --mock --sessions-dir none`，检查首帧并依次调用 `runtime.info`、`session.create`、`prompt.set_section`、`tools.register`、`tools.list`。 | stdout 每行均为合法 JSON-RPC 2.0 帧（所有内部日志仅出现在 stderr）；首帧为 `bridge.ready` 通知，含 `protocolVersion == "1.0"`、`mockMode == true`、`activeProvider == "mock"`；首帧与 `runtime.info` 均含 `toolsMode == "none"`；`runtime.info` 同含 `protocolVersion == "1.0"`、`bridgeVersion` 与完整工具清单；注册的动态工具立即出现在 `tools.list` 中。 |
+| 通过 TS SDK 连接提供模型元数据及用量的本地回放端点，读取 `runtime.info`、`llm.complete` 与 `tools.list` 的结果。 | 模型的 `contextWindow`、`maxTokens`、`reasoningEfforts` 和用量的 `inputTokens`、`outputTokens`、`totalTokens`、`cacheReadTokens`、`cacheWriteTokens`、`reasoningTokens` 与回放值一致。工具命名空间的 `description`、`instructions` 可为 `null`。 |
 | 通过 `tools.register` 注册一个宿主动态工具并启用 `tools.set_session_active`，向本地回放端点（或 mock 会话）发送 `turn.run` 触发该工具调用，在 `tool.invoke` 反向请求到达时由宿主返回工具结果，再中途测试一次 `turn.cancel`。 | 模型调用动态工具时 Mizar 经 stdout 发出 `tool.invoke` 反向 RPC 请求，收到宿主响应后继续推理并连续推送 `agent.*` 流式事件与最终 `turn.completed`；`turn.cancel` 命中在途回合返回 `cancelled: true` 并收敛终止。 |
 | 在空闲态分别通过发送 `runtime.shutdown` RPC、关闭子进程 stdin（EOF）以及发送 `SIGTERM` 终止三个独立 `mizar bridge` 实例。 | `runtime.shutdown` 返回 `{"ok": true}` 后再退出，进程以退出码 0 干净结束；EOF 与 `SIGTERM` 均取消在途任务、释放 MCP/Cordis 资源并在数秒内优雅退出。 |
 | 使用 `@mizar/sdk`（`MizarClient` 与 `mizar-sdk` CLI）连接本地或缓存二进制，注册自定义工具并向带 `U+2028`/`U+2029` 的模型输出或常规会话发起 `runTurnAndWait`，再分别执行正常 `stop()` 与对子进程发送 `SIGKILL` 模拟崩溃。 | `MizarClient.start()` 校验 `protocolVersion` 主版本为 `1`；`agent.text_delta` 中含 `U+2028`/`U+2029` 时 NDJSON 帧不破碎；主动 `stop()` 退出不触发 `onUnexpectedExit`；`SIGKILL` 崩溃时立即触发 `onUnexpectedExit` 并使挂起的 `runTurnAndWait()` 及时 reject。 |
@@ -280,3 +281,34 @@
 | 插入乱序、重复 seq、未知事件、末尾半行、压缩检查点和剪枝记录；比对冷读与驻留的 limit、beforeSeq、limit=0、oldestSeq、hasMore。 | 冷读与驻留一致；例如序号 3 的检查点保留 2、4 时，limit=2 首页返回 [2,4] 且 hasMore=true，以 beforeSeq=2 续读返回 [3] 且 hasMore=false；旧工具正文和图片不穿透剪枝。 |
 | 在包含 5,000 条消息的会话中回看、切换侧栏、调整宽度，再切到 Inline。流式输出带链接的长表格、长列表和长单行。回合结束立即继续输入。 | 首屏显示末尾消息；回看锚点不随上方高度校正漂移；表格不重复、链接正确，最终排版与重放一致。Inline 不逐批发光标查询，Git 刷新不挡键盘。 |
 | 在三种协议上连续调用工具、重试、触发剪枝和压缩，核对后续请求中历史顺序、图片能力与签名；让 read 对百 MiB 文件取首行、翻页、请求精确总行数、再改写文件重读。 | 重试不重复插入历史，压缩或剪枝后不出现过期内容；Messages 签名仅在前缀匹配时回放。大文件首屏无需扫描到 EOF，未知总数且还有下一页时，工具摘要显示实际行段（如 `L1-100+`），不把分页提示计入行数，仍能按 next_offset 继续；exact_total 返回精确行数，文件变化不沿用旧检查点。 |
+
+## S23. 退役旧工具套件后，宿主显式选择编码工具（Agent + Computer Use）
+
+前置：使用本地构建的二进制、临时工作区和隔离会话目录。保留一份旧版含 `list_dir` 调用的 JSONL 会话。
+
+| 操作 | 可观测结果 |
+| --- | --- |
+| Agent 用 `mizar bridge --mock --isolated` 分别省略模式、指定 `none` 或 `coding`，等 `bridge.ready` 后调用 `tools.list`，问「项目里有哪些文件」。 | 前两者报告 `none`，只有编排工具，Mock 不推荐未声明工具。`coding` 另有六个编码工具，实际调用 `find`。用 `tools.set_session_active` 只启用 `grep` 后问好，提示只举 `grep` 的例子。 |
+| Agent 传入 `--tools-mode legacy`；再用默认模式与显式 `--sessions-dir` 调用 `session.history` 读旧会话。 | 旧参数非零退出并列出两个有效值，不启动 Bridge。旧会话保留原调用与回执，无需挂载旧插件。 |
+| Computer Use 用 `--mock --read-only` 启动 TUI，恢复旧会话并检查模块设置；Agent 在同一预设下用 `exec` 核对模型收到的声明。 | 历史回执可读，模块列表不含两个已退役模块；只读预设的编码工具仅有 `read`、`grep`、`find`。 |
+
+## S24. 热重载、设置分层与工具输入（Agent + Computer Use）
+
+前置：独立 Agent 使用临时 HOME、MIZAR_HOME 和项目目录，清空路由环境变量。默认构建启用 mock，另备可控本地回放端点。
+
+| 操作 | 可观测结果 |
+| --- | --- |
+| 无路由启动 TUI 和 Bridge；随后显式加 `--mock` 启动。 | 前者非零退出并提示配置模型，后者进入离线演示。`exec --mock` 不可用。 |
+| Bridge 就绪后以 `router.reload` 将原提供方替换成名为 newmock 的 mock 路由，再不指定模型调用 `turn.run` 与 `llm.complete`；同名切换协议与模型，最后传入空表。 | 两个请求均成功；`runtime.info` 中默认提供方、模型和 mockMode 与最新有效配置一致，空表报错且不清空有效路由。 |
+| 全局禁用 tui-clipboard，项目禁用 skills。在 TUI 的 `/settings` 里关闭 trajectory，再重启。移走项目设置文件后重复。 | 面板先显示项目路径，项目仅新增 trajectory，全局原样保留。无项目文件时显示全局路径，写回仍保留宿主扩展 ID。 |
+| 项目内准备包含唯一文本的 `note.txt`，用 `mizar exec` 向本地回放端点发送含 `@note.txt` 的提示。再在项目设置中加入 `disabledPlugins: ["file-mentions"]` 重试。 | 首次请求包含文件内容，禁用后只保留原始引用，不再注入文件内容。 |
+| 本地回放分别发出合法编辑数组、顶层 oldText/newText 和空数组，再用 Codemode 连续两次调用 store/load。 | 只有合法编辑改变文件；两次脚本在同一会话共享已提交的值。 |
+
+## S25. Herdr 重新附着后的鼠标输入与 DEC Mode 2031 实时配色（Computer Use + Agent）
+
+- **前置**：在支持 Mode 2031 的 Herdr 终端中启动 `mizar --mock`，使用 Fullscreen、鼠标捕捉和 Auto 主题。打开可滚动的长会话，粘贴带透明区域的 PNG。
+- **操作与验收**：
+  1. Computer Use 通过 `terminal.peek` 附着到运行中的深色终端。收到 `CSI ? 997 ; 1 n` 后立刻上下滚动、单击列表项并输入文字。滚动位置、选中项与输入框均立即变化，无控制序列残留。重复附着仍能操作。
+  2. 保持进程和草稿不变，依次切为浅色和深色。Auto 在收到 `CSI ? 997 ; 2 n` / `CSI ? 997 ; 1 n` 后无需按键即切换雾蓝色板。Agent 观察每批通知后的 OSC 10/11 查询：即使暂不回复也能继续滚动；回复后 System 配色和需要合成的缩略图底色更新。固定主题不被通知覆盖。
+  3. 清除 `COLORTERM`，设置 `TERM=linux` 后重新启动。在终端报告浅色或深色时，Auto 与 System 仍使用 ANSI 16 色。恢复原环境并重启。
+  4. 按 F3 切到 Inline，在光标回报前输入文字，再切回全屏、打开并退出外部编辑器。文字不丢失、不重复；切回后仍可滚动和切换深浅色。Agent 检查挂起及退出发送 `CSI ? 2031 l`，恢复发送 `CSI ? 2031 h`，鼠标使用 1006，未开启 1015。

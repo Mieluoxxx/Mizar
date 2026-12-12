@@ -4,7 +4,6 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use cordis::Context;
-use crossterm::event::EventStream;
 use mizar_client::approval::ApprovalSnapshot;
 use mizar_client::events::{LoopClientMsg, RunController};
 use mizar_client::workspace::collect_user_skill_names;
@@ -15,7 +14,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::MissedTickBehavior;
 
 use super::actions::{ActionCtx, PasteJobs, WorkspaceUpdate, apply_prepared_paste};
-use super::terminal_io::{create_terminal, flush_inline_scrollback, poll_term_event};
+use super::terminal_io::{TerminalSession, create_terminal, flush_inline_scrollback};
 use super::{TuiConfig, drain_term_events, drain_ui_channel, interactive_bin_resolver};
 
 pub(super) struct EventLoopArgs<'a> {
@@ -52,17 +51,15 @@ pub(super) async fn run_event_loop(
     } = args;
 
     // 进入终端 raw mode（Fullscreen / Inline 双模支持），单次原子探测 OSC 配色 + Kitty/Sixel/单元格像素尺寸
-    let _terminal_guard = TerminalGuard::enter_with_mode(
+    let terminal_guard = TerminalGuard::enter_with_mode(
         app.viewport.screen_mode,
         app.viewport.mouse_capture_enabled,
     )?;
-    app.image_previews =
-        mizar_tui_ui::ImagePreviewStore::from_caps(_terminal_guard.probed_graphics);
-    app.apply_terminal_colors(_terminal_guard.probed_colors.clone());
+    app.image_previews = mizar_tui_ui::ImagePreviewStore::from_caps(terminal_guard.probed_graphics);
+    app.apply_terminal_colors(terminal_guard.probed_colors.clone());
 
-    let mut terminal = create_terminal(app.viewport.screen_mode)?;
-
-    let mut term_stream = Some(EventStream::new());
+    let session = TerminalSession::new(terminal_guard);
+    let mut terminal = create_terminal(app.viewport.screen_mode, &session)?;
     let mut panel_jobs = tokio::task::JoinSet::new();
     let mut paste_jobs = PasteJobs::new();
     let mut preview_jobs = tokio::task::JoinSet::new();
@@ -167,7 +164,6 @@ pub(super) async fn run_event_loop(
                     (AppAction::None, dirty)
                 }
                 Some(result) = paste_jobs.join_next(), if !paste_jobs.is_empty() => {
-                    if term_stream.is_none() { term_stream = Some(EventStream::new()); }
                     match result {
                         Ok((session, paste)) if session == app.revisions.session => apply_prepared_paste(app, paste),
                         Err(err) => apply_prepared_paste(app, Err(crate::clipboard::ClipboardError::CommandFailed(err.to_string()))),
@@ -176,8 +172,8 @@ pub(super) async fn run_event_loop(
                     (AppAction::None, true)
                 }
                 // Queue subsequent keystrokes behind the paste to preserve its insertion point.
-                maybe_term = poll_term_event(term_stream.as_mut()), if paste_jobs.is_empty() => {
-                    drain_term_events(app, maybe_term, term_stream.is_some())
+                maybe_term = session.next_event(), if paste_jobs.is_empty() => {
+                    drain_term_events(app, maybe_term, &session)
                 }
                 maybe_loop = loop_rx.recv() => {
                     drain_ui_channel(app, task_state, maybe_loop, loop_rx, |m| m)
@@ -210,7 +206,6 @@ pub(super) async fn run_event_loop(
                 app,
                 active_session,
                 terminal: &mut terminal,
-                term_stream: &mut term_stream,
                 paste_jobs: &mut paste_jobs,
                 active_sid,
                 loop_tx,

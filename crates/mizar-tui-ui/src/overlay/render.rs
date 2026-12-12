@@ -182,7 +182,7 @@ pub fn render_overlay(
                 .iter()
                 .map(|p| {
                     let desc = match p {
-                        ThemePreset::Auto => "按 OSC 11 自动切换深浅雾蓝",
+                        ThemePreset::Auto => "跟随终端自动切换深浅雾蓝",
                         ThemePreset::MistDark => "雾蓝深色 (默认)",
                         ThemePreset::MistLight => "雾蓝浅色",
                         ThemePreset::SakuraDark => "樱粉深色",

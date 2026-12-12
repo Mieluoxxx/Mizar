@@ -433,7 +433,7 @@ impl SkillRegistry {
             for entry in all_candidates {
                 let name = entry.candidate.summary.name.clone();
                 if winners.contains_key(&name) {
-                    self.ctx.logger_named("skills").warn(format!(
+                    self.ctx.logger_named("skills").debug(format!(
                         "skill \"{name}\" from {} ignored because a higher-priority skill already exists",
                         entry.candidate.summary.source.as_str()
                     ));

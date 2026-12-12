@@ -42,28 +42,6 @@ pub struct McpRemoteAnnotations {
     pub open_world_hint: Option<bool>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct McpResource {
-    pub uri: String,
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub mime_type: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct McpResourceTemplate {
-    pub uri_template: String,
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub mime_type: Option<String>,
-}
-
 #[derive(Clone)]
 pub struct McpClient {
     pub server_name: String,

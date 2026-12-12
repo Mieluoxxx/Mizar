@@ -14,8 +14,8 @@ pub use config::{
     SkillsSettings, ToolSearchSettings, UiSettings, load_mizar_config, load_mizar_config_isolated,
     load_mizar_config_with_global, normalize_disabled_plugins,
     normalize_session_title_thinking_level, parse_context_window, patch_settings_file,
-    persist_disabled_plugins, resolve_default_sessions_dir, resolve_global_config_dir,
-    resolve_global_settings_path, resolve_project_config_dir,
+    persist_plugin_toggle, resolve_default_sessions_dir, resolve_global_config_dir,
+    resolve_project_config_dir,
 };
 #[cfg(feature = "router")]
 pub use config::{LlmRouteError, ResolvedLlmRouter};
@@ -56,8 +56,6 @@ use mizar_session_jsonl::{JsonlPersistenceConfig, JsonlPersistencePlugin};
 #[cfg(feature = "coding")]
 use mizar_skills::SkillsConfig;
 use mizar_system_prompt::{DEFAULT_RUNTIME_PROTOCOL, SystemPrompt, SystemPromptConfig};
-#[cfg(feature = "legacy")]
-use mizar_tool_fs::ToolFsConfig;
 #[cfg(feature = "coding")]
 use mizar_tool_search::ToolSearchConfig;
 use mizar_tools::{ToolRuntime, ToolsContextExt};
@@ -73,9 +71,6 @@ use plugins::ModuleSpec;
 pub enum AgentToolsMode {
     /// 不预装默认工具，仅提供底层核心服务。
     None,
-    /// 保留原有最小只读套件（`get_time` + `list_dir` + `read_file`）。
-    #[cfg(feature = "legacy")]
-    Legacy,
     #[cfg(feature = "coding")]
     Coding {
         coding: CodingToolsConfig,
@@ -119,17 +114,12 @@ pub struct AgentSpineConfig {
 
 impl AgentSpineConfig {
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
-        #[cfg(feature = "legacy")]
-        let default_mode = AgentToolsMode::Legacy;
-        #[cfg(not(feature = "legacy"))]
-        let default_mode = AgentToolsMode::None;
-
         Self {
             workspace: workspace.into(),
             identity: None,
             personality: None,
             agent: AgentLoopConfig::default(),
-            tools_mode: default_mode,
+            tools_mode: AgentToolsMode::None,
             include_tools: None,
             exclude_tools: Vec::new(),
             #[cfg(feature = "trajectory")]
@@ -257,7 +247,6 @@ impl Plugin for AgentSpinePlugin {
 
             #[cfg_attr(
                 not(any(
-                    feature = "legacy",
                     feature = "coding",
                     feature = "compaction",
                     feature = "session-title",
@@ -275,35 +264,24 @@ impl Plugin for AgentSpinePlugin {
                 specs.push(ModuleSpec::Compaction(compaction_cfg));
             }
 
-            match config.tools_mode {
-                AgentToolsMode::None => {
-                    let _ = config.workspace;
-                }
-                #[cfg(feature = "legacy")]
-                AgentToolsMode::Legacy => {
-                    specs.extend([
-                        ModuleSpec::ToolTime,
-                        ModuleSpec::ToolFs(ToolFsConfig::new(config.workspace)),
-                    ]);
-                }
-                #[cfg(feature = "coding")]
-                AgentToolsMode::Coding {
-                    coding,
-                    tool_search,
-                    codemode,
-                    mcp,
-                    skills,
-                    instructions,
-                } => {
-                    specs.extend([
-                        ModuleSpec::ToolsCoding(coding),
-                        ModuleSpec::ToolSearch(tool_search),
-                        ModuleSpec::Codemode(codemode),
-                        ModuleSpec::Mcp(mcp),
-                        ModuleSpec::Skills(skills),
-                        ModuleSpec::Instructions(instructions),
-                    ]);
-                }
+            #[cfg(feature = "coding")]
+            if let AgentToolsMode::Coding {
+                coding,
+                tool_search,
+                codemode,
+                mcp,
+                skills,
+                instructions,
+            } = config.tools_mode
+            {
+                specs.extend([
+                    ModuleSpec::ToolsCoding(coding),
+                    ModuleSpec::ToolSearch(tool_search),
+                    ModuleSpec::Codemode(codemode),
+                    ModuleSpec::Mcp(mcp),
+                    ModuleSpec::Skills(skills),
+                    ModuleSpec::Instructions(instructions),
+                ]);
             }
 
             #[cfg(feature = "session-title")]

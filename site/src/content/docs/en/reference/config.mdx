@@ -18,7 +18,7 @@ Two on-disk scopes merge in ascending priority before env vars and CLI flags (bo
 
 1. **Global**: `~/.mizar/settings.json` (overridable via `MIZAR_HOME`)
 2. **Project**: `<workspace>/.mizar/settings.json`
-3. **Live Persistence**: Toggling settings or plugins via `/settings` atomically patches `settings.json`.
+3. **Live Persistence**: `/settings` shows the file selected at startup: project settings if present, otherwise global. A toggle changes only that plugin ID. Project settings cannot re-enable a globally disabled plugin.
 
 Dual-track merge behavior:
 - **Scalars & nested objects** (`defaultModel`, `compaction.triggerRatio`, `ui.theme`): Project keys override global keys field by field.
@@ -34,7 +34,7 @@ All JSON keys use **camelCase**:
 | :--- | :--- | :--- | :--- |
 | `defaultProvider` | `string` | `null` | Default provider ID (built-in or `models.json` key) |
 | `defaultModel` | `string` | `null` | Default model ID |
-| `reasoningEffort` | `string` | `null` | Default effort (alias `defaultThinkingLevel`): `off`..`max` |
+| `reasoningEffort` | `string` | `null` | Default effort: `off`..`max` |
 | `maxSteps` | `number` | `null` (unlimited) | Max tool steps per turn |
 | `personality` | `string` | `null` | Optional communication style inserted after `identity` (omitted/blank = `0` bytes) |
 | `toolsPreset` | `string` | `"minimal"` | Preset: `"minimal"` \| `"minimal-coding"` \| `"all"` \| `"read-only"` \| `"readonly"` |
@@ -137,7 +137,7 @@ All JSON keys use **camelCase**:
 
 Can be toggled at startup via `settings.json` or live in `/settings`:
 
-`compaction`, `tool-time`, `tool-fs`, `tools-coding`, `tool-search`, `codemode`, `mcp`, `skills`, `instructions`, `session-title`, `trajectory`, `repeat-guard`
+`compaction`, `tools-coding`, `tool-search`, `codemode`, `mcp`, `skills`, `instructions`, `session-title`, `trajectory`, `repeat-guard`
 
 ### 2. Official Host & TUI Extension IDs (10 `KNOWN_HOST_EXTENSION_IDS`)
 

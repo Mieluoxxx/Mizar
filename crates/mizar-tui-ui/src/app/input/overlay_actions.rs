@@ -299,6 +299,9 @@ impl AppState {
                         self.verbose_expanded = value == "true";
                         self.item_cache.invalidate_layout();
                     }
+                    "ui.showDiagnostics" => {
+                        self.show_diagnostics = value == "true";
+                    }
                     "ui.sidePanelOpen" => {
                         self.side_panel.open = self.features.side_panel && value == "true";
                         self.selection.clear();

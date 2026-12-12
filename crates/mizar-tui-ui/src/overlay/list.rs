@@ -1,8 +1,8 @@
 //! 浮层共享列表导航、模糊过滤与斜杠命令索引。
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use mizar_client_core::{ModelPickerItem, SessionPickerItem, SettingEntry, SkillPickerItem};
 use mizar_llm_types::ReasoningEffort;
+use termina::event::{KeyCode, KeyEvent, Modifiers};
 
 #[derive(Debug, Clone)]
 pub struct SlashEntry {
@@ -143,12 +143,12 @@ pub(super) fn handle_searchable_list_key(
     esc_clears_query: bool,
 ) -> ListNavOutcome {
     match key.code {
-        KeyCode::Esc if esc_clears_query && !query.is_empty() => {
+        KeyCode::Escape if esc_clears_query && !query.is_empty() => {
             query.clear();
             *selected = 0;
             ListNavOutcome::ClearedQuery
         }
-        KeyCode::Esc => ListNavOutcome::Close,
+        KeyCode::Escape => ListNavOutcome::Close,
         KeyCode::Up => {
             *selected = selected.saturating_sub(1);
             ListNavOutcome::Moved
@@ -181,7 +181,7 @@ pub(super) fn edit_query_key(key: KeyEvent, query: &mut String, selected: &mut u
             *selected = 0;
             true
         }
-        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+        KeyCode::Char(c) if !key.modifiers.contains(Modifiers::CONTROL) => {
             query.push(c);
             *selected = 0;
             true

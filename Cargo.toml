@@ -4,7 +4,7 @@ members = ["crates/*"]
 default-members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.10"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 
@@ -12,15 +12,15 @@ license = "MIT"
 axum = "0.8"
 base64 = "0.23"
 chrono = "0.4"
-crossterm = "0.29"
+termina = "0.4"
 dirs = "7"
 futures = "0.3"
 globset = "0.4"
 ignore = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 libc = "0.2"
-ratatui = "0.30"
-ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
+ratatui = { version = "0.30", default-features = false, features = ["std", "layout-cache"] }
+ratatui-image = { version = "12", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "charset", "http2", "system-proxy"] }
 rquickjs = { version = "0.15", features = ["futures", "parallel"] }
 serde = { version = "1", features = ["derive", "rc"] }
@@ -50,9 +50,7 @@ mizar-session-title = { path = "crates/mizar-session-title" }
 mizar-tools = { path = "crates/mizar-tools" }
 mizar-tools-coding = { path = "crates/mizar-tools-coding" }
 mizar-codemode = { path = "crates/mizar-codemode" }
-mizar-tool-fs = { path = "crates/mizar-tool-fs" }
 mizar-tool-search = { path = "crates/mizar-tool-search" }
-mizar-tool-time = { path = "crates/mizar-tool-time" }
 mizar-mcp = { path = "crates/mizar-mcp" }
 mizar-skills = { path = "crates/mizar-skills" }
 mizar-instructions = { path = "crates/mizar-instructions" }
@@ -64,7 +62,7 @@ mizar-trajectory-core = { path = "crates/mizar-trajectory-core" }
 mizar-trajectory = { path = "crates/mizar-trajectory" }
 mizar-client-core = { path = "crates/mizar-client-core" }
 mizar-client = { path = "crates/mizar-client" }
-mizar-bridge = { path = "crates/mizar-bridge" }
+mizar-bridge = { path = "crates/mizar-bridge", default-features = false }
 mizar-tui-ui = { path = "crates/mizar-tui-ui" }
 mizar-tui = { path = "crates/mizar-tui" }
 

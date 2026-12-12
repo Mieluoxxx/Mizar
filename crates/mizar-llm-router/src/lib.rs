@@ -1,4 +1,4 @@
-//! 多提供方声明式路由与动态重载服务（兼容 Pi `~/.pi/agent/models.json` 与 `RouterConfig`）。
+//! 多提供方声明式路由与动态重载服务。
 //!
 //! 通过一份配置把多个提供方及单模型覆盖路由分别映射到 `openai-completions`、`openai-responses`、
 //! `anthropic-messages` 或 `mock` 协议适配器，支持：
@@ -29,6 +29,7 @@ use mizar_llm_http::{PiValue, error_chunk_stream, provider_info, shared_http_cli
 use mizar_llm_messages::{
     DEFAULT_ANTHROPIC_VERSION, DEFAULT_MAX_TOKENS, MessagesAdapter, MessagesConfig,
 };
+#[cfg(feature = "mock")]
 use mizar_llm_mock::MockAdapter;
 use mizar_llm_responses::{ResponsesAdapter, ResponsesConfig};
 
@@ -42,32 +43,13 @@ pub struct RouterHeaderInput {
     pub headers: Vec<(String, String)>,
 }
 
-struct UnsupportedApiAdapter {
-    provider: String,
-    api: String,
-    display_name: String,
-    models: Arc<ModelCatalog>,
-}
+#[cfg(not(feature = "mock"))]
+struct DisabledMock;
 
-impl LlmAdapter for UnsupportedApiAdapter {
-    fn info(&self) -> Option<ProviderInfo> {
-        Some(provider_info(
-            &self.provider,
-            Some(&self.display_name),
-            &self.api,
-            &self.models,
-        ))
-    }
-
-    fn model_route(&self, model: Option<&str>) -> Option<ModelRouteInfo> {
-        Some(self.models.route(&self.api, model, None))
-    }
-
+#[cfg(not(feature = "mock"))]
+impl LlmAdapter for DisabledMock {
     fn stream(&self, _options: GenerateOptions) -> BoxChunkStream {
-        error_chunk_stream(LlmError::invalid_request(format!(
-            "unsupported api \"{}\" on provider \"{}\"",
-            self.api, self.provider
-        )))
+        error_chunk_stream(LlmError::invalid_request("mock is disabled in this build"))
     }
 }
 
@@ -280,7 +262,6 @@ struct AdapterBuildSpec<'a> {
     provider: &'a str,
     route: &'a ProviderRouteConfig,
     protocol: ProtocolKind,
-    unsupported_api: Option<&'a str>,
     base_url: Option<&'a str>,
     default_model: Option<&'a str>,
     max_tokens: Option<u32>,
@@ -291,19 +272,6 @@ struct AdapterBuildSpec<'a> {
 
 fn build_protocol_adapter(spec: AdapterBuildSpec<'_>) -> Arc<dyn LlmAdapter> {
     let route = spec.route;
-    if let Some(api) = spec.unsupported_api {
-        return Arc::new(UnsupportedApiAdapter {
-            provider: spec.provider.to_string(),
-            api: api.to_string(),
-            display_name: route
-                .display_name
-                .as_deref()
-                .unwrap_or(spec.provider)
-                .to_string(),
-            models: spec.models,
-        });
-    }
-
     let compat_cfg = spec.compat.cloned().unwrap_or_default();
     let default_cache_retention = spec
         .prompt_cache
@@ -334,7 +302,6 @@ fn build_protocol_adapter(spec: AdapterBuildSpec<'_>) -> Arc<dyn LlmAdapter> {
             let supports_max_output = spec
                 .compat
                 .and_then(|c| c.supports_max_output_tokens)
-                .or(route.supports_max_output_tokens)
                 .unwrap_or(true);
             Arc::new(ResponsesAdapter::with_model_catalog(
                 ResponsesConfig {
@@ -403,7 +370,10 @@ fn build_protocol_adapter(spec: AdapterBuildSpec<'_>) -> Arc<dyn LlmAdapter> {
             spec.models,
             shared_http_client(),
         )),
+        #[cfg(feature = "mock")]
         ProtocolKind::Mock => Arc::new(MockAdapter),
+        #[cfg(not(feature = "mock"))]
+        ProtocolKind::Mock => Arc::new(DisabledMock),
     }
 }
 
@@ -429,7 +399,6 @@ fn build_routed_adapter(
         provider,
         route,
         protocol: route.protocol,
-        unsupported_api: route.unsupported_api.as_deref(),
         base_url: route.base_url.as_deref(),
         default_model: default_model.as_deref(),
         max_tokens: route.max_tokens,
@@ -441,13 +410,7 @@ fn build_routed_adapter(
     let provider_headers = compile_headers(&route.headers, None);
     let mut model_routes = HashMap::with_capacity(resolved_models.len());
     for m in resolved_models {
-        let (model_protocol, unsupported_api) = match m.api.as_deref() {
-            Some(raw_api) => match parse_protocol_api(raw_api) {
-                Ok(p) => (p, None),
-                Err(unknown) => (route.protocol, Some(unknown)),
-            },
-            None => (route.protocol, route.unsupported_api.clone()),
-        };
+        let model_protocol = m.api.unwrap_or(route.protocol);
 
         let merged_compat = match (&route.compat, &m.compat) {
             (Some(p), Some(ov)) => Some(p.merge_overlay(ov)),
@@ -461,7 +424,6 @@ fn build_routed_adapter(
             provider,
             route,
             protocol: model_protocol,
-            unsupported_api: unsupported_api.as_deref(),
             base_url: resolved_base_url.as_deref(),
             default_model: Some(&m.id),
             max_tokens: m.max_tokens.or(route.max_tokens),

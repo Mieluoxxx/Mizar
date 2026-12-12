@@ -15,7 +15,6 @@ pub enum LlmErrorCode {
     Quota,
     ContextWindowExceeded,
     InvalidRequest,
-    #[serde(rename = "payload_too_large")]
     PayloadTooLarge,
     ContentRefused,
     EmptyResponse,

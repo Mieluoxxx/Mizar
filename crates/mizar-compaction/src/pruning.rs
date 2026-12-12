@@ -231,9 +231,7 @@ fn is_useless_result(tool_name: &str, content: &str, is_error: bool) -> bool {
     }
     let trimmed = content.trim();
     match tool_name {
-        "grep" | "search" => {
-            trimmed == "No matches found" || trimmed.starts_with("No matches found\n")
-        }
+        "grep" => trimmed == "No matches found" || trimmed.starts_with("No matches found\n"),
         "find" => {
             trimmed == "No files found matching pattern"
                 || trimmed.starts_with("No files found matching pattern\n")

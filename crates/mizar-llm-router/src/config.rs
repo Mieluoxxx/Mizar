@@ -1,12 +1,4 @@
-//! Pi 兼容的 `models.json` 配置数据结构与合并/归一化逻辑。
-//!
-//! 兼容两种写法：
-//! 1. **Pi `models.json` 格式**（`~/.pi/agent/models.json`）：
-//!    - 顶层支持 `$schema` 与 `providers`
-//!    - provider 支持 `api`、`name`、`baseUrl`、`apiKey`（字面量 / `$VAR` / `${VAR}` / `!command`）、`authHeader`、`headers`、`compat`、`models`、`modelOverrides`
-//!    - `models[]` 支持单模型覆盖 `api`、`baseUrl`、`headers`、`compat`、`reasoning`、`thinkingLevelMap`、`input`、`cost`、`contextWindow`、`maxTokens`、`promptCache`、`samplingParams`、`samplingParamsByThinkingLevel`
-//! 2. **既有简化 `RouterConfig` 格式**：
-//!    - `protocol`、`displayName`、`apiKeyEnv`、`useBearerAuth`、`model`、`reasoningEfforts` 等字段保持向后兼容
+//! `models.json` 和 Bridge 路由共用一套字段：`api`、`name`、`authHeader`。
 
 use std::collections::BTreeMap;
 
@@ -39,22 +31,19 @@ impl ProtocolKind {
 pub fn parse_protocol_api(raw: &str) -> Result<ProtocolKind, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "openai-completions" | "completions" => Ok(ProtocolKind::OpenaiCompletions),
-        "openai-responses" | "openai-codex-responses" | "azure-openai-responses" | "responses" => {
-            Ok(ProtocolKind::OpenaiResponses)
-        }
+        "openai-responses" | "responses" => Ok(ProtocolKind::OpenaiResponses),
         "anthropic-messages" | "anthropic" | "messages" => Ok(ProtocolKind::AnthropicMessages),
-        "mock" => Ok(ProtocolKind::Mock),
+        "mock" if cfg!(feature = "mock") => Ok(ProtocolKind::Mock),
         other => Err(other.to_string()),
     }
 }
 
 /// Pi 兼容开关：既覆盖 Provider 默认项，也可在单个模型或 `modelOverrides` 上局部覆写。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct CompatConfig {
     pub thinking_format: Option<String>,
     pub max_tokens_field: Option<MaxTokensField>,
-    #[serde(alias = "includeUsage")]
     pub supports_usage_in_streaming: Option<bool>,
     pub supports_max_output_tokens: Option<bool>,
     pub force_adaptive_thinking: Option<bool>,
@@ -220,12 +209,11 @@ impl PromptCacheConfig {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct RouterModelConfig {
     pub id: String,
     pub name: Option<String>,
-    #[serde(alias = "protocol")]
-    pub api: Option<String>,
+    pub api: Option<ProtocolKind>,
     pub base_url: Option<String>,
     pub reasoning: Option<bool>,
     #[serde(default)]
@@ -493,14 +481,11 @@ impl RouterModelConfig {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderRouteConfig {
-    /// 协议类型（兼容 Pi 的 `"api"` 与既有 `"protocol"`）。
-    #[serde(alias = "api")]
+    #[serde(rename = "api")]
     pub protocol: ProtocolKind,
-    #[serde(skip)]
-    pub unsupported_api: Option<String>,
-    #[serde(alias = "name")]
+    #[serde(rename = "name")]
     pub display_name: Option<String>,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
@@ -508,11 +493,10 @@ pub struct ProviderRouteConfig {
     pub model: Option<String>,
     pub max_tokens: Option<u32>,
     pub anthropic_version: Option<String>,
-    #[serde(alias = "authHeader")]
+    #[serde(rename = "authHeader")]
     pub use_bearer_auth: bool,
     pub thinking_budget_tokens: Option<u32>,
     pub compat: Option<CompatConfig>,
-    pub supports_max_output_tokens: Option<bool>,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
@@ -553,7 +537,6 @@ impl ProviderRouteConfig {
             base_url: Some("https://api.openai.com/v1".to_string()),
             api_key_env: Some(api_key_env.into()),
             model: Some("gpt-5".to_string()),
-            supports_max_output_tokens: Some(true),
             ..Self::default()
         }
     }
@@ -594,32 +577,37 @@ impl ProviderRouteConfig {
             .collect()
     }
 
-    /// 默认模型 ID：显式 `model` 优先，其次 `models` 第一项。
+    pub fn protocol_for(&self, model: Option<&str>) -> ProtocolKind {
+        model
+            .and_then(|id| self.models.iter().find(|m| m.id == id))
+            .and_then(|m| m.api)
+            .unwrap_or(self.protocol)
+    }
+
+    /// 显式 model 优先，其次取目录首项；离线演示有固定的默认模型。
     pub fn default_model_id(&self) -> Option<String> {
         self.model
             .clone()
             .or_else(|| self.models.first().map(|m| m.id.clone()))
+            .or_else(|| (self.protocol == ProtocolKind::Mock).then(|| "mock-v1".into()))
     }
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct RawProviderRouteConfig {
-    api: Option<String>,
-    protocol: Option<String>,
+    api: Option<ProtocolKind>,
     name: Option<String>,
-    display_name: Option<String>,
     base_url: Option<String>,
     api_key: Option<String>,
     api_key_env: Option<String>,
     model: Option<String>,
     max_tokens: Option<u32>,
     anthropic_version: Option<String>,
-    #[serde(alias = "authHeader")]
+    #[serde(rename = "authHeader")]
     use_bearer_auth: Option<bool>,
     thinking_budget_tokens: Option<u32>,
     compat: Option<CompatConfig>,
-    supports_max_output_tokens: Option<bool>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
     #[serde(default)]
@@ -648,7 +636,20 @@ impl<'de> Deserialize<'de> for RouterConfig {
         let raw = RawRouterConfig::deserialize(deserializer)?;
         let mut providers = BTreeMap::new();
         for (id, raw_route) in raw.providers {
-            providers.insert(id.clone(), normalize_raw_provider(&id, raw_route));
+            if id.trim().is_empty() {
+                return Err(serde::de::Error::custom("provider id must not be empty"));
+            }
+            let route = normalize_raw_provider(&id, raw_route);
+            if !cfg!(feature = "mock")
+                && (route.protocol == ProtocolKind::Mock
+                    || route
+                        .models
+                        .iter()
+                        .any(|m| m.api == Some(ProtocolKind::Mock)))
+            {
+                return Err(serde::de::Error::custom("mock is disabled in this build"));
+            }
+            providers.insert(id, route);
         }
         Ok(RouterConfig { providers })
     }
@@ -675,21 +676,11 @@ fn builtin_env_hint(provider_id: &str) -> Option<&'static str> {
 }
 
 fn normalize_raw_provider(provider_id: &str, raw: RawProviderRouteConfig) -> ProviderRouteConfig {
-    let api_candidate = raw
+    let protocol = raw
         .api
-        .as_deref()
-        .or(raw.protocol.as_deref())
-        .or_else(|| raw.models.iter().find_map(|m| m.api.as_deref()));
-    let (protocol, unsupported_api) = match api_candidate {
-        Some(raw_api) => match parse_protocol_api(raw_api) {
-            Ok(p) => (p, None),
-            Err(unknown) => (ProtocolKind::OpenaiCompletions, Some(unknown)),
-        },
-        None => (
-            builtin_protocol_hint(provider_id).unwrap_or(ProtocolKind::OpenaiCompletions),
-            None,
-        ),
-    };
+        .or_else(|| raw.models.iter().find_map(|m| m.api))
+        .or_else(|| builtin_protocol_hint(provider_id))
+        .unwrap_or_default();
 
     let api_key_env = if raw.api_key.is_none() && raw.api_key_env.is_none() {
         builtin_env_hint(provider_id).map(ToString::to_string)
@@ -707,8 +698,7 @@ fn normalize_raw_provider(provider_id: &str, raw: RawProviderRouteConfig) -> Pro
 
     ProviderRouteConfig {
         protocol,
-        unsupported_api,
-        display_name: raw.display_name.or(raw.name),
+        display_name: raw.name,
         base_url,
         api_key: raw.api_key,
         api_key_env,
@@ -718,7 +708,6 @@ fn normalize_raw_provider(provider_id: &str, raw: RawProviderRouteConfig) -> Pro
         use_bearer_auth: raw.use_bearer_auth.unwrap_or(false),
         thinking_budget_tokens: raw.thinking_budget_tokens,
         compat: raw.compat,
-        supports_max_output_tokens: raw.supports_max_output_tokens,
         headers: raw.headers,
         models: raw.models,
         model_overrides: raw.model_overrides,

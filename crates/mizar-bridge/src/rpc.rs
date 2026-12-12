@@ -79,10 +79,6 @@ impl RpcError {
     pub fn diagnostic_code(&self) -> Option<&str> {
         self.data_str("code")
     }
-
-    pub fn to_json(&self) -> Value {
-        serde_json::to_value(self).expect("RPC error contains only JSON values")
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,7 +95,7 @@ struct IncomingEnvelope {
     error: Option<IncomingError>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 struct IncomingError {
     code: i64,
     message: String,
@@ -368,10 +364,6 @@ impl RpcPeer {
         (peer, reader_handle)
     }
 
-    pub fn notify(&self, method: &str, params: Value) {
-        self.notify_params(method, &params);
-    }
-
     pub(crate) fn notify_params(&self, method: &str, params: impl Serialize) {
         let immediate = matches!(
             method,
@@ -450,10 +442,6 @@ impl RpcPeer {
         }
     }
 
-    pub async fn flush(&self) {
-        let _ = self.flush_output().await;
-    }
-
     pub(crate) async fn flush_output(&self) -> io::Result<()> {
         let closed = || io::Error::new(io::ErrorKind::BrokenPipe, "rpc stdout channel closed");
         let (tx, rx) = oneshot::channel();
@@ -461,15 +449,6 @@ impl RpcPeer {
             .send(WriterCmd::Flush(tx))
             .map_err(|_| closed())?;
         rx.await.map_err(|_| closed())
-    }
-
-    pub async fn request(
-        &self,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-    ) -> Result<Value, RpcError> {
-        self.request_params(method, &params, timeout).await
     }
 
     pub(crate) async fn request_params(

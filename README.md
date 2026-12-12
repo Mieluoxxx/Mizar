@@ -21,7 +21,7 @@
 
 ---
 
-**Mizar** is a 34-crate Rust workspace built on the [`cordis`](docs/cordis-paradigm.md) plugin microkernel (`arXiv:2608.25512`), delivering a single `mizar` binary that serves three first-class modes: an interactive dual-viewport TUI workbench, a deterministic headless `exec` runner for CI/evals, and a multi-session stdio JSON-RPC 2.0 `bridge` host for external applications.
+**Mizar** is a 32-crate Rust workspace built on the [`cordis`](docs/cordis-paradigm.md) plugin microkernel (`arXiv:2608.25512`), delivering a single `mizar` binary that serves three first-class modes: an interactive dual-viewport TUI workbench, a deterministic headless `exec` runner for CI/evals, and a multi-session stdio JSON-RPC 2.0 `bridge` host for external applications.
 
 ### Quick Start
 
@@ -36,8 +36,8 @@ Upgrade anytime with `mizar update` (set `MIZAR_SKIP_VERSION_CHECK=1` or `MIZAR_
 Or build from source (requires **Rust 1.98.0+**, edition 2024, pinned in [`rust-toolchain.toml`](rust-toolchain.toml)):
 
 ```sh
-# Interactive TUI (falls back to offline mock mode when no API key or models.json is configured)
-cargo run -p mizar-tui --bin mizar
+# Offline TUI demo (no model credentials required)
+cargo run -p mizar-tui --bin mizar -- --mock --read-only
 
 # Connect directly with an API key
 export DEEPSEEK_API_KEY="sk-..."   # also supports OPENAI_API_KEY / ANTHROPIC_API_KEY
@@ -52,12 +52,18 @@ cargo install --locked --path crates/mizar-tui
 
 ### Highlights
 
-- **Cordis Plugin Microkernel ([`arXiv:2608.25512`](docs/cordis-paradigm.md))**: 34 composable Rust crates with revertible effects, reactive dependency injection, and two-phase unload barriers so plugins, MCP servers, and model routes hot-reload cleanly without restarting the process. Pure core crates stay async-free, while `mizar-client` and `mizar-bridge` stay zero-terminal for direct desktop embedding.
+- **Cordis Plugin Microkernel ([`arXiv:2608.25512`](docs/cordis-paradigm.md))**: 32 composable Rust crates with revertible effects, reactive dependency injection, and two-phase unload barriers so plugins, MCP servers, and model routes hot-reload cleanly without restarting the process. Pure core crates stay async-free, while `mizar-client` and `mizar-bridge` stay zero-terminal for direct desktop embedding.
 - **One Runtime, Three Modes (`mizar` / `exec` / `bridge`)**: Switch effortlessly between the interactive TUI workbench (`mizar`), deterministic headless automation (`mizar exec` with live NDJSON, `--trace-out`, and explicit exit codes), and a long-lived JSON-RPC 2.0 v1.0 host (`mizar bridge` + zero-dependency [`@mizar/sdk`](sdk/ts/)).
 - **KV-Cache-First Context Engineering**: Built around strict prompt-prefix stability—a minimal 4-tool default (`read`/`bash`/`edit`/`write`), startup-static `AGENTS.md` / `CLAUDE.md` budgeting (`64 KiB`), on-demand `tool_search` and `<available_skills>` (`SKILL.md`) pointers, hot-cache-aware tail pruning, and `Compaction B-5` with post-compaction stale-write guards.
 - **Isolated QuickJS `codemode` & MCP**: Connect Stdio and Streamable HTTP/SSE MCP servers (including resources) via `mcp.json`, and batch or chain tools in a single turn inside an isolated `rquickjs` sandbox with transactional `store()`/`load()` state and structured failure-recovery receipts.
 - **Multi-Session Isolation & Traceable Reliability**: Tolerant append-only JSONL sessions with SHA-256 image blobs, OS `flock` single-writer leases, `/tree` branching, and end-to-end `traceId` diagnostics with automatic secret scrubbing. In `mizar bridge` v1.0, each session supports isolated `cwd`/`env`, kernel-level `secretEnv` redaction (`[secret:<KEY>]`), delta tool policies, mid-turn `turn.steer`, reverse `tool.invoke` / `yieldTurn`, and idle `session.unload`.
 - **Terminal-Native Workbench & Built-In Profiler**: Fullscreen and scrollback-preserving Inline viewports (`F3` / `--inline`) with paired OSC 8 clickable hyperlinks, `!` / `!!` local Bash (context-injected or zero-token), `@file#L1-40` mentions, OpenAI Completions / Responses / Anthropic Messages adapters, and an interactive `/trace` 3-lane profiler (`Ctrl+T`).
+
+### Upgrading to 0.3.0
+
+Missing model configuration now stops startup. For demos, use `mizar --mock` or `mizar bridge --mock`. Build without the demo adapter with `cargo build -p mizar-tui --no-default-features`. Provider configuration uses `api`, `name` and `authHeader`. The edit tool requires a nonempty `edits` array.
+
+The Bridge and SDK now accept only `none` (default) and `coding`. The former `legacy` mode is rejected, not upgraded to a toolset with write access. For read-only hosts, keep `none` and register only the tools you need. TUI and `exec` still support `--read-only`. See [Rust and configuration migration](docs/plugins.md#tool-migration).
 
 ### Documentation & Development
 
@@ -67,7 +73,7 @@ cargo install --locked --path crates/mizar-tui
   pnpm --dir site install --frozen-lockfile
   pnpm --dir site dev
   ```
-- **Architecture & Theory**: [`docs/plugins.md`](docs/plugins.md) (34 workspace crates) · [`docs/cordis-paradigm.md`](docs/cordis-paradigm.md) (Cordis formal invariants)
+- **Architecture & Theory**: [`docs/plugins.md`](docs/plugins.md) (32 workspace crates) · [`docs/cordis-paradigm.md`](docs/cordis-paradigm.md) (Cordis formal invariants)
 - **TypeScript SDK**: [`sdk/ts/`](sdk/ts/) (`@mizar/sdk`, zero runtime dependencies, bundled as `mizar-sdk-<tag>.tgz` on GitHub Releases)
 - **Contributing**: [`CONTRIBUTING.md`](CONTRIBUTING.md) · **Repository Rules**: [`AGENTS.md`](AGENTS.md)
 

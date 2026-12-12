@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use crossterm::event::EventStream;
 use mizar_agent_loop::{AgentLoopContextExt, RunOptions};
 use mizar_client::events::{ActiveTaskKind, LoopClientMsg, PendingPrompt};
 use mizar_client::local_bash::{execute_local_bash_for_session, next_local_bash_call_id};
@@ -11,7 +10,6 @@ use mizar_client_core::HostExtensionFlags;
 use mizar_llm::ImageAttachment;
 use mizar_tui_ui::app::{NoticeLevel, UiEvent};
 use mizar_tui_ui::overlay::ApprovalDecision;
-use mizar_tui_ui::terminal::{resume_after_external_editor, suspend_for_external_editor};
 
 use super::ActionCtx;
 use crate::runner::terminal_io::create_terminal;
@@ -215,23 +213,21 @@ impl ActionCtx<'_> {
         if self.app.viewport.screen_mode == mizar_tui_ui::terminal::ScreenMode::Inline {
             let _ = self.terminal.clear_inline_viewport();
         }
-        let had_stream = self.term_stream.take().is_some();
-        let _ = suspend_for_external_editor();
+        let session = &self.terminal.session;
+        session.pause();
+        let _ = session.guard.borrow_mut().suspend_for_external_editor();
         let status = std::process::Command::new(&bin)
             .args(&extra_args)
             .arg(&tmp_path)
             .status();
-        let _ = resume_after_external_editor(
+        let _ = session.guard.borrow_mut().resume_after_external_editor(
             self.app.viewport.screen_mode,
             self.app.viewport.mouse_capture_enabled,
         );
-        if let Ok(rebuilt) = create_terminal(self.app.viewport.screen_mode) {
+        if let Ok(rebuilt) = create_terminal(self.app.viewport.screen_mode, session) {
             *self.terminal = rebuilt;
         }
         self.app.image_previews.clear();
-        if had_stream {
-            *self.term_stream = Some(EventStream::new());
-        }
 
         match status {
             Ok(s) if s.success() => match std::fs::read_to_string(&tmp_path) {

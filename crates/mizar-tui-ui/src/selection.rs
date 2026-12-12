@@ -314,29 +314,6 @@ impl SelectionState {
             Some((f, a))
         }
     }
-
-    pub fn contains_cell(&self, col: u16, row: u16) -> bool {
-        let Some((start, end)) = self.normalized_bounds() else {
-            return false;
-        };
-        if let Some(fence) = self.fence
-            && !rect_contains(fence, col, row)
-        {
-            return false;
-        }
-        if row < start.row || row > end.row {
-            return false;
-        }
-        if start.row == end.row {
-            col >= start.col && col <= end.col
-        } else if row == start.row {
-            col >= start.col
-        } else if row == end.row {
-            col <= end.col
-        } else {
-            true
-        }
-    }
 }
 
 fn is_word_char(sym: &str) -> bool {

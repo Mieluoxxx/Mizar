@@ -17,7 +17,6 @@ Without any `models.json`, exporting a credential env var or passing CLI overrid
 | `openai-responses` | `openai-responses` | `https://api.openai.com/v1` | `gpt-5` | `API_KEY` → `OPENAI_API_KEY` |
 | `anthropic` | `anthropic-messages` | `https://api.anthropic.com` | `claude-sonnet-4-5` | `API_KEY` → `ANTHROPIC_API_KEY` |
 | `deepseek` | `openai-completions` | `https://api.deepseek.com/v1` | `deepseek-chat` | `API_KEY` → `DEEPSEEK_API_KEY` |
-| `mock` | `mock` | — | `mock-v1` | Keyless (offline tool testing) |
 
 When `--provider` is omitted, resolution checks: active `models.json` default provider → ad-hoc route from `--protocol` / `--base-url` / `API_KEY` → env sniffing (`OPENAI_API_KEY` → `ANTHROPIC_API_KEY` → `DEEPSEEK_API_KEY`); if nothing matches, Mizar returns `LlmRouteError::NoRouteConfigured`.
 
@@ -34,14 +33,14 @@ Root keys live under `providers` using **camelCase**:
 
 | Key | Type | Description |
 | :--- | :--- | :--- |
-| `api` / `protocol` | `string` | `openai-completions` (`completions`), `openai-responses` (`responses`, `openai-codex-responses`, `azure-openai-responses`), `anthropic-messages` (`anthropic`, `messages`) |
-| `displayName` / `name` | `string` | Display label in `/model` picker |
+| `api` | `string` | `openai-completions`, `openai-responses`, `anthropic-messages`, `mock` |
+| `name` | `string` | Display label in `/model` picker |
 | `baseUrl` | `string` | API base URL |
 | `apiKey` / `apiKeyEnv` | `string` | Literal key, `$VAR`, `!cmd`, or env var name |
 | `model` | `string` | Default model ID for this provider (falls back to `models[0].id`) |
 | `maxTokens` | `number` | Default max output tokens |
 | `anthropicVersion` | `string` | Override `anthropic-version` header |
-| `useBearerAuth` / `authHeader` | `boolean` | Force `Authorization: Bearer` header when true |
+| `authHeader` | `boolean` | Force `Authorization: Bearer` header when true |
 | `thinkingBudgetTokens` | `number` | Anthropic extended thinking budget |
 | `headers` | `Record<string, string>` | Additional HTTP request headers |
 | `compat` | `CompatConfig` | Provider-wide compatibility flags (all 16 below) |
@@ -74,7 +73,7 @@ Third-party gateways and local inference servers (vLLM, Ollama, LiteLLM, Azure, 
 | :--- | :--- | :--- | :--- |
 | 1 | `thinkingFormat` | `string` | Completions: reasoning wire format (`"none"` \| `"deepseek"` \| `"openai"` \| `"openrouter"` \| `"qwen"`) |
 | 2 | `maxTokensField` | `string` | Completions: send `"max_tokens"` vs `"max_completion_tokens"` |
-| 3 | `supportsUsageInStreaming` (alias `includeUsage`) | `boolean` | Completions: attach `stream_options: { include_usage: true }` |
+| 3 | `supportsUsageInStreaming` | `boolean` | Completions: attach `stream_options: { include_usage: true }` |
 | 4 | `supportsMaxOutputTokens` | `boolean` | Emit `max_output_tokens` on payload |
 | 5 | `forceAdaptiveThinking` | `boolean` | Anthropic: force adaptive thinking parameter mode |
 | 6 | `sendSessionAffinityHeaders` | `boolean` | Send session affinity headers to pin upstream cache routing |

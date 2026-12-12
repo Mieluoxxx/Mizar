@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use cordis::Logger;
 use mizar_llm::sse::SseParser;
+use mizar_tools::config::expand_env_vars;
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -16,7 +17,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{McpServerConfig, expand_env_vars};
+use crate::config::McpServerConfig;
 
 #[derive(Debug, Error)]
 pub enum McpError {
@@ -344,7 +345,7 @@ pub struct HttpTransport {
 
 impl HttpTransport {
     fn new(url: &str, config: &McpServerConfig) -> Result<Self, McpError> {
-        let client = mizar_llm_http::default_http_client();
+        let client = mizar_llm_http::shared_http_client();
         let mut headers = HashMap::new();
         for (k, v) in &config.headers {
             headers.insert(k.clone(), expand_env_vars(v));

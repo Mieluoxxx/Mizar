@@ -11,13 +11,6 @@ use unicode_width::UnicodeWidthChar;
 use crate::app::BashInputMode;
 use crate::mentions::{MentionCaret, mention_at_caret};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InputLayout {
-    pub lines: Vec<String>,
-    pub cursor_row: u16,
-    pub cursor_col: u16,
-}
-
 #[derive(Debug, Clone)]
 struct UndoEntry {
     text: String,
@@ -222,12 +215,6 @@ impl TextInput {
             .collect()
     }
 
-    pub fn active_images(&self) -> Vec<(String, ImageAttachment)> {
-        self.positioned_images()
-            .map(|(_, token, image)| (token.to_owned(), image.as_ref().clone()))
-            .collect()
-    }
-
     pub fn image_count(&self) -> usize {
         self.pastes
             .values()
@@ -380,19 +367,6 @@ impl TextInput {
 
     /// 用队列内容替换草稿，并清空撤销栈：被换下的草稿已经停放到队列尾部，
     /// 留着撤销点会让 `Ctrl+Z` 把同一段文字同时还原进输入框，造成重复发送。
-    pub fn replace_draft_from_queue(&mut self, value: &str) {
-        self.replace_draft_from_queue_with_images(value, &[]);
-    }
-
-    /// 用包含图片的队列内容替换草稿，重新注册图片原子令牌以便继续整块编辑或删除。
-    pub fn replace_draft_from_queue_with_images(
-        &mut self,
-        value: &str,
-        images: &[(String, ImageAttachment)],
-    ) {
-        self.restore_queued_draft(value.to_owned(), images.to_vec());
-    }
-
     pub fn restore_queued_draft(&mut self, text: String, images: Vec<(String, ImageAttachment)>) {
         self.text_revision = self.text_revision.wrapping_add(1);
         self.text = text;
@@ -624,17 +598,12 @@ impl TextInput {
         self.kill_range(target, self.cursor);
     }
 
-    pub fn delete_to_line_start(&mut self) {
-        let line_start = self.line_start_at(self.cursor);
-        self.kill_range(line_start, self.cursor);
-    }
-
     pub fn delete_to_line_end(&mut self) {
         let line_end = self.line_end_at(self.cursor);
         self.kill_range(self.cursor, line_end);
     }
 
-    /// 粘回最近一次剪切（Ctrl+W / Ctrl+U / Ctrl+K）的内容（Emacs KillRing）。
+    /// 粘回最近一次剪切（Ctrl+W / Ctrl+K）的内容（Emacs KillRing）。
     pub fn yank(&mut self) -> bool {
         if self.kill_ring.is_empty() {
             return false;
@@ -858,27 +827,6 @@ impl TextInput {
 
     pub fn active_mention_caret(&self) -> Option<MentionCaret> {
         mention_at_caret(&self.text, self.cursor)
-    }
-
-    pub fn active_mention_trigger(&self) -> Option<(usize, String)> {
-        self.active_mention_caret().map(|m| (m.start, m.query))
-    }
-
-    /// 按终端显示列宽对输入文本折行，并计算物理光标位置 `(row, col)`。
-    pub fn layout(&self, max_width: u16) -> InputLayout {
-        let index = CachedInputLayout::new(
-            &self.text,
-            self.text_revision,
-            usize::from(max_width.max(1)),
-        );
-        let view = index.view(&self.text, self.cursor);
-        InputLayout {
-            lines: (0..view.line_count())
-                .filter_map(|i| view.line(i).map(str::to_owned))
-                .collect(),
-            cursor_row: view.cursor_row.min(u16::MAX as usize) as u16,
-            cursor_col: view.cursor_col,
-        }
     }
 
     pub fn layout_cached(&mut self, max_width: u16) -> InputLayoutView<'_> {

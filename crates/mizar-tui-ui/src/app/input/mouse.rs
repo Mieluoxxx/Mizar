@@ -1,6 +1,6 @@
 //! 鼠标点击、拖拽选区、侧栏分割线调整、时间轴导轨与滚轮交互。
 
-use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use termina::event::{Modifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use crate::app::{AppAction, AppState, LaunchpadQuickAction};
 use crate::selection::rect_contains;
@@ -45,7 +45,7 @@ impl AppState {
                 // Cmd/Ctrl + 左键点击命中超链接时直接打开，不启动文本选区
                 if mouse
                     .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+                    .intersects(Modifiers::CONTROL | Modifiers::SUPER)
                     && let Some(hit) = self.frame.link_map.hit_test(col, row)
                 {
                     let url = hit.url.to_string();

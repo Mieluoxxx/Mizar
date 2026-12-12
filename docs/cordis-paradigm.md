@@ -2,7 +2,7 @@
 
 > **论文出处**：Yifan Shi（北京大学 / DeepSeek-AI）, Wei Zhang（北京大学）, Tianyi Cui（DeepSeek-AI），***A Programming Paradigm for Spatiotemporal Composability***，[arXiv:2608.25512](https://arxiv.org/abs/2608.25512)。
 >
-> 本文档提炼原论文的核心思想、形式化不变量与工程推论，并将其映射到 Mizar 的 `crates/cordis` 及 34-Crate 插件主线，作为人类与 AI 维护者理解与演进架构的权威依据。
+> 本文档提炼原论文的核心思想、形式化不变量与工程推论，并将其映射到 Mizar 的 `crates/cordis` 及 32-Crate 插件主线，作为人类与 AI 维护者理解与演进架构的权威依据。
 
 ---
 

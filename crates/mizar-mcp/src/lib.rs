@@ -13,6 +13,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cordis::{BoxError, BoxFuture, Cleanup, Context, CordisError, Inject, Logger, Service};
 use mizar_image::{MAX_IMAGE_INPUT_BYTES, base64_encoded_len, process_image_bytes};
 use mizar_system_prompt::{PromptSection, SystemPrompt};
+use mizar_tools::config::resolve_global_config_dir;
 use mizar_tools::truncate::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, format_size, truncate_head, write_temp_output,
 };
@@ -24,11 +25,11 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
-pub use client::{McpClient, McpRemoteTool};
-pub use config::{
-    CONFIG_DIR_NAME, LoadedMcpConfig, LoadedMcpEntry, McpExposure, McpServerConfig,
-    load_mcp_config, load_mcp_config_with_global, mcp_namespace, mcp_tool_name,
-    resolve_global_config_dir,
+use client::{McpClient, McpRemoteTool};
+pub use config::McpServerConfig;
+use config::{
+    LoadedMcpConfig, LoadedMcpEntry, McpExposure, load_mcp_config_with_global, mcp_namespace,
+    mcp_tool_name,
 };
 
 pub const LIST_MCP_RESOURCES_TOOL: &str = "list_mcp_resources";
@@ -1081,8 +1082,6 @@ impl Service for McpManager {
         })
     }
 }
-
-pub type McpPlugin = cordis::ServicePlugin<McpManager>;
 
 pub trait McpContextExt {
     fn mcp(&self) -> Result<Arc<McpManager>, CordisError>;

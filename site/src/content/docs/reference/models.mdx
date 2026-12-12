@@ -17,7 +17,6 @@ order: 9
 | `openai-responses` | `openai-responses` | `https://api.openai.com/v1` | `gpt-5` | `API_KEY` → `OPENAI_API_KEY` |
 | `anthropic` | `anthropic-messages` | `https://api.anthropic.com` | `claude-sonnet-4-5` | `API_KEY` → `ANTHROPIC_API_KEY` |
 | `deepseek` | `openai-completions` | `https://api.deepseek.com/v1` | `deepseek-chat` | `API_KEY` → `DEEPSEEK_API_KEY` |
-| `mock` | `mock` | — | `mock-v1` | 无需密钥（离线工具演练） |
 
 未传 `--provider` 时，路由探测顺序为：激活的 `models.json` 默认提供方 → 显式 `--protocol` / `--base-url` / `API_KEY` 构造的临时路由 → 环境变量嗅探（`OPENAI_API_KEY` → `ANTHROPIC_API_KEY` → `DEEPSEEK_API_KEY`）；若全部缺失则明确报 `LlmRouteError::NoRouteConfigured`。
 
@@ -34,14 +33,14 @@ order: 9
 
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
-| `api` / `protocol` | `string` | `openai-completions`（`completions`）、`openai-responses`（`responses`、`openai-codex-responses`、`azure-openai-responses`）、`anthropic-messages`（`anthropic`、`messages`） |
-| `displayName` / `name` | `string` | UI 选择器展示名称 |
+| `api` | `string` | `openai-completions`、`openai-responses`、`anthropic-messages`、`mock` |
+| `name` | `string` | UI 选择器展示名称 |
 | `baseUrl` | `string` | 接口基地址 |
 | `apiKey` / `apiKeyEnv` | `string` | 密钥字面量、`$VAR`、`!cmd` 或环境变量名 |
 | `model` | `string` | 该提供方默认模型 ID（缺省取 `models[0].id`） |
 | `maxTokens` | `number` | 默认输出 Token 上限 |
 | `anthropicVersion` | `string` | Anthropic `anthropic-version` 头覆写 |
-| `useBearerAuth` / `authHeader` | `boolean` | 在需要强制 `Authorization: Bearer` 鉴权头时设为 `true` |
+| `authHeader` | `boolean` | 在需要强制 `Authorization: Bearer` 鉴权头时设为 `true` |
 | `thinkingBudgetTokens` | `number` | Anthropic 推理思考预算 Token 数 |
 | `headers` | `Record<string, string>` | 附加自定义 HTTP 请求头 |
 | `compat` | `CompatConfig` | 提供方级兼容开关，见下表 16 项 |
@@ -74,7 +73,7 @@ order: 9
 | :--- | :--- | :--- | :--- |
 | 1 | `thinkingFormat` | `string` | Completions：控制思考/推理字段解析与发送格式，支持 `"none"` \| `"deepseek"` \| `"openai"` \| `"openrouter"` \| `"qwen"` |
 | 2 | `maxTokensField` | `string` | Completions：控制输出上限字段名为 `"max_tokens"` 或 `"max_completion_tokens"` |
-| 3 | `supportsUsageInStreaming`（别名 `includeUsage`） | `boolean` | Completions：控制流式请求是否发送 `stream_options: { include_usage: true }` |
+| 3 | `supportsUsageInStreaming` | `boolean` | Completions：控制流式请求是否发送 `stream_options: { include_usage: true }` |
 | 4 | `supportsMaxOutputTokens` | `boolean` | 控制是否在请求体携带 `max_output_tokens` |
 | 5 | `forceAdaptiveThinking` | `boolean` | Anthropic：强制按自适应思考模式提交参数 |
 | 6 | `sendSessionAffinityHeaders` | `boolean` | 是否在请求头发送会话亲和字段以提升服务端缓存路由命中 |

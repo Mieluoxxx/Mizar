@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mizar_instructions::sha256_hex;
+use mizar_tools::sha256_hex;
 use reqwest::redirect::Policy;
 
 pub const DEFAULT_RELEASE_REPO_URL: &str = "https://github.com/Mieluoxxx/Mizar";
@@ -23,7 +23,7 @@ pub fn current_version() -> &'static str {
         .unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
-pub(crate) fn is_truthy_env(key: &str) -> bool {
+fn is_truthy_env(key: &str) -> bool {
     env::var(key)
         .ok()
         .map(|v| {

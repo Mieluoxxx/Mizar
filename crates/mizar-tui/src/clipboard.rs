@@ -708,11 +708,6 @@ pub struct Osc5522Packet {
     pub payload_b64: String,
 }
 
-/// 从终端原始字节缓冲中提取已完整接收的 OSC 5522 报文（支持 ST `\x1b\\` 与 BEL `\x07`）。
-pub fn extract_osc5522_packets(buf: &mut Vec<u8>) -> Vec<Osc5522Packet> {
-    extract_packets_from(buf, &mut 0)
-}
-
 // `scanned` is relative to the unconsumed packet. Retain a final ESC for a split ST.
 fn extract_packets_from(buf: &mut Vec<u8>, scanned: &mut usize) -> Vec<Osc5522Packet> {
     const PREFIX: &[u8] = b"\x1b]5522;";

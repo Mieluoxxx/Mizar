@@ -141,7 +141,6 @@ pub fn create_grep_tool(
                 let glob = args.get("glob").and_then(Value::as_str);
                 let ignore_case = args
                     .get("ignoreCase")
-                    .or_else(|| args.get("ignore_case"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let literal = args

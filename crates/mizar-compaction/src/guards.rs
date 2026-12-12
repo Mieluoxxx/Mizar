@@ -13,7 +13,7 @@ use std::sync::Mutex;
 
 use mizar_llm::ContentBlock;
 use mizar_session::{Session, SessionEvent, SessionStore};
-use mizar_tools::{PreExecuteDecision, ToolExecution, ToolResult};
+use mizar_tools::{PreExecuteDecision, ToolExecution};
 use serde_json::Value;
 
 const WRITE_GUARD_LINE_THRESHOLD: usize = 50;
@@ -234,22 +234,6 @@ impl FileGuardTracker {
             }
             Some(_) => PreExecuteDecision::allow(),
         }
-    }
-
-    /// `tools/post-execute`：记录成功 `read`/`write` 的文件可见序号，确保同代次写守卫识别最新读取状态。
-    pub fn handle_post_execute(
-        &self,
-        exec: &ToolExecution,
-        result: ToolResult,
-        sessions: &SessionStore,
-    ) -> ToolResult {
-        if !result.is_error
-            && !result.blocked
-            && let Some(access) = FileAccess::from_execution(exec)
-        {
-            self.record_access(access, sessions);
-        }
-        result
     }
 
     pub(crate) fn record_access(&self, access: FileAccess, sessions: &SessionStore) {

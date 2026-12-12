@@ -18,7 +18,7 @@ pub use mizar_client::session_view::{
 };
 pub use mizar_client::settings::{
     ModuleToggleOutcome, SettingsViewSnapshot, apply_runtime_setting_change,
-    persist_setting_change, persist_setting_change_to, toggle_spine_module,
+    persist_setting_change_to, toggle_spine_module,
 };
 pub use mizar_client::{images, mentions};
 
@@ -32,9 +32,8 @@ pub use mizar_tui_ui::{
     LaunchpadQuickAction, NoticeLevel, PendingSettingsModelPick, PromptQueue, ScreenMode,
     SessionPickerItem, SessionReplayItem, SessionSelection, SessionViewData, TerminalColors, Theme,
     ThemePreset, ToolState, TuiFeatures, UiAgentStatus, UiEvent, UiLogLevel, UiLogRecord,
-    UiStepOutcome, UiTurnEndReason, build_item_lines_for_scrollback,
-    build_item_lines_for_scrollback_at, build_welcome_lines_for_scrollback, render,
-    turn_end_program_status,
+    UiStepOutcome, UiTurnEndReason, build_item_lines_for_scrollback_at,
+    build_welcome_lines_for_scrollback, render, turn_end_program_status,
 };
 pub use mizar_tui_ui::{
     app, editor, hyperlink, markdown, overlay, reveal, selection, side_panel, terminal, theme,
@@ -42,6 +41,6 @@ pub use mizar_tui_ui::{
 };
 pub use runner::{
     ResumeTarget, TuiConfig, TuiEmphasisPlugin, TuiExitSummary, build_session_info_report,
-    build_session_info_report_at, build_settings_entries, format_resume_command,
-    mount_reply_guidance_section, resume_session_into_app, run_tui, run_tui_with_summary,
+    build_settings_entries, format_resume_command, mount_reply_guidance_section,
+    resume_session_into_app, run_tui_with_summary,
 };

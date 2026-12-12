@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-pub use mizar_tools::normalize_lexical;
+use mizar_tools::normalize_lexical;
 use mizar_tools::resolve_canonical_target;
 
 fn normalize_unicode_spaces(s: &str) -> String {
@@ -26,14 +26,6 @@ pub fn expand_user_path(raw: &str) -> PathBuf {
         return home.join(rest);
     }
     PathBuf::from(without_at)
-}
-
-pub fn resolve_to_cwd(
-    cwd: &Path,
-    raw: &str,
-    restrict_to_workspace: bool,
-) -> Result<PathBuf, String> {
-    resolve_to_cwd_with_extra(cwd, raw, restrict_to_workspace, &[])
 }
 
 pub fn resolve_to_cwd_with_extra(
@@ -66,14 +58,6 @@ pub fn resolve_to_cwd_with_extra(
     }
 
     Ok(norm_target)
-}
-
-pub async fn resolve_read_path(
-    cwd: &Path,
-    raw: &str,
-    restrict_to_workspace: bool,
-) -> Result<PathBuf, String> {
-    resolve_read_path_with_extra(cwd, raw, restrict_to_workspace, &[]).await
 }
 
 pub async fn resolve_read_path_with_extra(

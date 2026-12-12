@@ -24,9 +24,10 @@ order: 7
 | `-C`, `--workspace <dir>` | 路径（默认 `.`） | 全局 | 指定工作区根目录（也可通过 `WORKSPACE` 设置） |
 | `-p`, `--prompt <text>` | 字符串 | 全局 / `exec` | 直接提供单轮提示词并进入无头执行 |
 | `--prompt-file <path>` | 文件路径 | 全局 / `exec` | 从文件读取提示词并进入无头执行（不可与 `--prompt` / `<prompt>` 冲突） |
-| `--provider <name>` | 提供方 ID | 全局 | 覆盖默认提供方（内置 `openai` / `openai-responses` / `anthropic` / `deepseek` / `mock` 或 `models.json` 自定义 key） |
+| `--provider <name>` | 提供方 ID | 全局 | 覆盖默认提供方（内置 `openai` / `openai-responses` / `anthropic` / `deepseek` 或 `models.json` 自定义 key） |
+| `--mock` | 布尔标志 | TUI | 显式启动离线演示。`exec` 不接受该选项。 |
 | `--model <id>` | 模型 ID | 全局 | 覆盖当前激活模型 ID |
-| `--protocol`, `--api-format <kind>` | `completions` \| `responses` \| `messages` | 全局 | 指定协议适配器（支持别名 `openai-completions`、`openai-responses`、`anthropic-messages`） |
+| `--protocol <kind>` | `completions` \| `responses` \| `messages` | 全局 | 指定协议适配器（支持别名 `openai-completions`、`openai-responses`、`anthropic-messages`） |
 | `--base-url <url>` | URL 字符串 | 全局 | 覆盖 API 根地址 |
 | `--reasoning-effort <level>` | `off` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` | 全局 | 设置推理/思考强度 |
 | `--max-steps <n>` | 正整数（默认不限） | 全局 | 单轮对话内允许的最大工具步数上限；超限返回 `code=max_steps` |
@@ -106,8 +107,8 @@ order: 7
 | `-C`, `--workspace <dir>` | 路径（默认当前目录） | 指定工作区根目录 |
 | `--sessions-dir <dir\|none>` | 随 `MIZAR_SESSIONS_DIR` / `~/.mizar/sessions` | JSONL 会话目录；传 `none` / `off` / `memory` 禁用落盘（`--isolated` 未显式指定时默认关闭） |
 | `--isolated` | 布尔标志 | 跳过用户 `~/.mizar` 全局配置、MCP、Skills 与会话存储 |
-| `--mock` | 布尔标志 | 强制使用离线 Mock 模型路由 |
-| `--tools-mode <mode>` | `none`（默认）/ `legacy` / `coding` | 选择内置工具装配模式（`coding` 启用编码四件套、`codemode`、`skills`、`instructions` 等，并支持按会话 `session.configure` 动态工作区） |
+| `--mock` | 布尔标志 | 显式使用离线演示路由；未指定时需先配置模型。 |
+| `--tools-mode <mode>` | `none`（默认）/ `coding` | `none` 不挂载内置编码工具；`coding` 额外挂载 `read`、`bash`、`edit`、`write`、`grep`、`find`。两种模式都支持宿主工具、`codemode` 和 `tool_search`。 |
 | `--identity <text>` | 字符串 | 覆盖系统身份提示词（缺省使用 `DEFAULT_IDENTITY`） |
 | `--identity-file <path>` | 文件路径 | 从文件读取系统身份提示词 |
 | `--personality <text>` | 字符串 | 可选系统人设提示词段落 |
@@ -133,7 +134,7 @@ order: 7
 随 GitHub Releases 一同发布零外部运行时依赖的 `@mizar/sdk`（`mizar-sdk-<tag>.tgz`，源码位于 `sdk/ts/`），封装了严格按 `\n` 字节切分的 NDJSON 解析器、全部 27 个正向 RPC（含 `toolsMode`、`configureSession`、`setSessionToolPolicy`、`steerTurn`、`unloadSession`、`llmComplete`）、14 个事件流、反向 `tool.invoke` 回调、`onUnexpectedExit` 崩溃通知与按版本校验 SHA-256 的二进制下载器：
 
 ```sh title="安装与初始化 @mizar/sdk"
-pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.2.10/mizar-sdk-v0.2.10.tgz
+pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.3.0/mizar-sdk-v0.3.0.tgz
 pnpm exec mizar-sdk install   # 下载并校验匹配版本的 mizar 二进制
 ```
 
@@ -180,7 +181,7 @@ await client.stop();
 | `MIZAR_AGENTS_HOME` | 全局 Agent 扩展根目录，默认 `~/.agents`（存放全局 `AGENTS.md` 与 `skills`） |
 | `MIZAR_SESSIONS_DIR` | 覆盖 JSONL 会话持久化目录（默认 `~/.mizar/sessions`）；设为 `none`、`off`、`memory` 或空串时禁用落盘 |
 | `MIZAR_CONTEXT_WINDOW` | 覆盖模型上下文总窗口大小（优先级低于 `--context-window`，高于模型目录） |
-| `MIZAR_CACHE_RETENTION` / `PI_CACHE_RETENTION` | 覆盖默认缓存保留策略（`none` / `short` / `long`） |
+| `MIZAR_CACHE_RETENTION` | 覆盖默认缓存保留策略（`none` / `short` / `long`） |
 | `MIZAR_LLM_IDLE_TIMEOUT_SECS` | 覆盖 HTTP / SSE 流无进展空闲超时秒数 |
 | `MIZAR_BUNDLED_SKILL_DIR` | 指定内置技能目录路径（优先级低于 `settings.json` 的 `skills.bundledDir`） |
 | `MIZAR_TRACE_OUT` | 无头执行退出时默认导出 `TrajectoryExport` JSON 的目标路径 |
@@ -201,7 +202,7 @@ await client.stop();
 
 | 变量名 | 说明 |
 | :--- | :--- |
-| `MIZAR_OFFLINE` / `PI_OFFLINE` | 设为 `1`/`true`/`yes`/`on` 时跳过启动版本检查及 `mizar install-tools` 离线下载 |
+| `MIZAR_OFFLINE` | 设为 `1`/`true`/`yes`/`on` 时跳过启动版本检查及 `mizar install-tools` 离线下载 |
 | `MIZAR_SKIP_VERSION_CHECK` | 设为 `1`/`true`/`yes`/`on` 时仅跳过启动异步更新检测 |
 | `MIZAR_RELEASE_BASE_URL` | 覆写 `mizar update` 下载源基准 URL（默认 `https://github.com/Mieluoxxx/Mizar`） |
 | `MIZAR_GITHUB_BASE_URL` | 覆写 `mizar install-tools` / TUI 搜索工具下载基址（默认 `https://github.com`） |
@@ -218,7 +219,7 @@ await client.stop();
 | `SHELL` | 默认回退壳；`bash` 工具优先定位 `/bin/bash` → `/usr/bin/bash` → `/bin/sh`，找不到时回退 `$SHELL` |
 | `VISUAL` / `EDITOR` | 外置编辑器程序命令 |
 | `MIZAR_TUI_EMPHASIS` | 设为 `0`/`false`/`off` 全局禁用 `pi-emphasis` 渲染 |
-| `MIZAR_TUI_ROUND_CAPS` / `PI_EMPHASIS_ROUND_CAPS` | 设为 `0`/`false`/`off` 关闭胶囊状态圆角框线 |
-| `MIZAR_TUI_PILL_ICONS` / `PI_EMPHASIS_PILL_ICONS` | 设为 `0`/`false`/`off` 隐藏胶囊图标前缀 |
-| `MIZAR_TUI_EMPHASIS_GUIDANCE` / `PI_EMPHASIS_GUIDANCE` | 设为 `0`/`false`/`off` 禁止向系统提示词追加视觉状态语法说明 |
+| `MIZAR_TUI_ROUND_CAPS` | 设为 `0`/`false`/`off` 关闭胶囊状态圆角框线 |
+| `MIZAR_TUI_PILL_ICONS` | 设为 `0`/`false`/`off` 隐藏胶囊图标前缀 |
+| `MIZAR_TUI_EMPHASIS_GUIDANCE` | 设为 `0`/`false`/`off` 禁止向系统提示词追加视觉状态语法说明 |
 | `MIZAR_TUI_PROGRAM_STATUS` | 控制终端窗口状态进度汇报开关 |

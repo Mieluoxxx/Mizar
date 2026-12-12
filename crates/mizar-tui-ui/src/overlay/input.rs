@@ -1,7 +1,7 @@
 //! 浮层输入三层路由：内联补全（`/` 与 `@`）、列表选择器与自定义交互弹窗，外加鼠标点击命中。
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use mizar_client_core::{ApprovalDecision, SettingEntry, SettingItemKind};
+use termina::event::{KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use super::list::{
     ListNavOutcome, SessionMatches, all_efforts, edit_query_key, filter_models,
@@ -29,7 +29,7 @@ impl OverlayState {
                 selected,
                 ..
             } => match key.code {
-                KeyCode::Esc => Some(OverlayAction::Close),
+                KeyCode::Escape => Some(OverlayAction::Close),
                 KeyCode::Up => {
                     *selected = selected.saturating_sub(1);
                     Some(OverlayAction::None)
@@ -39,7 +39,7 @@ impl OverlayState {
                     Some(OverlayAction::None)
                 }
                 KeyCode::Tab | KeyCode::Enter
-                    if key.modifiers == KeyModifiers::NONE && !matches.is_empty() =>
+                    if key.modifiers == Modifiers::NONE && !matches.is_empty() =>
                 {
                     Some(OverlayAction::CompleteMention {
                         token_start: *token_start,
@@ -67,7 +67,7 @@ impl OverlayState {
             OverlayKind::EffortPicker { selected } => {
                 let all = all_efforts();
                 match key.code {
-                    KeyCode::Esc => Some(OverlayAction::Close),
+                    KeyCode::Escape => Some(OverlayAction::Close),
                     KeyCode::Up | KeyCode::Left => {
                         *selected = selected.saturating_sub(1);
                         Some(OverlayAction::None)
@@ -83,7 +83,7 @@ impl OverlayState {
             OverlayKind::ThemePicker { selected, original } => {
                 let all = ThemePreset::all();
                 match key.code {
-                    KeyCode::Esc => Some(OverlayAction::RevertTheme(*original)),
+                    KeyCode::Escape => Some(OverlayAction::RevertTheme(*original)),
                     KeyCode::Up => {
                         *selected = selected.saturating_sub(1);
                         Some(OverlayAction::PreviewTheme(all[*selected]))
@@ -138,7 +138,7 @@ impl OverlayState {
                 pan_x,
             } => handle_tree_key(key, entries, selected, pan_x),
             OverlayKind::HelpModal { scroll } => match key.code {
-                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => {
+                KeyCode::Escape | KeyCode::Char('q') | KeyCode::Char('?') => {
                     Some(OverlayAction::Close)
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -282,7 +282,7 @@ fn handle_slash_key(
 ) -> Option<OverlayAction> {
     let entries = filter_slash(skill_names, query);
     match key.code {
-        KeyCode::Esc => Some(OverlayAction::Close),
+        KeyCode::Escape => Some(OverlayAction::Close),
         KeyCode::Up => {
             *selected = selected.saturating_sub(1);
             Some(OverlayAction::None)
@@ -298,7 +298,7 @@ fn handle_slash_key(
                 command: e.command.clone(),
                 execute_now: false,
             }),
-        KeyCode::Enter if key.modifiers == KeyModifiers::NONE && !entries.is_empty() => {
+        KeyCode::Enter if key.modifiers == Modifiers::NONE && !entries.is_empty() => {
             let chosen = &entries[(*selected).min(entries.len() - 1)];
             Some(OverlayAction::CompleteSlash {
                 token_start,
@@ -333,7 +333,7 @@ fn handle_history_key(
     matches: &mut super::HistoryMatches,
     selected: &mut usize,
 ) -> Option<OverlayAction> {
-    if matches!(key.code, KeyCode::Char('r')) && key.modifiers.contains(KeyModifiers::CONTROL) {
+    if matches!(key.code, KeyCode::Char('r')) && key.modifiers.contains(Modifiers::CONTROL) {
         if !matches.is_empty() {
             *selected = (*selected + 1) % matches.len();
         }
@@ -363,7 +363,7 @@ fn handle_tree_key(
     pan_x: &mut usize,
 ) -> Option<OverlayAction> {
     match key.code {
-        KeyCode::Esc | KeyCode::Char('q') => Some(OverlayAction::Close),
+        KeyCode::Escape | KeyCode::Char('q') => Some(OverlayAction::Close),
         KeyCode::Up | KeyCode::Char('k') => {
             *selected = selected.saturating_sub(1);
             Some(OverlayAction::None)
@@ -401,12 +401,12 @@ fn handle_settings_key(
 ) -> Option<OverlayAction> {
     let filtered_indices = filter_setting_indices(items, query);
     match key.code {
-        KeyCode::Esc if !query.is_empty() => {
+        KeyCode::Escape if !query.is_empty() => {
             query.clear();
             *selected = 0;
             Some(OverlayAction::None)
         }
-        KeyCode::Esc => Some(OverlayAction::Close),
+        KeyCode::Escape => Some(OverlayAction::Close),
         KeyCode::Up => {
             *selected = selected.saturating_sub(1);
             Some(OverlayAction::None)
@@ -460,7 +460,7 @@ fn handle_settings_key(
 fn handle_approval_key(key: KeyEvent, ap: &mut super::PendingApproval) -> Option<OverlayAction> {
     if ap.editing_reason {
         match key.code {
-            KeyCode::Esc => {
+            KeyCode::Escape => {
                 ap.editing_reason = false;
                 Some(OverlayAction::None)
             }
@@ -477,7 +477,7 @@ fn handle_approval_key(key: KeyEvent, ap: &mut super::PendingApproval) -> Option
                 ap.deny_reason.pop();
                 Some(OverlayAction::None)
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(c) if !key.modifiers.contains(Modifiers::CONTROL) => {
                 ap.deny_reason.push(c);
                 Some(OverlayAction::None)
             }
@@ -495,7 +495,7 @@ fn handle_approval_key(key: KeyEvent, ap: &mut super::PendingApproval) -> Option
                 ap.editing_reason = true;
                 Some(OverlayAction::None)
             }
-            KeyCode::Char('n') | KeyCode::Esc => Some(OverlayAction::ResolveApproval {
+            KeyCode::Char('n') | KeyCode::Escape => Some(OverlayAction::ResolveApproval {
                 decision: ApprovalDecision::Deny,
             }),
             _ => Some(OverlayAction::None),

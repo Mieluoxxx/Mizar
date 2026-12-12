@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use mizar_llm_types::sha256_hex;
 use mizar_session::persistence::ArchivedHistory;
 use mizar_session::{
     HistoryPage, PersistenceError, PersistenceResult, SessionEntry, SessionEvent, SessionHeader,
@@ -15,7 +16,6 @@ use mizar_session::{
 use serde_json::Value;
 
 use crate::JsonlSessionPersistence;
-use crate::blob::sha256_hex;
 use crate::format::{parse_u128_value, scan_with_offsets};
 use crate::index::FileStamp;
 

@@ -22,7 +22,7 @@ use tokio::sync::Semaphore;
 use crate::catalog::{callable_catalog, metadata};
 use crate::declarations::to_codemode_identifier;
 use crate::output::ScriptLogs;
-use crate::store::{LegacyStore, SessionStore};
+use crate::store::SessionStore;
 
 pub const CODEMODE_MEMORY_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 pub const CODEMODE_STACK_SIZE_BYTES: usize = 1024 * 1024;
@@ -384,25 +384,6 @@ async fn resolve_job_error(
         *exit_signal.lock().unwrap() = ScriptExitSignal::Running;
     }
     message
-}
-
-pub async fn execute_codemode_script(
-    code: String,
-    call_ctx: ToolCallContext,
-    tools_rt: Arc<ToolRuntime>,
-    session_store: LegacyStore,
-    worker_sem: Arc<Semaphore>,
-    default_timeout_ms: u64,
-) -> Result<ToolOutput, cordis::BoxError> {
-    run_script(
-        code,
-        call_ctx,
-        tools_rt,
-        Arc::new(SessionStore::Legacy(session_store)),
-        worker_sem,
-        default_timeout_ms,
-    )
-    .await
 }
 
 pub(crate) async fn run_script(

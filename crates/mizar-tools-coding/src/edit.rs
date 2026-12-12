@@ -12,91 +12,21 @@ use crate::edit_diff::{
 };
 use crate::path_utils::resolve_to_cwd_with_extra;
 
-fn extract_edit_op(
-    obj: &serde_json::Map<String, Value>,
-    default_replace_all: bool,
-) -> Result<EditOp, String> {
-    let old_text = obj
-        .get("oldText")
-        .or_else(|| obj.get("old_text"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Each edit must include a string oldText.".to_string())?;
-    let new_text = obj
-        .get("newText")
-        .or_else(|| obj.get("new_text"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Each edit must include a string newText.".to_string())?;
-    let replace_all = obj
-        .get("replaceAll")
-        .or_else(|| obj.get("replace_all"))
-        .and_then(Value::as_bool)
-        .unwrap_or(default_replace_all);
-    Ok(EditOp {
-        old_text: old_text.to_string(),
-        new_text: new_text.to_string(),
-        replace_all,
-    })
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EditArgs {
+    path: String,
+    #[serde(default)]
+    replace_all: bool,
+    edits: Vec<Replacement>,
 }
 
-fn parse_edits_value(val: &Value, default_replace_all: bool) -> Result<Vec<EditOp>, String> {
-    match val {
-        Value::Array(arr) => {
-            let mut ops = Vec::with_capacity(arr.len());
-            for (idx, item) in arr.iter().enumerate() {
-                let obj = item
-                    .as_object()
-                    .ok_or_else(|| format!("edits[{idx}] must be a JSON object."))?;
-                ops.push(
-                    extract_edit_op(obj, default_replace_all)
-                        .map_err(|e| format!("Invalid edits[{idx}]: {e}"))?,
-                );
-            }
-            Ok(ops)
-        }
-        Value::Object(single) => Ok(vec![extract_edit_op(single, default_replace_all)?]),
-        _ => Err("edits must be a non-empty array of { oldText, newText } objects.".into()),
-    }
-}
-
-/// 兼容模型常见的入参变体：`edits` 数组、单个 `edits` 对象、JSON 字符串 `edits`、或顶层 `oldText`/`newText`。
-pub fn prepare_edit_arguments(args: &Value) -> Result<(String, Vec<EditOp>), String> {
-    let obj = args
-        .as_object()
-        .ok_or_else(|| "edit arguments must be a JSON object.".to_string())?;
-    let path = obj
-        .get("path")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Missing required parameter: path".to_string())?
-        .to_string();
-    let default_replace_all = obj
-        .get("replaceAll")
-        .or_else(|| obj.get("replace_all"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    if let Some(edits_val) = obj.get("edits") {
-        let mut ops = match edits_val {
-            Value::String(raw_json) => {
-                let parsed: Value = serde_json::from_str(raw_json)
-                    .map_err(|e| format!("Failed to parse edits JSON string: {e}"))?;
-                parse_edits_value(&parsed, default_replace_all)?
-            }
-            other => parse_edits_value(other, default_replace_all)?,
-        };
-        if let Ok(legacy) = extract_edit_op(obj, default_replace_all) {
-            ops.push(legacy);
-        }
-        if ops.is_empty() {
-            return Err("edits must contain at least one replacement.".into());
-        }
-        return Ok((path, ops));
-    }
-
-    if let Ok(legacy) = extract_edit_op(obj, default_replace_all) {
-        return Ok((path, vec![legacy]));
-    }
-
-    Err("Missing required edits (provide edits: [{ oldText, newText }]).".into())
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Replacement {
+    old_text: String,
+    new_text: String,
+    replace_all: Option<bool>,
 }
 
 pub fn create_edit_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefinition {
@@ -105,6 +35,7 @@ pub fn create_edit_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
         "Edit a single file using exact text replacement. Supports multiple disjoint edits in one atomic call via edits[]. Every edits[].oldText is matched against the original file and must be unique unless replaceAll=true.",
         json!({
             "type": "object",
+            "additionalProperties": false,
             "properties": {
                 "path": { "type": "string", "description": "Path to the file to edit (relative or absolute)" },
                 "replaceAll": { "type": "boolean", "description": "Replace all occurrences when oldText appears multiple times (default: false)" },
@@ -114,6 +45,7 @@ pub fn create_edit_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
                     "description": "One or more non-overlapping targeted replacements matched against the original file",
                     "items": {
                         "type": "object",
+                        "additionalProperties": false,
                         "properties": {
                             "oldText": { "type": "string", "description": "Exact text in the original file to replace" },
                             "newText": { "type": "string", "description": "Replacement text" },
@@ -131,8 +63,16 @@ pub fn create_edit_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
                 if call_ctx.cancel.is_cancelled() {
                     return Err("Operation aborted".into());
                 }
-                let (raw_path, edits) = prepare_edit_arguments(&args)
-                    .map_err(|e| -> cordis::BoxError { e.into() })?;
+                let EditArgs { path: raw_path, replace_all, edits } = serde_json::from_value(args)
+                    .map_err(|e| format!("Invalid edit arguments: {e}"))?;
+                if edits.is_empty() {
+                    return Err("edits must contain at least one replacement.".into());
+                }
+                let edits: Vec<_> = edits.into_iter().map(|edit| EditOp {
+                    old_text: edit.old_text,
+                    new_text: edit.new_text,
+                    replace_all: edit.replace_all.unwrap_or(replace_all),
+                }).collect();
                 let (eff_cwd, eff_restrict, extra_dirs) =
                     call_ctx.resolve_workspace(&cwd, restrict_to_workspace);
                 let target =

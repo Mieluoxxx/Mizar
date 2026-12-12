@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use termina::event::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
 
 use super::{AppAction, AppState};
 use crate::editor::TextInput;
@@ -66,10 +66,10 @@ impl AppState {
             };
         }
 
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        let super_ = key.modifiers.contains(KeyModifiers::SUPER);
+        let ctrl = key.modifiers.contains(Modifiers::CONTROL);
+        let alt = key.modifiers.contains(Modifiers::ALT);
+        let shift = key.modifiers.contains(Modifiers::SHIFT);
+        let super_ = key.modifiers.contains(Modifiers::SUPER);
 
         // 2. Ctrl+C：若有活跃鼠标选区，优先复制选区并保持界面；队列选择器打开时只收起它；
         // 模态弹窗则先关闭/拒绝；
@@ -185,11 +185,11 @@ impl AppState {
                 }
                 return AppAction::None;
             }
-            KeyCode::F(2) => {
+            KeyCode::Function(2) => {
                 self.viewport.mouse_capture_enabled = !self.viewport.mouse_capture_enabled;
                 return AppAction::SetMouseCapture(self.viewport.mouse_capture_enabled);
             }
-            KeyCode::F(3) => {
+            KeyCode::Function(3) => {
                 let next = match self.viewport.screen_mode {
                     ScreenMode::Fullscreen => ScreenMode::Inline,
                     ScreenMode::Inline => ScreenMode::Fullscreen,
@@ -206,7 +206,7 @@ impl AppState {
                 }
                 return AppAction::PasteClipboard;
             }
-            KeyCode::Esc => {
+            KeyCode::Escape => {
                 if self.selection.is_active() {
                     self.selection.clear();
                     return AppAction::None;
@@ -268,10 +268,8 @@ impl AppState {
                 // Alt+↑：一步把队尾撤回输入框直接编辑，不用先进选择器再按 ⏎。
                 // 草稿非空时与草稿交换（草稿进队尾），不会丢字。
                 //
-                // 终端兼容性：kitty / xterm modifyOtherKeys / Ghostty / iTerm2 发的是
-                // CSI 1;3A，解析为 Up+ALT，走这条路；少数开启 altSendsEscape 的终端
-                // 发的是 ESC ESC [ A，crossterm 会拆成 Esc + 字面 "[A"，
-                // 那种终端请用 ↑ 进选择器（实测见 issue #15）。
+                // termina 将 CSI 1;3A 解析为 Alt+↑，但 ESC ESC [ A 不会合成这个按键。
+                // 终端无法发送 Alt+↑ 时，可在空草稿上按 ↑ 打开队列选择器。
                 if let Some(last) = self.queue.items().last().map(|item| item.id)
                     && !self.is_bash_running()
                 {
@@ -360,7 +358,7 @@ impl AppState {
                 self.discard_queued(selected);
                 Some(AppAction::None)
             }
-            KeyCode::Esc => {
+            KeyCode::Escape => {
                 self.queue.clear_selection();
                 Some(AppAction::None)
             }

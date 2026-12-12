@@ -23,41 +23,9 @@ use crate::AgentSpineConfig;
 #[cfg(feature = "coding")]
 use crate::AgentToolsMode;
 
-/// 解析 `${VAR}` 环境变量占位符（与 `mizar-mcp` 配置解析保持一致，避免跨 crate 强耦合）。
 #[cfg(feature = "router")]
-fn expand_env_vars(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(start) = rest.find("${") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        if let Some(end) = after.find('}') {
-            let var_name = &after[..end];
-            if let Ok(val) = std::env::var(var_name) {
-                out.push_str(&val);
-            }
-            rest = &after[end + 1..];
-        } else {
-            out.push_str("${");
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-pub const CONFIG_DIR_NAME: &str = ".mizar";
-
-/// 全局配置目录（支持 `MIZAR_HOME` 环境变量覆盖，默认 `~/.mizar`）。
-pub fn resolve_global_config_dir() -> Option<PathBuf> {
-    if let Ok(custom) = std::env::var("MIZAR_HOME") {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    dirs::home_dir().map(|home| home.join(CONFIG_DIR_NAME))
-}
+use mizar_tools::config::expand_env_vars;
+pub use mizar_tools::config::{CONFIG_DIR_NAME, resolve_global_config_dir};
 
 pub fn resolve_project_config_dir(workspace: &Path) -> PathBuf {
     workspace.join(CONFIG_DIR_NAME)
@@ -87,6 +55,9 @@ pub struct LoadedMizarConfig {
     /// 是否处于 `--isolated` 隔离模式（跳过个人全局配置、个人 skills、全局指令与全局 MCP）。
     pub isolated: bool,
     pub settings: SettingsConfig,
+    /// 设置写回到启动时选定的层，避免打开弹窗和保存之间切换路径。
+    pub settings_path: Option<PathBuf>,
+    pub inherited_disabled_plugins: Vec<String>,
     #[cfg(feature = "router")]
     pub router: RouterConfig,
     pub loaded_files: Vec<PathBuf>,
@@ -130,6 +101,7 @@ pub fn load_mizar_config_with_global(
     let mut out = LoadedMizarConfig {
         global_dir: global_dir.map(Path::to_path_buf),
         project_dir: resolve_project_config_dir(workspace),
+        settings_path: global_dir.map(|dir| dir.join("settings.json")),
         isolated: false,
         ..Default::default()
     };
@@ -142,6 +114,12 @@ pub fn load_mizar_config_with_global(
 
     for dir in dirs_in_order {
         let settings_path = dir.join("settings.json");
+        if dir == out.project_dir && (settings_path.exists() || global_dir.is_none()) {
+            if global_dir != Some(dir.as_path()) {
+                out.inherited_disabled_plugins = out.settings.disabled_plugins.clone();
+            }
+            out.settings_path = Some(settings_path.clone());
+        }
         match read_json_file::<SettingsConfig>(&settings_path) {
             Ok(Some(cfg)) => {
                 out.settings.merge_overlay(cfg);
