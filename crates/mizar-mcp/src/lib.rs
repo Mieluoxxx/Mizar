@@ -3,7 +3,9 @@
 
 pub mod client;
 pub mod config;
+mod schema;
 pub mod transport;
+pub use schema::is_mcp_input_schema_declarable;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -26,11 +28,11 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 use client::{McpClient, McpRemoteTool};
-pub use config::McpServerConfig;
 use config::{
     LoadedMcpConfig, LoadedMcpEntry, McpExposure, load_mcp_config_with_global, mcp_namespace,
     mcp_tool_name,
 };
+pub use config::{McpProtocol, McpServerConfig};
 
 pub const LIST_MCP_RESOURCES_TOOL: &str = "list_mcp_resources";
 pub const LIST_MCP_RESOURCE_TEMPLATES_TOOL: &str = "list_mcp_resource_templates";
@@ -191,6 +193,7 @@ fn trimmed_non_empty(raw: Option<&str>) -> Option<String> {
 pub struct McpManager {
     ctx: Context,
     config: LoadedMcpConfig,
+    publishers: HashMap<String, Arc<mizar_tools::NamespacePublisher>>,
     workspace: PathBuf,
     background_connect: bool,
     servers: Mutex<HashMap<String, ConnectedServer>>,
@@ -245,74 +248,32 @@ impl McpManager {
         }
     }
 
-    pub fn needs_initial_catalog(&self, include: Option<&[String]>) -> bool {
-        let mut enabled = self
+    /// 只阻塞直接声明；显式白名单也可将间接工具提升为直接声明。
+    pub async fn wait_for_initial_catalog(&self, include: Option<&[String]>) {
+        let names = self
             .config
             .entries
             .iter()
-            .filter(|s| s.config.enabled)
-            .peekable();
-        if enabled.peek().is_none() {
-            return false;
-        }
-        if let Some(patterns) = include {
-            return patterns.iter().any(|pattern| {
-                pattern.starts_with("mcp__") || matches_global_mcp_pattern(pattern)
-            });
-        }
-        // 纯直连配置的首步需要真实声明；间接工具可在后台就绪后发现。
-        enabled.all(|s| {
-            s.config.exposure == McpExposure::Direct
-                && !s.config.uses_exposure(McpExposure::Codemode)
-                && !s.config.uses_exposure(McpExposure::Deferred)
-        })
-    }
-
-    /// 仅等待首步真正需要的 MCP 服务就绪；当 `include` 只显式指向具体服务前缀时跳过无关慢服务。
-    pub async fn wait_for_initial_catalog(&self, include: Option<&[String]>) {
-        if !self.needs_initial_catalog(include) {
-            return;
-        }
-        if let Some(patterns) = include {
-            let mut targeted_namespaces: Vec<String> = Vec::new();
-            let mut requires_all = false;
-            for pattern in patterns {
-                if matches_global_mcp_pattern(pattern) {
-                    requires_all = true;
-                    break;
+            .filter(|e| {
+                if !e.config.enabled {
+                    return false;
                 }
-                if let Some(rest) = pattern.strip_prefix("mcp__") {
-                    if let Some((server_part, _)) = rest.split_once("__")
-                        && !server_part.is_empty()
-                        && !server_part.contains('*')
-                    {
-                        let ns = format!("mcp__{server_part}");
-                        if !targeted_namespaces.contains(&ns) {
-                            targeted_namespaces.push(ns);
-                        }
-                    } else {
-                        requires_all = true;
-                        break;
-                    }
-                }
-            }
-            if !requires_all && !targeted_namespaces.is_empty() {
-                let names: Vec<String> = self
-                    .config
-                    .entries
-                    .iter()
-                    .filter(|e| {
-                        e.config.enabled && targeted_namespaces.contains(&mcp_namespace(&e.name))
+                let direct = e.config.uses_exposure(McpExposure::Direct);
+                let prefix = format!("{}__", mcp_namespace(&e.name));
+                include.map_or(direct, |patterns| {
+                    patterns.iter().any(|p| {
+                        let head = p.split('*').next().unwrap_or_default();
+                        (p.starts_with("mcp__")
+                            && (head.starts_with(&prefix) || prefix.starts_with(head)))
+                            || (direct && matches_global_mcp_pattern(p))
                     })
-                    .map(|e| e.name.clone())
-                    .collect();
-                if !names.is_empty() {
-                    self.wait_ready_for(&names).await;
-                }
-                return;
-            }
+                })
+            })
+            .map(|e| e.name.clone())
+            .collect::<Vec<_>>();
+        if !names.is_empty() {
+            self.wait_ready_for(&names).await;
         }
-        self.wait_ready().await;
     }
 
     pub fn statuses(&self) -> Vec<McpServerStatus> {
@@ -432,15 +393,15 @@ impl McpManager {
             }
         }
 
-        let enabled: Vec<_> = entries
+        let mut enabled: Vec<_> = entries
             .iter()
             .filter(|entry| entry.config.enabled)
             .collect();
         let mut pending = tokio::task::JoinSet::new();
         let mut task_ids = HashMap::new();
-        let mut completed = HashMap::new();
+        enabled.sort_by_key(|e| !e.config.uses_exposure(McpExposure::Direct));
         let mut launch = 0;
-        let mut commit = 0;
+
         loop {
             while pending.len() < 8 && launch < enabled.len() && !self.connect_cancel.is_cancelled()
             {
@@ -474,14 +435,15 @@ impl McpManager {
                 Ok((id, result)) => (id, result.map_err(|e| e.to_string())),
                 Err(err) => (err.id(), Err(err.to_string())),
             };
-            completed.insert(task_ids.remove(&id).unwrap(), result);
-            while let Some(result) = completed.remove(&commit) {
-                let entry = enabled[commit];
-                commit += 1;
+            {
+                let entry = enabled[task_ids.remove(&id).unwrap()];
                 let result = match result {
                     Ok((client, tools)) => self.publish_server(entry.clone(), client, tools).await,
                     Err(err) => Err(err),
                 };
+                if let Some(publisher) = self.publishers.get(&entry.name) {
+                    publisher.send_replace(Some(result.clone()));
+                }
                 if let Err(err) = result
                     && !self.is_closing_or_closed()
                 {
@@ -542,17 +504,28 @@ impl McpManager {
         let mut defs = Vec::with_capacity(tools_count);
         for remote in remote_tools {
             let full_name = mcp_tool_name(&entry.name, &remote.name);
-            let exposure = entry.config.resolve_tool_exposure(&remote.name).into();
-            defs.push(
-                make_mcp_tool_def(
-                    &full_name,
-                    remote,
-                    namespace.clone(),
-                    exposure,
-                    client.clone(),
-                )
-                .with_default_active(exposure == ToolExposure::Direct),
-            );
+            let mut exposure = entry.config.resolve_tool_exposure(&remote.name).into();
+            let declarable = remote.input_schema.as_ref().is_none_or(|s| {
+                s.is_object()
+                    && (s.get("type").is_none() || s["type"] == "object")
+                    && is_mcp_input_schema_declarable(s)
+            });
+            if !declarable && exposure != ToolExposure::Hidden {
+                self.logger().warn(format!(
+                    "MCP tool {full_name}: invalid model input schema; callable only via codemode"
+                ));
+                exposure = ToolExposure::Codemode;
+            }
+            let mut def = make_mcp_tool_def(
+                &full_name,
+                remote,
+                namespace.clone(),
+                exposure,
+                client.clone(),
+            )
+            .with_default_active(exposure == ToolExposure::Direct);
+            def.declarable = declarable;
+            defs.push(def);
             names.push((full_name, exposure));
         }
         let (cleanup, outcomes) = tools_rt.register_many(defs).into_group();
@@ -632,7 +605,13 @@ impl McpManager {
             *phase = McpManagerPhase::Closing;
         }
         self.connect_cancel.cancel();
+        for publisher in self.publishers.values() {
+            publisher.send_replace(Some(Err("MCP manager closed".into())));
+        }
         if let Ok(tools) = self.ctx.tools() {
+            for (server, publisher) in &self.publishers {
+                tools.unpublish_namespace(&mcp_namespace(server), publisher);
+            }
             tools.set_auto_default_active("codemode", None);
         }
         self.ready_notify.notify_waiters();
@@ -696,9 +675,13 @@ fn make_mcp_tool_def(
     exposure: ToolExposure,
     client: Arc<McpClient>,
 ) -> ToolDefinition {
-    let params = remote
+    let mut params = remote
         .input_schema
         .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+    if let Some(map) = params.as_object_mut() {
+        map.entry("type").or_insert(json!("object"));
+        map.entry("properties").or_insert(json!({}));
+    }
     let ann = remote.annotations.unwrap_or_default();
     let annotations = ToolAnnotations {
         read_only: ann.read_only_hint.unwrap_or(false),
@@ -716,26 +699,21 @@ fn make_mcp_tool_def(
         .description
         .unwrap_or_else(|| format!("MCP tool `{remote_name}`"));
 
-    let mut def =
-        ToolDefinition::async_rich_tool(full_name, desc, params, move |args, call_ctx| {
-            let client = Arc::clone(&client);
-            let remote_name = remote_name.clone();
-            async move {
-                let res = client
-                    .call_tool(&remote_name, args, &call_ctx.cancel)
-                    .await?;
-                format_mcp_tool_result(res).await
-            }
-        })
-        .with_exposure(exposure)
-        .with_execution_mode(exec_mode)
-        .with_annotations(annotations)
-        .with_namespace(namespace);
-
-    if let Some(out_schema) = remote.output_schema {
-        def = def.with_output_schema(out_schema);
-    }
-    def
+    ToolDefinition::async_rich_tool(full_name, desc, params, move |args, call_ctx| {
+        let client = Arc::clone(&client);
+        let remote_name = remote_name.clone();
+        async move {
+            let res = client
+                .call_tool(&remote_name, args, &call_ctx.cancel)
+                .await?;
+            format_mcp_tool_result(res).await
+        }
+    })
+    .with_exposure(exposure)
+    .with_execution_mode(exec_mode)
+    .with_annotations(annotations)
+    .with_namespace(namespace)
+    .with_output_schema(schema::result_schema(remote.output_schema))
 }
 
 async fn format_mcp_tool_result(mut res: Value) -> Result<ToolOutput, BoxError> {
@@ -845,18 +823,27 @@ async fn format_mcp_tool_result(mut res: Value) -> Result<ToolOutput, BoxError> 
     if skipped_images > 0 {
         content.push_str(&format!("\n[Image limit reached: kept the first {MAX_IMAGES_PER_MESSAGE}, skipped {skipped_images}.]"));
     }
-    if !images.is_empty()
-        && let Some(Value::Object(fields)) = &mut structured
-    {
-        fields
-            .entry("text")
-            .or_insert_with(|| Value::String(content.clone()));
+    if let Some(fields) = res.as_object_mut() {
+        fields.remove("_meta");
+        fields.entry("content").or_insert(json!([]));
+        if let Some(value) = structured {
+            fields.insert("structuredContent".into(), value);
+        }
+        if let Some(blocks) = fields.get_mut("content").and_then(Value::as_array_mut) {
+            for block in blocks {
+                if block["type"] == "image"
+                    && let Some(obj) = block.as_object_mut()
+                {
+                    obj.remove("data");
+                }
+            }
+        }
     }
     Ok(ToolOutput {
         content,
         images,
         is_error,
-        structured_content: structured,
+        structured_content: Some(res),
         details: None,
         error: None,
         yield_turn: false,
@@ -1023,6 +1010,23 @@ impl Service for McpManager {
         }
         Ok(Arc::new(Self {
             ctx: ctx.clone(),
+            publishers: {
+                let tools = ctx.tools()?;
+                loaded
+                    .entries
+                    .iter()
+                    .filter(|e| {
+                        e.config.uses_exposure(McpExposure::Codemode)
+                            || e.config.uses_exposure(McpExposure::Deferred)
+                    })
+                    .map(|e| {
+                        (
+                            e.name.clone(),
+                            tools.pending_namespace(mcp_namespace(&e.name)),
+                        )
+                    })
+                    .collect()
+            },
             config: loaded,
             workspace: config.workspace,
             background_connect: config.background_connect,

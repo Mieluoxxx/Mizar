@@ -505,6 +505,20 @@ fn build_context_lines(
             Style::default().fg(theme.success),
         ),
     ]));
+    if let Some(rate) = ctx.history_reuse_rate {
+        out.push(Line::from(ui_format!(
+            "历史复用: {}%",
+            "History reuse: {}%",
+            rate
+        )));
+    }
+    if ctx.cache_missed_tokens > 0 {
+        out.push(Line::from(ui_format!(
+            "预计重复计费: {} tokens",
+            "Est. re-billed: {} tokens",
+            ctx.cache_missed_tokens
+        )));
+    }
     if !instructions.is_empty() {
         out.push(Line::default());
         out.push(Line::from(Span::styled(

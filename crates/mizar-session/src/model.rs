@@ -215,7 +215,9 @@ pub enum SessionEvent {
     },
     /// 零模型投影层批量剪枝记录（`EntryVisibility::LogOnly`）：
     /// 一次性锁存较早 `ToolResult` 的紧凑预览，原文仍完整保留在日志中。
-    ToolResultPrune { pruned: Vec<PrunedToolResult> },
+    ToolResultPrune {
+        pruned: Vec<PrunedToolResult>,
+    },
     /// 本地执行的 Shell 命令（`!` 载入上下文 / `!!` 仅本地审计不载入上下文）。
     BashExecution {
         command: String,
@@ -228,7 +230,12 @@ pub enum SessionEvent {
         exclude_from_context: bool,
     },
     /// 内部审计 / 轨迹边界事件（`EntryVisibility::LogOnly`）。
-    Trace { detail: SessionTraceEvent },
+    Trace {
+        detail: SessionTraceEvent,
+    },
+    ActiveTools {
+        names: Vec<String>,
+    },
     /// 当前模型与推理强度的选择快照（`EntryVisibility::LogOnly`）：
     /// 不进模型上下文、不占压缩预算，仅供恢复会话与跨会话沿用上次选择时读取。
     Selection {
@@ -302,9 +309,10 @@ impl SessionEvent {
 
     pub fn visibility(&self) -> EntryVisibility {
         match self {
-            Self::Trace { .. } | Self::ToolResultPrune { .. } | Self::Selection { .. } => {
-                EntryVisibility::LogOnly
-            }
+            Self::ActiveTools { .. }
+            | Self::Trace { .. }
+            | Self::ToolResultPrune { .. }
+            | Self::Selection { .. } => EntryVisibility::LogOnly,
             Self::BashExecution {
                 exclude_from_context,
                 ..
@@ -353,6 +361,7 @@ impl SessionEvent {
             Self::ToolResultPrune { .. } => "tool-result-prune",
             Self::BashExecution { .. } => "bash-execution",
             Self::Trace { detail } => detail.kind_name(),
+            Self::ActiveTools { .. } => "active-tools",
             Self::Selection { .. } => "selection",
         }
     }

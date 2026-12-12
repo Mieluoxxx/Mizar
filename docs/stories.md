@@ -143,7 +143,7 @@
 | 操作 | 可观测结果 |
 | --- | --- |
 | 空配置启动，记录首个模型请求。依次改用 `toolsPreset: "all"`、`--tools read,bash,grep`、`--read-only` 和 `--tools codemode`。 | 默认声明的编码工具只有 `read`、`bash`、`edit`、`write`，声明和系统提示均无 `codemode`。引导允许用 bash 执行 `ls`、`rg`、`find`。`all` 增加两个独立搜索工具，显式名单只声明所选项，只读预设提供 `read`、`grep`、`find`。提供独立搜索工具时仍允许 shell 管道。显式选中沙箱后，模型可传 `code` 执行 JavaScript。 |
-| 配置一个默认 `codemode` 服务，另一个服务仅用 `toolExposure` 将某个工具设为 `codemode`。等待模型首个请求再让这两个服务完成握手，第二步用沙箱检索并调用新工具。分别设置 `codemode.enabled: false`、`disabledPlugins: ["codemode"]`、`autoEnableCodemode: false` 再启动。 | 无须等待握手，首个请求已声明 `codemode`。连接前后，该工具完整 JSON 声明和按配置名排序的 `<mcp_servers>` 段落逐字节相同。第二步可取得远端结果。三种显式关闭配置下，MCP 均未自动激活沙箱。单独开启 `onlyMode` 后，预算内本地工具出现在沙箱说明里。 |
+| 配置一个默认 `codemode` 服务，另一个服务仅用 `toolExposure` 将某个工具设为 `codemode`。等待模型首个请求再让这两个服务完成握手，第二步用沙箱检索并调用新工具。分别设置 `codemode.enabled: false`、`disabledPlugins: ["codemode"]`、`autoEnableCodemode: false` 再启动。 | 无须等待握手，首个请求已声明 `codemode`。连接前后，该工具完整 JSON 声明和按配置名排序的 `<mcp_servers>` 段落逐字节相同。第二步可取得远端结果。三种显式关闭配置下，MCP 均未自动激活沙箱。单独开启 `onlyMode` 后，直连声明隐藏，本地工具经 `await api()` 发现，沙箱说明不变。 |
 | 直接和通过 `codemode` 分别调用 `bash`，生成含首中尾标记的多行输出、超长单行、非 UTF-8 字节（≤ 64 KiB 但触发展示截断）、跨过 1 MiB 边界的 UTF-8 字符以及被信号终止的命令（如 `kill -9 $$`）；另让模型直调未在当前步声明的工具。 | 模型直读保留首尾和省略提示，显示预算为 20 KiB、400 行、每行 768 字节。脚本能取到显示中省略的文字和原始末尾换行，最多 1,048,576 字节，边界上的半个字符被舍弃。落盘文件（含 ≤ 64 KiB 截断场景）与完整命令输出逐字节一致；信号终止时 `exit_code` 为 `128 + sig`、`is_error` 为真且显示信号提示。未声明的直调工具直接返回错误而不执行，不影响 `codemode` 内部嵌套调用。 |
 | 让视觉模型在一批调用里读取无扩展名 PNG、文本文件并调用返回图片的 MCP 工具。分别使用 Messages、Responses 和 Chat Completions，并换成目录未登记的模型。 | Messages 的 `tool_result.content` 依次为文本块和 base64 图块，Responses 的 `function_call_output.output` 依次为 `input_text` 和 `input_image`。Completions 按调用顺序先写完所有 `tool` 字符串回执，有图的回执结尾为 `(see attached image)`。紧接的一条合成 `user` 按相同顺序携带全部图像。三种协议的纯文本回执均为字符串，未知模型也收到图片。 |
 | 读取旋转 JPEG、动图和长边超过 2048 像素的图片，再读超 32 MiB、超 1 亿像素和非图片二进制文件。让 MCP 返回损坏图片、超过 20 张不同图片，再由沙箱并行调用读图工具。 | 方向、首帧、原始和最终尺寸可核对。超限或非图片二进制返回错误。MCP 损坏块变为简短说明，多图只保留前 20 张并提示截断。沙箱读到文本或元数据，模型在外层回执中收到相应附件，脚本结果和工具说明中均无图片 base64。 |
@@ -343,3 +343,42 @@
 - **Agent**：创建 A、B，分别写入会话提示段、历史和工具配置，并保留全局段。并行发起同名工具替换，确认只保留最后成功注册的一份。运行中卸载 A 应被拒绝；回合结束后卸载两次，依次返回 true、false。冷读能看到历史，另一进程可取得写租约；重新载入 A 不再使用旧的专属提示段，B 与全局段不变。重复创建、卸载空会话，确认无空归档。切换 MCP、取消请求和关闭宿主后，检查受管子进程与读任务不再积累。
 - **Agent**：在 CodeMode 中分批写入 256 个小键，下一次再写一个新键或超过 4 MiB 的值，确认未捕获错误时整次修改回滚；删除键后能继续写。卸载后重新载入同一 ID，旧键不可见。重复多轮，检查内存不随已卸载会话的轨迹和存储总量持续线性增长。
 - **Computer Use**：在审批等待、本地命令运行、标题生成期间分别切换会话或退出，确认旧任务不覆盖新会话、归档不再被迟到标题修改，恢复原会话历史正常；无持久化时仍可切回。连续提交 501 条不同输入后 Ctrl+R 仅保留最新 500 条。多次复制、打开链接、粘贴 OSC 5522 内容并滚动，确认无僵尸打开器、无旧链接命中和半截粘贴。
+
+## S27. Codemode 发现与按需等待（Agent）
+
+- **前置**：临时工作区有两个间接 MCP，github 延迟 1 秒并提供 get_me，slow 延迟 12 秒。另备含 21 个工具、局部 JSON Pointer 和错误百分号转义的目录。
+- **操作**：启动 exec，首步读取 api()、调用 tools.Bash，再查询 api("github") 和 api("tools.github.get_me")；分别用 tools.mcp__github.get_me 与 tools.mcp.github.get_me 调用。翻看第二页，尝试缺失工具、顶层 const api 和等待 slow 时取消。
+- **验收**：首次索引标注 connecting，本地调用立刻返回；github 约 1 秒可用，不等 slow。输出显示签名、单行返回类型，McpContent 不重复；非法引用不会崩溃。缺失工具指向 api，重名提示改名，取消后新脚本可取得工作位。两种模式下握手前后的 codemode 声明一致。
+
+## S28. MCP 协商与声明过滤（Agent）
+
+- **前置**：有记录请求的旧版、拒绝 initialize 的新版、显式 2026-07-28 HTTP 服务。工具有合法属性和嵌套 StartTime< 属性两种。
+- **操作**：Bridge 执行 mcp.reload，再查看 tools.list、首轮请求与 Codemode 查询结果。
+- **验收**：旧版收到 initialized；自动协商在拒绝后 discover，显式新版直接 discover。无状态请求带版本元数据，HTTP 带 Mcp-Protocol-Version、无会话头。非法工具不可声明、可经脚本调用，其他工具不受影响。
+
+## S29. 请求回放、工具恢复与缓存计量（Agent + Computer Use）
+
+- **前置**：可观察请求的 Responses 路由，别名与服务端模型 ID 不同。使用独立 JSONL 目录。
+- **Agent**：首轮用 -t read,bash 调工具，再以 -s ID -t +grep,-bash 恢复；混用 read,+grep 退出 2。截断 JSON 或非法 Unicode 参数应出现 tool.invalid_args 且无工具副作用。禁用所有工具时两种 OpenAI 请求都没有 tools。Messages 错误图片排在所有 tool_result 之后。
+- **验收**：保留 read、增加 grep、移除 bash。回放有 status: "completed"；开启两个 compat 开关后调整推理等级，顶层保持原值，增量用 configuration_update、additional_tools，关闭时没有扩展条目。换模型不带旧思考。首轮、压缩后和小于等于 1024 的缺口不计浪费。已命中过的 5000 token 历史随后完全未命中时计 5000，不因别名误报切换。核对 exec JSON、Bridge 用量和真实终端 /session 与侧栏。
+
+## S30. 摘要输出余量（Agent）
+
+- **前置**：模型最大输出 16384，准备长历史，记录压缩请求。
+- **操作**：触发压缩，先返回长度截断，再返回有效摘要；另一次持续返回空正文。
+- **验收**：两种请求路径上限均为 16384；截断后切换较短转写，成功只追加一次摘要。持续失败有界停止，压缩前的消息仍可继续使用。
+
+## S31. ACP v2 协议宿主端到端交互、重放与审批（Agent）
+
+- **前置**：构建启用 mock 的 `mizar` 二进制并准备临时 JSONL 会话目录。
+- **操作**：
+  1. 执行 `mizar acp --protocol-version` 与 `mizar acp --version`。
+  2. 启动 `mizar acp --mock --sessions-dir <tmp>`，先发送 `protocolVersion: 1` 的 `initialize`，再重连发送 `protocolVersion: 2` 的 `initialize` 与 `auth/status`。
+  3. 发送 `session/new`（带绝对 `cwd`），检查 `configOptions`（`mode` / `model` / `thought_level`）与 `availableCommands`（含 `compact`）；调用 `session/set_title` 与 `session/set_config_option`。
+  4. 发送带 `idempotencyKey` 的 `session/prompt`，等待 `state_update(idle)`，再以相同 `idempotencyKey` 重试一次。
+  5. 发送 `session/list`、`session/close` 后重发 `session/prompt`；随后 `session/resume`（带 `replayFrom: { "type": "start" }`），最后 `session/delete`。
+  6. 以 `--approval-mode ask` 启动，触发非只读工具，验证 `session/request_permission`（`bash` 携带 `command` subject）并在 `session/cancel` 时撤销。
+- **验收**：
+  1. `--protocol-version` 输出 `2`；v1 握手返回 `-32022`；v2 握手返回 `protocolVersion: 2` 与完整对象式 `capabilities.session`。
+  2. `session/prompt` 立即返回 `{ messageId }`，随后按序推送同 `messageId` 的 `user_message`、`state_update(running)`、流式内容/工具/终端更新及 `state_update(idle, stopReason: "end_turn")`；同 `idempotencyKey` 重试返回相同 `messageId` 且不触发第二轮执行。
+  3. `session/resume(replayFrom: start)` 按序重放完整历史、发出 `replay_complete` 与当前 `state_update(idle)` 后返回响应；`session/close` 后向已关闭会话发 prompt 返回 `-32002`；`session/delete` 成功移除会话。

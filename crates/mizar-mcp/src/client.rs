@@ -9,8 +9,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::McpServerConfig;
+use crate::config::{McpProtocol, McpServerConfig};
 use crate::transport::{McpError, McpTransport};
+
+pub(crate) const STATELESS: &str = "2026-07-28";
+
+fn stateless_params(params: Option<Value>) -> Value {
+    let mut params = params.unwrap_or_else(|| json!({}));
+    let meta = &mut params["_meta"];
+    meta["io.modelcontextprotocol/protocolVersion"] = json!(STATELESS);
+    meta["io.modelcontextprotocol/clientInfo"] =
+        json!({"name":"mizar","version":env!("CARGO_PKG_VERSION")});
+    meta["io.modelcontextprotocol/clientCapabilities"] = json!({});
+    params
+}
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_LIST_PAGES: usize = 200;
@@ -50,6 +62,7 @@ pub struct McpClient {
     pub has_resources: bool,
     timeout: Duration,
     transport: McpTransport,
+    stateless: bool,
 }
 
 impl McpClient {
@@ -63,35 +76,60 @@ impl McpClient {
         let timeout = Duration::from_millis(config.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
         let transport = McpTransport::connect(server_name, config, workspace, logger).await?;
 
-        let init_res = tokio::select! {
-            _ = cancel.cancelled() => Err(McpError::Cancelled),
-            res = transport.request(
-                "initialize",
-                Some(json!({
-                    "protocolVersion": "2025-03-26",
-                    "capabilities": {},
-                    "clientInfo": {
-                        "name": "mizar",
-                        "version": env!("CARGO_PKG_VERSION"),
+        let negotiated = async {
+            if config.protocol == McpProtocol::Auto {
+                match transport
+                    .request(
+                        "initialize",
+                        Some(json!({
+                            "protocolVersion":"2025-03-26", "capabilities":{},
+                            "clientInfo":{"name":"mizar", "version":env!("CARGO_PKG_VERSION")}
+                        })),
+                        timeout,
+                        cancel,
+                    )
+                    .await
+                {
+                    Ok(init) if init["protocolVersion"] != STATELESS => {
+                        if let Some(version) = init["protocolVersion"].as_str() {
+                            transport.set_version(version);
+                        }
+                        transport.notify("notifications/initialized", None).await?;
+                        return Ok((init, false));
                     }
-                })),
-                timeout,
-                cancel,
-            ) => res,
+                    Ok(_) | Err(McpError::Rpc { .. } | McpError::InitializeRejected(_)) => (),
+                    Err(e) => return Err(e),
+                }
+            }
+            transport.set_version(STATELESS);
+            let info = transport
+                .request(
+                    "server/discover",
+                    Some(stateless_params(None)),
+                    timeout,
+                    cancel,
+                )
+                .await?;
+            if !info["supportedVersions"]
+                .as_array()
+                .is_some_and(|vs| vs.iter().any(|v| v == STATELESS))
+            {
+                return Err(McpError::Transport(format!(
+                    "server/discover does not support {STATELESS}"
+                )));
+            }
+            Ok((info, true))
         };
-
-        let init = match init_res {
-            Ok(val) => val,
+        let (init, stateless) = match tokio::select! {
+            _ = cancel.cancelled() => Err(McpError::Cancelled),
+            result = negotiated => result,
+        } {
+            Ok(pair) => pair,
             Err(err) => {
                 transport.close().await;
                 return Err(err);
             }
         };
-
-        tokio::select! {
-            _ = cancel.cancelled() => { transport.close().await; return Err(McpError::Cancelled); }
-            _ = transport.notify("notifications/initialized", None) => {}
-        }
 
         let instructions = init
             .get("instructions")
@@ -109,22 +147,49 @@ impl McpClient {
             has_resources,
             timeout,
             transport,
+            stateless,
         })
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        cancel: &CancellationToken,
+    ) -> Result<Value, McpError> {
+        let params = if self.stateless {
+            Some(stateless_params(params))
+        } else {
+            params
+        };
+        let result = self
+            .transport
+            .request(method, params, self.timeout, cancel)
+            .await?;
+        if self.stateless
+            && let Some(kind) = result["resultType"].as_str()
+            && kind != "complete"
+        {
+            return Err(McpError::Transport(format!(
+                "unsupported {method} resultType: {kind}"
+            )));
+        }
+        Ok(result)
     }
 
     pub async fn list_all_tools(
         &self,
         cancel: &CancellationToken,
     ) -> Result<Vec<McpRemoteTool>, McpError> {
+        if self.stateless && !self.has_tools {
+            return Ok(Vec::new());
+        }
         let mut all = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen = HashSet::new();
         for _ in 0..MAX_LIST_PAGES {
             let params = cursor.as_ref().map(|c| json!({ "cursor": c }));
-            let mut res = self
-                .transport
-                .request("tools/list", params, self.timeout, cancel)
-                .await?;
+            let mut res = self.request("tools/list", params, cancel).await?;
             if let Some(arr) = res.get_mut("tools").and_then(Value::as_array_mut) {
                 for item in arr.drain(..) {
                     if let Ok(tool) = serde_json::from_value::<McpRemoteTool>(item) {
@@ -153,17 +218,15 @@ impl McpClient {
         arguments: Value,
         cancel: &CancellationToken,
     ) -> Result<Value, McpError> {
-        self.transport
-            .request(
-                "tools/call",
-                Some(json!({
-                    "name": name,
-                    "arguments": arguments,
-                })),
-                self.timeout,
-                cancel,
-            )
-            .await
+        self.request(
+            "tools/call",
+            Some(json!({
+                "name": name,
+                "arguments": arguments,
+            })),
+            cancel,
+        )
+        .await
     }
 
     pub async fn list_resources_page(
@@ -172,9 +235,7 @@ impl McpClient {
         cancel: &CancellationToken,
     ) -> Result<Value, McpError> {
         let params = cursor.map(|c| json!({ "cursor": c }));
-        self.transport
-            .request("resources/list", params, self.timeout, cancel)
-            .await
+        self.request("resources/list", params, cancel).await
     }
 
     pub async fn list_resource_templates_page(
@@ -183,8 +244,7 @@ impl McpClient {
         cancel: &CancellationToken,
     ) -> Result<Value, McpError> {
         let params = cursor.map(|c| json!({ "cursor": c }));
-        self.transport
-            .request("resources/templates/list", params, self.timeout, cancel)
+        self.request("resources/templates/list", params, cancel)
             .await
     }
 
@@ -193,13 +253,7 @@ impl McpClient {
         uri: &str,
         cancel: &CancellationToken,
     ) -> Result<Value, McpError> {
-        self.transport
-            .request(
-                "resources/read",
-                Some(json!({ "uri": uri })),
-                self.timeout,
-                cancel,
-            )
+        self.request("resources/read", Some(json!({ "uri": uri })), cancel)
             .await
     }
 

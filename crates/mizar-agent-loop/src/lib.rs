@@ -25,7 +25,7 @@ use mizar_tools::{
     ToolsContextExt,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
@@ -262,6 +262,8 @@ pub struct AgentTurnStartEvent {
 pub struct AgentTurnInputEvent {
     pub session: Arc<Session>,
     pub turn: u64,
+    pub seq: u64,
+    pub metadata: Option<Value>,
     pub provider: Option<String>,
     pub model: Option<String>,
     pub ts_ms: u128,
@@ -358,6 +360,7 @@ pub struct SteerInput {
 /// 单轮执行收尾报告（供 CLI / 评测精确判定收敛原因与最后一步结果）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnRunReport {
+    pub usage: TokenUsage,
     pub text: String,
     pub reason: TurnEndReason,
     pub last_step_outcome: Option<StepOutcome>,
@@ -501,12 +504,7 @@ fn flush_interrupted_assistant(
 ) {
     let partial: Vec<ContentBlock> = blocks
         .into_iter()
-        .filter(|block| {
-            block
-                .as_text()
-                .or_else(|| block.as_reasoning())
-                .is_some_and(|text| !text.trim().is_empty())
-        })
+        .filter(|block| block.as_text().is_some_and(|text| !text.trim().is_empty()))
         .collect();
     if !partial.is_empty() {
         session.append(SessionEvent::Assistant {
@@ -835,9 +833,6 @@ impl Drop for StepGuard {
 }
 
 fn parse_tool_arguments(tool_name: &str, raw_arguments: &str) -> Result<Value, String> {
-    if raw_arguments.trim().is_empty() {
-        return Ok(json!({}));
-    }
     match serde_json::from_str::<Value>(raw_arguments) {
         Ok(val) if val.is_object() => Ok(val),
         Ok(val) => {
@@ -875,6 +870,7 @@ pub struct AgentLoop {
     ctx: Context,
     config: AgentLoopConfig,
     active_sessions: Arc<Mutex<HashMap<String, ActiveSessionState>>>,
+    active_tool_cancels: Arc<Mutex<HashMap<(String, String), CancellationToken>>>,
     short_cutoffs_by_session: Arc<Mutex<HashMap<String, usize>>>,
 }
 
@@ -907,6 +903,16 @@ impl AgentLoop {
             return false;
         }
         state.steers.push_back(msg);
+        true
+    }
+
+    /// 精准取消单个正在执行的工具调用（不影响同批次其他并行工具或整轮会话）。
+    pub fn cancel_tool_call(&self, session_id: &str, tool_call_id: &str) -> bool {
+        let map = self.active_tool_cancels.lock().unwrap();
+        let Some(token) = map.get(&(session_id.to_owned(), tool_call_id.to_owned())) else {
+            return false;
+        };
+        token.cancel();
         true
     }
 
@@ -1042,9 +1048,18 @@ impl AgentLoop {
             },
         );
 
+        let prompt_provider = provider.clone().or_else(|| llm.default_provider());
+        let prompt_model = llm
+            .model_route(provider.as_deref(), model.as_deref())
+            .and_then(|route| route.model.map(|m| m.id))
+            .or_else(|| model.clone());
         let mut history = mizar_session::TurnHistory::default();
         let build_prompt = || {
-            let mut prompt = system_prompt.build_for_session(Some(&session.id));
+            let mut prompt = system_prompt.build_for_model(
+                &session.id,
+                prompt_provider.as_deref(),
+                prompt_model.as_deref(),
+            );
             if let Some(limit) = max_steps {
                 prompt.push_str(&format!("\n\n本轮最多 {limit} 次模型请求（含收尾），请尽量并行、批量读取文件，优先完成关键任务。"));
             }
@@ -1052,6 +1067,7 @@ impl AgentLoop {
         };
         let mut requests = 0usize;
         let mut steps_executed = 0usize;
+        let mut turn_usage = TokenUsage::default();
         let mut last_step_outcome: Option<StepOutcome>;
         let mut overflow_recoveries_this_turn = 0usize;
         let mut consecutive_short_cutoffs = self
@@ -1096,6 +1112,7 @@ impl AgentLoop {
             );
 
             let mut prompt_text = build_prompt();
+            session.record_active_tools(tools.active_tool_snapshot(&session.id));
             let mut tool_list = tools.list_declared(Some(&session.id));
             let system_prompt_chars = prompt_text.chars().count();
             let tools_count = tool_list.len();
@@ -1185,7 +1202,7 @@ impl AgentLoop {
                 })
                 .await
                 .err();
-                let usage = assembler.usage();
+                let mut usage = assembler.usage();
                 let finish_reason = assembler.finish();
                 let response_hints = assembler.response_hints();
                 let (blocks, replay) = assembler.into_parts();
@@ -1321,6 +1338,10 @@ impl AgentLoop {
                 for (draft, call) in progress.tool_drafts.values().zip(&calls) {
                     step_guard.align_tool_draft_id(draft, &call.id);
                 }
+                if let Some(u) = &mut usage {
+                    session.measure_cache(u, replay.as_ref());
+                    turn_usage.accumulate(u);
+                }
                 break 'attempt (usage, finish_reason, blocks, replay, text, calls);
             };
             let exhausted = max_steps == Some(requests);
@@ -1372,6 +1393,7 @@ impl AgentLoop {
                     reason,
                     last_step_outcome,
                     steps: steps_executed,
+                    usage: turn_usage,
                 });
             }
 
@@ -1407,6 +1429,7 @@ impl AgentLoop {
                     reason: TurnEndReason::Yielded,
                     last_step_outcome,
                     steps: steps_executed,
+                    usage: turn_usage,
                 });
             }
 
@@ -1431,6 +1454,7 @@ impl AgentLoop {
             reason: TurnEndReason::MaxSteps,
             last_step_outcome,
             steps: steps_executed,
+            usage: turn_usage,
         })
     }
 
@@ -1451,7 +1475,8 @@ impl AgentLoop {
         model: &Option<String>,
         input: SteerInput,
     ) {
-        session.append(SessionEvent::user_with_metadata(
+        let metadata = input.metadata.clone();
+        let seq = session.append_returning_seq(SessionEvent::user_with_metadata(
             input.input,
             input.images,
             input.metadata,
@@ -1461,6 +1486,8 @@ impl AgentLoop {
             AgentTurnInputEvent {
                 session: Arc::clone(session),
                 turn,
+                seq,
+                metadata,
                 provider: provider.clone(),
                 model: model.clone(),
                 ts_ms: now_millis(),
@@ -1597,9 +1624,28 @@ impl AgentLoop {
             let runtime = Arc::clone(tools);
             let exec = ToolExecution::new(call.name.clone(), args, Some(session.id.clone()))
                 .with_call_id(call.id.clone());
-            let call_cancel = cancel.clone();
+            let call_cancel = cancel.child_token();
+            let cancel_key = (session.id.clone(), call.id.clone());
+            self.active_tool_cancels
+                .lock()
+                .unwrap()
+                .insert(cancel_key.clone(), call_cancel.clone());
+            let cancels_map = Arc::clone(&self.active_tool_cancels);
             fut_indices.push(idx);
             futs.push(async move {
+                struct ToolCancelGuard {
+                    map: Arc<Mutex<HashMap<(String, String), CancellationToken>>>,
+                    key: (String, String),
+                }
+                impl Drop for ToolCancelGuard {
+                    fn drop(&mut self) {
+                        self.map.lock().unwrap().remove(&self.key);
+                    }
+                }
+                let _guard = ToolCancelGuard {
+                    map: cancels_map,
+                    key: cancel_key,
+                };
                 let started = Instant::now();
                 let res = runtime
                     .execute_with(exec, call_cancel, Some(on_update))
@@ -1655,6 +1701,7 @@ impl Service for AgentLoop {
             ctx: ctx.clone(),
             config,
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
+            active_tool_cancels: Arc::new(Mutex::new(HashMap::new())),
             short_cutoffs_by_session: cutoffs,
         }))
     }

@@ -201,17 +201,6 @@ pub fn resolve_model_switch(
     (None, spec.to_string())
 }
 
-fn accumulate_usage(acc: &mut TokenUsage, usage: &TokenUsage) {
-    acc.input_tokens = acc.input_tokens.saturating_add(usage.input_tokens);
-    acc.output_tokens = acc.output_tokens.saturating_add(usage.output_tokens);
-    if let Some(cr) = usage.cache_read_tokens {
-        acc.cache_read_tokens = Some(acc.cache_read_tokens.unwrap_or(0).saturating_add(cr));
-    }
-    if let Some(cw) = usage.cache_write_tokens {
-        acc.cache_write_tokens = Some(acc.cache_write_tokens.unwrap_or(0).saturating_add(cw));
-    }
-}
-
 fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
 }
@@ -330,7 +319,7 @@ pub fn build_session_info_report_at(
                 SessionEvent::Assistant { usage, .. } => {
                     assistant_count += 1;
                     if let Some(u) = usage {
-                        accumulate_usage(&mut total_usage, u);
+                        total_usage.accumulate(u);
                         let prompt = u.prompt_tokens();
                         if prompt > 0 {
                             latest_context_tokens = Some(prompt);
@@ -372,7 +361,9 @@ pub fn build_session_info_report_at(
                         bash_local_count += 1;
                     }
                 }
-                SessionEvent::Trace { .. } | SessionEvent::Selection { .. } => {}
+                SessionEvent::Trace { .. }
+                | SessionEvent::ActiveTools { .. }
+                | SessionEvent::Selection { .. } => {}
             }
         }
     });
@@ -550,6 +541,26 @@ pub fn build_session_info_report_at(
         format_tokens(total_usage.output_tokens),
     ));
 
+    if let Some(rate) = total_usage.cache_hit_rate {
+        let reuse = total_usage
+            .history_reuse_rate
+            .map_or_else(|| "—".to_owned(), |pct| format!("{pct}%"));
+        lines.push(ui_format!(
+            "缓存命中 {}% · 历史复用 {}",
+            "Cache hit {}% · history reuse {}",
+            rate,
+            reuse
+        ));
+        if total_usage.cache_missed_tokens > 0 {
+            lines.push(ui_format!(
+                "预计重复计费 {} tokens（{} 次，模型变化 {} 次）",
+                "Estimated re-billed {} tokens ({} misses, {} model changes)",
+                total_usage.cache_missed_tokens,
+                total_usage.cache_miss_count,
+                total_usage.cache_model_switch_misses
+            ));
+        }
+    }
     let window = context_window.max(1);
     let effective_measured = if saw_prune_after_last_context {
         last_prompt_tokens.or(latest_context_tokens)
@@ -640,7 +651,7 @@ pub fn project_session_view(
                 SessionEvent::Assistant { blocks, usage, .. } => {
                     if let Some(u) = usage {
                         saw_usage = true;
-                        accumulate_usage(&mut total_usage, u);
+                        total_usage.accumulate(u);
                         let prompt = u.prompt_tokens();
                         if prompt > 0 {
                             last_prompt_tokens = Some(prompt);
@@ -697,6 +708,7 @@ pub fn project_session_view(
                     }
                     _ => {}
                 },
+                SessionEvent::ActiveTools { .. } => (),
                 event @ SessionEvent::Selection { .. } => selection_event = Some(event),
                 SessionEvent::ToolResultPrune { .. } => {}
             }
@@ -877,6 +889,7 @@ pub fn project_session_tree(session: &Session) -> Vec<SessionTreeEntry> {
                         ))
                     }
                     SessionEvent::ToolResultPrune { .. }
+                    | SessionEvent::ActiveTools { .. }
                     | SessionEvent::Selection { .. }
                     | SessionEvent::Trace { .. } => None,
                 }

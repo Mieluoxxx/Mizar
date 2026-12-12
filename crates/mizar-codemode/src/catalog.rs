@@ -10,7 +10,7 @@ use crate::{CODEMODE_TOOL_NAME, to_codemode_identifier};
 pub(super) struct CallableCatalog {
     pub ids: Vec<usize>,
     pub describe: HashMap<String, usize>,
-    pub dispatch: HashMap<String, usize>,
+    pub loose: HashMap<String, Option<usize>>,
     pub namespaces: HashMap<String, Vec<usize>>,
 }
 
@@ -49,10 +49,26 @@ pub(super) fn callable_catalog(
             }
             view.ids.push(i);
             let js = to_codemode_identifier(&t.name);
-            // describeTool historically found the first match, while the call map kept the last.
-            for name in [&t.name, &js] {
-                view.describe.entry(name.clone()).or_insert(i);
-                view.dispatch.insert(name.clone(), i);
+            view.describe.insert(t.name.clone(), i);
+            let mut aliases = vec![js, t.name.clone()];
+            if let Some(ns) = &t.namespace
+                && let Some(member) = t.name.strip_prefix(&format!("{}__", ns.name))
+            {
+                for n in std::iter::once(&ns.name).chain(&ns.aliases) {
+                    aliases.push(format!("{n}.{member}"));
+                    aliases.push(format!("{n}__{member}"));
+                }
+                aliases.push(member.to_owned());
+            }
+            for alias in aliases {
+                view.loose
+                    .entry(crate::discovery::loose(&alias))
+                    .and_modify(|hit| {
+                        if *hit != Some(i) {
+                            *hit = None;
+                        }
+                    })
+                    .or_insert(Some(i));
             }
             if let Some(ns) = &t.namespace {
                 for name in std::iter::once(&ns.name).chain(&ns.aliases) {

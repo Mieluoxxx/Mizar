@@ -65,6 +65,23 @@ pub struct SystemPrompt {
 }
 
 impl SystemPrompt {
+    pub fn build_for_model(
+        &self,
+        session_id: &str,
+        provider: Option<&str>,
+        model: Option<&str>,
+    ) -> String {
+        let mut prompt = self.build_for_session(Some(session_id));
+        if let Some(model) = model {
+            prompt.push_str("\n\nCurrent model: ");
+            if let Some(provider) = provider {
+                prompt.push_str(provider);
+                prompt.push('/');
+            }
+            prompt.push_str(model);
+        }
+        prompt
+    }
     /// 其他插件调用它贡献一段提示词，返回 `Cleanup` 放入 `ctx.effect` 即可随插件卸载移除。
     pub fn section(self: &Arc<Self>, section: PromptSection) -> Cleanup {
         let id = section.id.clone();

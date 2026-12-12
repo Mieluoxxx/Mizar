@@ -56,6 +56,10 @@ impl Plugin for ExamplePlugin {
 - **三段 Tool Waterfall 管线**：
   `tools/pre-execute`（挂载 `Compaction` 写前文件护栏与 `ApprovalGate` 审批闸门） → `tools/execute`（执行具体工具并通过 `with_file_mutation_queue` 对同路径写操作排队） → `tools/post-execute`（挂载 `RepeatToolGuard` 异常计数及结果记录）。
 
+<Callout type="tip" title="编写或替换原生 Cordis 插件">
+  完整的 <code>Plugin</code> / <code>Service</code> / <code>PluginDef</code> 开发写法、核心事件钩子与服务速查表，以及<strong>替换内置上下文压缩组件（以 <code>pi</code> 原生压缩策略为例）</strong>的实战代码，请参阅仓库文档 <a href="https://github.com/Mieluoxxx/Mizar/blob/main/docs/plugin-development.md" target="_blank" rel="noopener">Cordis 原生插件开发指南（<code>docs/plugin-development.md</code>）</a>。
+</Callout>
+
 ## Cargo Feature 裁剪与工程约定
 
 - **`mizar-agent-spine` Features**：支持按 `coding`、`compaction`、`jsonl`、`session-title`、`trajectory`、`router` 组合裁剪。传入 `--no-default-features` 可验证仅加载纯净核心容器的最小编译通过性；所有可选模块导入必须配齐 `#[cfg(feature = "...")]`。

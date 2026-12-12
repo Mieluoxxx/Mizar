@@ -43,7 +43,7 @@ The `mizar` binary exposes five entrypoints sharing the same config resolution, 
 | `--isolated` | Flag | Both | Skip personal roots and persistence, even with project sessionsDir; project config still applies |
 | `--minimal` | Boolean flag | Global | Select default `MinimalCoding` preset (`read`, `bash`, `edit`, `write` only) |
 | `--read-only` | Flag | Both | Only read, grep and find. Disables codemode and MCP by default; conflicts with `--minimal` |
-| `-t`, `--tools <csv>` | Patterns | Both | Allowlist; -t and -xt accumulate and accept `*` |
+| `-t`, `--tools <csv>` | Patterns | Both | Allowlist; -t and -xt accumulate and accept `*` ; alternatively use `-t +grep,-bash` relative to defaults or the restored session. Mixing forms exits 2. |
 | `--no-mcp` / `--only-mcp <csv>` | Exclusive | Both | Disable MCP or connect only named servers, including explicit read-only exceptions |
 | `--no-codemode`, `--no-skills`, `--no-mentions` | Flags | Both | Independently disable JS orchestration, skill discovery or @path expansion |
 | `-xt`, `--exclude-tools <csv>` | Comma-separated globs | Global | Add tool exclusions (`Hidden` in both schemas and `codemode`) |
@@ -65,7 +65,9 @@ Text mode reserves stdout for the answer; progress defaults to terminal stderr o
 
 ### NDJSON (`--json`, `--ndjson`, `--output-format ndjson`)
 
-Each line is a flushed JSON object carrying `type` and `ts_ms`: `session`, `step_start`, `tool_call` (redacted `arguments_preview` of at most `512` chars), `tool_result` (individual `duration_ms` and `images`), `retry`, `compaction`, `step_end` (6-field `usage`), ending with a single `result` after the persistence barrier (or a single `invalid_request` line on input/validation errors):
+`usage` and `session_usage` report weighted percentages `cache_hit_rate` and `history_reuse_rate` (null without a denominator). `cache_cold_starts` is separate from `cache_miss_count` and `cache_missed_tokens`: only gaps above 1024 tokens against comparable history with cache activity count. `cache_model_switch_misses` uses the served model ID. Bridge uses camelCase.
+
+Each line is a flushed JSON object carrying `type` and `ts_ms`: `session`, `step_start`, `tool_call` (redacted `arguments_preview` of at most `512` chars), `tool_result` (individual `duration_ms` and `images`), `retry`, `compaction`, `step_end` (`usage`), ending with a single `result` after the persistence barrier (or a single `invalid_request` line on input/validation errors):
 
 ```json title="stdout (--json / --output-format ndjson final result example)"
 {

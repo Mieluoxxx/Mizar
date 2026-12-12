@@ -250,25 +250,51 @@ async fn read_pipe_opt<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-async fn ingest_pipe_chunk<F: FnMut(&str)>(
+const BASH_CHUNK_FLUSH_BYTES: usize = 16 * 1024;
+
+async fn ingest_pipe_chunk<F: FnMut(&str, &[u8])>(
     res: std::io::Result<usize>,
     buf: &[u8],
     eof: &mut bool,
     collector: &mut OutputCollector,
+    pending_chunk: &mut Vec<u8>,
     on_preview: &mut Option<F>,
     last_update: &mut Instant,
 ) {
     match res {
         Ok(0) | Err(_) => *eof = true,
         Ok(n) => {
-            collector.push(&buf[..n]).await;
+            let chunk = &buf[..n];
+            collector.push(chunk).await;
+            if on_preview.is_some() {
+                pending_chunk.extend_from_slice(chunk);
+            }
             if let Some(preview) = on_preview
-                && last_update.elapsed() >= BASH_UPDATE_THROTTLE
+                && (last_update.elapsed() >= BASH_UPDATE_THROTTLE
+                    || pending_chunk.len() >= BASH_CHUNK_FLUSH_BYTES)
             {
                 *last_update = Instant::now();
-                preview(&collector.preview_tail());
+                preview(&collector.preview_tail(), pending_chunk);
+                pending_chunk.clear();
             }
         }
+    }
+}
+
+#[cfg(unix)]
+fn unix_signal_name(sig: i32) -> String {
+    match sig {
+        libc::SIGHUP => "SIGHUP".to_owned(),
+        libc::SIGINT => "SIGINT".to_owned(),
+        libc::SIGQUIT => "SIGQUIT".to_owned(),
+        libc::SIGILL => "SIGILL".to_owned(),
+        libc::SIGABRT => "SIGABRT".to_owned(),
+        libc::SIGKILL => "SIGKILL".to_owned(),
+        libc::SIGSEGV => "SIGSEGV".to_owned(),
+        libc::SIGPIPE => "SIGPIPE".to_owned(),
+        libc::SIGALRM => "SIGALRM".to_owned(),
+        libc::SIGTERM => "SIGTERM".to_owned(),
+        other => format!("SIG{other}"),
     }
 }
 
@@ -280,6 +306,7 @@ pub struct LocalBashResult {
     pub truncated_output: String,
     pub truncation_notice: Option<String>,
     pub exit_code: Option<i32>,
+    pub signal: Option<String>,
     pub cancelled: bool,
     pub timed_out: bool,
     pub duration_ms: u64,
@@ -310,12 +337,13 @@ pub async fn execute_bash_process<F>(
 where
     F: FnMut(&str) + Send + 'static,
 {
+    let mut on_preview = on_preview;
     run_bash(
         command,
         cwd,
         timeout_secs,
         cancel,
-        Some(on_preview),
+        Some(move |text: &str, _chunk: &[u8]| on_preview(text)),
         BashEnvironment {
             managed,
             extra_env: &[],
@@ -331,7 +359,7 @@ struct BashEnvironment<'a> {
     redaction_pairs: &'a [(String, String)],
 }
 
-async fn run_bash<F: FnMut(&str) + Send>(
+async fn run_bash<F: FnMut(&str, &[u8]) + Send>(
     command: &str,
     cwd: &Path,
     timeout_secs: Option<f64>,
@@ -356,6 +384,7 @@ async fn run_bash<F: FnMut(&str) + Send>(
             truncated_output: String::new(),
             truncation_notice: None,
             exit_code: Some(-1),
+            signal: None,
             cancelled: true,
             timed_out: false,
             duration_ms: 0,
@@ -400,6 +429,7 @@ async fn run_bash<F: FnMut(&str) + Send>(
     let mut stderr = child.stderr.take();
 
     let mut collector = OutputCollector::default();
+    let mut pending_chunk = Vec::new();
     let mut out_buf = [0u8; 4096];
     let mut err_buf = [0u8; 4096];
     let mut out_eof = stdout.is_none();
@@ -456,12 +486,19 @@ async fn run_bash<F: FnMut(&str) + Send>(
                     .reset(tokio::time::Instant::now() + POST_EXIT_DRAIN_GRACE);
             }
             res = read_pipe_opt(&mut stdout, &mut out_buf), if !out_eof => {
-                ingest_pipe_chunk(res, &out_buf, &mut out_eof, &mut collector, &mut on_preview, &mut last_update).await;
+                ingest_pipe_chunk(res, &out_buf, &mut out_eof, &mut collector, &mut pending_chunk, &mut on_preview, &mut last_update).await;
             }
             res = read_pipe_opt(&mut stderr, &mut err_buf), if !err_eof => {
-                ingest_pipe_chunk(res, &err_buf, &mut err_eof, &mut collector, &mut on_preview, &mut last_update).await;
+                ingest_pipe_chunk(res, &err_buf, &mut err_eof, &mut collector, &mut pending_chunk, &mut on_preview, &mut last_update).await;
             }
         }
+    }
+
+    if !pending_chunk.is_empty()
+        && let Some(preview) = on_preview.as_mut()
+    {
+        preview(&collector.preview_tail(), &pending_chunk);
+        pending_chunk.clear();
     }
 
     if !wait_done {
@@ -625,12 +662,18 @@ async fn run_bash<F: FnMut(&str) + Send>(
         display.push_str(&format!("\n\nCommand exited with code {code}"));
     }
 
+    #[cfg(unix)]
+    let signal = killed_signal.map(unix_signal_name);
+    #[cfg(not(unix))]
+    let signal: Option<String> = None;
+
     Ok(LocalBashResult {
         display,
         structured_output,
         truncated_output,
         truncation_notice,
         exit_code,
+        signal,
         cancelled: aborted,
         timed_out,
         duration_ms,
@@ -676,7 +719,28 @@ pub fn create_bash_tool(cwd: PathBuf, managed: bool) -> ToolDefinition {
                 let (eff_cwd, _, _) = call_ctx.resolve_workspace(&cwd, false);
                 let extra_env = call_ctx.extra_env();
                 let redaction_pairs = call_ctx.redaction_pairs();
-                let preview = call_ctx.on_update.map(|cb| move |text: &str| cb(mizar_tools::ToolUpdate { preview: text.to_owned(), details: None }));
+                let preview = call_ctx.on_update.map(|cb| {
+                    let pairs = redaction_pairs.clone();
+                    move |text: &str, bytes: &[u8]| {
+                        let details = (!bytes.is_empty()).then(|| {
+                            use base64::Engine as _;
+                            let encoded = if pairs.is_empty() {
+                                base64::engine::general_purpose::STANDARD.encode(bytes)
+                            } else {
+                                let sanitized = mizar_tools::redact_secrets_in_str(
+                                    &String::from_utf8_lossy(bytes),
+                                    &pairs,
+                                );
+                                base64::engine::general_purpose::STANDARD.encode(sanitized.as_bytes())
+                            };
+                            json!({ "terminal_chunk_base64": encoded })
+                        });
+                        cb(mizar_tools::ToolUpdate {
+                            preview: text.to_owned(),
+                            details,
+                        });
+                    }
+                });
                 let res = run_bash(
                     &command,
                     &eff_cwd,
@@ -696,7 +760,9 @@ pub fn create_bash_tool(cwd: PathBuf, managed: bool) -> ToolDefinition {
                     "full_output_path": res.full_output_path,
                 });
                 let details = json!({
+                    "cwd": eff_cwd.display().to_string(),
                     "exit_code": res.exit_code,
+                    "signal": res.signal,
                     "timed_out": res.timed_out,
                     "cancelled": res.cancelled,
                     "truncated": res.truncated,

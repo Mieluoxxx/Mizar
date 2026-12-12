@@ -198,12 +198,12 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'Models & Compat',
         },
         title: {
-          zh: 'models.json 路由协议与 16 项 compat 开关',
-          en: 'models.json Routing & 16 Compat Flags',
+          zh: 'models.json 路由协议与 18 项 compat 开关',
+          en: 'models.json Routing & 18 Compat Flags',
         },
         description: {
-          zh: '内置提供方解析顺序、models.json Schema、三协议适配器、全部 16 项 CompatConfig 参数与凭据模板。',
-          en: 'Built-in provider resolution, models.json schema, protocol adapters, all 16 CompatConfig flags, and provider recipes.',
+          zh: '内置提供方解析顺序、models.json Schema、三协议适配器、全部 18 项 CompatConfig 参数与凭据模板。',
+          en: 'Built-in provider resolution, models.json schema, protocol adapters, all 18 CompatConfig flags, and provider recipes.',
         },
       },
     ],

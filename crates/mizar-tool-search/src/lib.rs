@@ -49,15 +49,19 @@ pub fn is_external_mcp_tool(info: &ToolRuntimeInfo) -> bool {
 }
 
 pub fn is_searchable_tool(info: &ToolRuntimeInfo) -> bool {
-    is_searchable_exposure(info.exposure) && is_external_mcp_tool(info)
+    info.declarable && is_searchable_exposure(info.exposure) && is_external_mcp_tool(info)
 }
 
 fn searchable_definition(tool: &ToolDefinition) -> bool {
-    is_searchable_exposure(tool.exposure) && is_mcp_identity(&tool.name, tool.namespace.as_ref())
+    tool.declarable
+        && is_searchable_exposure(tool.exposure)
+        && is_mcp_identity(&tool.name, tool.namespace.as_ref())
 }
 
 fn sync_auto_enable(tools: &ToolRuntime, active: &Mutex<bool>) {
-    let has_searchable = tools.has_matching_tool(searchable_definition);
+    // 先按间接命名空间稳定声明，避免握手完成后首轮工具前缀漂移。
+    let has_searchable =
+        tools.has_matching_tool(searchable_definition) || !tools.namespace_statuses().is_empty();
     let changed = {
         let mut cur = active.lock().unwrap();
         let changed = *cur != has_searchable;
@@ -137,7 +141,7 @@ impl Plugin for ToolSearchPlugin {
                 Ok::<_, mizar_tools::ToolError>(Some(tools.register(
                     ToolDefinition::async_rich_tool(
                         TOOL_SEARCH_TOOL_NAME,
-                        "Search over deferred tool metadata with BM25 and expose matching tools for your next model call. Use this when a deferred (`tool_search`) MCP tool is not yet declared to you; for `codemode` servers, prefer `searchTools()` / `describeTool()` inside `codemode` scripts.",
+                        "Search over deferred tool metadata with BM25 and expose matching tools for your next model call. Use this when a deferred (`tool_search`) MCP tool is not yet declared to you; for `codemode` servers, prefer `await api()` inside `codemode` scripts.",
                         json!({
                             "type": "object",
                             "properties": {
@@ -169,7 +173,9 @@ impl Plugin for ToolSearchPlugin {
                             let loaded_names: Vec<String> =
                                 loaded.iter().map(|t| t.name.clone()).collect();
                             let text = if loaded.is_empty() {
-                                "No matching tools found.".to_string()
+                                let mut connecting = rt.namespace_statuses().into_iter().filter_map(|(name,state)| state.borrow().is_none().then_some(name)).collect::<Vec<_>>();
+                connecting.sort();
+                if connecting.is_empty() {"No matching tools found.".to_string()} else {format!("No match yet. Still connecting: {}. Retry after connection.", connecting.join(", "))}
                             } else {
                                 let lines: Vec<String> = loaded
                                     .iter()

@@ -56,6 +56,10 @@ impl Plugin for ExamplePlugin {
 - **3-Stage Tool Waterfall**:
   `tools/pre-execute` (`Compaction` `FileGuardTracker`, `ApprovalGatePlugin`) → `tools/execute` (dispatches tool; same-path `write`/`edit` serialized by `with_file_mutation_queue`) → `tools/post-execute` (`RepeatToolGuardPlugin` & telemetry).
 
+<Callout type="tip" title="Developing or Replacing Native Cordis Plugins">
+  For a full walkthrough of <code>Plugin</code> / <code>Service</code> / <code>PluginDef</code> authoring, core event hooks, built-in service tables, and a complete example of <strong>replacing built-in compaction with the native <code>pi</code> compaction strategy</strong>, see the repository guide <a href="https://github.com/Mieluoxxx/Mizar/blob/main/docs/plugin-development.md" target="_blank" rel="noopener">Cordis Native Plugin Development Guide (<code>docs/plugin-development.md</code>)</a>.
+</Callout>
+
 ## Cargo Features & Contributor Conventions
 
 - **`mizar-agent-spine` Feature Gates**: `coding`, `compaction`, `jsonl`, `session-title`, `trajectory`, and `router`. Optional imports must be gated with `#[cfg(feature = "...")]`, verified via `--no-default-features`.

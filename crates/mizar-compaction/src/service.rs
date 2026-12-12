@@ -166,11 +166,13 @@ impl CompactionRuntime {
     fn current_prompt_and_tools(
         &self,
         session_id: &str,
+        provider: Option<&str>,
+        model: Option<&str>,
     ) -> (String, Vec<mizar_llm::ToolSchema>, usize) {
         let system_prompt = self
             .ctx
             .system_prompt()
-            .map(|sp| sp.build_for_session(Some(session_id)))
+            .map(|sp| sp.build_for_model(session_id, provider, model))
             .unwrap_or_default();
         let tools = self
             .ctx
@@ -185,7 +187,7 @@ impl CompactionRuntime {
     }
 
     fn overhead_tokens(&self, session_id: &str) -> u64 {
-        let (prompt, _, chars) = self.current_prompt_and_tools(session_id);
+        let (prompt, _, chars) = self.current_prompt_and_tools(session_id, None, None);
         estimate_text_tokens(&prompt) + (chars as u64).div_ceil(4)
     }
 
@@ -381,7 +383,11 @@ impl CompactionRuntime {
             effective_model.as_deref(),
             &cfg,
         );
-        let (sys_prompt, declared_tools, tools_chars) = self.current_prompt_and_tools(&session.id);
+        let (sys_prompt, declared_tools, tools_chars) = self.current_prompt_and_tools(
+            &session.id,
+            effective_provider.as_deref(),
+            effective_model.as_deref(),
+        );
         let resident_overhead =
             estimate_text_tokens(&sys_prompt) + (tools_chars as u64).div_ceil(4);
         // 剪枝会使上一次实测用量失效，溢出前后必须用同一套投影估算。

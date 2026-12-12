@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="https://mieluoxxx.github.io/Mizar/en/">Docs</a> · <a href="https://mieluoxxx.github.io/Mizar/">中文文档</a> · <a href="https://github.com/Mieluoxxx/Mizar/releases">Releases</a> · <a href="docs/plugins.md">Architecture</a> · <a href="docs/cordis-paradigm.md">Cordis Paradigm</a> · <a href="CONTRIBUTING.md">Contributing</a>
+  <a href="https://mieluoxxx.github.io/Mizar/en/">Docs</a> · <a href="https://mieluoxxx.github.io/Mizar/">中文文档</a> · <a href="https://github.com/Mieluoxxx/Mizar/releases">Releases</a> · <a href="docs/plugins.md">Architecture</a> · <a href="docs/cordis-paradigm.md">Cordis Paradigm</a> · <a href="docs/plugin-development.md">Plugin Guide</a> · <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
 ---
@@ -74,7 +74,7 @@ The Bridge and SDK now accept only `none` (default) and `coding`. The former `le
   pnpm --dir site install --frozen-lockfile
   pnpm --dir site dev
   ```
-- **Architecture & Theory**: [`docs/plugins.md`](docs/plugins.md) (32 workspace crates) · [`docs/cordis-paradigm.md`](docs/cordis-paradigm.md) (Cordis formal invariants)
+- **Architecture & Theory**: [`docs/plugins.md`](docs/plugins.md) (32 workspace crates) · [`docs/cordis-paradigm.md`](docs/cordis-paradigm.md) (Cordis formal invariants) · [`docs/plugin-development.md`](docs/plugin-development.md) (Cordis native plugin development & replacement guide)
 - **TypeScript SDK**: [`sdk/ts/`](sdk/ts/) (`@mizar/sdk`, zero runtime dependencies, bundled as `mizar-sdk-<tag>.tgz` on GitHub Releases)
 - **Contributing**: [`CONTRIBUTING.md`](CONTRIBUTING.md) · **Repository Rules**: [`AGENTS.md`](AGENTS.md)
 

@@ -483,6 +483,23 @@ pub enum ReasoningEffort {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsage {
+    /// 百分比（0..=100）；无可比历史时复用率为空。
+    #[serde(default)]
+    pub cache_hit_rate: Option<u64>,
+    #[serde(default)]
+    pub history_reuse_rate: Option<u64>,
+    #[serde(default)]
+    pub history_tokens: u64,
+    #[serde(default)]
+    pub history_reused_tokens: u64,
+    #[serde(default)]
+    pub cache_missed_tokens: u64,
+    #[serde(default)]
+    pub cache_miss_count: u64,
+    #[serde(default)]
+    pub cache_cold_starts: u64,
+    #[serde(default)]
+    pub cache_model_switch_misses: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -496,6 +513,47 @@ pub struct TokenUsage {
 }
 
 impl TokenUsage {
+    pub fn percent(part: u64, total: u64) -> Option<u64> {
+        (total > 0).then(|| {
+            ((u128::from(part.min(total)) * 100 + u128::from(total) / 2) / u128::from(total)) as u64
+        })
+    }
+
+    /// 重算加权比率，不能逐步平均百分比。
+    pub fn update_rates(&mut self) {
+        self.cache_hit_rate =
+            Self::percent(self.cache_read_tokens.unwrap_or(0), self.prompt_tokens());
+        self.history_reuse_rate = Self::percent(self.history_reused_tokens, self.history_tokens);
+    }
+
+    pub fn accumulate(&mut self, other: &Self) {
+        fn add(a: &mut Option<u64>, b: Option<u64>) {
+            if let Some(n) = b {
+                *a = Some(a.unwrap_or_default().saturating_add(n));
+            }
+        }
+        add(&mut self.cache_read_tokens, other.cache_read_tokens);
+        add(&mut self.cache_write_tokens, other.cache_write_tokens);
+        add(&mut self.reasoning_tokens, other.reasoning_tokens);
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.history_tokens = self.history_tokens.saturating_add(other.history_tokens);
+        self.history_reused_tokens = self
+            .history_reused_tokens
+            .saturating_add(other.history_reused_tokens);
+        self.cache_missed_tokens = self
+            .cache_missed_tokens
+            .saturating_add(other.cache_missed_tokens);
+        self.cache_miss_count = self.cache_miss_count.saturating_add(other.cache_miss_count);
+        self.cache_cold_starts = self
+            .cache_cold_starts
+            .saturating_add(other.cache_cold_starts);
+        self.cache_model_switch_misses = self
+            .cache_model_switch_misses
+            .saturating_add(other.cache_model_switch_misses);
+        self.total_tokens = Some(self.grand_total());
+        self.update_rates();
+    }
     /// 一次请求的完整 prompt 体积：未命中缓存的净输入 + 缓存读取 + 缓存写入。
     ///
     /// 三种协议解析时都把命中量从 `input_tokens` 里扣了出去（分别落在

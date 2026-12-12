@@ -43,7 +43,7 @@ order: 7
 | `--isolated` | 开关 | 通用 | 跳过个人目录，强制关闭持久化；项目设置仍生效，sessionsDir 除外 |
 | `--minimal` | 布尔标志 | 全局 | 使用默认 `MinimalCoding` 预设（仅保留 `read` / `bash` / `edit` / `write`） |
 | `--read-only` | 开关 | 通用 | 仅 read、grep、find，默认关闭 codemode 和 MCP，与 `--minimal` 互斥 |
-| `-t`、`--tools <csv>` | 工具模式 | 通用 | 白名单；-t 与 -xt 均可重复、逗号分隔并支持 `*` |
+| `-t`、`--tools <csv>` | 工具模式 | 通用 | 白名单；-t 与 -xt 均可重复、逗号分隔并支持 `*` ；或使用 `-t +grep,-bash` 相对默认集或恢复的激活集增删。两种写法混用退出 2。 |
 | `--no-mcp` / `--only-mcp <csv>` | 互斥 | 通用 | 关闭 MCP 或只连接指定服务，后者可给只读模式增加例外 |
 | `--no-codemode`、`--no-skills`、`--no-mentions` | 开关 | 通用 | 分别关闭 JS 编排、技能发现和 @path 展开 |
 | `-xt`, `--exclude-tools <csv>` | 逗号分隔通配符 | 全局 | 叠加屏蔽工具列表（升为 `Hidden`，在常规声明和 `codemode` 中同步隐藏） |
@@ -65,7 +65,9 @@ order: 7
 
 ### NDJSON（`--json`、`--ndjson`、`--output-format ndjson`）
 
-每行一条带 `type` 与 `ts_ms` 的 JSON 对象，每行写入后立即 `flush`：依次发出 `session`、`step_start`、`tool_call`（`arguments_preview` 脱敏且至多 `512` 字符）、`tool_result`（含各工具独立耗时 `duration_ms` 与 `images` 数）、`retry`、`compaction`、`step_end`（含单步六项 `usage`），并在持久化写入屏障后输出唯一的终态 `result`（参数校验失败仅输出单行 `reason="invalid_request"`）：
+`usage` 和 `session_usage` 的 `cache_hit_rate`、`history_reuse_rate` 为按 token 加权的百分比，无分母时为 null。`cache_cold_starts` 单计冷启动；只有存在缓存活动且可复用历史缺口超过 1024 token 才累计 `cache_miss_count` 与 `cache_missed_tokens`。`cache_model_switch_misses` 优先按服务端实际模型计数。Bridge 字段使用 camelCase。
+
+每行一条带 `type` 与 `ts_ms` 的 JSON 对象，每行写入后立即 `flush`：依次发出 `session`、`step_start`、`tool_call`（`arguments_preview` 脱敏且至多 `512` 字符）、`tool_result`（含各工具独立耗时 `duration_ms` 与 `images` 数）、`retry`、`compaction`、`step_end`（含单步 `usage`），并在持久化写入屏障后输出唯一的终态 `result`（参数校验失败仅输出单行 `reason="invalid_request"`）：
 
 ```json title="stdout (--json / --output-format ndjson 末行 result 示例)"
 {

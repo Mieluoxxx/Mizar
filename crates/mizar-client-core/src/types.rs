@@ -400,6 +400,8 @@ pub struct ContextBreakdownSnapshot {
     pub ttft_history: Vec<u64>,
     /// 累计缓存读取量（provider 命中缓存、未计入 `input_tokens` 的部分）。
     pub cache_read_tokens: u64,
+    pub history_reuse_rate: Option<u64>,
+    pub cache_missed_tokens: u64,
     /// 累计缓存写入量（Anthropic `cache_creation_input_tokens`）。
     pub cache_write_tokens: u64,
     /// 累计净输入（未命中缓存的部分）。**不是** prompt 全量。

@@ -50,6 +50,8 @@ impl AppState {
             tps_history: self.metrics.tps_history.clone(),
             ttft_history: self.metrics.ttft_history.clone(),
             cache_read_tokens: self.metrics.total_usage.cache_read_tokens.unwrap_or(0),
+            history_reuse_rate: self.metrics.total_usage.history_reuse_rate,
+            cache_missed_tokens: self.metrics.total_usage.cache_missed_tokens,
             cache_write_tokens: self.metrics.total_usage.cache_write_tokens.unwrap_or(0),
             input_tokens: self.metrics.total_usage.input_tokens,
             output_tokens: self.metrics.total_usage.output_tokens,

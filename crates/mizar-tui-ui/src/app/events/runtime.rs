@@ -213,37 +213,7 @@ impl AppState {
     }
 
     pub(super) fn record_usage(&mut self, usage: mizar_llm_types::TokenUsage) {
-        self.metrics.total_usage.input_tokens = self
-            .metrics
-            .total_usage
-            .input_tokens
-            .saturating_add(usage.input_tokens);
-        self.metrics.total_usage.output_tokens = self
-            .metrics
-            .total_usage
-            .output_tokens
-            .saturating_add(usage.output_tokens);
-        if let Some(cr) = usage.cache_read_tokens {
-            self.metrics.total_usage.cache_read_tokens = Some(
-                self.metrics
-                    .total_usage
-                    .cache_read_tokens
-                    .unwrap_or(0)
-                    .saturating_add(cr),
-            );
-        }
-        if let Some(cw) = usage.cache_write_tokens {
-            self.metrics.total_usage.cache_write_tokens = Some(
-                self.metrics
-                    .total_usage
-                    .cache_write_tokens
-                    .unwrap_or(0)
-                    .saturating_add(cw),
-            );
-        }
-        // 口径统一由 `TokenUsage::grand_total` 定义：input 只是缓存未命中的净额，
-        // 漏掉 cache_read / cache_write 会把开了 prompt cache 的会话读成个位数百分比。
-        self.metrics.total_usage.total_tokens = Some(self.metrics.total_usage.grand_total());
+        self.metrics.total_usage.accumulate(&usage);
         // 上下文占用估算用「最近一次请求」的 prompt 全量，而不是累计值。
         let last = usage.prompt_tokens();
         if last > 0 {

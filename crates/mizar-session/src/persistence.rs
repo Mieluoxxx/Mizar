@@ -165,6 +165,11 @@ pub trait SessionPersistence: Send + Sync + 'static {
         Ok(())
     }
 
+    /// 永久删除指定会话的持久化数据；返回是否确实存在并被删除。
+    fn delete_session(&self, _session_id: &str) -> PersistenceResult<bool> {
+        Ok(false)
+    }
+
     fn fork_session(
         &self,
         from_session_id: &str,

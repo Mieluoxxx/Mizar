@@ -1,6 +1,38 @@
 mod wire;
 pub use wire::WireArray;
 
+/// 部分网关把参数中的字面 \u 原样塞进 SSE。仅在外层 JSON 失败时保留
+/// 非法转义的原文；完整参数交给 agent-loop 严格解析，不能修补截断对象。
+pub fn parse_stream_frame(data: &str) -> serde_json::Result<serde_json::Value> {
+    serde_json::from_str(data).or_else(|error| {
+        let bytes = data.as_bytes();
+        let mut result = String::new();
+        let mut start = 0;
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            if bytes[i] != b'\\' {
+                i += 1;
+                continue;
+            }
+            if bytes[i + 1] == b'u'
+                && !bytes
+                    .get(i + 2..i + 6)
+                    .is_some_and(|s| s.iter().all(u8::is_ascii_hexdigit))
+            {
+                result.push_str(&data[start..i]);
+                result.push('\\');
+                start = i;
+            }
+            i += 2;
+        }
+        if result.is_empty() {
+            return Err(error);
+        }
+        result.push_str(&data[start..]);
+        serde_json::from_str(&result)
+    })
+}
+
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};

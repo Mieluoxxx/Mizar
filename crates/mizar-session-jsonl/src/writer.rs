@@ -63,6 +63,10 @@ pub enum WriteCmd {
         session_id: String,
         reply: mpsc::SyncSender<PersistenceResult<()>>,
     },
+    DeleteSession {
+        session_id: String,
+        reply: mpsc::SyncSender<PersistenceResult<bool>>,
+    },
     Shutdown(mpsc::SyncSender<PersistenceResult<()>>),
 }
 
@@ -479,6 +483,7 @@ fn stops_batch_collection(cmd: &WriteCmd) -> bool {
         cmd,
         WriteCmd::Flush { .. }
             | WriteCmd::ReleaseLock { .. }
+            | WriteCmd::DeleteSession { .. }
             | WriteCmd::ForkSession { .. }
             | WriteCmd::Shutdown(_)
     )
@@ -614,6 +619,40 @@ pub(crate) fn run_indexed_writer(
                     state.leases.remove(&session_id);
                     state.materialized.remove(&session_id);
                     let _ = reply.send(resolve_busy(write_res, &mut busy_errors, Some(session_id)));
+                }
+                WriteCmd::DeleteSession { session_id, reply } => {
+                    let res = resolve_busy(write_res, &mut busy_errors, Some(session_id.clone()))
+                        .and_then(|()| {
+                            let had_pending = state.pending.remove(&session_id).is_some();
+                            state.leases.remove(&session_id);
+                            state.materialized.remove(&session_id);
+                            let paths = state.index.paths(
+                                &state.sessions_dir,
+                                state.blobs.blobs_dir(),
+                                &session_id,
+                            )?;
+                            let mut deleted = had_pending;
+                            for path in paths {
+                                match std::fs::remove_file(&path) {
+                                    Ok(()) => deleted = true,
+                                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                                    Err(err) => return Err(err.into()),
+                                }
+                                let offsets = path.with_file_name(format!(
+                                    "{}.offsets-v1",
+                                    path.file_name().unwrap_or_default().to_string_lossy()
+                                ));
+                                let _ = std::fs::remove_file(offsets);
+                                state.index.forget_file(&path);
+                            }
+                            let lock_path = state
+                                .sessions_dir
+                                .join(crate::lease::LOCKS_DIR_NAME)
+                                .join(format!("{session_id}.lock"));
+                            let _ = std::fs::remove_file(lock_path);
+                            Ok(deleted)
+                        });
+                    let _ = reply.send(res);
                 }
                 _ => unreachable!("write commands are handled in groups"),
             }

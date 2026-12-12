@@ -52,7 +52,7 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 | :--- | :--- | :--- | :--- |
 | `codemode.enabled` | `boolean` | `null`（按需） | 显式开启（`true`）或关闭（`false`）；省略时由 `onlyMode` 与 MCP 静态配置按需决定 |
 | `codemode.onlyMode` | `boolean` | `false` | 为 `true` 时隐藏 `Direct` 编码工具声明，强制模型全部经由 `codemode` JS 调用工具 |
-| `codemode.inlineBudget` | `number` | `3000` | 在工具描述中内联摘要的最大字符预算 |
+| `codemode.maxWorkers` | `number` | `2` | 全进程共享 QuickJS 并发上限，环境变量 `MIZAR_CODEMODE_MAX_WORKERS` 优先。 |
 | `codemode.timeoutMs` | `number` | `120000` | 单段 QuickJS 沙箱脚本的执行超时毫秒数 |
 
 ### `toolSearch` — MCP 工具 BM25 懒发现
@@ -164,6 +164,7 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 | `mcpServers.<name>.url` | `string` | `null` | Streamable HTTP / SSE 服务端完整 URL |
 | `mcpServers.<name>.headers` | `Record<string, string>` | `{}` | HTTP 请求附带请求头（如 `Authorization`） |
 | `mcpServers.<name>.enabled` | `boolean` | `true` | 是否连接并加载该 Server |
+| `mcpServers.<name>.protocol` | `"auto"` \| `"2026-07-28"` | `"auto"` | 默认尝试 initialize，被拒绝后发 server/discover。指定版本则直接无状态发现，每次附元数据，HTTP 发送 Mcp-Protocol-Version。 |
 | `mcpServers.<name>.exposure` | `"codemode"` \| `"deferred"` \| `"direct"` \| `"hidden"` | `"codemode"` | 该 Server 所有工具的默认暴露等级 |
 | `mcpServers.<name>.toolExposure` | `Record<string, Exposure>` | `{}` | 按精确工具名或通配符（最长匹配优先）局部覆写单个工具暴露等级 |
 | `mcpServers.<name>.description` | `string` | `null` | 展示备注信息 |

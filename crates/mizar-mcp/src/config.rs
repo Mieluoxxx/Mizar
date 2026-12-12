@@ -31,6 +31,8 @@ impl From<McpExposure> for ToolExposure {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerConfig {
+    #[serde(default)]
+    pub protocol: McpProtocol,
     /// Stdio 启动命令。
     #[serde(default)]
     pub command: Option<String>,
@@ -57,6 +59,15 @@ pub struct McpServerConfig {
     pub description: Option<String>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum McpProtocol {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "2026-07-28")]
+    Stateless,
 }
 
 fn default_true() -> bool {
@@ -99,6 +110,7 @@ struct RawMcpFile {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct RawMcpEntry {
+    protocol: Option<McpProtocol>,
     #[serde(default)]
     command: Option<String>,
     #[serde(default)]
@@ -130,6 +142,7 @@ impl RawMcpEntry {
 
     fn into_full_config(self) -> McpServerConfig {
         McpServerConfig {
+            protocol: self.protocol.unwrap_or_default(),
             command: self.command,
             args: self.args.unwrap_or_default(),
             env: self.env.unwrap_or_default(),
@@ -145,6 +158,9 @@ impl RawMcpEntry {
     }
 
     fn apply_override_onto(&self, target: &mut McpServerConfig) {
+        if let Some(protocol) = self.protocol {
+            target.protocol = protocol;
+        }
         if let Some(enabled) = self.enabled {
             target.enabled = enabled;
         }

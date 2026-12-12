@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [features]
 default = ["mock"]
-mock = ["mizar-bridge/mock", "mizar-llm-router/mock"]
+mock = ["mizar-acp/mock", "mizar-bridge/mock", "mizar-llm-router/mock"]
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
@@ -25,6 +25,7 @@ base64 = { workspace = true }
 chrono = { workspace = true }
 cordis = { workspace = true }
 termina = { workspace = true, features = ["event-stream"] }
+mizar-acp = { workspace = true }
 mizar-agent-loop = { workspace = true }
 mizar-agent-spine = { workspace = true }
 mizar-bridge = { workspace = true }

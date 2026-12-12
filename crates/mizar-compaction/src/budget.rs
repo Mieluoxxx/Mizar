@@ -155,6 +155,7 @@ pub fn estimate_entry_tokens(entry: &SessionEntry) -> u64 {
             }
         }
         SessionEvent::ToolResultPrune { .. }
+        | SessionEvent::ActiveTools { .. }
         | SessionEvent::Selection { .. }
         | SessionEvent::Trace { .. } => 0,
     }

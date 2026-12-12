@@ -499,6 +499,7 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
     };
 
     let include_tools = spine_cfg.include_tools.clone();
+    let enabled_tools = spine_cfg.enable_tools.clone();
     app.plugin(AgentSpinePlugin, spine_cfg);
     let denied = Arc::new(AtomicBool::new(false));
     if ask && let Err(e) = register_gate(&app, Arc::clone(&denied)) {
@@ -540,6 +541,9 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
             wait_for_services(&app).await.map_err(|e| e.to_string())?;
             if let Some(mcp) = app.get::<McpManager>("mcp") {
                 mcp.wait_for_initial_catalog(include_tools.as_deref()).await;
+                if include_tools.is_none() && !enabled_tools.is_empty() {
+                    mcp.wait_for_initial_catalog(Some(&enabled_tools)).await;
+                }
             }
             Ok::<(), String>(())
         } => res,

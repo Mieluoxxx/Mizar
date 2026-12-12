@@ -59,6 +59,14 @@ export interface TokenUsage {
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   reasoningTokens?: number;
+  cacheHitRate: number | null;
+  historyReuseRate: number | null;
+  historyTokens: number;
+  historyReusedTokens: number;
+  cacheMissedTokens: number;
+  cacheMissCount: number;
+  cacheColdStarts: number;
+  cacheModelSwitchMisses: number;
 }
 
 export interface ModelInfo {
@@ -98,6 +106,7 @@ export interface DynamicToolSpec {
   name: string;
   description: string;
   parameters?: Record<string, unknown>;
+  outputSchema?: unknown;
   exposure?: ToolExposure;
   executionMode?: ToolExecutionMode;
   annotations?: ToolAnnotations;
@@ -112,6 +121,8 @@ export interface ToolRuntimeInfo {
   name: string;
   description: string;
   parameters: Record<string, unknown>;
+  outputSchema: unknown;
+  declarable: boolean;
   exposure: ToolExposure;
   executionMode: ToolExecutionMode;
   annotations: ToolAnnotations;
@@ -124,6 +135,7 @@ export interface ToolRuntimeInfo {
 export type McpExposure = "codemode" | "deferred" | "direct" | "hidden";
 
 export interface McpServerConfig {
+  protocol?: "auto" | "2026-07-28";
   command?: string;
   args?: string[];
   env?: Record<string, string>;
@@ -359,6 +371,7 @@ export interface TurnRunAck {
 }
 
 export interface TurnCompletedEvent {
+  usage?: TokenUsage;
   runId: string;
   sessionId: string;
   ok: boolean;

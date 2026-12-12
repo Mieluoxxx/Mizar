@@ -1,8 +1,9 @@
 //! `codemode` 插件：把 `codemode` 工具常驻注册到 `ToolRuntime`，支持 QuickJS 沙箱执行、
-//! `prepare_loadout` 动态目录生成与声明工具反向引导。
+//! 固定描述与按需发现。
 
 mod catalog;
 pub mod declarations;
+mod discovery;
 mod output;
 pub mod sandbox;
 pub mod schema_ts;
@@ -18,8 +19,7 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
 pub use declarations::{
-    CODEMODE_TOOL_NAME, DEFAULT_CODEMODE_INLINE_BUDGET, create_codemode_description,
-    prepare_codemode_loadout, to_codemode_identifier,
+    CODEMODE_DESCRIPTION, CODEMODE_TOOL_NAME, prepare_codemode_loadout, to_codemode_identifier,
 };
 pub use sandbox::{CodemodeNestedCall, DEFAULT_CODEMODE_TIMEOUT_MS};
 
@@ -28,7 +28,6 @@ pub struct CodemodeConfig {
     pub enabled: Option<bool>,
     /// 为 `true` 时类似 `pi` 的 `only` 模式：隐藏 `Direct` 工具的直接声明，改由脚本统一调度（默认 false）。
     pub only_mode: bool,
-    pub inline_budget: usize,
     pub max_workers: usize,
     pub timeout_ms: u64,
 }
@@ -38,7 +37,6 @@ impl Default for CodemodeConfig {
         Self {
             enabled: None,
             only_mode: false,
-            inline_budget: DEFAULT_CODEMODE_INLINE_BUDGET,
             max_workers: 2,
             timeout_ms: DEFAULT_CODEMODE_TIMEOUT_MS,
         }
@@ -75,9 +73,22 @@ impl Plugin for CodemodePlugin {
                     cleanup.unload(sid);
                 },
             )?;
-            let worker_sem = Arc::new(Semaphore::new(config.max_workers.max(1)));
+            // 多个 Bridge / runtime 共享进程级堆准入上限，最后一个实例释放后可重新配置。
+            static POOL: std::sync::Mutex<std::sync::Weak<Semaphore>> =
+                std::sync::Mutex::new(std::sync::Weak::new());
+            let worker_sem = {
+                let mut pool = POOL.lock().unwrap();
+                pool.upgrade().unwrap_or_else(|| {
+                    let limit = std::env::var("MIZAR_CODEMODE_MAX_WORKERS")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(config.max_workers);
+                    let sem = Arc::new(Semaphore::new(limit.clamp(1, Semaphore::MAX_PERMITS)));
+                    *pool = Arc::downgrade(&sem);
+                    sem
+                })
+            };
             let only_mode = config.only_mode;
-            let inline_budget = config.inline_budget;
             let timeout_ms = config.timeout_ms;
 
             let store_for_exec = Arc::clone(&session_store);
@@ -87,7 +98,7 @@ impl Plugin for CodemodePlugin {
                 Ok::<_, mizar_tools::ToolError>(Some(tools.register_stable_loadout(
                     ToolDefinition::async_rich_tool(
                         CODEMODE_TOOL_NAME,
-                        create_codemode_description(&[], inline_budget),
+                        CODEMODE_DESCRIPTION,
                         json!({
                             "type": "object",
                             "properties": {
@@ -129,7 +140,7 @@ impl Plugin for CodemodePlugin {
                     .with_execution_mode(ToolExecutionMode::Sequential)
                     .with_annotations(ToolAnnotations::default())
                     .with_prepare_loadout(move |loadout| {
-                        Some(prepare_codemode_loadout(loadout, only_mode, inline_budget))
+                        Some(prepare_codemode_loadout(loadout, only_mode))
                     })
                     .with_prompt_snippet("Execute sandboxed JavaScript to compose multiple tools in one turn")
                     .with_prompt_guidelines(vec!["Use codemode to batch independent tool calls (Promise.allSettled), chain them, or filter large output, instead of many separate calls.".into()]),
