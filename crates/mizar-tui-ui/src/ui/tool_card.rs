@@ -8,8 +8,9 @@ use crate::app::{
     extract_inline_meta, format_diff_stat, format_expanded_tool_args, is_path_arg_tool,
     is_read_only_compact_tool, truncate_display,
 };
+use crate::diff_view::render_diff_preview;
 use crate::editor::{display_width, truncate_left_display};
-use crate::markdown::{RenderedLine, render_diff_preview, wrap_styled_spans_rich};
+use crate::markdown::{RenderedLine, wrap_styled_spans_rich};
 use crate::theme::Theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

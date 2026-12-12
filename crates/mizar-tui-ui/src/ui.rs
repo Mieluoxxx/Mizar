@@ -12,7 +12,6 @@ use crate::overlay::{OverlayKind, render_overlay};
 use crate::selection::paint_selection_overlay;
 use crate::side_panel::{render_divider_column, render_side_panel};
 use crate::theme::{Rgb8, Theme};
-use crate::timeline_rail::TimelineSnapshot;
 use crate::trajectory_scene::render_trajectory_scene;
 
 mod chrome;
@@ -41,17 +40,13 @@ fn snapshot_buffer(dst: &mut Option<Buffer>, src: &Buffer) {
 /// 渲染主入口：每帧同步重建选区几何、点击命中矩形、导轨快照与虚实视图。
 pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
     let area = frame.area();
-    app.last_frame_width = area.width;
+    app.frame.begin_frame(area.width);
     if area.width < 4 || area.height < 4 {
+        app.selection.clear();
+        app.frame.last_buffer = None;
         return;
     }
-
-    app.selection_geom.clear();
-    app.launchpad_hit_rects.clear();
-    app.link_map.clear();
-    app.rail_geo = None;
     app.side_panel.divider_col = None;
-    app.timeline_snap = TimelineSnapshot::default();
 
     // 若主题启用了不透明面板底色，整帧先铺底
     if app.theme.panel_bg != Color::Reset {
@@ -63,7 +58,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
     // 1. 全屏轨迹分析场景接管整个视口
     if app.features.trajectory_view && app.trajectory_scene.open {
         render_trajectory_scene(frame, area, &mut app.trajectory_scene, &app.theme);
-        app.last_buffer = None;
+        app.frame.last_buffer = None;
         return;
     }
 
@@ -83,7 +78,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
             &mut app.side_panel,
             &app.side_panel_data,
             &app.theme,
-            &mut app.selection_geom,
+            &mut app.frame.selection_geom,
         );
         chat_rect
     } else {
@@ -106,7 +101,16 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
     }
     .min(avail_h.saturating_sub(3));
     let max_input_h = avail_h.saturating_sub(queued_h + 1).max(3).min(avail_h);
-    let input_h = ((input_line_count + 2).clamp(3, 8) as u16).min(max_input_h);
+    let (thumb_gap, thumb_inner_h) =
+        thumb_strip_layout(app.input.has_images(), input_line_count, max_input_h);
+    let thumb_strip_h = if thumb_inner_h > 0 {
+        usize::from(thumb_gap + thumb_inner_h + 2)
+    } else {
+        0
+    };
+    let text_rows_cap = if thumb_inner_h > 0 { 4 } else { 6 };
+    let input_h =
+        ((input_line_count.clamp(1, text_rows_cap) + thumb_strip_h + 2) as u16).min(max_input_h);
     let transcript_h = avail_h.saturating_sub(queued_h + input_h);
 
     let transcript_area = Rect::new(chat_area.x, chat_area.y, chat_area.width, transcript_h);
@@ -129,19 +133,22 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
         status_h,
     );
 
-    app.selection_geom.input_rect = Some(input_area);
-
     // 4. 渲染对话历史（含顶部欢迎页序言）
     if transcript_area.height > 0 && transcript_area.width > 0 {
         transcript::render_transcript(frame, transcript_area, app);
     }
 
     // 校验当前悬停超链接仍在视口内（防止滚动/内容刷新后悬停滞留）
-    if let Some(group_id) = app.hovered_link_group {
-        if !app.overlay.is_open() && app.link_map.has_group(group_id) {
-            paint_link_hover_overlay(frame.buffer_mut(), &app.link_map, group_id, &app.theme);
+    if let Some(group_id) = app.frame.hovered_link_group {
+        if !app.overlay.is_open() && app.frame.link_map.has_group(group_id) {
+            paint_link_hover_overlay(
+                frame.buffer_mut(),
+                &app.frame.link_map,
+                group_id,
+                &app.theme,
+            );
         } else {
-            app.hovered_link_group = None;
+            app.frame.hovered_link_group = None;
         }
     }
 
@@ -150,8 +157,15 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
         chrome::render_queued_strip(frame, queued_area, app);
     }
 
-    // 6. 渲染输入区（含 Effort 点火扫描光效与折叠粘贴块高亮）
-    chrome::render_input_box(frame, input_area, input_inner_w, app);
+    // 6. 渲染输入区（含 Effort 点火扫描光效与折叠粘贴块高亮，缩略图条延后至浮层之后按遮挡裁剪绘制）
+    let thumb_strip = chrome::render_input_box(
+        frame,
+        input_area,
+        input_inner_w,
+        thumb_gap,
+        thumb_inner_h,
+        app,
+    );
 
     // 7. 渲染底部状态栏
     chrome::render_status_bar(frame, status_area, app);
@@ -172,17 +186,45 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
     );
     if app.overlay.is_open() {
         // 浮层遮挡下方对话区时暂停超链接命中与 OSC 8 输出，避免穿透弹窗误点
-        app.link_map.clear();
-        app.hovered_link_group = None;
+        app.frame.link_map.clear();
+        app.frame.hovered_link_group = None;
+    }
+
+    // 8.5 按浮层本帧实际占用框裁剪绘制粘贴图片缩略图，避免吞掉 Kitty 首次传图或产生 iTerm2/Sixel 穿模残影
+    if let Some((thumb_rect, card_inner_h)) = thumb_strip {
+        chrome::render_image_thumb_strip(
+            frame,
+            thumb_rect,
+            card_inner_h,
+            app.overlay.last_box(),
+            app,
+        );
     }
 
     // 9. 应用级高亮选区叠绘 + 快照缓冲供拖拽/双击取词、Ctrl+C 复制与 OSC 8 变更格补写使用
     if app.features.selection {
+        if !app.frame.selection_geom.matches_selection(&app.selection) {
+            app.selection.clear();
+        }
         paint_selection_overlay(frame.buffer_mut(), &app.selection, &app.theme);
-        snapshot_buffer(&mut app.last_buffer, frame.buffer_mut());
-    } else if !app.link_map.is_empty() || app.last_buffer.is_some() {
+        snapshot_buffer(&mut app.frame.last_buffer, frame.buffer_mut());
+    } else if !app.frame.link_map.is_empty() || app.frame.last_buffer.is_some() {
         // Inline 模式下仅在存在超链接或上一帧存在超链接（需要为移除的 OSC 8 补写本帧文本）时快照
-        snapshot_buffer(&mut app.last_buffer, frame.buffer_mut());
+        snapshot_buffer(&mut app.frame.last_buffer, frame.buffer_mut());
+    }
+}
+
+fn thumb_strip_layout(has_images: bool, input_lines: usize, max_input_h: u16) -> (u16, u16) {
+    if !has_images {
+        return (0, 0);
+    }
+    let reserved = 2 + (input_lines.clamp(1, 4) as u16);
+    match max_input_h.saturating_sub(reserved) {
+        7.. => (1, 4),
+        6 => (0, 4),
+        5 => (0, 3),
+        4 => (0, 2),
+        _ => (0, 0),
     }
 }
 

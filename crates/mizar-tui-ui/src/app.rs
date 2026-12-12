@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub use mizar_client_core::tool_format::{
     abbreviate_home_path, abbreviate_home_with, bash_inline_meta, bash_scope_label,
@@ -17,146 +17,40 @@ pub use mizar_client_core::{
     UiAgentStatus, UiLogLevel, UiLogRecord, UiStepOutcome, UiTurnEndReason,
 };
 use mizar_llm_types::{
-    ContentBlock, ImageAttachment, MAX_IMAGES_PER_MESSAGE, ModelInfo, ProviderInfo,
-    ReasoningEffort, TokenUsage,
+    ImageAttachment, MAX_IMAGES_PER_MESSAGE, ModelInfo, ProviderInfo, ReasoningEffort,
 };
-use mizar_trajectory_core::{TimelineMode, TrajectoryReport};
-use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use mizar_trajectory_core::TrajectoryReport;
 use serde_json::Value;
 
 use crate::editor::TextInput;
 use crate::emphasis::EmphasisConfig;
 use crate::features::TuiFeatures;
-use crate::hyperlink::ScreenLinkMap;
-use crate::mentions::FILE_MENTIONS_SOURCE;
-use crate::overlay::{
-    ApprovalDecision, OverlayState, SessionTreeEntry, SettingEntry, WorkspaceFileCache,
-};
-use crate::reveal::RevealController;
-use crate::selection::{SelectionGeometry, SelectionState};
+use crate::image_preview::ImagePreviewStore;
+use crate::overlay::{OverlayState, WorkspaceFileCache};
+use crate::selection::SelectionState;
 use crate::side_panel::{
     ContextBreakdownSnapshot, FileTouchRow, SidePanelData, SidePanelState, SidePanelTab,
 };
-use crate::terminal::{ProgramStatusState, ScreenMode, emit_program_status};
-use crate::theme::{TerminalColors, Theme, ThemePreset};
-use crate::timeline_rail::{RailGeometry, TimelineSnapshot};
-use crate::tps::TpsLedger;
+use crate::terminal::{ProgramStatusState, emit_program_status};
+use crate::theme::{Rgb8, TerminalColors, Theme, ThemePreset};
 use crate::trajectory_scene::TrajectorySceneState;
 
 mod cache;
 mod events;
 mod input;
+mod queue;
+mod session;
+mod state;
 
 pub(crate) use cache::AssistantRows;
 pub use cache::{CachedItemLines, ItemRenderKey, MAX_CACHED_RENDER_ITEMS, TranscriptRenderCache};
+pub use state::{
+    AppAction, ChatItem, FrameGeometry, IGNITION_DURATION, LaunchpadQuickAction, MetricsState,
+    PendingSettingsModelPick, RevisionCounters, ViewportState, turn_end_program_status,
+};
 
 /// 由后端异步事件与终端外部状态投递给 UI 主循环的消息。
 pub type UiEvent = mizar_client_core::ClientEvent;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChatItem {
-    User {
-        text: String,
-    },
-    Assistant {
-        reasoning: String,
-        text: String,
-    },
-    ToolCall {
-        id: String,
-        name: String,
-        args_summary: String,
-        status: ToolState,
-        output_preview: String,
-    },
-    Notice {
-        level: NoticeLevel,
-        text: String,
-    },
-}
-
-/// 将 UI 轮次终态映射为 OSC 7501 终端程序状态与说明，保证非正常收敛不误标为 `Done`。
-pub fn turn_end_program_status(reason: &UiTurnEndReason) -> (ProgramStatusState, &'static str) {
-    match reason {
-        UiTurnEndReason::Completed => (ProgramStatusState::Done, "Turn completed"),
-        UiTurnEndReason::Yielded => (ProgramStatusState::Idle, "Turn yielded"),
-        UiTurnEndReason::Truncated => (ProgramStatusState::Idle, "Output truncated"),
-        UiTurnEndReason::MaxSteps => (ProgramStatusState::Idle, "Max steps reached"),
-        UiTurnEndReason::Cancelled => (ProgramStatusState::Idle, "Cancelled"),
-        UiTurnEndReason::Error { .. } => (ProgramStatusState::Error, "Request failed"),
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LaunchpadQuickAction {
-    ModelPicker,
-    ThemePicker,
-    SkillPicker,
-    TrajectoryScene,
-    ToggleSidePanel,
-}
-
-/// 从 `/settings` 暂跳到 `ModelPicker` 选择配置项模型时保存的现场（避免污染当前会话活跃模型）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingSettingsModelPick {
-    pub setting_key: String,
-    pub items: Vec<SettingEntry>,
-    pub query: String,
-    pub selected: usize,
-    pub save_path_hint: String,
-}
-
-/// UI 层处理按键/提交后需要 Runner 执行的外部动作。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AppAction {
-    None,
-    PasteClipboard,
-    SubmitPrompt(String),
-    SubmitPromptWithImages {
-        text: String,
-        images: Vec<ImageAttachment>,
-    },
-    SteerPrompt(String),
-    SteerPromptWithImages {
-        text: String,
-        images: Vec<ImageAttachment>,
-    },
-    RunLocalBash {
-        command: String,
-        exclude_from_context: bool,
-    },
-    CancelRun,
-    CompactSession(Option<String>),
-    NewSession,
-    OpenSessionPicker,
-    ResumeSession(String),
-    RenameSession(Option<String>),
-    ShowStats,
-    ShowSessionInfo,
-    ShowTools,
-    ShowMcp,
-    ShowSkills,
-    ShowInstructions,
-    OpenSkillPicker,
-    OpenSettings(Option<String>),
-    ApplySetting {
-        key: String,
-        value: String,
-    },
-    OpenSessionTree,
-    ForkSessionAtSeq(u64),
-    OpenExternalEditor,
-    OpenUrl(String),
-    SwitchScreenMode(ScreenMode),
-    SetMouseCapture(bool),
-    ExportTrajectory(Option<PathBuf>),
-    ShowOrSwitchModel(Option<String>),
-    RefreshSidePanelData,
-    RefreshSidePanelTools,
-    OpenTrajectoryScene(TimelineMode),
-    Quit,
-}
 
 #[derive(Default)]
 enum DraftTtft {
@@ -191,8 +85,6 @@ pub(crate) struct ItemMeta {
     tool_bytes: usize,
 }
 
-pub const IGNITION_DURATION: Duration = Duration::from_millis(1200);
-
 pub struct AppState {
     pub workspace: PathBuf,
     pub session_id: String,
@@ -204,11 +96,7 @@ pub struct AppState {
     pub(crate) user_items: Vec<usize>,
     call_indices: HashMap<String, usize>,
     context_bytes: ContextBytes,
-    pub session_generation: u64,
-    pub workspace_revision: u64,
-    pub skills_revision: u64,
-    pub approval_revision: u64,
-    pub welcome_revision: u64,
+    pub revisions: RevisionCounters,
     pub(crate) welcome: Option<crate::ui::WelcomeCache>,
     pub tool_extras: HashMap<String, ToolExtraMeta>,
     pub item_cache: TranscriptRenderCache,
@@ -228,32 +116,12 @@ pub struct AppState {
     pub approval_mode: ApprovalMode,
     pub always_allowed_tools: HashSet<String>,
 
-    // 滚动与虚拟化状态
-    pub scroll_from_top: usize,
-    pub auto_scroll: bool,
-    pub last_viewport_height: u16,
-    pub last_total_lines: usize,
-
-    // 用量与性能仪表
-    pub total_usage: TokenUsage,
-    /// 最近一次完成步骤的完整 prompt 体积（含缓存命中/写入），用于上下文占用估算。
-    pub last_prompt_tokens: Option<u64>,
-    pub last_step_start_ms: Option<u128>,
-    pub last_ttft_ms: Option<u64>,
-    pub ttft_history: Vec<u64>,
-    pub tps: TpsLedger,
-    pub tps_history: Vec<f64>,
-    pub spinner_tick: usize,
-    pub should_quit: bool,
-
-    // 双模视图与鼠标开关
-    pub screen_mode: ScreenMode,
-    pub inline_committed_items: usize,
-    pub inline_welcome_committed: bool,
-    pub mouse_capture_enabled: bool,
-    pub launchpad_hit_rects: Vec<(LaunchpadQuickAction, Rect)>,
-    pub link_map: ScreenLinkMap,
-    pub hovered_link_group: Option<u64>,
+    /// 滚动、虚拟化与 Fullscreen/Inline 双模屏状态。
+    pub viewport: ViewportState,
+    /// 用量、性能仪表、显影动画与 Toast 状态。
+    pub metrics: MetricsState,
+    /// 渲染期重建的命中矩形、超链接映射、导轨与缓冲快照。
+    pub frame: FrameGeometry,
 
     // 主题、视觉语法与插件开关
     pub theme_preset: ThemePreset,
@@ -261,26 +129,18 @@ pub struct AppState {
     pub theme: Theme,
     pub emphasis: EmphasisConfig,
     pub features: TuiFeatures,
-    pub reveal: RevealController,
-    pub effort_ignition_at: Option<Instant>,
 
-    // 选区与剪贴板
+    // 选区与缩略图预览
     pub selection: SelectionState,
-    pub selection_geom: SelectionGeometry,
-    pub last_buffer: Option<Buffer>,
-    pub last_frame_width: u16,
-    pub flash_toast: Option<(String, Instant)>,
+    pub image_previews: ImagePreviewStore,
 
-    // 侧栏、导轨、轨迹场景与浮层栈
+    // 侧栏、轨迹场景与浮层栈
     pub git_branch: Option<String>,
     pub git_dirty: bool,
     pub side_panel: SidePanelState,
     pub side_panel_data: SidePanelData,
     touched_files: HashSet<(String, String)>,
     pub anomalies: Vec<String>,
-    pub timeline_snap: TimelineSnapshot,
-    pub rail_geo: Option<RailGeometry>,
-    pub hovered_rail_row: Option<u16>,
     pub trajectory_scene: TrajectorySceneState,
     pub overlay: OverlayState,
     pub pending_settings_model_pick: Option<PendingSettingsModelPick>,
@@ -288,13 +148,14 @@ pub struct AppState {
     dismissed_mention: Option<(usize, String)>,
 
     // 确认退出 / 终端状态记忆
+    pub should_quit: bool,
     pub terminal_focused: bool,
     last_ctrl_c_at: Option<Instant>,
     /// 最近一次回合结束原因，供状态栏与排队消息调度区分完成/截断/步数上限/中断/失败。
     pub last_turn_end_reason: Option<UiTurnEndReason>,
     /// 最近一次 step 结束编号与结果，用于截断提示定位具体步骤。
     pub last_step_outcome: Option<(usize, UiStepOutcome)>,
-    /// 最近一次上报的终端 ProgramStatus，用于测试直接断言非 Completed 终态不产生 Done。
+    /// 最近一次上报的终端 ProgramStatus，用于直接观测非 Completed 终态不产生 Done。
     pub last_program_status: Option<(ProgramStatusState, Option<String>)>,
 }
 
@@ -321,11 +182,7 @@ impl AppState {
             user_items: Vec::new(),
             call_indices: HashMap::new(),
             context_bytes: ContextBytes::default(),
-            session_generation: 0,
-            workspace_revision: 0,
-            skills_revision: 0,
-            approval_revision: 0,
-            welcome_revision: 0,
+            revisions: RevisionCounters::default(),
             welcome: None,
             tool_extras: HashMap::new(),
             item_cache: TranscriptRenderCache::default(),
@@ -343,38 +200,16 @@ impl AppState {
             verbose_expanded: false,
             approval_mode: ApprovalMode::Auto,
             always_allowed_tools: HashSet::new(),
-            scroll_from_top: 0,
-            auto_scroll: true,
-            last_viewport_height: 0,
-            last_total_lines: 0,
-            total_usage: TokenUsage::default(),
-            last_prompt_tokens: None,
-            last_step_start_ms: None,
-            last_ttft_ms: None,
-            ttft_history: Vec::new(),
-            tps: TpsLedger::default(),
-            tps_history: Vec::new(),
-            spinner_tick: 0,
-            should_quit: false,
-            screen_mode: ScreenMode::Fullscreen,
-            inline_committed_items: 0,
-            inline_welcome_committed: false,
-            mouse_capture_enabled: true,
-            launchpad_hit_rects: Vec::new(),
-            link_map: ScreenLinkMap::default(),
-            hovered_link_group: None,
+            viewport: ViewportState::default(),
+            metrics: MetricsState::default(),
+            frame: FrameGeometry::default(),
             theme_preset,
             probed_colors,
             theme,
             emphasis: EmphasisConfig::from_env(),
             features: TuiFeatures::default(),
-            reveal: RevealController::new(true),
-            effort_ignition_at: None,
             selection: SelectionState::default(),
-            selection_geom: SelectionGeometry::default(),
-            last_buffer: None,
-            last_frame_width: 120,
-            flash_toast: None,
+            image_previews: ImagePreviewStore::default(),
             git_branch: None,
             git_dirty: false,
             side_panel: SidePanelState::default(),
@@ -387,14 +222,12 @@ impl AppState {
             },
             touched_files: HashSet::new(),
             anomalies: Vec::new(),
-            timeline_snap: TimelineSnapshot::default(),
-            rail_geo: None,
-            hovered_rail_row: None,
             trajectory_scene: TrajectorySceneState::default(),
             overlay: OverlayState::default(),
             pending_settings_model_pick: None,
             file_cache: WorkspaceFileCache::default(),
             dismissed_mention: None,
+            should_quit: false,
             terminal_focused: true,
             last_ctrl_c_at: None,
             last_turn_end_reason: None,
@@ -425,11 +258,11 @@ impl AppState {
             self.selection.clear();
         }
         if !features.timeline_rail {
-            self.rail_geo = None;
-            self.hovered_rail_row = None;
+            self.frame.rail_geo = None;
+            self.frame.hovered_rail_row = None;
         }
         self.item_cache.clear();
-        self.welcome_revision = self.welcome_revision.wrapping_add(1);
+        self.revisions.bump_welcome();
     }
 
     pub fn is_busy(&self) -> bool {
@@ -437,8 +270,7 @@ impl AppState {
     }
 
     pub fn hovered_link_url(&self) -> Option<&str> {
-        let group = self.hovered_link_group?;
-        self.link_map.group_url(group)
+        self.frame.hovered_link_url()
     }
 
     pub fn is_bash_running(&self) -> bool {
@@ -501,7 +333,7 @@ impl AppState {
 
     pub fn set_idle_state(&mut self) {
         self.activity = ActivityState::Idle;
-        self.reveal.snap_all();
+        self.metrics.reveal.snap_all();
     }
 
     pub(super) fn close_streaming_assistant(&mut self) {
@@ -545,7 +377,6 @@ impl AppState {
         }
     }
 
-    /// 记录并向终端发送 ProgramStatus（供无头测试与状态栏统一观察）。
     pub(super) fn record_program_status(
         &mut self,
         state: ProgramStatusState,
@@ -558,8 +389,14 @@ impl AppState {
 
     fn refresh_theme(&mut self) {
         self.theme = Theme::from_preset(self.theme_preset, Some(&self.probed_colors));
+        let panel_bg = match self.theme.panel_bg {
+            ratatui::style::Color::Rgb(r, g, b) => Some(Rgb8::new(r, g, b)),
+            _ => None,
+        };
+        self.image_previews
+            .set_background_rgb(panel_bg, self.probed_colors.background);
         self.item_cache.clear();
-        self.welcome_revision = self.welcome_revision.wrapping_add(1);
+        self.revisions.bump_welcome();
     }
 
     pub fn apply_terminal_colors(&mut self, probed: TerminalColors) {
@@ -573,16 +410,11 @@ impl AppState {
     }
 
     pub fn set_flash(&mut self, msg: impl Into<String>) {
-        self.flash_toast = Some((msg.into(), Instant::now()));
+        self.metrics.set_flash(msg);
     }
 
     pub fn active_flash(&mut self) -> Option<&str> {
-        if let Some((_, at)) = self.flash_toast
-            && at.elapsed() > Duration::from_secs(2)
-        {
-            self.flash_toast = None;
-        }
-        self.flash_toast.as_ref().map(|(s, _)| s.as_str())
+        self.metrics.active_flash()
     }
 
     pub fn active_model_label(&self) -> String {
@@ -639,6 +471,9 @@ impl AppState {
             self.push_notice(NoticeLevel::Warn, msg);
             return None;
         }
+        if self.selection.pane == Some(crate::selection::SelectionPane::Input) {
+            self.selection.clear();
+        }
         let token = self.input.insert_image(summary_suffix, image);
         self.sync_input_completion_overlay();
         self.set_flash(format!("已插入图片 {token}"));
@@ -656,7 +491,7 @@ impl AppState {
     }
 
     pub fn context_usage_pct(&self) -> Option<u64> {
-        let used = self.last_prompt_tokens.filter(|v| *v > 0)?;
+        let used = self.metrics.last_prompt_tokens.filter(|v| *v > 0)?;
         let window = self.active_context_window().max(used).max(1);
         Some(
             ((used as f64 / window as f64) * 100.0)
@@ -685,12 +520,12 @@ impl AppState {
         &self.items
     }
 
-    fn push_item(&mut self, item: ChatItem) {
+    pub(super) fn push_item(&mut self, item: ChatItem) {
         let idx = self.items.len();
         if let Some(prev) = idx.checked_sub(1) {
             match &self.items[prev] {
                 ChatItem::Assistant { .. } => {
-                    self.reveal.remove_item(prev);
+                    self.metrics.reveal.remove_item(prev);
                     self.item_changed(prev);
                 }
                 ChatItem::ToolCall { .. } if matches!(item, ChatItem::ToolCall { .. }) => {
@@ -728,12 +563,12 @@ impl AppState {
         self.update_tool_size(idx);
     }
 
-    fn item_changed(&mut self, idx: usize) {
+    pub(super) fn item_changed(&mut self, idx: usize) {
         self.item_meta[idx].revision = self.item_meta[idx].revision.wrapping_add(1);
         self.item_cache.invalidate_item(idx);
     }
 
-    fn update_tool_size(&mut self, idx: usize) {
+    pub(super) fn update_tool_size(&mut self, idx: usize) {
         if let ChatItem::ToolCall {
             id,
             args_summary,
@@ -753,12 +588,12 @@ impl AppState {
         }
     }
 
-    fn remove_draft_assistants(&mut self, start: usize) {
+    pub(super) fn remove_draft_assistants(&mut self, start: usize) {
         let prev_was_group_end = !matches!(self.items.get(start), Some(ChatItem::ToolCall { .. }));
         self.item_cache.truncate(start);
         for (idx, meta) in self.item_meta.drain(start..).enumerate() {
             let idx = start + idx;
-            self.reveal.remove_item(idx);
+            self.metrics.reveal.remove_item(idx);
             match &self.items[idx] {
                 ChatItem::Assistant { reasoning, text } => {
                     self.context_bytes.reasoning -= reasoning.len();
@@ -806,7 +641,7 @@ impl AppState {
     ) {
         let call_id = call_id.into();
         self.activity = ActivityState::LocalBash;
-        self.reveal.snap_all();
+        self.metrics.reveal.snap_all();
         let args_json = serde_json::json!({ "command": command }).to_string();
         let args_summary = summarize_tool_args(&args_json);
         let inline_meta = bash_scope_label(exclude_from_context).to_string();
@@ -846,50 +681,6 @@ impl AppState {
         }
     }
 
-    pub fn refresh_context_breakdown(&mut self) {
-        let ContextBytes {
-            user: user_chars,
-            assistant: asst_chars,
-            reasoning: reason_chars,
-            tools: tool_chars,
-        } = self.context_bytes;
-        self.side_panel.tab_changed(SidePanelTab::Context);
-        self.side_panel.tab_changed(SidePanelTab::Stats);
-        // ~3.5 chars/token 估算比例，总占用以实测 total_usage 为主
-        let est = |chars: usize| -> u64 { (chars as u64).div_ceil(4) };
-        let used_est =
-            (est(user_chars) + est(asst_chars) + est(reason_chars) + est(tool_chars)).max(1);
-        // 上下文占用优先用最近一次请求的实测 prompt 全量（含缓存命中与写入），
-        // 缺失时才以字符估算为基准；`scale` 仅用于把各段字符比例拉回字数。
-        let measured = self.last_prompt_tokens.filter(|v| *v > 0);
-        let scale = match measured {
-            Some(v) => v as f64 / used_est as f64,
-            None => 1.0,
-        };
-        self.side_panel_data.context = ContextBreakdownSnapshot {
-            system_tokens: match measured {
-                Some(v) => (v / 10).max(512),
-                None => 512,
-            },
-            user_tokens: ((est(user_chars) as f64) * scale).round() as u64,
-            assistant_tokens: ((est(asst_chars) as f64) * scale).round() as u64,
-            reasoning_tokens: ((est(reason_chars) as f64) * scale).round() as u64,
-            tool_tokens: ((est(tool_chars) as f64) * scale).round() as u64,
-            context_window: self.active_context_window(),
-            tps: self.tps.rate(),
-            ttft_ms: self.last_ttft_ms,
-            tps_history: self.tps_history.clone(),
-            ttft_history: self.ttft_history.clone(),
-            cache_read_tokens: self.total_usage.cache_read_tokens.unwrap_or(0),
-            cache_write_tokens: self.total_usage.cache_write_tokens.unwrap_or(0),
-            input_tokens: self.total_usage.input_tokens,
-            output_tokens: self.total_usage.output_tokens,
-            total_tokens: self.total_usage.grand_total(),
-            last_prompt_tokens: measured,
-        };
-        self.side_panel_data.findings.truncate(self.anomalies.len());
-    }
-
     pub fn push_notice(&mut self, level: NoticeLevel, text: impl Into<String>) {
         self.push_item(ChatItem::Notice {
             level,
@@ -907,14 +698,7 @@ impl AppState {
     }
 
     pub fn advance_animations(&mut self, now: Instant) -> bool {
-        if self
-            .effort_ignition_at
-            .is_some_and(|start| now >= start + IGNITION_DURATION)
-        {
-            self.effort_ignition_at = None;
-            return true;
-        }
-        false
+        self.metrics.advance_animations(now)
     }
 
     fn apply_effort(&mut self, effort: ReasoningEffort, with_notice: bool) {
@@ -926,7 +710,7 @@ impl AppState {
                 ReasoningEffort::High | ReasoningEffort::XHigh | ReasoningEffort::Max
             )
         {
-            self.effort_ignition_at = Some(Instant::now());
+            self.metrics.effort_ignition_at = Some(Instant::now());
         }
         let label = format!("{effort:?}").to_lowercase();
         self.set_flash(format!("思考等级：{label}"));
@@ -965,457 +749,26 @@ impl AppState {
         next
     }
 
-    fn page_step(&self) -> u16 {
-        self.last_viewport_height.saturating_sub(2).max(3)
+    pub(super) fn page_step(&self) -> u16 {
+        self.viewport.page_step()
     }
 
     pub fn scroll_up(&mut self, lines: u16) {
         self.selection.clear();
-        let max_scroll = self
-            .last_total_lines
-            .saturating_sub(usize::from(self.last_viewport_height));
-        if max_scroll == 0 {
-            self.auto_scroll = true;
-            self.scroll_from_top = 0;
-            return;
-        }
-        let cur = if self.auto_scroll {
-            max_scroll
-        } else {
-            self.scroll_from_top.min(max_scroll)
-        };
-        self.auto_scroll = false;
-        self.scroll_from_top = cur.saturating_sub(usize::from(lines));
+        self.viewport.scroll_up(lines);
     }
 
     pub fn scroll_down(&mut self, lines: u16) {
         self.selection.clear();
-        let max_scroll = self
-            .last_total_lines
-            .saturating_sub(usize::from(self.last_viewport_height));
-        let next = self.scroll_from_top.saturating_add(usize::from(lines));
-        if next >= max_scroll {
-            self.auto_scroll = true;
-            self.scroll_from_top = max_scroll;
-        } else {
-            self.scroll_from_top = next;
-        }
+        self.viewport.scroll_down(lines);
     }
 
     pub fn scroll_to_bottom(&mut self) {
         self.selection.clear();
-        self.auto_scroll = true;
-        self.scroll_from_top = self
-            .last_total_lines
-            .saturating_sub(usize::from(self.last_viewport_height));
+        self.viewport.scroll_to_bottom();
     }
 
     pub fn effective_scroll(&mut self, viewport_height: u16, total_lines: usize) -> usize {
-        self.last_viewport_height = viewport_height;
-        self.last_total_lines = total_lines;
-        let max_scroll = total_lines.saturating_sub(usize::from(viewport_height));
-        if self.auto_scroll {
-            self.scroll_from_top = max_scroll;
-        } else if max_scroll == 0 {
-            self.scroll_from_top = 0;
-            self.auto_scroll = true;
-        } else if self.scroll_from_top > max_scroll {
-            self.scroll_from_top = max_scroll;
-        }
-        self.scroll_from_top
+        self.viewport.effective_scroll(viewport_height, total_lines)
     }
-
-    pub fn reset_for_new_session(
-        &mut self,
-        session_id: impl Into<String>,
-        session_title: Option<String>,
-    ) {
-        self.session_id = session_id.into();
-        self.session_title = session_title;
-        self.pending_settings_model_pick = None;
-        self.overlay.resolve_all_approvals(ApprovalDecision::Deny);
-        self.items.clear();
-        self.draft = StepDraft::default();
-        self.tool_extras.clear();
-        self.item_cache.clear();
-        self.session_generation = self.session_generation.wrapping_add(1);
-        self.workspace_revision = self.workspace_revision.wrapping_add(1);
-        self.skills_revision = self.skills_revision.wrapping_add(1);
-        self.approval_revision = self.approval_revision.wrapping_add(1);
-        self.welcome_revision = self.welcome_revision.wrapping_add(1);
-        self.item_meta.clear();
-        self.user_items.clear();
-        self.call_indices.clear();
-        self.context_bytes = ContextBytes::default();
-        self.side_panel_data.files.clear();
-        self.side_panel_data.findings.clear();
-        self.side_panel.changed();
-        self.touched_files.clear();
-        self.anomalies.clear();
-        self.queue.clear();
-        self.activity = ActivityState::Idle;
-        self.always_allowed_tools.clear();
-        self.reveal.clear();
-        self.selection.clear();
-        self.total_usage = TokenUsage::default();
-        self.last_prompt_tokens = None;
-        self.last_step_start_ms = None;
-        self.last_ttft_ms = None;
-        self.ttft_history.clear();
-        self.tps.reset();
-        self.tps_history.clear();
-        self.inline_committed_items = 0;
-        self.inline_welcome_committed = false;
-        self.scroll_from_top = 0;
-        self.auto_scroll = true;
-        self.dismissed_mention = None;
-        self.last_turn_end_reason = None;
-        self.last_step_outcome = None;
-        self.last_program_status = None;
-        self.refresh_context_breakdown();
-        self.push_notice(
-            NoticeLevel::Info,
-            format!("已开启新会话 ({})", short_id(&self.session_id)),
-        );
-    }
-
-    /// 从投影后的纯会话视图重建界面对话流（供 `/tree` 分叉回溯与 `--resume` / `--continue` 使用）。
-    pub fn restore_session_view(&mut self, view: SessionViewData) {
-        self.reset_for_new_session(view.session_id, view.session_title);
-        // 清理 reset 推送的默认欢迎通知，由真实历史替代
-        self.items.clear();
-        self.item_meta.clear();
-        self.total_usage = view.total_usage;
-        self.last_prompt_tokens = view.last_prompt_tokens;
-
-        for item in view.items {
-            match item {
-                SessionReplayItem::User { text } => {
-                    self.push_item(ChatItem::User { text });
-                }
-                SessionReplayItem::ContextNotice { source, text } => {
-                    self.push_item(ChatItem::Notice {
-                        level: NoticeLevel::Info,
-                        text: summarize_context_notice_for_replay(&source, &text),
-                    });
-                }
-                SessionReplayItem::Notice { level, text } => {
-                    self.push_item(ChatItem::Notice { level, text });
-                }
-                SessionReplayItem::Compaction {
-                    summary,
-                    first_kept_seq,
-                } => {
-                    self.push_item(ChatItem::Notice {
-                        level: NoticeLevel::Info,
-                        text: format!("[上下文压缩（保留自 #{first_kept_seq}）]\n{summary}"),
-                    });
-                }
-                SessionReplayItem::Assistant { blocks } => {
-                    let mut reasoning = String::new();
-                    let mut text = String::new();
-                    let mut calls = Vec::new();
-                    for b in blocks {
-                        match b {
-                            ContentBlock::Reasoning { text: thinking } => {
-                                if !reasoning.is_empty() {
-                                    reasoning.push('\n');
-                                }
-                                reasoning.push_str(&thinking);
-                            }
-                            ContentBlock::Text { text: t } => text.push_str(&t),
-                            ContentBlock::ToolCall {
-                                id,
-                                name,
-                                arguments,
-                            } => calls.push((id, name, arguments)),
-                        }
-                    }
-                    if !reasoning.is_empty() || !text.is_empty() {
-                        self.push_item(ChatItem::Assistant { reasoning, text });
-                    }
-                    for (id, name, arguments) in calls {
-                        self.reserve_tool_call_id(&id);
-                        let args_summary = summarize_tool_args(&arguments);
-                        self.record_touched_file(&name, &arguments);
-                        self.tool_extras.insert(
-                            id.clone(),
-                            ToolExtraMeta {
-                                full_content: String::new(),
-                                diff_raw: None,
-                                full_args: arguments,
-                                inline_meta: None,
-                                exclude_from_context: false,
-                            },
-                        );
-                        self.push_item(ChatItem::ToolCall {
-                            id,
-                            name,
-                            args_summary,
-                            status: ToolState::Running,
-                            output_preview: String::new(),
-                        });
-                    }
-                }
-                SessionReplayItem::ToolResult {
-                    tool_call_id,
-                    content,
-                    is_error,
-                } => {
-                    let mut matched_name = String::new();
-                    let pos = self.call_indices.get(&tool_call_id).copied();
-                    if let Some(idx) = pos
-                        && let ChatItem::ToolCall {
-                            name,
-                            status,
-                            output_preview,
-                            ..
-                        } = &mut self.items[idx]
-                    {
-                        matched_name = name.clone();
-                        *status = if is_error {
-                            ToolState::Error
-                        } else {
-                            ToolState::Done
-                        };
-                        *output_preview =
-                            summarize_tool_result(&matched_name, &content, None, is_error);
-                    }
-                    let inline_meta = (!matched_name.is_empty())
-                        .then(|| extract_inline_meta(&matched_name, &content, None, is_error))
-                        .flatten();
-                    let ext = self.tool_extras.entry(tool_call_id).or_default();
-                    ext.full_content = content;
-                    ext.inline_meta = inline_meta;
-                    if let Some(idx) = pos {
-                        self.update_tool_size(idx);
-                    }
-                }
-                SessionReplayItem::BashExecution {
-                    command,
-                    output,
-                    exit_code,
-                    cancelled,
-                    exclude_from_context,
-                } => {
-                    let call_id = format!("bash-replay-{}", self.items.len());
-                    let status = if cancelled {
-                        ToolState::Blocked
-                    } else if exit_code.unwrap_or(0) != 0 {
-                        ToolState::Error
-                    } else {
-                        ToolState::Done
-                    };
-                    let display = format_bash_display(&output, exit_code, cancelled);
-                    let inline_meta = bash_inline_meta(exclude_from_context, exit_code, cancelled);
-                    self.apply_local_bash_completion(
-                        call_id,
-                        &command,
-                        exclude_from_context,
-                        display,
-                        status,
-                        inline_meta,
-                    );
-                }
-            }
-        }
-        self.push_notice(NoticeLevel::Info, view.finish_notice);
-        self.refresh_context_breakdown();
-        self.scroll_to_bottom();
-    }
-
-    pub fn open_session_tree_with(&mut self, entries: Vec<SessionTreeEntry>) {
-        if entries.is_empty() {
-            self.push_notice(NoticeLevel::Info, "当前会话尚无事件记录");
-            return;
-        }
-        self.overlay.open_session_tree(entries);
-    }
-
-    /// 入队并把选择器自动定位到新条目：消息一旦入队，就能立即用 ↑ 撤回编辑。
-    pub(super) fn enqueue_prompt_with_images(
-        &mut self,
-        prompt: String,
-        images: Vec<(String, ImageAttachment)>,
-    ) {
-        let _id = self.queue.enqueue(prompt, images);
-        self.set_flash(format!(
-            "已加入队列 (共 {} 条待发)，↑ 可撤回编辑",
-            self.queue.len()
-        ));
-    }
-
-    pub fn reject_unsupported_images_notice(&mut self) {
-        let model = self.active_model_label();
-        let msg = format!(
-            "当前模型 {model} 不支持图片输入，请按 Ctrl+L 切换支持视觉的模型或删除图片占位符后重试"
-        );
-        self.set_flash(msg.clone());
-        self.push_notice(NoticeLevel::Error, msg);
-    }
-
-    /// 出队唯一入口：`prepare_submit`、选择器与 `runner` 的自动续发都走这里，
-    /// 两处各自 `remove(0)` 会重复发送。
-    pub fn dequeue_prompt(&mut self, id: u64) -> Option<QueuedPrompt> {
-        self.queue.dequeue_by_id(id)
-    }
-
-    /// 取出队首一条；`runner` 在上一轮成功收尾后调用它继续发送。
-    pub fn dequeue_next(&mut self) -> Option<QueuedPrompt> {
-        self.queue.dequeue_next()
-    }
-
-    /// 把队列项撤回输入框：草稿为空则直接填入，非空则与草稿交换。
-    /// 交换而非覆盖，是为了不丢主人已经写下的字；两者互斥，保证同一段文字只在一处。
-    pub(super) fn retract_queued(&mut self, id: u64) -> bool {
-        if !self.queue.items().iter().any(|item| item.id == id) {
-            return false;
-        }
-        let had_draft = !self.input.text().trim().is_empty() || self.input.has_images();
-        let (draft_raw, draft_images) = if had_draft {
-            self.input.take_with_images()
-        } else {
-            (String::new(), Vec::new())
-        };
-        let Some((text, images)) = self.queue.retract_by_id(id, &draft_raw, draft_images) else {
-            return false;
-        };
-        self.input.restore_queued_draft(text, images);
-        if had_draft {
-            self.set_flash("已交换：草稿已存入队尾");
-        } else {
-            self.set_flash("已撤回队列项，Enter 重新发送");
-        }
-        self.sync_input_completion_overlay();
-        true
-    }
-
-    /// 丢弃选中的队列项（不发送）。
-    pub(super) fn discard_queued(&mut self, id: u64) -> bool {
-        let dropped = self.queue.discard_by_id(id);
-        if dropped {
-            self.set_flash("已丢弃队列项");
-        }
-        dropped
-    }
-
-    pub(super) fn prompt_action(
-        text: String,
-        images: Vec<ImageAttachment>,
-        steer: bool,
-    ) -> AppAction {
-        match (steer, images.is_empty()) {
-            (true, true) => AppAction::SteerPrompt(text),
-            (true, false) => AppAction::SteerPromptWithImages { text, images },
-            (false, true) => AppAction::SubmitPrompt(text),
-            (false, false) => AppAction::SubmitPromptWithImages { text, images },
-        }
-    }
-
-    pub(super) fn dispatch_queued_item(
-        &mut self,
-        item: QueuedPrompt,
-        steer: bool,
-        flash: Option<&str>,
-    ) -> AppAction {
-        if !item.images.is_empty() && !self.active_model_supports_images() {
-            self.input.restore_queued_draft(item.text, item.images);
-            self.reject_unsupported_images_notice();
-            return AppAction::None;
-        }
-        if let Some(msg) = flash {
-            self.set_flash(msg);
-        }
-        if !steer {
-            self.push_user_message(&item.text);
-        }
-        let images = item.images.into_iter().map(|(_, img)| img).collect();
-        Self::prompt_action(item.text, images, steer)
-    }
-
-    /// 立即发送队首：打断当前回合，在 `RunFinished` 后直接发出。
-    pub(super) fn steer_queue_head(&mut self) -> AppAction {
-        let Some(item) = self.dequeue_next() else {
-            return AppAction::None;
-        };
-        self.dispatch_queued_item(item, true, Some("⚡ 正在中断当前回合并立即发送队列消息…"))
-    }
-
-    /// 空闲时把队首当作普通消息发出（唤醒中断后滞留的队列）。
-    pub(super) fn submit_queue_head(&mut self) -> AppAction {
-        let Some(item) = self.dequeue_next() else {
-            return AppAction::None;
-        };
-        self.dispatch_queued_item(item, false, None)
-    }
-}
-
-fn summarize_context_notice_for_replay(source: &str, text: &str) -> String {
-    if source == "skill-catalog" {
-        return "[skill-catalog] 已加载可用技能目录".to_string();
-    }
-    if source == FILE_MENTIONS_SOURCE {
-        let mut refs = Vec::new();
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if (trimmed.starts_with("<attached-file ")
-                || trimmed.starts_with("<attached-directory ")
-                || trimmed.starts_with("<attached-image "))
-                && let Some(p_start) = trimmed.find("path=\"")
-            {
-                let after = &trimmed[p_start + 6..];
-                if let Some(p_end) = after.find('"') {
-                    let path = &after[..p_end];
-                    if !path.is_empty() && !refs.iter().any(|r| r == path) {
-                        refs.push(path.to_string());
-                    }
-                }
-            }
-        }
-        return if refs.is_empty() {
-            "[file-mentions] 已附加引用内容".to_string()
-        } else {
-            format!("[file-mentions] 已附加引用：{}", refs.join(", "))
-        };
-    }
-    if source == "agent-instructions" {
-        let mut paths = Vec::new();
-        for line in text.lines() {
-            let extracted = line
-                .strip_prefix("Instructions from: ")
-                .or_else(|| line.strip_prefix("Additional instructions from: "))
-                .or_else(|| line.strip_prefix("Updated instructions from: "))
-                .or_else(|| line.strip_prefix("Instructions removed: "));
-            if let Some(rest) = extracted {
-                let path_part = rest.split(" (").next().unwrap_or(rest).trim();
-                if !path_part.is_empty() && !paths.iter().any(|p| p == path_part) {
-                    paths.push(path_part.to_string());
-                }
-            }
-        }
-        return if paths.is_empty() {
-            format!(
-                "[{source}] {}",
-                truncate_display(&text.replace('\n', " "), 96)
-            )
-        } else {
-            format!("[{source}] 已加载指令：{}", paths.join(", "))
-        };
-    }
-    if source == "environment-context" {
-        let extract_tag = |tag: &str| -> Option<&str> {
-            let open = format!("<{tag}>");
-            let close = format!("</{tag}>");
-            let rest = text.split_once(&open)?.1;
-            let val = rest.split_once(&close)?.0.trim();
-            (!val.is_empty()).then_some(val)
-        };
-        return match (extract_tag("cwd"), extract_tag("current_date")) {
-            (Some(cwd), Some(date)) => format!("[{source}] {cwd} ({date})"),
-            (Some(cwd), None) => format!("[{source}] {cwd}"),
-            (None, Some(date)) => format!("[{source}] ({date})"),
-            (None, None) => format!("[{source}] 已注入运行环境上下文"),
-        };
-    }
-    format!("[{source}] {text}")
 }

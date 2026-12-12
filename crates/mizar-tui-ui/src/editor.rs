@@ -32,6 +32,7 @@ struct PasteEntry {
     token: String,
     raw: Arc<str>,
     image: Option<Arc<ImageAttachment>>,
+    image_id: u64,
 }
 
 const PASTE_COLLAPSE_MIN_LINES: usize = 8;
@@ -154,6 +155,7 @@ pub struct TextInput {
     kill_ring: String,
     paste_seq: usize,
     image_seq: usize,
+    next_image_id: u64,
     pastes: HashMap<String, PasteEntry>,
     text_revision: u64,
     layout_cache: Option<CachedInputLayout>,
@@ -192,27 +194,37 @@ impl TextInput {
                 .any(|entry| entry.image.is_none() && self.text.contains(&entry.token))
     }
 
-    fn positioned_images(&self) -> Vec<(String, Arc<ImageAttachment>)> {
+    fn alloc_image_id(&mut self) -> u64 {
+        self.next_image_id = self.next_image_id.wrapping_add(1).max(1);
+        self.next_image_id
+    }
+
+    // 排序时借用令牌和附件，只有提交或交给后台工作时才获取所有权。
+    fn positioned_images(&self) -> impl Iterator<Item = (u64, &str, &Arc<ImageAttachment>)> {
         let mut positioned = Vec::new();
         for entry in self.pastes.values() {
             let Some(img) = entry.image.as_ref() else {
                 continue;
             };
             for (pos, _) in self.text.match_indices(&entry.token) {
-                positioned.push((pos, entry.token.clone(), img.clone()));
+                positioned.push((pos, entry.image_id, entry.token.as_str(), img));
             }
         }
-        positioned.sort_by_key(|(pos, _, _)| *pos);
+        positioned.sort_by_key(|(pos, _, _, _)| *pos);
         positioned
             .into_iter()
-            .map(|(_, token, img)| (token, img))
+            .map(|(_, id, token, img)| (id, token, img))
+    }
+
+    pub(crate) fn active_image_refs(&self) -> Vec<(u64, &Arc<ImageAttachment>)> {
+        self.positioned_images()
+            .map(|(id, _, image)| (id, image))
             .collect()
     }
 
     pub fn active_images(&self) -> Vec<(String, ImageAttachment)> {
         self.positioned_images()
-            .into_iter()
-            .map(|(token, image)| (token, (*image).clone()))
+            .map(|(_, token, image)| (token.to_owned(), image.as_ref().clone()))
             .collect()
     }
 
@@ -310,7 +322,10 @@ impl TextInput {
 
     /// 提取展开后的文本与当前编辑器内按顺序排列的所有有效图片附件，随后清空草稿状态。
     pub fn take_with_images(&mut self) -> (String, Vec<(String, ImageAttachment)>) {
-        let images = self.positioned_images();
+        let images: Vec<_> = self
+            .positioned_images()
+            .map(|(_, token, image)| (token.to_owned(), Arc::clone(image)))
+            .collect();
         let out = self.take();
         (
             out,
@@ -339,6 +354,18 @@ impl TextInput {
         if self.history.last().map(String::as_str) != Some(trimmed) {
             Arc::make_mut(&mut self.history).push(trimmed.to_string());
         }
+    }
+
+    /// 外部编辑器收到的是展开后的正文；只保留编辑前后都存在的图片令牌。
+    pub fn apply_external_edit(&mut self, value: &str) {
+        self.push_undo();
+        self.pastes.retain(|token, entry| {
+            entry.image.is_some() && self.text.contains(token) && value.contains(token)
+        });
+        self.text_revision = self.text_revision.wrapping_add(1);
+        self.text = value.to_owned();
+        self.cursor = self.text.len();
+        self.history_nav = HistoryNavState::Inactive;
     }
 
     pub fn set_text_end(&mut self, value: &str) {
@@ -375,12 +402,14 @@ impl TextInput {
         self.pastes.clear();
         self.image_seq = images.len();
         for (token, image) in images {
+            let image_id = self.alloc_image_id();
             self.pastes.insert(
                 token.clone(),
                 PasteEntry {
                     token,
                     raw: Arc::default(),
                     image: Some(Arc::new(image)),
+                    image_id,
                 },
             );
         }
@@ -424,12 +453,14 @@ impl TextInput {
                 break candidate;
             }
         };
+        let image_id = self.alloc_image_id();
         self.pastes.insert(
             token.clone(),
             PasteEntry {
                 token: token.clone(),
                 raw: Arc::default(),
                 image: Some(Arc::new(image)),
+                image_id,
             },
         );
         self.text_revision = self.text_revision.wrapping_add(1);
@@ -461,6 +492,7 @@ impl TextInput {
                     token: token.clone(),
                     raw: normalized.into(),
                     image: None,
+                    image_id: 0,
                 },
             );
             self.text_revision = self.text_revision.wrapping_add(1);

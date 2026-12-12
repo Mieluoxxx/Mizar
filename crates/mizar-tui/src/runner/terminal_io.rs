@@ -64,6 +64,16 @@ pub(super) struct ManagedTerminal {
 }
 
 impl ManagedTerminal {
+    /// 离开 Inline 前只抹除当前活动视口，保留已提交到原生滚动缓冲的内容。
+    pub(super) fn clear_inline_viewport(&mut self) -> io::Result<()> {
+        use ratatui::backend::{Backend, ClearType};
+        let origin = self.terminal.get_frame().area().as_position();
+        let backend = self.terminal.backend_mut();
+        backend.set_cursor_position(origin)?;
+        backend.clear_region(ClearType::AfterCursor)?;
+        backend.flush()
+    }
+
     pub(super) fn draw_synced(&mut self, app: &mut AppState) -> io::Result<()> {
         self.terminal
             .backend_mut()
@@ -78,7 +88,7 @@ impl ManagedTerminal {
             .terminal
             .draw(|frame| {
                 render(frame, app);
-                let map = Arc::new(app.link_map.clone());
+                let map = Arc::new(app.frame.link_map.clone());
                 let track_drawn = !map.is_empty() || !prev_links.is_empty();
                 link_handle.begin_screen_frame(Arc::clone(&map), track_drawn);
                 curr_links = map;
@@ -86,12 +96,12 @@ impl ManagedTerminal {
             .map(|_| ());
         let patch_res = if draw_res.is_ok() {
             let res = self.terminal.backend_mut().patch_unchanged_link_cells(
-                app.last_buffer.as_ref(),
+                app.frame.last_buffer.as_ref(),
                 &self.prev_links,
                 &curr_links,
             );
             if !app.features.selection && curr_links.is_empty() {
-                app.last_buffer = None;
+                app.frame.last_buffer = None;
             }
             self.prev_links = curr_links;
             res
@@ -136,22 +146,34 @@ pub(super) fn handle_term_event_dirty(app: &mut AppState, ev: TermEvent) -> (App
                 }
                 let prev = (
                     app.side_panel.hovered_divider,
-                    app.hovered_rail_row,
-                    app.hovered_link_group,
+                    app.frame.hovered_rail_row,
+                    app.frame.hovered_link_group,
                 );
                 let act = app.handle_mouse(mouse);
                 let dirty = act != AppAction::None
                     || app.overlay.is_open()
                     || (
                         app.side_panel.hovered_divider,
-                        app.hovered_rail_row,
-                        app.hovered_link_group,
+                        app.frame.hovered_rail_row,
+                        app.frame.hovered_link_group,
                     ) != prev;
                 return (act, dirty);
             }
             (app.handle_mouse(mouse), true)
         }
         TermEvent::Paste(data) => {
+            if (app.features.trajectory_view && app.trajectory_scene.open) || app.overlay.is_modal()
+            {
+                return (AppAction::None, false);
+            }
+            if app.features.clipboard {
+                if data.is_empty() {
+                    return (AppAction::PasteClipboard, true);
+                }
+                if crate::clipboard::looks_like_path(&data) && app.accepts_image_paste() {
+                    return (AppAction::PastePathCandidate(data), true);
+                }
+            }
             app.handle_paste(&data);
             (AppAction::None, true)
         }
@@ -177,7 +199,7 @@ pub(super) fn process_loop_ui_msg_dirty(
         LoopClientMsg::Bus(UiEvent::TextDelta { .. } | UiEvent::ReasoningDelta { .. })
     );
     let had_assistant = matches!(app.items().last(), Some(ChatItem::Assistant { .. }));
-    let prev_reveal_gen = app.reveal.generation();
+    let prev_reveal_gen = app.metrics.reveal.generation();
 
     let action = super::process_loop_ui_msg(app, task_state, msg);
     if action != AppAction::None {
@@ -185,10 +207,10 @@ pub(super) fn process_loop_ui_msg_dirty(
     }
 
     let can_defer_to_reveal = is_delta
-        && app.reveal.enabled
+        && app.metrics.reveal.enabled
         && app.is_busy()
         && had_assistant
-        && app.reveal.generation() == prev_reveal_gen;
+        && app.metrics.reveal.generation() == prev_reveal_gen;
     (AppAction::None, !can_defer_to_reveal)
 }
 
@@ -260,7 +282,7 @@ pub(super) fn flush_inline_scrollback(
     managed: &mut ManagedTerminal,
     app: &mut AppState,
 ) -> io::Result<bool> {
-    if app.inline_committed_items >= app.items().len() {
+    if app.viewport.inline_committed_items >= app.items().len() {
         return Ok(false);
     }
     let size = managed.terminal.size()?;
@@ -268,7 +290,7 @@ pub(super) fn flush_inline_scrollback(
     let batch_size = usize::from(size.height.saturating_sub(2).clamp(4, 24));
 
     // 首次写入原生 scrollback 时先写入欢迎页序言（含 1 行尾空行），切回全屏再返 Inline 不重复追加
-    if !app.inline_welcome_committed {
+    if !app.viewport.inline_welcome_committed {
         let welcome_scope = next_inline_scope(managed);
         let welcome_lines: Vec<(u32, RenderedLine)> =
             build_welcome_lines_for_scrollback(app, width)
@@ -278,12 +300,12 @@ pub(super) fn flush_inline_scrollback(
         for chunk in welcome_lines.chunks(batch_size) {
             insert_scrollback_batch(managed, chunk)?;
         }
-        app.inline_welcome_committed = true;
+        app.viewport.inline_welcome_committed = true;
     }
 
     let mut batch: Vec<(u32, RenderedLine)> = Vec::with_capacity(batch_size);
     let mut emitted = 0usize;
-    for idx in app.inline_committed_items..app.items().len() {
+    for idx in app.viewport.inline_committed_items..app.items().len() {
         let scope_id = next_inline_scope(managed);
         let lines = build_item_lines_for_scrollback_at(
             app.items(),
@@ -307,13 +329,13 @@ pub(super) fn flush_inline_scrollback(
             if !batch.is_empty() {
                 insert_scrollback_batch(managed, &batch)?;
             }
-            app.inline_committed_items = idx + 1;
-            return Ok(app.inline_committed_items < app.items().len());
+            app.viewport.inline_committed_items = idx + 1;
+            return Ok(app.viewport.inline_committed_items < app.items().len());
         }
     }
     if !batch.is_empty() {
         insert_scrollback_batch(managed, &batch)?;
     }
-    app.inline_committed_items = app.items().len();
+    app.viewport.inline_committed_items = app.items().len();
     Ok(false)
 }

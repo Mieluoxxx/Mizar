@@ -9,6 +9,9 @@
 use std::io::Write;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
@@ -102,6 +105,17 @@ impl SelectionGeometry {
             return Some((SelectionPane::Input, r));
         }
         None
+    }
+
+    /// 选区保存的是屏幕坐标，布局改变后不能用旧边界解释新缓冲。
+    pub(crate) fn matches_selection(&self, sel: &SelectionState) -> bool {
+        let rect = match sel.pane {
+            Some(SelectionPane::Chat) => self.chat_rect,
+            Some(SelectionPane::SidePanel) => self.side_panel_rect,
+            Some(SelectionPane::Input) => self.input_rect,
+            None => return true,
+        };
+        rect.is_some() && rect == sel.fence
     }
 
     pub fn row_meta(&self, pane: SelectionPane, row: u16) -> Option<&SelectableRowSpan> {
@@ -414,6 +428,9 @@ pub fn extract_selected_text(
 ) -> Option<String> {
     let (start, end) = sel.normalized_bounds()?;
     let pane = sel.pane?;
+    if !geom.matches_selection(sel) {
+        return None;
+    }
     let fence = sel.fence.unwrap_or(buf.area);
 
     let mut out = String::new();
@@ -449,6 +466,11 @@ pub fn extract_selected_text(
                 break;
             }
             let sym = buf[(col, row)].symbol();
+            // 图形协议的首格可能包含整张图片的传输序列；Kitty 其余格是 Unicode 占位符。
+            if sym.contains(['\x1b', '\u{10EEEE}']) {
+                col += 1;
+                continue;
+            }
             let step = display_width(sym).max(1) as u16;
             // 剥除 pi-emphasis 的 Nerd Font 圆角胶囊帽（复制保持纯文本，对齐 pi-emphasis 约定）
             if sym == "\u{e0b6}" || sym == "\u{e0b4}" {
@@ -483,7 +505,7 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
         return Ok(());
     }
     // 1. 发送 OSC 52（支持 Ghostty / Kitty / WezTerm / iTerm2 / Windows Terminal / SSH）
-    let b64 = encode_base64(text.as_bytes());
+    let b64 = STANDARD.encode(text.as_bytes());
     let mut stdout = std::io::stdout();
     let _ = write!(stdout, "\x1b]52;c;{b64}\x07");
     let _ = stdout.flush();
@@ -526,28 +548,4 @@ fn write_native_clipboard(text: &str) -> std::io::Result<()> {
         }
     }
     Ok(())
-}
-
-pub(crate) fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((triple >> 6) & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(triple & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
 }

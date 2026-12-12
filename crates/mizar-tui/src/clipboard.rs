@@ -168,9 +168,92 @@ fn parse_file_uri_or_path(s: &str) -> Option<PathBuf> {
             .or_else(|| rest.starts_with('/').then_some(rest))?;
         let decoded = percent_decode_utf8(path_part);
         (!decoded.is_empty()).then(|| PathBuf::from(decoded))
+    } else if let Some(rest) = s.strip_prefix("~/") {
+        let home = std::env::var_os("HOME")?;
+        Some(PathBuf::from(home).join(rest))
     } else {
         s.starts_with('/').then(|| PathBuf::from(s))
     }
+}
+
+/// 快速排除普通文本。终端事件分派中不访问文件系统。
+pub(crate) fn looks_like_path(raw: &str) -> bool {
+    if raw.len() > 8192 {
+        return false;
+    }
+    let start = raw.trim_start().trim_start_matches(['\'', '"']);
+    start.starts_with('/') || start.starts_with("~/") || start.starts_with("file://")
+}
+
+/// 只做语法解析，保留原文供后台读取失败时整体回退。未转义的空格也可以是单个文件名的一部分。
+pub(crate) fn pasted_path_candidates(raw: &str) -> Option<Vec<PathBuf>> {
+    if !looks_like_path(raw) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if let Some(tokens) = split_shell_path_tokens(trimmed)
+        && !tokens.is_empty()
+        && let Some(paths) = tokens
+            .iter()
+            .map(|s| parse_file_uri_or_path(s))
+            .collect::<Option<Vec<_>>>()
+    {
+        return Some(paths);
+    }
+    if trimmed.contains(['\r', '\n']) {
+        return None;
+    }
+    parse_file_uri_or_path(trimmed).map(|path| vec![path])
+}
+
+fn split_shell_path_tokens(input: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for ch in input.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => escaped = true,
+                _ => current.push(ch),
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '\\' => escaped = true,
+            c if c.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    if in_single || in_double || escaped {
+        return None;
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    Some(tokens)
 }
 
 fn percent_decode_utf8(input: &str) -> String {

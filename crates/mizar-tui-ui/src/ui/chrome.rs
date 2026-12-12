@@ -1,10 +1,11 @@
 //! 输入框、排队待发送条与底部状态栏渲染。
 
 use ratatui::Frame;
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::{Position, Rect, Size};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders};
+use ratatui_image::Image as TerminalImage;
 
 use super::{BRAILLE_SPINNER, color_to_rgb8, effort_color, format_effort_label};
 use crate::app::{
@@ -96,10 +97,12 @@ pub(super) fn render_input_box(
     frame: &mut Frame<'_>,
     area: Rect,
     inner_w: u16,
+    thumb_gap: u16,
+    thumb_inner_h: u16,
     app: &mut AppState,
-) {
+) -> Option<(Rect, u16)> {
     if area.width < 3 || area.height < 3 {
-        return;
+        return None;
     }
     let bash_mode = app.bash_mode();
     let effort_col = effort_color(&app.theme, app.reasoning_effort);
@@ -119,7 +122,7 @@ pub(super) fn render_input_box(
     // High/XHigh/Max 推理强度切换点火扫描波（1.2s 内沿边框做 OKLab 色彩脉冲）
     let mut ignition_progress: Option<f64> = None;
     if bash_mode.is_none()
-        && let Some(started) = app.effort_ignition_at
+        && let Some(started) = app.metrics.effort_ignition_at
     {
         let elapsed_ms = started.elapsed().as_millis();
         if elapsed_ms < IGNITION_DURATION.as_millis() {
@@ -137,7 +140,7 @@ pub(super) fn render_input_box(
     }
 
     let theme = &app.theme;
-    let spinner = BRAILLE_SPINNER[app.spinner_tick % BRAILLE_SPINNER.len()];
+    let spinner = BRAILLE_SPINNER[app.metrics.spinner_tick % BRAILLE_SPINNER.len()];
     let mut left_spans: Vec<Span<'static>> = Vec::new();
     match bash_mode {
         Some(BashInputMode::Context) => {
@@ -186,7 +189,7 @@ pub(super) fn render_input_box(
                         .fg(theme.warning)
                         .add_modifier(Modifier::BOLD),
                 ));
-                if let Some(tps) = app.tps.rate() {
+                if let Some(tps) = app.metrics.tps.rate() {
                     left_spans.push(Span::styled(
                         format!(" · {tps:.1}t/s"),
                         Style::default().fg(theme.info),
@@ -309,49 +312,157 @@ pub(super) fn render_input_box(
     }
 
     if inner.width == 0 || inner.height == 0 {
-        return;
+        return None;
     }
+
+    let thumb_card_h = if thumb_inner_h > 0 {
+        thumb_inner_h + 2
+    } else {
+        0
+    };
+    let thumb_reserved = if thumb_card_h > 0 && inner.height > thumb_gap + thumb_card_h {
+        thumb_gap + thumb_card_h
+    } else {
+        0
+    };
+    let text_rect = Rect::new(
+        inner.x,
+        inner.y,
+        inner.width,
+        inner.height.saturating_sub(thumb_reserved).max(1),
+    );
+    app.frame.selection_geom.input_rect = Some(text_rect);
 
     let is_overlay_modal = app.overlay.is_modal();
     let is_empty = app.input.is_empty();
     let theme = &app.theme;
-    let selection_geom = &mut app.selection_geom;
+    let selection_geom = &mut app.frame.selection_geom;
     let layout = app.input.layout_cached(inner_w);
     let scroll_y = layout
         .cursor_row
-        .saturating_sub(usize::from(inner.height.saturating_sub(1)));
+        .saturating_sub(usize::from(text_rect.height.saturating_sub(1)));
     let buf = frame.buffer_mut();
 
     if is_empty {
-        let placeholder = truncate_display("输入消息、/ 命令或 @ 文件引用…", inner.width as usize);
+        let placeholder =
+            truncate_display("输入消息、/ 命令或 @ 文件引用…", text_rect.width as usize);
         buf.set_stringn(
-            inner.x,
-            inner.y,
+            text_rect.x,
+            text_rect.y,
             placeholder,
-            inner.width as usize,
+            text_rect.width as usize,
             Style::default().fg(theme.text_dim),
         );
     } else {
-        for row_off in 0..inner.height {
+        for row_off in 0..text_rect.height {
             let line_idx = scroll_y + usize::from(row_off);
             let Some(line_str) = layout.line(line_idx) else {
                 break;
             };
-            let y = inner.y + row_off;
+            let y = text_rect.y + row_off;
             let line = render_input_line_with_paste_pills(line_str, theme);
-            let (end, _) = buf.set_line(inner.x, y, &line, inner.width);
-            let col_end = end.max(inner.x + 1);
-            selection_geom.push_row(SelectionPane::Input, y, inner.x, col_end, false);
+            let (end, _) = buf.set_line(text_rect.x, y, &line, text_rect.width);
+            let col_end = end.max(text_rect.x + 1);
+            selection_geom.push_row(SelectionPane::Input, y, text_rect.x, col_end, false);
         }
     }
 
     // 居中模态浮层打开时不把物理光标抢回到输入框
     if !is_overlay_modal {
         let rel_row = layout.cursor_row.saturating_sub(scroll_y);
-        if rel_row < usize::from(inner.height) {
-            let cursor_x = inner.x + layout.cursor_col.min(inner.width.saturating_sub(1));
-            let cursor_y = inner.y + rel_row as u16;
+        if rel_row < usize::from(text_rect.height) {
+            let cursor_x = text_rect.x + layout.cursor_col.min(text_rect.width.saturating_sub(1));
+            let cursor_y = text_rect.y + rel_row as u16;
             frame.set_cursor_position(Position::new(cursor_x, cursor_y));
+        }
+    }
+
+    if thumb_reserved > 0 {
+        let thumb_rect = Rect::new(
+            inner.x,
+            text_rect.y + text_rect.height + thumb_gap,
+            inner.width,
+            thumb_card_h,
+        );
+        Some((thumb_rect, thumb_inner_h))
+    } else {
+        if !app.input.has_images() {
+            app.image_previews.clear();
+        }
+        None
+    }
+}
+
+pub(super) fn render_image_thumb_strip(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    card_inner_h: u16,
+    occluded: Option<Rect>,
+    app: &mut AppState,
+) {
+    let entries = app.input.active_image_refs();
+    app.image_previews
+        .retain_ids(|id| entries.iter().any(|(active, _)| *active == id));
+    if entries.is_empty() || area.width < 6 || area.height < 4 {
+        return;
+    }
+
+    let intersects_overlay =
+        |rect: Rect| occluded.is_some_and(|box_rect| rect.intersects(box_rect));
+    let card_inner_w = app.image_previews.square_inner_width(card_inner_h);
+    let card_w = card_inner_w + 2;
+    let card_h = card_inner_h + 2;
+    let gap = 1u16;
+    let border_style = Style::default().fg(app.theme.border);
+    let dim_style = Style::default().fg(app.theme.text_dim);
+
+    let mut x = area.x;
+    let max_x = area.x + area.width;
+    let mut rendered = 0usize;
+
+    for (id, attachment) in &entries {
+        if x + card_w > max_x {
+            break;
+        }
+        let card_rect = Rect::new(x, area.y, card_w, card_h);
+        if !intersects_overlay(card_rect) {
+            let card_block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(border_style);
+            let inner = card_block.inner(card_rect);
+            frame.render_widget(card_block, card_rect);
+
+            if let Some(proto) = app.image_previews.get_or_request(
+                *id,
+                attachment,
+                Size::new(inner.width, inner.height),
+            ) {
+                let sz = proto.size();
+                let dx = inner.width.saturating_sub(sz.width) / 2;
+                let dy = inner.height.saturating_sub(sz.height) / 2;
+                let img_rect = Rect::new(
+                    inner.x + dx,
+                    inner.y + dy,
+                    sz.width.min(inner.width),
+                    sz.height.min(inner.height),
+                );
+                frame.render_widget(TerminalImage::new(proto), img_rect);
+            }
+        }
+
+        rendered += 1;
+        x = x.saturating_add(card_w + gap);
+    }
+
+    let overflow = entries.len().saturating_sub(rendered);
+    if overflow > 0 && x < max_x {
+        let badge = format!("+{overflow}");
+        let mid_y = area.y + card_h / 2;
+        let badge_w = (badge.len() as u16).min(max_x - x);
+        if !intersects_overlay(Rect::new(x, mid_y, badge_w, 1)) {
+            frame
+                .buffer_mut()
+                .set_stringn(x, mid_y, &badge, (max_x - x) as usize, dim_style);
         }
     }
 }
@@ -483,13 +594,13 @@ pub(super) fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &mut App
         }
     } else {
         let mut badges: Vec<(&'static str, ratatui::style::Color)> = Vec::new();
-        if app.screen_mode == ScreenMode::Inline {
+        if app.viewport.screen_mode == ScreenMode::Inline {
             badges.push(("[Inline · F3]", theme.info));
         }
-        if !app.mouse_capture_enabled {
+        if !app.viewport.mouse_capture_enabled {
             badges.push(("[原生选区 · F2]", theme.info));
         }
-        if !app.auto_scroll {
+        if !app.viewport.auto_scroll {
             badges.push(("[回看中 · End]", theme.info));
         }
 

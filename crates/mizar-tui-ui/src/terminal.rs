@@ -14,7 +14,9 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 
-use crate::selection::encode_base64;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+
 use crate::theme::{Rgb8, TerminalColors};
 
 pub const BEGIN_SYNCHRONIZED_OUTPUT: &str = "\x1b[?2026h";
@@ -81,7 +83,7 @@ pub fn format_osc_7501(
         let trimmed = cleaned.trim();
         if !trimmed.is_empty() {
             let truncated = &trimmed[..trimmed.floor_char_boundary(1024)];
-            let b64 = encode_base64(truncated.as_bytes());
+            let b64 = STANDARD.encode(truncated.as_bytes());
             parts.push(format!("msg={b64}"));
         }
     }
@@ -158,28 +160,40 @@ pub fn install_panic_hook() {
     });
 }
 
-/// 在 raw mode 下以最多 `timeout` 毫秒非阻塞探测终端背景色（OSC 11 + DA1 哨兵）。
-/// 在不支持或超时的终端中安全回退为 `TerminalColors::default()`，绝不阻塞启动。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TerminalGraphicsCaps {
+    pub kitty: bool,
+    pub sixel: bool,
+    pub cell_size: Option<(u16, u16)>,
+}
+
+/// 在 raw mode 下以单次原子批量探测终端配色（OSC 10/11/4）、图形协议（Kitty/Sixel）与单元格像素尺寸。
+/// 全部 OSC 查询使用 ST (`ESC \`) 终止以避免迟到回复产生 BEL (`Ctrl+G`)，并以单一 DA1 作为结束哨兵。
 #[cfg(unix)]
-pub fn probe_terminal_colors(timeout: Duration) -> TerminalColors {
+pub fn probe_terminal_capabilities(timeout: Duration) -> (TerminalColors, TerminalGraphicsCaps) {
     use std::os::fd::AsRawFd;
 
+    let skip_kitty_sixel = std::env::var_os("WEZTERM_EXECUTABLE").is_some_and(|s| !s.is_empty())
+        || std::env::var_os("KONSOLE_VERSION").is_some_and(|s| !s.is_empty());
+
     let mut out = io::stdout();
-    // 发送 OSC 10 (前景色) + OSC 11 (背景色) + OSC 4 (16 色板) + DA1 (\x1b[c) 作为有序结束哨兵
-    let mut query = String::from("\x1b]10;?\x07\x1b]11;?\x07");
+    let mut query = String::from("\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
     for slot in 0..16u8 {
-        query.push_str(&format!("\x1b]4;{slot};?\x07"));
+        query.push_str(&format!("\x1b]4;{slot};?\x1b\\"));
     }
-    query.push_str("\x1b[c");
+    if !skip_kitty_sixel {
+        query.push_str("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+    }
+    query.push_str("\x1b[16t\x1b[c");
     if out.write_all(query.as_bytes()).is_err() || out.flush().is_err() {
-        return TerminalColors::default();
+        return (TerminalColors::default(), TerminalGraphicsCaps::default());
     }
 
     let stdin = io::stdin();
     let fd = stdin.as_raw_fd();
     let deadline = Instant::now() + timeout;
-    let mut buf = Vec::with_capacity(256);
-    let mut chunk = [0u8; 256];
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
 
     #[repr(C)]
     struct PollFd {
@@ -197,17 +211,26 @@ pub fn probe_terminal_colors(timeout: Duration) -> TerminalColors {
         fn read(fd: std::os::raw::c_int, buf: *mut std::os::raw::c_void, count: usize) -> isize;
     }
 
+    let mut saw_da1 = false;
     while Instant::now() < deadline {
         let rem_ms = deadline
             .saturating_duration_since(Instant::now())
             .as_millis()
             .min(i32::MAX as u128) as i32;
+        let wait_ms = if saw_da1 {
+            // DA1 之后短暂静默抽干，防止异步/分片回复泄漏到 EventStream
+            let s = String::from_utf8_lossy(&buf);
+            let grace = if s.contains("10;rgb:") { 5 } else { 25 };
+            rem_ms.min(grace)
+        } else {
+            rem_ms
+        };
         let mut pfd = PollFd {
             fd,
             events: POLLIN_EVENT,
             revents: 0,
         };
-        let ready = unsafe { poll(&mut pfd, 1, rem_ms) };
+        let ready = unsafe { poll(&mut pfd, 1, wait_ms) };
         if ready <= 0 {
             break;
         }
@@ -216,19 +239,85 @@ pub fn probe_terminal_colors(timeout: Duration) -> TerminalColors {
             break;
         }
         buf.extend_from_slice(&chunk[..n as usize]);
-        let s = String::from_utf8_lossy(&buf);
-        // 收到 DA1 响应 (`ESC [ ? ... c`) 即说明前面所有 OSC 回复已到达完毕
-        if s.contains("\x1b[?") && s.ends_with('c') {
-            break;
+        if !saw_da1 && find_da1_params(&String::from_utf8_lossy(&buf)).is_some() {
+            saw_da1 = true;
         }
     }
 
-    parse_osc_colors_response(&String::from_utf8_lossy(&buf))
+    let raw = String::from_utf8_lossy(&buf);
+    let colors = parse_osc_colors_response(&raw);
+    let graphics = parse_graphics_caps_response(&raw, skip_kitty_sixel);
+    (colors, graphics)
 }
 
 #[cfg(not(unix))]
-pub fn probe_terminal_colors(_timeout: Duration) -> TerminalColors {
-    TerminalColors::default()
+pub fn probe_terminal_capabilities(_timeout: Duration) -> (TerminalColors, TerminalGraphicsCaps) {
+    (
+        TerminalColors::default(),
+        TerminalGraphicsCaps {
+            kitty: false,
+            sixel: false,
+            cell_size: fallback_cell_size(),
+        },
+    )
+}
+
+pub fn probe_terminal_colors(timeout: Duration) -> TerminalColors {
+    probe_terminal_capabilities(timeout).0
+}
+
+fn find_da1_params(raw: &str) -> Option<&str> {
+    let mut rest = raw;
+    while let Some(pos) = rest.find("\x1b[?") {
+        rest = &rest[pos + 3..];
+        if let Some(end) = rest.find('c') {
+            let params = &rest[..end];
+            if !params.is_empty() && params.bytes().all(|b| b.is_ascii_digit() || b == b';') {
+                return Some(params);
+            }
+        }
+    }
+    None
+}
+
+fn parse_graphics_caps_response(raw: &str, skip_kitty_sixel: bool) -> TerminalGraphicsCaps {
+    let kitty = !skip_kitty_sixel && raw.contains("_Gi=31;OK");
+    let sixel = !skip_kitty_sixel
+        && find_da1_params(raw).is_some_and(|params| params.split(';').any(|p| p == "4"));
+    let cell_size = parse_cell_size_response(raw).or_else(fallback_cell_size);
+    TerminalGraphicsCaps {
+        kitty,
+        sixel,
+        cell_size,
+    }
+}
+
+fn parse_cell_size_response(raw: &str) -> Option<(u16, u16)> {
+    let mut rest = raw;
+    while let Some(pos) = rest.find("\x1b[6;") {
+        rest = &rest[pos + 4..];
+        if let Some(end) = rest.find('t') {
+            let mut parts = rest[..end].split(';');
+            if let (Some(h_s), Some(w_s), None) = (parts.next(), parts.next(), parts.next())
+                && let (Ok(h), Ok(w)) = (h_s.parse::<u16>(), w_s.parse::<u16>())
+                && w > 0
+                && h > 0
+            {
+                return Some((w, h));
+            }
+        }
+    }
+    None
+}
+
+fn fallback_cell_size() -> Option<(u16, u16)> {
+    let ws = crossterm::terminal::window_size().ok()?;
+    if ws.width == 0 || ws.height == 0 || ws.columns == 0 || ws.rows == 0 {
+        return None;
+    }
+    let w = ws.width / ws.columns;
+    let h = ws.height / ws.rows;
+    (w > 0 && h > 0).then_some((w, h))
 }
 
 pub fn parse_osc_colors_response(raw: &str) -> TerminalColors {
@@ -300,6 +389,7 @@ fn parse_hex_component(hex: &str) -> Option<u8> {
 /// RAII 终端守卫：支持 Fullscreen/Inline 双模进入、鼠标追踪开关与外部编辑器挂起恢复。
 pub struct TerminalGuard {
     pub probed_colors: TerminalColors,
+    pub probed_graphics: TerminalGraphicsCaps,
 }
 
 impl TerminalGuard {
@@ -310,13 +400,17 @@ impl TerminalGuard {
     pub fn enter_with_mode(mode: ScreenMode, mouse_capture: bool) -> io::Result<Self> {
         install_panic_hook();
         enable_raw_mode()?;
-        let probed_colors = probe_terminal_colors(Duration::from_millis(85));
+        let (probed_colors, probed_graphics) =
+            probe_terminal_capabilities(Duration::from_millis(250));
 
         if let Err(err) = apply_terminal_modes(mode, mouse_capture) {
             let _ = disable_raw_mode();
             return Err(err);
         }
-        Ok(Self { probed_colors })
+        Ok(Self {
+            probed_colors,
+            probed_graphics,
+        })
     }
 }
 
@@ -347,6 +441,12 @@ pub fn apply_terminal_modes(mode: ScreenMode, mouse_capture: bool) -> io::Result
     );
     let _ = out.write_all(ENABLE_COLOR_SCHEME_NOTIFY.as_bytes());
     out.flush()
+}
+
+/// 切换缓冲区前先弹出当前屏幕的键盘协议标志，避免每次 F3 都叠加一次。
+pub fn switch_terminal_modes(mode: ScreenMode, mouse_capture: bool) -> io::Result<()> {
+    let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+    apply_terminal_modes(mode, mouse_capture)
 }
 
 pub fn set_mouse_capture_enabled(enabled: bool) -> io::Result<()> {

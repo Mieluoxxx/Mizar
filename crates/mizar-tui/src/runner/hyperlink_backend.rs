@@ -125,7 +125,14 @@ impl HyperlinkBackend {
                 continue;
             }
             // 若命中宽字符的右侧续格，改补刷左侧起始格，避免覆盖破坏双宽字形
-            if x > buf.area.x && display_width(buf[(x - 1, y)].symbol()) >= 2 {
+            let left_sym = if x > buf.area.x {
+                Some(buf[(x - 1, y)].symbol())
+            } else {
+                None
+            };
+            if left_sym.is_some_and(|s| {
+                !s.contains('\x1b') && !s.contains('\u{10EEEE}') && display_width(s) >= 2
+            }) {
                 x -= 1;
                 if drawn.contains(&(x, y)) {
                     continue;
@@ -218,12 +225,24 @@ impl Backend for HyperlinkBackend {
             if need_move {
                 queue!(writer, MoveTo(x, y))?;
             }
-            // 按实际字形列宽推进预期光标，避免双宽汉字链接每字误判跳跃而重发 OSC 8
-            let step_w = display_width(cell.symbol()).max(1) as u16;
-            expected_next = Some(Position {
-                x: x.saturating_add(step_w),
-                y,
-            });
+            // 携带图形转义序列的单元格（Kitty/iTerm2/Sixel）不可按可见列宽推算光标，
+            // 置空预期位置以强制下格显式 MoveTo，且防止同行右侧空格被误跳过；
+            // Kitty Unicode 占位符固定占 1 列（附加 diacritic 不得再累加列宽）。
+            let sym = cell.symbol();
+            if sym.contains('\x1b') {
+                expected_next = None;
+            } else {
+                let step_w = if sym.contains('\u{10EEEE}') {
+                    1
+                } else {
+                    // 按实际字形列宽推进预期光标，避免双宽汉字链接每字误判跳跃而重发 OSC 8
+                    display_width(sym).max(1) as u16
+                };
+                expected_next = Some(Position {
+                    x: x.saturating_add(step_w),
+                    y,
+                });
+            }
 
             if cell.modifier != modifier {
                 queue_modifier_diff(writer, modifier, cell.modifier)?;

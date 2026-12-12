@@ -1,0 +1,359 @@
+//! `/`、`@` 输入补全浮层同步与浮层动作回调处理。
+
+use super::commands::parse_effort;
+use crate::app::{AppAction, AppState, ApprovalMode, NoticeLevel, PendingSettingsModelPick};
+use crate::mentions::format_mention_replacement;
+use crate::overlay::{ApprovalDecision, OverlayAction, OverlayKind, SettingItemKind};
+use crate::terminal::ProgramStatusState;
+use crate::theme::ThemePreset;
+
+impl AppState {
+    /// 根据光标上下文同步 `/` 或 `@` 补全浮层。
+    pub fn sync_input_completion_overlay(&mut self) {
+        if self.overlay.is_modal() {
+            return;
+        }
+        // Bash 模式下禁止触发 `/` 斜杠命令补全
+        if self.bash_mode().is_none()
+            && let Some((start, query)) = self.input.active_slash_trigger()
+        {
+            self.dismissed_mention = None;
+            let selected = match &self.overlay.active {
+                Some(OverlayKind::SlashComplete {
+                    query: prev_query,
+                    selected,
+                    ..
+                }) if prev_query == &query => *selected,
+                _ => 0,
+            };
+            self.overlay.active = Some(OverlayKind::SlashComplete {
+                token_start: start,
+                query,
+                selected,
+            });
+            return;
+        }
+        if let Some(caret) = self.input.active_mention_caret() {
+            if self
+                .dismissed_mention
+                .as_ref()
+                .is_some_and(|(s, q)| *s == caret.start && q == &caret.query)
+            {
+                if matches!(self.overlay.active, Some(OverlayKind::FileMention { .. })) {
+                    self.overlay.active = None;
+                }
+                return;
+            }
+            self.dismissed_mention = None;
+            let matches = self.file_cache.match_query(&self.workspace, &caret.query);
+            let selected = match &self.overlay.active {
+                Some(OverlayKind::FileMention {
+                    matches: prev_matches,
+                    selected: prev_sel,
+                    ..
+                }) => prev_matches
+                    .get(*prev_sel)
+                    .and_then(|prev| matches.iter().position(|m| m.path == prev.path))
+                    .unwrap_or((*prev_sel).min(matches.len().saturating_sub(1))),
+                _ => 0,
+            };
+            self.overlay.active = Some(OverlayKind::FileMention {
+                token_start: caret.start,
+                token_end: caret.end,
+                path_end: caret.path_end,
+                is_quoted: caret.is_quoted,
+                query: caret.query,
+                matches,
+                selected,
+            });
+            return;
+        }
+        self.dismissed_mention = None;
+        if matches!(
+            self.overlay.active,
+            Some(OverlayKind::SlashComplete { .. } | OverlayKind::FileMention { .. })
+        ) {
+            self.overlay.active = None;
+        }
+    }
+
+    fn restore_settings_modal(&mut self, pending: PendingSettingsModelPick) {
+        self.overlay.active = Some(OverlayKind::SettingsModal {
+            items: pending.items,
+            query: pending.query,
+            selected: pending.selected,
+            save_path_hint: pending.save_path_hint,
+        });
+    }
+
+    pub(super) fn apply_overlay_action(&mut self, action: OverlayAction) -> AppAction {
+        let out = match action {
+            OverlayAction::None => AppAction::None,
+            OverlayAction::Close => {
+                if let Some(closed) = self.overlay.active.take() {
+                    match closed {
+                        OverlayKind::FileMention {
+                            token_start, query, ..
+                        } => {
+                            self.dismissed_mention = Some((token_start, query));
+                        }
+                        OverlayKind::ModelPicker { .. } => {
+                            if let Some(pending) = self.pending_settings_model_pick.take() {
+                                self.restore_settings_modal(pending);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                AppAction::None
+            }
+            OverlayAction::CompleteSlash {
+                token_start,
+                command,
+                execute_now,
+            } => {
+                self.overlay.active = None;
+                let end = self.input.cursor_byte();
+                if execute_now {
+                    self.input.clear();
+                    self.handle_slash_command(&command)
+                } else {
+                    self.input
+                        .replace_byte_range(token_start, end, &format!("/{command} "));
+                    AppAction::None
+                }
+            }
+            OverlayAction::CompleteMention {
+                token_start,
+                token_end,
+                path_end,
+                is_quoted,
+                candidate,
+            } => {
+                self.overlay.active = None;
+                self.dismissed_mention = None;
+                let len = self.input.text().len();
+                let safe_end = token_end.min(len);
+                let safe_path_end = path_end.min(safe_end);
+                let suffix = self.input.text()[safe_path_end..safe_end].to_string();
+                let (replacement, cursor_offset) =
+                    format_mention_replacement(&candidate, &suffix, is_quoted);
+                self.input.replace_byte_range_with_cursor(
+                    token_start,
+                    safe_end,
+                    &replacement,
+                    cursor_offset,
+                );
+                self.sync_input_completion_overlay();
+                AppAction::None
+            }
+            OverlayAction::SelectModel { provider, model } => {
+                if let Some(mut pending) = self.pending_settings_model_pick.take() {
+                    let (next_p, next_m, raw_val, flash_val) = if model.trim().is_empty() {
+                        (None, None, String::new(), "跟随会话模型".to_string())
+                    } else if provider.trim().is_empty() {
+                        (None, Some(model.clone()), model.clone(), model)
+                    } else {
+                        let combined = format!("{provider}/{model}");
+                        (Some(provider), Some(model), combined.clone(), combined)
+                    };
+                    if let Some(item) = pending
+                        .items
+                        .iter_mut()
+                        .find(|it| it.key == pending.setting_key)
+                        && let SettingItemKind::Model {
+                            provider: ref mut p_slot,
+                            model: ref mut m_slot,
+                        } = item.kind
+                    {
+                        *p_slot = next_p;
+                        *m_slot = next_m;
+                    }
+                    let setting_key = pending.setting_key.clone();
+                    self.restore_settings_modal(pending);
+                    self.set_flash(format!("✓ 已更新 {setting_key} = {flash_val}"));
+                    AppAction::ApplySetting {
+                        key: setting_key,
+                        value: raw_val,
+                    }
+                } else {
+                    self.overlay.active = None;
+                    self.provider = Some(provider);
+                    self.model = Some(model);
+                    self.revisions.bump_welcome();
+                    self.push_notice(
+                        NoticeLevel::Info,
+                        format!("已切换后续请求模型为：{}", self.active_model_label()),
+                    );
+                    AppAction::None
+                }
+            }
+            OverlayAction::SelectEffort(effort) => {
+                self.overlay.active = None;
+                self.set_effort(effort);
+                AppAction::None
+            }
+            OverlayAction::PreviewTheme(preset) => {
+                self.set_theme_preset(preset);
+                AppAction::None
+            }
+            OverlayAction::CommitTheme(preset) => {
+                self.overlay.active = None;
+                self.set_theme_preset(preset);
+                self.set_flash(format!("✓ 主题已切换为 {}", preset.name()));
+                AppAction::None
+            }
+            OverlayAction::RevertTheme(orig) => {
+                self.overlay.active = None;
+                self.set_theme_preset(orig);
+                AppAction::None
+            }
+            OverlayAction::ApplyHistory(text) => {
+                self.overlay.active = None;
+                self.input.set_text_end(&text);
+                AppAction::None
+            }
+            OverlayAction::InsertSkillSlash(skill_name) => {
+                self.overlay.active = None;
+                self.input.set_text_end(&format!("/{skill_name} "));
+                AppAction::None
+            }
+            OverlayAction::SelectSession(session_id) => {
+                self.overlay.active = None;
+                if self.is_running_activity() {
+                    self.push_notice(NoticeLevel::Warn, "请先等待或中断当前任务后再切换会话");
+                    AppAction::None
+                } else {
+                    AppAction::ResumeSession(session_id)
+                }
+            }
+            OverlayAction::ForkSessionAtSeq(seq) => {
+                self.overlay.active = None;
+                if self.is_running_activity() {
+                    self.push_notice(NoticeLevel::Warn, "请先等待或中断当前任务后再分支回溯");
+                    AppAction::None
+                } else {
+                    AppAction::ForkSessionAtSeq(seq)
+                }
+            }
+            OverlayAction::OpenSettingModelPicker { key } => {
+                if !self.providers.iter().any(|p| !p.models.is_empty()) {
+                    self.push_notice(NoticeLevel::Warn, "当前没有可用的模型路由列表");
+                    return AppAction::None;
+                }
+                if let Some(OverlayKind::SettingsModal {
+                    items,
+                    query,
+                    selected,
+                    save_path_hint,
+                }) = self.overlay.active.take()
+                {
+                    let current_hint =
+                        items
+                            .iter()
+                            .find(|it| it.key == key)
+                            .and_then(|it| match &it.kind {
+                                SettingItemKind::Model {
+                                    provider: Some(p),
+                                    model: Some(m),
+                                } if !p.is_empty() && !m.is_empty() => Some(format!("{p}/{m}")),
+                                SettingItemKind::Model { model: Some(m), .. } if !m.is_empty() => {
+                                    Some(m.clone())
+                                }
+                                _ => None,
+                            });
+                    self.pending_settings_model_pick = Some(PendingSettingsModelPick {
+                        setting_key: key,
+                        items,
+                        query,
+                        selected,
+                        save_path_hint,
+                    });
+                    self.overlay
+                        .open_setting_model_picker(&self.providers, current_hint.as_deref());
+                }
+                AppAction::None
+            }
+            OverlayAction::UpdateSetting { key, value } => {
+                if key.starts_with("plugin.") {
+                    if self.is_running_activity() {
+                        self.overlay.set_setting_toggle(&key, value != "true");
+                        let msg = "当前有正在执行的任务，请等待完成后再切换模块";
+                        self.push_notice(NoticeLevel::Warn, msg);
+                        self.set_flash(msg);
+                        return AppAction::None;
+                    }
+                    return AppAction::ApplySetting { key, value };
+                }
+                match key.as_str() {
+                    "ui.theme" => {
+                        if let Some(preset) = ThemePreset::parse(&value) {
+                            self.set_theme_preset(preset);
+                        }
+                    }
+                    "ui.showThinking" => {
+                        self.show_thinking = value == "true";
+                        self.item_cache.clear();
+                    }
+                    "ui.verboseExpanded" => {
+                        self.verbose_expanded = value == "true";
+                        self.item_cache.clear();
+                    }
+                    "ui.sidePanelOpen" => {
+                        self.side_panel.open = self.features.side_panel && value == "true";
+                        self.selection.clear();
+                        self.item_cache.clear();
+                    }
+                    "ui.mouseCapture" => {
+                        self.viewport.mouse_capture_enabled = value == "true";
+                    }
+                    "ui.approvalMode" => {
+                        self.approval_mode = if value == "ask" {
+                            ApprovalMode::Ask
+                        } else {
+                            ApprovalMode::Auto
+                        };
+                    }
+                    "reasoningEffort" => {
+                        if value == "default" {
+                            self.reasoning_effort = None;
+                        } else if let Some(eff) = parse_effort(&value) {
+                            self.reasoning_effort = Some(eff);
+                        }
+                    }
+                    _ => {}
+                }
+                self.set_flash(format!("✓ 已更新 {key} = {value}"));
+                AppAction::ApplySetting { key, value }
+            }
+            OverlayAction::ResolveApproval { decision } => {
+                if let Some(OverlayKind::Approval(mut ap)) = self.overlay.active.take() {
+                    if decision == ApprovalDecision::AllowAlwaysForTool
+                        && self.always_allowed_tools.insert(ap.tool_name.clone())
+                    {
+                        self.revisions.approval = self.revisions.approval.wrapping_add(1);
+                    }
+                    if let Some(tx) = ap.responder.take() {
+                        let _ = tx.send(decision);
+                    }
+                    if !self.promote_next_approval() {
+                        self.record_program_status(
+                            if self.is_busy() {
+                                ProgramStatusState::Working
+                            } else {
+                                ProgramStatusState::Idle
+                            },
+                            None,
+                            None,
+                        );
+                    }
+                }
+                AppAction::None
+            }
+        };
+        if matches!(out, AppAction::None) && self.overlay.active.is_none() {
+            let _ = self.promote_next_approval();
+        }
+        out
+    }
+}
