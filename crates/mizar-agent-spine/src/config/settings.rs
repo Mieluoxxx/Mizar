@@ -54,6 +54,8 @@ pub struct HandoffSettings {
     pub hard_trigger_ratio: Option<f64>,
     pub supersede_reads: Option<bool>,
     pub drop_useless: Option<bool>,
+    pub idle_seal_minutes: Option<u64>,
+    pub idle_seal_min_tokens: Option<u64>,
 }
 
 fn deserialize_context_window<'de, D: serde::Deserializer<'de>>(
@@ -230,6 +232,8 @@ impl SettingsConfig {
             overlay_opt(&mut dst.hard_trigger_ratio, hf.hard_trigger_ratio);
             overlay_opt(&mut dst.supersede_reads, hf.supersede_reads);
             overlay_opt(&mut dst.drop_useless, hf.drop_useless);
+            overlay_opt(&mut dst.idle_seal_minutes, hf.idle_seal_minutes);
+            overlay_opt(&mut dst.idle_seal_min_tokens, hf.idle_seal_min_tokens);
         });
         overlay_nested(&mut self.session_title, other.session_title, |dst, st| {
             overlay_opt(&mut dst.enabled, st.enabled);

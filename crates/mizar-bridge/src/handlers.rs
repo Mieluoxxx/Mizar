@@ -781,6 +781,10 @@ struct HandoffSetConfigParams {
     soft_trigger_ratio: Option<f64>,
     #[serde(default)]
     hard_trigger_ratio: Option<f64>,
+    #[serde(default)]
+    idle_seal_minutes: Option<u64>,
+    #[serde(default)]
+    idle_seal_min_tokens: Option<u64>,
 }
 
 async fn handle_handoff_set_config(
@@ -813,12 +817,20 @@ async fn handle_handoff_set_config(
         if let Some(ratio) = p.hard_trigger_ratio {
             cfg.hard_trigger_ratio = ratio;
         }
+        if let Some(mins) = p.idle_seal_minutes {
+            cfg.idle_seal_ms = u128::from(mins).saturating_mul(60_000);
+        }
+        if let Some(min_tokens) = p.idle_seal_min_tokens {
+            cfg.idle_seal_min_tokens = min_tokens;
+        }
     });
     let current = handoff.config();
     Ok(json!({
         "autoHandoff": current.auto_handoff,
         "softTriggerRatio": current.soft_trigger_ratio,
         "hardTriggerRatio": current.hard_trigger_ratio,
+        "idleSealMinutes": (current.idle_seal_ms / 60_000) as u64,
+        "idleSealMinTokens": current.idle_seal_min_tokens,
     }))
 }
 

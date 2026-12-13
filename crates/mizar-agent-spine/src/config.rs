@@ -197,6 +197,10 @@ impl LoadedMizarConfig {
             apply_if_some(&mut dst.hard_trigger_ratio, hf.hard_trigger_ratio);
             apply_if_some(&mut dst.supersede_reads, hf.supersede_reads);
             apply_if_some(&mut dst.drop_useless, hf.drop_useless);
+            if let Some(mins) = hf.idle_seal_minutes {
+                dst.idle_seal_ms = u128::from(mins).saturating_mul(60_000);
+            }
+            apply_if_some(&mut dst.idle_seal_min_tokens, hf.idle_seal_min_tokens);
         }
 
         #[cfg(feature = "session-title")]

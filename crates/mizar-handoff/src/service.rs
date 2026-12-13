@@ -7,13 +7,13 @@ use std::sync::{Arc, Mutex};
 
 use cordis::{BoxFuture, Cleanup, Context, CordisError, Inject, Next, Service};
 use mizar_agent_loop::{
-    AgentContextOverflowEvent, AgentPostToolsEvent, AgentPreStepEvent, AgentStepEndEvent,
-    EVENT_AGENT_CONTEXT_OVERFLOW, EVENT_AGENT_POST_TOOLS, EVENT_AGENT_PRE_STEP,
-    EVENT_AGENT_STEP_END, StepOutcome,
+    AgentContextOverflowEvent, AgentPostToolsEvent, AgentPreStepEvent, AgentPrepareTurnEvent,
+    AgentStepEndEvent, EVENT_AGENT_CONTEXT_OVERFLOW, EVENT_AGENT_POST_TOOLS, EVENT_AGENT_PRE_STEP,
+    EVENT_AGENT_PREPARE_TURN, EVENT_AGENT_STEP_END, StepOutcome,
 };
 use mizar_llm::{
     BlockAssembler, CacheRetention, GenerateOptions, LlmContextExt, LlmError, LlmErrorCode,
-    Message, StreamChunk, ToolChoice, resolve_cache_retention,
+    Message, StreamChunk, ToolChoice, now_millis, resolve_cache_retention,
 };
 use mizar_llm_retry::collect_attempt;
 use mizar_session::{
@@ -27,12 +27,18 @@ use mizar_tools::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::budget::{ContextBudget, compute_budget, estimate_text_tokens, estimate_with_overhead};
+use crate::budget::{
+    ContextBudget, compute_budget, estimate_entry_tokens_with_pruned, estimate_text_tokens,
+    estimate_with_overhead,
+};
 use crate::digest::{
-    build_emergency_handoff_payload, build_handoff_digest, collect_active_turn_pinned_inputs,
+    build_emergency_handoff_payload, build_handoff_digest, build_idle_seal_payload,
+    collect_active_turn_pinned_inputs,
 };
 use crate::guards::FileGuardTracker;
-use crate::pruning::{TailPruneOptions, TailPruneReport, prune_session_tail_cancellable};
+use crate::pruning::{
+    TailPruneOptions, TailPruneReport, last_activity_point, prune_session_tail_cancellable,
+};
 use crate::tool::{
     HANDOFF_TOOL_NAME, create_handoff_tool, handoff_tool_schema, parse_handoff_args,
 };
@@ -530,6 +536,192 @@ impl HandoffRuntime {
         prune_session_tail_cancellable(session, workspace.as_deref(), opts, Some(cancel))
     }
 
+    fn handle_prepare_turn(&self, ev: &AgentPrepareTurnEvent) {
+        let cfg = self.config();
+        if !cfg.enabled || !cfg.auto_handoff || cfg.idle_seal_ms == 0 || ev.cancel.is_cancelled() {
+            return;
+        }
+        let Ok(_lock) = self.try_lock_session(&ev.session.id) else {
+            return;
+        };
+
+        // 1. 零克隆快速路径：先按最近真实模型/工具活动时间戳排除活跃会话。
+        let Some((last_activity_seq, last_ts)) = ev.session.with_all_entries(last_activity_point)
+        else {
+            return;
+        };
+        let idle_ms = now_millis().saturating_sub(last_ts);
+        if idle_ms < cfg.idle_seal_ms {
+            return;
+        }
+
+        // 2. 借用可见投影检查 Assistant 与本次可封存旧历史（seq <= last_activity_seq）的剪枝后估算体积；
+        //    排除系统提示词、AGENTS.md、工具定义、上一份交接单与尚未发给模型的尾部条目（如本地 `!` 命令输出）。
+        //    确认达到门槛后才在同一把锁内克隆待封存条目与上一份 digest。
+        let Some((
+            previous_digest,
+            sealed_entries,
+            seq_start,
+            seq_end,
+            sealable_tokens,
+            first_unsent_seq,
+            kept_tokens,
+        )) = ev.session.with_visible_and_pruned(|log, visible, pruned| {
+            let mut has_assistant = false;
+            let mut sealable_tokens = 0u64;
+            let mut first_unsent_seq: Option<u64> = None;
+            let mut kept_tokens = 0u64;
+
+            for &idx in visible {
+                let entry = &log[idx];
+                if matches!(entry.event, SessionEvent::Handoff { .. }) {
+                    continue;
+                }
+                let tok = estimate_entry_tokens_with_pruned(entry, pruned);
+                if entry.seq <= last_activity_seq {
+                    if matches!(entry.event, SessionEvent::Assistant { .. }) {
+                        has_assistant = true;
+                    }
+                    sealable_tokens = sealable_tokens.saturating_add(tok);
+                } else {
+                    if first_unsent_seq.is_none() {
+                        first_unsent_seq = Some(entry.seq);
+                    }
+                    kept_tokens = kept_tokens.saturating_add(tok);
+                }
+            }
+
+            if !has_assistant || sealable_tokens < cfg.idle_seal_min_tokens {
+                return None;
+            }
+
+            let mut previous_digest = HandoffDigest::default();
+            let mut sealed = Vec::with_capacity(visible.len());
+            for &idx in visible {
+                let entry = &log[idx];
+                match &entry.event {
+                    SessionEvent::Handoff { digest, .. } => {
+                        previous_digest = digest.clone();
+                    }
+                    _ if entry.seq <= last_activity_seq => {
+                        sealed.push(entry.clone());
+                    }
+                    _ => {}
+                }
+            }
+
+            let seq_start = sealed.first()?.seq;
+            let seq_end = sealed.last()?.seq;
+            Some((
+                previous_digest,
+                sealed,
+                seq_start,
+                seq_end,
+                sealable_tokens,
+                first_unsent_seq,
+                kept_tokens,
+            ))
+        })
+        else {
+            return;
+        };
+
+        let tokens_before = self.estimated_tokens(&ev.session);
+        let (resolved_provider, resolved_model) = self.resolve_route(&ev.session, None, None);
+        let budget = self.compute_session_budget(
+            resolved_provider.as_deref(),
+            resolved_model.as_deref(),
+            &cfg,
+        );
+
+        ev.session.append_trace(SessionTraceEvent::HandoffStart {
+            trigger: HandoffTrigger::AutoIdle.as_str().to_owned(),
+        });
+        self.ctx.emit(
+            EVENT_HANDOFF_START,
+            HandoffStartEvent {
+                session_id: ev.session.id.clone(),
+                trigger: HandoffTrigger::AutoIdle,
+                tokens_before,
+                context_window: budget.context_window,
+            },
+        );
+
+        let digest = build_handoff_digest(&previous_digest, &sealed_entries, Vec::new());
+        let segment_id = ev.session.next_segment_id();
+        let (title, tags, summary, next_step) = build_idle_seal_payload(
+            &segment_id,
+            &sealed_entries,
+            &digest,
+            idle_ms,
+            sealable_tokens,
+        );
+        let meta = SegmentMeta {
+            id: segment_id.clone(),
+            kind: HandoffKind::Idle,
+            title: title.clone(),
+            tags: tags.clone(),
+            seq_start,
+            seq_end,
+        };
+        let first_kept_seq =
+            first_unsent_seq.unwrap_or_else(|| ev.session.last_seq().saturating_add(1));
+        let mut segments = ev.session.list_segments();
+        segments.push(meta.clone());
+        let rendered = mizar_session::render_handoff_message(
+            &meta,
+            &summary,
+            next_step.as_deref(),
+            &digest,
+            &segments,
+        );
+        let tokens_after = estimate_text_tokens(&rendered)
+            .saturating_add(kept_tokens)
+            .saturating_add(self.overhead_tokens(&ev.session.id));
+
+        ev.session.handoff_at(
+            meta,
+            &summary,
+            next_step,
+            first_kept_seq,
+            Some(tokens_before),
+            Some(tokens_after),
+            digest,
+        );
+
+        {
+            let mut meta_map = self.sessions_meta.lock().unwrap();
+            if let Some(st) = meta_map.get_mut(&ev.session.id) {
+                st.forced_attempts = 0;
+                st.pending_trigger = None;
+                st.staged = None;
+            }
+        }
+
+        let preview: String = summary.chars().take(240).collect();
+        let report = HandoffReport {
+            outcome: HandoffOutcome::Sealed,
+            trigger: HandoffTrigger::AutoIdle,
+            segment_id: Some(segment_id),
+            title: Some(title),
+            tags,
+            tokens_before,
+            tokens_after,
+            first_kept_seq: Some(first_kept_seq),
+            summary_preview: Some(preview),
+            skipped_reason: None,
+        };
+
+        ev.session.append_trace(SessionTraceEvent::HandoffEnd {
+            status: report.outcome.as_str().to_owned(),
+            segment_id: report.segment_id.clone(),
+            first_kept_seq: report.first_kept_seq,
+            tokens_before: Some(report.tokens_before),
+            tokens_after: Some(report.tokens_after),
+        });
+        self.emit_end_event(&ev.session.id, &report);
+    }
+
     async fn handle_pre_step(&self, ev: &AgentPreStepEvent) {
         let cfg = self.config();
         if !cfg.enabled {
@@ -1022,6 +1214,25 @@ impl Service for HandoffRuntime {
                     meta.lock().unwrap().remove(sid);
                 },
             )?;
+
+            // 0.5 轮前闲置自动分段（0-LLM，priority = -50，早于 mizar-skills 默认 priority = 0 与新 User 落盘）
+            let rt = Arc::clone(&self);
+            register_effect(&ctx, "handoff.prepare-turn", || {
+                ctx.on_serial_with::<AgentPrepareTurnEvent, (), _, _>(
+                    EVENT_AGENT_PREPARE_TURN,
+                    move |ev: AgentPrepareTurnEvent| {
+                        let rt = Arc::clone(&rt);
+                        async move {
+                            rt.handle_prepare_turn(&ev);
+                            None
+                        }
+                    },
+                    cordis::EventOptions {
+                        priority: -50,
+                        ..Default::default()
+                    },
+                )
+            })?;
 
             // 1. 步前：cache-aware 去重清理 + 75% 软提醒 / 90% 强制 handoff（priority = -20）
             let rt = Arc::clone(&self);

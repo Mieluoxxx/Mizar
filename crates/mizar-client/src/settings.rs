@@ -76,6 +76,60 @@ fn parse_max_context_tokens_label(label: &str) -> Option<u64> {
     }
 }
 
+fn idle_seal_minutes_from_ms(idle_seal_ms: u128) -> u64 {
+    if idle_seal_ms == 0 {
+        0
+    } else {
+        (idle_seal_ms / 60_000).max(1) as u64
+    }
+}
+
+fn format_idle_seal_minutes_value(mins: u64) -> String {
+    if mins == 0 {
+        "off".to_owned()
+    } else {
+        format!("{mins}m")
+    }
+}
+
+fn build_idle_seal_minutes_options(idle_seal_ms: u128) -> (Vec<String>, String) {
+    let current_mins = idle_seal_minutes_from_ms(idle_seal_ms);
+    let mut presets = vec![0u64, 30, 60, 120];
+    if !presets.contains(&current_mins) {
+        presets.push(current_mins);
+        presets.sort_unstable();
+    }
+    let options = presets
+        .into_iter()
+        .map(format_idle_seal_minutes_value)
+        .collect();
+    (options, format_idle_seal_minutes_value(current_mins))
+}
+
+fn format_token_threshold_label(tokens: u64) -> String {
+    if tokens >= 1_000 && tokens.is_multiple_of(1_000) {
+        format!("{}k", tokens / 1_000)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", (tokens as f64) / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn parse_idle_seal_minutes_label(label: &str) -> u64 {
+    match label.trim().to_ascii_lowercase().as_str() {
+        "off" | "0" => 0,
+        "30m" | "30" => 30,
+        "60m" | "60" => 60,
+        "120m" | "120" => 120,
+        other => other
+            .strip_suffix('m')
+            .unwrap_or(other)
+            .parse::<u64>()
+            .unwrap_or(60),
+    }
+}
+
 fn effort_label(effort: ReasoningEffort) -> String {
     format!("{effort:?}").to_lowercase()
 }
@@ -224,6 +278,13 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
 
     if let Ok(hf) = ctx.handoff() {
         let cfg = hf.config();
+        let (idle_seal_options, idle_seal_current) =
+            build_idle_seal_minutes_options(cfg.idle_seal_ms);
+        let idle_seal_selected = idle_seal_options
+            .iter()
+            .position(|opt| opt.eq_ignore_ascii_case(&idle_seal_current))
+            .unwrap_or(0);
+        let min_tokens_label = format_token_threshold_label(cfg.idle_seal_min_tokens);
         items.extend([
             toggle_entry(
                 "handoff.enabled",
@@ -256,6 +317,19 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
                 &["off", "200k", "400k"],
                 format_max_context_tokens_label(cfg.max_context_tokens),
             ),
+            SettingEntry {
+                key: "handoff.idleSealMinutes".to_string(),
+                category: ui_text("交接", "Context").to_string(),
+                label: ui_text("闲置自动分段", "Idle auto-seal").to_string(),
+                description: ui_format!(
+                    "闲置超时且可封存旧历史 ≥ {min_tokens_label} tokens 时，下轮输入前 0-LLM 原地封段（off 关闭）",
+                    "Deterministically seal idle history (>= {min_tokens_label} tokens) before the next turn (off to disable)"
+                ),
+                kind: SettingItemKind::Choice {
+                    options: idle_seal_options,
+                    selected: idle_seal_selected,
+                },
+            },
         ]);
     }
 
@@ -443,6 +517,10 @@ pub fn apply_runtime_setting_change(ctx: &Context, key: &str, value: &str) {
             "handoff.maxContextTokens" => {
                 cfg.max_context_tokens = parse_max_context_tokens_label(value)
             }
+            "handoff.idleSealMinutes" => {
+                let mins = parse_idle_seal_minutes_label(value);
+                cfg.idle_seal_ms = u128::from(mins).saturating_mul(60_000);
+            }
             _ => {}
         });
     } else if key.starts_with("sessionTitle.")
@@ -533,6 +611,10 @@ pub fn persist_setting_change_to(path: &Path, key: &str, value: &str) -> Result<
                 Some(cap) => upsert_nested_json(root, "handoff", "maxContextTokens", cap.into()),
                 None => remove_nested_json(root, "handoff", "maxContextTokens"),
             },
+            "handoff.idleSealMinutes" => {
+                let mins = parse_idle_seal_minutes_label(value);
+                upsert_nested_json(root, "handoff", "idleSealMinutes", mins.into());
+            }
             k if let Some(field) = k.strip_prefix("handoff.") => {
                 upsert_nested_json(root, "handoff", field, Value::Bool(value == "true"));
             }

@@ -27,12 +27,13 @@ pub use budget::{
     ContextBudget, compute_budget, estimate_session_context_tokens, estimate_text_tokens,
 };
 pub use digest::{
-    build_emergency_handoff_payload, build_handoff_digest, collect_active_turn_pinned_inputs,
+    build_emergency_handoff_payload, build_handoff_digest, build_idle_seal_payload,
+    collect_active_turn_pinned_inputs,
 };
 pub use pruning::{
     DEFAULT_IDLE_FLUSH_MS, DEFAULT_WARM_SUFFIX_TOKEN_LIMIT, PruneMarker, SUPERSEDED_NOTICE,
-    TailPruneOptions, TailPrunePlan, TailPruneReport, USELESS_NOTICE, plan_tail_pruning,
-    prune_session_tail,
+    TailPruneOptions, TailPrunePlan, TailPruneReport, USELESS_NOTICE, last_activity_point,
+    last_activity_ts, plan_tail_pruning, prune_session_tail,
 };
 pub use service::{HandoffContextExt, HandoffRuntime};
 pub use tool::HANDOFF_TOOL_NAME;
@@ -40,6 +41,11 @@ pub use tool::HANDOFF_TOOL_NAME;
 pub const EVENT_HANDOFF_START: &str = "handoff/start";
 pub const EVENT_HANDOFF_PROGRESS: &str = "handoff/progress";
 pub const EVENT_HANDOFF_END: &str = "handoff/end";
+
+/// 默认闲置超时自动封段时长：60 分钟（设为 0 表示关闭）。
+pub const DEFAULT_IDLE_SEAL_MS: u128 = 60 * 60 * 1_000;
+/// 默认闲置超时自动封段的未封存旧历史最小估算 token 阈值。
+pub const DEFAULT_IDLE_SEAL_MIN_TOKENS: u64 = 20_000;
 
 #[derive(Debug, Error)]
 pub enum HandoffError {
@@ -72,6 +78,7 @@ pub enum HandoffTrigger {
     ModelTool,
     AutoSoft,
     AutoForced,
+    AutoIdle,
     Manual,
     Overflow,
 }
@@ -82,6 +89,7 @@ impl HandoffTrigger {
             Self::ModelTool => "model-tool",
             Self::AutoSoft => "auto-soft",
             Self::AutoForced => "auto-forced",
+            Self::AutoIdle => "auto-idle",
             Self::Manual => "manual",
             Self::Overflow => "overflow",
         }
@@ -126,6 +134,10 @@ pub struct HandoffConfig {
     pub prune_warm_suffix_tokens: u64,
     /// 会话闲置达到该毫秒数后允许清仓最新交接边界之后的全部可见候选（默认 90 分钟）。
     pub prune_idle_flush_ms: u128,
+    /// 会话闲置达到该毫秒数后，在新一轮用户输入前 0-LLM 原地封存旧历史（默认 60 分钟，0 表示关闭）。
+    pub idle_seal_ms: u128,
+    /// 触发闲置自动封段所需的最小未封存旧历史估算 token 数（默认 20,000）。
+    pub idle_seal_min_tokens: u64,
 }
 
 impl Default for HandoffConfig {
@@ -142,6 +154,8 @@ impl Default for HandoffConfig {
             drop_useless: true,
             prune_warm_suffix_tokens: DEFAULT_WARM_SUFFIX_TOKEN_LIMIT,
             prune_idle_flush_ms: DEFAULT_IDLE_FLUSH_MS,
+            idle_seal_ms: DEFAULT_IDLE_SEAL_MS,
+            idle_seal_min_tokens: DEFAULT_IDLE_SEAL_MIN_TOKENS,
         }
     }
 }

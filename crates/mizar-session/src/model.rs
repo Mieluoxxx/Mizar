@@ -151,6 +151,7 @@ pub enum HandoffKind {
     Model,
     Manual,
     Emergency,
+    Idle,
 }
 
 impl HandoffKind {
@@ -159,6 +160,7 @@ impl HandoffKind {
             Self::Model => "model",
             Self::Manual => "manual",
             Self::Emergency => "emergency",
+            Self::Idle => "idle",
         }
     }
 }
