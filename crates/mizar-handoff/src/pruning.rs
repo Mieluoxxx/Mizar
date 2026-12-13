@@ -98,9 +98,9 @@ struct Candidate {
     tokens_saved: u64,
 }
 
-/// 查找最近一条真实模型/工具活动条目的时间戳（毫秒）。
-/// 新一轮用户输入和插件通知尚未发给模型，不能据此把已闲置的会话重新算热。
-pub fn last_activity_ts(entries: &[SessionEntry]) -> Option<u128> {
+/// 查找最近一条真实模型/工具活动条目的 `(seq, ts)`。
+/// 新一轮用户输入、本地 `!` 命令和插件通知尚未发给模型，不能据此把已闲置的会话重新算热。
+pub fn last_activity_point(entries: &[SessionEntry]) -> Option<(u64, u128)> {
     entries
         .iter()
         .rev()
@@ -116,7 +116,12 @@ pub fn last_activity_ts(entries: &[SessionEntry]) -> Option<u128> {
                     }
             )
         })
-        .map(|entry| entry.ts)
+        .map(|entry| (entry.seq, entry.ts))
+}
+
+/// 查找最近一条真实模型/工具活动条目的时间戳（毫秒）。
+pub fn last_activity_ts(entries: &[SessionEntry]) -> Option<u128> {
+    last_activity_point(entries).map(|(_, ts)| ts)
 }
 
 fn idle_flush_due(entries: &[SessionEntry], opts: &TailPruneOptions) -> bool {

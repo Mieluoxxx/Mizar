@@ -27,14 +27,17 @@ use mizar_tools::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::budget::{ContextBudget, compute_budget, estimate_text_tokens, estimate_with_overhead};
+use crate::budget::{
+    ContextBudget, compute_budget, estimate_entry_tokens_with_pruned, estimate_text_tokens,
+    estimate_with_overhead,
+};
 use crate::digest::{
     build_emergency_handoff_payload, build_handoff_digest, build_idle_seal_payload,
     collect_active_turn_pinned_inputs,
 };
 use crate::guards::FileGuardTracker;
 use crate::pruning::{
-    TailPruneOptions, TailPruneReport, last_activity_ts, prune_session_tail_cancellable,
+    TailPruneOptions, TailPruneReport, last_activity_point, prune_session_tail_cancellable,
 };
 use crate::tool::{
     HANDOFF_TOOL_NAME, create_handoff_tool, handoff_tool_schema, parse_handoff_args,
@@ -542,16 +545,9 @@ impl HandoffRuntime {
             return;
         };
 
-        let (previous_digest, sealed_entries, seq_start, seq_end) =
-            Self::collect_seal_scope(&ev.session);
-        if !sealed_entries
-            .iter()
-            .any(|e| matches!(e.event, SessionEvent::Assistant { .. }))
-        {
-            return;
-        }
-
-        let Some(last_ts) = ev.session.with_all_entries(last_activity_ts) else {
+        // 1. 零克隆快速路径：先按最近真实模型/工具活动时间戳排除活跃会话。
+        let Some((last_activity_seq, last_ts)) = ev.session.with_all_entries(last_activity_point)
+        else {
             return;
         };
         let idle_ms = now_millis().saturating_sub(last_ts);
@@ -559,11 +555,78 @@ impl HandoffRuntime {
             return;
         }
 
-        let tokens_before = self.estimated_tokens(&ev.session);
-        if tokens_before < cfg.idle_seal_min_tokens {
-            return;
-        }
+        // 2. 借用可见投影检查 Assistant 与本次可封存旧历史（seq <= last_activity_seq）的剪枝后估算体积；
+        //    排除系统提示词、AGENTS.md、工具定义、上一份交接单与尚未发给模型的尾部条目（如本地 `!` 命令输出）。
+        //    确认达到门槛后才在同一把锁内克隆待封存条目与上一份 digest。
+        let Some((
+            previous_digest,
+            sealed_entries,
+            seq_start,
+            seq_end,
+            sealable_tokens,
+            first_unsent_seq,
+            kept_tokens,
+        )) = ev.session.with_visible_and_pruned(|log, visible, pruned| {
+            let mut has_assistant = false;
+            let mut sealable_tokens = 0u64;
+            let mut first_unsent_seq: Option<u64> = None;
+            let mut kept_tokens = 0u64;
 
+            for &idx in visible {
+                let entry = &log[idx];
+                if matches!(entry.event, SessionEvent::Handoff { .. }) {
+                    continue;
+                }
+                let tok = estimate_entry_tokens_with_pruned(entry, pruned);
+                if entry.seq <= last_activity_seq {
+                    if matches!(entry.event, SessionEvent::Assistant { .. }) {
+                        has_assistant = true;
+                    }
+                    sealable_tokens = sealable_tokens.saturating_add(tok);
+                } else {
+                    if first_unsent_seq.is_none() {
+                        first_unsent_seq = Some(entry.seq);
+                    }
+                    kept_tokens = kept_tokens.saturating_add(tok);
+                }
+            }
+
+            if !has_assistant || sealable_tokens < cfg.idle_seal_min_tokens {
+                return None;
+            }
+
+            let mut previous_digest = HandoffDigest::default();
+            let mut sealed = Vec::with_capacity(visible.len());
+            for &idx in visible {
+                let entry = &log[idx];
+                match &entry.event {
+                    SessionEvent::Handoff { digest, .. } => {
+                        previous_digest = digest.clone();
+                    }
+                    _ if entry.seq <= last_activity_seq => {
+                        sealed.push(entry.clone());
+                    }
+                    _ => {}
+                }
+            }
+
+            let seq_start = sealed.first()?.seq;
+            let seq_end = sealed.last()?.seq;
+            Some((
+                previous_digest,
+                sealed,
+                seq_start,
+                seq_end,
+                sealable_tokens,
+                first_unsent_seq,
+                kept_tokens,
+            ))
+        })
+        else {
+            return;
+        };
+
+        let tokens_before = self.estimated_tokens(&ev.session);
         let (resolved_provider, resolved_model) = self.resolve_route(&ev.session, None, None);
         let budget = self.compute_session_budget(
             resolved_provider.as_deref(),
@@ -591,7 +654,7 @@ impl HandoffRuntime {
             &sealed_entries,
             &digest,
             idle_ms,
-            tokens_before,
+            sealable_tokens,
         );
         let meta = SegmentMeta {
             id: segment_id.clone(),
@@ -601,7 +664,8 @@ impl HandoffRuntime {
             seq_start,
             seq_end,
         };
-        let first_kept_seq = ev.session.last_seq().saturating_add(1);
+        let first_kept_seq =
+            first_unsent_seq.unwrap_or_else(|| ev.session.last_seq().saturating_add(1));
         let mut segments = ev.session.list_segments();
         segments.push(meta.clone());
         let rendered = mizar_session::render_handoff_message(
@@ -611,8 +675,9 @@ impl HandoffRuntime {
             &digest,
             &segments,
         );
-        let tokens_after =
-            estimate_text_tokens(&rendered).saturating_add(self.overhead_tokens(&ev.session.id));
+        let tokens_after = estimate_text_tokens(&rendered)
+            .saturating_add(kept_tokens)
+            .saturating_add(self.overhead_tokens(&ev.session.id));
 
         ev.session.handoff_at(
             meta,

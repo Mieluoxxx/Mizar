@@ -32,8 +32,8 @@ pub use digest::{
 };
 pub use pruning::{
     DEFAULT_IDLE_FLUSH_MS, DEFAULT_WARM_SUFFIX_TOKEN_LIMIT, PruneMarker, SUPERSEDED_NOTICE,
-    TailPruneOptions, TailPrunePlan, TailPruneReport, USELESS_NOTICE, last_activity_ts,
-    plan_tail_pruning, prune_session_tail,
+    TailPruneOptions, TailPrunePlan, TailPruneReport, USELESS_NOTICE, last_activity_point,
+    last_activity_ts, plan_tail_pruning, prune_session_tail,
 };
 pub use service::{HandoffContextExt, HandoffRuntime};
 pub use tool::HANDOFF_TOOL_NAME;

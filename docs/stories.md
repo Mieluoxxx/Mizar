@@ -389,12 +389,12 @@
 - **操作**：
   1. 启动 `mizar bridge --mock`（或 `mizar acp --mock`），创建会话并完成一轮对话后调用 `session.compact`（底层走 `handoff` 强制工具调用）。
   2. 在 `mizar exec --json` 中配置较小窗口使上下文依次触达 75%（软提醒）与 90%（`ToolChoice::Named("handoff")` + 关闭当步 thinking/reasoning），验证模型同批调用 `[read, handoff]` 后在 `agent/post-tools` 原子封存段，随后继续下一轮并用 `read("session://current#index")`、`read("session://current#seg-001")` 与 `read("session://current#seg-001?detail=full")` 回读历史；同时尝试 `read("session://other-id#seg-001")` 与触发一次物理 400 溢出。
-  3. 构造闲置 ≥ 60 分钟且未封存旧段 ≥ 20K tokens 的 JSONL 会话（并设置对照组：闲置 < 60 分钟、旧段 < 20K tokens，以及单轮长耗时工具进入 `step >= 2`），恢复后发送带 `/skill` 的新消息，核查落盘 JSONL 顺序、首个 LLM 请求体、`handoff.end` 事件字段与 `read("session://current#seg-001")` 回读输出。
+  3. 构造闲置 ≥ 60 分钟且可封存旧段 ≥ 20K tokens 的 JSONL 会话（含恢复前追加未发给模型的本地 `!git status` `BashExecution`），并设置对照组：闲置 < 60 分钟、可封存旧段 < 20K tokens（含工作区加入长 `AGENTS.md` 使整请求估算 > 20K 的场景），以及单轮长耗时工具进入 `step >= 2`；恢复后发送带 `/skill` 的新消息，核查落盘 JSONL 顺序、首个 LLM 请求体、`handoff.end` 事件字段与 `read("session://current#seg-001")` 回读输出。
 - **验收**：
   1. `session.compact` 复刻热缓存前缀并发送强制 `handoff` 工具选择，落盘 `SessionEvent::Handoff`（含 `seg-001`、标题、标签与 `HandoffDigest`）并推送 `handoff.end`。
   2. 75% 仅追加一次 `handoff-reminder`；90% 请求携带强制 `handoff` 工具选择且 Anthropic 不带 `thinking` 块；同批并发工具全部写完后才落盘 `Handoff`，下步上下文包含 `<mizar-segments>` 目录且无悬空 `tool_call`。
   3. `read("session://current#index")` 与 `#seg-001` 绕过 `sealed_up_to_seq` 返回完整章节内容且不污染 `FileGuardTracker`；跨会话 URI 被拒绝；HTTP 400 溢出时 0-LLM 立即生成 `emergency` 交接单并重试成功。
-  4. 闲置 ≥ 60 分钟且旧段 ≥ 20K tokens 时，在新用户输入落盘前自动 0-LLM 封存为 `seg-001`（`kind: "idle"`、`trigger: "auto-idle"`），首个 LLM 请求零冷 prefill 旧历史，只含 `<mizar-handoff kind="idle">`（无旧 `pinned_inputs`、含 `<mizar-digest>` 与末条助手结论）、本轮 `<available_skills>` / `/skill`、新 `User` 与 `<environment_context>`，`read("session://current#seg-001")` 可完整回读原段；闲置 < 60 分钟、旧段 < 20K tokens 或进入 `step >= 2` 的长耗时工具均不触发自动封段。
+  4. 闲置 ≥ 60 分钟且剪枝后可封存旧段 ≥ 20K tokens 时，在新用户输入落盘前按最近真实模型/工具活动边界自动 0-LLM 封存为 `seg-001`（`kind: "idle"`、`trigger: "auto-idle"`），首个 LLM 请求零冷 prefill 旧历史，只含 `<mizar-handoff kind="idle">`（无旧 `pinned_inputs`、含 `<mizar-digest>` 与末条助手结论）、尚未发给模型的尾部本地 `!` 命令输出（通过 `first_kept_seq` 保留在可见窗口且不计入封存 `seq_end` / digest）、本轮 `<available_skills>` / `/skill`、新 `User` 与 `<environment_context>`，`read("session://current#seg-001")` 可完整回读原段；闲置 < 60 分钟、可封存旧段 < 20K tokens（即使工作区长 `AGENTS.md` 或系统提示使整请求 > 20K）或进入 `step >= 2` 的长耗时工具均不触发自动封段。
 
 ## S33. Unix 作业控制挂起恢复与子进程控制终端隔离（Agent + Computer Use）
 
