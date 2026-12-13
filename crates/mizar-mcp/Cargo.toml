@@ -12,7 +12,6 @@ workspace = true
 libc = { workspace = true }
 
 [dependencies]
-base64 = { workspace = true }
 cordis = { workspace = true }
 mizar-image = { workspace = true }
 mizar-llm = { workspace = true }

@@ -1,11 +1,11 @@
 //! 客户端附件与工具回执共用同一套校验和压缩规则，以符合模型的图片输入限制。
 
+mod base64_codec;
 mod resize;
 
 use std::borrow::Cow;
 use std::io::{self, Cursor, Write};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::codecs::gif::GifDecoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{PngDecoder, PngEncoder};
@@ -17,6 +17,8 @@ use image::{
 };
 use mizar_llm_types::ImageAttachment;
 use thiserror::Error;
+
+pub use base64_codec::{decode_image_base64, encode_image_base64};
 
 pub const MAX_IMAGE_EDGE: u32 = 2048;
 /// 视觉模型按编码后的体积限制请求。
@@ -80,6 +82,10 @@ pub enum ImageProcessError {
     DecodeFailed(String),
     #[error("图片编码失败：{0}")]
     EncodeFailed(String),
+    #[error("图片 Base64 解码失败：{0}")]
+    InvalidBase64(String),
+    #[error("图片输入体积超过上限（{bytes} > {limit} 字节）")]
+    InputTooLarge { bytes: usize, limit: usize },
     #[error("图片即使压缩降维后仍超出大小上限（{base64_len} > {limit} base64 字节）")]
     BudgetExceeded { base64_len: usize, limit: usize },
 }
@@ -290,7 +296,36 @@ fn encode_jpeg_bytes(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, ImagePr
 
 /// 解码前校验像素数，避免小体积压缩文件触发过大的内存分配。
 pub fn process_image_bytes(bytes: &[u8]) -> Result<ProcessedImage, ImageProcessError> {
-    process_image_bytes_with_budget(bytes, MAX_IMAGE_BASE64_BYTES)
+    process_image_bytes_with_budget(bytes, None, MAX_IMAGE_BASE64_BYTES)
+}
+
+/// 校验并处理严格 RFC 4648 标准 Base64 图片输入；当原图无需旋转/缩放/重压缩时直接复用输入串，跳过重复 Base64 编码。
+pub fn process_image_base64(data: Cow<'_, str>) -> Result<ProcessedImage, ImageProcessError> {
+    let bytes = decode_image_base64(data.as_ref())
+        .map_err(|e| ImageProcessError::InvalidBase64(e.to_string()))?;
+    process_image_bytes_with_budget(&bytes, Some(data), MAX_IMAGE_BASE64_BYTES)
+}
+
+/// 在解码前后分别按 `max_input_bytes` 校验输入上限，再执行 [`process_image_base64`] 的校验与直通复用逻辑。
+pub fn process_image_base64_with_input_limit(
+    data: Cow<'_, str>,
+    max_input_bytes: usize,
+) -> Result<ProcessedImage, ImageProcessError> {
+    if data.len() > base64_encoded_len(max_input_bytes) {
+        return Err(ImageProcessError::InputTooLarge {
+            bytes: data.len() / 4 * 3,
+            limit: max_input_bytes,
+        });
+    }
+    let bytes = decode_image_base64(data.as_ref())
+        .map_err(|e| ImageProcessError::InvalidBase64(e.to_string()))?;
+    if bytes.len() > max_input_bytes {
+        return Err(ImageProcessError::InputTooLarge {
+            bytes: bytes.len(),
+            limit: max_input_bytes,
+        });
+    }
+    process_image_bytes_with_budget(&bytes, Some(data), MAX_IMAGE_BASE64_BYTES)
 }
 
 fn parse_png_ihdr_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -343,6 +378,7 @@ fn validate_dimensions(width: u32, height: u32) -> Result<(), ImageProcessError>
 
 fn process_image_bytes_with_budget(
     bytes: &[u8],
+    canonical_base64: Option<Cow<'_, str>>,
     max_base64_bytes: usize,
 ) -> Result<ProcessedImage, ImageProcessError> {
     let format = sniff_image_format(bytes).ok_or(ImageProcessError::UnsupportedFormat)?;
@@ -362,7 +398,7 @@ fn process_image_bytes_with_budget(
 
     let (mut img, orientation, animated) = decode_with_metadata(bytes, format, orig_w, orig_h)?;
     let finish = |mime: &'static str, data: &[u8], w: u32, h: u32, anim: bool| ProcessedImage {
-        attachment: ImageAttachment::new(mime, STANDARD.encode(data)).with_dimensions(w, h),
+        attachment: ImageAttachment::new(mime, encode_image_base64(data)).with_dimensions(w, h),
         original_width: orig_w,
         original_height: orig_h,
         original_media_type: orig_mime,
@@ -375,8 +411,24 @@ fn process_image_bytes_with_budget(
         && orig_h <= MAX_IMAGE_EDGE
         && base64_encoded_len(bytes.len()) <= max_base64_bytes
     {
+        if let Some(raw_b64) = canonical_base64 {
+            return Ok(ProcessedImage {
+                attachment: ImageAttachment {
+                    media_type: orig_mime.to_string(),
+                    data: std::sync::Arc::from(raw_b64.as_ref()),
+                    width: Some(orig_w),
+                    height: Some(orig_h),
+                },
+                original_width: orig_w,
+                original_height: orig_h,
+                original_media_type: orig_mime,
+                animated_first_frame: false,
+            });
+        }
         return Ok(finish(orig_mime, bytes, orig_w, orig_h, false));
     }
+    // 需重编码时提前释放原始 Base64 缓冲，避免与后续缩放/编码叠加峰值内存。
+    drop(canonical_base64);
 
     // 先正方向再算等比缩放，避免竖拍/横拍在带 EXIF 旋转时误算宽高
     img.apply_orientation(orientation);

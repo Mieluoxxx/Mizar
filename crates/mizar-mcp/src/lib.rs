@@ -7,13 +7,16 @@ mod schema;
 pub mod transport;
 pub use schema::is_mcp_input_schema_declarable;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cordis::{BoxError, BoxFuture, Cleanup, Context, CordisError, Inject, Logger, Service};
-use mizar_image::{MAX_IMAGE_INPUT_BYTES, base64_encoded_len, process_image_bytes};
+use mizar_image::{
+    ImageProcessError, MAX_IMAGE_INPUT_BYTES, base64_encoded_len,
+    process_image_base64_with_input_limit,
+};
 use mizar_system_prompt::{PromptSection, SystemPrompt};
 use mizar_tools::config::resolve_global_config_dir;
 use mizar_tools::truncate::{
@@ -756,11 +759,16 @@ async fn format_mcp_tool_result(mut res: Value) -> Result<ToolOutput, BoxError> 
                         continue;
                     }
                     let decoded = tokio::task::spawn_blocking(move || -> Result<_, BoxError> {
-                        let bytes = STANDARD.decode(data)?;
-                        if bytes.len() > MAX_IMAGE_INPUT_BYTES {
-                            return Err("exceeds 32 MiB input limit".into());
-                        }
-                        Ok(process_image_bytes(&bytes)?)
+                        process_image_base64_with_input_limit(
+                            Cow::Owned(data),
+                            MAX_IMAGE_INPUT_BYTES,
+                        )
+                        .map_err(|err| match err {
+                            ImageProcessError::InputTooLarge { .. } => {
+                                "exceeds 32 MiB input limit".into()
+                            }
+                            other => other.into(),
+                        })
                     })
                     .await?;
                     match decoded {

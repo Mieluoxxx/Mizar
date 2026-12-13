@@ -7,7 +7,14 @@ use sha2::{Digest, Sha256};
 
 /// 按 RFC 6234 计算小写十六进制 SHA-256 摘要。
 pub fn sha256_hex(data: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(data))
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(data);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    out
 }
 
 /// 当前 UTC 毫秒时间戳。

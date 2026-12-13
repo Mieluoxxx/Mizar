@@ -17,6 +17,7 @@ termina = { workspace = true }
 futures = { workspace = true }
 image = { workspace = true }
 mizar-client-core = { workspace = true }
+mizar-image = { workspace = true }
 mizar-llm-types = { workspace = true }
 mizar-trajectory-core = { workspace = true }
 ratatui = { workspace = true }
