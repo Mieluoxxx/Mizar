@@ -395,3 +395,31 @@
   2. 75% 仅追加一次 `handoff-reminder`；90% 请求携带强制 `handoff` 工具选择且 Anthropic 不带 `thinking` 块；同批并发工具全部写完后才落盘 `Handoff`，下步上下文包含 `<mizar-segments>` 目录且无悬空 `tool_call`。
   3. `read("session://current#index")` 与 `#seg-001` 绕过 `sealed_up_to_seq` 返回完整章节内容且不污染 `FileGuardTracker`；跨会话 URI 被拒绝；HTTP 400 溢出时 0-LLM 立即生成 `emergency` 交接单并重试成功。
   4. 闲置 ≥ 60 分钟且旧段 ≥ 20K tokens 时，在新用户输入落盘前自动 0-LLM 封存为 `seg-001`（`kind: "idle"`、`trigger: "auto-idle"`），首个 LLM 请求零冷 prefill 旧历史，只含 `<mizar-handoff kind="idle">`（无旧 `pinned_inputs`、含 `<mizar-digest>` 与末条助手结论）、本轮 `<available_skills>` / `/skill`、新 `User` 与 `<environment_context>`，`read("session://current#seg-001")` 可完整回读原段；闲置 < 60 分钟、旧段 < 20K tokens 或进入 `step >= 2` 的长耗时工具均不触发自动封段。
+
+## S33. Unix 作业控制挂起恢复与子进程控制终端隔离（Agent + Computer Use）
+
+- **前置**：在支持 Kitty Keyboard Protocol、SGR 鼠标追踪与备用屏幕的真实终端（含 macOS / Linux PTY 及交互式 Shell `zsh`/`bash`）中启动启用 mock 或真实模型的 `mizar`；另由独立 Agent 在受控 PTY 中操作同一构建（可配置 `MIZAR_JOB_CONTROL_LOG=<path>` 采样诊断事件）。
+- **操作**：
+  1. 在 TUI 中通过 `bash` 工具或本地 `!bash` 执行包含后台子进程（如 `nohup ... &`）与长耗时轮询的命令，并尝试在子进程及后台孙进程内打开 `/dev/tty`。
+  2. 运行中分别从外部向 `mizar` 发送 `SIGTTIN`、`SIGTSTP`（重复多轮），以及在低延迟终端响应 `DA1` 时注入在途鼠标移动与 key-release 序列；挂起期间移动鼠标并在 Shell 中按 `Ctrl+C`、输入普通命令，随后改变窗口尺寸并执行 `fg` 恢复。
+  3. 挂起后先执行 `bg`（`SIGCONT` 但不交还前台），等待片刻再执行 `fg`；另发送不可捕获的 `SIGSTOP`、由 Shell 复位 cooked mode 后再执行 `fg`。
+  4. 启动 `bash` 命令并在子进程退出后使宿主短暂挂起跨过超时阈值再恢复，最后在 TUI 正常按 `Ctrl+D` 退出，并核对 `MIZAR_JOB_CONTROL_LOG`（配置时）。
+- **验收**：
+  1. `bash` 工具、stdio MCP、搜索/剪贴板/Git 等非交互子进程及其后台孙进程均脱离宿主控制终端（`open("/dev/tty")` 失败，`ps` 不再归属宿主 TTY），长时间执行与后台任务不会抢占前台或触发意外 `SIGTTIN`。
+  2. 收到 `SIGTTIN` / `SIGTSTP` 后终端自动退回主屏与 cooked mode，关闭鼠标追踪与 Kitty 键盘扩展；低延迟终端下通过 `DA1` 哨兵抽干在途鼠标/key-release 字节，Shell 内无 `35;...M` 或 `99;5:3u` 残留，`Ctrl+C` 正常工作。
+  3. `bg` 期间 `mizar` 不向终端输出、不破坏 Shell `termios`；`fg` 后自动恢复 Raw Mode、原有鼠标与键盘协议、重新适配窗口尺寸并整屏无残影重绘，且 `SIGSTOP` 恢复与多轮挂起恢复后 Kitty 协议栈不失衡、正常退出后 Shell 状态完整复原。
+  4. 挂起期间已正常退出的 `bash` 子进程在恢复后优先回收真实退出码与输出，不误报 `timeout`；启用 `MIZAR_JOB_CONTROL_LOG` 时逐行记录 `pid`/`pgid`/`sid`/`tpgid`/`tty`/`termios`/信号名及子进程生命周期事件。
+
+## S34. TUI 鼠标拖选双向自动滚动与跨屏逻辑选区复制（Agent + Computer Use）
+
+- **前置条件**：在真实终端（或支持 SGR 鼠标与 OSC 52 解析的 PTY 环境中，如 `100×28` / `120×18`）启动启用鼠标捕获的 `mizar`，并在对话区产生跨多屏的多轮长历史（含触发顶部吸顶轮次条与展开右侧栏 `Ctrl+B`）。
+- **操作步骤**：
+  1. 在对话区底部某行按下左键，向上拖至顶行（含拖入吸顶轮次条）并按住不动约 1 秒以上，跨越多个消息与轮次后松开左键；另在顶行/底行仅水平拖拽测试不误滚。
+  2. 在已上滚的历史区域顶部某行按下左键，向下拖出对话区底边（如拖入输入框区域）并按住不动约 1 秒后松开左键；另测按住左键拖拽期间使用鼠标滚轮上下滚动。
+  3. 单击对话区某行后用滚轮或 `PgUp`/`PgDn` 跨屏滚动，再按住 `Shift + 左键` 点击目标行延伸选区；滚动移开后再用右键单击或 `Cmd+C` / `Ctrl+Shift+C` / `Ctrl+Insert` 复核复制。
+  4. 在宽屏按 `Ctrl+B` 打开右侧栏并切至溢出多行的页签，在侧栏内容区按下左键向下拖出侧栏底边按住自动滚动后松开左键。
+  5. 分别在边缘自动滚动进行中触发终端失焦（`FocusOut`）、按 `F2` 关闭鼠标捕获、按 `Esc` 取消、触发 `SIGTSTP`/`SIGTTIN` 挂起，以及模拟窗口外松键丢失 `MouseUp` 后移回窗口触发无按键 `Moved`。
+- **可观测结果**：
+  1. 向上与向下越界或纵向拖抵边缘按住不动时，视口持续平滑自动滚动且高亮选区随视口实时延伸，跨轮次懒测量高度修正不会导致选区锚点漂移；边行纯水平划词不误触发滚动；流式输出时按下即暂锁视口、空点击松手自动恢复贴底、有效拖选保持静止。
+  2. 松开左键后 OSC 52 与剪贴板包含完整跨屏连续文本（含已滚出屏幕的顶部/底部行与软换行无缝拼接），对话区与侧栏均严格保持多栏围栏、不误抓相邻栏或吸顶条；滚轮与 `PgUp`/`PgDn` 滚动后逻辑选区保持不丢，`Shift + 左键` 可跨屏延伸选区，右键及 `Ctrl+C` / `Cmd+C` / `Ctrl+Shift+C` / `Ctrl+Insert` 均可复制。
+  3. 收到 `FocusOut`、`F2` 关闭捕获、挂起信号或中/右键按下时立即停止自动滚动并保留已选高亮；按 `Esc` 清除选区/拖拽；丢失 `MouseUp` 后收到无按键 `Moved` 立即收口选区、完成复制并停止自动滚动，绝不出现“停不下来的逃逸滚动”。

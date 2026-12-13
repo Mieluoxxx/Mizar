@@ -53,6 +53,52 @@ impl Sample for f32 {
     }
 }
 
+/// 预计算水平 Lanczos3 权重表的内存上限，避免极端宽高比图片分配过大临时表。
+const MAX_HORIZONTAL_WEIGHT_BYTES: u64 = 4 * 1024 * 1024;
+
+struct HorizontalTable {
+    weights: Vec<f32>,
+    /// 每个输出列 `x` 对应的 `(源行子像素起始偏移, 权重切片结束下标)`。
+    columns: Vec<(usize, usize)>,
+}
+
+impl HorizontalTable {
+    fn try_new(source: u32, dest: u32, channels: usize) -> Option<Self> {
+        if source == 0 || dest == 0 {
+            return None;
+        }
+        let ratio = f64::from(source) / f64::from(dest);
+        let max_taps = (6.0 * ratio.max(1.0)).ceil() as u64 + 2;
+        let est_floats = u64::from(dest).saturating_mul(max_taps);
+        let est_bytes = est_floats
+            .saturating_mul(std::mem::size_of::<f32>() as u64)
+            .saturating_add(
+                u64::from(dest).saturating_mul(std::mem::size_of::<(usize, usize)>() as u64),
+            );
+        if est_bytes > MAX_HORIZONTAL_WEIGHT_BYTES {
+            return None;
+        }
+        let mut weights_buf = Vec::with_capacity(est_floats as usize);
+        let mut columns = Vec::with_capacity(dest as usize);
+        let mut scratch = Vec::new();
+        for x in 0..dest {
+            let start = weights(source, dest, x, &mut scratch) * channels;
+            weights_buf.extend_from_slice(&scratch);
+            columns.push((start, weights_buf.len()));
+        }
+        Some(Self {
+            weights: weights_buf,
+            columns,
+        })
+    }
+
+    fn column(&self, x: usize) -> (usize, &[f32]) {
+        let (start, end) = self.columns[x];
+        let begin = if x == 0 { 0 } else { self.columns[x - 1].1 };
+        (start, &self.weights[begin..end])
+    }
+}
+
 fn resize<P: Pixel<Subpixel = S> + 'static, S: Sample>(
     image: &ImageBuffer<P, Vec<S>>,
     width: u32,
@@ -63,6 +109,9 @@ fn resize<P: Pixel<Subpixel = S> + 'static, S: Sample>(
     let stride = image.width() as usize * channels;
     let mut strip = vec![0.0; stride * height.min(8) as usize];
     let mut vertical = Vec::new();
+    let horizontal_table = (height > 8)
+        .then(|| HorizontalTable::try_new(image.width(), width, channels))
+        .flatten();
     let mut horizontal = Vec::new();
     for y in (0..height).step_by(8) {
         let rows = (height - y).min(8) as usize;
@@ -77,10 +126,16 @@ fn resize<P: Pixel<Subpixel = S> + 'static, S: Sample>(
             }
         }
         for x in 0..width {
-            let start = weights(image.width(), width, x, &mut horizontal) * channels;
+            let (start, col_weights) = match &horizontal_table {
+                Some(table) => table.column(x as usize),
+                None => {
+                    let start = weights(image.width(), width, x, &mut horizontal) * channels;
+                    (start, horizontal.as_slice())
+                }
+            };
             for (row, scratch) in strip.chunks_exact(stride).take(rows).enumerate() {
                 let mut sums = [0.0; 4];
-                for (pixel, &weight) in scratch[start..].chunks_exact(channels).zip(&horizontal) {
+                for (pixel, &weight) in scratch[start..].chunks_exact(channels).zip(col_weights) {
                     for (s, &v) in sums.iter_mut().zip(pixel) {
                         *s += v * weight;
                     }

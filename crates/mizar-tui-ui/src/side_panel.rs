@@ -6,6 +6,7 @@
 
 use mizar_client_core::{ui_format, ui_text};
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -16,7 +17,9 @@ pub use mizar_client_core::{
 };
 
 use crate::editor::display_width;
-use crate::selection::{SelectionGeometry, SelectionPane};
+use crate::selection::{
+    LogicalPoint, LogicalRow, SelectionGeometry, SelectionPane, extract_line_slice,
+};
 use crate::theme::Theme;
 
 pub const SIDE_PANEL_MIN_TOTAL_WIDTH: u16 = 96;
@@ -264,16 +267,9 @@ pub fn render_side_panel(
     let body_h = area.height.saturating_sub(4);
     let body_area = Rect::new(area.x + 1, body_y, area.width.saturating_sub(2), body_h);
     let inner_w = body_area.width as usize;
+    sel_geom.side_panel_body_rect = Some(body_area);
 
-    let count = match state.tab {
-        SidePanelTab::Files => Some(
-            3 + data.files.len().max(1)
-                + data.git_changes.len().max(1)
-                + usize::from(!data.git_diff_stat.trim().is_empty()),
-        ),
-        SidePanelTab::Tools => Some(3 + data.mcps.len().max(1) + data.tools.len()),
-        _ => None,
-    };
+    let count = side_panel_windowed_count(state.tab, data);
     let window = count.map(|count| {
         state.scroll = state.scroll.min(count.saturating_sub(usize::from(body_h)));
         (state.scroll, count.min(state.scroll + usize::from(body_h)))
@@ -316,12 +312,14 @@ pub fn render_side_panel(
     }
 
     let lines = &state.cached_lines.as_ref().unwrap().lines;
+    let max_scroll = count
+        .unwrap_or(lines.len())
+        .saturating_sub(usize::from(body_h));
+    sel_geom.side_panel_max_scroll = max_scroll;
     let visible = if window.is_some() {
         lines.as_slice()
     } else {
-        state.scroll = state
-            .scroll
-            .min(lines.len().saturating_sub(usize::from(body_h)));
+        state.scroll = state.scroll.min(max_scroll);
         &lines[state.scroll..(state.scroll + usize::from(body_h)).min(lines.len())]
     };
     let buf = frame.buffer_mut();
@@ -331,6 +329,7 @@ pub fn render_side_panel(
         sel_geom.push_row(
             SelectionPane::SidePanel,
             y,
+            LogicalRow::SidePanel(state.scroll + row_off),
             body_area.x,
             body_area.x + body_area.width,
             false,
@@ -355,6 +354,113 @@ pub fn render_side_panel(
             Style::default().fg(theme.text_dim),
         );
     }
+}
+
+fn side_panel_windowed_count(tab: SidePanelTab, data: &SidePanelData) -> Option<usize> {
+    match tab {
+        SidePanelTab::Files => Some(
+            3 + data.files.len().max(1)
+                + data.git_changes.len().max(1)
+                + usize::from(!data.git_diff_stat.trim().is_empty()),
+        ),
+        SidePanelTab::Tools => Some(3 + data.mcps.len().max(1) + data.tools.len()),
+        SidePanelTab::Context | SidePanelTab::Stats => None,
+    }
+}
+
+/// 按文档逻辑坐标范围从侧栏（含已滚出视口的内容）提取纯文本。
+pub(crate) fn extract_side_panel_selection(
+    state: &SidePanelState,
+    data: &SidePanelData,
+    theme: &Theme,
+    width: u16,
+    start: LogicalPoint,
+    end: LogicalPoint,
+) -> Option<String> {
+    let (LogicalRow::SidePanel(r0), LogicalRow::SidePanel(r1)) = (start.row, end.row) else {
+        return None;
+    };
+    if width == 0 || r1 < r0 {
+        return None;
+    }
+    let inner_w = usize::from(width);
+    let max_col = width.saturating_sub(1);
+    let mut scratch = Buffer::empty(Rect::new(0, 0, width, 1));
+    let mut out = String::new();
+    let mut first_emitted = true;
+
+    let mut emit_line = |row_idx: usize, line: &Line<'_>| {
+        let col_lo = if row_idx == r0 {
+            start.col.min(max_col)
+        } else {
+            0
+        };
+        let col_hi = if row_idx == r1 {
+            end.col.min(max_col)
+        } else {
+            max_col
+        };
+        if col_hi < col_lo {
+            return;
+        }
+        let clean = extract_line_slice(&mut scratch, line, width, col_lo, col_hi);
+        if first_emitted && clean.is_empty() && row_idx == r0 && col_lo > 0 {
+            return;
+        }
+        if !first_emitted {
+            out.push('\n');
+        }
+        out.push_str(&clean);
+        first_emitted = false;
+    };
+
+    match state.tab {
+        SidePanelTab::Files | SidePanelTab::Tools => {
+            let count = side_panel_windowed_count(state.tab, data).unwrap_or(0);
+            if count == 0 || r0 >= count {
+                return None;
+            }
+            let r_end = r1.min(count - 1);
+            for row_idx in r0..=r_end {
+                let line = if state.tab == SidePanelTab::Files {
+                    file_row(data, row_idx, theme)
+                } else {
+                    tool_row(data, row_idx, theme)
+                };
+                emit_line(row_idx, &line);
+            }
+        }
+        SidePanelTab::Context | SidePanelTab::Stats => {
+            let revision = state.revisions[state.tab as usize];
+            let cached = state.cached_lines.as_ref().filter(|c| {
+                c.tab == state.tab
+                    && c.inner_w == inner_w
+                    && c.revision == revision
+                    && c.window.is_none()
+                    && &c.theme == theme
+            });
+            let owned;
+            let lines = if let Some(c) = cached {
+                c.lines.as_slice()
+            } else {
+                owned = if state.tab == SidePanelTab::Context {
+                    build_context_lines(&data.context, &data.instructions, inner_w, theme)
+                } else {
+                    build_stats_lines(&data.context, &data.findings, inner_w, theme)
+                };
+                owned.as_slice()
+            };
+            if lines.is_empty() || r0 >= lines.len() {
+                return None;
+            }
+            let r_end = r1.min(lines.len() - 1);
+            for (row_idx, line) in lines.iter().enumerate().take(r_end + 1).skip(r0) {
+                emit_line(row_idx, line);
+            }
+        }
+    }
+
+    (!out.trim().is_empty()).then_some(out)
 }
 
 fn build_context_lines(

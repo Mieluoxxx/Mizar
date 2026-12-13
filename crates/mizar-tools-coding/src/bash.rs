@@ -75,6 +75,79 @@ pub(crate) fn clamp_tool_timeout(timeout_secs: Option<f64>) -> Result<f64, Strin
     }
 }
 
+/// 为非交互子进程创建独立会话与进程组（`PGID == child PID`）并脱离宿主控制终端；
+/// 仅在 `setsid(2)` 返回 `EPERM` 时回退 `setpgid(0, 0)`，防止子进程及后台孙进程访问 `/dev/tty` 或干扰前台进程组。
+pub fn detach_controlling_tty(cmd: &mut Command) {
+    #[cfg(unix)]
+    // SAFETY: setsid(2) 与 setpgid(2) 均为 POSIX 异步信号安全调用。
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EPERM) {
+                    if libc::setpgid(0, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                } else {
+                    return Err(err);
+                }
+            }
+            Ok(())
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
+fn log_bash_job_control(event: &str, extra: Value) {
+    static LOG_PATH: std::sync::LazyLock<Option<PathBuf>> = std::sync::LazyLock::new(|| {
+        std::env::var_os("MIZAR_JOB_CONTROL_LOG")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    let Some(path) = LOG_PATH.as_deref() else {
+        return;
+    };
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    #[cfg(unix)]
+    let (pid, pgid, tpgid) = unsafe {
+        let t = libc::tcgetpgrp(libc::STDIN_FILENO);
+        let t = if t > 0 {
+            t
+        } else {
+            libc::tcgetpgrp(libc::STDOUT_FILENO)
+        };
+        (libc::getpid(), libc::getpgrp(), t)
+    };
+    #[cfg(not(unix))]
+    let (pid, pgid, tpgid) = (std::process::id() as i32, -1i32, -1i32);
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("ts_ms".into(), json!(ts_ms));
+    obj.insert("event".into(), json!(event));
+    obj.insert("pid".into(), json!(pid));
+    obj.insert("pgid".into(), json!(pgid));
+    obj.insert("tpgid".into(), json!(tpgid));
+    if let Value::Object(map) = extra {
+        obj.extend(map);
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write as _;
+        let _ = writeln!(file, "{}", Value::Object(obj));
+    }
+}
+
 pub fn kill_process_tree(child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id()
@@ -415,8 +488,7 @@ async fn run_bash<F: FnMut(&str, &[u8]) + Send>(
         cmd.envs(extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     }
 
-    #[cfg(unix)]
-    cmd.process_group(0);
+    detach_controlling_tty(&mut cmd);
 
     let started = Instant::now();
     let mut guard = ProcessGroupGuard(
@@ -424,6 +496,15 @@ async fn run_bash<F: FnMut(&str, &[u8]) + Send>(
             .map_err(|e| format!("Failed to spawn shell `{shell}`: {e}"))?,
     );
     let child = &mut guard.0;
+    let child_pid = child.id();
+    log_bash_job_control(
+        "bash_spawn",
+        json!({
+            "child_pid": child_pid,
+            "child_pgid": child_pid,
+            "timeout_secs": timeout_secs,
+        }),
+    );
 
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
@@ -436,6 +517,7 @@ async fn run_bash<F: FnMut(&str, &[u8]) + Send>(
     let mut err_eof = stderr.is_none();
     let mut last_update = Instant::now() - BASH_UPDATE_THROTTLE;
     let mut timed_out = false;
+    let mut reaped_on_timeout = false;
     let mut aborted = false;
     let mut exit_status: Option<std::process::ExitStatus> = None;
     let mut wait_done = false;
@@ -462,7 +544,21 @@ async fn run_bash<F: FnMut(&str, &[u8]) + Send>(
                 kill_process_tree(child);
                 break;
             }
-            _ = &mut timeout_fut, if deadline.is_some() => {
+            _ = &mut timeout_fut, if deadline.is_some() && !wait_done => {
+                // 若宿主挂起期间子进程已正常退出（待回收状态），优先回收其真实退出码与残留管道输出，
+                // 避免恢复后因到期定时器同步就绪而误判为 timeout。
+                if let Ok(Some(status)) = child.try_wait() {
+                    wait_done = true;
+                    reaped_on_timeout = true;
+                    exit_status = Some(status);
+                    if out_eof && err_eof {
+                        break;
+                    }
+                    drain_grace_fut
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + POST_EXIT_DRAIN_GRACE);
+                    continue;
+                }
                 timed_out = true;
                 drop(stdout.take());
                 drop(stderr.take());
@@ -529,6 +625,18 @@ async fn run_bash<F: FnMut(&str, &[u8]) + Send>(
         None => (Some(-1), None),
     };
     let duration_ms = started.elapsed().as_millis() as u64;
+    log_bash_job_control(
+        "bash_exit",
+        json!({
+            "child_pid": child_pid,
+            "exit_code": exit_code,
+            "killed_signal": killed_signal,
+            "timed_out": timed_out,
+            "reaped_on_timeout": reaped_on_timeout,
+            "cancelled": aborted,
+            "duration_ms": duration_ms,
+        }),
+    );
 
     if let Some(error) = collector.spill_error {
         return Err(format!("Failed to save full bash output: {error}"));

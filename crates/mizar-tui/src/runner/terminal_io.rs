@@ -93,6 +93,7 @@ pub(super) struct ManagedTerminal {
     pub(super) terminal: Terminal<HyperlinkBackend>,
     pub(super) session: Rc<TerminalSession>,
     prev_links: Arc<ScreenLinkMap>,
+    needs_clear: bool,
 }
 
 impl ManagedTerminal {
@@ -105,6 +106,10 @@ impl ManagedTerminal {
         }
         if enhanced {
             writer.write_all(BEGIN_SYNCHRONIZED_OUTPUT.as_bytes())?;
+        }
+        if self.needs_clear {
+            writer.write_all(b"\x1b[0m\x1b[2J\x1b[H")?;
+            self.needs_clear = false;
         }
         writer.defer_flush = true;
 
@@ -172,8 +177,10 @@ pub(super) fn handle_term_event_dirty(
                     app.frame.hovered_rail_row,
                     app.frame.hovered_link_group,
                 );
+                let was_dragging = app.selection.dragging;
                 let act = app.handle_mouse(mouse);
-                let dirty = act != AppAction::None
+                let dirty = was_dragging
+                    || act != AppAction::None
                     || app.overlay.is_open()
                     || (
                         app.side_panel.hovered_divider,
@@ -235,6 +242,10 @@ pub(super) fn handle_term_event_dirty(
         }
         TermEvent::FocusOut => {
             app.terminal_focused = false;
+            if app.selection.dragging {
+                app.selection.stop_dragging();
+                return (AppAction::None, true);
+            }
             (AppAction::None, false)
         }
     }
@@ -273,11 +284,11 @@ pub(super) fn create_terminal(session: &Rc<TerminalSession>) -> io::Result<Manag
         },
         Rc::clone(session),
     );
-    let mut terminal = Terminal::new(backend)?;
-    ratatui::backend::Backend::clear(terminal.backend_mut())?;
+    let terminal = Terminal::new(backend)?;
     Ok(ManagedTerminal {
         terminal,
         session: Rc::clone(session),
         prev_links: Arc::new(ScreenLinkMap::default()),
+        needs_clear: true,
     })
 }

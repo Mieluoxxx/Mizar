@@ -194,7 +194,23 @@ impl StdioTransport {
         }
 
         #[cfg(unix)]
-        cmd.process_group(0);
+        // SAFETY: setsid(2) 与 setpgid(2) 均为 POSIX 异步信号安全调用；为 MCP 子进程创建独立会话
+        // 与进程组（PGID == child PID）并脱离宿主控制终端，防止子进程及其孙进程干扰 TUI 终端控制权。
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EPERM) {
+                        if libc::setpgid(0, 0) == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Ok(())
+            });
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| McpError::Transport(format!("failed to spawn `{expanded_cmd}`: {e}")))?;

@@ -45,18 +45,10 @@ pub fn strip_bom(content: &str) -> (&'static str, &str) {
 }
 
 pub fn detect_line_ending(content: &str) -> &'static str {
-    let crlf_idx = content.find("\r\n");
-    let lf_idx = content.find('\n');
-    match (crlf_idx, lf_idx) {
-        (None, _) => "\n",
-        (Some(_), None) => "\r\n",
-        (Some(crlf), Some(lf)) => {
-            if crlf <= lf {
-                "\r\n"
-            } else {
-                "\n"
-            }
-        }
+    let bytes = content.as_bytes();
+    match memchr::memchr(b'\n', bytes) {
+        Some(lf) if lf > 0 && bytes[lf - 1] == b'\r' => "\r\n",
+        _ => "\n",
     }
 }
 
@@ -93,7 +85,7 @@ struct LineSpan {
 fn split_line_spans(content: &str) -> Vec<LineSpan> {
     let mut spans = Vec::new();
     let mut start = 0usize;
-    for (idx, _) in content.match_indices('\n') {
+    for idx in memchr::memchr_iter(b'\n', content.as_bytes()) {
         let end = idx + 1;
         spans.push(LineSpan { start, end });
         start = end;
@@ -220,7 +212,7 @@ fn extract_tokens(text: &str) -> HashSet<String> {
 
 fn line_number_at(content: &str, byte_idx: usize) -> usize {
     let clamped = byte_idx.min(content.len());
-    content[..clamped].bytes().filter(|&b| b == b'\n').count() + 1
+    memchr::memchr_iter(b'\n', &content.as_bytes()[..clamped]).count() + 1
 }
 
 /// 匹配失败时定位最相近的行区段预览（`<line>\t<text>` 格式），辅助模型快速修正 `oldText`。

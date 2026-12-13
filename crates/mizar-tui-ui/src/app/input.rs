@@ -8,8 +8,10 @@ use termina::event::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
 use super::{AppAction, AppState};
 use crate::editor::TextInput;
 use crate::overlay::{ApprovalDecision, OverlayAction, OverlayKind};
-use crate::selection::{copy_to_clipboard, extract_selected_text};
+use crate::selection::{SelectionPane, copy_to_clipboard, extract_selected_text};
+use crate::side_panel::extract_side_panel_selection;
 use crate::trajectory_scene::TrajectoryKeyOutcome;
+use crate::ui::extract_chat_selection;
 
 mod commands;
 mod mouse;
@@ -23,11 +25,35 @@ impl AppState {
     }
 
     pub(super) fn copy_active_selection(&mut self) -> bool {
-        let Some(buf) = &self.frame.last_buffer else {
+        let Some((start, end)) = self.selection.normalized_bounds() else {
             return false;
         };
-        let Some(copied) = extract_selected_text(buf, &self.selection, &self.frame.selection_geom)
-        else {
+        let Some(pane) = self.selection.pane else {
+            return false;
+        };
+        let copied = match pane {
+            SelectionPane::Chat => extract_chat_selection(self, start, end),
+            SelectionPane::SidePanel => {
+                let width = self
+                    .frame
+                    .selection_geom
+                    .side_panel_body_rect
+                    .or(self.selection.fence)
+                    .map_or(0, |r| r.width);
+                extract_side_panel_selection(
+                    &self.side_panel,
+                    &self.side_panel_data,
+                    &self.theme,
+                    width,
+                    start,
+                    end,
+                )
+            }
+            SelectionPane::Input => self.frame.last_buffer.as_ref().and_then(|buf| {
+                extract_selected_text(buf, &self.selection, &self.frame.selection_geom)
+            }),
+        };
+        let Some(copied) = copied else {
             return false;
         };
         let _ = copy_to_clipboard(&copied);
@@ -75,14 +101,22 @@ impl AppState {
         let shift = key.modifiers.contains(Modifiers::SHIFT);
         let super_ = key.modifiers.contains(Modifiers::SUPER);
 
-        // 2. Ctrl+C：若有活跃鼠标选区，优先复制选区并保持界面；队列选择器打开时只收起它；
-        // 模态弹窗则先关闭/拒绝；
-        // 非空输入优先由单次 Ctrl+C 清空（含补全浮层与运行中草稿）；否则走中断或双击退出
-        if matches!(key.code, KeyCode::Char('c')) && ctrl {
-            if self.features.selection && self.selection.is_active() && self.copy_active_selection()
-            {
-                return AppAction::None;
-            }
+        // 2. 跨平台选区复制快捷键（对齐 Codex：Ctrl+C / Cmd+C / Ctrl+Shift+C / Ctrl+Insert）；
+        // 若无活跃选区，Cmd+C / Ctrl+Shift+C / Ctrl+Insert 不做中断，仅 Ctrl+C 继续走清输入/中断/退出链路
+        let is_copy_shortcut =
+            (matches!(key.code, KeyCode::Char('c' | 'C')) && !alt && (ctrl || super_))
+                || (matches!(key.code, KeyCode::Insert) && ctrl && !alt && !shift);
+        if is_copy_shortcut
+            && self.features.selection
+            && self.selection.is_active()
+            && self.copy_active_selection()
+        {
+            return AppAction::None;
+        }
+
+        // 2.5 Ctrl+C（无活跃选区时）：队列选择器打开时只收起它；模态弹窗先关闭/拒绝；
+        // 非空输入先清空；否则走中断或双击退出
+        if matches!(key.code, KeyCode::Char('c')) && ctrl && !shift {
             // 选择器打开时 Ctrl+C 只收起选择器，不能误触成 CancelRun / 退出。
             if self.queue.selected_id().is_some() {
                 self.queue.clear_selection();
@@ -194,6 +228,9 @@ impl AppState {
             }
             KeyCode::Function(2) if !crate::terminal::is_linux_console() => {
                 self.viewport.mouse_capture_enabled = !self.viewport.mouse_capture_enabled;
+                if !self.viewport.mouse_capture_enabled {
+                    self.selection.stop_dragging();
+                }
                 return AppAction::SetMouseCapture(self.viewport.mouse_capture_enabled);
             }
             KeyCode::Char('w') if ctrl => return self.edit_input(TextInput::delete_word_backward),
@@ -207,7 +244,7 @@ impl AppState {
                 return AppAction::PasteClipboard;
             }
             KeyCode::Escape => {
-                if self.selection.is_active() {
+                if self.selection.is_active() || self.selection.dragging {
                     self.selection.clear();
                     return AppAction::None;
                 }

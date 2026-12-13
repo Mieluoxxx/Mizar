@@ -208,7 +208,7 @@ impl ActionCtx<'_> {
         self.task_state.cancel_active(None);
     }
 
-    pub(super) fn open_external_editor(&mut self) {
+    pub(super) async fn open_external_editor(&mut self) {
         let draft = self.app.input.expand_text();
         let tmp_path = std::env::temp_dir().join(format!("mizar-draft-{}.md", std::process::id()));
         if let Err(err) = std::fs::write(&tmp_path, &draft) {
@@ -225,21 +225,44 @@ impl ActionCtx<'_> {
         let bin = parts.next().unwrap_or("vi").to_string();
         let extra_args: Vec<String> = parts.map(ToString::to_string).collect();
 
-        let session = &self.terminal.session;
-        session.pause();
-        let _ = session.guard.borrow_mut().suspend_for_external_editor();
-        let status = std::process::Command::new(&bin)
-            .args(&extra_args)
-            .arg(&tmp_path)
-            .status();
-        let _ = session
+        self.terminal.session.pause();
+        let _ = self
+            .terminal
+            .session
             .guard
             .borrow_mut()
-            .resume_after_external_editor(self.app.viewport.mouse_capture_enabled);
-        if let Ok(rebuilt) = create_terminal(session) {
-            *self.terminal = rebuilt;
+            .suspend_for_external_editor();
+        *self.terminal_suspended = true;
+        let status = match tokio::process::Command::new(&bin)
+            .args(&extra_args)
+            .arg(&tmp_path)
+            .spawn()
+        {
+            Ok(mut child) => loop {
+                tokio::select! {
+                    res = child.wait() => break res,
+                    _ = self.job_control.recv_stop() => {
+                        // 外部编辑器运行期间若收到作业控制暂停（如编辑器内 Ctrl+Z），同步停止宿主，
+                        // 待 Shell fg 恢复后继续等待编辑器退出。
+                        self.job_control.stop_self();
+                    }
+                }
+            },
+            Err(err) => Err(err),
+        };
+        self.job_control.drain_pending();
+        if mizar_tui_ui::terminal::is_foreground_tty() {
+            let session = &self.terminal.session;
+            let _ = session
+                .guard
+                .borrow_mut()
+                .resume_after_external_editor(self.app.viewport.mouse_capture_enabled);
+            if let Ok(rebuilt) = create_terminal(session) {
+                *self.terminal = rebuilt;
+            }
+            self.app.prepare_full_redraw();
+            *self.terminal_suspended = false;
         }
-        self.app.image_previews.clear();
 
         match status {
             Ok(s) if s.success() => match std::fs::read_to_string(&tmp_path) {

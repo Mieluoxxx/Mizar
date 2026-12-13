@@ -310,12 +310,12 @@ async fn copy_output(
     out: &mut (impl AsyncWrite + Unpin),
     limit: u64,
 ) -> io::Result<()> {
-    let mut child = cmd
-        .kill_on_drop(true)
+    cmd.kill_on_drop(true)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()?;
+        .stdout(Stdio::piped());
+    mizar_tools_coding::bash::detach_controlling_tty(cmd);
+    let mut child = cmd.spawn()?;
     let mut stdout = child.stdout.take().unwrap().take(limit + 1);
     if tokio::io::copy(&mut stdout, out).await? > limit {
         return Err(io::Error::other(format!("输出超过 {limit} 字节")));

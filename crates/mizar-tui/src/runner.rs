@@ -33,6 +33,7 @@ use tokio::sync::{mpsc, watch};
 mod actions;
 mod event_loop;
 mod hyperlink_backend;
+mod job_control;
 mod terminal_io;
 
 pub use actions::resume_session_into_app;
@@ -472,6 +473,7 @@ fn drain_term_events(
                             break;
                         }
                     }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => break,
                     Err(err) => {
                         app.push_notice(
                             NoticeLevel::Error,
@@ -484,6 +486,7 @@ fn drain_term_events(
             }
             (next_action, dirty)
         }
+        Some(Err(err)) if err.kind() == std::io::ErrorKind::Interrupted => (AppAction::None, false),
         Some(Err(err)) => {
             app.push_notice(
                 NoticeLevel::Error,

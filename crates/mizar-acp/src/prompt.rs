@@ -1,6 +1,7 @@
 //! ACP v2 Prompt 幂等键、内容块解析、与 `TurnEndReason` 停止原因映射
 //! （借鉴 `codex-acp/src/AcpV2Prompt.ts` 与官方 `simple_agent_v2.rs`）。
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc, Mutex,
@@ -9,12 +10,10 @@ use std::sync::{
 
 use agent_client_protocol::v2::schema;
 use agent_client_protocol::{Error, Result};
-use base64::Engine as _;
 use mizar_agent_loop::TurnEndReason;
-use mizar_image::process_image_bytes;
-use mizar_llm_types::ImageAttachment;
+use mizar_image::{ImageProcessError, process_image_base64};
+use mizar_llm_types::{ImageAttachment, sha256_hex};
 use mizar_session::{SessionEntry, SessionEvent};
-use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 pub const ACP_MESSAGE_ID_META_KEY: &str = "acpMessageId";
@@ -23,14 +22,10 @@ const KEYED_PROMPT_ID_PREFIX: &str = "acp-prompt-v1:";
 /// 根据 `(session_id, idempotency_key)` 派生确定性 `messageId`，重启后可从会话日志还原。
 pub fn keyed_prompt_id(session_id: &str, key: &schema::IdempotencyKey) -> schema::MessageId {
     let payload = serde_json::json!([session_id, key.as_str()]).to_string();
-    let digest = Sha256::digest(payload.as_bytes());
-    let mut hex = String::with_capacity(KEYED_PROMPT_ID_PREFIX.len() + digest.len() * 2);
-    hex.push_str(KEYED_PROMPT_ID_PREFIX);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    schema::MessageId::new(hex)
+    schema::MessageId::new(format!(
+        "{KEYED_PROMPT_ID_PREFIX}{}",
+        sha256_hex(payload.as_bytes())
+    ))
 }
 
 #[derive(Clone)]
@@ -147,14 +142,15 @@ pub fn parse_prompt_blocks(blocks: &[schema::ContentBlock]) -> Result<ParsedProm
                 seen_non_empty = true;
             }
             schema::ContentBlock::Image(image) => {
-                let raw = base64::engine::general_purpose::STANDARD
-                    .decode(image.data.as_bytes())
-                    .map_err(|e| {
-                        Error::invalid_params().data(format!("invalid image base64: {e}"))
+                let processed =
+                    process_image_base64(Cow::Borrowed(&image.data)).map_err(|e| match e {
+                        ImageProcessError::InvalidBase64(err) => {
+                            Error::invalid_params().data(format!("invalid image base64: {err}"))
+                        }
+                        other => {
+                            Error::invalid_params().data(format!("invalid image payload: {other}"))
+                        }
                     })?;
-                let processed = process_image_bytes(&raw).map_err(|e| {
-                    Error::invalid_params().data(format!("invalid image payload: {e}"))
-                })?;
                 images.push(processed.attachment);
                 seen_non_empty = true;
             }
