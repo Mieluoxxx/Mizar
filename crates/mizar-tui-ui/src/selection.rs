@@ -531,14 +531,33 @@ fn write_native_clipboard(text: &str) -> std::io::Result<()> {
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let candidates: &[(&str, &[&str])] = &[];
 
-    for (cmd, args) in candidates {
-        if let Ok(mut child) = std::process::Command::new(cmd)
-            .args(*args)
+    for (cmd_name, args) in candidates {
+        let mut cmd = std::process::Command::new(cmd_name);
+        cmd.args(*args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
+            .stderr(std::process::Stdio::null());
+        #[cfg(unix)]
         {
+            use std::os::unix::process::CommandExt as _;
+            // SAFETY: setsid(2) 与 setpgid(2) 均为异步信号安全调用，避免剪贴板子进程干扰宿主控制终端。
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        let err = std::io::Error::last_os_error();
+                        if err.raw_os_error() == Some(libc::EPERM) {
+                            if libc::setpgid(0, 0) == -1 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
+        if let Ok(mut child) = cmd.spawn() {
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(text.as_bytes());
             }

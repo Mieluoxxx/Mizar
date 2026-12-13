@@ -195,12 +195,14 @@ fn parse_git_branch_header(line: &str) -> Option<String> {
 }
 
 async fn git_output(workspace: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let output = tokio::process::Command::new("git")
-        .args(args)
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(args)
         .current_dir(workspace)
-        .kill_on_drop(true)
-        .output();
-    let out = tokio::time::timeout(Duration::from_millis(300), output)
+        .stdin(std::process::Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(true);
+    mizar_tools_coding::bash::detach_controlling_tty(&mut cmd);
+    let out = tokio::time::timeout(Duration::from_millis(300), cmd.output())
         .await
         .ok()?
         .ok()?;

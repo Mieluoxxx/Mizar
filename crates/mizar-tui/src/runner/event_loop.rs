@@ -10,13 +10,58 @@ use mizar_client::events::{LoopClientMsg, RunController};
 use mizar_client::workspace::collect_user_skill_names;
 use mizar_session::{Session, SessionContextExt, SessionPersistenceContextExt};
 use mizar_tui_ui::app::{AppAction, AppState, NoticeLevel, UiEvent};
-use mizar_tui_ui::terminal::TerminalGuard;
+use mizar_tui_ui::terminal::{TerminalGuard, is_foreground_tty, log_job_control_event};
+use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use tokio::time::MissedTickBehavior;
 
 use super::actions::{ActionCtx, PasteJobs, WorkspaceUpdate, apply_prepared_paste};
-use super::terminal_io::{TerminalSession, create_terminal};
+use super::job_control::{JobControl, JobControlEvent, signal_name};
+use super::terminal_io::{ManagedTerminal, TerminalSession, create_terminal};
 use super::{TuiConfig, drain_term_events, drain_ui_channel, interactive_bin_resolver};
+
+fn suspend_terminal(terminal: &ManagedTerminal, terminal_suspended: &mut bool) {
+    terminal.session.pause();
+    let _ = terminal
+        .session
+        .guard
+        .borrow_mut()
+        .suspend_for_job_control();
+    *terminal_suspended = true;
+}
+
+fn resume_terminal_if_foreground(
+    terminal: &mut ManagedTerminal,
+    app: &mut AppState,
+    terminal_suspended: &mut bool,
+    trigger: &'static str,
+) -> std::io::Result<bool> {
+    if !is_foreground_tty() {
+        terminal.session.pause();
+        *terminal_suspended = true;
+        log_job_control_event("job_resume_deferred_bg", json!({ "trigger": trigger }));
+        return Ok(false);
+    }
+    // 无论此前是否走过可捕获挂起（如不可捕获的 SIGSTOP），只要重回前台并恢复，
+    // 都强制重入 Raw Mode、恢复输入协议、使旧画布失效并触发完整重绘。
+    terminal.session.pause();
+    terminal
+        .session
+        .guard
+        .borrow_mut()
+        .resume_from_job_control(app.viewport.mouse_capture_enabled)?;
+    *terminal = create_terminal(&terminal.session)?;
+    app.prepare_full_redraw();
+    *terminal_suspended = false;
+    log_job_control_event(
+        "job_resume_applied",
+        json!({
+            "trigger": trigger,
+            "mouse_capture": app.viewport.mouse_capture_enabled,
+        }),
+    );
+    Ok(true)
+}
 
 pub(super) struct EventLoopArgs<'a> {
     pub ctx: &'a Context,
@@ -54,9 +99,15 @@ pub(super) async fn run_event_loop(
     let terminal_guard = TerminalGuard::enter(app.viewport.mouse_capture_enabled)?;
     app.image_previews = mizar_tui_ui::ImagePreviewStore::from_caps(terminal_guard.probed_graphics);
     app.apply_terminal_colors(terminal_guard.probed_colors.clone());
+    log_job_control_event(
+        "tui_enter",
+        json!({ "mouse_capture": app.viewport.mouse_capture_enabled }),
+    );
 
+    let mut job_control = JobControl::install();
     let session = TerminalSession::new(terminal_guard);
     let mut terminal = create_terminal(&session)?;
+    let mut terminal_suspended = false;
     let mut panel_jobs = tokio::task::JoinSet::new();
     let mut jobs = tokio::task::JoinSet::new();
     let mut paste_jobs = PasteJobs::new();
@@ -68,6 +119,8 @@ pub(super) async fn run_event_loop(
     spinner_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut reveal_tick = tokio::time::interval(Duration::from_millis(33));
     reveal_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut fg_poll_tick = tokio::time::interval(Duration::from_millis(250));
+    fg_poll_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     let mut needs_redraw = true;
     let mut last_reported_persistence_error: Option<String> = None;
@@ -97,10 +150,17 @@ pub(super) async fn run_event_loop(
     let run_loop_res: Result<(), Box<dyn std::error::Error>> = async {
         let mut approval_version = (app.approval_mode, app.revisions.approval);
         while !app.should_quit {
-            needs_redraw |= app.advance_animations(std::time::Instant::now());
-            if needs_redraw {
-                terminal.draw_synced(app)?;
-                needs_redraw = false;
+            if !terminal_suspended {
+                needs_redraw |= app.advance_animations(std::time::Instant::now());
+                if needs_redraw {
+                    if is_foreground_tty() {
+                        terminal.draw_synced(app)?;
+                        needs_redraw = false;
+                    } else {
+                        log_job_control_event("fg_lost_before_draw", json!({}));
+                        suspend_terminal(&terminal, &mut terminal_suspended);
+                    }
+                }
             }
 
             // 仅为实际绘制的缩略图解码，限制同时展开的像素缓冲数。预览不阻塞终端输入。
@@ -133,6 +193,63 @@ pub(super) async fn run_event_loop(
                 });
             }
             let (action, step_dirty) = tokio::select! {
+                event = job_control.next_event() => {
+                    match event {
+                        JobControlEvent::Stop(sig) => {
+                            log_job_control_event(
+                                "job_stop_received",
+                                json!({
+                                    "signal": sig,
+                                    "signal_name": signal_name(sig),
+                                    "was_suspended": terminal_suspended,
+                                }),
+                            );
+                            suspend_terminal(&terminal, &mut terminal_suspended);
+                            job_control.stop_self();
+                            log_job_control_event(
+                                "job_stop_resumed",
+                                json!({
+                                    "signal": sig,
+                                    "signal_name": signal_name(sig),
+                                }),
+                            );
+                            if resume_terminal_if_foreground(
+                                &mut terminal,
+                                app,
+                                &mut terminal_suspended,
+                                "after_stop",
+                            )? {
+                                needs_redraw = true;
+                            }
+                        }
+                        JobControlEvent::Continue => {
+                            log_job_control_event(
+                                "job_cont_received",
+                                json!({ "was_suspended": terminal_suspended }),
+                            );
+                            if resume_terminal_if_foreground(
+                                &mut terminal,
+                                app,
+                                &mut terminal_suspended,
+                                "sigcont",
+                            )? {
+                                needs_redraw = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                _ = fg_poll_tick.tick(), if terminal_suspended => {
+                    if resume_terminal_if_foreground(
+                        &mut terminal,
+                        app,
+                        &mut terminal_suspended,
+                        "fg_poll",
+                    )? {
+                        needs_redraw = true;
+                    }
+                    continue;
+                }
                 Some(_) = jobs.join_next(), if !jobs.is_empty() => continue,
                 Some(Ok((rev, ws, sid, data))) = panel_jobs.join_next(), if !panel_jobs.is_empty() => {
                     let current = rev == revision && ws == app.workspace && sid == app.session_id;
@@ -164,7 +281,7 @@ pub(super) async fn run_event_loop(
                     (AppAction::None, true)
                 }
                 // Queue subsequent keystrokes behind the paste to preserve its insertion point.
-                maybe_term = session.next_event(), if paste_jobs.is_empty() => {
+                maybe_term = session.next_event(), if !terminal_suspended && paste_jobs.is_empty() => {
                     drain_term_events(app, maybe_term, &session)
                 }
                 maybe_loop = loop_rx.recv() => {
@@ -173,11 +290,11 @@ pub(super) async fn run_event_loop(
                 maybe_ui = ui_rx.recv() => {
                     drain_ui_channel(app, task_state, maybe_ui, ui_rx, LoopClientMsg::Bus)
                 }
-                _ = reveal_tick.tick(), if app.terminal_focused && (app.metrics.reveal.has_pending() || app.metrics.effort_ignition_at.is_some()) => {
+                _ = reveal_tick.tick(), if !terminal_suspended && app.terminal_focused && (app.metrics.reveal.has_pending() || app.metrics.effort_ignition_at.is_some()) => {
                     let ticked = app.metrics.reveal.tick();
                     (AppAction::None, ticked || app.metrics.effort_ignition_at.is_some())
                 }
-                _ = spinner_tick.tick(), if app.is_running_activity() || (!app.terminal_focused && (app.metrics.reveal.has_pending() || app.metrics.effort_ignition_at.is_some())) => {
+                _ = spinner_tick.tick(), if !terminal_suspended && (app.is_running_activity() || (!app.terminal_focused && (app.metrics.reveal.has_pending() || app.metrics.effort_ignition_at.is_some()))) => {
                     let mut dirty = false;
                     if app.is_running_activity() {
                         app.metrics.spinner_tick = app.metrics.spinner_tick.wrapping_add(1);
@@ -210,6 +327,8 @@ pub(super) async fn run_event_loop(
                 app,
                 active_session,
                 terminal: &mut terminal,
+                job_control: &mut job_control,
+                terminal_suspended: &mut terminal_suspended,
                 paste_jobs: &mut paste_jobs,
                 active_sid,
                 loop_tx,
@@ -265,5 +384,9 @@ pub(super) async fn run_event_loop(
         task.abort();
     }
     bin_tasks.shutdown().await;
+    log_job_control_event(
+        "tui_exit",
+        json!({ "ok": run_loop_res.is_ok(), "was_suspended": terminal_suspended }),
+    );
     run_loop_res
 }

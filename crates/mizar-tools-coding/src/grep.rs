@@ -213,7 +213,9 @@ pub fn create_grep_tool(
                 }
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::piped()).kill_on_drop(true);
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
+                crate::bash::detach_controlling_tty(&mut cmd);
 
                 let mut child = cmd.spawn().map_err(|e| format!("无法执行 {}：{e}，请运行 `mizar install-tools --force rg` 或安装 ripgrep", rg.display()))?;
 
