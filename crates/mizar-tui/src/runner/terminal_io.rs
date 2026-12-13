@@ -177,8 +177,10 @@ pub(super) fn handle_term_event_dirty(
                     app.frame.hovered_rail_row,
                     app.frame.hovered_link_group,
                 );
+                let was_dragging = app.selection.dragging;
                 let act = app.handle_mouse(mouse);
-                let dirty = act != AppAction::None
+                let dirty = was_dragging
+                    || act != AppAction::None
                     || app.overlay.is_open()
                     || (
                         app.side_panel.hovered_divider,
@@ -240,6 +242,10 @@ pub(super) fn handle_term_event_dirty(
         }
         TermEvent::FocusOut => {
             app.terminal_focused = false;
+            if app.selection.dragging {
+                app.selection.stop_dragging();
+                return (AppAction::None, true);
+            }
             (AppAction::None, false)
         }
     }

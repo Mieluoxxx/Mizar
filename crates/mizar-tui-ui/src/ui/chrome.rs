@@ -14,7 +14,7 @@ use crate::app::{
 };
 use crate::editor::display_width;
 use crate::markdown::spans_display_width;
-use crate::selection::SelectionPane;
+use crate::selection::{LogicalRow, SelectionPane};
 use crate::theme::{Theme, mix_oklab};
 
 use crate::app::IGNITION_DURATION;
@@ -399,7 +399,14 @@ pub(super) fn render_input_box(
             let line = render_input_line_with_paste_pills(line_str, theme);
             let (end, _) = buf.set_line(text_rect.x, y, &line, text_rect.width);
             let col_end = end.max(text_rect.x + 1);
-            selection_geom.push_row(SelectionPane::Input, y, text_rect.x, col_end, false);
+            selection_geom.push_row(
+                SelectionPane::Input,
+                y,
+                LogicalRow::Screen(y),
+                text_rect.x,
+                col_end,
+                false,
+            );
         }
     }
 

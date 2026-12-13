@@ -19,6 +19,7 @@ mod tool_card;
 mod transcript;
 mod welcome;
 
+pub(crate) use transcript::extract_chat_selection;
 pub(crate) use welcome::WelcomeCache;
 
 pub(crate) const BRAILLE_SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -201,10 +202,23 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
 
     // 9. 应用级高亮选区叠绘 + 快照缓冲供拖拽/双击取词、Ctrl+C 复制与 OSC 8 变更格补写使用
     if app.features.selection {
-        if !app.frame.selection_geom.matches_selection(&app.selection) {
+        if !app
+            .frame
+            .selection_geom
+            .sync_selection_fence(&mut app.selection)
+        {
             app.selection.clear();
         }
-        paint_selection_overlay(frame.buffer_mut(), &app.selection, &app.theme);
+        if app.selection.take_pending_drag_sync() {
+            app.selection
+                .sync_drag_to_geometry(&app.frame.selection_geom, Some(frame.buffer_mut()));
+        }
+        paint_selection_overlay(
+            frame.buffer_mut(),
+            &app.selection,
+            &app.frame.selection_geom,
+            &app.theme,
+        );
         snapshot_buffer(&mut app.frame.last_buffer, frame.buffer_mut());
     } else if !app.frame.link_map.is_empty() || app.frame.last_buffer.is_some() {
         // 禁用选区时仅在存在超链接或上一帧存在超链接（需要为移除的 OSC 8 补写本帧文本）时快照
