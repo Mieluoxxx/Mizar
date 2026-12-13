@@ -3,8 +3,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use image::Rgba;
 use mizar_llm_types::ImageAttachment;
 use ratatui::layout::Size;
@@ -170,7 +168,7 @@ fn build_protocol(
     if max_size.width == 0 || max_size.height == 0 {
         return None;
     }
-    let bytes = STANDARD.decode(attachment.data.as_bytes()).ok()?;
+    let bytes = mizar_image::decode_image_base64(attachment.data.as_bytes()).ok()?;
     let mut dyn_img = image::load_from_memory(&bytes).ok()?;
     // `ratatui-image` 仅在产生 letterbox padding 时叠加 background_color；
     // 先等比缩放到单元格像素盒内再对含 Alpha 图像预合成底色，避免无 padding 透明 PNG 变黑且大幅降低合成像素量。

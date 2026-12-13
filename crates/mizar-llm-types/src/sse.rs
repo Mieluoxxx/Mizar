@@ -37,10 +37,7 @@ impl SseParser {
         let mut out = Vec::new();
 
         let mut start = 0;
-        for (offset, &byte) in self.buf[self.scan_from..].iter().enumerate() {
-            if byte != b'\n' {
-                continue;
-            }
+        for offset in memchr::memchr_iter(b'\n', &self.buf[self.scan_from..]) {
             let end = self.scan_from + offset;
             if let Some(ev) = self
                 .fields

@@ -9,6 +9,8 @@ description = "提供方无关的 LLM 核心数据模型、错误分类、块组
 workspace = true
 
 [dependencies]
+memchr = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
