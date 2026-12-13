@@ -502,7 +502,7 @@ impl Plugin for BashRateLimitPlugin {
 | `"spinePlugins"` | `SpinePlugins` | `mizar-agent-spine` | `SpinePluginsContextExt::spine_plugins()` | 核心（受保护） |
 | `"sessionPersistence"` | `SessionPersistenceHandle` | `mizar-session` | `SessionPersistenceContextExt::session_persistence()` | 可选（持久化） |
 | `"llmRouter"` | `LlmRouter` | `mizar-llm-router` | `LlmRouterContextExt::llm_router()` | 路由插件 |
-| `"compaction"` | `CompactionRuntime` | `mizar-compaction` | `CompactionContextExt::compaction()` | 可选模块 |
+| `"handoff"` | `HandoffRuntime` | `mizar-handoff` | `HandoffContextExt::handoff()` | 可选模块 |
 | `"mcp"` | `McpManager` | `mizar-mcp` | `McpContextExt::mcp()` | 可选模块 |
 | `"skills"` | `SkillRegistry` | `mizar-skills` | `SkillsContextExt::skills()` | 可选模块 |
 | `"agentInstructions"` | `AgentInstructions` | `mizar-instructions` | `InstructionsContextExt::agent_instructions()` | 可选模块 |

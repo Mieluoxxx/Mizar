@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use mizar_image::{MAX_IMAGE_INPUT_BYTES, process_image_bytes, sniff_image_format};
+use mizar_session::{SegmentDetail, SessionStore};
 use mizar_tools::truncate::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, READ_MAX_LINE_CHARS, TruncatedBy, Utf8Chunks,
     format_size, truncate_head, truncate_line,
@@ -301,7 +302,157 @@ async fn indexed_page(
     Ok((page, Some(index.total_lines)))
 }
 
+fn parse_session_uri(raw_rest: &str) -> Result<(Option<String>, SegmentDetail), String> {
+    // 支持 `session://current#seg-001?detail=tools` 与 `session://current?detail=tools#seg-001` 两种写法。
+    let (before_hash, hash_part) = match raw_rest.split_once('#') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (raw_rest, None),
+    };
+    let (host, query_before) = match before_hash.split_once('?') {
+        Some((h, q)) => (h, Some(q)),
+        None => (before_hash, None),
+    };
+    let host = host.trim_end_matches('/');
+    if host != "current" {
+        return Err(format!(
+            "Unsupported session URI host '{host}': only 'session://current' is allowed"
+        ));
+    }
+    let (fragment, query_after) = match hash_part {
+        Some(tail) => match tail.split_once('?') {
+            Some((f, q)) => (Some(f), Some(q)),
+            None => (Some(tail), None),
+        },
+        None => (None, None),
+    };
+    let mut detail = SegmentDetail::Default;
+    for query in [query_before, query_after].into_iter().flatten() {
+        for pair in query.split('&').filter(|s| !s.is_empty()) {
+            if let Some((key, val)) = pair.split_once('=')
+                && key == "detail"
+            {
+                detail = match val {
+                    "" | "default" => SegmentDetail::Default,
+                    "tools" => SegmentDetail::Tools,
+                    "full" => SegmentDetail::Full,
+                    other => {
+                        return Err(format!(
+                            "Invalid session URI detail='{other}': expected default, tools, or full"
+                        ));
+                    }
+                };
+            }
+        }
+    }
+    let target = fragment
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "index")
+        .map(ToOwned::to_owned);
+    Ok((target, detail))
+}
+
+pub type SessionsSlot = Arc<Mutex<Option<Arc<SessionStore>>>>;
+
+fn read_session_uri(
+    raw_path: &str,
+    raw_rest: &str,
+    offset: usize,
+    limit: Option<usize>,
+    call_ctx: &mizar_tools::ToolCallContext,
+    sessions_slot: Option<&SessionsSlot>,
+) -> Result<ToolOutput, cordis::BoxError> {
+    let (segment_id, detail) = parse_session_uri(raw_rest)?;
+    let session_id = call_ctx
+        .session_id()
+        .ok_or("session://current requires an active session context")?;
+    let sessions = sessions_slot
+        .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        .ok_or("session service unavailable")?;
+    let session = sessions
+        .get(session_id)
+        .ok_or_else(|| format!("active session '{session_id}' not found"))?;
+
+    let content = match segment_id {
+        None => session.render_segment_index(),
+        Some(ref id) => session.read_segment(id, detail)?,
+    };
+
+    let all_lines: Vec<&str> = content.lines().collect();
+    let total_lines = all_lines.len();
+    if total_lines == 0 {
+        let empty_meta = json!({
+            "path": raw_path,
+            "start_line": 1,
+            "end_line": 0,
+            "total_lines": 0,
+            "has_more": false,
+            "truncated": false,
+        });
+        return Ok(ToolOutput::text("(empty session view)")
+            .with_structured(empty_meta.clone())
+            .with_details(empty_meta));
+    }
+    if offset > total_lines {
+        return Err(format!(
+            "Offset {offset} is beyond end of session view ({total_lines} lines total)"
+        )
+        .into());
+    }
+
+    let start_idx = offset.saturating_sub(1);
+    let end_idx = limit
+        .map(|l| start_idx.saturating_add(l).min(total_lines))
+        .unwrap_or(total_lines);
+    let mut numbered = Vec::with_capacity(end_idx - start_idx);
+    for (idx, line) in all_lines[start_idx..end_idx].iter().enumerate() {
+        numbered.push(format!("{}\t{}", offset + idx, line));
+    }
+    let joined = numbered.join("\n");
+    let truncation = truncate_head(&joined, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
+    let (output_text, truncated, end_line, next_offset) = if truncation.truncated {
+        let end_line = offset + truncation.output_lines.saturating_sub(1);
+        let next = end_line + 1;
+        let mut text = truncation.content;
+        text.push_str(&format!(
+            "\n\n[Showing lines {offset}-{end_line} of {total_lines}. Use offset={next} to continue.]"
+        ));
+        (text, true, end_line, Some(next))
+    } else if end_idx < total_lines {
+        let end_line = end_idx;
+        let next = end_line + 1;
+        let mut text = truncation.content;
+        text.push_str(&format!(
+            "\n\n[Showing lines {offset}-{end_line} of {total_lines}. Use offset={next} to continue.]"
+        ));
+        (text, true, end_line, Some(next))
+    } else {
+        let end_line = offset + truncation.output_lines.saturating_sub(1);
+        (truncation.content, false, end_line, None)
+    };
+
+    let meta_json = json!({
+        "path": raw_path,
+        "start_line": offset,
+        "end_line": end_line,
+        "total_lines": total_lines,
+        "has_more": next_offset.is_some(),
+        "truncated": truncated,
+        "next_offset": next_offset,
+    });
+    Ok(ToolOutput::text(output_text)
+        .with_structured(meta_json.clone())
+        .with_details(meta_json))
+}
+
 pub fn create_read_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefinition {
+    create_read_tool_with_sessions(cwd, restrict_to_workspace, None)
+}
+
+pub fn create_read_tool_with_sessions(
+    cwd: PathBuf,
+    restrict_to_workspace: bool,
+    sessions_slot: Option<SessionsSlot>,
+) -> ToolDefinition {
     ToolDefinition::async_rich_tool(
         "read",
         format!(
@@ -313,7 +464,7 @@ pub fn create_read_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
         json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Path to the file to read (relative or absolute)" },
+                "path": { "type": "string", "description": "Path to the file to read (relative or absolute), or session://current#index / session://current#<segment-id>[?detail=tools|full]" },
                 "offset": { "type": "integer", "minimum": 1, "description": "1-indexed line number to start reading from" },
                 "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of lines to read" },
                 "exact_total": { "type":"boolean", "description":"Scan to EOF for an exact total_lines on large files (slower). Otherwise follow next_offset while has_more is true." }
@@ -322,6 +473,7 @@ pub fn create_read_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
         }),
         move |args, call_ctx| {
             let cwd = cwd.clone();
+            let sessions_slot = sessions_slot.clone();
             async move {
                 let raw_path = args
                     .get("path")
@@ -339,6 +491,17 @@ pub fn create_read_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
 
                 if call_ctx.cancel.is_cancelled() {
                     return Err("Operation aborted".into());
+                }
+
+                if let Some(rest) = raw_path.strip_prefix("session://") {
+                    return read_session_uri(
+                        raw_path,
+                        rest,
+                        offset,
+                        limit,
+                        &call_ctx,
+                        sessions_slot.as_ref(),
+                    );
                 }
 
                 let (eff_cwd, eff_restrict, extra_dirs) =

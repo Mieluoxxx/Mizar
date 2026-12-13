@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-#[cfg(any(feature = "coding", feature = "compaction", feature = "trajectory"))]
+#[cfg(any(feature = "coding", feature = "handoff", feature = "trajectory"))]
 use cordis::Service;
 use cordis::{Context, CordisError, Fiber};
 use thiserror::Error;
@@ -14,8 +14,8 @@ use tokio::sync::Mutex as AsyncMutex;
 
 #[cfg(feature = "coding")]
 use mizar_codemode::{CodemodeConfig, CodemodePlugin};
-#[cfg(feature = "compaction")]
-use mizar_compaction::{CompactionConfig, CompactionRuntime};
+#[cfg(feature = "handoff")]
+use mizar_handoff::{HandoffConfig, HandoffRuntime};
 #[cfg(feature = "coding")]
 use mizar_instructions::{AgentInstructions, InstructionsConfig};
 #[cfg(feature = "coding")]
@@ -80,7 +80,7 @@ const KNOWN_OPTIONAL_IDS: &[&str] = &[
     "mcp",
     "skills",
     "instructions",
-    "compaction",
+    "handoff",
     "session-title",
     "trajectory",
     "repeat-guard",
@@ -142,8 +142,8 @@ pub(crate) enum ModuleSpec {
     Skills(SkillsConfig),
     #[cfg(feature = "coding")]
     Instructions(InstructionsConfig),
-    #[cfg(feature = "compaction")]
-    Compaction(CompactionConfig),
+    #[cfg(feature = "handoff")]
+    Handoff(HandoffConfig),
     #[cfg(feature = "session-title")]
     SessionTitle(SessionTitleConfig),
     #[cfg(feature = "trajectory")]
@@ -191,11 +191,11 @@ impl ModuleSpec {
                 "项目指令",
                 "自动发现并注入 AGENTS.md / CLAUDE.md 指令规范",
             ),
-            #[cfg(feature = "compaction")]
-            Self::Compaction(_) => (
-                "compaction",
-                "上下文压缩",
-                "缓存感知尾部剪枝、结构化检查点摘要与压后写文件守卫",
+            #[cfg(feature = "handoff")]
+            Self::Handoff(_) => (
+                "handoff",
+                "上下文交接",
+                "handoff 分段交接、缓存感知去重清理与写前读守卫",
             ),
             #[cfg(feature = "session-title")]
             Self::SessionTitle(_) => (
@@ -299,10 +299,10 @@ fn mount_module_spawn(ctx: &Context, spec: &ModuleSpec) -> Result<Vec<Fiber>, Co
         ModuleSpec::Instructions(ref cfg) => Ok(vec![
             ctx.try_plugin(AgentInstructions::plugin(), cfg.clone())?,
         ]),
-        #[cfg(feature = "compaction")]
-        ModuleSpec::Compaction(ref cfg) => Ok(vec![
-            ctx.try_plugin(CompactionRuntime::plugin(), cfg.clone())?,
-        ]),
+        #[cfg(feature = "handoff")]
+        ModuleSpec::Handoff(ref cfg) => {
+            Ok(vec![ctx.try_plugin(HandoffRuntime::plugin(), cfg.clone())?])
+        }
         #[cfg(feature = "session-title")]
         ModuleSpec::SessionTitle(ref cfg) => Ok(vec![
             ctx.try_plugin(SessionTitleRuntime::plugin(), cfg.clone())?,
@@ -519,12 +519,12 @@ impl SpinePlugins {
                 };
                 Action::Noop(stale)
             } else if !enabled {
-                // 卸载前同步热更新后的易变配置（如 compaction.*），避免重新启用时状态脑裂
-                #[cfg(feature = "compaction")]
-                if id == "compaction"
-                    && let Some(comp) = self.ctx.get::<CompactionRuntime>("compaction")
+                // 卸载前同步热更新后的易变配置（如 handoff.*），避免重新启用时状态脑裂
+                #[cfg(feature = "handoff")]
+                if id == "handoff"
+                    && let Some(handoff) = self.ctx.get::<HandoffRuntime>("handoff")
                 {
-                    slot.spec = ModuleSpec::Compaction(comp.config());
+                    slot.spec = ModuleSpec::Handoff(handoff.config());
                 }
                 #[cfg(feature = "session-title")]
                 if id == "session-title"

@@ -67,7 +67,7 @@ order: 7
 
 `usage` 和 `session_usage` 的 `cache_hit_rate`、`history_reuse_rate` 为按 token 加权的百分比，无分母时为 null。`cache_cold_starts` 单计冷启动；只有存在缓存活动且可复用历史缺口超过 1024 token 才累计 `cache_miss_count` 与 `cache_missed_tokens`。`cache_model_switch_misses` 优先按服务端实际模型计数。Bridge 字段使用 camelCase。
 
-每行一条带 `type` 与 `ts_ms` 的 JSON 对象，每行写入后立即 `flush`：依次发出 `session`、`step_start`、`tool_call`（`arguments_preview` 脱敏且至多 `512` 字符）、`tool_result`（含各工具独立耗时 `duration_ms` 与 `images` 数）、`retry`、`compaction`、`step_end`（含单步 `usage`），并在持久化写入屏障后输出唯一的终态 `result`（参数校验失败仅输出单行 `reason="invalid_request"`）：
+每行一条带 `type` 与 `ts_ms` 的 JSON 对象，每行写入后立即 `flush`：依次发出 `session`、`step_start`、`tool_call`（`arguments_preview` 脱敏且至多 `512` 字符）、`tool_result`（含各工具独立耗时 `duration_ms` 与 `images` 数）、`retry`、`handoff`、`step_end`（含单步 `usage`），并在持久化写入屏障后输出唯一的终态 `result`（参数校验失败仅输出单行 `reason="invalid_request"`）：
 
 ```json title="stdout (--json / --output-format ndjson 末行 result 示例)"
 {
@@ -85,7 +85,7 @@ order: 7
   "tool_calls": 6,
   "tool_errors": 0,
   "retries": 0,
-  "compactions": 0,
+  "handoffs": 0,
   "session_turns": 1,
   "session_steps": 4,
   "usage": { "input_tokens": 1200, "output_tokens": 350, "total_tokens": 1550, "cache_read_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0 },
@@ -135,12 +135,12 @@ order: 7
 - **就绪握手**：初始化完成后主动推送 `bridge.ready` 通知，携带 `protocolVersion: "1.0"`、`bridgeVersion`、`workspace`、`isolated`、`mockMode`、`toolsMode`、`activeProvider` 与 `activeModel`。
 - **27 个正向 RPC**：
   - 生命周期、路由与无会话补全：`runtime.info`、`runtime.shutdown`、`router.reload`、`llm.complete`
-  - 会话管理、隔离与压缩：`session.create`、`session.configure`（每会话 `cwd` / `restrictToWorkspace` / `extraDirs` / `env` / `secretEnv`，仅回显 `secretEnvKeys`）、`session.append_notice`、`session.list`、`session.history`（支持倒序分页 `beforeSeq`/`limit`、`ifVersion` 协商与未水合只读冷读）、`session.fork`、`session.compact`、`session.context_pressure`、`session.set_tool_policy`（差量启用/禁用）、`session.unload`（活跃回合返回 `-32006`，空闲时刷盘并释放 OS `flock` 写锁）、`compaction.set_config`
+  - 会话管理、隔离与交接：`session.create`、`session.configure`（每会话 `cwd` / `restrictToWorkspace` / `extraDirs` / `env` / `secretEnv`，仅回显 `secretEnvKeys`）、`session.append_notice`、`session.list`、`session.history`（支持倒序分页 `beforeSeq`/`limit`、`ifVersion` 协商与未水合只读冷读）、`session.fork`、`session.compact`（底层走 `handoff`）、`session.context_pressure`、`session.set_tool_policy`（差量启用/禁用）、`session.unload`（活跃回合返回 `-32006`，空闲时刷盘并释放 OS `flock` 写锁）、`handoff.set_config`
   - 动态系统提示词：`prompt.set_section`、`prompt.remove_section`
   - 动态工具管理：`tools.register`（兼容 camelCase 缺省 `annotations`）、`tools.unregister`、`tools.list`、`tools.set_session_active`、`tool.emit_update`
   - MCP 管理：`mcp.reload`、`mcp.status`
   - 回合控制：`turn.run`（支持持久化 `metadata`）、`turn.steer`（步间原子插话，空闲返回 `accepted: false, reason: "idle"`）、`turn.cancel`
-- **15 个推送事件、反向 `tool.invoke` 与统一 `traceId`**：实时推送 `bridge.ready`、`turn.completed`、`compaction.end` 与 12 类 `agent.*` 流式事件（含 `agent.turn_notice`）；模型调用动态宿主工具时发送反向 `tool.invoke` RPC（支持超时、取消联动与 `yieldTurn: true` 让出回合返回 `reason: "yielded"`）；全部错误响应均携带脱敏后的 `error.data.traceId`。
+- **15 个推送事件、反向 `tool.invoke` 与统一 `traceId`**：实时推送 `bridge.ready`、`turn.completed`、`handoff.end` 与 12 类 `agent.*` 流式事件（含 `agent.turn_notice`）；模型调用动态宿主工具时发送反向 `tool.invoke` RPC（支持超时、取消联动与 `yieldTurn: true` 让出回合返回 `reason: "yielded"`）；全部错误响应均携带脱敏后的 `error.data.traceId`。
 - **优雅退出**：收到 `runtime.shutdown` RPC（返回 `{"ok": true}` 并刷新输出后退出）、关闭子进程 `stdin`（EOF）或收到 `SIGTERM` / `SIGINT` 时，自动取消在途回合、关闭 MCP 子进程并释放 Cordis 上下文，返回退出码 `0`。
 
 ### 官方 TypeScript SDK（`@mizar/sdk`）

@@ -18,7 +18,7 @@ Mizar 由 `cordis` 微内核驱动，将全部能力拆分为 **32 个职责正�
 | :--- | :--- | :--- |
 | **L1 宿主、跨端运行时与装配层**（4） | `mizar-tui`、`mizar-bridge`、`mizar-client`、`mizar-agent-spine` | 唯一可执行入口 `mizar`（含 `mizar bridge`）、零终端 UI 依赖的长驻 stdio JSON-RPC 2.0 桥接宿主 `mizar-bridge`、跨端宿主运行时（**Merak 直嵌边界**：`mizar-client` / `mizar-bridge` 严禁引入 `ratatui` / `termina` / `mizar-tui-ui`），以及装配 12 个可选模块的 `"spinePlugins"` 控制器 |
 | **L2 编排、观测与存储层**（4） | `mizar-agent-loop`、`mizar-trajectory`、`mizar-session-jsonl`、`mizar-session-title` | `"agentLoop"` 主循环、轨迹事件收集与 `RepeatToolGuard`、按 `cwd` 分桶惰性落盘与 SHA-256 Blob 外置的宽容 JSONL 持久化（零版本号拒绝）、后台异步标题总结 |
-| **L3 工具、压缩与指令插件层**（7） | `mizar-tools-coding`、`mizar-tool-search`、`mizar-codemode`、`mizar-mcp`、`mizar-skills`、`mizar-instructions`、`mizar-compaction` | 可按配置热启停的功能插件。其中 `mizar-instructions` 仅注入 `"systemPrompt"` 不注册工具；`mizar-skills` 不注册工具（仅按需注入 `<available_skills>` 与展开 `/<name>`） |
+| **L3 工具、交接与指令插件层**（7） | `mizar-tools-coding`、`mizar-tool-search`、`mizar-codemode`、`mizar-mcp`、`mizar-skills`、`mizar-instructions`、`mizar-handoff` | 可按配置热启停的功能插件。其中 `mizar-instructions` 仅注入 `"systemPrompt"` 不注册工具；`mizar-skills` 不注册工具（仅按需注入 `<available_skills>` 与展开 `/<name>`）；`mizar-handoff` 注册常驻 `handoff` 工具并管理分段交接 |
 | **L4 核心基础服务与 LLM 协议栈**（4 + 7 = 11） | 核心服务：`mizar-llm`、`mizar-session`、`mizar-system-prompt`、`mizar-tools`；传输与协议：`mizar-llm-http`、`mizar-llm-retry`、`mizar-llm-router`、`mizar-llm-completions`、`mizar-llm-responses`、`mizar-llm-messages`、`mizar-llm-mock` | 抽象层零 HTTP 栈；所有 `reqwest` TLS/SSE 传输统一收口在 `mizar-llm-http`，四协议适配器均注入 `"llm"` |
 | **L5 微内核底座**（1） | `cordis` | 上下文树 `Context`、`Fiber` 生命周期状态机、`ctx.effect` 倒序清理、服务注入与事件通道 |
 | **纯核心孤岛**（5） | `mizar-client-core`、`mizar-tui-ui`、`mizar-trajectory-core`、`mizar-image`、`mizar-llm-types` | 零重型异步/IO 依赖（其中 `mizar-image` 负责 PNG/JPEG/WebP/GIF 魔数识别、EXIF 校正、100 MP 像素限制与 2048 px / 5 MB base64 压缩管线） |
@@ -51,10 +51,10 @@ impl Plugin for ExamplePlugin {
 
 - **Cordis 形式化不变量（[`arXiv:2608.25512`](https://arxiv.org/abs/2608.25512)，详见仓库 `docs/cordis-paradigm.md`）**：微内核严格对齐论文的动态时空可组合不变量——`O-Retire` 与 `O-Remove` 两阶段分离、`L-Unload` 卸载屏障（先停供并等待全部绑定消费者退回 `Inactive` 后再 LIFO 撤销效应）、激活中途视图切换 `L-Divert` 与 TOCTOU 防护、基于 `reg_id` 的服务可交换性见证，以及 `isolate` Realm 隔离与 `try_scope` 作用域管理。
 - **统一可追溯错误诊断（`ErrorDiagnostic`）**：全仓各层错误经 `ToDiagnostic` 汇聚为携带 `traceId`、结构化 `code`、`retryable`、`context` 与 `hint` 的统一诊断对象，贯穿 TUI、`mizar exec` NDJSON 与 `mizar bridge` JSON-RPC 响应。
-- **全仓 10+1 服务名（始终使用 `<Name>ContextExt` 扩展方法读取）**：`llm`、`tools`、`sessions`、`systemPrompt`、`agentLoop`、`skills`、`mcp`、`trajectory`、`compaction`、`spinePlugins`（以及路由服务 `llmRouter`）。
+- **全仓 10+1 服务名（始终使用 `<Name>ContextExt` 扩展方法读取）**：`llm`、`tools`、`sessions`、`systemPrompt`、`agentLoop`、`skills`、`mcp`、`trajectory`、`handoff`、`spinePlugins`（以及路由服务 `llmRouter`）。
 - **漏写 `inject` 坑点**：若插件未在 `inject()` 声明所需服务却在 `apply()` 中调用读取，系统**不会 panic**，而是返回 `MissingInject` 并把该 Fiber 置入 `FAILED` 状态——导致工具静默消失，排查成本远高于 panic。
 - **三段 Tool Waterfall 管线**：
-  `tools/pre-execute`（挂载 `Compaction` 写前文件护栏与 `ApprovalGate` 审批闸门） → `tools/execute`（执行具体工具并通过 `with_file_mutation_queue` 对同路径写操作排队） → `tools/post-execute`（挂载 `RepeatToolGuard` 异常计数及结果记录）。
+  `tools/pre-execute`（挂载 `Handoff` 写前文件护栏与 `ApprovalGate` 审批闸门） → `tools/execute`（执行具体工具并通过 `with_file_mutation_queue` 对同路径写操作排队） → `tools/post-execute`（挂载 `RepeatToolGuard` 异常计数及结果记录）。
 
 <Callout type="tip" title="编写或替换原生 Cordis 插件">
   完整的 <code>Plugin</code> / <code>Service</code> / <code>PluginDef</code> 开发写法、核心事件钩子与服务速查表，以及<strong>替换内置上下文压缩组件（以 <code>pi</code> 原生压缩策略为例）</strong>的实战代码，请参阅仓库文档 <a href="https://github.com/Mieluoxxx/Mizar/blob/main/docs/plugin-development.md" target="_blank" rel="noopener">Cordis 原生插件开发指南（<code>docs/plugin-development.md</code>）</a>。
@@ -62,7 +62,7 @@ impl Plugin for ExamplePlugin {
 
 ## Cargo Feature 裁剪与工程约定
 
-- **`mizar-agent-spine` Features**：支持按 `coding`、`compaction`、`jsonl`、`session-title`、`trajectory`、`router` 组合裁剪。传入 `--no-default-features` 可验证仅加载纯净核心容器的最小编译通过性；所有可选模块导入必须配齐 `#[cfg(feature = "...")]`。
+- **`mizar-agent-spine` Features**：支持按 `coding`、`handoff`、`jsonl`、`session-title`、`trajectory`、`router` 组合裁剪。传入 `--no-default-features` 可验证仅加载纯净核心容器的最小编译通过性；所有可选模块导入必须配齐 `#[cfg(feature = "...")]`。
 - **代码组织与文案语言**：禁止 `mod.rs`（统一 `foo.rs` + `foo/bar.rs`）；公共错误统一采用 `thiserror` 与 `cordis::BoxError`（不引入 `anyhow`）；`//!` 注释与运行时面向终端用户的报错用**中文**，而工具给模型看的 `description` 与参数说明**必须保持英文**。
 
 ## 验证策略与 CI 门禁

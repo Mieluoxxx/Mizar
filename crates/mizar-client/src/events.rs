@@ -16,8 +16,8 @@ use mizar_agent_loop::{
     StepOutcome, TurnEndReason,
 };
 use mizar_agent_spine::{
-    CompactionEndEvent, CompactionProgressEvent, CompactionStartEvent, CompactionTrigger,
-    EVENT_COMPACTION_END, EVENT_COMPACTION_PROGRESS, EVENT_COMPACTION_START,
+    EVENT_HANDOFF_END, EVENT_HANDOFF_PROGRESS, EVENT_HANDOFF_START, HandoffEndEvent,
+    HandoffProgressEvent, HandoffStartEvent, HandoffTrigger,
 };
 use mizar_client_core::{
     ClientEvent, UiAgentStatus, UiLogLevel, UiLogRecord, UiStepOutcome, UiTurnEndReason,
@@ -101,7 +101,7 @@ pub enum LoopClientMsg {
 pub enum ActiveTaskKind {
     AgentRun,
     LocalBash,
-    ManualCompaction,
+    ManualHandoff,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -394,31 +394,34 @@ where
         |ev| ClientEvent::Anomaly(ev.finding.summary.clone()),
     )?;
     sub.on(
-        EVENT_COMPACTION_START,
-        |ev: &CompactionStartEvent| &ev.session_id,
-        |ev| ClientEvent::CompactionStarted {
+        EVENT_HANDOFF_START,
+        |ev: &HandoffStartEvent| &ev.session_id,
+        |ev| ClientEvent::HandoffStarted {
             trigger: ev.trigger.as_str().to_string(),
         },
     )?;
     sub.on(
-        EVENT_COMPACTION_PROGRESS,
-        |ev: &CompactionProgressEvent| &ev.session_id,
-        |ev| ClientEvent::CompactionProgress {
+        EVENT_HANDOFF_PROGRESS,
+        |ev: &HandoffProgressEvent| &ev.session_id,
+        |ev| ClientEvent::HandoffProgress {
             stage: ev.stage.clone(),
             delta_chars: ev.delta_chars,
         },
     )?;
     sub.on(
-        EVENT_COMPACTION_END,
-        |ev: &CompactionEndEvent| &ev.session_id,
-        |ev| ClientEvent::CompactionFinished {
+        EVENT_HANDOFF_END,
+        |ev: &HandoffEndEvent| &ev.session_id,
+        |ev| ClientEvent::HandoffFinished {
             outcome: ev.outcome.as_str().to_string(),
+            segment_id: ev.segment_id.clone(),
+            title: ev.title.clone(),
+            tags: ev.tags.clone(),
             tokens_before: Some(ev.tokens_before),
             tokens_after: Some(ev.tokens_after),
             first_kept_seq: ev.first_kept_seq,
             summary_preview: ev.summary_preview.clone(),
             message: ev.skipped_reason.clone(),
-            is_manual: ev.trigger == CompactionTrigger::Manual,
+            is_manual: ev.trigger == HandoffTrigger::Manual,
         },
     )?;
     sub.on(

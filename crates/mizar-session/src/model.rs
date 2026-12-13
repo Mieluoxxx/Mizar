@@ -11,7 +11,7 @@ pub const SESSION_FORMAT_VERSION: u32 = 1;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum EntryVisibility {
-    /// 对模型可见并参与对话展示（User / ContextNotice / Assistant / ToolResult / Compaction）。
+    /// 对模型可见并参与对话展示（User / ContextNotice / Assistant / ToolResult / Handoff）。
     Surface,
     /// 仅保存在审计与轨迹日志中，不参与模型消息构造，也不出现在 `session.log()` 中。
     LogOnly,
@@ -90,13 +90,15 @@ pub enum SessionTraceEvent {
         #[serde(default)]
         evidence: Value,
     },
-    /// 压缩事务开始标记（LogOnly，崩溃/回放时未闭合的 start 自动忽略，避免卡死）。
-    CompactionStart {
+    /// 交接事务开始标记（LogOnly，崩溃/回放时未闭合的 start 自动忽略，避免卡死）。
+    HandoffStart {
         trigger: String,
     },
-    /// 压缩事务结束标记（LogOnly）。
-    CompactionEnd {
+    /// 交接事务结束标记（LogOnly）。
+    HandoffEnd {
         status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        segment_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         first_kept_seq: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -124,8 +126,8 @@ impl SessionTraceEvent {
             Self::ToolCall { .. } => "tool-call",
             Self::ToolOutcome { .. } => "tool-outcome",
             Self::Anomaly { .. } => "anomaly",
-            Self::CompactionStart { .. } => "compaction-start",
-            Self::CompactionEnd { .. } => "compaction-end",
+            Self::HandoffStart { .. } => "handoff-start",
+            Self::HandoffEnd { .. } => "handoff-end",
             Self::TurnNotice { .. } => "turn-notice",
         }
     }
@@ -141,10 +143,44 @@ pub struct PinnedInput {
     pub truncated: bool,
 }
 
-/// 压缩检查点的确定性硬事实摘要：由代码从历史事件直接提取并跨轮滚动，不依赖 LLM 复述。
+/// 交接段来源分类。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum HandoffKind {
+    #[default]
+    Model,
+    Manual,
+    Emergency,
+}
+
+impl HandoffKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Manual => "manual",
+            Self::Emergency => "emergency",
+        }
+    }
+}
+
+/// 封存工作段的轻量目录元数据：用于模型顶部章节索引、`session://current#<id>` 回读与 UI 标签展示。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct CompactionDigest {
+pub struct SegmentMeta {
+    pub id: String,
+    #[serde(default)]
+    pub kind: HandoffKind,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    pub seq_start: u64,
+    pub seq_end: u64,
+}
+
+/// 交接检查点的确定性硬事实摘要：由代码从历史事件直接提取并跨轮滚动，不依赖 LLM 复述。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffDigest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modified_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -153,7 +189,7 @@ pub struct CompactionDigest {
     pub pinned_inputs: Vec<PinnedInput>,
 }
 
-impl CompactionDigest {
+impl HandoffDigest {
     pub fn is_empty(&self) -> bool {
         self.modified_files.is_empty()
             && self.commands_run.is_empty()
@@ -202,16 +238,19 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageAttachment>,
     },
-    /// 上下文压缩节点：将 `seq < first_kept_seq` 的表面历史折叠为摘要，原始事件仍保留在持久日志中。
-    Compaction {
+    /// 上下文交接节点：将 `seq < first_kept_seq` 的表面历史封存为可回读章节，原始事件仍保留在持久日志中。
+    Handoff {
+        meta: SegmentMeta,
         summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_step: Option<String>,
         first_kept_seq: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tokens_before: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tokens_after: Option<u64>,
-        #[serde(default, skip_serializing_if = "CompactionDigest::is_empty")]
-        digest: CompactionDigest,
+        #[serde(default, skip_serializing_if = "HandoffDigest::is_empty")]
+        digest: HandoffDigest,
     },
     /// 零模型投影层批量剪枝记录（`EntryVisibility::LogOnly`）：
     /// 一次性锁存较早 `ToolResult` 的紧凑预览，原文仍完整保留在日志中。
@@ -327,7 +366,7 @@ impl SessionEvent {
             | Self::ContextNotice { .. }
             | Self::Assistant { .. }
             | Self::ToolResult { .. }
-            | Self::Compaction { .. } => EntryVisibility::Surface,
+            | Self::Handoff { .. } => EntryVisibility::Surface,
         }
     }
 
@@ -357,7 +396,7 @@ impl SessionEvent {
             Self::ContextNotice { .. } => "context-notice",
             Self::Assistant { .. } => "assistant",
             Self::ToolResult { .. } => "tool-result",
-            Self::Compaction { .. } => "compaction",
+            Self::Handoff { .. } => "handoff",
             Self::ToolResultPrune { .. } => "tool-result-prune",
             Self::BashExecution { .. } => "bash-execution",
             Self::Trace { detail } => detail.kind_name(),
@@ -460,7 +499,7 @@ pub struct SessionHeader {
     #[serde(default)]
     pub surface_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compacted_up_to_seq: Option<u64>,
+    pub sealed_up_to_seq: Option<u64>,
 }
 
 impl SessionHeader {
@@ -477,7 +516,7 @@ impl SessionHeader {
             updated_at_ms: now_ms,
             event_count: 0,
             surface_count: 0,
-            compacted_up_to_seq: None,
+            sealed_up_to_seq: None,
         }
     }
 }
@@ -497,7 +536,7 @@ pub struct SessionHeaderPatch {
     pub title: TitlePatch,
     pub title_source: TitleSourcePatch,
     pub updated_at_ms: Option<u128>,
-    pub compacted_up_to_seq: Option<u64>,
+    pub sealed_up_to_seq: Option<u64>,
 }
 
 /// 面向桥接与前端展示的历史消息视图（在模型消息字段上附加 `seq`、`ts`、`source` 与 `metadata`）。

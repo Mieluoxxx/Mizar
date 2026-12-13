@@ -153,12 +153,18 @@ pub struct TraceToolResultSummary {
     pub duration_ms: Option<u64>,
 }
 
-/// 结构化上下文压缩事件。
+/// 结构化上下文交接事件。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TraceCompactionEvent {
+pub struct TraceHandoffEvent {
     pub seq: u64,
     pub ts_ms: u128,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,12 +179,15 @@ pub struct TraceCompactionEvent {
     pub summary_preview: Option<String>,
 }
 
-impl TraceCompactionEvent {
+impl TraceHandoffEvent {
     fn new(seq: u64, ts_ms: u128, kind: &str) -> Self {
         Self {
             seq,
             ts_ms,
             kind: kind.to_string(),
+            segment_id: None,
+            title: None,
+            tags: Vec::new(),
             trigger: None,
             status: None,
             first_kept_seq: None,
@@ -212,7 +221,7 @@ pub struct TrajectoryExport {
     pub turns: Vec<TraceTurnSummary>,
     pub tool_calls: Vec<TraceToolCallEntry>,
     pub tool_results: Vec<TraceToolResultSummary>,
-    pub compactions: Vec<TraceCompactionEvent>,
+    pub handoffs: Vec<TraceHandoffEvent>,
     pub report: TrajectoryReport,
 }
 
@@ -235,7 +244,7 @@ impl TrajectoryExport {
             turns: Vec::new(),
             tool_calls: Vec::new(),
             tool_results: Vec::new(),
-            compactions: Vec::new(),
+            handoffs: Vec::new(),
             report,
         }
     }
@@ -271,30 +280,34 @@ pub fn truncate_tool_result_summary(content: &str, max_chars: usize) -> (String,
     )
 }
 
-/// 从原始 `SessionEntry` 序列提取结构化压缩事件（start / checkpoint / end）。
-pub fn extract_compaction_events_from_entries(
+/// 从原始 `SessionEntry` 序列提取结构化交接事件（start / checkpoint / end）。
+pub fn extract_handoff_events_from_entries(
     entries: &[SessionEntry],
     max_summary_chars: usize,
-) -> Vec<TraceCompactionEvent> {
+) -> Vec<TraceHandoffEvent> {
     let mut events = Vec::new();
     for entry in entries {
         match &entry.event {
             SessionEvent::Trace {
-                detail: SessionTraceEvent::CompactionStart { trigger },
+                detail: SessionTraceEvent::HandoffStart { trigger },
             } => {
-                let mut ev = TraceCompactionEvent::new(entry.seq, entry.ts, "start");
+                let mut ev = TraceHandoffEvent::new(entry.seq, entry.ts, "start");
                 ev.trigger = Some(trigger.clone());
                 events.push(ev);
             }
-            SessionEvent::Compaction {
+            SessionEvent::Handoff {
+                meta,
                 summary,
                 first_kept_seq,
                 tokens_before,
                 tokens_after,
                 ..
             } => {
-                let mut ev = TraceCompactionEvent::new(entry.seq, entry.ts, "checkpoint");
-                ev.status = Some("compacted".to_string());
+                let mut ev = TraceHandoffEvent::new(entry.seq, entry.ts, "checkpoint");
+                ev.segment_id = Some(meta.id.clone());
+                ev.title = Some(meta.title.clone());
+                ev.tags = meta.tags.clone();
+                ev.status = Some("sealed".to_string());
                 ev.first_kept_seq = Some(*first_kept_seq);
                 ev.tokens_before = *tokens_before;
                 ev.tokens_after = *tokens_after;
@@ -303,14 +316,16 @@ pub fn extract_compaction_events_from_entries(
             }
             SessionEvent::Trace {
                 detail:
-                    SessionTraceEvent::CompactionEnd {
+                    SessionTraceEvent::HandoffEnd {
                         status,
+                        segment_id,
                         first_kept_seq,
                         tokens_before,
                         tokens_after,
                     },
             } => {
-                let mut ev = TraceCompactionEvent::new(entry.seq, entry.ts, "end");
+                let mut ev = TraceHandoffEvent::new(entry.seq, entry.ts, "end");
+                ev.segment_id = segment_id.clone();
                 ev.status = Some(status.clone());
                 ev.first_kept_seq = *first_kept_seq;
                 ev.tokens_before = *tokens_before;
@@ -433,23 +448,20 @@ pub fn build_trajectory_export(
         }
     }
 
-    let compactions = if let Some(entries) = session_entries {
-        extract_compaction_events_from_entries(entries, max_result_chars)
+    let handoffs = if let Some(entries) = session_entries {
+        extract_handoff_events_from_entries(entries, max_result_chars)
     } else {
         report
             .snapshot
             .records
             .iter()
             .filter(|rec| {
-                rec.kind == RecordKind::Context && rec.source.as_deref() == Some("compaction")
+                rec.kind == RecordKind::Context && rec.source.as_deref() == Some("handoff")
             })
             .map(|rec| {
-                let mut ev = TraceCompactionEvent::new(
-                    rec.seq,
-                    rec.started_at_ms.unwrap_or(0),
-                    "checkpoint",
-                );
-                ev.status = Some("compacted".to_string());
+                let mut ev =
+                    TraceHandoffEvent::new(rec.seq, rec.started_at_ms.unwrap_or(0), "checkpoint");
+                ev.status = Some("sealed".to_string());
                 ev.summary_preview = rec
                     .input_detail
                     .as_deref()
@@ -466,7 +478,7 @@ pub fn build_trajectory_export(
     export.turns = turns;
     export.tool_calls = tool_calls;
     export.tool_results = tool_results;
-    export.compactions = compactions;
+    export.handoffs = handoffs;
     export
 }
 

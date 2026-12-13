@@ -209,38 +209,30 @@ impl AppState {
                     }
                 }
             }
-            UiEvent::CompactionStarted { trigger } => {
+            UiEvent::HandoffStarted { trigger } => {
                 let label = match trigger.as_str() {
-                    "manual" => ui_text("手动压缩中…", "Compacting manually..."),
-                    "overflow" => ui_text("溢出恢复压缩中…", "Compacting after overflow..."),
-                    "cold-cache" => ui_text("冷缓存整理中…", "Cleaning cold cache..."),
-                    _ => ui_text("上下文压缩中…", "Compacting context..."),
+                    "manual" => ui_text("手动交接中…", "Handing off manually..."),
+                    "overflow" => ui_text("溢出紧急交接中…", "Emergency handoff after overflow..."),
+                    "auto-forced" => ui_text("水位强制交接中…", "Handing off at context limit..."),
+                    _ => ui_text("上下文交接中…", "Handing off context..."),
                 };
-                self.set_compacting_state(label);
+                self.set_handoff_state(label);
             }
-            UiEvent::CompactionProgress { stage, delta_chars } => {
+            UiEvent::HandoffProgress { stage, delta_chars } => {
                 let status = match stage.as_str() {
-                    "pruned" => {
-                        ui_text("压缩中 · 已剪枝大输出", "Compacting · pruned large outputs")
-                            .to_string()
-                    }
-                    "prefill" => {
-                        ui_text("压缩中 · prefill…", "Compacting · prefill...").to_string()
-                    }
-                    "transcript" => {
-                        ui_text("压缩中 · 整理记录…", "Compacting · organizing history...")
-                            .to_string()
-                    }
-                    "summary" => ui_format!(
-                        "压缩中 · 摘要 {delta_chars} 字",
-                        "Compacting · {delta_chars} summary chars"
+                    "handoff" => ui_format!(
+                        "交接中 · 生成交接单 {delta_chars} 字",
+                        "Handing off · {delta_chars} chars"
                     ),
-                    other => ui_format!("压缩中 · {other}", "Compacting · {other}"),
+                    other => ui_format!("交接中 · {other}", "Handing off · {other}"),
                 };
-                self.set_compacting_state(status);
+                self.set_handoff_state(status);
             }
-            UiEvent::CompactionFinished {
+            UiEvent::HandoffFinished {
                 outcome,
+                segment_id,
+                title,
+                tags,
                 tokens_before,
                 tokens_after,
                 first_kept_seq,
@@ -248,8 +240,11 @@ impl AppState {
                 message,
                 is_manual,
             } => {
-                self.apply_compaction_finished(
+                self.apply_handoff_finished(
                     outcome,
+                    segment_id,
+                    title,
+                    tags,
                     tokens_before,
                     tokens_after,
                     first_kept_seq,
@@ -262,15 +257,13 @@ impl AppState {
     }
 
     fn begin_turn(&mut self) {
-        let preserved_compaction = match &mut self.activity {
-            ActivityState::Agent {
-                compaction_status, ..
-            } => compaction_status.take(),
+        let preserved_handoff = match &mut self.activity {
+            ActivityState::Agent { handoff_status, .. } => handoff_status.take(),
             _ => None,
         };
         self.activity = ActivityState::Agent {
             streaming_assistant_open: false,
-            compaction_status: preserved_compaction,
+            handoff_status: preserved_handoff,
             retry_status: None,
         };
         self.viewport.auto_scroll = true;

@@ -372,7 +372,7 @@ impl RpcPeer {
                 | "agent.turn_end"
                 | "agent.step_end"
                 | "agent.tool_result"
-                | "compaction.end"
+                | "handoff.end"
         );
         if let Ok(bytes) = encode(RequestFrame {
             jsonrpc: "2.0",

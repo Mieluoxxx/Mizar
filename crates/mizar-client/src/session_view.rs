@@ -6,9 +6,7 @@ use std::path::Path;
 
 use chrono::{DateTime, Local};
 use cordis::Context;
-use mizar_agent_spine::{
-    SettingsConfig, resolve_global_config_dir, resolve_project_config_dir, strip_summary_wrapper,
-};
+use mizar_agent_spine::{SettingsConfig, resolve_global_config_dir, resolve_project_config_dir};
 use mizar_client_core::tool_format::truncate_display_chars;
 use mizar_client_core::{
     ContextBreakdownSnapshot, NoticeLevel, SessionPickerItem, SessionReplayItem, SessionSelection,
@@ -299,8 +297,15 @@ pub fn build_session_info_report_at(
     let mut bash_local_count = 0u64;
     let mut pruned_seqs = HashSet::<u64>::new();
     let mut injection_counts = HashMap::<String, u64>::new();
-    let mut compaction_count = 0u64;
-    let mut latest_compaction: Option<(u64, Option<u64>, Option<u64>)> = None;
+    struct LatestHandoffSummary {
+        segment_id: String,
+        title: String,
+        first_kept_seq: u64,
+        tokens_before: Option<u64>,
+        tokens_after: Option<u64>,
+    }
+    let mut handoff_count = 0u64;
+    let mut latest_handoff: Option<LatestHandoffSummary> = None;
     let mut total_usage = TokenUsage::default();
     let mut latest_context_tokens: Option<u64> = None;
     let mut saw_prune_after_last_context = false;
@@ -333,14 +338,21 @@ pub fn build_session_info_report_at(
                         tool_error_count += 1;
                     }
                 }
-                SessionEvent::Compaction {
+                SessionEvent::Handoff {
+                    meta,
                     first_kept_seq,
                     tokens_before,
                     tokens_after,
                     ..
                 } => {
-                    compaction_count += 1;
-                    latest_compaction = Some((*first_kept_seq, *tokens_before, *tokens_after));
+                    handoff_count += 1;
+                    latest_handoff = Some(LatestHandoffSummary {
+                        segment_id: meta.id.clone(),
+                        title: meta.title.clone(),
+                        first_kept_seq: *first_kept_seq,
+                        tokens_before: *tokens_before,
+                        tokens_after: *tokens_after,
+                    });
                     if let Some(after) = tokens_after.filter(|&v| v > 0) {
                         latest_context_tokens = Some(after);
                         saw_prune_after_last_context = false;
@@ -488,9 +500,17 @@ pub fn build_session_info_report_at(
         "Injected {inj_summary}"
     ));
 
-    if let Some((first_kept_seq, tokens_before, tokens_after)) = latest_compaction {
+    if let Some(LatestHandoffSummary {
+        segment_id: seg_id,
+        title,
+        first_kept_seq,
+        tokens_before,
+        tokens_after,
+    }) = latest_handoff
+    {
         let mut comp_parts = vec![
-            ui_format!("{compaction_count} 次", "{compaction_count} total"),
+            ui_format!("{handoff_count} 段", "{handoff_count} segments"),
+            format!("{seg_id} ({title})"),
             ui_format!(
                 "最新保留自 #{first_kept_seq}",
                 "kept since #{first_kept_seq}"
@@ -504,13 +524,13 @@ pub fn build_session_info_report_at(
                 format_tokens(after)
             )),
             (Some(before), None) => {
-                comp_parts.push(ui_format!("压前 {}", "before {}", format_tokens(before)))
+                comp_parts.push(ui_format!("交接前 {}", "before {}", format_tokens(before)))
             }
             _ => {}
         }
         lines.push(ui_format!(
-            "压缩     {}",
-            "Compact  {}",
+            "交接     {}",
+            "Handoff  {}",
             comp_parts.join(" · ")
         ));
     }
@@ -634,7 +654,8 @@ pub fn project_session_view(
                         text: display,
                     });
                 }
-                SessionEvent::Compaction {
+                SessionEvent::Handoff {
+                    meta,
                     summary,
                     first_kept_seq,
                     tokens_after,
@@ -643,8 +664,11 @@ pub fn project_session_view(
                     if let Some(after) = tokens_after.filter(|&v| v > 0) {
                         last_prompt_tokens = Some(after);
                     }
-                    items.push(SessionReplayItem::Compaction {
-                        summary: strip_summary_wrapper(summary),
+                    items.push(SessionReplayItem::Handoff {
+                        segment_id: meta.id.clone(),
+                        title: meta.title.clone(),
+                        tags: meta.tags.clone(),
+                        summary: summary.clone(),
                         first_kept_seq: *first_kept_seq,
                     });
                 }
@@ -852,13 +876,14 @@ pub fn project_session_tree(session: &Session) -> Vec<SessionTreeEntry> {
                         1,
                         true,
                     )),
-                    SessionEvent::Compaction {
-                        summary,
-                        first_kept_seq,
-                        ..
-                    } => Some(row(
-                        "COMP",
-                        format!("[keep>={first_kept_seq}] {}", truncate_display(summary, 56)),
+                    SessionEvent::Handoff { meta, summary, .. } => Some(row(
+                        "SEAL",
+                        format!(
+                            "[{}] {} · {}",
+                            meta.id,
+                            meta.title,
+                            truncate_display(summary, 48)
+                        ),
                         0,
                         false,
                     )),

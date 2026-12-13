@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use mizar_llm::{ContentBlock, ImageAttachment, Message};
 use mizar_session::{Session, SessionEntry, SessionEvent};
 
-use crate::CompactionConfig;
+use crate::HandoffConfig;
 
 /// 根据模型窗口与配置推导出的单次上下文预算阈值表。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,14 +18,16 @@ pub struct ContextBudget {
     pub reserved_output: u64,
     pub usable_tokens: u64,
     pub effective_window: u64,
+    /// 软提醒水位（默认 75%）。
     pub trigger_tokens: u64,
-    pub keep_recent_tokens: u64,
+    /// 强制交接水位（默认 90%）。
+    pub hard_trigger_tokens: u64,
 }
 
 pub fn compute_budget(
     context_window: u64,
     max_output: Option<u32>,
-    config: &CompactionConfig,
+    config: &HandoffConfig,
 ) -> ContextBudget {
     let window = context_window.max(4_096);
     let declared_out = u64::from(max_output.unwrap_or(16_384));
@@ -36,9 +38,13 @@ pub fn compute_budget(
         .filter(|&cap| cap > 0)
         .map_or(usable_tokens, |cap| usable_tokens.min(cap).max(2_048));
 
-    let trigger_ratio = config.trigger_ratio.clamp(0.20, 0.95);
-    let trigger_tokens = (((effective_window as f64) * trigger_ratio).floor() as u64).max(1_024);
-    let keep_recent_tokens = config.keep_recent_tokens.min(effective_window / 4);
+    let soft_ratio = config.soft_trigger_ratio.clamp(0.20, 0.90);
+    let hard_ratio = config
+        .hard_trigger_ratio
+        .clamp((soft_ratio + 0.05).min(0.95), 0.96);
+    let trigger_tokens = (((effective_window as f64) * soft_ratio).floor() as u64).max(1_024);
+    let hard_trigger_tokens = (((effective_window as f64) * hard_ratio).floor() as u64)
+        .max(trigger_tokens.saturating_add(512));
 
     ContextBudget {
         context_window: window,
@@ -46,7 +52,7 @@ pub fn compute_budget(
         usable_tokens,
         effective_window,
         trigger_tokens,
-        keep_recent_tokens,
+        hard_trigger_tokens,
     }
 }
 
@@ -136,10 +142,20 @@ pub fn estimate_entry_tokens(entry: &SessionEntry) -> u64 {
         SessionEvent::ToolResult {
             content, images, ..
         } => base + 8 + estimate_tool_output_tokens(content, images),
-        SessionEvent::Compaction {
-            summary, digest, ..
+        SessionEvent::Handoff {
+            meta,
+            summary,
+            next_step,
+            digest,
+            ..
         } => {
-            let rendered = mizar_session::render_compaction_message(summary, digest);
+            let rendered = mizar_session::render_handoff_message(
+                meta,
+                summary,
+                next_step.as_deref(),
+                digest,
+                std::slice::from_ref(meta),
+            );
             base + estimate_text_tokens(&rendered)
         }
         SessionEvent::BashExecution {

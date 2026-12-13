@@ -5,7 +5,7 @@ use std::path::Path;
 
 use cordis::Context;
 use mizar_agent_spine::{
-    CompactionContextExt, SpinePluginsContextExt, normalize_session_title_thinking_level,
+    HandoffContextExt, SpinePluginsContextExt, normalize_session_title_thinking_level,
     patch_settings_file, persist_plugin_toggle,
 };
 use mizar_client_core::{ApprovalMode, NoticeLevel, SettingEntry, SettingItemKind};
@@ -222,32 +222,32 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
         ),
     ];
 
-    if let Ok(comp) = ctx.compaction() {
-        let cfg = comp.config();
+    if let Ok(hf) = ctx.handoff() {
+        let cfg = hf.config();
         items.extend([
             toggle_entry(
-                "compaction.enabled",
-                ui_text("压缩", "Context"),
-                ui_text("启用上下文压缩", "Enable compaction"),
+                "handoff.enabled",
+                ui_text("交接", "Context"),
+                ui_text("启用上下文交接", "Enable handoff"),
                 ui_text(
-                    "总开关：关闭后不会执行自动压缩或 /compact",
-                    "Turn off to disable automatic and manual compaction",
+                    "总开关：关闭后不会执行自动交接或 /compact",
+                    "Turn off to disable automatic handoff and /compact",
                 ),
                 cfg.enabled,
             ),
             toggle_entry(
-                "compaction.autoCompact",
-                ui_text("压缩", "Context"),
-                ui_text("自动检查点摘要", "Auto compact"),
+                "handoff.autoHandoff",
+                ui_text("交接", "Context"),
+                ui_text("自动水位交接引导", "Auto handoff"),
                 ui_text(
-                    "上下文达到有效窗口 80% 时自动生成结构化检查点摘要",
-                    "Create a checkpoint at 80% of the context window",
+                    "上下文达到 75% 时提醒交接，90% 时强制交接并释放窗口",
+                    "Remind at 75% and require handoff at 90% of the context window",
                 ),
-                cfg.auto_compact,
+                cfg.auto_handoff,
             ),
             choice_entry(
-                "compaction.maxContextTokens",
-                ui_text("压缩", "Context"),
+                "handoff.maxContextTokens",
+                ui_text("交接", "Context"),
                 ui_text("上下文软上限", "Context cap"),
                 ui_text(
                     "为超大窗口模型设置可选上限（默认 off，使用真实可用窗口）",
@@ -311,7 +311,7 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
                     "mcp" => "Connect external MCP servers",
                     "skills" => "Discover global and project skills",
                     "instructions" => "Load AGENTS.md and CLAUDE.md",
-                    "compaction" => "Prune and summarize context",
+                    "handoff" => "Seal context segments via handoff tool",
                     "session-title" => "Generate titles in the background",
                     "trajectory" => "Collect model and tool traces",
                     "repeat-guard" => "Stop repeated failed calls",
@@ -431,16 +431,16 @@ pub async fn toggle_spine_module(
     }
 }
 
-/// 运行期热更新与终端实例无关的模块配置（`compaction.*`、`sessionTitle.*`）。
+/// 运行期热更新与终端实例无关的模块配置（`handoff.*`、`sessionTitle.*`）。
 pub fn apply_runtime_setting_change(ctx: &Context, key: &str, value: &str) {
-    if key.starts_with("compaction.")
-        && let Ok(comp) = ctx.compaction()
+    if key.starts_with("handoff.")
+        && let Ok(hf) = ctx.handoff()
     {
         let flag = value == "true";
-        comp.update_config(|cfg| match key {
-            "compaction.enabled" => cfg.enabled = flag,
-            "compaction.autoCompact" => cfg.auto_compact = flag,
-            "compaction.maxContextTokens" => {
+        hf.update_config(|cfg| match key {
+            "handoff.enabled" => cfg.enabled = flag,
+            "handoff.autoHandoff" => cfg.auto_handoff = flag,
+            "handoff.maxContextTokens" => {
                 cfg.max_context_tokens = parse_max_context_tokens_label(value)
             }
             _ => {}
@@ -529,12 +529,12 @@ pub fn persist_setting_change_to(path: &Path, key: &str, value: &str) -> Result<
                     Value::Bool(value == "true"),
                 );
             }
-            "compaction.maxContextTokens" => match parse_max_context_tokens_label(value) {
-                Some(cap) => upsert_nested_json(root, "compaction", "maxContextTokens", cap.into()),
-                None => remove_nested_json(root, "compaction", "maxContextTokens"),
+            "handoff.maxContextTokens" => match parse_max_context_tokens_label(value) {
+                Some(cap) => upsert_nested_json(root, "handoff", "maxContextTokens", cap.into()),
+                None => remove_nested_json(root, "handoff", "maxContextTokens"),
             },
-            k if let Some(field) = k.strip_prefix("compaction.") => {
-                upsert_nested_json(root, "compaction", field, Value::Bool(value == "true"));
+            k if let Some(field) = k.strip_prefix("handoff.") => {
+                upsert_nested_json(root, "handoff", field, Value::Bool(value == "true"));
             }
             "sessionTitle.enabled" => {
                 upsert_nested_json(

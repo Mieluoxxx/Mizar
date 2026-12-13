@@ -75,10 +75,10 @@ impl AppState {
                 ));
                 return AppAction::None;
             }
-            if self.is_compacting() {
+            if self.is_handing_off() {
                 self.set_flash(ui_text(
-                    "上下文正在压缩中，请等待完成或按 Esc 取消后再运行 Bash 命令",
-                    "Wait for compaction or press Esc before running Bash",
+                    "上下文正在交接中，请等待完成或按 Esc 取消后再运行 Bash 命令",
+                    "Wait for handoff or press Esc before running Bash",
                 ));
                 return AppAction::None;
             }
@@ -96,7 +96,7 @@ impl AppState {
             };
         }
 
-        if self.is_bash_running() || matches!(self.activity, ActivityState::Compacting { .. }) {
+        if self.is_bash_running() || matches!(self.activity, ActivityState::HandingOff { .. }) {
             let is_safe_slash = preview
                 .strip_prefix('/')
                 .and_then(|s| s.split_whitespace().next())
@@ -114,8 +114,8 @@ impl AppState {
                     )
                 } else {
                     ui_text(
-                        "上下文正在压缩中，请等待完成或按 Esc 取消后再发送",
-                        "Wait for compaction or press Esc before sending",
+                        "上下文正在交接中，请等待完成或按 Esc 取消后再发送",
+                        "Wait for handoff or press Esc before sending",
                     )
                 };
                 self.set_flash(hint);

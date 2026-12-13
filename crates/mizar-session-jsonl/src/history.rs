@@ -30,7 +30,7 @@ pub(crate) struct Offsets {
 impl Offsets {
     pub fn observe(&mut self, seq: u64, offset: u64, event: &SessionEvent) {
         match event {
-            SessionEvent::Compaction { first_kept_seq, .. } => {
+            SessionEvent::Handoff { first_kept_seq, .. } => {
                 if self.checkpoint.is_none_or(|(last, ..)| seq > last) {
                     self.checkpoint = Some((seq, offset, *first_kept_seq));
                 }

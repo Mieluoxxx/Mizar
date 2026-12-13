@@ -288,9 +288,12 @@ impl AppState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn apply_compaction_finished(
+    pub(super) fn apply_handoff_finished(
         &mut self,
         outcome: String,
+        segment_id: Option<String>,
+        title: Option<String>,
+        tags: Vec<String>,
         tokens_before: Option<u64>,
         tokens_after: Option<u64>,
         first_kept_seq: Option<u64>,
@@ -299,14 +302,12 @@ impl AppState {
         is_manual: bool,
     ) {
         match &mut self.activity {
-            ActivityState::Agent {
-                compaction_status, ..
-            } => *compaction_status = None,
-            ActivityState::Compacting { .. } => self.activity = ActivityState::Idle,
+            ActivityState::Agent { handoff_status, .. } => *handoff_status = None,
+            ActivityState::HandingOff { .. } => self.activity = ActivityState::Idle,
             _ => {}
         }
-        // 遵循 dsh-TUI 原则：total_usage 计费读数永不随压缩回退，仅刷新上下文占用视图
-        if outcome == "compacted"
+        // 遵循 dsh-TUI 原则：total_usage 计费读数永不随交接回退，仅刷新上下文占用视图
+        if outcome == "sealed"
             && let Some(after) = tokens_after.filter(|&v| v > 0)
         {
             self.metrics.last_prompt_tokens = Some(after);
@@ -314,10 +315,20 @@ impl AppState {
         self.refresh_context_breakdown();
 
         match outcome.as_str() {
-            "compacted" => {
-                let kept_tag = first_kept_seq
-                    .map(|s| ui_format!("保留自 #{s}", "kept from #{s}"))
-                    .unwrap_or_else(|| ui_text("已折叠", "collapsed").to_string());
+            "sealed" => {
+                let seg_label = match (segment_id.as_deref(), title.as_deref()) {
+                    (Some(id), Some(t)) if !t.is_empty() => format!("{id} · {t}"),
+                    (Some(id), _) => id.to_owned(),
+                    (None, Some(t)) if !t.is_empty() => t.to_owned(),
+                    _ => first_kept_seq
+                        .map(|s| ui_format!("保留自 #{s}", "kept from #{s}"))
+                        .unwrap_or_else(|| ui_text("已封存", "sealed").to_string()),
+                };
+                let tag_badge = if tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", tags.join(", "))
+                };
                 let tok_tag = match (tokens_before, tokens_after) {
                     (Some(b), Some(a)) => {
                         let saved = b.saturating_sub(a);
@@ -334,8 +345,8 @@ impl AppState {
                 self.push_notice(
                     NoticeLevel::Info,
                     ui_format!(
-                        "✓ 上下文压缩完成（{kept_tag}{tok_tag}）{body}",
-                        "Context compacted ({kept_tag}{tok_tag}){body}"
+                        "✓ 上下文交接完成（{seg_label}{tag_badge}{tok_tag}）{body}",
+                        "Context handed off ({seg_label}{tag_badge}{tok_tag}){body}"
                     ),
                 );
             }
@@ -343,14 +354,14 @@ impl AppState {
                 if is_manual {
                     let reason = message.unwrap_or_else(|| {
                         ui_text(
-                            "当前历史较短，暂无可压缩段落",
-                            "Not enough history to compact",
+                            "当前历史较短，暂无可交接段落",
+                            "Not enough history to hand off",
                         )
                         .into()
                     });
                     self.push_notice(
                         NoticeLevel::Info,
-                        ui_format!("跳过压缩：{reason}", "Skipped compaction: {reason}"),
+                        ui_format!("跳过交接：{reason}", "Skipped handoff: {reason}"),
                     );
                 }
             }
@@ -360,7 +371,7 @@ impl AppState {
                 if !err_msg.contains("request aborted") {
                     self.push_notice(
                         NoticeLevel::Warn,
-                        ui_format!("上下文压缩失败：{err_msg}", "Compaction failed: {err_msg}"),
+                        ui_format!("上下文交接失败：{err_msg}", "Handoff failed: {err_msg}"),
                     );
                 }
             }

@@ -1625,7 +1625,7 @@ dependencies = [
  "futures",
  "mizar-agent-loop",
  "mizar-agent-spine",
- "mizar-compaction",
+ "mizar-handoff",
  "mizar-image",
  "mizar-llm",
  "mizar-llm-router",
@@ -1671,7 +1671,7 @@ dependencies = [
  "cordis",
  "mizar-agent-loop",
  "mizar-codemode",
- "mizar-compaction",
+ "mizar-handoff",
  "mizar-instructions",
  "mizar-llm",
  "mizar-llm-router",
@@ -1700,7 +1700,7 @@ dependencies = [
  "mizar-agent-loop",
  "mizar-agent-spine",
  "mizar-codemode",
- "mizar-compaction",
+ "mizar-handoff",
  "mizar-llm",
  "mizar-llm-router",
  "mizar-llm-types",
@@ -1773,7 +1773,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "mizar-compaction"
+name = "mizar-handoff"
 version = "0.3.0"
 dependencies = [
  "cordis",
@@ -2042,6 +2042,7 @@ dependencies = [
  "ignore",
  "libc",
  "mizar-image",
+ "mizar-session",
  "mizar-system-prompt",
  "mizar-tools",
  "serde",

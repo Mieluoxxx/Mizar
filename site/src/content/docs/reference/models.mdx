@@ -58,7 +58,7 @@ order: 9
 | `reasoningEfforts` | `string[]` | 允许的思考档位白名单（如 `["low","medium","high"]`） |
 | `thinkingLevelMap` | `Record<string, string\|null>` | 将统一 `off..max` 映射或置空为目标模型期望参数值 |
 | `input` | `string[]` | 支持模态，如 `["text", "image"]`；若模型目录仅含 `["text"]`（`supportsImages: false`），三种协议都会在序列化前将图像替换为 `[image omitted: current model does not support image input]`（未知模型默认允许传图） |
-| `contextWindow` | `number` | 上下文总窗口大小（供 `mizar-compaction` B-5 计算阈值） |
+| `contextWindow` | `number` | 上下文总窗口大小（供 `mizar-handoff` 计算 75%/90% 水位阈值） |
 | `maxTokens` | `number` | 模型单次最大输出 Token 数 |
 | `cost` | `object` | 计费单价：`input`、`output`、`cacheRead`、`cacheWrite` 及分级 `tiers` |
 | `promptCache` | `{ short?: number, long?: number }` | 声明缓存保留策略 |

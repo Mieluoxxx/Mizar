@@ -18,7 +18,7 @@ Mizar decomposes its entire agent stack into **32 crates** (**27 runtime/plugin 
 | :--- | :--- | :--- |
 | **L1 Host, Bridge, Client & Spine** (4) | `mizar-tui`, `mizar-bridge`, `mizar-client`, `mizar-agent-spine` | Single binary `mizar` (including `mizar bridge`), terminal-free long-lived stdio JSON-RPC 2.0 host `mizar-bridge`, cross-end host runtime (**Merak/Bridge boundary**: `mizar-client` & `mizar-bridge` forbid `ratatui`, `termina`, `mizar-tui-ui`), and `"spinePlugins"` assembling 12 optional modules |
 | **L2 Agent Loop, Trace, Storage & Title** (4) | `mizar-agent-loop`, `mizar-trajectory`, `mizar-session-jsonl`, `mizar-session-title` | `"agentLoop"` core loop, trajectory spans + `RepeatToolGuard`, tolerant `cwd`-bucketed lazy JSONL persistence + SHA-256 blobs (zero version-number rejection), and async session titles |
-| **L3 Tool, Compaction & Instruction Plugins** (7) | `mizar-tools-coding`, `mizar-tool-search`, `mizar-codemode`, `mizar-mcp`, `mizar-skills`, `mizar-instructions`, `mizar-compaction` | Hot-toggleable optional Cordis plugins. `mizar-instructions` injects only `"systemPrompt"`; `mizar-skills` registers no tool (injects `<available_skills>` and expands `/<name>` on demand) |
+| **L3 Tool, Handoff & Instruction Plugins** (7) | `mizar-tools-coding`, `mizar-tool-search`, `mizar-codemode`, `mizar-mcp`, `mizar-skills`, `mizar-instructions`, `mizar-handoff` | Hot-toggleable optional Cordis plugins. `mizar-instructions` injects only `"systemPrompt"`; `mizar-skills` registers no tool (injects `<available_skills>` and expands `/<name>` on demand); `mizar-handoff` registers the always-declared `handoff` tool |
 | **L4 Core Services & LLM Protocol Stack** (4 + 7 = 11) | Core services: `mizar-llm`, `mizar-session`, `mizar-system-prompt`, `mizar-tools`; HTTP & adapters: `mizar-llm-http`, `mizar-llm-retry`, `mizar-llm-router`, `mizar-llm-completions`, `mizar-llm-responses`, `mizar-llm-messages`, `mizar-llm-mock` | Zero HTTP inside core traits; all `reqwest` TLS/SSE traffic isolated inside `mizar-llm-http`; adapters inject `"llm"` |
 | **L5 Microkernel** (1) | `cordis` | `Context` tree, `Fiber` FSM, `ctx.effect` LIFO cleanup invariant, dependency injection, and event dispatch |
 | **Pure Core Island** (5) | `mizar-client-core`, `mizar-tui-ui`, `mizar-trajectory-core`, `mizar-image`, `mizar-llm-types` | Zero async runtime or heavy IO dependencies (`mizar-image` handles PNG/JPEG/WebP/GIF magic sniffing, EXIF rotation, 100 MP guard, and 2048 px / 5 MB base64 pipeline) |
@@ -51,10 +51,10 @@ impl Plugin for ExamplePlugin {
 
 - **Cordis Formal Invariants ([`arXiv:2608.25512`](https://arxiv.org/abs/2608.25512), documented in `docs/cordis-paradigm.md`)**: The microkernel strictly enforces spatiotemporal composability invariants—separate `O-Retire` and `O-Remove` transitions, the two-phase `L-Unload` barrier (stopping new bindings and waiting for all bound consumers to reach `Inactive` before LIFO effect rollback), mid-activation `L-Divert` + TOCTOU guards, `reg_id` commutativity witnesses, plus `isolate` realms and `try_scope`.
 - **Traceable Error Diagnostics (`ErrorDiagnostic`)**: Errors across all layers convert via `ToDiagnostic` into structured diagnostics carrying `traceId`, `code`, `retryable`, `context`, and `hint`, surfaced consistently across TUI, `mizar exec` NDJSON, and `mizar bridge` JSON-RPC responses.
-- **Registered Service Names (always access via `<Name>ContextExt`)**: `llm`, `tools`, `sessions`, `systemPrompt`, `agentLoop`, `skills`, `mcp`, `trajectory`, `compaction`, `spinePlugins` (plus `llmRouter`).
+- **Registered Service Names (always access via `<Name>ContextExt`)**: `llm`, `tools`, `sessions`, `systemPrompt`, `agentLoop`, `skills`, `mcp`, `trajectory`, `handoff`, `spinePlugins` (plus `llmRouter`).
 - **Missing `inject` Pitfall**: Reading a service in `apply` without listing it in `inject()` does **not** panic — Cordis returns `MissingInject` and moves the Fiber to `FAILED`, causing tools to silently disappear.
 - **3-Stage Tool Waterfall**:
-  `tools/pre-execute` (`Compaction` `FileGuardTracker`, `ApprovalGatePlugin`) → `tools/execute` (dispatches tool; same-path `write`/`edit` serialized by `with_file_mutation_queue`) → `tools/post-execute` (`RepeatToolGuardPlugin` & telemetry).
+  `tools/pre-execute` (`Handoff` `FileGuardTracker`, `ApprovalGatePlugin`) → `tools/execute` (dispatches tool; same-path `write`/`edit` serialized by `with_file_mutation_queue`) → `tools/post-execute` (`RepeatToolGuardPlugin` & telemetry).
 
 <Callout type="tip" title="Developing or Replacing Native Cordis Plugins">
   For a full walkthrough of <code>Plugin</code> / <code>Service</code> / <code>PluginDef</code> authoring, core event hooks, built-in service tables, and a complete example of <strong>replacing built-in compaction with the native <code>pi</code> compaction strategy</strong>, see the repository guide <a href="https://github.com/Mieluoxxx/Mizar/blob/main/docs/plugin-development.md" target="_blank" rel="noopener">Cordis Native Plugin Development Guide (<code>docs/plugin-development.md</code>)</a>.
@@ -62,7 +62,7 @@ impl Plugin for ExamplePlugin {
 
 ## Cargo Features & Contributor Conventions
 
-- **`mizar-agent-spine` Feature Gates**: `coding`, `compaction`, `jsonl`, `session-title`, `trajectory`, and `router`. Optional imports must be gated with `#[cfg(feature = "...")]`, verified via `--no-default-features`.
+- **`mizar-agent-spine` Feature Gates**: `coding`, `handoff`, `jsonl`, `session-title`, `trajectory`, and `router`. Optional imports must be gated with `#[cfg(feature = "...")]`, verified via `--no-default-features`.
 - **Module & Language Conventions**: No `mod.rs` files (`foo.rs` + `foo/bar.rs`); public errors use `thiserror` and `cordis::BoxError` (never `anyhow`); `//!` crate/inline comments and human runtime errors use Chinese, while LLM-facing tool descriptions and parameter schemas **stay strictly English**.
 
 ## Verification Strategy & CI Gate

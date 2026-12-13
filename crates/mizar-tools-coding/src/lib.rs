@@ -76,9 +76,20 @@ impl CodingToolsConfig {
 }
 
 pub fn build_coding_tools(config: &CodingToolsConfig) -> Vec<ToolDefinition> {
+    build_coding_tools_with_sessions(config, None)
+}
+
+fn build_coding_tools_with_sessions(
+    config: &CodingToolsConfig,
+    sessions_slot: Option<read::SessionsSlot>,
+) -> Vec<ToolDefinition> {
     let cwd = config.workspace.clone();
     let restrict = config.restrict_to_workspace;
-    let mut tools = vec![create_read_tool(cwd.clone(), restrict)];
+    let mut tools = vec![read::create_read_tool_with_sessions(
+        cwd.clone(),
+        restrict,
+        sessions_slot,
+    )];
     if config.preset != CodingToolsPreset::ReadOnly {
         tools.extend([
             create_bash_tool(cwd.clone(), config.managed_bins),
@@ -173,7 +184,27 @@ impl Plugin for CodingToolsPlugin {
     ) -> BoxFuture<'static, Result<Option<Cleanup>, BoxError>> {
         Box::pin(async move {
             let tools = ctx.tools()?;
-            let defs = build_coding_tools(&config);
+            let sessions_slot: read::SessionsSlot =
+                std::sync::Arc::new(std::sync::Mutex::new(None));
+            let slot_for_inject = std::sync::Arc::clone(&sessions_slot);
+            let sessions_fiber = ctx.try_inject(["sessions"], move |c| {
+                let slot = std::sync::Arc::clone(&slot_for_inject);
+                async move {
+                    let store = c.service::<mizar_session::SessionStore>("sessions")?;
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(store);
+                    let clear_slot = std::sync::Arc::clone(&slot);
+                    c.effect("tools-coding.sessions", move || {
+                        Ok::<_, cordis::CordisError>(Some(Cleanup::sync(move || {
+                            *clear_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        })))
+                    })?;
+                    Ok::<_, cordis::CordisError>(())
+                }
+            })?;
+            if ctx.get::<mizar_session::SessionStore>("sessions").is_some() {
+                sessions_fiber.wait_settled().await?;
+            }
+            let defs = build_coding_tools_with_sessions(&config, Some(sessions_slot));
             let mut cleanups = Vec::with_capacity(defs.len());
             for def in defs {
                 let key = format!("tools-coding.{}", def.name);

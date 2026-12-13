@@ -24,16 +24,16 @@ pub enum ToolState {
 pub enum ActivityState {
     #[default]
     Idle,
-    /// Agent 对话回合运行中；自动压缩作为子阶段内嵌于此状态中，不会遮蔽 `is_busy()` 语义。
+    /// Agent 对话回合运行中；自动交接作为子阶段内嵌于此状态中，不会遮蔽 `is_busy()` 语义。
     Agent {
         streaming_assistant_open: bool,
-        compaction_status: Option<String>,
+        handoff_status: Option<String>,
         retry_status: Option<String>,
     },
     /// 用户触发 `!` / `!!` 本地 Bash 命令执行中。
     LocalBash,
-    /// 独立触发的 `/compact` 手动上下文压缩进行中。
-    Compacting { status: String },
+    /// 独立触发的 `/compact` 手动上下文交接进行中。
+    HandingOff { status: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,7 +190,10 @@ pub enum SessionReplayItem {
         level: NoticeLevel,
         text: String,
     },
-    Compaction {
+    Handoff {
+        segment_id: String,
+        title: String,
+        tags: Vec<String>,
         summary: String,
         first_kept_seq: u64,
     },
@@ -531,15 +534,18 @@ pub enum ClientEvent {
         args_preview: String,
         responder: Arc<Mutex<Option<oneshot::Sender<ApprovalDecision>>>>,
     },
-    CompactionStarted {
+    HandoffStarted {
         trigger: String,
     },
-    CompactionProgress {
+    HandoffProgress {
         stage: String,
         delta_chars: usize,
     },
-    CompactionFinished {
+    HandoffFinished {
         outcome: String,
+        segment_id: Option<String>,
+        title: Option<String>,
+        tags: Vec<String>,
         tokens_before: Option<u64>,
         tokens_after: Option<u64>,
         first_kept_seq: Option<u64>,

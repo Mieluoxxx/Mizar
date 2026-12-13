@@ -82,18 +82,18 @@ All JSON keys use **camelCase**:
 | `instructions.maxBytes` | `number` | `65536` | Total byte cap across all loaded instruction files (evicts furthest ancestors first) |
 | `instructions.maxSourceBytes` | `number` | `1048576` | Max bytes read from any single instruction file (1 MiB) |
 
-### `compaction` — Hot-Cache-Aware Tail Pruning & B-5 Compaction
+### `handoff` — Hot-Cache-Aware Pruning & Segment Handoff
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `compaction.enabled` | `boolean` | `true` | Enable compaction runtime and `FileGuardTracker` |
-| `compaction.autoCompact` | `boolean` | `true` | Automatically summarize when usage crosses trigger threshold |
-| `compaction.defaultContextWindow` | `number` | `128000` | Default context window fallback when catalog, env var, and CLI override are unset |
-| `compaction.maxContextTokens` | `number` | `null` | Optional ceiling capping computed `effective_window` |
-| `compaction.triggerRatio` | `number` | `0.80` | Fraction of `effective_window` that triggers auto-compaction |
-| `compaction.keepRecentTokens` | `number` | `20000` | Minimum recent context tokens preserved verbatim across compaction |
-| `compaction.supersedeReads` | `boolean` | `true` | Tail-prune older `read` outputs superseded by a full re-read (protects hot cache & 8k suffix) |
-| `compaction.dropUseless` | `boolean` | `true` | Tail-prune zero-hit noise outputs (always protects `SKILL.md` reads, hot cache, and 8k suffix) |
+| `handoff.enabled` | `boolean` | `true` | Enable handoff runtime, `handoff` tool, and `FileGuardTracker` |
+| `handoff.autoHandoff` | `boolean` | `true` | Remind at 75% and force `handoff` at 90% of `effective_window` |
+| `handoff.defaultContextWindow` | `number` | `128000` | Default context window fallback when catalog, env var, and CLI override are unset |
+| `handoff.maxContextTokens` | `number` | `null` | Optional ceiling capping computed `effective_window` |
+| `handoff.softTriggerRatio` | `number` | `0.75` | Soft reminder watermark encouraging the model to call `handoff` |
+| `handoff.hardTriggerRatio` | `number` | `0.90` | Hard watermark forcing `ToolChoice::Named("handoff")` on the next step |
+| `handoff.supersedeReads` | `boolean` | `true` | Tail-prune older `read` outputs superseded by a full re-read (protects hot cache & 8k suffix) |
+| `handoff.dropUseless` | `boolean` | `true` | Tail-prune zero-hit noise outputs (always protects `SKILL.md` / `session://`, hot cache, and 8k suffix) |
 
 ### `sessionTitle` & `ui`
 

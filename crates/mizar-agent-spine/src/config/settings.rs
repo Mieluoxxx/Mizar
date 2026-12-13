@@ -44,14 +44,14 @@ pub struct InstructionsSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
-pub struct CompactionSettings {
+pub struct HandoffSettings {
     pub enabled: Option<bool>,
-    pub auto_compact: Option<bool>,
+    pub auto_handoff: Option<bool>,
     #[serde(deserialize_with = "deserialize_context_window")]
     pub default_context_window: Option<u64>,
     pub max_context_tokens: Option<u64>,
-    pub trigger_ratio: Option<f64>,
-    pub keep_recent_tokens: Option<u64>,
+    pub soft_trigger_ratio: Option<f64>,
+    pub hard_trigger_ratio: Option<f64>,
     pub supersede_reads: Option<bool>,
     pub drop_useless: Option<bool>,
 }
@@ -122,7 +122,7 @@ pub struct SettingsConfig {
     pub tool_search: Option<ToolSearchSettings>,
     pub skills: Option<SkillsSettings>,
     pub instructions: Option<InstructionsSettings>,
-    pub compaction: Option<CompactionSettings>,
+    pub handoff: Option<HandoffSettings>,
     pub session_title: Option<SessionTitleSettings>,
     pub ui: Option<UiSettings>,
 }
@@ -221,15 +221,15 @@ impl SettingsConfig {
             overlay_opt(&mut dst.max_bytes, inst.max_bytes);
             overlay_opt(&mut dst.max_source_bytes, inst.max_source_bytes);
         });
-        overlay_nested(&mut self.compaction, other.compaction, |dst, comp| {
-            overlay_opt(&mut dst.enabled, comp.enabled);
-            overlay_opt(&mut dst.auto_compact, comp.auto_compact);
-            overlay_opt(&mut dst.default_context_window, comp.default_context_window);
-            overlay_opt(&mut dst.max_context_tokens, comp.max_context_tokens);
-            overlay_opt(&mut dst.trigger_ratio, comp.trigger_ratio);
-            overlay_opt(&mut dst.keep_recent_tokens, comp.keep_recent_tokens);
-            overlay_opt(&mut dst.supersede_reads, comp.supersede_reads);
-            overlay_opt(&mut dst.drop_useless, comp.drop_useless);
+        overlay_nested(&mut self.handoff, other.handoff, |dst, hf| {
+            overlay_opt(&mut dst.enabled, hf.enabled);
+            overlay_opt(&mut dst.auto_handoff, hf.auto_handoff);
+            overlay_opt(&mut dst.default_context_window, hf.default_context_window);
+            overlay_opt(&mut dst.max_context_tokens, hf.max_context_tokens);
+            overlay_opt(&mut dst.soft_trigger_ratio, hf.soft_trigger_ratio);
+            overlay_opt(&mut dst.hard_trigger_ratio, hf.hard_trigger_ratio);
+            overlay_opt(&mut dst.supersede_reads, hf.supersede_reads);
+            overlay_opt(&mut dst.drop_useless, hf.drop_useless);
         });
         overlay_nested(&mut self.session_title, other.session_title, |dst, st| {
             overlay_opt(&mut dst.enabled, st.enabled);

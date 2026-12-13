@@ -12,7 +12,7 @@ use mizar_agent_loop::{
     EVENT_AGENT_TOOL_CALL, EVENT_AGENT_TOOL_RESULT, EVENT_AGENT_TOOL_UPDATE, EVENT_AGENT_TURN_END,
     EVENT_AGENT_TURN_START, EVENT_AGENT_USAGE,
 };
-use mizar_compaction::{CompactionEndEvent, EVENT_COMPACTION_END};
+use mizar_handoff::{EVENT_HANDOFF_END, HandoffEndEvent};
 use mizar_llm_types::{ErrorDiagnostic, ImageAttachment, env_secret_values};
 use mizar_session::{Session, SessionHeader};
 use mizar_tools::{
@@ -625,13 +625,16 @@ fn subscribe_events(ctx: &Context, state: Arc<BridgeState>) -> Result<(), Cordis
             },
         );
     })?;
-    fwd.on(EVENT_COMPACTION_END, |peer, ev: &CompactionEndEvent| {
+    fwd.on(EVENT_HANDOFF_END, |peer, ev: &HandoffEndEvent| {
         peer.notify_params(
-            "compaction.end",
+            "handoff.end",
             rpc_params! {
                 session_id: &ev.session_id,
                 trigger: ev.trigger.as_str(),
                 outcome: ev.outcome.as_str(),
+                segment_id: &ev.segment_id,
+                title: &ev.title,
+                tags: &ev.tags,
                 tokens_before: ev.tokens_before,
                 tokens_after: ev.tokens_after,
                 first_kept_seq: ev.first_kept_seq,

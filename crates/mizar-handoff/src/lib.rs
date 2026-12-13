@@ -1,20 +1,22 @@
-//! Mizar 单阶段上下文压缩引擎。
+//! Mizar 上下文分段交接引擎（完全以 `handoff` 取代旁路摘要压缩）。
 //!
-//! 整合核心工程实践：
-//! - **Cache-aware 尾部剪枝**：步前只剪被后续完整 `read` 覆盖的旧 `read` 与零命中搜索结果，
-//!   热缓存期保护前缀敏感协议，以免旧回执变化使后续缓存失效；
-//! - **单阶段检查点摘要**：步前按真实可用窗口 80% 触发（优先尾置指令复用主对话 KV Cache 前缀，
-//!   失败自动回退纯净转写），配合确定性 `<mizar-digest>` 硬事实与膨胀保护；
-//! - **溢出兜底恢复**：`agent/context-overflow` 捕获 `ContextWindowExceeded` 时以 `retain=0` 强制压缩并重试；
-//! - **统一 `write` 写前读守卫**：对已存在且超过 50 行的文件执行整文件 `write` 前，
-//!   要求本会话已 `read` 且该读取未被压出上下文，始终放行新建文件、`<=50` 行小文件与 `edit`。
+//! 核心机制：
+//! - **Cache-aware 尾部去重清理**：步前只清理被后续完整 `read` 覆盖的旧 `read` 与零命中搜索结果，
+//!   热缓存期保护前缀敏感协议，避免破坏 Prompt Cache；
+//! - **常驻 `handoff` 工具 + 75%/90% 水位引导**：
+//!   - 主模型可在任务阶段收尾时主动调用 `handoff` 给工作段打 `title` + `tags` 封存翻页；
+//!   - 达到 75% 水位注入软提醒，达到 90% 水位通过 `ToolChoice::Named("handoff")` 强制当步交接（100% 吃热缓存前缀）；
+//!   - `/compact [focus]` 命令底层直接复刻当前热缓存上下文触发一次受控 `handoff`；
+//! - **0-LLM 紧急交接兜底**：直撞 `ContextWindowExceeded` / HTTP 400 或弱端点连续无视强制工具时，
+//!   纯本地基于 `HandoffDigest` 生成紧急交接单并附带 `session://current#seg-XXX` 指针；
+//! - **统一 `write` 写前读守卫**：拦截未读或已被封存出上下文的 `>50` 行文件整文件覆写，始终放行 `session://` 只读协议。
 
 pub mod budget;
 pub mod digest;
 pub mod guards;
 pub mod pruning;
 pub mod service;
-pub mod summarizer;
+pub mod tool;
 
 use cordis::CordisError;
 use mizar_llm::LlmError;
@@ -25,40 +27,40 @@ pub use budget::{
     ContextBudget, compute_budget, estimate_session_context_tokens, estimate_text_tokens,
 };
 pub use digest::{
-    CutPlan, build_compaction_digest, plan_compaction_cut, plan_compaction_cut_with_pruned,
+    build_emergency_handoff_payload, build_handoff_digest, collect_active_turn_pinned_inputs,
 };
 pub use pruning::{
     DEFAULT_IDLE_FLUSH_MS, DEFAULT_WARM_SUFFIX_TOKEN_LIMIT, PruneMarker, SUPERSEDED_NOTICE,
     TailPruneOptions, TailPrunePlan, TailPruneReport, USELESS_NOTICE, plan_tail_pruning,
     prune_session_tail,
 };
-pub use service::{CompactionContextExt, CompactionRuntime};
-pub use summarizer::strip_summary_wrapper;
+pub use service::{HandoffContextExt, HandoffRuntime};
+pub use tool::HANDOFF_TOOL_NAME;
 
-pub const EVENT_COMPACTION_START: &str = "compaction/start";
-pub const EVENT_COMPACTION_PROGRESS: &str = "compaction/progress";
-pub const EVENT_COMPACTION_END: &str = "compaction/end";
+pub const EVENT_HANDOFF_START: &str = "handoff/start";
+pub const EVENT_HANDOFF_PROGRESS: &str = "handoff/progress";
+pub const EVENT_HANDOFF_END: &str = "handoff/end";
 
 #[derive(Debug, Error)]
-pub enum CompactionError {
+pub enum HandoffError {
     #[error(transparent)]
     Cordis(#[from] CordisError),
     #[error(transparent)]
     Llm(#[from] LlmError),
-    #[error("会话 `{0}` 正在执行压缩，请稍候")]
+    #[error("会话 `{0}` 正在执行交接，请稍候")]
     AlreadyRunning(String),
 }
 
-impl mizar_llm::ToDiagnostic for CompactionError {
+impl mizar_llm::ToDiagnostic for HandoffError {
     fn to_diagnostic(&self) -> mizar_llm::ErrorDiagnostic {
         match self {
             Self::Cordis(err) => mizar_llm::cordis_error_diagnostic(err),
             Self::Llm(err) => err.to_diagnostic(),
             Self::AlreadyRunning(sid) => {
-                mizar_llm::ErrorDiagnostic::new("compaction.already_running", self.to_string())
+                mizar_llm::ErrorDiagnostic::new("handoff.already_running", self.to_string())
                     .with_retryable(true)
                     .with_ctx("sessionId", sid.clone())
-                    .with_hint("Wait for the in-progress compaction on this session to complete.")
+                    .with_hint("Wait for the in-progress handoff on this session to complete.")
             }
         }
     }
@@ -66,16 +68,20 @@ impl mizar_llm::ToDiagnostic for CompactionError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum CompactionTrigger {
-    AutoThreshold,
+pub enum HandoffTrigger {
+    ModelTool,
+    AutoSoft,
+    AutoForced,
     Manual,
     Overflow,
 }
 
-impl CompactionTrigger {
+impl HandoffTrigger {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::AutoThreshold => "auto-threshold",
+            Self::ModelTool => "model-tool",
+            Self::AutoSoft => "auto-soft",
+            Self::AutoForced => "auto-forced",
             Self::Manual => "manual",
             Self::Overflow => "overflow",
         }
@@ -84,16 +90,16 @@ impl CompactionTrigger {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum CompactionOutcome {
-    Compacted,
+pub enum HandoffOutcome {
+    Sealed,
     Skipped,
     Failed,
 }
 
-impl CompactionOutcome {
+impl HandoffOutcome {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Compacted => "compacted",
+            Self::Sealed => "sealed",
             Self::Skipped => "skipped",
             Self::Failed => "failed",
         }
@@ -101,35 +107,37 @@ impl CompactionOutcome {
 }
 
 #[derive(Debug, Clone)]
-pub struct CompactionConfig {
+pub struct HandoffConfig {
     pub enabled: bool,
-    pub auto_compact: bool,
+    pub auto_handoff: bool,
     pub context_window_override: Option<u64>,
     pub default_context_window: u64,
     /// 可选上下文硬上限（默认 `None`，释放模型真实可用窗口；设为 `Some(cap)` 时按 `usable_tokens.min(cap)` 封顶）。
     pub max_context_tokens: Option<u64>,
-    pub trigger_ratio: f64,
-    pub keep_recent_tokens: u64,
-    /// 是否裁剪被同文件后续完整 `read` 覆盖的旧 `read` 结果（默认 `true`）。
+    /// 软提醒水位比例（默认 0.75）。
+    pub soft_trigger_ratio: f64,
+    /// 强制交接水位比例（默认 0.90）。
+    pub hard_trigger_ratio: f64,
+    /// 是否清理被同文件后续完整 `read` 覆盖的旧 `read` 结果（默认 `true`）。
     pub supersede_reads: bool,
-    /// 是否裁剪零命中/无信息量工具结果（默认 `true`）。
+    /// 是否清理零命中/无信息量工具结果（默认 `true`）。
     pub drop_useless: bool,
-    /// 热缓存期间尾部可裁剪的后续消息估算 token 上限（默认 `8_000`）。
+    /// 热缓存期间尾部可清理的后续消息估算 token 上限（默认 `8_000`）。
     pub prune_warm_suffix_tokens: u64,
-    /// 会话闲置达到该毫秒数后允许清仓最新压缩边界之后的全部可见候选（默认 90 分钟）。
+    /// 会话闲置达到该毫秒数后允许清仓最新交接边界之后的全部可见候选（默认 90 分钟）。
     pub prune_idle_flush_ms: u128,
 }
 
-impl Default for CompactionConfig {
+impl Default for HandoffConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            auto_compact: true,
+            auto_handoff: true,
             context_window_override: None,
             default_context_window: 128_000,
             max_context_tokens: None,
-            trigger_ratio: 0.80,
-            keep_recent_tokens: 20_000,
+            soft_trigger_ratio: 0.75,
+            hard_trigger_ratio: 0.90,
             supersede_reads: true,
             drop_useless: true,
             prune_warm_suffix_tokens: DEFAULT_WARM_SUFFIX_TOKEN_LIMIT,
@@ -139,16 +147,19 @@ impl Default for CompactionConfig {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct ManualCompactOptions {
+pub struct ManualHandoffOptions {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub focus: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-pub struct CompactionReport {
-    pub outcome: CompactionOutcome,
-    pub trigger: CompactionTrigger,
+pub struct HandoffReport {
+    pub outcome: HandoffOutcome,
+    pub trigger: HandoffTrigger,
+    pub segment_id: Option<String>,
+    pub title: Option<String>,
+    pub tags: Vec<String>,
     pub tokens_before: u64,
     pub tokens_after: u64,
     pub first_kept_seq: Option<u64>,
@@ -156,11 +167,14 @@ pub struct CompactionReport {
     pub skipped_reason: Option<String>,
 }
 
-impl CompactionReport {
+impl HandoffReport {
     pub fn skipped(reason: impl Into<String>) -> Self {
         Self {
-            outcome: CompactionOutcome::Skipped,
-            trigger: CompactionTrigger::Manual,
+            outcome: HandoffOutcome::Skipped,
+            trigger: HandoffTrigger::Manual,
+            segment_id: None,
+            title: None,
+            tags: Vec::new(),
             tokens_before: 0,
             tokens_after: 0,
             first_kept_seq: None,
@@ -175,31 +189,35 @@ pub struct ContextPressureReport {
     pub estimated_tokens: u64,
     pub context_window: u64,
     pub trigger_tokens: u64,
+    pub hard_trigger_tokens: u64,
     pub effective_window: u64,
     pub ratio: f64,
-    pub compacted_up_to_seq: Option<u64>,
+    pub sealed_up_to_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
-pub struct CompactionStartEvent {
+pub struct HandoffStartEvent {
     pub session_id: String,
-    pub trigger: CompactionTrigger,
+    pub trigger: HandoffTrigger,
     pub tokens_before: u64,
     pub context_window: u64,
 }
 
 #[derive(Debug, Clone)]
-pub struct CompactionProgressEvent {
+pub struct HandoffProgressEvent {
     pub session_id: String,
     pub stage: String,
     pub delta_chars: usize,
 }
 
 #[derive(Debug, Clone)]
-pub struct CompactionEndEvent {
+pub struct HandoffEndEvent {
     pub session_id: String,
-    pub trigger: CompactionTrigger,
-    pub outcome: CompactionOutcome,
+    pub trigger: HandoffTrigger,
+    pub outcome: HandoffOutcome,
+    pub segment_id: Option<String>,
+    pub title: Option<String>,
+    pub tags: Vec<String>,
     pub tokens_before: u64,
     pub tokens_after: u64,
     pub first_kept_seq: Option<u64>,

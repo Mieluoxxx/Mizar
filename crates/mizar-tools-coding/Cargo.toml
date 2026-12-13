@@ -13,6 +13,7 @@ base64 = { workspace = true }
 cordis = { workspace = true }
 dirs = { workspace = true }
 mizar-image = { workspace = true }
+mizar-session = { workspace = true }
 mizar-system-prompt = { workspace = true }
 mizar-tools = { workspace = true }
 globset = { workspace = true }

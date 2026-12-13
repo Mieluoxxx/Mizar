@@ -8,7 +8,7 @@
 //! 2. **严格遵守 Prompt Cache 边界**：
 //!    - 热缓存期改写旧回执会使前缀缓存失效，敏感协议需保护完整历史；
 //!    - 达到闲置时限或上下文承压时可清仓，避免为重复结果付出摘要开销；
-//!    - 已折叠至最新 `Compaction` 边界之前的条目永不触碰。
+//!    - 已封存至最新 `Handoff` 边界之前的条目永不触碰。
 //! 3. **Append-only 持久化**：只追加 `SessionEvent::ToolResultPrune`，绝不原地改写历史条目，保证 `--resume` 与 `fork` 前缀字节一致。
 
 use std::collections::{HashMap, HashSet};
@@ -108,7 +108,7 @@ fn idle_flush_due(entries: &[SessionEntry], opts: &TailPruneOptions) -> bool {
                 entry.event,
                 SessionEvent::Assistant { .. }
                     | SessionEvent::ToolResult { .. }
-                    | SessionEvent::Compaction { .. }
+                    | SessionEvent::Handoff { .. }
                     | SessionEvent::Trace {
                         detail: SessionTraceEvent::StepEnd { .. }
                             | SessionTraceEvent::StepStart { .. }

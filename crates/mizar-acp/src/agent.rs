@@ -11,7 +11,7 @@ use agent_client_protocol::v2::{ConnectionTo, Responder, schema};
 use agent_client_protocol::{Agent, Client, Error, RequestCancellation, Result, Stdio};
 use cordis::{Context, Fiber};
 use mizar_agent_loop::{AgentLoop, AgentLoopContextExt, RunOptions, SteerInput};
-use mizar_compaction::{CompactionRuntime, ManualCompactOptions};
+use mizar_handoff::{HandoffRuntime, ManualHandoffOptions};
 use mizar_llm_router::LlmRouter;
 use mizar_session::{
     Session, SessionContextExt, SessionCreateOptions, SessionEvent, SessionHeader,
@@ -1003,17 +1003,16 @@ impl AcpAgent {
         focus: Option<String>,
         cancel: CancellationToken,
     ) -> schema::StopReason {
-        let Some(compaction) = self.app_ctx.get::<CompactionRuntime>("compaction") else {
+        let Some(handoff) = self.app_ctx.get::<HandoffRuntime>("handoff") else {
             return schema::StopReason::Error(
-                schema::ErrorStopReason::new().error(
-                    schema::Error::internal_error().data("compaction service is not enabled"),
-                ),
+                schema::ErrorStopReason::new()
+                    .error(schema::Error::internal_error().data("handoff service is not enabled")),
             );
         };
-        match compaction
-            .compact_now(
+        match handoff
+            .handoff_now(
                 Arc::clone(session),
-                ManualCompactOptions {
+                ManualHandoffOptions {
                     provider: Some(options.provider.clone()),
                     model: Some(options.model.clone()),
                     focus,

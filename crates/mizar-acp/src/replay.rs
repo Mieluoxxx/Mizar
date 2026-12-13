@@ -271,8 +271,8 @@ pub fn project_entries_for_replay(entries: &[SessionEntry]) -> Vec<schema::Sessi
                         .meta(Option::<schema::Meta>::None),
                 ));
             }
-            SessionEvent::Compaction { summary, .. } => {
-                let compaction_id = format!("mizar-compact:{}", entry.seq);
+            SessionEvent::Handoff { meta, summary, .. } => {
+                let compaction_id = format!("mizar-handoff:{}:{}", meta.id, entry.seq);
                 updates.push(schema::SessionUpdate::CompactionUpdate(
                     schema::CompactionUpdate::new(compaction_id)
                         .status(schema::CompactionStatus::Completed)

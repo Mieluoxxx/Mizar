@@ -16,7 +16,7 @@ Sections assemble by numeric `order` using a lean static English template (no bu
 | `0` | `identity` | `DEFAULT_IDENTITY` (`You are a coding assistant running inside Mizar...` and language-matching rule) |
 | `20` | `personality` (optional) | Inserted only when `settings.json` sets a non-empty `personality` (omitted/blank = `0` bytes) |
 | `30` | `tools_guide` | `<tools>` and deduplicated `<rules>` assembled by `mizar-tools-coding::build_tools_guide` from declared session tools |
-| `40` | `runtime_protocol` | `DEFAULT_RUNTIME_PROTOCOL` describing `<environment_context>`, `<project_instructions>`, `<system-reminder>`, `<skill_content>`, and `<mizar-compaction>` |
+| `40` | `runtime_protocol` | `DEFAULT_RUNTIME_PROTOCOL` describing `<environment_context>`, `<project_instructions>`, `<system-reminder>`, `<skill_content>`, and `<mizar-handoff>` (`handoff` tool & `session://current` recall) |
 | tail | `emphasis` (optional) | Interactive TUI only (unless `MIZAR_TUI_EMPHASIS_GUIDANCE=0`); omitted in headless `exec` |
 
 <Callout type="info" title="Turn-0 Ordering, Skill Catalog & Compaction Refresh">

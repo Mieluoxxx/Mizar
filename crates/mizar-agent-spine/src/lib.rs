@@ -11,8 +11,8 @@ pub mod plugins;
 use std::path::PathBuf;
 
 pub use config::{
-    CONFIG_DIR_NAME, CliLlmOverride, CodemodeSettings, CompactionSettings, EnvLlmOverride,
-    EnvProviderKind, InstructionsSettings, LoadedMizarConfig, SessionTitleSettings, SettingsConfig,
+    CONFIG_DIR_NAME, CliLlmOverride, CodemodeSettings, EnvLlmOverride, EnvProviderKind,
+    HandoffSettings, InstructionsSettings, LoadedMizarConfig, SessionTitleSettings, SettingsConfig,
     SkillsSettings, ToolSearchSettings, UiSettings, load_mizar_config, load_mizar_config_isolated,
     load_mizar_config_with_global, normalize_disabled_plugins,
     normalize_session_title_thinking_level, parse_context_window, patch_settings_file,
@@ -21,12 +21,12 @@ pub use config::{
 };
 #[cfg(feature = "router")]
 pub use config::{LlmRouteError, ResolvedLlmRouter};
-#[cfg(feature = "compaction")]
-pub use mizar_compaction::{
-    CompactionConfig, CompactionContextExt, CompactionEndEvent, CompactionError, CompactionOutcome,
-    CompactionProgressEvent, CompactionReport, CompactionRuntime, CompactionStartEvent,
-    CompactionTrigger, ContextPressureReport, EVENT_COMPACTION_END, EVENT_COMPACTION_PROGRESS,
-    EVENT_COMPACTION_START, ManualCompactOptions, strip_summary_wrapper,
+#[cfg(feature = "handoff")]
+pub use mizar_handoff::{
+    ContextPressureReport, EVENT_HANDOFF_END, EVENT_HANDOFF_PROGRESS, EVENT_HANDOFF_START,
+    HANDOFF_TOOL_NAME, HandoffConfig, HandoffContextExt, HandoffEndEvent, HandoffError,
+    HandoffOutcome, HandoffProgressEvent, HandoffReport, HandoffRuntime, HandoffStartEvent,
+    HandoffTrigger, ManualHandoffOptions,
 };
 #[cfg(feature = "coding")]
 pub use mizar_instructions::{
@@ -103,9 +103,9 @@ pub struct AgentSpineConfig {
     /// 是否启用重复工具调用守卫（默认开启）。
     #[cfg(feature = "trajectory")]
     pub repeat_guard: Option<RepeatGuardConfig>,
-    /// 是否启用上下文压缩、缓存感知尾部剪枝与压后写文件守卫服务（默认开启）。
-    #[cfg(feature = "compaction")]
-    pub compaction: Option<CompactionConfig>,
+    /// 是否启用上下文分段交接、缓存感知去重清理与写前读守卫服务（默认开启）。
+    #[cfg(feature = "handoff")]
+    pub handoff: Option<HandoffConfig>,
     /// 是否启用基于对话主题的会话标题自动生成服务（默认开启）。
     #[cfg(feature = "session-title")]
     pub session_title: Option<SessionTitleConfig>,
@@ -132,8 +132,8 @@ impl AgentSpineConfig {
             trajectory: Some(TrajectoryConfig::default()),
             #[cfg(feature = "trajectory")]
             repeat_guard: Some(RepeatGuardConfig::default()),
-            #[cfg(feature = "compaction")]
-            compaction: Some(CompactionConfig::default()),
+            #[cfg(feature = "handoff")]
+            handoff: Some(HandoffConfig::default()),
             #[cfg(feature = "session-title")]
             session_title: Some(SessionTitleConfig::default()),
             sessions_dir: None,
@@ -283,7 +283,7 @@ impl Plugin for AgentSpinePlugin {
             #[cfg_attr(
                 not(any(
                     feature = "coding",
-                    feature = "compaction",
+                    feature = "handoff",
                     feature = "session-title",
                     feature = "trajectory"
                 )),
@@ -291,12 +291,12 @@ impl Plugin for AgentSpinePlugin {
             )]
             let mut specs: Vec<ModuleSpec> = Vec::new();
 
-            // 在 `instructions` / `skills` 之前装配 `compaction`：
-            // 使同一次 `agent/pre-step` 中先完成压缩推进 `compacted_up_to_seq`，
-            // 随后指令与技能立即可见新压缩边界并当步完成重注/激活。
-            #[cfg(feature = "compaction")]
-            if let Some(compaction_cfg) = config.compaction {
-                specs.push(ModuleSpec::Compaction(compaction_cfg));
+            // 在 `instructions` / `skills` 之前装配 `handoff`：
+            // 使同一次 `agent/pre-step` 中先完成去重清理与水位检查，
+            // 随后指令与技能立即可见最新封存边界并当步完成重注/激活。
+            #[cfg(feature = "handoff")]
+            if let Some(handoff_cfg) = config.handoff {
+                specs.push(ModuleSpec::Handoff(handoff_cfg));
             }
 
             #[cfg(feature = "coding")]

@@ -11,11 +11,10 @@ pub use collector::{
     TrajectoryStatsSummary, trace_events_from_entries, trace_events_from_session,
 };
 pub use export::{
-    DEFAULT_TOOL_RESULT_SUMMARY_MAX_CHARS, TRAJECTORY_EXPORT_SCHEMA_VERSION, TraceCompactionEvent,
-    TraceExportMeta, TraceStepSummary, TraceToolCallEntry, TraceToolResultSummary,
+    DEFAULT_TOOL_RESULT_SUMMARY_MAX_CHARS, TRAJECTORY_EXPORT_SCHEMA_VERSION, TraceExportMeta,
+    TraceHandoffEvent, TraceStepSummary, TraceToolCallEntry, TraceToolResultSummary,
     TraceTurnSummary, TraceUsageSummary, TrajectoryExport, build_trajectory_export,
-    extract_compaction_events_from_entries, truncate_tool_result_summary,
-    write_trace_export_atomic,
+    extract_handoff_events_from_entries, truncate_tool_result_summary, write_trace_export_atomic,
 };
 pub use guard::{EVENT_GUARD_REPEAT, GuardRepeatEvent, RepeatGuardConfig, RepeatToolGuardPlugin};
 pub use mizar_trajectory_core::{

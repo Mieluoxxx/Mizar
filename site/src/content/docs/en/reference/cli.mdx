@@ -67,7 +67,7 @@ Text mode reserves stdout for the answer; progress defaults to terminal stderr o
 
 `usage` and `session_usage` report weighted percentages `cache_hit_rate` and `history_reuse_rate` (null without a denominator). `cache_cold_starts` is separate from `cache_miss_count` and `cache_missed_tokens`: only gaps above 1024 tokens against comparable history with cache activity count. `cache_model_switch_misses` uses the served model ID. Bridge uses camelCase.
 
-Each line is a flushed JSON object carrying `type` and `ts_ms`: `session`, `step_start`, `tool_call` (redacted `arguments_preview` of at most `512` chars), `tool_result` (individual `duration_ms` and `images`), `retry`, `compaction`, `step_end` (`usage`), ending with a single `result` after the persistence barrier (or a single `invalid_request` line on input/validation errors):
+Each line is a flushed JSON object carrying `type` and `ts_ms`: `session`, `step_start`, `tool_call` (redacted `arguments_preview` of at most `512` chars), `tool_result` (individual `duration_ms` and `images`), `retry`, `handoff`, `step_end` (`usage`), ending with a single `result` after the persistence barrier (or a single `invalid_request` line on input/validation errors):
 
 ```json title="stdout (--json / --output-format ndjson final result example)"
 {
@@ -85,7 +85,7 @@ Each line is a flushed JSON object carrying `type` and `ts_ms`: `session`, `step
   "tool_calls": 6,
   "tool_errors": 0,
   "retries": 0,
-  "compactions": 0,
+  "handoffs": 0,
   "session_turns": 1,
   "session_steps": 4,
   "usage": { "input_tokens": 1200, "output_tokens": 350, "total_tokens": 1550, "cache_read_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0 },
@@ -135,12 +135,12 @@ Each line is a flushed JSON object carrying `type` and `ts_ms`: `session`, `step
 - **Ready Handshake**: Emits a `bridge.ready` notification once initialized, reporting `protocolVersion: "1.0"`, `bridgeVersion`, `workspace`, `isolated`, `mockMode`, `toolsMode`, `activeProvider`, and `activeModel`.
 - **27 Forward RPCs**:
   - Lifecycle, routing & stateless completion: `runtime.info`, `runtime.shutdown`, `router.reload`, `llm.complete`
-  - Sessions, isolation & compaction: `session.create`, `session.configure` (per-session `cwd` / `restrictToWorkspace` / `extraDirs` / `env` / `secretEnv`, echoing `secretEnvKeys` only), `session.append_notice`, `session.list`, `session.history` (reverse pagination `beforeSeq`/`limit`, `ifVersion` negotiation, read-only cold reads), `session.fork`, `session.compact`, `session.context_pressure`, `session.set_tool_policy` (delta enable/disable), `session.unload` (returns `-32006` if active; flushes and releases OS `flock` lease when idle), `compaction.set_config`
+  - Sessions, isolation & handoff: `session.create`, `session.configure` (per-session `cwd` / `restrictToWorkspace` / `extraDirs` / `env` / `secretEnv`, echoing `secretEnvKeys` only), `session.append_notice`, `session.list`, `session.history` (reverse pagination `beforeSeq`/`limit`, `ifVersion` negotiation, read-only cold reads), `session.fork`, `session.compact` (backed by `handoff`), `session.context_pressure`, `session.set_tool_policy` (delta enable/disable), `session.unload` (returns `-32006` if active; flushes and releases OS `flock` lease when idle), `handoff.set_config`
   - Dynamic prompts: `prompt.set_section`, `prompt.remove_section`
   - Dynamic tools: `tools.register` (partial camelCase `annotations`), `tools.unregister`, `tools.list`, `tools.set_session_active`, `tool.emit_update`
   - MCP management: `mcp.reload`, `mcp.status`
   - Turn control: `turn.run` (supports persisted `metadata`), `turn.steer` (atomic mid-turn injection; returns `accepted: false, reason: "idle"` when idle), `turn.cancel`
-- **15 Push Notifications, Reverse `tool.invoke` & `traceId`**: Streams `bridge.ready`, `turn.completed`, `compaction.end`, and 12 `agent.*` events including `agent.turn_notice`; dynamically registered host tools execute via reverse `tool.invoke` RPC (supporting timeouts, cancellation, and `yieldTurn: true` ending the turn with `reason: "yielded"`); all RPC errors carry scrubbed `error.data.traceId`.
+- **15 Push Notifications, Reverse `tool.invoke` & `traceId`**: Streams `bridge.ready`, `turn.completed`, `handoff.end`, and 12 `agent.*` events including `agent.turn_notice`; dynamically registered host tools execute via reverse `tool.invoke` RPC (supporting timeouts, cancellation, and `yieldTurn: true` ending the turn with `reason: "yielded"`); all RPC errors carry scrubbed `error.data.traceId`.
 - **Graceful Shutdown**: Exits cleanly with code `0` on `runtime.shutdown` RPC (flushing `{"ok": true}` first), `stdin` EOF, or `SIGTERM` / `SIGINT`, cancelling active runs and disposing MCP/Cordis resources.
 
 ### Official TypeScript SDK (`@mizar/sdk`)

@@ -88,10 +88,10 @@ impl ActionCtx<'_> {
             ));
             return;
         }
-        if self.app.is_compacting() {
+        if self.app.is_handing_off() {
             self.app.set_flash(ui_text(
-                "正在执行上下文压缩，请等待完成后再运行 Bash 命令",
-                "Wait for compaction before running Bash",
+                "正在执行上下文交接，请等待完成后再运行 Bash 命令",
+                "Wait for handoff before running Bash",
             ));
             return;
         }

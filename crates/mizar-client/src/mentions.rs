@@ -592,7 +592,7 @@ where
                                 SessionEvent::ContextNotice { .. }
                                 | SessionEvent::Assistant { .. }
                                 | SessionEvent::ToolResult { .. }
-                                | SessionEvent::Compaction { .. }
+                                | SessionEvent::Handoff { .. }
                                 | SessionEvent::ToolResultPrune { .. }
                                 | SessionEvent::BashExecution { .. }
                                 | SessionEvent::ActiveTools { .. } | SessionEvent::Selection { .. }

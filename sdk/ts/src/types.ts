@@ -174,7 +174,7 @@ export interface SessionHeader {
   updatedAtMs: number;
   eventCount: number;
   surfaceCount: number;
-  compactedUpToSeq?: number;
+  sealedUpToSeq?: number;
 }
 
 export type BridgeToolsMode = "none" | "coding";
@@ -288,21 +288,22 @@ export interface ContextPressureReport {
   estimatedTokens: number;
   contextWindow: number;
   triggerTokens: number;
+  hardTriggerTokens: number;
   effectiveWindow: number;
   ratio: number;
-  compactedUpToSeq: number | null;
+  sealedUpToSeq: number | null;
 }
 
-export interface CompactionSetConfigParams {
-  autoCompact?: boolean;
-  triggerRatio?: number;
-  keepRecentTokens?: number;
+export interface HandoffSetConfigParams {
+  autoHandoff?: boolean;
+  softTriggerRatio?: number;
+  hardTriggerRatio?: number;
 }
 
-export interface CompactionConfigResponse {
-  autoCompact: boolean;
-  triggerRatio: number;
-  keepRecentTokens: number;
+export interface HandoffConfigResponse {
+  autoHandoff: boolean;
+  softTriggerRatio: number;
+  hardTriggerRatio: number;
 }
 
 export interface SessionSetToolPolicyParams {
@@ -471,10 +472,13 @@ export interface AgentUsageEvent {
   usage: TokenUsage;
 }
 
-export interface CompactionEndEvent {
+export interface HandoffEndEvent {
   sessionId: string;
   trigger: string;
   outcome: string;
+  segmentId: string | null;
+  title: string | null;
+  tags: string[];
   tokensBefore: number;
   tokensAfter: number;
   firstKeptSeq: number | null;
@@ -499,7 +503,7 @@ export interface BridgeEventMap {
   "agent.tool_result": AgentToolResultEvent;
   "agent.retry": AgentRetryEvent;
   "agent.usage": AgentUsageEvent;
-  "compaction.end": CompactionEndEvent;
+  "handoff.end": HandoffEndEvent;
   "turn.completed": TurnCompletedEvent;
 }
 
@@ -536,6 +540,9 @@ export interface McpReloadParams {
 export interface CompactReport {
   outcome: string;
   trigger: string;
+  segmentId: string | null;
+  title: string | null;
+  tags: string[];
   tokensBefore: number;
   tokensAfter: number;
   firstKeptSeq: number | null;
