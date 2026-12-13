@@ -168,8 +168,7 @@ impl WriterState {
             }
             existing.created_at_ms = existing.created_at_ms.min(header.created_at_ms);
             existing.updated_at_ms = existing.updated_at_ms.max(header.updated_at_ms);
-            existing.compacted_up_to_seq =
-                existing.compacted_up_to_seq.max(header.compacted_up_to_seq);
+            existing.sealed_up_to_seq = existing.sealed_up_to_seq.max(header.sealed_up_to_seq);
         } else {
             self.pending.insert(header.id.clone(), header);
         }
@@ -323,13 +322,16 @@ impl WriterState {
             }
         };
 
+        let max_copied_seq = copied_entries.iter().map(|e| e.seq).max();
         let mut fresh_header = new_header.clone();
         fresh_header.event_count = 0;
         fresh_header.surface_count = 0;
-        fresh_header.compacted_up_to_seq = copied_entries
+        // 按实际复制末序号截断，避免越界 `up_to_seq` 将子会话新条目误纳入继承前缀。
+        fresh_header.fork_seq = max_copied_seq;
+        fresh_header.sealed_up_to_seq = copied_entries
             .iter()
             .filter_map(|e| match &e.event {
-                SessionEvent::Compaction { first_kept_seq, .. } => Some(*first_kept_seq),
+                SessionEvent::Handoff { first_kept_seq, .. } => Some(*first_kept_seq),
                 _ => None,
             })
             .max();
@@ -400,7 +402,6 @@ impl WriterState {
             },
         );
 
-        let max_persisted_seq = copied_entries.last().map(|e| e.seq);
         fresh_header.event_count = copied_entries.len() as u64;
         fresh_header.surface_count =
             copied_entries.iter().filter(|e| e.is_surface()).count() as u64;
@@ -408,7 +409,7 @@ impl WriterState {
         ForkOutcome::Ok(Box::new(LoadedSession {
             header: fresh_header,
             entries: copied_entries,
-            max_persisted_seq,
+            max_persisted_seq: max_copied_seq,
             skipped_events: 0,
         }))
     }

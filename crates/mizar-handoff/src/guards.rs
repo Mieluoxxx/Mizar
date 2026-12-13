@@ -59,7 +59,7 @@ pub(crate) fn extract_raw_path(args: &Value) -> Option<&str> {
         .or_else(|| args.get("file_path"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.starts_with("session://"))
 }
 
 /// 流式统计文件行数是否严格超过 `threshold`，达到 `threshold + 1` 行时提前返回以保持 O(1) 内存。
@@ -230,7 +230,7 @@ impl FileGuardTracker {
             return PreExecuteDecision::allow();
         }
 
-        let compacted_up_to = header.compacted_up_to_seq;
+        let sealed_up_to = header.sealed_up_to_seq;
         self.ensure_initialized(&session, ws.as_deref());
         let last = self
             .sessions
@@ -242,10 +242,10 @@ impl FileGuardTracker {
             None => PreExecuteDecision::deny(format!(
                 "Refused whole-file overwrite on '{raw_path}' (existing file exceeds {WRITE_GUARD_LINE_THRESHOLD} lines): this file has not been read in the current session. Please call `read` on '{raw_path}' first before using `write`, or use `edit` for targeted replacements."
             )),
-            Some(last_seq) if compacted_up_to.is_some_and(|c| last_seq < c) => {
+            Some(last_seq) if sealed_up_to.is_some_and(|c| last_seq < c) => {
                 PreExecuteDecision::deny(format!(
-                    "Refused whole-file overwrite on '{raw_path}': your earlier read (seq #{last_seq}) was compacted out of context (compacted_up_to_seq #{}). Please call `read` on '{raw_path}' first before using `write`, or use `edit` for targeted replacements.",
-                    compacted_up_to.unwrap_or(0)
+                    "Refused whole-file overwrite on '{raw_path}': your earlier read (seq #{last_seq}) was sealed into an earlier handoff segment (sealed_up_to_seq #{}). Please call `read` on '{raw_path}' first before using `write`, or use `edit` for targeted replacements.",
+                    sealed_up_to.unwrap_or(0)
                 ))
             }
             Some(_) => PreExecuteDecision::allow(),

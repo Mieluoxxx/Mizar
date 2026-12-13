@@ -425,16 +425,24 @@ fn request_parts(
             Value::String(system_text)
         };
     }
-    if let Some(choice) = options.tool_choice {
-        body["tool_choice"] = json!({"type": choice});
+    let forced_named_tool = matches!(options.tool_choice, Some(mizar_llm::ToolChoice::Named(_)));
+    if !wire_tools.is_empty()
+        && let Some(choice) = &options.tool_choice
+    {
+        body["tool_choice"] = match choice {
+            mizar_llm::ToolChoice::Auto => json!({ "type": "auto" }),
+            mizar_llm::ToolChoice::None => json!({ "type": "none" }),
+            mizar_llm::ToolChoice::Named(name) => json!({ "type": "tool", "name": name }),
+        };
     }
     if !wire_tools.is_empty() {
         body["tools"] = Value::Array(wire_tools);
     }
-    if let Some(effort_str) = adaptive_effort {
+    // Anthropic API 禁止强制指定单个工具（type: "tool"）与 thinking 同开。
+    if !forced_named_tool && let Some(effort_str) = adaptive_effort {
         body["thinking"] = json!({ "type": "adaptive" });
         body["output_config"] = json!({ "effort": effort_str });
-    } else if let Some(budget) = thinking_budget_val {
+    } else if !forced_named_tool && let Some(budget) = thinking_budget_val {
         body["thinking"] = json!({
             "type": "enabled",
             "budget_tokens": budget,

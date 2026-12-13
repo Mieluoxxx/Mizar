@@ -128,15 +128,23 @@ impl AppState {
                 SessionReplayItem::Notice { level, text } => {
                     self.push_item(ChatItem::Notice { level, text });
                 }
-                SessionReplayItem::Compaction {
+                SessionReplayItem::Handoff {
+                    segment_id,
+                    title,
+                    tags,
                     summary,
                     first_kept_seq,
                 } => {
+                    let tag_badge = if tags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", tags.join(", "))
+                    };
                     self.push_item(ChatItem::Notice {
                         level: NoticeLevel::Info,
                         text: ui_format!(
-                            "[上下文压缩（保留自 #{first_kept_seq}）]\n{summary}",
-                            "[Compacted context (kept from #{first_kept_seq})]\n{summary}"
+                            "[上下文交接 {segment_id} · {title}{tag_badge}（保留自 #{first_kept_seq}）]\n{summary}",
+                            "[Context handoff {segment_id} · {title}{tag_badge} (kept from #{first_kept_seq})]\n{summary}"
                         ),
                     });
                 }

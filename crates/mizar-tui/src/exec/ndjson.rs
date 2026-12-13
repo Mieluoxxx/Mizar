@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cordis::Context;
-use mizar_agent_spine::{CompactionEndEvent, CompactionOutcome, EVENT_COMPACTION_END};
+use mizar_agent_spine::{EVENT_HANDOFF_END, HandoffEndEvent, HandoffOutcome};
 use mizar_session::{
     EVENT_SESSION_EVENT, Session, SessionEntry, SessionEvent, SessionEventPayload,
     SessionTraceEvent,
@@ -77,7 +77,7 @@ pub(super) struct ExecStream {
     tool_calls: usize,
     tool_errors: usize,
     retries: usize,
-    compactions: usize,
+    handoffs: usize,
     usage: TraceUsageSummary,
     pub(super) write_error: Option<io::Error>,
 }
@@ -217,7 +217,7 @@ impl ExecStream {
         json!({
             "session_id": session.map(|s| s.id.as_str()), "resumed": resumed, "steps": self.step, "duration_ms": duration_ms,
             "llm_ms": self.llm_ms, "ttft_ms": self.ttft_ms, "tool_ms": self.tool_ms, "tool_calls": self.tool_calls,
-            "tool_errors": self.tool_errors, "retries": self.retries, "compactions": self.compactions,
+            "tool_errors": self.tool_errors, "retries": self.retries, "handoffs": self.handoffs,
             "session_turns": turns, "session_steps": steps, "usage": self.usage, "session_usage": session_usage,
         })
     }
@@ -304,13 +304,21 @@ pub(super) fn subscribe(
 
     let events = Arc::clone(stream);
     let id = session_id.to_owned();
-    app.on(EVENT_COMPACTION_END, move |ev: &CompactionEndEvent| {
+    app.on(EVENT_HANDOFF_END, move |ev: &HandoffEndEvent| {
         if ev.session_id == id {
             let mut stream = events.lock().unwrap();
-            stream.compactions += usize::from(ev.outcome == CompactionOutcome::Compacted);
+            stream.handoffs += usize::from(ev.outcome == HandoffOutcome::Sealed);
             stream.emit(
-                json!({"type": "compaction", "trigger": ev.trigger, "outcome": ev.outcome,
-                "tokens_before": ev.tokens_before, "tokens_after": ev.tokens_after}),
+                json!({
+                    "type": "handoff",
+                    "trigger": ev.trigger,
+                    "outcome": ev.outcome,
+                    "segment_id": ev.segment_id,
+                    "title": ev.title,
+                    "tags": ev.tags,
+                    "tokens_before": ev.tokens_before,
+                    "tokens_after": ev.tokens_after,
+                }),
                 now_ms(),
             );
         }

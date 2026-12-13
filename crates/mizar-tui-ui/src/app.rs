@@ -275,12 +275,12 @@ impl AppState {
         matches!(self.activity, ActivityState::LocalBash)
     }
 
-    pub fn is_compacting(&self) -> bool {
+    pub fn is_handing_off(&self) -> bool {
         matches!(
             self.activity,
-            ActivityState::Compacting { .. }
+            ActivityState::HandingOff { .. }
                 | ActivityState::Agent {
-                    compaction_status: Some(_),
+                    handoff_status: Some(_),
                     ..
                 }
         )
@@ -290,11 +290,11 @@ impl AppState {
         !matches!(self.activity, ActivityState::Idle)
     }
 
-    pub fn compaction_status(&self) -> Option<&str> {
+    pub fn handoff_status(&self) -> Option<&str> {
         match &self.activity {
-            ActivityState::Compacting { status } => Some(status.as_str()),
+            ActivityState::HandingOff { status } => Some(status.as_str()),
             ActivityState::Agent {
-                compaction_status: Some(status),
+                handoff_status: Some(status),
                 ..
             } => Some(status.as_str()),
             _ => None,
@@ -306,7 +306,7 @@ impl AppState {
             if !matches!(self.activity, ActivityState::Agent { .. }) {
                 self.activity = ActivityState::Agent {
                     streaming_assistant_open: false,
-                    compaction_status: None,
+                    handoff_status: None,
                     retry_status: None,
                 };
             }
@@ -315,13 +315,11 @@ impl AppState {
         }
     }
 
-    pub fn set_compacting_state(&mut self, status: impl Into<String>) {
+    pub fn set_handoff_state(&mut self, status: impl Into<String>) {
         let status = status.into();
         match &mut self.activity {
-            ActivityState::Agent {
-                compaction_status, ..
-            } => *compaction_status = Some(status),
-            _ => self.activity = ActivityState::Compacting { status },
+            ActivityState::Agent { handoff_status, .. } => *handoff_status = Some(status),
+            _ => self.activity = ActivityState::HandingOff { status },
         }
     }
 

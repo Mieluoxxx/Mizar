@@ -18,7 +18,7 @@ futures = { workspace = true }
 mizar-agent-loop = { workspace = true }
 mizar-agent-spine = { workspace = true }
 mizar-codemode = { workspace = true }
-mizar-compaction = { workspace = true }
+mizar-handoff = { workspace = true }
 mizar-llm = { workspace = true }
 mizar-llm-router = { workspace = true }
 mizar-llm-types = { workspace = true }

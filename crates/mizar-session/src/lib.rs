@@ -1,7 +1,7 @@
 //! 会话日志（对应 `NamiDSH/packages/session`）。
 //!
 //! 会话 = 一条只追加的事件日志。发给模型的消息列表是从日志「推导」出来的。
-//! 支持可选的持久化后端（`SessionPersistence`）、上下文压缩（`Compaction`）
+//! 支持可选的持久化后端（`SessionPersistence`）、上下文交接分段（`Handoff`）
 //! 以及同源承载 `LogOnly` 审计/轨迹事件。
 
 pub mod model;
@@ -17,11 +17,11 @@ use mizar_llm::{ContentBlock, Message, ReasoningEffort, now_millis};
 use uuid::Uuid;
 
 pub use model::{
-    CompactionDigest, CwdPatch, EntryVisibility, HistoryMessage, HistoryPage, LoadedSession,
-    PinnedInput, PrunedToolResult, SESSION_FORMAT_VERSION, SessionCreateOptions, SessionEntry,
-    SessionEvent, SessionHeader, SessionHeaderPatch, SessionListQuery, SessionSelection,
-    SessionTraceEvent, TitlePatch, TitleSource, TitleSourcePatch, TraceSeverity,
-    derive_session_title,
+    CwdPatch, EntryVisibility, HandoffDigest, HandoffKind, HistoryMessage, HistoryPage,
+    LoadedSession, PinnedInput, PrunedToolResult, SESSION_FORMAT_VERSION, SegmentMeta,
+    SessionCreateOptions, SessionEntry, SessionEvent, SessionHeader, SessionHeaderPatch,
+    SessionListQuery, SessionSelection, SessionTraceEvent, TitlePatch, TitleSource,
+    TitleSourcePatch, TraceSeverity, derive_session_title,
 };
 pub use persistence::{
     PersistenceError, PersistenceResult, SERVICE_SESSION_PERSISTENCE, SessionPersistence,
@@ -70,7 +70,8 @@ struct SessionInner {
     log: Vec<SessionEntry>,
     min_last_seq: u64,
     surface_indices: Vec<usize>,
-    latest_compaction: Option<(usize, u64)>,
+    handoff_indices: Vec<usize>,
+    latest_handoff: Option<(usize, u64)>,
     // 与 surface_indices 错开一格，保留尾部前的一格可放检查点，回选边界无需搬动尾部。
     window_indices: Vec<usize>,
     window_start: usize,
@@ -85,7 +86,7 @@ struct SessionInner {
 
 impl SessionInner {
     fn visible_indices(&self) -> &[usize] {
-        if self.latest_compaction.is_some() {
+        if self.latest_handoff.is_some() {
             &self.window_indices[self.window_start..]
         } else {
             &self.surface_indices
@@ -102,17 +103,18 @@ impl SessionInner {
 
     fn push(&mut self, entry: SessionEntry) {
         let idx = self.log.len();
-        if let SessionEvent::Compaction { first_kept_seq, .. } = entry.event {
+        if let SessionEvent::Handoff { first_kept_seq, .. } = entry.event {
+            self.handoff_indices.push(idx);
             let start = self
                 .surface_indices
                 .partition_point(|&i| self.log[i].seq < first_kept_seq);
             self.set_window(start, idx);
-            self.latest_compaction = Some((idx, first_kept_seq));
+            self.latest_handoff = Some((idx, first_kept_seq));
             self.visible_version = entry.seq;
         } else if entry.is_surface() {
             self.surface_indices.push(idx);
             self.window_indices.push(idx);
-            if let Some((checkpoint, boundary)) = self.latest_compaction
+            if let Some((checkpoint, boundary)) = self.latest_handoff
                 && entry.seq < boundary
             {
                 self.set_window(self.surface_indices.len(), checkpoint);
@@ -166,7 +168,7 @@ impl TurnHistory {
                 self.projected = 0;
             }
             for &idx in &indices[self.projected..] {
-                if let Some(message) = project_entry_message(&log[idx], pruned) {
+                if let Some(message) = project_entry_message(log, &log[idx], pruned) {
                     self.messages.push(message.into());
                 }
             }
@@ -218,14 +220,14 @@ fn infer_turn_counter(entries: &[SessionEntry]) -> u64 {
 }
 
 fn collect_visible_indices(log: &[SessionEntry]) -> Vec<usize> {
-    let mut last_compaction: Option<(usize, u64, u64)> = None;
+    let mut last_handoff: Option<(usize, u64, u64)> = None;
     for (idx, entry) in log.iter().enumerate() {
-        if let SessionEvent::Compaction { first_kept_seq, .. } = &entry.event {
-            last_compaction = Some((idx, entry.seq, *first_kept_seq));
+        if let SessionEvent::Handoff { first_kept_seq, .. } = &entry.event {
+            last_handoff = Some((idx, entry.seq, *first_kept_seq));
         }
     }
 
-    let Some((comp_idx, comp_seq, first_kept_seq)) = last_compaction else {
+    let Some((handoff_idx, handoff_seq, first_kept_seq)) = last_handoff else {
         return log
             .iter()
             .enumerate()
@@ -233,11 +235,11 @@ fn collect_visible_indices(log: &[SessionEntry]) -> Vec<usize> {
             .collect();
     };
 
-    let mut indices = Vec::with_capacity(log.len().saturating_sub(comp_idx) + 16);
-    indices.push(comp_idx);
+    let mut indices = Vec::with_capacity(log.len().saturating_sub(handoff_idx) + 16);
+    indices.push(handoff_idx);
     for (idx, entry) in log.iter().enumerate() {
-        if entry.is_surface() && entry.seq >= first_kept_seq && entry.seq != comp_seq {
-            if matches!(entry.event, SessionEvent::Compaction { .. }) {
+        if entry.is_surface() && entry.seq >= first_kept_seq && entry.seq != handoff_seq {
+            if matches!(entry.event, SessionEvent::Handoff { .. }) {
                 continue;
             }
             indices.push(idx);
@@ -246,10 +248,56 @@ fn collect_visible_indices(log: &[SessionEntry]) -> Vec<usize> {
     indices
 }
 
-/// 将压缩检查点统一格式化为发给模型的软硬分离上下文块。
-pub fn render_compaction_message(summary: &str, digest: &CompactionDigest) -> String {
+fn collect_segments_up_to(log: &[SessionEntry], up_to_seq: u64) -> Vec<SegmentMeta> {
+    log.iter()
+        .filter(|entry| entry.seq <= up_to_seq)
+        .filter_map(|entry| match &entry.event {
+            SessionEvent::Handoff { meta, .. } => Some(meta.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 将交接节点统一格式化为发给模型的三段式上下文块（章节目录 + 确定性硬事实 + 交接单）。
+pub fn render_handoff_message(
+    meta: &SegmentMeta,
+    summary: &str,
+    next_step: Option<&str>,
+    digest: &HandoffDigest,
+    all_segments: &[SegmentMeta],
+) -> String {
     let mut out = String::new();
-    out.push_str("<mizar-compaction>\n");
+    let _ = writeln!(
+        out,
+        "<mizar-handoff id=\"{}\" kind=\"{}\">",
+        meta.id,
+        meta.kind.as_str()
+    );
+    let segments = if all_segments.is_empty() {
+        std::slice::from_ref(meta)
+    } else {
+        all_segments
+    };
+    out.push_str("<mizar-segments>\n");
+    for seg in segments {
+        let tags = if seg.tags.is_empty() {
+            String::new()
+        } else {
+            format!(" tags=[{}]", seg.tags.join(", "))
+        };
+        let _ = writeln!(
+            out,
+            "- {} [{}] \"{}\"{} (seq {}..{}) -> read(\"session://current#{}\")",
+            seg.id,
+            seg.kind.as_str(),
+            seg.title,
+            tags,
+            seg.seq_start,
+            seg.seq_end,
+            seg.id
+        );
+    }
+    out.push_str("</mizar-segments>\n");
     if !digest.is_empty() {
         out.push_str("<mizar-digest>\n");
         if !digest.modified_files.is_empty() {
@@ -282,11 +330,21 @@ pub fn render_compaction_message(summary: &str, digest: &CompactionDigest) -> St
         }
         out.push_str("</mizar-digest>\n");
     }
-    out.push_str("<mizar-summary>\n");
+    out.push_str("<mizar-handoff-note>\n");
+    if !meta.title.trim().is_empty() {
+        let _ = writeln!(out, "Title: {}", meta.title.trim());
+    }
+    if !meta.tags.is_empty() {
+        let _ = writeln!(out, "Tags: {}", meta.tags.join(", "));
+    }
     out.push_str(summary.trim());
-    out.push_str("\n</mizar-summary>\n");
-    out.push_str("Note: Earlier messages were compacted. If anything in the summary conflicts with later messages or current workspace files, trust the later messages and current files.\n");
-    out.push_str("</mizar-compaction>");
+    out.push('\n');
+    if let Some(next) = next_step.map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = writeln!(out, "\nNext step:\n{next}");
+    }
+    out.push_str("</mizar-handoff-note>\n");
+    out.push_str("Note: Earlier turns were sealed into handoff segments. Use `read` on `session://current#index` or `session://current#<id>` (optional `?detail=tools` or `?detail=full`) when you need exact historical details. If anything here conflicts with later messages or current workspace files, trust the later messages and current files.\n");
+    out.push_str("</mizar-handoff>");
     out
 }
 
@@ -298,7 +356,7 @@ pub fn repair_dangling_tool_calls(loaded: &mut LoadedSession) -> Vec<SessionEntr
     let mut last_result: HashMap<&str, usize> = HashMap::new();
     for (pos, idx) in visible.into_iter().enumerate() {
         match &loaded.entries[idx].event {
-            SessionEvent::User { .. } | SessionEvent::Compaction { .. } => {
+            SessionEvent::User { .. } | SessionEvent::Handoff { .. } => {
                 pending.clear();
                 last_result.clear();
             }
@@ -367,7 +425,7 @@ impl Session {
             let mut observed = read > 0 || usage.cache_write_tokens.unwrap_or_default() > 0;
             for entry in entries.iter().rev() {
                 match &entry.event {
-                    SessionEvent::Compaction { .. } | SessionEvent::ToolResultPrune { .. } => break,
+                    SessionEvent::Handoff { .. } | SessionEvent::ToolResultPrune { .. } => break,
                     SessionEvent::Assistant {
                         usage: Some(u),
                         replay,
@@ -441,14 +499,14 @@ impl Session {
         let id = header.id.clone();
         header.event_count = log.len() as u64;
         header.surface_count = log.iter().filter(|e| e.is_surface()).count() as u64;
-        let max_compacted = log
+        let max_sealed = log
             .iter()
             .filter_map(|e| match &e.event {
-                SessionEvent::Compaction { first_kept_seq, .. } => Some(*first_kept_seq),
+                SessionEvent::Handoff { first_kept_seq, .. } => Some(*first_kept_seq),
                 _ => None,
             })
             .max();
-        header.compacted_up_to_seq = header.compacted_up_to_seq.max(max_compacted);
+        header.sealed_up_to_seq = header.sealed_up_to_seq.max(max_sealed);
         let min_last_seq = min_last_seq.max(log.last().map_or(0, |e| e.seq));
         let turn_init = infer_turn_counter(&log);
         let mut inner = SessionInner {
@@ -457,7 +515,8 @@ impl Session {
             min_last_seq,
             log: Vec::with_capacity(log.len()),
             surface_indices: Vec::new(),
-            latest_compaction: None,
+            handoff_indices: Vec::new(),
+            latest_handoff: None,
             window_indices: vec![0],
             window_start: 0,
             pruned_map: HashMap::new(),
@@ -567,12 +626,12 @@ impl Session {
                     ..SessionHeaderPatch::default()
                 });
                 emitted_title = Some((Some(title), Some(TitleSource::Auto)));
-            } else if let SessionEvent::Compaction { first_kept_seq, .. } = &entry.event {
-                inner.header.compacted_up_to_seq =
-                    inner.header.compacted_up_to_seq.max(Some(*first_kept_seq));
+            } else if let SessionEvent::Handoff { first_kept_seq, .. } = &entry.event {
+                inner.header.sealed_up_to_seq =
+                    inner.header.sealed_up_to_seq.max(Some(*first_kept_seq));
                 title_patch = Some(SessionHeaderPatch {
                     updated_at_ms: Some(ts),
-                    compacted_up_to_seq: inner.header.compacted_up_to_seq,
+                    sealed_up_to_seq: inner.header.sealed_up_to_seq,
                     ..SessionHeaderPatch::default()
                 });
             }
@@ -808,62 +867,268 @@ impl Session {
         true
     }
 
-    /// 折叠较早的表面历史为一条 `Compaction` 摘要，保留最近 `keep_recent_surface` 条表面事件。
-    /// 原始历史仍完整保存在日志与持久化存储中，返回新建 `Compaction` 条目的 `seq`。
-    pub fn compact(
+    /// 以显式计算好的 `meta`、`first_kept_seq` 与确定性硬事实 `digest` 追加一条 `Handoff` 封存节点。
+    #[allow(clippy::too_many_arguments)]
+    pub fn handoff_at(
         self: &Arc<Self>,
+        meta: SegmentMeta,
         summary: impl Into<String>,
-        keep_recent_surface: usize,
-        tokens_before: Option<u64>,
-    ) -> u64 {
-        let first_kept_seq = {
-            let inner = self.inner.lock().unwrap();
-            let surface_entries = &inner.surface_indices;
-            let next_seq = inner.log.last().map_or(1, |e| e.seq + 1);
-            if keep_recent_surface == 0 || surface_entries.is_empty() {
-                next_seq
-            } else if keep_recent_surface >= surface_entries.len() {
-                inner.log[surface_entries[0]].seq
-            } else {
-                let mut idx = surface_entries.len() - keep_recent_surface;
-                // 避免把 Assistant(ToolCall) 和其后的 ToolResult 从中间切开
-                while idx > 0
-                    && matches!(
-                        inner.log[surface_entries[idx]].event,
-                        SessionEvent::ToolResult { .. }
-                    )
-                {
-                    idx -= 1;
-                }
-                inner.log[surface_entries[idx]].seq
-            }
-        };
-
-        self.append_returning_seq(SessionEvent::Compaction {
-            summary: summary.into(),
-            first_kept_seq,
-            tokens_before,
-            tokens_after: None,
-            digest: CompactionDigest::default(),
-        })
-    }
-
-    /// 以显式计算好的 `first_kept_seq` 与确定性硬事实 `digest` 追加一条 `Compaction` 检查点。
-    pub fn compact_at(
-        self: &Arc<Self>,
-        summary: impl Into<String>,
+        next_step: Option<String>,
         first_kept_seq: u64,
         tokens_before: Option<u64>,
         tokens_after: Option<u64>,
-        digest: CompactionDigest,
+        digest: HandoffDigest,
     ) -> u64 {
-        self.append_returning_seq(SessionEvent::Compaction {
+        self.append_returning_seq(SessionEvent::Handoff {
+            meta,
             summary: summary.into(),
+            next_step,
             first_kept_seq,
             tokens_before,
             tokens_after,
             digest,
         })
+    }
+
+    /// 返回当前会话所有已封存工作段目录（按时间升序）。
+    pub fn list_segments(&self) -> Vec<SegmentMeta> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .handoff_indices
+            .iter()
+            .filter_map(|&idx| match &inner.log[idx].event {
+                SessionEvent::Handoff { meta, .. } => Some(meta.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 分配下一个单调递增的段 ID（如 `seg-001`）。
+    pub fn next_segment_id(&self) -> String {
+        let inner = self.inner.lock().unwrap();
+        format!("seg-{:03}", inner.handoff_indices.len() + 1)
+    }
+
+    /// 渲染 `session://current#index` 章节索引视图。
+    pub fn render_segment_index(&self) -> String {
+        let segments = self.list_segments();
+        if segments.is_empty() {
+            return "No sealed handoff segments in this session yet.".to_owned();
+        }
+        let mut out = format!(
+            "Session {} — Sealed Handoff Segments ({}):\n",
+            self.id,
+            segments.len()
+        );
+        for seg in &segments {
+            let tags = if seg.tags.is_empty() {
+                "-".to_owned()
+            } else {
+                seg.tags.join(", ")
+            };
+            let _ = writeln!(
+                out,
+                "- {} [{}] {} | tags: [{}] | seq: {}..{} | uri: session://current#{}",
+                seg.id,
+                seg.kind.as_str(),
+                seg.title,
+                tags,
+                seg.seq_start,
+                seg.seq_end,
+                seg.id
+            );
+        }
+        out.push_str("\nUse read(\"session://current#<id>\") for conversation text, or append ?detail=tools / ?detail=full.");
+        out
+    }
+
+    /// 读取指定已封存段（绕过 `sealed_up_to_seq` 投影截断，直接读取原始 append-only 日志）。
+    pub fn read_segment(&self, segment_id: &str, detail: SegmentDetail) -> Result<String, String> {
+        let inner = self.inner.lock().unwrap();
+        let handoff_entry = inner
+            .handoff_indices
+            .iter()
+            .map(|&idx| &inner.log[idx])
+            .find(|entry| {
+                matches!(
+                    &entry.event,
+                    SessionEvent::Handoff { meta, .. } if meta.id == segment_id
+                )
+            })
+            .ok_or_else(|| {
+                let known: Vec<&str> = inner
+                    .handoff_indices
+                    .iter()
+                    .filter_map(|&idx| match &inner.log[idx].event {
+                        SessionEvent::Handoff { meta, .. } => Some(meta.id.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                if known.is_empty() {
+                    format!("Unknown segment '{segment_id}': this session has no sealed handoff segments yet.")
+                } else {
+                    format!(
+                        "Unknown segment '{segment_id}'. Available segments: {}",
+                        known.join(", ")
+                    )
+                }
+            })?;
+
+        let SessionEvent::Handoff {
+            meta,
+            summary,
+            next_step,
+            digest,
+            ..
+        } = &handoff_entry.event
+        else {
+            unreachable!();
+        };
+
+        let mut out = String::new();
+        let _ = writeln!(out, "# {} — {}", meta.id, meta.title);
+        let tags = if meta.tags.is_empty() {
+            "-".to_owned()
+        } else {
+            meta.tags.join(", ")
+        };
+        let _ = writeln!(
+            out,
+            "Kind: {} | Tags: [{}] | Seq: {}..{} | Detail: {}",
+            meta.kind.as_str(),
+            tags,
+            meta.seq_start,
+            meta.seq_end,
+            detail.as_str()
+        );
+        let _ = writeln!(out, "\n## Handoff Summary\n{}", summary.trim());
+        if let Some(next) = next_step
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = writeln!(out, "\n## Next Step\n{next}");
+        }
+        if !digest.modified_files.is_empty() {
+            out.push_str("\n## Modified Files\n");
+            for path in &digest.modified_files {
+                let _ = writeln!(out, "- {path}");
+            }
+        }
+        if !digest.commands_run.is_empty() {
+            out.push_str("\n## Commands Run\n");
+            for cmd in &digest.commands_run {
+                let _ = writeln!(out, "- {cmd}");
+            }
+        }
+
+        out.push_str("\n## Transcript\n");
+        let mut rendered_any = false;
+        for entry in &inner.log {
+            if entry.seq < meta.seq_start || entry.seq > meta.seq_end {
+                continue;
+            }
+            if entry.seq == handoff_entry.seq {
+                continue;
+            }
+            match &entry.event {
+                SessionEvent::User { text, images, .. } => {
+                    rendered_any = true;
+                    let _ = writeln!(out, "\n[seq {} | user]", entry.seq);
+                    out.push_str(text.trim_end());
+                    out.push('\n');
+                    if !images.is_empty() {
+                        let _ = writeln!(out, "({} image attachment(s))", images.len());
+                    }
+                }
+                SessionEvent::ContextNotice { source, text, .. }
+                    if matches!(detail, SegmentDetail::Full) =>
+                {
+                    rendered_any = true;
+                    let _ = writeln!(out, "\n[seq {} | notice:{source}]", entry.seq);
+                    out.push_str(text.trim_end());
+                    out.push('\n');
+                }
+                SessionEvent::Assistant { blocks, .. } => {
+                    let mut buf = String::new();
+                    for block in blocks {
+                        match block {
+                            ContentBlock::Text { text } if !text.trim().is_empty() => {
+                                buf.push_str(text.trim_end());
+                                buf.push('\n');
+                            }
+                            ContentBlock::Reasoning { text }
+                                if matches!(detail, SegmentDetail::Full)
+                                    && !text.trim().is_empty() =>
+                            {
+                                let _ =
+                                    writeln!(buf, "<reasoning>\n{}\n</reasoning>", text.trim_end());
+                            }
+                            ContentBlock::ToolCall {
+                                name, arguments, ..
+                            } if matches!(detail, SegmentDetail::Tools | SegmentDetail::Full) => {
+                                let preview = if matches!(detail, SegmentDetail::Full) {
+                                    arguments.as_str()
+                                } else {
+                                    truncate_chars(arguments, 240)
+                                };
+                                let _ = writeln!(buf, "[tool_call {name}] {preview}");
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !buf.is_empty() {
+                        rendered_any = true;
+                        let _ = writeln!(out, "\n[seq {} | assistant]", entry.seq);
+                        out.push_str(&buf);
+                    }
+                }
+                SessionEvent::ToolResult {
+                    name,
+                    content,
+                    is_error,
+                    ..
+                } if matches!(detail, SegmentDetail::Tools | SegmentDetail::Full) => {
+                    rendered_any = true;
+                    let status = if *is_error { "error" } else { "ok" };
+                    let _ = writeln!(out, "\n[seq {} | tool_result:{name} ({status})]", entry.seq);
+                    if matches!(detail, SegmentDetail::Full) {
+                        out.push_str(content.trim_end());
+                    } else {
+                        out.push_str(truncate_chars(content.trim_end(), 400));
+                    }
+                    out.push('\n');
+                }
+                SessionEvent::BashExecution {
+                    command,
+                    output,
+                    exit_code,
+                    ..
+                } => {
+                    rendered_any = true;
+                    let _ = writeln!(
+                        out,
+                        "\n[seq {} | bash] `{command}` (exit={exit_code:?})",
+                        entry.seq
+                    );
+                    if matches!(detail, SegmentDetail::Tools | SegmentDetail::Full)
+                        && !output.trim().is_empty()
+                    {
+                        if matches!(detail, SegmentDetail::Full) {
+                            out.push_str(output.trim_end());
+                        } else {
+                            out.push_str(truncate_chars(output.trim_end(), 400));
+                        }
+                        out.push('\n');
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !rendered_any {
+            out.push_str("(no transcript entries recorded in this seq range)\n");
+        }
+        Ok(out)
     }
 
     /// 追加一批锁存的投影层工具输出剪枝记录（不修改原始 `ToolResult` 事件）。
@@ -885,15 +1150,15 @@ impl Session {
         self.inner.lock().unwrap().log.last().map_or(0, |e| e.seq)
     }
 
-    /// 若会话发生过压缩，返回最新一条 `Compaction` 条目本身的 `seq` 与 `first_kept_seq`。
-    pub fn latest_compaction_boundary(&self) -> Option<(u64, u64)> {
+    /// 若会话发生过交接封存，返回最新一条 `Handoff` 条目本身的 `seq` 与 `first_kept_seq`。
+    pub fn latest_handoff_boundary(&self) -> Option<(u64, u64)> {
         let inner = self.inner.lock().unwrap();
         inner
-            .latest_compaction
+            .latest_handoff
             .map(|(idx, seq)| (inner.log[idx].seq, seq))
     }
 
-    pub fn latest_compaction_or_prune_seq(&self) -> u64 {
+    pub fn latest_handoff_or_prune_seq(&self) -> u64 {
         self.inner.lock().unwrap().visible_version
     }
 
@@ -906,7 +1171,7 @@ impl Session {
         };
         latest.is_some_and(|seq| {
             inner
-                .latest_compaction
+                .latest_handoff
                 .is_none_or(|(_, boundary)| seq >= boundary)
         })
     }
@@ -960,7 +1225,7 @@ impl Session {
             .collect()
     }
 
-    /// 返回经过最新 `Compaction` 折叠后仍留在模型窗口内的表面事件。
+    /// 返回经过最新 `Handoff` 封存后仍留在模型窗口内的表面事件。
     pub fn visible_log(&self) -> Vec<SessionEntry> {
         let inner = self.inner.lock().unwrap();
         inner
@@ -1000,7 +1265,7 @@ impl Session {
         (inner.log.len(), inner.title_input_count)
     }
 
-    /// 从日志推导出发给模型的消息列表（自动应用最新 `Compaction` 窗口与 `ToolResultPrune` 剪枝投影并跳过 `LogOnly` 事件）。
+    /// 从日志推导出发给模型的消息列表（自动应用最新 `Handoff` 窗口与 `ToolResultPrune` 剪枝投影并跳过 `LogOnly` 事件）。
     pub fn derive_messages(&self) -> Vec<Message> {
         self.derive_messages_snapshot().1
     }
@@ -1080,6 +1345,31 @@ pub fn history_page_slice<T>(
     (&rows[start..end], start > 0)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SegmentDetail {
+    #[default]
+    Default,
+    Tools,
+    Full,
+}
+
+impl SegmentDetail {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Tools => "tools",
+            Self::Full => "full",
+        }
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((idx, _)) => &text[..idx],
+        None => text,
+    }
+}
+
 fn project_history_page_from_indices(
     log: &[SessionEntry],
     indices: &[usize],
@@ -1091,7 +1381,8 @@ fn project_history_page_from_indices(
     let mut all = Vec::with_capacity(page.len());
     for &idx in page {
         let entry = &log[idx];
-        if let Some((message, source, metadata)) = project_entry_for_history(entry, pruned_map) {
+        if let Some((message, source, metadata)) = project_entry_for_history(log, entry, pruned_map)
+        {
             all.push(HistoryMessage {
                 seq: entry.seq,
                 ts: entry.ts,
@@ -1110,6 +1401,7 @@ fn project_history_page_from_indices(
 }
 
 fn project_entry_message(
+    log: &[SessionEntry],
     entry: &SessionEntry,
     pruned_map: &HashMap<u64, String>,
 ) -> Option<Message> {
@@ -1133,9 +1425,22 @@ fn project_entry_message(
             Some(notice) => Message::tool(tool_call_id, notice, *is_error),
             None => Message::tool_with_images(tool_call_id, content, *is_error, images.clone()),
         }),
-        SessionEvent::Compaction {
-            summary, digest, ..
-        } => Some(Message::user(render_compaction_message(summary, digest))),
+        SessionEvent::Handoff {
+            meta,
+            summary,
+            next_step,
+            digest,
+            ..
+        } => {
+            let segments = collect_segments_up_to(log, entry.seq);
+            Some(Message::user(render_handoff_message(
+                meta,
+                summary,
+                next_step.as_deref(),
+                digest,
+                &segments,
+            )))
+        }
         SessionEvent::BashExecution {
             command,
             output,
@@ -1174,13 +1479,29 @@ fn project_entry_message(
 }
 
 fn project_entry_for_history(
+    log: &[SessionEntry],
     entry: &SessionEntry,
     pruned_map: &HashMap<u64, String>,
 ) -> Option<(Message, Option<String>, Option<serde_json::Value>)> {
-    let message = project_entry_message(entry, pruned_map)?;
+    let message = project_entry_message(log, entry, pruned_map)?;
     let (source, metadata) = match &entry.event {
         SessionEvent::User { metadata, .. } => (None, metadata.clone()),
         SessionEvent::ContextNotice { source, .. } => (Some(source.clone()), None),
+        SessionEvent::Handoff {
+            meta,
+            next_step,
+            tokens_before,
+            tokens_after,
+            ..
+        } => (
+            Some("handoff".to_owned()),
+            Some(serde_json::json!({
+                "handoff": meta,
+                "nextStep": next_step,
+                "tokensBefore": tokens_before,
+                "tokensAfter": tokens_after,
+            })),
+        ),
         _ => (None, None),
     };
     Some((message, source, metadata))
@@ -1193,7 +1514,7 @@ fn project_messages(
 ) -> Vec<Message> {
     let mut messages = Vec::with_capacity(indices.len());
     for &idx in indices {
-        if let Some(message) = project_entry_message(&log[idx], pruned_map) {
+        if let Some(message) = project_entry_message(log, &log[idx], pruned_map) {
             messages.push(message);
         }
     }
@@ -1471,7 +1792,9 @@ impl SessionStore {
                 parent.expect("in-memory parent").with_all_entries(|log| {
                     log.iter().filter(|e| e.seq <= up_to_seq).cloned().collect()
                 });
-            let max_seq = entries.last().map(|e| e.seq);
+            let max_seq = entries.iter().map(|e| e.seq).max();
+            // 按实际复制末序号截断，避免越界 `up_to_seq` 将子会话新条目误纳入继承前缀。
+            new_header.fork_seq = max_seq;
             LoadedSession {
                 header: new_header,
                 entries,

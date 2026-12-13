@@ -117,7 +117,7 @@
 | 操作 | 可观测结果 |
 | --- | --- |
 | 以默认设置发送请求。让模型读取文件，比较两步的系统提示。 | 身份以 `You are a coding assistant running inside Mizar` 开头，并要求跟随用户语言。默认提示中没有工程哲学、性格段或 `codemode`。`<tools>` 列出已声明工具，`<rules>` 含 bash 文件操作建议、read 和 write 的使用范围、edit 的批量编辑与精确唯一匹配要求。结尾依次为并行执行独立调用、简洁回复、写清路径。声明相同时，两步提示逐字节相同。 |
-| 在项目 `settings.json` 中分别省略 `personality`、设为空串、设为纯空白，再设为一段可识别的文字。 | 前三次系统提示逐字节相同。第四次的文字仅出现一次，介于身份与 `<tools>` 之间。四组均在 `</rules>` 之后说明 `<environment_context>`、`<project_instructions>`、`<skill_content>`、`<mizar-compaction>`，再出现项目文件的实际标记。 |
+| 在项目 `settings.json` 中分别省略 `personality`、设为空串、设为纯空白，再设为一段可识别的文字。 | 前三次系统提示逐字节相同。第四次的文字仅出现一次，介于身份与 `<tools>` 之间。四组均在 `</rules>` 之后说明 `<environment_context>`、`<project_instructions>`、`<skill_content>`、`<mizar-handoff>`，再出现项目文件的实际标记。 |
 | 用 `--tools read,bash,grep,find`、`--read-only`、`--tools codemode` 分别启动。 | 同时声明 shell 和独立搜索时，规则允许用 grep/find 单独搜索，也允许用 bash 写管道。只读预设仍含 read 指南。仅声明 codemode 时，`<rules>` 含其 `Promise.allSettled` 编排指南。每条规则只出现一次。 |
 
 ## S9. 流中断、单步重试、压缩恢复与无头退出（Agent + Computer Use）
@@ -158,7 +158,7 @@
 | --- | --- |
 | 在启用缓存的 Responses 路由上，用大窗口读取同一文件两次。记录第二次读取前后的请求。用同一会话切换协议并恢复，再分别以闲置 45 和 100 分钟的副本恢复。 | 热期的旧 `function_call_output` 字节与首次回执相同，切换协议后仍可见旧原文。45 分钟恢复保留回执，100 分钟恢复可见剪枝标记，JSONL 日志仍保存两份原文。 |
 | 在 `models.json` 给单模型指定 Responses 和长缓存，环境设置 `MIZAR_CACHE_RETENTION=none`；另对 Messages 路由开启思考签名与默认缓存，并分别配置 Responses `supportsDeveloperRole: false` 及关闭 `supportsCacheControlOnTools`、`supportsStore`、`supportsTemperature`、`supportsReasoningEffort`、`supportsPromptCacheKey`。 | 发出请求的协议、缓存策略（包含 Messages 在 `system` / 末尾 `tools` / 末尾 `user` 块的 `cache_control` 断点且不破坏思考签名回放）及兼容开关均与当前模型匹配：禁用项不出现在请求体中，`supportsDeveloperRole: false` 内联角色为 `system`。有长缓存的路由保住旧回执，关闭缓存且没有受保护回放的会话允许常规剪枝。 |
-| 在未知模型上设置 `compaction.defaultContextWindow`，再分别设置环境变量、`--context-window` 和模型目录窗口。用相同输入、候选回执与用量回放比较阈值。 | CLI 优先于 `MIZAR_CONTEXT_WINDOW`，两者都优先于目录。省略两者时使用目录或设置，均缺失时采用 128,000。`exec --context-window 0 --json` 只产生一条 `invalid_request`，退出 2。 |
+| 在未知模型上设置 `handoff.defaultContextWindow`，再分别设置环境变量、`--context-window` 和模型目录窗口。用相同输入、候选回执与用量回放比较阈值。 | CLI 优先于 `MIZAR_CONTEXT_WINDOW`，两者都优先于目录。省略两者时使用目录或设置，均缺失时采用 128,000。`exec --context-window 0 --json` 只产生一条 `invalid_request`，退出 2。 |
 | Computer Use 在真实终端以 `MIZAR_CONTEXT_WINDOW=64000 mizar --context-window 32000` 启动 TUI，输入 `/session`。 | 会话报告的上下文总窗口为 `32k`。 |
 | 缩小窗口，让旧 `read` 首次可回收时已达阈值，候选距尾部超过 8,000 token。再增加一段无法剪枝的历史，使回收后仍超阈值。 | 前一种请求包含重读占位和最新原文，端点收到的摘要请求数为零。占位文本比原回执更长时，降压保留短回执原文。后一种出现检查点请求和 `compaction` 事件，`trigger` 为 `auto-threshold`，成功时 `outcome` 为 `compacted`，`result.compactions` 只计成功次数。 |
 | 让 `keepRecentTokens` 的初始切点落在多调用批次的第二个回执上。继续同一轮直到再次压缩，让前缀摘要返回空包装以触发转录兜底。 | 压缩后第一个保留批次的调用 ID 和每份回执逐一配对。下一次摘要请求包含最近的摘要，转录含 `<earlier-summary>`，同一轮原始用户指令仍在检查点中。 |
@@ -272,7 +272,7 @@
 | 会话运行中调用 `session.unload`，回合结束后再次调用 `session.unload`；随后由另一进程写入同会话或在本进程冷读 `session.history`、再发起新 `turn.run`。 | 活跃期间 `session.unload` 返回 `-32006` 拒绝；空闲时返回 `{ unloaded: true }` 并立即释放 OS 内核 `flock` 写锁；卸载后 `session.history` 通过只读冷读返回完整消息且不重新占用内存/写锁；后续 `turn.run` 从磁盘自动恢复历史与持久化 `cwd`。 |
 | 携带 `metadata` 调用 `turn.run`，并调用 `session.append_notice` 追加合成上下文，再使用 `beforeSeq` / `limit` / `ifVersion` 查询 `session.history`。 | `User.metadata` 落盘并在 `session.history` 原样返回但不发给 LLM；`ContextNotice` 携带 `seq` 与 `source`；分页正确返回 `oldestSeq` 与 `hasMore`，未变更时 `ifVersion` 返回 `{ unchanged: true }`。 |
 | 在会话空闲与活跃两种状态下分别调用 `turn.steer`，并在动态工具的 `tool.invoke` 响应中返回 `yieldTurn: true`。 | 空闲时 `turn.steer` 返回 `{ accepted: false, reason: "idle" }`；活跃时返回 `{ accepted: true }` 且在步边界（含纯文本末步收尾前）原子消费绝不丢失；工具返回 `yieldTurn: true` 后写完本步工具结果即以 `reason: "yielded"` 结束回合，不再发送额外模型请求。 |
-| 调用无会话 `llm.complete`、以及 `session.context_pressure` 与 `compaction.set_config`。 | `llm.complete` 返回 `{ text, usage, provider, model }` 且不创建任何会话；`session.context_pressure` 返回准确 token 估算与窗口指标；`compaction.set_config` 热更新全局阈值并立即反映在后续 `session.context_pressure` 中。 |
+| 调用无会话 `llm.complete`、以及 `session.context_pressure` 与 `handoff.set_config`。 | `llm.complete` 返回 `{ text, usage, provider, model }` 且不创建任何会话；`session.context_pressure` 返回准确 token 估算与窗口指标；`handoff.set_config` 热更新全局阈值并立即反映在后续 `session.context_pressure` 中。 |
 
 ## S21. TUI 图片粘贴与输入区内联缩略图预览（Agent + Computer Use）
 
@@ -382,3 +382,14 @@
   1. `--protocol-version` 输出 `2`；v1 握手返回 `-32022`；v2 握手返回 `protocolVersion: 2` 与完整对象式 `capabilities.session`。
   2. `session/prompt` 立即返回 `{ messageId }`，随后按序推送同 `messageId` 的 `user_message`、`state_update(running)`、流式内容/工具/终端更新及 `state_update(idle, stopReason: "end_turn")`；同 `idempotencyKey` 重试返回相同 `messageId` 且不触发第二轮执行。
   3. `session/resume(replayFrom: start)` 按序重放完整历史、发出 `replay_complete` 与当前 `state_update(idle)` 后返回响应；`session/close` 后向已关闭会话发 prompt 返回 `-32002`；`session/delete` 成功移除会话。
+
+## S32. Handoff 分段交接、`/compact` 底层交接与 `session://current` 回读（Agent）
+
+- **前置**：使用本地构建的 `mizar`、临时工作区、专用 JSONL 会话目录，以及支持记录请求与回放工具调用/400 溢出的本地模型端点（或 `--mock`）。
+- **操作**：
+  1. 启动 `mizar bridge --mock`（或 `mizar acp --mock`），创建会话并完成一轮对话后调用 `session.compact`（底层走 `handoff` 强制工具调用）。
+  2. 在 `mizar exec --json` 中配置较小窗口使上下文依次触达 75%（软提醒）与 90%（`ToolChoice::Named("handoff")` + 关闭当步 thinking/reasoning），验证模型同批调用 `[read, handoff]` 后在 `agent/post-tools` 原子封存段，随后继续下一轮并用 `read("session://current#index")`、`read("session://current#seg-001")` 与 `read("session://current#seg-001?detail=full")` 回读历史；同时尝试 `read("session://other-id#seg-001")` 与触发一次物理 400 溢出。
+- **验收**：
+  1. `session.compact` 复刻热缓存前缀并发送强制 `handoff` 工具选择，落盘 `SessionEvent::Handoff`（含 `seg-001`、标题、标签与 `HandoffDigest`）并推送 `handoff.end`。
+  2. 75% 仅追加一次 `handoff-reminder`；90% 请求携带强制 `handoff` 工具选择且 Anthropic 不带 `thinking` 块；同批并发工具全部写完后才落盘 `Handoff`，下步上下文包含 `<mizar-segments>` 目录且无悬空 `tool_call`。
+  3. `read("session://current#index")` 与 `#seg-001` 绕过 `sealed_up_to_seq` 返回完整章节内容且不污染 `FileGuardTracker`；跨会话 URI 被拒绝；HTTP 400 溢出时 0-LLM 立即生成 `emergency` 交接单并重试成功。

@@ -107,7 +107,7 @@ pub fn assemble_host(
             return Ok(ResolvedLlmRouter::mock());
         }
         let env = EnvLlmOverride::from_env(&opts.llm)?;
-        #[cfg(feature = "compaction")]
+        #[cfg(feature = "handoff")]
         if profile != HostProfile::Bridge {
             opts.llm.apply_context_window(&env, &mut spine);
         }
@@ -167,7 +167,7 @@ fn apply_resources(spine: &mut AgentSpineConfig, opts: &HostOptions) {
         spine.include_tools = Some(opts.tools.clone());
     }
     if read_only {
-        let mut allowed: Vec<_> = ["read", "grep", "find"]
+        let mut allowed: Vec<_> = ["read", "grep", "find", "handoff"]
             .into_iter()
             .filter(|name| {
                 spine.include_tools.as_ref().is_none_or(|patterns| {

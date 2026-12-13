@@ -139,10 +139,10 @@ const isEn = locale === 'en';
       <rect x="230" y="243" width="293" height="24" fill="var(--code-add-tint)" stroke="var(--status-ok)" stroke-width="1" />
       <text x="376.5" y="259" font-size="9.2" font-weight="600" text-anchor="middle" fill="var(--callout-tip-ink)">mizar-instructions (inject: systemPrompt)</text>
 
-      {/* Row 3: Compaction */}
+      {/* Row 3: Handoff */}
       <rect x="33" y="272" width="490" height="24" fill="var(--code-mark-tint)" stroke="var(--link)" stroke-width="1" />
       <text x="278" y="288" font-size="9" font-weight="600" text-anchor="middle" fill="var(--grey-11)">
-        {isEn ? 'mizar-compaction (B-5 Compaction · Hot-Cache Tail Prune · FileGuardTracker)' : 'mizar-compaction (B-5 压缩 · 热缓存尾部剪枝 · FileGuard 写前护栏)'}
+        {isEn ? 'mizar-handoff (handoff Tool · 75%/90% Watermarks · Hot-Cache Prune · FileGuard)' : 'mizar-handoff (handoff 分段交接 · 75%/90% 水位引导 · 热缓存清理 · FileGuard 写前护栏)'}
       </text>
 
       {/* Waterfall 管线条 */}

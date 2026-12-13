@@ -32,6 +32,7 @@ use tokio_util::sync::CancellationToken;
 pub const EVENT_AGENT_STATUS: &str = "agent/status";
 pub const EVENT_AGENT_PREPARE_TURN: &str = "agent/prepare-turn";
 pub const EVENT_AGENT_PRE_STEP: &str = "agent/pre-step";
+pub const EVENT_AGENT_POST_TOOLS: &str = "agent/post-tools";
 pub const EVENT_AGENT_CONTEXT_OVERFLOW: &str = "agent/context-overflow";
 pub const EVENT_AGENT_REQUEST: &str = "agent/request";
 pub const EVENT_AGENT_TEXT_DELTA: &str = "agent/text-delta";
@@ -145,6 +146,13 @@ pub struct AgentPrepareTurnEvent {
     pub cancel: CancellationToken,
 }
 
+/// 步前插件可写入的单步请求指令（如强制交接时指定 `tool_choice` 并临时关闭 reasoning）。
+#[derive(Debug, Clone, Default)]
+pub struct StepDirectives {
+    pub tool_choice: Option<mizar_llm::ToolChoice>,
+    pub disable_reasoning: bool,
+}
+
 #[derive(Clone)]
 pub struct AgentPreStepEvent {
     pub session: Arc<Session>,
@@ -152,7 +160,18 @@ pub struct AgentPreStepEvent {
     pub step: usize,
     pub provider: Option<String>,
     pub model: Option<String>,
+    pub directives: Arc<Mutex<StepDirectives>>,
     pub cancel: CancellationToken,
+}
+
+/// 当单步所有工具批次执行完毕、结果全部落盘后派发（供 `handoff` 在无悬挂工具调用的安全边界封存段）。
+#[derive(Clone)]
+pub struct AgentPostToolsEvent {
+    pub session: Arc<Session>,
+    pub turn: u64,
+    pub step: usize,
+    pub provider: Option<String>,
+    pub model: Option<String>,
 }
 
 /// 当模型调用遭遇上下文窗口溢出或隐性连续截断时发出（`serial` 派发，返回 `Some(true)` 表示已释放空间并允许当前步重试）。
@@ -1083,6 +1102,7 @@ impl AgentLoop {
                 turn_guard.set_reason(TurnEndReason::Cancelled);
                 return Err(AgentError::Llm(LlmError::cancelled()));
             }
+            let step_directives = Arc::new(Mutex::new(StepDirectives::default()));
             let _ = self
                 .ctx
                 .serial::<AgentPreStepEvent, ()>(
@@ -1093,10 +1113,12 @@ impl AgentLoop {
                         step,
                         provider: provider.clone(),
                         model: model.clone(),
+                        directives: Arc::clone(&step_directives),
                         cancel: cancel.clone(),
                     },
                 )
                 .await;
+            let step_directives = step_directives.lock().unwrap().clone();
             if cancel.is_cancelled() {
                 turn_guard.set_reason(TurnEndReason::Cancelled);
                 return Err(AgentError::Llm(LlmError::cancelled()));
@@ -1175,8 +1197,18 @@ impl AgentLoop {
                 } else if max_steps.is_some_and(|limit| limit >= 3 && requests == limit - 1) {
                     messages.push(Message::user("<system-reminder>这是本轮最后一次可调用工具的机会。请合并必要调用，下一步只能总结。</system-reminder>").into());
                 }
+                let effective_tool_choice = if landing {
+                    Some(mizar_llm::ToolChoice::None)
+                } else {
+                    step_directives.tool_choice.clone()
+                };
+                let effective_reasoning = if step_directives.disable_reasoning {
+                    None
+                } else {
+                    reasoning_effort
+                };
                 let request = GenerateOptions {
-                    tool_choice: landing.then_some(mizar_llm::ToolChoice::None),
+                    tool_choice: effective_tool_choice,
                     messages,
                     tools: if final_attempt {
                         std::mem::take(&mut tool_list)
@@ -1189,7 +1221,7 @@ impl AgentLoop {
                     supports_images: None,
                     max_tokens,
                     temperature,
-                    reasoning_effort,
+                    reasoning_effort: effective_reasoning,
                     headers: Vec::new(),
                     session_id: Some(session.id.clone()),
                     cache_retention: None,
@@ -1377,6 +1409,20 @@ impl AgentLoop {
                     for steer in steers {
                         self.record_turn_input(&session, turn, &provider, &model, steer);
                     }
+                    let _ = self
+                        .ctx
+                        .serial::<AgentPostToolsEvent, ()>(
+                            EVENT_AGENT_POST_TOOLS,
+                            AgentPostToolsEvent {
+                                session: Arc::clone(&session),
+                                turn,
+                                step,
+                                provider: provider.clone(),
+                                model: model.clone(),
+                            },
+                        )
+                        .await;
+
                     if exhausted {
                         break text;
                     }
@@ -1417,6 +1463,20 @@ impl AgentLoop {
                     )
                     .await;
             }
+
+            let _ = self
+                .ctx
+                .serial::<AgentPostToolsEvent, ()>(
+                    EVENT_AGENT_POST_TOOLS,
+                    AgentPostToolsEvent {
+                        session: Arc::clone(&session),
+                        turn,
+                        step,
+                        provider: provider.clone(),
+                        model: model.clone(),
+                    },
+                )
+                .await;
 
             if exhausted {
                 break text;

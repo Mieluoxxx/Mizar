@@ -69,6 +69,30 @@ impl LlmAdapter for MockAdapter {
             let rules = MOCK_TOOL_RULES
                 .iter()
                 .filter(|rule| options.tools.iter().any(|tool| tool.name == rule.name));
+            if let Some(mizar_llm::ToolChoice::Named(tool_name)) = &options.tool_choice
+                && tool_name == "handoff"
+                && options.tools.iter().any(|tool| tool.name == "handoff")
+            {
+                let args = serde_json::json!({
+                    "title": "阶段工作交接",
+                    "tags": ["mock", "handoff"],
+                    "summary": "已完成当前阶段调查与修改，上下文已整理交接。",
+                    "next_step": "基于交接单继续处理下一阶段任务。"
+                });
+                let _ = tx.unbounded_send(Ok(StreamChunk::tool_call(
+                    0,
+                    ToolCall {
+                        id: format!("call_{}", now_millis()),
+                        name: "handoff".to_owned(),
+                        arguments: args.to_string(),
+                    },
+                )));
+                let _ = tx.unbounded_send(Ok(StreamChunk::Finish {
+                    reason: FinishReason::ToolCalls,
+                    replay: None,
+                }));
+                return;
+            }
             let reply = match options.messages.last().map(AsRef::as_ref) {
                 _ if options.tool_choice == Some(mizar_llm::ToolChoice::None) => {
                     "阶段性交接：已完成本轮工具调用，当前停在结果核对阶段；继续时请检查工具返回并完成剩余任务。".to_owned()

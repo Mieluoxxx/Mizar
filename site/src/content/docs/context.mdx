@@ -16,7 +16,7 @@ order: 5
 | `0` | `identity` | `DEFAULT_IDENTITY`（`You are a coding assistant running inside Mizar...` 及随用户语言回复规则） |
 | `20` | `personality`（可选） | 仅采用 `settings.json` 中显式配置的非空 `personality`（省略、空串或纯空白均占 `0` 字节） |
 | `30` | `tools_guide` | 由 `mizar-tools-coding::build_tools_guide` 按当前会话声明组装 `<tools>` 与去重后的 `<rules>`（含独立并行原则与路径清晰规范） |
-| `40` | `runtime_protocol` | `DEFAULT_RUNTIME_PROTOCOL`：说明 `<environment_context>`、`<project_instructions>`、`<system-reminder>`、`<skill_content>` 与 `<mizar-compaction>` |
+| `40` | `runtime_protocol` | `DEFAULT_RUNTIME_PROTOCOL`：说明 `<environment_context>`、`<project_instructions>`、`<system-reminder>`、`<skill_content>` 与 `<mizar-handoff>`（`handoff` 工具与 `session://current` 回读） |
 | 末尾 | `emphasis`（可选） | 仅交互 TUI 且未关闭 `MIZAR_TUI_EMPHASIS_GUIDANCE` 时挂载，约定 `[[Done]]` 等胶囊语法；无头 `exec` 模式下从不注入 |
 
 <Callout type="info" title="Turn-0 顺序、技能注入与压缩刷新">

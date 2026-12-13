@@ -4,7 +4,7 @@ use mizar_client_core::{ui_format, ui_text};
 use std::sync::{Arc, RwLock};
 
 use cordis::Context;
-use mizar_agent_spine::{CompactionContextExt, CompactionError, ManualCompactOptions};
+use mizar_agent_spine::{HandoffContextExt, HandoffError, ManualHandoffOptions};
 use mizar_client::events::{ActiveTaskKind, LoopClientMsg};
 use mizar_client::session_view::{
     SelectionSources, collect_session_picker_items, project_fork_view, project_resume_view,
@@ -111,52 +111,52 @@ impl ActionCtx<'_> {
             );
             return;
         }
-        let Ok(compaction) = self.ctx.compaction() else {
+        let Ok(handoff) = self.ctx.handoff() else {
             self.app.push_notice(
                 NoticeLevel::Warn,
-                ui_text("compaction 服务未启用", "Compaction disabled"),
+                ui_text("handoff 服务未启用", "Handoff disabled"),
             );
             return;
         };
-        if !compaction.config().enabled {
+        if !handoff.config().enabled {
             self.app.push_notice(
                 NoticeLevel::Info,
-                ui_text(
-                    "上下文压缩已在配置中禁用",
-                    "Compaction disabled in settings",
-                ),
+                ui_text("上下文交接已在配置中禁用", "Handoff disabled in settings"),
             );
             return;
         }
         let (run_id, cancel) = self.task_state.start(
             self.active_session.id.clone(),
-            ActiveTaskKind::ManualCompaction,
+            ActiveTaskKind::ManualHandoff,
         );
         self.app
-            .set_compacting_state(ui_text("手动压缩中…", "Compacting manually..."));
+            .set_handoff_state(ui_text("手动交接中…", "Handing off manually..."));
 
         let session = Arc::clone(self.active_session);
         let task_session_id = session.id.clone();
-        let opts = ManualCompactOptions {
+        let opts = ManualHandoffOptions {
             provider: self.app.provider.clone(),
             model: self.app.model.clone(),
             focus,
         };
         let tx = self.loop_tx.clone();
         self.jobs.spawn(async move {
-            match compaction
-                .compact_now(Arc::clone(&session), opts, cancel)
+            match handoff
+                .handoff_now(Arc::clone(&session), opts, cancel)
                 .await
             {
-                Ok(_) | Err(CompactionError::Llm(_)) => {
-                    // Pipeline 内部已广播 `EVENT_COMPACTION_END`，避免重复投递
+                Ok(_) | Err(HandoffError::Llm(_)) => {
+                    // Pipeline 内部已广播 `EVENT_HANDOFF_END`，避免重复投递
                 }
-                Err(err @ (CompactionError::AlreadyRunning(_) | CompactionError::Cordis(_))) => {
+                Err(err @ (HandoffError::AlreadyRunning(_) | HandoffError::Cordis(_))) => {
                     let _ = tx.send(LoopClientMsg::Task {
                         run_id,
                         session_id: task_session_id,
-                        event: UiEvent::CompactionFinished {
+                        event: UiEvent::HandoffFinished {
                             outcome: "failed".to_string(),
+                            segment_id: None,
+                            title: None,
+                            tags: Vec::new(),
                             tokens_before: None,
                             tokens_after: None,
                             first_kept_seq: None,

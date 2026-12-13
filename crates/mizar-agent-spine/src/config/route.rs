@@ -29,10 +29,10 @@ pub fn parse_context_window(source: &str, value: &str) -> Result<u64, String> {
         .map_err(|_| format!("{source} 必须为正整数"))
 }
 
-#[cfg(feature = "compaction")]
+#[cfg(feature = "handoff")]
 impl CliLlmOverride {
     pub fn apply_context_window(&self, env: &EnvLlmOverride, spine: &mut crate::AgentSpineConfig) {
-        if let Some(cfg) = &mut spine.compaction {
+        if let Some(cfg) = &mut spine.handoff {
             cfg.context_window_override = self.context_window.or(env.context_window);
         }
     }

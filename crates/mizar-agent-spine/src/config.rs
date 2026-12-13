@@ -154,7 +154,7 @@ fn apply_opt_clone<T: Clone>(dst: &mut Option<T>, src: &Option<T>) {
     }
 }
 
-#[cfg(any(feature = "compaction", feature = "session-title", feature = "coding"))]
+#[cfg(any(feature = "handoff", feature = "session-title", feature = "coding"))]
 fn apply_if_some<T>(dst: &mut T, src: Option<T>) {
     if let Some(v) = src {
         *dst = v;
@@ -185,18 +185,18 @@ impl LoadedMizarConfig {
         }
         apply_opt_clone(&mut spine.sessions_dir, &self.settings.sessions_dir);
 
-        #[cfg(feature = "compaction")]
-        if let Some(comp) = &self.settings.compaction
-            && let Some(dst) = spine.compaction.as_mut()
+        #[cfg(feature = "handoff")]
+        if let Some(hf) = &self.settings.handoff
+            && let Some(dst) = spine.handoff.as_mut()
         {
-            apply_if_some(&mut dst.enabled, comp.enabled);
-            apply_if_some(&mut dst.auto_compact, comp.auto_compact);
-            apply_if_some(&mut dst.default_context_window, comp.default_context_window);
-            apply_opt_clone(&mut dst.max_context_tokens, &comp.max_context_tokens);
-            apply_if_some(&mut dst.trigger_ratio, comp.trigger_ratio);
-            apply_if_some(&mut dst.keep_recent_tokens, comp.keep_recent_tokens);
-            apply_if_some(&mut dst.supersede_reads, comp.supersede_reads);
-            apply_if_some(&mut dst.drop_useless, comp.drop_useless);
+            apply_if_some(&mut dst.enabled, hf.enabled);
+            apply_if_some(&mut dst.auto_handoff, hf.auto_handoff);
+            apply_if_some(&mut dst.default_context_window, hf.default_context_window);
+            apply_opt_clone(&mut dst.max_context_tokens, &hf.max_context_tokens);
+            apply_if_some(&mut dst.soft_trigger_ratio, hf.soft_trigger_ratio);
+            apply_if_some(&mut dst.hard_trigger_ratio, hf.hard_trigger_ratio);
+            apply_if_some(&mut dst.supersede_reads, hf.supersede_reads);
+            apply_if_some(&mut dst.drop_useless, hf.drop_useless);
         }
 
         #[cfg(feature = "session-title")]

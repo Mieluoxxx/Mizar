@@ -365,9 +365,15 @@ fn request_parts(
         }
     }
     if !options.tools.is_empty()
-        && let Some(choice) = options.tool_choice
+        && let Some(choice) = &options.tool_choice
     {
-        body["tool_choice"] = json!(choice);
+        body["tool_choice"] = match choice {
+            mizar_llm::ToolChoice::Auto => json!("auto"),
+            mizar_llm::ToolChoice::None => json!("none"),
+            mizar_llm::ToolChoice::Named(name) => {
+                json!({ "type": "function", "function": { "name": name } })
+            }
+        };
     }
     if !options.tools.is_empty() {
         let tools: Vec<Value> = options
@@ -396,11 +402,15 @@ struct WireUsage {
     total_tokens: Option<u64>,
     prompt_tokens_details: Option<WirePromptDetails>,
     completion_tokens_details: Option<WireCompletionDetails>,
+    prompt_cache_hit_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
 struct WirePromptDetails {
     cached_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -410,10 +420,25 @@ struct WireCompletionDetails {
 
 impl WireUsage {
     fn token_usage(&self) -> Option<TokenUsage> {
-        let cached = self
+        let std_cache_read = self
             .prompt_tokens_details
             .as_ref()
-            .and_then(|d| d.cached_tokens);
+            .and_then(|d| d.cached_tokens)
+            .or(self.prompt_cache_hit_tokens);
+        let std_cache_write = self
+            .prompt_tokens_details
+            .as_ref()
+            .and_then(|d| d.cache_write_tokens);
+        let proxy_cache_read = std_cache_read
+            .is_none()
+            .then_some(self.cache_read_input_tokens)
+            .flatten();
+        let proxy_cache_write = std_cache_write
+            .is_none()
+            .then_some(self.cache_creation_input_tokens)
+            .flatten();
+        let cache_read = std_cache_read.or(proxy_cache_read);
+        let cache_write = std_cache_write.or(proxy_cache_write);
         let reasoning = self
             .completion_tokens_details
             .as_ref()
@@ -421,17 +446,37 @@ impl WireUsage {
         self.prompt_tokens
             .or(self.completion_tokens)
             .or(self.total_tokens)
-            .or(cached)
+            .or(cache_read)
+            .or(cache_write)
             .or(reasoning)?;
+
+        let mut included_cache = std_cache_read
+            .unwrap_or(0)
+            .saturating_add(std_cache_write.unwrap_or(0));
+        let proxy_cache = proxy_cache_read
+            .unwrap_or(0)
+            .saturating_add(proxy_cache_write.unwrap_or(0));
+        // 仅当 `total_tokens == prompt + completion` 时扣除非标顶层缓存字段，避免对已净扣的代理二次扣减。
+        if proxy_cache > 0
+            && let (Some(prompt), Some(completion), Some(total)) = (
+                self.prompt_tokens,
+                self.completion_tokens,
+                self.total_tokens,
+            )
+            && total == prompt.saturating_add(completion)
+        {
+            included_cache = included_cache.saturating_add(proxy_cache);
+        }
+
         Some(TokenUsage {
             input_tokens: self
                 .prompt_tokens
                 .unwrap_or(0)
-                .saturating_sub(cached.unwrap_or(0)),
+                .saturating_sub(included_cache),
             output_tokens: self.completion_tokens.unwrap_or(0),
             total_tokens: self.total_tokens,
-            cache_read_tokens: cached.filter(|&n| n > 0),
-            cache_write_tokens: None,
+            cache_read_tokens: cache_read.filter(|&n| n > 0),
+            cache_write_tokens: cache_write.filter(|&n| n > 0),
             reasoning_tokens: reasoning,
             ..Default::default()
         })

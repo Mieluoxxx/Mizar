@@ -6,7 +6,7 @@ use std::time::Duration;
 use cordis::Service;
 use futures::StreamExt;
 use mizar_agent_loop::{AgentLoop, AgentLoopContextExt, RunOptions, SteerInput};
-use mizar_compaction::{CompactionRuntime, ManualCompactOptions};
+use mizar_handoff::{HandoffRuntime, ManualHandoffOptions};
 use mizar_llm::{
     BlockAssembler, GenerateOptions, LlmContextExt, Message, ProviderInfo, ToDiagnostic,
 };
@@ -68,7 +68,7 @@ pub async fn dispatch_rpc(
         "session.context_pressure" => handle_session_context_pressure(state, params).await,
         "session.set_tool_policy" => handle_session_set_tool_policy(state, params).await,
         "session.unload" => handle_session_unload(state, params).await,
-        "compaction.set_config" => handle_compaction_set_config(state, params).await,
+        "handoff.set_config" => handle_handoff_set_config(state, params).await,
         "prompt.set_section" => handle_prompt_set_section(state, params).await,
         "prompt.remove_section" => handle_prompt_remove_section(state, params).await,
         "tools.register" => handle_tools_register(state, params).await,
@@ -135,11 +135,11 @@ fn tools_service(state: &BridgeState) -> Result<Arc<ToolRuntime>, RpcError> {
         .map_err(|e| RpcError::internal(format!("tools unavailable: {e}")))
 }
 
-fn compaction_service(state: &BridgeState) -> Result<Arc<CompactionRuntime>, RpcError> {
+fn handoff_service(state: &BridgeState) -> Result<Arc<HandoffRuntime>, RpcError> {
     state
         .ctx
-        .get::<CompactionRuntime>("compaction")
-        .ok_or_else(|| RpcError::internal("compaction service unavailable"))
+        .get::<HandoffRuntime>("handoff")
+        .ok_or_else(|| RpcError::internal("handoff service unavailable"))
 }
 
 fn agent_loop_service(state: &BridgeState) -> Result<Arc<AgentLoop>, RpcError> {
@@ -713,12 +713,12 @@ async fn handle_session_compact(state: Arc<BridgeState>, params: Value) -> Resul
     let p: SessionCompactParams = parse_params(params)?;
     let sessions = sessions_service(&state)?;
     let session = require_session(&sessions, &p.session_id)?;
-    let compaction = compaction_service(&state)?;
+    let handoff = handoff_service(&state)?;
     let (provider, model) = state.resolve_route(p.provider, p.model);
-    let report = compaction
-        .compact_now(
+    let report = handoff
+        .handoff_now(
             session,
-            ManualCompactOptions {
+            ManualHandoffOptions {
                 provider: Some(provider),
                 model,
                 focus: p.focus,
@@ -730,6 +730,9 @@ async fn handle_session_compact(state: Arc<BridgeState>, params: Value) -> Resul
     Ok(json!({
         "outcome": report.outcome.as_str(),
         "trigger": report.trigger.as_str(),
+        "segmentId": report.segment_id,
+        "title": report.title,
+        "tags": report.tags,
         "tokensBefore": report.tokens_before,
         "tokensAfter": report.tokens_after,
         "firstKeptSeq": report.first_kept_seq,
@@ -754,60 +757,68 @@ async fn handle_session_context_pressure(
 ) -> Result<Value, RpcError> {
     let p: SessionContextPressureParams = parse_params(params)?;
     let sessions = sessions_service(&state)?;
-    let compaction = compaction_service(&state)?;
+    let handoff = handoff_service(&state)?;
     let session = require_session(&sessions, &p.session_id)?;
     let (provider, model) = state.resolve_route(p.provider, p.model);
-    let report = compaction.inspect_context(&session, Some(&provider), model.as_deref());
+    let report = handoff.inspect_context(&session, Some(&provider), model.as_deref());
     Ok(json!({
         "estimatedTokens": report.estimated_tokens,
         "contextWindow": report.context_window,
         "triggerTokens": report.trigger_tokens,
+        "hardTriggerTokens": report.hard_trigger_tokens,
         "effectiveWindow": report.effective_window,
         "ratio": report.ratio,
-        "compactedUpToSeq": report.compacted_up_to_seq,
+        "sealedUpToSeq": report.sealed_up_to_seq,
     }))
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CompactionSetConfigParams {
+struct HandoffSetConfigParams {
     #[serde(default)]
-    auto_compact: Option<bool>,
+    auto_handoff: Option<bool>,
     #[serde(default)]
-    trigger_ratio: Option<f64>,
+    soft_trigger_ratio: Option<f64>,
     #[serde(default)]
-    keep_recent_tokens: Option<u64>,
+    hard_trigger_ratio: Option<f64>,
 }
 
-async fn handle_compaction_set_config(
+async fn handle_handoff_set_config(
     state: Arc<BridgeState>,
     params: Value,
 ) -> Result<Value, RpcError> {
-    let p: CompactionSetConfigParams = parse_params(params)?;
-    if let Some(ratio) = p.trigger_ratio
+    let p: HandoffSetConfigParams = parse_params(params)?;
+    if let Some(ratio) = p.soft_trigger_ratio
         && (!ratio.is_finite() || ratio <= 0.0 || ratio > 1.0)
     {
         return Err(RpcError::invalid_params(
-            "triggerRatio must be a finite number in (0, 1]",
+            "softTriggerRatio must be a finite number in (0, 1]",
         ));
     }
-    let compaction = compaction_service(&state)?;
-    compaction.update_config(|cfg| {
-        if let Some(auto_compact) = p.auto_compact {
-            cfg.auto_compact = auto_compact;
+    if let Some(ratio) = p.hard_trigger_ratio
+        && (!ratio.is_finite() || ratio <= 0.0 || ratio > 1.0)
+    {
+        return Err(RpcError::invalid_params(
+            "hardTriggerRatio must be a finite number in (0, 1]",
+        ));
+    }
+    let handoff = handoff_service(&state)?;
+    handoff.update_config(|cfg| {
+        if let Some(auto_handoff) = p.auto_handoff {
+            cfg.auto_handoff = auto_handoff;
         }
-        if let Some(ratio) = p.trigger_ratio {
-            cfg.trigger_ratio = ratio;
+        if let Some(ratio) = p.soft_trigger_ratio {
+            cfg.soft_trigger_ratio = ratio;
         }
-        if let Some(keep) = p.keep_recent_tokens {
-            cfg.keep_recent_tokens = keep;
+        if let Some(ratio) = p.hard_trigger_ratio {
+            cfg.hard_trigger_ratio = ratio;
         }
     });
-    let current = compaction.config();
+    let current = handoff.config();
     Ok(json!({
-        "autoCompact": current.auto_compact,
-        "triggerRatio": current.trigger_ratio,
-        "keepRecentTokens": current.keep_recent_tokens,
+        "autoHandoff": current.auto_handoff,
+        "softTriggerRatio": current.soft_trigger_ratio,
+        "hardTriggerRatio": current.hard_trigger_ratio,
     }))
 }
 

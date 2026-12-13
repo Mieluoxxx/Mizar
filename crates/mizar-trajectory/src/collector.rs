@@ -115,13 +115,17 @@ fn project_entry(session_id: &str, entry: &SessionEntry) -> Option<ProjectedEntr
             source: source.clone(),
             text: text.clone(),
         },
-        SessionEvent::Compaction {
+        SessionEvent::Handoff {
+            meta,
             summary,
             first_kept_seq,
             ..
         } => TraceEventKind::ContextNotice {
-            source: "compaction".to_string(),
-            text: format!("[上下文压缩（保留自 #{first_kept_seq}）] {summary}"),
+            source: "handoff".to_string(),
+            text: format!(
+                "[上下文交接 {}（{}，保留自 #{first_kept_seq}）] {summary}",
+                meta.id, meta.title
+            ),
         },
         SessionEvent::Assistant { blocks, usage, .. } => {
             let text: String = blocks.iter().filter_map(|b| b.as_text()).collect();
@@ -263,8 +267,8 @@ fn project_entry(session_id: &str, entry: &SessionEntry) -> Option<ProjectedEntr
                 summary: summary.clone(),
                 evidence: evidence.clone(),
             },
-            SessionTraceEvent::CompactionStart { .. }
-            | SessionTraceEvent::CompactionEnd { .. }
+            SessionTraceEvent::HandoffStart { .. }
+            | SessionTraceEvent::HandoffEnd { .. }
             | SessionTraceEvent::TurnNotice { .. } => {
                 return None;
             }

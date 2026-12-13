@@ -736,9 +736,15 @@ fn build_request_body_with(
         }
     }
     if !options.tools.is_empty()
-        && let Some(choice) = options.tool_choice
+        && let Some(choice) = &options.tool_choice
     {
-        body["tool_choice"] = json!(choice);
+        body["tool_choice"] = match choice {
+            mizar_llm::ToolChoice::Auto => json!("auto"),
+            mizar_llm::ToolChoice::None => json!("none"),
+            mizar_llm::ToolChoice::Named(name) => {
+                json!({ "type": "function", "name": name })
+            }
+        };
     }
     (body, input)
 }

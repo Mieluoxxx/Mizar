@@ -419,7 +419,7 @@ async fn collect_gesture_notices(
                 SessionEvent::ContextNotice { .. }
                 | SessionEvent::Assistant { .. }
                 | SessionEvent::ToolResult { .. }
-                | SessionEvent::Compaction { .. }
+                | SessionEvent::Handoff { .. }
                 | SessionEvent::ToolResultPrune { .. }
                 | SessionEvent::BashExecution { .. }
                 | SessionEvent::ActiveTools { .. }

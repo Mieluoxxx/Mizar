@@ -8,7 +8,7 @@ use std::time::Duration;
 use cordis::{
     BoxError, BoxFuture, Cleanup, Context, CordisError, Inject, LogLevel, LogSink, Plugin,
 };
-use mizar_agent_spine::{CompactionContextExt, SpinePluginsContextExt};
+use mizar_agent_spine::{HandoffContextExt, SpinePluginsContextExt};
 use mizar_client::approval::{ApprovalSnapshot, register_approval_hook_with};
 use mizar_client::mentions::{FileMentionsConfig, FileMentionsPlugin};
 use mizar_client_core::{HostExtensionFlags, PLUGIN_TUI_EMPHASIS};
@@ -334,7 +334,7 @@ pub(super) fn process_loop_ui_msg(
             if !matches!(
                 event,
                 UiEvent::LocalBashFinished { .. }
-                    | UiEvent::CompactionFinished { .. }
+                    | UiEvent::HandoffFinished { .. }
                     | UiEvent::RunFinished(_)
             ) && !task_state.is_current(run_id, &session_id, &app.session_id)
             {
@@ -354,13 +354,13 @@ pub(super) fn process_loop_ui_msg(
 
     if matches!(
         event,
-        UiEvent::LocalBashFinished { .. } | UiEvent::CompactionFinished { .. }
+        UiEvent::LocalBashFinished { .. } | UiEvent::HandoffFinished { .. }
     ) {
         let kind = match event {
             UiEvent::LocalBashFinished { .. } => Some(ActiveTaskKind::LocalBash),
-            UiEvent::CompactionFinished {
+            UiEvent::HandoffFinished {
                 is_manual: true, ..
-            } => Some(ActiveTaskKind::ManualCompaction),
+            } => Some(ActiveTaskKind::ManualHandoff),
             _ => None,
         };
         if let Some(kind) = kind
@@ -606,8 +606,8 @@ async fn bootstrap_tui_session(
         config.model.clone(),
         config.reasoning_effort,
     );
-    if let Ok(compaction) = ctx.compaction() {
-        let cfg = compaction.config();
+    if let Ok(handoff) = ctx.handoff() {
+        let cfg = handoff.config();
         app.context_window_override = cfg.context_window_override;
         app.default_context_window = cfg.default_context_window;
     }

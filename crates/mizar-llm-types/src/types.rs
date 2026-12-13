@@ -391,11 +391,12 @@ impl Message {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolChoice {
     Auto,
     None,
+    Named(String),
 }
 
 /// 纯数据请求；宿主绑定取消句柄，传输头、句柄与消息编码缓存均不序列化。

@@ -20,7 +20,7 @@ cordis = { workspace = true }
 futures = { workspace = true }
 mizar-agent-loop = { workspace = true }
 mizar-agent-spine = { workspace = true }
-mizar-compaction = { workspace = true }
+mizar-handoff = { workspace = true }
 mizar-image = { workspace = true }
 mizar-llm = { workspace = true }
 mizar-llm-router = { workspace = true }

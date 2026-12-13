@@ -17,9 +17,8 @@ use mizar_agent_loop::{
     EVENT_AGENT_TOOL_CALL_DRAFT, EVENT_AGENT_TOOL_CALL_DRAFT_ID, EVENT_AGENT_TOOL_RESULT,
     EVENT_AGENT_TOOL_UPDATE, EVENT_AGENT_TURN_INPUT, EVENT_AGENT_USAGE,
 };
-use mizar_compaction::{
-    CompactionEndEvent, CompactionOutcome, CompactionStartEvent, EVENT_COMPACTION_END,
-    EVENT_COMPACTION_START,
+use mizar_handoff::{
+    EVENT_HANDOFF_END, EVENT_HANDOFF_START, HandoffEndEvent, HandoffOutcome, HandoffStartEvent,
 };
 use mizar_skills::EVENT_SKILLS_CHANGE;
 use uuid::Uuid;
@@ -442,7 +441,7 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
                 let sid = schema::SessionId::new(ev.session.id.clone());
                 let used = ev.usage.total_tokens;
                 let size = app_ctx
-                    .get::<mizar_compaction::CompactionRuntime>("compaction")
+                    .get::<mizar_handoff::HandoffRuntime>("handoff")
                     .map(|c| c.config().default_context_window);
                 let mut upd = schema::UsageUpdate::new().used(used);
                 if let Some(window) = size {
@@ -452,17 +451,17 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
             })?;
     }
 
-    // 11. 上下文压缩生命周期 -> compaction_update
+    // 11. 上下文交接生命周期 -> ACP compaction_update
     {
         let compactions = Arc::clone(&compactions);
         let replay = deps.replay.clone();
         let lookup = Arc::clone(&deps.lookup_session);
         deps.scope_ctx
-            .on(EVENT_COMPACTION_START, move |ev: &CompactionStartEvent| {
+            .on(EVENT_HANDOFF_START, move |ev: &HandoffStartEvent| {
                 if lookup(&ev.session_id).is_none() {
                     return;
                 }
-                let cid = format!("mizar-compact-{}", Uuid::new_v4());
+                let cid = format!("mizar-handoff-{}", Uuid::new_v4());
                 compactions
                     .lock()
                     .unwrap()
@@ -482,7 +481,7 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
         let replay = deps.replay.clone();
         let lookup = Arc::clone(&deps.lookup_session);
         deps.scope_ctx
-            .on(EVENT_COMPACTION_END, move |ev: &CompactionEndEvent| {
+            .on(EVENT_HANDOFF_END, move |ev: &HandoffEndEvent| {
                 if lookup(&ev.session_id).is_none() {
                     return;
                 }
@@ -490,19 +489,19 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
                     .lock()
                     .unwrap()
                     .remove(&ev.session_id)
-                    .unwrap_or_else(|| format!("mizar-compact-{}", Uuid::new_v4()));
+                    .unwrap_or_else(|| format!("mizar-handoff-{}", Uuid::new_v4()));
                 let sid = schema::SessionId::new(ev.session_id.clone());
                 let status = match ev.outcome {
-                    CompactionOutcome::Compacted | CompactionOutcome::Skipped => {
+                    HandoffOutcome::Sealed | HandoffOutcome::Skipped => {
                         schema::CompactionStatus::Completed
                     }
-                    CompactionOutcome::Failed => schema::CompactionStatus::Failed,
+                    HandoffOutcome::Failed => schema::CompactionStatus::Failed,
                 };
                 let mut upd = schema::CompactionUpdate::new(cid).status(status);
                 if let Some(summary) = &ev.summary_preview {
                     upd = upd.summary(vec![schema::ContentBlock::from(summary.clone())]);
                 }
-                if matches!(ev.outcome, CompactionOutcome::Failed)
+                if matches!(ev.outcome, HandoffOutcome::Failed)
                     && let Some(reason) = &ev.skipped_reason
                 {
                     upd = upd.error(reason.clone());

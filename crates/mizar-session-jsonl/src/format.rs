@@ -234,7 +234,7 @@ struct SessionLineOut<'a> {
     event_count: u64,
     surface_count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    compacted_up_to_seq: &'a Option<u64>,
+    sealed_up_to_seq: &'a Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -253,7 +253,7 @@ struct SessionLineIn {
     updated_at_ms: u128,
     event_count: u64,
     surface_count: u64,
-    compacted_up_to_seq: Option<u64>,
+    sealed_up_to_seq: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -278,7 +278,7 @@ struct HeaderPatchLineOut<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     updated_at_ms: Option<u128>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    compacted_up_to_seq: Option<u64>,
+    sealed_up_to_seq: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -291,7 +291,7 @@ struct HeaderPatchLineIn {
     #[serde(deserialize_with = "deserialize_tolerant_title_source_patch")]
     title_source: Option<Option<TitleSource>>,
     updated_at_ms: Option<u128>,
-    compacted_up_to_seq: Option<u64>,
+    sealed_up_to_seq: Option<u64>,
 }
 
 fn session_header_line(header: &SessionHeader) -> SessionLineOut<'_> {
@@ -309,7 +309,7 @@ fn session_header_line(header: &SessionHeader) -> SessionLineOut<'_> {
         // 首行写 0 计数，由读取端按实际 `entry` 行数累加还原，避免 append-only 模式重写首行
         event_count: 0,
         surface_count: 0,
-        compacted_up_to_seq: &header.compacted_up_to_seq,
+        sealed_up_to_seq: &header.sealed_up_to_seq,
     }
 }
 
@@ -367,7 +367,7 @@ fn header_patch_line(patch: &SessionHeaderPatch) -> Option<HeaderPatchLineOut<'_
         && title.is_none()
         && title_source.is_none()
         && patch.updated_at_ms.is_none()
-        && patch.compacted_up_to_seq.is_none()
+        && patch.sealed_up_to_seq.is_none()
     {
         return None;
     }
@@ -377,7 +377,7 @@ fn header_patch_line(patch: &SessionHeaderPatch) -> Option<HeaderPatchLineOut<'_
         title,
         title_source,
         updated_at_ms: patch.updated_at_ms,
-        compacted_up_to_seq: patch.compacted_up_to_seq,
+        sealed_up_to_seq: patch.sealed_up_to_seq,
     })
 }
 
@@ -400,7 +400,7 @@ pub fn apply_header_patch(header: &mut SessionHeader, patch: &SessionHeaderPatch
     if let Some(ts) = patch.updated_at_ms {
         header.updated_at_ms = header.updated_at_ms.max(ts);
     }
-    header.compacted_up_to_seq = header.compacted_up_to_seq.max(patch.compacted_up_to_seq);
+    header.sealed_up_to_seq = header.sealed_up_to_seq.max(patch.sealed_up_to_seq);
 }
 
 pub(crate) fn parse_u128_value(val: &Value) -> Option<u128> {
@@ -503,9 +503,8 @@ impl FileSummary {
         self.header.event_count = self.header.event_count.max(self.counted_events);
         self.header.surface_count = self.header.surface_count.max(self.counted_surface);
         self.header.updated_at_ms = self.header.updated_at_ms.max(entry.ts);
-        if let SessionEvent::Compaction { first_kept_seq, .. } = entry.event {
-            self.header.compacted_up_to_seq =
-                self.header.compacted_up_to_seq.max(Some(first_kept_seq));
+        if let SessionEvent::Handoff { first_kept_seq, .. } = entry.event {
+            self.header.sealed_up_to_seq = self.header.sealed_up_to_seq.max(Some(first_kept_seq));
         }
         if let Some(selection) = entry.event.as_selection()
             && self
@@ -592,7 +591,7 @@ pub(crate) fn scan_with_offsets(
                         updated_at_ms: rec.updated_at_ms,
                         event_count: rec.event_count,
                         surface_count: rec.surface_count,
-                        compacted_up_to_seq: rec.compacted_up_to_seq,
+                        sealed_up_to_seq: rec.sealed_up_to_seq,
                     });
                 }
             }
@@ -619,7 +618,7 @@ pub(crate) fn scan_with_offsets(
                         if event.is_surface() {
                             counted_surface += 1;
                         }
-                        if let SessionEvent::Compaction { first_kept_seq, .. } = &event {
+                        if let SessionEvent::Handoff { first_kept_seq, .. } = &event {
                             observed_compacted = observed_compacted.max(Some(*first_kept_seq));
                         }
                         if let Some(selection) = event.as_selection()
@@ -673,13 +672,13 @@ pub(crate) fn scan_with_offsets(
         if let Some(ts) = patch.updated_at_ms {
             observed_max_ts = observed_max_ts.max(ts);
         }
-        observed_compacted = observed_compacted.max(patch.compacted_up_to_seq);
+        observed_compacted = observed_compacted.max(patch.sealed_up_to_seq);
     }
 
     header.updated_at_ms = header.updated_at_ms.max(observed_max_ts);
     header.event_count = header.event_count.max(counted_events);
     header.surface_count = header.surface_count.max(counted_surface);
-    header.compacted_up_to_seq = header.compacted_up_to_seq.max(observed_compacted);
+    header.sealed_up_to_seq = header.sealed_up_to_seq.max(observed_compacted);
 
     if load_entries {
         entries.sort_by_key(|e| e.seq);

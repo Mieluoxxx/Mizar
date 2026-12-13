@@ -169,10 +169,10 @@ pub(super) fn render_input_box(
                 Style::default().fg(theme.text_muted),
             ));
         }
-        None if app.compaction_status().is_some() => {
+        None if app.handoff_status().is_some() => {
             let detail = app
-                .compaction_status()
-                .unwrap_or(ui_text("上下文压缩中", "Compacting context"));
+                .handoff_status()
+                .unwrap_or(ui_text("上下文交接中", "Handing off context"));
             left_spans.push(Span::styled(
                 format!(" {spinner} {detail}"),
                 Style::default().fg(theme.info).add_modifier(Modifier::BOLD),

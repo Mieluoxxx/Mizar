@@ -14,8 +14,8 @@ import type {
   BridgeReadyEvent,
   BridgeToolsMode,
   CompactReport,
-  CompactionConfigResponse,
-  CompactionSetConfigParams,
+  HandoffConfigResponse,
+  HandoffSetConfigParams,
   ContextPressureReport,
   DynamicToolSpec,
   ErrorDiagnostic,
@@ -546,8 +546,8 @@ export class MizarClient {
     return this.call("session.context_pressure", params);
   }
 
-  setCompactionConfig(params: CompactionSetConfigParams): Promise<CompactionConfigResponse> {
-    return this.call("compaction.set_config", params);
+  setHandoffConfig(params: HandoffSetConfigParams): Promise<HandoffConfigResponse> {
+    return this.call("handoff.set_config", params);
   }
 
   setSessionToolPolicy(params: SessionSetToolPolicyParams): Promise<{ activeTools: string[] }> {

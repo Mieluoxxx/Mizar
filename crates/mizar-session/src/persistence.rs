@@ -87,7 +87,7 @@ impl ArchivedHistory {
                 header.updated_at_ms,
                 last_seq,
                 header.event_count,
-                header.compacted_up_to_seq.unwrap_or(0)
+                header.sealed_up_to_seq.unwrap_or(0)
             )
         });
         let page = if requested.is_some() && requested == version.as_deref() {

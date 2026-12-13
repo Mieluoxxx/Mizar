@@ -58,7 +58,7 @@ Root keys live under `providers` using **camelCase**:
 | `reasoningEfforts` | `string[]` | Supported effort whitelist (e.g. `["low","medium","high"]`) |
 | `thinkingLevelMap` | `Record<string, string\|null>` | Remap or disable `off..max` levels per model |
 | `input` | `string[]` | Input modalities, e.g. `["text", "image"]`; if catalog declares `["text"]` only (`supportsImages: false`), all protocols replace images pre-serialization with `[image omitted: current model does not support image input]` (unknown models allow images) |
-| `contextWindow` | `number` | Context window size used by `mizar-compaction` B-5 |
+| `contextWindow` | `number` | Context window size used by `mizar-handoff` for 75%/90% watermarks |
 | `maxTokens` | `number` | Per-turn output token cap |
 | `cost` | `object` | Pricing (`input`, `output`, `cacheRead`, `cacheWrite`, `tiers`) |
 | `promptCache` | `{ short?: number, long?: number }` | Cache retention policy metadata |

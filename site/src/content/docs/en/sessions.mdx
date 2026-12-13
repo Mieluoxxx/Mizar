@@ -26,17 +26,18 @@ Mizar logs every prompt, model message, and tool call/result as an append-only e
 - **`/tree` Branching**: `fork(id, up_to_seq)` copies prefix events into a new child session linked via `parent_id` and `fork_seq`. Both `SessionStore::fork` and JSONL `exec_fork` reject duplicate session IDs and refuse overwriting existing `.jsonl` files, keeping mainline and sibling branches intact.
 - **Async Session Titles (`mizar-session-title`)**: Summarizes turns in `MMDD｜TYPE｜Topic` format (`FIX`, `FEA`, `DOC`, etc.) on Turn 1 and every `20` turns. Manual `/rename <title>` sets `TitleSource::Manual` and locks against auto-overwrites; `/rename` with no args triggers immediate LLM regeneration.
 
-## Context Compaction (B-5) & Hot-Cache-Aware Pruning
+## Context Segment Handoff (`mizar-handoff`) & Hot-Cache Pruning
 
-Long sessions stay accurate without thrashing provider Prompt Cache via a **two-stage pipeline**:
+Mizar replaces sidecar summarization compaction completely with a **native `handoff` tool** that preserves Prompt Cache and keeps history addressable:
 
-1. **Hot-Cache-Aware Tail Pruning (`mizar-compaction/src/pruning.rs`)**:
-   - **`compaction.supersedeReads` (default `true`)**: Prunes older `read` outputs superseded by a full re-read of the same path (including superseded image attachments and their context budget).
-   - **`compaction.dropUseless` (default `true`)**: Prunes zero-hit or superseded noise (`SKILL.md` reads are always protected).
-   - **Hot-Cache & 8k Warm-Suffix Protection**: Sessions on cache-enabled OpenAI Responses, reasoning-capable Anthropic Messages, or containing Responses replay / signed `thinking` blocks keep their warm prefix untouched before threshold; unprotected sessions still preserve the newest **`8,000` tokens** (flushing only after `90` min idle). Prunes append `SessionEvent::ToolResultPrune` markers without mutating historical entries.
-2. **Checkpoint Compaction (`mizar-compaction` B-5)**:
-   - **Window Precedence**: `--context-window` > `MIZAR_CONTEXT_WINDOW` > model catalog `contextWindow` > `compaction.defaultContextWindow` > `128,000` (optionally capped by `compaction.maxContextTokens`).
-   - **Threshold & Recovery**: Triggers at `effective_window * triggerRatio` (default `0.80`, retaining `keepRecentTokens = 20000` raw tokens) — hot-cache sessions first attempt full pruning before calling the summarizer, or run anytime via `/compact [focus]`. Summarization forces `ReasoningEffort::Off` and rejects truncated/empty wrappers. On L3 overflow recovery, `mizar-agent-loop` refreshes both `system_prompt.build_for_session` and `tools.list_declared`; **`FileGuardTracker`** on `tools/pre-execute` blocks blind whole-file `write` overwrites until re-read or `edit`.
+1. **Hot-Cache-Aware Tail Pruning (`mizar-handoff/src/pruning.rs`)**:
+   - **`handoff.supersedeReads` (default `true`)**: Prunes older `read` outputs superseded by a full re-read of the same path (including superseded image attachments and their context budget).
+   - **`handoff.dropUseless` (default `true`)**: Prunes zero-hit or superseded noise (`SKILL.md` and `session://` reads are always protected).
+   - **Hot-Cache & 8k Warm-Suffix Protection**: Sessions on cache-enabled OpenAI Responses, reasoning-capable Anthropic Messages, or containing Responses replay / signed `thinking` blocks keep their warm prefix untouched; unprotected sessions still preserve the newest **`8,000` tokens** (flushing only after `90` min idle). Prunes append `SessionEvent::ToolResultPrune` markers without mutating historical entries.
+2. **Segment Handoff & Reversible Lookup (`mizar-handoff`)**:
+   - **Window Precedence**: `--context-window` > `MIZAR_CONTEXT_WINDOW` > model catalog `contextWindow` > `handoff.defaultContextWindow` > `128,000` (optionally capped by `handoff.maxContextTokens`).
+   - **Unified Handoff Flow**: The main model can call the always-declared `handoff` tool (`title`, `tags`, `summary`, `next_step`) when finishing a phase, receives a soft reminder at **75%**, and is guided via `ToolChoice::Named("handoff")` (with thinking temporarily disabled) at **90%** while reusing the hot Prompt Cache prefix. `/compact [focus]` invokes the exact same hot-cache `handoff` flow. Hard HTTP 400 overflows fall back immediately to a 0-LLM deterministic `Emergency` handoff.
+   - **`session://current` Recall & Write Guard**: Raw append-only JSONL history is never deleted. The fresh context starts with `<mizar-segments>`, deterministic `<mizar-digest>`, and `<mizar-handoff-note>`; models recall exact earlier details via `read("session://current#index")` or `read("session://current#seg-001?detail=tools|full")`. **`FileGuardTracker`** ignores `session://` URIs while continuing to block stale whole-file `write` overwrites.
 
 ## `/trace` Profiler & `--trace-out` Export
 
