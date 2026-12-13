@@ -4,6 +4,7 @@ use mizar_client_core::ui_format;
 use std::sync::Arc;
 
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -19,7 +20,7 @@ use crate::markdown::{
     wrap_styled_spans_rich,
 };
 use crate::reveal::RevealSlot;
-use crate::selection::SelectionPane;
+use crate::selection::{LogicalPoint, LogicalRow, SelectionPane, extract_line_slice};
 use crate::theme::Theme;
 use crate::timeline_rail::{
     RAIL_MIN_TERMINAL_WIDTH, RAIL_MIN_TURNS, RAIL_WIDTH, build_timeline_snapshot,
@@ -168,30 +169,8 @@ fn measure_row(app: &mut AppState, idx: usize, width: usize) -> usize {
     app.item_cache.measured_height(idx).unwrap_or_default()
 }
 
-pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut AppState) {
+fn sync_item_cache_layout(app: &mut AppState, width_usize: usize, welcome_total_lines: usize) {
     let total_items = app.items.len();
-    let user_turn_count = app.user_items.len();
-    let reserve_rail = app.features.timeline_rail
-        && area.width >= RAIL_MIN_TERMINAL_WIDTH
-        && area.height >= 3
-        && user_turn_count >= RAIL_MIN_TURNS;
-
-    let content_w = if reserve_rail {
-        area.width.saturating_sub(RAIL_WIDTH)
-    } else {
-        area.width
-    };
-    let content_area = Rect::new(area.x, area.y, content_w, area.height);
-    app.frame.selection_geom.chat_rect = Some(content_area);
-
-    let width_usize = content_area.width.max(1) as usize;
-
-    let welcome = cached_welcome_section(app, width_usize, usize::from(content_area.height));
-    let welcome_total_lines = welcome.lines.len() + usize::from(total_items > 0);
-    // 在重新估算前记录锚点：窗口宽度、侧栏或折叠状态变化后仍显示同一条消息。
-    let anchor = (!app.viewport.auto_scroll)
-        .then(|| app.item_cache.anchor(app.viewport.scroll_from_top))
-        .flatten();
     app.item_cache.configure(
         width_usize,
         app.emphasis,
@@ -222,6 +201,141 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
         };
         app.item_cache.append_estimate(estimated);
     }
+}
+
+/// 按文档逻辑坐标范围从聊天区（含已滚出视口的内容）提取纯文本。
+pub(crate) fn extract_chat_selection(
+    app: &mut AppState,
+    start: LogicalPoint,
+    end: LogicalPoint,
+) -> Option<String> {
+    let content_area = app.frame.selection_geom.chat_rect?;
+    let width = content_area.width;
+    if width == 0 {
+        return None;
+    }
+    let width_usize = usize::from(width);
+    let max_col = width.saturating_sub(1);
+    let welcome = cached_welcome_section(app, width_usize, usize::from(content_area.height));
+    let welcome_total_lines = welcome.lines.len() + usize::from(!app.items.is_empty());
+    sync_item_cache_layout(app, width_usize, welcome_total_lines);
+
+    let mut scratch = Buffer::empty(Rect::new(0, 0, width, 1));
+    let mut out = String::new();
+    let mut first_emitted = true;
+
+    let mut emit_row = |lrow: LogicalRow, rl: &RenderedLine| {
+        let col_lo = if lrow == start.row {
+            start.col.min(max_col)
+        } else {
+            0
+        };
+        let col_hi = if lrow == end.row {
+            end.col.min(max_col)
+        } else {
+            max_col
+        };
+        if col_hi < col_lo {
+            return;
+        }
+        let clean = extract_line_slice(&mut scratch, &rl.line, width, col_lo, col_hi);
+        if first_emitted && clean.is_empty() && lrow == start.row && col_lo > 0 {
+            return;
+        }
+        if !first_emitted && !rl.soft_wrapped {
+            out.push('\n');
+        }
+        out.push_str(&clean);
+        first_emitted = false;
+    };
+
+    // 1. 欢迎序言区
+    if let LogicalRow::ChatWelcome(w0) = start.row
+        && welcome_total_lines > 0
+    {
+        let w_end = match end.row {
+            LogicalRow::ChatWelcome(w1) => w1.min(welcome_total_lines - 1),
+            LogicalRow::ChatItem { .. } => welcome_total_lines - 1,
+            LogicalRow::SidePanel(_) | LogicalRow::Screen(_) => return None,
+        };
+        let empty_rl = RenderedLine::hard(Line::raw(""));
+        for line_idx in w0..=w_end {
+            let rl = welcome.lines.get(line_idx).unwrap_or(&empty_rl);
+            emit_row(LogicalRow::ChatWelcome(line_idx), rl);
+        }
+    }
+
+    // 2. 消息条目区
+    let (item_lo, item_lo_line) = match start.row {
+        LogicalRow::ChatWelcome(_) => (0, 0),
+        LogicalRow::ChatItem { item, line } => (item, line),
+        LogicalRow::SidePanel(_) | LogicalRow::Screen(_) => return None,
+    };
+    let end_item_bound = match end.row {
+        LogicalRow::ChatWelcome(_) => None,
+        LogicalRow::ChatItem { item, line } => Some((item, line)),
+        LogicalRow::SidePanel(_) | LogicalRow::Screen(_) => return None,
+    };
+    if let Some((item_hi_raw, item_hi_line)) = end_item_bound
+        && !app.items.is_empty()
+        && item_lo < app.items.len()
+    {
+        let item_hi = item_hi_raw.min(app.items.len() - 1);
+        for idx in item_lo..=item_hi {
+            let rows = prepare_item(app, idx, width_usize);
+            let stream = app.item_cache.stream.as_ref();
+            let count = rows
+                .as_ref()
+                .map_or_else(|| stream.map_or(0, |s| s.len()), |r| r.len());
+            if count == 0 {
+                continue;
+            }
+            let line_lo = if idx == item_lo { item_lo_line } else { 0 };
+            let line_hi = if idx == item_hi_raw {
+                item_hi_line.min(count - 1)
+            } else {
+                count - 1
+            };
+            if line_lo > line_hi {
+                continue;
+            }
+            for i in line_lo..=line_hi {
+                let rl = rows
+                    .as_ref()
+                    .map_or_else(|| stream.unwrap().row_with_part(i).0, |r| &r[i]);
+                emit_row(LogicalRow::ChatItem { item: idx, line: i }, rl);
+            }
+        }
+    }
+
+    (!out.trim().is_empty()).then_some(out)
+}
+
+pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut AppState) {
+    let total_items = app.items.len();
+    let user_turn_count = app.user_items.len();
+    let reserve_rail = app.features.timeline_rail
+        && area.width >= RAIL_MIN_TERMINAL_WIDTH
+        && area.height >= 3
+        && user_turn_count >= RAIL_MIN_TURNS;
+
+    let content_w = if reserve_rail {
+        area.width.saturating_sub(RAIL_WIDTH)
+    } else {
+        area.width
+    };
+    let content_area = Rect::new(area.x, area.y, content_w, area.height);
+    app.frame.selection_geom.chat_rect = Some(content_area);
+
+    let width_usize = content_area.width.max(1) as usize;
+
+    let welcome = cached_welcome_section(app, width_usize, usize::from(content_area.height));
+    let welcome_total_lines = welcome.lines.len() + usize::from(total_items > 0);
+    // 在重新估算前记录锚点：窗口宽度、侧栏或折叠状态变化后仍显示同一条消息。
+    let anchor = (!app.viewport.auto_scroll)
+        .then(|| app.item_cache.anchor(app.viewport.scroll_from_top))
+        .flatten();
+    sync_item_cache_layout(app, width_usize, welcome_total_lines);
     let view = usize::from(content_area.height);
     let mut budget = view + view.min(12);
     if app.viewport.auto_scroll {
@@ -331,6 +445,7 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
     } else {
         0
     };
+    app.frame.selection_geom.chat_sticky_rows = sticky_rows as u16;
 
     // Pass 2：二分定位仅取样/物化命中当前可见视口 `[vis_line_start .. vis_line_end)` 的条目
     let view_h = content_area.height as usize;
@@ -357,6 +472,7 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
             app.frame.selection_geom.push_row(
                 SelectionPane::Chat,
                 y,
+                LogicalRow::ChatWelcome(line_idx),
                 content_area.x,
                 end.max(content_area.x + 1),
                 rl.soft_wrapped,
@@ -405,6 +521,7 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
             app.frame.selection_geom.push_row(
                 SelectionPane::Chat,
                 y,
+                LogicalRow::ChatItem { item: idx, line: i },
                 content_area.x,
                 end.max(content_area.x + 1),
                 rl.soft_wrapped,

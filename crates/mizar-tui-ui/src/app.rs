@@ -28,7 +28,7 @@ use crate::emphasis::EmphasisConfig;
 use crate::features::TuiFeatures;
 use crate::image_preview::ImagePreviewStore;
 use crate::overlay::{OverlayState, WorkspaceFileCache};
-use crate::selection::SelectionState;
+use crate::selection::{DragScrollDir, SelectionPane, SelectionState};
 use crate::side_panel::{
     ContextBreakdownSnapshot, FileTouchRow, SidePanelData, SidePanelState, SidePanelTab,
 };
@@ -761,21 +761,95 @@ impl AppState {
     }
 
     pub fn scroll_up(&mut self, lines: u16) {
-        self.selection.clear();
         self.viewport.scroll_up(lines);
     }
 
     pub fn scroll_down(&mut self, lines: u16) {
-        self.selection.clear();
         self.viewport.scroll_down(lines);
     }
 
     pub fn scroll_to_bottom(&mut self) {
-        self.selection.clear();
         self.viewport.scroll_to_bottom();
     }
 
     pub fn effective_scroll(&mut self, viewport_height: u16, total_lines: usize) -> usize {
         self.viewport.effective_scroll(viewport_height, total_lines)
+    }
+
+    /// 当前是否处于拖拽选区触及/越过视口边缘、需要事件循环驱动自动滚动的状态。
+    pub fn selection_needs_autoscroll(&self) -> bool {
+        self.features.selection
+            && !self.overlay.is_open()
+            && !(self.features.trajectory_view && self.trajectory_scene.open)
+            && self.selection.needs_autoscroll(&self.frame.selection_geom)
+    }
+
+    /// 拖拽选区期间在不清空选区的前提下滚动当前栏，并标记在下一帧渲染后重同步选区终点。
+    pub(crate) fn scroll_drag_pane(&mut self, up: bool, lines: u16) -> bool {
+        let Some(pane) = self.selection.pane else {
+            return false;
+        };
+        let moved = match pane {
+            SelectionPane::Chat => {
+                let max_scroll = self
+                    .viewport
+                    .last_total_lines
+                    .saturating_sub(usize::from(self.viewport.last_viewport_height));
+                let cur = if self.viewport.auto_scroll {
+                    max_scroll
+                } else {
+                    self.viewport.scroll_from_top.min(max_scroll)
+                };
+                let next = if up {
+                    cur.saturating_sub(usize::from(lines))
+                } else {
+                    cur.saturating_add(usize::from(lines)).min(max_scroll)
+                };
+                if next == cur {
+                    false
+                } else {
+                    self.viewport.auto_scroll = false;
+                    self.viewport.scroll_from_top = next;
+                    true
+                }
+            }
+            SelectionPane::SidePanel => {
+                let max_scroll = self.frame.selection_geom.side_panel_max_scroll;
+                let cur = self.side_panel.scroll.min(max_scroll);
+                let next = if up {
+                    cur.saturating_sub(usize::from(lines))
+                } else {
+                    cur.saturating_add(usize::from(lines)).min(max_scroll)
+                };
+                if next == cur {
+                    false
+                } else {
+                    self.side_panel.scroll = next;
+                    true
+                }
+            }
+            SelectionPane::Input => false,
+        };
+        if moved {
+            self.selection.mark_pending_drag_sync();
+        }
+        moved
+    }
+
+    /// 由 TUI 事件循环定时调用：按边缘距离与按住时长推进一次拖拽自动滚动。
+    pub fn tick_selection_autoscroll(&mut self) -> bool {
+        if !self.selection_needs_autoscroll() {
+            return false;
+        }
+        let Some(dir) = self
+            .selection
+            .advance_autoscroll_step(&self.frame.selection_geom)
+        else {
+            return false;
+        };
+        match dir {
+            DragScrollDir::Up(lines) => self.scroll_drag_pane(true, lines),
+            DragScrollDir::Down(lines) => self.scroll_drag_pane(false, lines),
+        }
     }
 }

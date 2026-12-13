@@ -121,6 +121,8 @@ pub(super) async fn run_event_loop(
     reveal_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut fg_poll_tick = tokio::time::interval(Duration::from_millis(250));
     fg_poll_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut drag_scroll_tick = tokio::time::interval(Duration::from_millis(45));
+    drag_scroll_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     let mut needs_redraw = true;
     let mut last_reported_persistence_error: Option<String> = None;
@@ -158,6 +160,7 @@ pub(super) async fn run_event_loop(
                         needs_redraw = false;
                     } else {
                         log_job_control_event("fg_lost_before_draw", json!({}));
+                        app.selection.stop_dragging();
                         suspend_terminal(&terminal, &mut terminal_suspended);
                     }
                 }
@@ -204,6 +207,7 @@ pub(super) async fn run_event_loop(
                                     "was_suspended": terminal_suspended,
                                 }),
                             );
+                            app.selection.stop_dragging();
                             suspend_terminal(&terminal, &mut terminal_suspended);
                             job_control.stop_self();
                             log_job_control_event(
@@ -289,6 +293,9 @@ pub(super) async fn run_event_loop(
                 }
                 maybe_ui = ui_rx.recv() => {
                     drain_ui_channel(app, task_state, maybe_ui, ui_rx, LoopClientMsg::Bus)
+                }
+                _ = drag_scroll_tick.tick(), if !terminal_suspended && app.selection_needs_autoscroll() => {
+                    (AppAction::None, app.tick_selection_autoscroll())
                 }
                 _ = reveal_tick.tick(), if !terminal_suspended && app.terminal_focused && (app.metrics.reveal.has_pending() || app.metrics.effort_ignition_at.is_some()) => {
                     let ticked = app.metrics.reveal.tick();
