@@ -230,12 +230,12 @@ fn spawn_system_opener(target: &std::ffi::OsStr) -> std::io::Result<()> {
     } else {
         Command::new("xdg-open")
     };
-    let mut child = cmd
-        .arg(target)
+    cmd.arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    mizar_tools_coding::bash::detach_controlling_tty(&mut cmd);
+    let mut child = cmd.spawn()?;
     tokio::spawn(async move {
         let _ = child.wait().await;
     });

@@ -344,8 +344,9 @@ async fn run_cmd_with_timeout(
     mut cmd: Command,
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
-    let child = cmd.kill_on_drop(true);
-    match tokio::time::timeout(timeout, child.output()).await {
+    cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
+    mizar_tools_coding::bash::detach_controlling_tty(&mut cmd);
+    match tokio::time::timeout(timeout, cmd.output()).await {
         Ok(Ok(out)) => Ok(out),
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err(format!("命令超时（{}ms）", timeout.as_millis())),

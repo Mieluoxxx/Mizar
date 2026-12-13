@@ -379,6 +379,17 @@ impl AppState {
         emit_program_status(state, kind, message);
     }
 
+    /// 从挂起或外部编辑器恢复后清空帧/排版/图片缓存，并重新同步终端标签页进度与 OSC 7501 状态。
+    pub fn prepare_full_redraw(&mut self) {
+        self.frame.last_buffer = None;
+        self.item_cache.invalidate_layout();
+        self.image_previews.clear();
+        crate::terminal::emit_terminal_progress(self.is_running_activity());
+        if let Some((state, ref message)) = self.last_program_status {
+            emit_program_status(state, None, message.as_deref());
+        }
+    }
+
     fn refresh_theme(&mut self) {
         self.theme = Theme::from_preset(self.theme_preset, Some(&self.probed_colors));
         let panel_bg = match self.theme.panel_bg {

@@ -89,6 +89,7 @@ async fn run_fd(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    crate::bash::detach_controlling_tty(&mut cmd);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,

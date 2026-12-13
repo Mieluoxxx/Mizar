@@ -14,6 +14,7 @@ use mizar_tui_ui::app::{AppAction, AppState};
 use tokio::sync::mpsc;
 
 use super::TuiConfig;
+use super::job_control::JobControl;
 use super::terminal_io::ManagedTerminal;
 
 mod inspect;
@@ -31,6 +32,8 @@ pub(super) struct ActionCtx<'a> {
     pub(super) app: &'a mut AppState,
     pub(super) active_session: &'a mut Arc<Session>,
     pub(super) terminal: &'a mut ManagedTerminal,
+    pub(super) job_control: &'a mut JobControl,
+    pub(super) terminal_suspended: &'a mut bool,
     pub(super) paste_jobs: &'a mut PasteJobs,
     pub(super) active_sid: &'a Arc<RwLock<String>>,
     pub(super) loop_tx: &'a mpsc::UnboundedSender<LoopClientMsg>,
@@ -123,7 +126,7 @@ impl ActionCtx<'_> {
                 exclude_from_context,
             } => self.spawn_local_bash_run(command, exclude_from_context),
             AppAction::CancelRun => self.cancel_run(),
-            AppAction::OpenExternalEditor => self.open_external_editor(),
+            AppAction::OpenExternalEditor => self.open_external_editor().await,
             AppAction::CompactSession(focus) => self.compact_session(focus),
             AppAction::NewSession => self.new_session().await,
             AppAction::OpenSessionPicker => self.open_session_picker(),
