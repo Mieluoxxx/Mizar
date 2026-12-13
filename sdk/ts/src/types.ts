@@ -298,12 +298,16 @@ export interface HandoffSetConfigParams {
   autoHandoff?: boolean;
   softTriggerRatio?: number;
   hardTriggerRatio?: number;
+  idleSealMinutes?: number;
+  idleSealMinTokens?: number;
 }
 
 export interface HandoffConfigResponse {
   autoHandoff: boolean;
   softTriggerRatio: number;
   hardTriggerRatio: number;
+  idleSealMinutes: number;
+  idleSealMinTokens: number;
 }
 
 export interface SessionSetToolPolicyParams {
