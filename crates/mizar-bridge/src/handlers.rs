@@ -16,8 +16,8 @@ use mizar_mcp::{
     McpConnectionState, McpManager, McpPluginConfig, McpServerConfig, McpServerStatus,
 };
 use mizar_session::{
-    HistoryPage, PersistenceError, Session, SessionContextExt, SessionCreateOptions, SessionEvent,
-    SessionHeader, SessionListQuery, SessionStore,
+    HistoryPage, PersistenceError, SegmentDetail, Session, SessionContextExt, SessionCreateOptions,
+    SessionEvent, SessionHeader, SessionListQuery, SessionStore, render_segment_index_for,
 };
 use mizar_system_prompt::{PromptSection, SystemPromptContextExt};
 use mizar_tools::{SessionToolConfig, ToolRuntime, ToolsContextExt};
@@ -58,6 +58,8 @@ pub async fn dispatch_rpc(
         "session.append_notice" => handle_session_append_notice(state, params).await,
         "session.list" => handle_session_list(state, params).await,
         "session.history" => handle_session_history(state, params).await,
+        "session.list_segments" => handle_session_list_segments(state, params).await,
+        "session.read_segment" => handle_session_read_segment(state, params).await,
         "session.fork" => handle_session_fork(state, params).await,
         "session.compact" => {
             state
@@ -774,13 +776,97 @@ async fn handle_session_context_pressure(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SessionReadSegmentParams {
+    session_id: String,
+    segment_id: String,
+    #[serde(default)]
+    detail: Option<String>,
+}
+
+async fn handle_session_list_segments(
+    state: Arc<BridgeState>,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let p: SessionIdParams = parse_params(params)?;
+    let sessions = sessions_service(&state)?;
+    read_session_data(move || {
+        let segments = if let Some(session) = sessions.get_loaded(&p.session_id) {
+            session.list_segments()
+        } else {
+            sessions
+                .archived_segments(&p.session_id)
+                .map_err(persistence_rpc_error)?
+                .ok_or_else(|| {
+                    RpcError::app(-32004, format!("session not found: {}", p.session_id))
+                })?
+        };
+        let index = render_segment_index_for(&p.session_id, &segments);
+        Ok(json!({
+            "segments": segments,
+            "index": index,
+        }))
+    })
+    .await
+}
+
+async fn handle_session_read_segment(
+    state: Arc<BridgeState>,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let p: SessionReadSegmentParams = parse_params(params)?;
+    let detail = match p.detail.as_deref() {
+        None => SegmentDetail::Default,
+        Some(raw) => SegmentDetail::parse(raw).ok_or_else(|| {
+            RpcError::invalid_params("detail must be one of: default, tools, full")
+        })?,
+    };
+    let sessions = sessions_service(&state)?;
+    read_session_data(move || {
+        let record = if let Some(session) = sessions.get_loaded(&p.session_id) {
+            session
+                .read_segment_record(&p.segment_id, detail)
+                .map_err(|msg| RpcError::app(-32004, msg))?
+        } else {
+            sessions
+                .archived_segment(&p.session_id, &p.segment_id, detail)
+                .map_err(persistence_rpc_error)?
+                .ok_or_else(|| {
+                    RpcError::app(-32004, format!("session not found: {}", p.session_id))
+                })?
+                .map_err(|msg| RpcError::app(-32004, msg))?
+        };
+        Ok(json!({
+            "segmentId": record.meta.id,
+            "detail": detail.as_str(),
+            "meta": record.meta,
+            "digest": record.digest,
+            "content": record.content,
+        }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct HandoffSetConfigParams {
     #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
     auto_handoff: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    max_context_tokens: Option<Option<u64>>,
     #[serde(default)]
     soft_trigger_ratio: Option<f64>,
     #[serde(default)]
     hard_trigger_ratio: Option<f64>,
+    #[serde(default)]
+    supersede_reads: Option<bool>,
+    #[serde(default)]
+    drop_useless: Option<bool>,
+    #[serde(default)]
+    prune_warm_suffix_tokens: Option<u64>,
+    #[serde(default)]
+    prune_idle_flush_minutes: Option<u64>,
     #[serde(default)]
     idle_seal_minutes: Option<u64>,
     #[serde(default)]
@@ -808,14 +894,32 @@ async fn handle_handoff_set_config(
     }
     let handoff = handoff_service(&state)?;
     handoff.update_config(|cfg| {
+        if let Some(enabled) = p.enabled {
+            cfg.enabled = enabled;
+        }
         if let Some(auto_handoff) = p.auto_handoff {
             cfg.auto_handoff = auto_handoff;
+        }
+        if let Some(max_context_tokens) = p.max_context_tokens {
+            cfg.max_context_tokens = max_context_tokens.filter(|&cap| cap > 0);
         }
         if let Some(ratio) = p.soft_trigger_ratio {
             cfg.soft_trigger_ratio = ratio;
         }
         if let Some(ratio) = p.hard_trigger_ratio {
             cfg.hard_trigger_ratio = ratio;
+        }
+        if let Some(supersede_reads) = p.supersede_reads {
+            cfg.supersede_reads = supersede_reads;
+        }
+        if let Some(drop_useless) = p.drop_useless {
+            cfg.drop_useless = drop_useless;
+        }
+        if let Some(tokens) = p.prune_warm_suffix_tokens {
+            cfg.prune_warm_suffix_tokens = tokens;
+        }
+        if let Some(mins) = p.prune_idle_flush_minutes {
+            cfg.prune_idle_flush_ms = u128::from(mins).saturating_mul(60_000);
         }
         if let Some(mins) = p.idle_seal_minutes {
             cfg.idle_seal_ms = u128::from(mins).saturating_mul(60_000);
@@ -826,9 +930,15 @@ async fn handle_handoff_set_config(
     });
     let current = handoff.config();
     Ok(json!({
+        "enabled": current.enabled,
         "autoHandoff": current.auto_handoff,
+        "maxContextTokens": current.max_context_tokens,
         "softTriggerRatio": current.soft_trigger_ratio,
         "hardTriggerRatio": current.hard_trigger_ratio,
+        "supersedeReads": current.supersede_reads,
+        "dropUseless": current.drop_useless,
+        "pruneWarmSuffixTokens": current.prune_warm_suffix_tokens,
+        "pruneIdleFlushMinutes": (current.prune_idle_flush_ms / 60_000) as u64,
         "idleSealMinutes": (current.idle_seal_ms / 60_000) as u64,
         "idleSealMinTokens": current.idle_seal_min_tokens,
     }))

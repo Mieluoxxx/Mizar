@@ -256,6 +256,28 @@ impl SessionPersistence for JsonlSessionPersistence {
         self.history.read(&path, self, id, before, limit, version)
     }
 
+    fn load_segments(
+        &self,
+        id: &str,
+    ) -> PersistenceResult<Option<Vec<mizar_session::SegmentMeta>>> {
+        let Some(path) = self.flushed_path(id)? else {
+            return Ok(None);
+        };
+        self.history.list_segments(&path, id)
+    }
+
+    fn load_segment(
+        &self,
+        id: &str,
+        segment_id: &str,
+        detail: mizar_session::SegmentDetail,
+    ) -> PersistenceResult<Option<Result<mizar_session::SegmentReadRecord, String>>> {
+        let Some(path) = self.flushed_path(id)? else {
+            return Ok(None);
+        };
+        self.history.read_segment(&path, id, segment_id, detail)
+    }
+
     fn load_header(&self, session_id: &str) -> PersistenceResult<Option<SessionHeader>> {
         Ok(self
             .find_flushed(session_id)?

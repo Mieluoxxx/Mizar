@@ -12,7 +12,10 @@ use mizar_agent_loop::{
     EVENT_AGENT_TOOL_CALL, EVENT_AGENT_TOOL_RESULT, EVENT_AGENT_TOOL_UPDATE, EVENT_AGENT_TURN_END,
     EVENT_AGENT_TURN_START, EVENT_AGENT_USAGE,
 };
-use mizar_handoff::{EVENT_HANDOFF_END, HandoffEndEvent};
+use mizar_handoff::{
+    EVENT_HANDOFF_END, EVENT_HANDOFF_PROGRESS, EVENT_HANDOFF_START, HandoffEndEvent,
+    HandoffProgressEvent, HandoffStartEvent,
+};
 use mizar_llm_types::{ErrorDiagnostic, ImageAttachment, env_secret_values};
 use mizar_session::{Session, SessionHeader};
 use mizar_tools::{
@@ -622,6 +625,27 @@ fn subscribe_events(ctx: &Context, state: Arc<BridgeState>) -> Result<(), Cordis
             rpc_params! {
                 session_id: &ev.session.id,
                 usage: &ev.usage,
+            },
+        );
+    })?;
+    fwd.on(EVENT_HANDOFF_START, |peer, ev: &HandoffStartEvent| {
+        peer.notify_params(
+            "handoff.start",
+            rpc_params! {
+                session_id: &ev.session_id,
+                trigger: ev.trigger.as_str(),
+                tokens_before: ev.tokens_before,
+                context_window: ev.context_window,
+            },
+        );
+    })?;
+    fwd.on(EVENT_HANDOFF_PROGRESS, |peer, ev: &HandoffProgressEvent| {
+        peer.notify_params(
+            "handoff.progress",
+            rpc_params! {
+                session_id: &ev.session_id,
+                stage: &ev.stage,
+                delta_chars: ev.delta_chars,
             },
         );
     })?;

@@ -133,19 +133,19 @@ Each line is a flushed JSON object carrying `type` and `ts_ms`: `session`, `step
 ### Protocol Contract & Lifecycle
 
 - **Ready Handshake**: Emits a `bridge.ready` notification once initialized, reporting `protocolVersion: "1.0"`, `bridgeVersion`, `workspace`, `isolated`, `mockMode`, `toolsMode`, `activeProvider`, and `activeModel`.
-- **27 Forward RPCs**:
+- **29 Forward RPCs**:
   - Lifecycle, routing & stateless completion: `runtime.info`, `runtime.shutdown`, `router.reload`, `llm.complete`
-  - Sessions, isolation & handoff: `session.create`, `session.configure` (per-session `cwd` / `restrictToWorkspace` / `extraDirs` / `env` / `secretEnv`, echoing `secretEnvKeys` only), `session.append_notice`, `session.list`, `session.history` (reverse pagination `beforeSeq`/`limit`, `ifVersion` negotiation, read-only cold reads), `session.fork`, `session.compact` (backed by `handoff`), `session.context_pressure`, `session.set_tool_policy` (delta enable/disable), `session.unload` (returns `-32006` if active; flushes and releases OS `flock` lease when idle), `handoff.set_config`
+  - Sessions, isolation & handoff: `session.create`, `session.configure` (per-session `cwd` / `restrictToWorkspace` / `extraDirs` / `env` / `secretEnv`, echoing `secretEnvKeys` only), `session.append_notice`, `session.list`, `session.history` (reverse pagination `beforeSeq`/`limit`, `ifVersion` negotiation, read-only cold reads), `session.list_segments`, `session.read_segment` (resident or indexed read-only cold read after `session.unload` without decoding image blobs), `session.fork`, `session.compact` (backed by `handoff`), `session.context_pressure`, `session.set_tool_policy` (delta enable/disable), `session.unload` (returns `-32006` if active; flushes and releases OS `flock` lease when idle), `handoff.set_config` (updates in-memory runtime config only; Bridge isolates from `settings.json` handoff settings)
   - Dynamic prompts: `prompt.set_section`, `prompt.remove_section`
   - Dynamic tools: `tools.register` (partial camelCase `annotations`), `tools.unregister`, `tools.list`, `tools.set_session_active`, `tool.emit_update`
   - MCP management: `mcp.reload`, `mcp.status`
   - Turn control: `turn.run` (supports persisted `metadata`), `turn.steer` (atomic mid-turn injection; returns `accepted: false, reason: "idle"` when idle), `turn.cancel`
-- **15 Push Notifications, Reverse `tool.invoke` & `traceId`**: Streams `bridge.ready`, `turn.completed`, `handoff.end`, and 12 `agent.*` events including `agent.turn_notice`; dynamically registered host tools execute via reverse `tool.invoke` RPC (supporting timeouts, cancellation, and `yieldTurn: true` ending the turn with `reason: "yielded"`); all RPC errors carry scrubbed `error.data.traceId`.
+- **17 Push Notifications, Reverse `tool.invoke` & `traceId`**: Streams `bridge.ready`, `turn.completed`, `handoff.start`, `handoff.progress`, `handoff.end`, and 12 `agent.*` events including `agent.turn_notice`; dynamically registered host tools execute via reverse `tool.invoke` RPC (supporting timeouts, cancellation, and `yieldTurn: true` ending the turn with `reason: "yielded"`); all RPC errors carry scrubbed `error.data.traceId`.
 - **Graceful Shutdown**: Exits cleanly with code `0` on `runtime.shutdown` RPC (flushing `{"ok": true}` first), `stdin` EOF, or `SIGTERM` / `SIGINT`, cancelling active runs and disposing MCP/Cordis resources.
 
 ### Official TypeScript SDK (`@mizar/sdk`)
 
-Each GitHub Release also publishes the zero-runtime-dependency `@mizar/sdk` tarball (`mizar-sdk-<tag>.tgz`, source in `sdk/ts/`), providing a strict `\n`-delimited NDJSON parser, typed methods for all 27 RPCs (including `toolsMode`, `configureSession`, `setSessionToolPolicy`, `steerTurn`, `unloadSession`, and `llmComplete`) and 15 events, reverse `tool.invoke` callbacks, `onUnexpectedExit`, and SHA-256 verified binary resolution (`mizar-sdk install` / `ensureMizarBinary`):
+Each GitHub Release also publishes the zero-runtime-dependency `@mizar/sdk` tarball (`mizar-sdk-<tag>.tgz`, source in `sdk/ts/`), providing a strict `\n`-delimited NDJSON parser, typed methods for all 29 RPCs (including `toolsMode`, `configureSession`, `setSessionToolPolicy`, `steerTurn`, `unloadSession`, `listSessionSegments`, `readSessionSegment`, `getHandoffConfig`, `setHandoffConfig`, and `llmComplete`) and 17 events (including `handoff.start`, `handoff.progress`, and `handoff.end`), reverse `tool.invoke` callbacks, `onUnexpectedExit`, and SHA-256 verified binary resolution (`mizar-sdk install` / `ensureMizarBinary`):
 
 ```sh title="Install and provision @mizar/sdk"
 pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.3.1/mizar-sdk-v0.3.1.tgz

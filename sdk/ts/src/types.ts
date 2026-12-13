@@ -294,18 +294,96 @@ export interface ContextPressureReport {
   sealedUpToSeq: number | null;
 }
 
+export type HandoffKind = "model" | "manual" | "emergency" | "idle";
+
+export type HandoffTrigger =
+  | "model-tool"
+  | "auto-soft"
+  | "auto-forced"
+  | "auto-idle"
+  | "manual"
+  | "overflow";
+
+export type HandoffOutcome = "sealed" | "skipped" | "failed";
+
+export type SegmentDetail = "default" | "tools" | "full";
+
+export interface SegmentMeta {
+  id: string;
+  kind: HandoffKind;
+  title: string;
+  tags?: string[];
+  seqStart: number;
+  seqEnd: number;
+}
+
+export interface PinnedInput {
+  seq: number;
+  text: string;
+  truncated?: boolean;
+}
+
+export interface HandoffDigest {
+  modifiedFiles?: string[];
+  commandsRun?: string[];
+  pinnedInputs?: PinnedInput[];
+}
+
+export interface HandoffHistoryMetadata {
+  handoff: SegmentMeta;
+  digest?: HandoffDigest;
+  nextStep?: string | null;
+  tokensBefore?: number | null;
+  tokensAfter?: number | null;
+}
+
+export interface SessionListSegmentsParams {
+  sessionId: string;
+}
+
+export interface SessionListSegmentsResponse {
+  segments: SegmentMeta[];
+  index: string;
+}
+
+export interface SessionReadSegmentParams {
+  sessionId: string;
+  segmentId: string;
+  detail?: SegmentDetail;
+}
+
+export interface SessionReadSegmentResponse {
+  segmentId: string;
+  detail: SegmentDetail;
+  meta: SegmentMeta;
+  digest: HandoffDigest;
+  content: string;
+}
+
 export interface HandoffSetConfigParams {
+  enabled?: boolean;
   autoHandoff?: boolean;
+  maxContextTokens?: number | null;
   softTriggerRatio?: number;
   hardTriggerRatio?: number;
+  supersedeReads?: boolean;
+  dropUseless?: boolean;
+  pruneWarmSuffixTokens?: number;
+  pruneIdleFlushMinutes?: number;
   idleSealMinutes?: number;
   idleSealMinTokens?: number;
 }
 
 export interface HandoffConfigResponse {
+  enabled: boolean;
   autoHandoff: boolean;
+  maxContextTokens: number | null;
   softTriggerRatio: number;
   hardTriggerRatio: number;
+  supersedeReads: boolean;
+  dropUseless: boolean;
+  pruneWarmSuffixTokens: number;
+  pruneIdleFlushMinutes: number;
   idleSealMinutes: number;
   idleSealMinTokens: number;
 }
@@ -476,10 +554,23 @@ export interface AgentUsageEvent {
   usage: TokenUsage;
 }
 
+export interface HandoffStartEvent {
+  sessionId: string;
+  trigger: HandoffTrigger;
+  tokensBefore: number;
+  contextWindow: number;
+}
+
+export interface HandoffProgressEvent {
+  sessionId: string;
+  stage: string;
+  deltaChars: number;
+}
+
 export interface HandoffEndEvent {
   sessionId: string;
-  trigger: string;
-  outcome: string;
+  trigger: HandoffTrigger;
+  outcome: HandoffOutcome;
   segmentId: string | null;
   title: string | null;
   tags: string[];
@@ -507,6 +598,8 @@ export interface BridgeEventMap {
   "agent.tool_result": AgentToolResultEvent;
   "agent.retry": AgentRetryEvent;
   "agent.usage": AgentUsageEvent;
+  "handoff.start": HandoffStartEvent;
+  "handoff.progress": HandoffProgressEvent;
   "handoff.end": HandoffEndEvent;
   "turn.completed": TurnCompletedEvent;
 }
@@ -542,8 +635,8 @@ export interface McpReloadParams {
 }
 
 export interface CompactReport {
-  outcome: string;
-  trigger: string;
+  outcome: HandoffOutcome;
+  trigger: HandoffTrigger;
   segmentId: string | null;
   title: string | null;
   tags: string[];

@@ -133,19 +133,19 @@ order: 7
 ### 协议契约与生命周期
 
 - **就绪握手**：初始化完成后主动推送 `bridge.ready` 通知，携带 `protocolVersion: "1.0"`、`bridgeVersion`、`workspace`、`isolated`、`mockMode`、`toolsMode`、`activeProvider` 与 `activeModel`。
-- **27 个正向 RPC**：
+- **29 个正向 RPC**：
   - 生命周期、路由与无会话补全：`runtime.info`、`runtime.shutdown`、`router.reload`、`llm.complete`
-  - 会话管理、隔离与交接：`session.create`、`session.configure`（每会话 `cwd` / `restrictToWorkspace` / `extraDirs` / `env` / `secretEnv`，仅回显 `secretEnvKeys`）、`session.append_notice`、`session.list`、`session.history`（支持倒序分页 `beforeSeq`/`limit`、`ifVersion` 协商与未水合只读冷读）、`session.fork`、`session.compact`（底层走 `handoff`）、`session.context_pressure`、`session.set_tool_policy`（差量启用/禁用）、`session.unload`（活跃回合返回 `-32006`，空闲时刷盘并释放 OS `flock` 写锁）、`handoff.set_config`
+  - 会话管理、隔离与交接：`session.create`、`session.configure`（每会话 `cwd` / `restrictToWorkspace` / `extraDirs` / `env` / `secretEnv`，仅回显 `secretEnvKeys`）、`session.append_notice`、`session.list`、`session.history`（支持倒序分页 `beforeSeq`/`limit`、`ifVersion` 协商与未水合只读冷读）、`session.list_segments`、`session.read_segment`（支持驻留态与 `session.unload` 后按索引只读回读，不解码图片 blob）、`session.fork`、`session.compact`（底层走 `handoff`）、`session.context_pressure`、`session.set_tool_policy`（差量启用/禁用）、`session.unload`（活跃回合返回 `-32006`，空闲时刷盘并释放 OS `flock` 写锁）、`handoff.set_config`（仅更新进程内运行时配置，不持久化，Bridge 不隐式继承 `settings.json` 中的 `handoff` 配置）
   - 动态系统提示词：`prompt.set_section`、`prompt.remove_section`
   - 动态工具管理：`tools.register`（兼容 camelCase 缺省 `annotations`）、`tools.unregister`、`tools.list`、`tools.set_session_active`、`tool.emit_update`
   - MCP 管理：`mcp.reload`、`mcp.status`
   - 回合控制：`turn.run`（支持持久化 `metadata`）、`turn.steer`（步间原子插话，空闲返回 `accepted: false, reason: "idle"`）、`turn.cancel`
-- **15 个推送事件、反向 `tool.invoke` 与统一 `traceId`**：实时推送 `bridge.ready`、`turn.completed`、`handoff.end` 与 12 类 `agent.*` 流式事件（含 `agent.turn_notice`）；模型调用动态宿主工具时发送反向 `tool.invoke` RPC（支持超时、取消联动与 `yieldTurn: true` 让出回合返回 `reason: "yielded"`）；全部错误响应均携带脱敏后的 `error.data.traceId`。
+- **17 个推送事件、反向 `tool.invoke` 与统一 `traceId`**：实时推送 `bridge.ready`、`turn.completed`、`handoff.start`、`handoff.progress`、`handoff.end` 与 12 类 `agent.*` 流式事件（含 `agent.turn_notice`）；模型调用动态宿主工具时发送反向 `tool.invoke` RPC（支持超时、取消联动与 `yieldTurn: true` 让出回合返回 `reason: "yielded"`）；全部错误响应均携带脱敏后的 `error.data.traceId`。
 - **优雅退出**：收到 `runtime.shutdown` RPC（返回 `{"ok": true}` 并刷新输出后退出）、关闭子进程 `stdin`（EOF）或收到 `SIGTERM` / `SIGINT` 时，自动取消在途回合、关闭 MCP 子进程并释放 Cordis 上下文，返回退出码 `0`。
 
 ### 官方 TypeScript SDK（`@mizar/sdk`）
 
-随 GitHub Releases 一同发布零外部运行时依赖的 `@mizar/sdk`（`mizar-sdk-<tag>.tgz`，源码位于 `sdk/ts/`），封装了严格按 `\n` 字节切分的 NDJSON 解析器、全部 27 个正向 RPC（含 `toolsMode`、`configureSession`、`setSessionToolPolicy`、`steerTurn`、`unloadSession`、`llmComplete`）、15 个事件流、反向 `tool.invoke` 回调、`onUnexpectedExit` 崩溃通知与按版本校验 SHA-256 的二进制下载器：
+随 GitHub Releases 一同发布零外部运行时依赖的 `@mizar/sdk`（`mizar-sdk-<tag>.tgz`，源码位于 `sdk/ts/`），封装了严格按 `\n` 字节切分的 NDJSON 解析器、全部 29 个正向 RPC（含 `toolsMode`、`configureSession`、`setSessionToolPolicy`、`steerTurn`、`unloadSession`、`listSessionSegments`、`readSessionSegment`、`getHandoffConfig`、`setHandoffConfig`、`llmComplete`）、17 个事件流（含 `handoff.start` / `handoff.progress` / `handoff.end`）、反向 `tool.invoke` 回调、`onUnexpectedExit` 崩溃通知与按版本校验 SHA-256 的二进制下载器：
 
 ```sh title="安装与初始化 @mizar/sdk"
 pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.3.1/mizar-sdk-v0.3.1.tgz

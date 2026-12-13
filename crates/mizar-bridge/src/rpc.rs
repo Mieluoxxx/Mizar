@@ -372,6 +372,7 @@ impl RpcPeer {
                 | "agent.turn_end"
                 | "agent.step_end"
                 | "agent.tool_result"
+                | "handoff.start"
                 | "handoff.end"
         );
         if let Ok(bytes) = encode(RequestFrame {
