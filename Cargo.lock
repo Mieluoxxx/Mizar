@@ -1917,8 +1917,10 @@ dependencies = [
 name = "mizar-llm-types"
 version = "0.3.0"
 dependencies = [
+ "memchr",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
 ]
 
@@ -2041,6 +2043,7 @@ dependencies = [
  "globset",
  "ignore",
  "libc",
+ "memchr",
  "mizar-image",
  "mizar-session",
  "mizar-system-prompt",

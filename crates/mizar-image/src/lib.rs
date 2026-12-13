@@ -262,13 +262,18 @@ fn encode_jpeg_bytes(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, ImagePr
             .unwrap_or_else(|| Cow::Owned(img.to_rgba8()));
         let (w, h) = rgba.dimensions();
         let mut out = RgbImage::new(w, h);
-        for (x, y, px) in rgba.enumerate_pixels() {
-            let a = u16::from(px.0[3]);
-            let inv = 255 - a;
-            let r = ((u16::from(px.0[0]) * a + 255 * inv) / 255) as u8;
-            let g = ((u16::from(px.0[1]) * a + 255 * inv) / 255) as u8;
-            let b = ((u16::from(px.0[2]) * a + 255 * inv) / 255) as u8;
-            out.put_pixel(x, y, image::Rgb([r, g, b]));
+        for (src, dst) in rgba
+            .as_raw()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<3>().0)
+        {
+            let a = u16::from(src[3]);
+            let white = 255 * (255 - a);
+            for i in 0..3 {
+                dst[i] = ((u16::from(src[i]) * a + white) / 255) as u8;
+            }
         }
         Cow::Owned(out)
     } else {

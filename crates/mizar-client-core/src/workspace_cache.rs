@@ -57,32 +57,70 @@ impl IndexedCandidate {
     }
 }
 
+/// 将字符串中出现的 ASCII 字符映射为 64 位存在性位掩码（非 ASCII 字符忽略），
+/// 用作子序列匹配的必要条件预过滤，只允许假阳性、绝不漏匹配。
+fn ascii_char_mask(text: &str) -> u64 {
+    let mut mask = 0u64;
+    for b in text.bytes() {
+        if b >= 128 {
+            continue;
+        }
+        let bit = match b.to_ascii_lowercase() {
+            c @ b'a'..=b'z' => u32::from(c - b'a'),
+            c @ b'0'..=b'9' => 26 + u32::from(c - b'0'),
+            b'/' => 36,
+            b'.' => 37,
+            b'_' => 38,
+            b'-' => 39,
+            b' ' => 40,
+            other => 41 + (u32::from(other) % 23),
+        };
+        mask |= 1u64 << bit;
+    }
+    mask
+}
+
 #[derive(Clone, Debug, Default)]
 struct WorkspaceIndex {
     entries: Arc<[IndexedCandidate]>,
+    masks: Arc<[u64]>,
     empty_query: Arc<[usize]>,
 }
 
 impl WorkspaceIndex {
     fn new(entries: Vec<MentionCandidate>) -> Self {
-        let entries: Arc<[_]> = entries.into_iter().map(IndexedCandidate::new).collect();
-        let empty_query = Self::rank(&entries, "").into();
+        let entries: Arc<[IndexedCandidate]> =
+            entries.into_iter().map(IndexedCandidate::new).collect();
+        let masks: Arc<[u64]> = entries
+            .iter()
+            .map(|entry| ascii_char_mask(&entry.path_lower))
+            .collect();
+        let empty_query = Self::rank(&entries, &masks, "").into();
         Self {
             entries,
+            masks,
             empty_query,
         }
     }
 
-    fn rank(entries: &[IndexedCandidate], query: &str) -> Vec<usize> {
+    fn rank(entries: &[IndexedCandidate], masks: &[u64], query: &str) -> Vec<usize> {
+        let query_mask = ascii_char_mask(query);
         top_indices(
-            entries.iter().enumerate().filter_map(|(i, entry)| {
-                Some((
-                    i,
-                    entry.score(query)?,
-                    entry.candidate.kind,
-                    entry.candidate.path.as_str(),
-                ))
-            }),
+            entries
+                .iter()
+                .zip(masks)
+                .enumerate()
+                .filter_map(|(i, (entry, &mask))| {
+                    if mask & query_mask != query_mask {
+                        return None;
+                    }
+                    Some((
+                        i,
+                        entry.score(query)?,
+                        entry.candidate.kind,
+                        entry.candidate.path.as_str(),
+                    ))
+                }),
             MENTION_RESULT_LIMIT,
         )
     }
@@ -185,7 +223,7 @@ impl WorkspaceFileCache {
         let indices = if query.is_empty() {
             &index.empty_query[..]
         } else {
-            ranked = WorkspaceIndex::rank(&index.entries, &query);
+            ranked = WorkspaceIndex::rank(&index.entries, &index.masks, &query);
             &ranked
         };
         indices

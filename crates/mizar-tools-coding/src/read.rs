@@ -203,7 +203,7 @@ async fn scan_page(
                 break;
             }
             let rem = &buf[cursor..];
-            let lf = rem.iter().position(|&b| b == b'\n');
+            let lf = memchr::memchr(b'\n', rem);
             let bytes = &rem[..lf.unwrap_or(rem.len())];
             if line == 1
                 && position < 512
