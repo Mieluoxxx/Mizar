@@ -17,8 +17,7 @@ use mizar_mcp::{
 };
 use mizar_session::{
     HistoryPage, PersistenceError, SegmentDetail, Session, SessionContextExt, SessionCreateOptions,
-    SessionEvent, SessionHeader, SessionListQuery, SessionStore, list_segments_from_entries,
-    read_segment_record_from_entries, render_segment_index_for,
+    SessionEvent, SessionHeader, SessionListQuery, SessionStore, render_segment_index_for,
 };
 use mizar_system_prompt::{PromptSection, SystemPromptContextExt};
 use mizar_tools::{SessionToolConfig, ToolRuntime, ToolsContextExt};
@@ -791,20 +790,17 @@ async fn handle_session_list_segments(
     let p: SessionIdParams = parse_params(params)?;
     let sessions = sessions_service(&state)?;
     read_session_data(move || {
-        let (segments, index) = if let Some(session) = sessions.get_loaded(&p.session_id) {
-            let segments = session.list_segments();
-            let index = render_segment_index_for(&session.id, &segments);
-            (segments, index)
-        } else if let Some(loaded) = sessions.inspect_readonly(&p.session_id) {
-            let segments = list_segments_from_entries(&loaded.entries);
-            let index = render_segment_index_for(&p.session_id, &segments);
-            (segments, index)
+        let segments = if let Some(session) = sessions.get_loaded(&p.session_id) {
+            session.list_segments()
         } else {
-            return Err(RpcError::app(
-                -32004,
-                format!("session not found: {}", p.session_id),
-            ));
+            sessions
+                .archived_segments(&p.session_id)
+                .map_err(persistence_rpc_error)?
+                .ok_or_else(|| {
+                    RpcError::app(-32004, format!("session not found: {}", p.session_id))
+                })?
         };
+        let index = render_segment_index_for(&p.session_id, &segments);
         Ok(json!({
             "segments": segments,
             "index": index,
@@ -830,14 +826,14 @@ async fn handle_session_read_segment(
             session
                 .read_segment_record(&p.segment_id, detail)
                 .map_err(|msg| RpcError::app(-32004, msg))?
-        } else if let Some(loaded) = sessions.inspect_readonly(&p.session_id) {
-            read_segment_record_from_entries(&loaded.entries, &p.segment_id, detail)
-                .map_err(|msg| RpcError::app(-32004, msg))?
         } else {
-            return Err(RpcError::app(
-                -32004,
-                format!("session not found: {}", p.session_id),
-            ));
+            sessions
+                .archived_segment(&p.session_id, &p.segment_id, detail)
+                .map_err(persistence_rpc_error)?
+                .ok_or_else(|| {
+                    RpcError::app(-32004, format!("session not found: {}", p.session_id))
+                })?
+                .map_err(|msg| RpcError::app(-32004, msg))?
         };
         Ok(json!({
             "segmentId": record.meta.id,

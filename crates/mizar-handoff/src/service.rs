@@ -129,8 +129,19 @@ impl HandoffRuntime {
     }
 
     pub fn update_config(&self, f: impl FnOnce(&mut HandoffConfig)) {
-        let mut guard = self.config.lock().unwrap();
-        f(&mut guard);
+        let enabled = {
+            let mut guard = self.config.lock().unwrap();
+            f(&mut guard);
+            guard.enabled
+        };
+        if !enabled {
+            let mut meta = self.sessions_meta.lock().unwrap();
+            for entry in meta.values_mut() {
+                entry.staged = None;
+                entry.pending_trigger = None;
+                entry.forced_attempts = 0;
+            }
+        }
     }
 
     fn try_lock_session(&self, session_id: &str) -> Result<InFlightGuard, HandoffError> {
@@ -259,6 +270,9 @@ impl HandoffRuntime {
         session_id: &str,
         input: StagedHandoffInput,
     ) -> Result<StagedHandoffResult, String> {
+        if !self.config().enabled {
+            return Err("Handoff is disabled for this runtime.".to_owned());
+        }
         let sessions = self
             .ctx
             .sessions()
@@ -449,23 +463,37 @@ impl HandoffRuntime {
         };
 
         let mut assembler = BlockAssembler::new();
-        let mut saw_delta = false;
+        let mut reported_chars_by_index: HashMap<usize, usize> = HashMap::new();
         let attempt = collect_attempt(&llm, request, &mut assembler, |chunk| {
             let delta_chars = match chunk {
-                StreamChunk::TextDelta { text, .. } => {
-                    saw_delta = true;
-                    text.chars().count()
+                StreamChunk::TextDelta { index, text } => {
+                    let count = text.chars().count();
+                    if count > 0 {
+                        *reported_chars_by_index.entry(*index).or_insert(0) += count;
+                    }
+                    count
                 }
                 StreamChunk::ToolCallDelta {
-                    arguments_delta, ..
+                    index,
+                    arguments_delta,
+                    ..
                 } => {
-                    saw_delta = true;
-                    arguments_delta.chars().count()
+                    let count = arguments_delta.chars().count();
+                    if count > 0 {
+                        *reported_chars_by_index.entry(*index).or_insert(0) += count;
+                    }
+                    count
                 }
                 StreamChunk::BlockEnd {
+                    index,
                     block: mizar_llm::ContentBlock::ToolCall { arguments, .. },
-                    ..
-                } if !saw_delta => arguments.chars().count(),
+                } => {
+                    let total = arguments.chars().count();
+                    let reported = reported_chars_by_index.entry(*index).or_insert(0);
+                    let missing = total.saturating_sub(*reported);
+                    *reported = (*reported).max(total);
+                    missing
+                }
                 _ => 0,
             };
             if delta_chars > 0 {
@@ -852,6 +880,9 @@ impl HandoffRuntime {
         };
 
         let cfg = self.config();
+        if !cfg.enabled {
+            return;
+        }
         let budget = self.compute_session_budget(ev.provider.as_deref(), ev.model.as_deref(), &cfg);
         let tokens_before = self.estimated_tokens(&ev.session);
 

@@ -138,6 +138,26 @@ pub trait SessionPersistence: Send + Sync + 'static {
         .map(Some)
     }
 
+    fn load_segments(
+        &self,
+        session_id: &str,
+    ) -> PersistenceResult<Option<Vec<crate::model::SegmentMeta>>> {
+        Ok(self
+            .load_session(session_id)?
+            .map(|loaded| crate::list_segments_from_entries(&loaded.entries)))
+    }
+
+    fn load_segment(
+        &self,
+        session_id: &str,
+        segment_id: &str,
+        detail: crate::SegmentDetail,
+    ) -> PersistenceResult<Option<Result<crate::SegmentReadRecord, String>>> {
+        Ok(self.load_session(session_id)?.map(|loaded| {
+            crate::read_segment_record_from_entries(&loaded.entries, segment_id, detail)
+        }))
+    }
+
     fn load_header(&self, session_id: &str) -> PersistenceResult<Option<SessionHeader>> {
         Ok(self.load_session(session_id)?.map(|loaded| loaded.header))
     }

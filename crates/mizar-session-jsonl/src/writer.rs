@@ -641,7 +641,7 @@ pub(crate) fn run_indexed_writer(
                                 }
                                 let file_name =
                                     path.file_name().unwrap_or_default().to_string_lossy();
-                                for suffix in ["offsets-v1", "offsets-v2"] {
+                                for suffix in ["offsets-v1", "offsets-v2", "offsets-v3"] {
                                     let offsets =
                                         path.with_file_name(format!("{file_name}.{suffix}"));
                                     let _ = std::fs::remove_file(offsets);

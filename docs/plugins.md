@@ -145,7 +145,7 @@ ToolRuntime 通过代次绑定的 watch 发布命名空间，MCP 每个服务独
 
 ---
 
-按 ID 查找时用目录版本刷新各桶文件名索引，重名仍按最新会话头仲裁。派生索引在列举会话或退出时合并落盘，不在 JSONL 刷盘屏障前定时写入。Bridge 归档分页首次按宽容读取规则建立可见事件偏移表并收集全量 `SegmentMeta` 目录；只恢复选中页未剪枝的附件，确保冷读历史时 `<mizar-segments>` 章节目录完整。最近 8 份目录在进程内复用，至少 1 MiB 的日志还会生成可删除的同名 `.jsonl.offsets-v2` 文件，按日志大小、修改时间及索引自身的 SHA-256 校验，不替代原日志。分页的 `beforeSeq` 使用上一页的 `oldestSeq`：压缩检查点在逻辑首位，不按其写入序号排序。其他存储后端可实现 `SessionPersistence::load_history`，缺省回退到完整加载。
+按 ID 查找时用目录版本刷新各桶文件名索引，重名仍按最新会话头仲裁。派生索引在列举会话或退出时合并落盘，不在 JSONL 刷盘屏障前定时写入。Bridge 归档分页与章节冷读首次按宽容读取规则建立可见事件偏移表、全量 `SegmentMeta` 目录与已封存章节行偏移；分页只恢复选中页未剪枝的附件，确保冷读历史时 `<mizar-segments>` 章节目录完整；`load_segments` 直接复用缓存索引、`load_segment` 仅按章节 `seq` 范围定位并跳过图片 blob 解码。最近 8 份目录在进程内复用，至少 1 MiB 的日志还会生成可删除的同名 `.jsonl.offsets-v3` 文件，按日志大小、修改时间及索引自身的 SHA-256 校验，不替代原日志。分页的 `beforeSeq` 使用上一页的 `oldestSeq`：压缩检查点在逻辑首位，不按其写入序号排序。其他存储后端可实现 `SessionPersistence::load_history` / `load_segments` / `load_segment`，缺省回退到完整加载。
 
 ## 六、Agent 编排与观测
 

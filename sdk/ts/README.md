@@ -48,9 +48,41 @@ The CLI still speaks protocol 1.0. With `isolated: true` sessions stay in memory
 
 ## Host Capabilities
 
-- **27 Forward RPCs & 15 Push Events**: Covers runtime lifecycle, model routing (`reloadRouter`, `llmComplete`), dynamic prompt sections (`setPromptSection` / `removePromptSection`), dynamic host tools (`registerTool` / `unregisterTool` / reverse `setToolInvokeHandler` with `yieldTurn`), and MCP management (`reloadMcp` / `mcpStatus`).
+- **29 Forward RPCs & 17 Push Events**: Covers runtime lifecycle, model routing (`reloadRouter`, `llmComplete`), dynamic prompt sections (`setPromptSection` / `removePromptSection`), dynamic host tools (`registerTool` / `unregisterTool` / reverse `setToolInvokeHandler` with `yieldTurn`), and MCP management (`reloadMcp` / `mcpStatus`).
 - **Multi-Session Isolation & Kernel Redaction**: Call `configureSession` per session to isolate `cwd`, `restrictToWorkspace`, `extraDirs`, `env`, and `secretEnv` (scrubbed by `ToolRuntime` into `[secret:<KEY>]` across outputs, stream previews, and diagnostics, never written to disk).
-- **Delta Policies, Mid-Turn Steer & Lifecycle**: Toggle tools incrementally with `setSessionToolPolicy`, inject mid-turn instructions via `steerTurn`, append notices via `appendNotice`, paginate or cold-read history with `getSessionHistory` (`beforeSeq` / `ifVersion`), monitor or tune context handoff (`getContextPressure` / `setHandoffConfig`), and flush + release OS `flock` leases on idle sessions with `unloadSession`.
+- **Delta Policies, Mid-Turn Steer & Lifecycle**: Toggle tools incrementally with `setSessionToolPolicy`, inject mid-turn instructions via `steerTurn`, append notices via `appendNotice`, paginate or cold-read history with `getSessionHistory` (`beforeSeq` / `ifVersion`), monitor/tune context handoff (`getContextPressure` / `getHandoffConfig` / `setHandoffConfig`), inspect sealed chapters (`listSessionSegments` / `readSessionSegment`), and flush + release OS `flock` leases on idle sessions with `unloadSession`.
+
+## Handoff & Sealed Segments
+
+`mizar bridge` follows host isolation: it does not inherit `handoff.*` overrides from `settings.json`, and `setHandoffConfig()` updates in-memory runtime state only (non-persistent). Hosts with user-saved preferences should call `setHandoffConfig()` after `client.start()`.
+
+```ts
+// Inspect or tune in-memory handoff runtime config
+const current = await client.getHandoffConfig();
+await client.setHandoffConfig({
+  enabled: true,
+  autoHandoff: true,
+  maxContextTokens: 128_000,
+  idleSealMinutes: 60,
+  idleSealMinTokens: 20_000,
+});
+
+// Subscribe to full handoff lifecycle events
+client.on("handoff.start", (ev) => console.log("handoff start:", ev.trigger));
+client.on("handoff.progress", (ev) => console.log("handoff delta:", ev.deltaChars));
+client.on("handoff.end", (ev) => console.log("handoff end:", ev.segmentId, ev.outcome));
+
+// List and read sealed segments (works both while resident and after unloadSession)
+const { segments } = await client.listSessionSegments({ sessionId });
+if (segments.length > 0) {
+  const seg = await client.readSessionSegment({
+    sessionId,
+    segmentId: segments[0].id,
+    detail: "full", // "default" | "tools" | "full"
+  });
+  console.log(seg.meta, seg.digest, seg.content);
+}
+```
 
 ## Binary Discovery Order
 

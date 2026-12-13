@@ -1419,8 +1419,9 @@ fn read_segment_record_with_indices(
                 command,
                 output,
                 exit_code,
+                exclude_from_context,
                 ..
-            } => {
+            } if !*exclude_from_context => {
                 rendered_any = true;
                 let _ = writeln!(
                     out,
@@ -1759,6 +1760,27 @@ impl SessionStore {
             return Ok(None);
         };
         storage.load_history(id, before, limit, version)
+    }
+
+    /// 仅用于未加载的归档；复用存储层章节索引，不将完整会话水合进内存。
+    pub fn archived_segments(&self, id: &str) -> PersistenceResult<Option<Vec<SegmentMeta>>> {
+        let Some(storage) = self.ctx.session_persistence() else {
+            return Ok(None);
+        };
+        storage.load_segments(id)
+    }
+
+    /// 仅用于未加载的归档；按章节范围回读并跳过图片 blob 解码，不水合完整会话。
+    pub fn archived_segment(
+        &self,
+        id: &str,
+        segment_id: &str,
+        detail: SegmentDetail,
+    ) -> PersistenceResult<Option<Result<SegmentReadRecord, String>>> {
+        let Some(storage) = self.ctx.session_persistence() else {
+            return Ok(None);
+        };
+        storage.load_segment(id, segment_id, detail)
     }
 
     /// 只读加载或快照指定会话（不写入内存缓存，也不执行悬挂工具调用修复/落盘）。
