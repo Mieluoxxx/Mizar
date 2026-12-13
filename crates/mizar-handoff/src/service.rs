@@ -449,12 +449,23 @@ impl HandoffRuntime {
         };
 
         let mut assembler = BlockAssembler::new();
+        let mut saw_delta = false;
         let attempt = collect_attempt(&llm, request, &mut assembler, |chunk| {
             let delta_chars = match chunk {
-                StreamChunk::TextDelta { text, .. } => text.chars().count(),
+                StreamChunk::TextDelta { text, .. } => {
+                    saw_delta = true;
+                    text.chars().count()
+                }
                 StreamChunk::ToolCallDelta {
                     arguments_delta, ..
-                } => arguments_delta.chars().count(),
+                } => {
+                    saw_delta = true;
+                    arguments_delta.chars().count()
+                }
+                StreamChunk::BlockEnd {
+                    block: mizar_llm::ContentBlock::ToolCall { arguments, .. },
+                    ..
+                } if !saw_delta => arguments.chars().count(),
                 _ => 0,
             };
             if delta_chars > 0 {

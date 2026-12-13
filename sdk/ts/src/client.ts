@@ -39,6 +39,10 @@ import type {
   SessionHeader,
   SessionHistoryParams,
   SessionHistoryResponse,
+  SessionListSegmentsParams,
+  SessionListSegmentsResponse,
+  SessionReadSegmentParams,
+  SessionReadSegmentResponse,
   SessionSetToolPolicyParams,
   SessionUnloadResponse,
   ToolInvokeHandler,
@@ -524,6 +528,18 @@ export class MizarClient {
     return this.call("session.history", params);
   }
 
+  listSessionSegments(
+    sessionIdOrParams: string | SessionListSegmentsParams,
+  ): Promise<SessionListSegmentsResponse> {
+    const params =
+      typeof sessionIdOrParams === "string" ? { sessionId: sessionIdOrParams } : sessionIdOrParams;
+    return this.call("session.list_segments", params);
+  }
+
+  readSessionSegment(params: SessionReadSegmentParams): Promise<SessionReadSegmentResponse> {
+    return this.call("session.read_segment", params);
+  }
+
   forkSession(params: {
     sessionId: string;
     newId?: string;
@@ -544,6 +560,10 @@ export class MizarClient {
 
   getContextPressure(params: SessionContextPressureParams): Promise<ContextPressureReport> {
     return this.call("session.context_pressure", params);
+  }
+
+  getHandoffConfig(): Promise<HandoffConfigResponse> {
+    return this.call("handoff.set_config", {});
   }
 
   setHandoffConfig(params: HandoffSetConfigParams): Promise<HandoffConfigResponse> {

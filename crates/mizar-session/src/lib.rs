@@ -168,7 +168,7 @@ impl TurnHistory {
                 self.projected = 0;
             }
             for &idx in &indices[self.projected..] {
-                if let Some(message) = project_entry_message(log, &log[idx], pruned) {
+                if let Some(message) = project_entry_message(log, &log[idx], pruned, None) {
                     self.messages.push(message.into());
                 }
             }
@@ -911,224 +911,23 @@ impl Session {
 
     /// 渲染 `session://current#index` 章节索引视图。
     pub fn render_segment_index(&self) -> String {
-        let segments = self.list_segments();
-        if segments.is_empty() {
-            return "No sealed handoff segments in this session yet.".to_owned();
-        }
-        let mut out = format!(
-            "Session {} — Sealed Handoff Segments ({}):\n",
-            self.id,
-            segments.len()
-        );
-        for seg in &segments {
-            let tags = if seg.tags.is_empty() {
-                "-".to_owned()
-            } else {
-                seg.tags.join(", ")
-            };
-            let _ = writeln!(
-                out,
-                "- {} [{}] {} | tags: [{}] | seq: {}..{} | uri: session://current#{}",
-                seg.id,
-                seg.kind.as_str(),
-                seg.title,
-                tags,
-                seg.seq_start,
-                seg.seq_end,
-                seg.id
-            );
-        }
-        out.push_str("\nUse read(\"session://current#<id>\") for conversation text, or append ?detail=tools / ?detail=full.");
-        out
+        render_segment_index_for(&self.id, &self.list_segments())
+    }
+
+    /// 读取指定已封存段的结构化元数据、硬事实摘要与渲染正文（绕过 `sealed_up_to_seq` 投影截断）。
+    pub fn read_segment_record(
+        &self,
+        segment_id: &str,
+        detail: SegmentDetail,
+    ) -> Result<SegmentReadRecord, String> {
+        let inner = self.inner.lock().unwrap();
+        read_segment_record_with_indices(&inner.log, &inner.handoff_indices, segment_id, detail)
     }
 
     /// 读取指定已封存段（绕过 `sealed_up_to_seq` 投影截断，直接读取原始 append-only 日志）。
     pub fn read_segment(&self, segment_id: &str, detail: SegmentDetail) -> Result<String, String> {
-        let inner = self.inner.lock().unwrap();
-        let handoff_entry = inner
-            .handoff_indices
-            .iter()
-            .map(|&idx| &inner.log[idx])
-            .find(|entry| {
-                matches!(
-                    &entry.event,
-                    SessionEvent::Handoff { meta, .. } if meta.id == segment_id
-                )
-            })
-            .ok_or_else(|| {
-                let known: Vec<&str> = inner
-                    .handoff_indices
-                    .iter()
-                    .filter_map(|&idx| match &inner.log[idx].event {
-                        SessionEvent::Handoff { meta, .. } => Some(meta.id.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                if known.is_empty() {
-                    format!("Unknown segment '{segment_id}': this session has no sealed handoff segments yet.")
-                } else {
-                    format!(
-                        "Unknown segment '{segment_id}'. Available segments: {}",
-                        known.join(", ")
-                    )
-                }
-            })?;
-
-        let SessionEvent::Handoff {
-            meta,
-            summary,
-            next_step,
-            digest,
-            ..
-        } = &handoff_entry.event
-        else {
-            unreachable!();
-        };
-
-        let mut out = String::new();
-        let _ = writeln!(out, "# {} — {}", meta.id, meta.title);
-        let tags = if meta.tags.is_empty() {
-            "-".to_owned()
-        } else {
-            meta.tags.join(", ")
-        };
-        let _ = writeln!(
-            out,
-            "Kind: {} | Tags: [{}] | Seq: {}..{} | Detail: {}",
-            meta.kind.as_str(),
-            tags,
-            meta.seq_start,
-            meta.seq_end,
-            detail.as_str()
-        );
-        let _ = writeln!(out, "\n## Handoff Summary\n{}", summary.trim());
-        if let Some(next) = next_step
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let _ = writeln!(out, "\n## Next Step\n{next}");
-        }
-        if !digest.modified_files.is_empty() {
-            out.push_str("\n## Modified Files\n");
-            for path in &digest.modified_files {
-                let _ = writeln!(out, "- {path}");
-            }
-        }
-        if !digest.commands_run.is_empty() {
-            out.push_str("\n## Commands Run\n");
-            for cmd in &digest.commands_run {
-                let _ = writeln!(out, "- {cmd}");
-            }
-        }
-
-        out.push_str("\n## Transcript\n");
-        let mut rendered_any = false;
-        for entry in &inner.log {
-            if entry.seq < meta.seq_start || entry.seq > meta.seq_end {
-                continue;
-            }
-            if entry.seq == handoff_entry.seq {
-                continue;
-            }
-            match &entry.event {
-                SessionEvent::User { text, images, .. } => {
-                    rendered_any = true;
-                    let _ = writeln!(out, "\n[seq {} | user]", entry.seq);
-                    out.push_str(text.trim_end());
-                    out.push('\n');
-                    if !images.is_empty() {
-                        let _ = writeln!(out, "({} image attachment(s))", images.len());
-                    }
-                }
-                SessionEvent::ContextNotice { source, text, .. }
-                    if matches!(detail, SegmentDetail::Full) =>
-                {
-                    rendered_any = true;
-                    let _ = writeln!(out, "\n[seq {} | notice:{source}]", entry.seq);
-                    out.push_str(text.trim_end());
-                    out.push('\n');
-                }
-                SessionEvent::Assistant { blocks, .. } => {
-                    let mut buf = String::new();
-                    for block in blocks {
-                        match block {
-                            ContentBlock::Text { text } if !text.trim().is_empty() => {
-                                buf.push_str(text.trim_end());
-                                buf.push('\n');
-                            }
-                            ContentBlock::Reasoning { text }
-                                if matches!(detail, SegmentDetail::Full)
-                                    && !text.trim().is_empty() =>
-                            {
-                                let _ =
-                                    writeln!(buf, "<reasoning>\n{}\n</reasoning>", text.trim_end());
-                            }
-                            ContentBlock::ToolCall {
-                                name, arguments, ..
-                            } if matches!(detail, SegmentDetail::Tools | SegmentDetail::Full) => {
-                                let preview = if matches!(detail, SegmentDetail::Full) {
-                                    arguments.as_str()
-                                } else {
-                                    truncate_chars(arguments, 240)
-                                };
-                                let _ = writeln!(buf, "[tool_call {name}] {preview}");
-                            }
-                            _ => {}
-                        }
-                    }
-                    if !buf.is_empty() {
-                        rendered_any = true;
-                        let _ = writeln!(out, "\n[seq {} | assistant]", entry.seq);
-                        out.push_str(&buf);
-                    }
-                }
-                SessionEvent::ToolResult {
-                    name,
-                    content,
-                    is_error,
-                    ..
-                } if matches!(detail, SegmentDetail::Tools | SegmentDetail::Full) => {
-                    rendered_any = true;
-                    let status = if *is_error { "error" } else { "ok" };
-                    let _ = writeln!(out, "\n[seq {} | tool_result:{name} ({status})]", entry.seq);
-                    if matches!(detail, SegmentDetail::Full) {
-                        out.push_str(content.trim_end());
-                    } else {
-                        out.push_str(truncate_chars(content.trim_end(), 400));
-                    }
-                    out.push('\n');
-                }
-                SessionEvent::BashExecution {
-                    command,
-                    output,
-                    exit_code,
-                    ..
-                } => {
-                    rendered_any = true;
-                    let _ = writeln!(
-                        out,
-                        "\n[seq {} | bash] `{command}` (exit={exit_code:?})",
-                        entry.seq
-                    );
-                    if matches!(detail, SegmentDetail::Tools | SegmentDetail::Full)
-                        && !output.trim().is_empty()
-                    {
-                        if matches!(detail, SegmentDetail::Full) {
-                            out.push_str(output.trim_end());
-                        } else {
-                            out.push_str(truncate_chars(output.trim_end(), 400));
-                        }
-                        out.push('\n');
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !rendered_any {
-            out.push_str("(no transcript entries recorded in this seq range)\n");
-        }
-        Ok(out)
+        self.read_segment_record(segment_id, detail)
+            .map(|rec| rec.content)
     }
 
     /// 追加一批锁存的投影层工具输出剪枝记录（不修改原始 `ToolResult` 事件）。
@@ -1293,7 +1092,7 @@ impl Session {
         limit: Option<usize>,
     ) -> HistoryPage {
         self.with_visible_and_pruned(|log, indices, pruned| {
-            project_history_page_from_indices(log, indices, pruned, before_seq, limit)
+            project_history_page_from_indices(log, indices, pruned, before_seq, limit, None)
         })
     }
 }
@@ -1320,7 +1119,28 @@ pub fn project_history_page(
 ) -> HistoryPage {
     let indices = collect_visible_indices(log);
     let pruned_map = collect_pruned_map(log);
-    project_history_page_from_indices(log, &indices, &pruned_map, before_seq, limit)
+    project_history_page_from_indices(log, &indices, &pruned_map, before_seq, limit, None)
+}
+
+/// 与 [`project_history_page`] 相同，但允许归档冷读传入全量 `SegmentMeta` 目录，
+/// 避免仅加载最新检查点单页时 `<mizar-segments>` 丢失更早的已封存章节。
+pub fn project_history_page_with_segments(
+    log: &[SessionEntry],
+    before_seq: Option<u64>,
+    limit: Option<usize>,
+    all_segments: &[SegmentMeta],
+) -> HistoryPage {
+    let indices = collect_visible_indices(log);
+    let pruned_map = collect_pruned_map(log);
+    let override_segments = (!all_segments.is_empty()).then_some(all_segments);
+    project_history_page_from_indices(
+        log,
+        &indices,
+        &pruned_map,
+        before_seq,
+        limit,
+        override_segments,
+    )
 }
 
 /// 按可见顺序截取历史页。首项可能是晚于保留消息写入的检查点，只有尾部保证按 seq 升序。
@@ -1361,6 +1181,274 @@ impl SegmentDetail {
             Self::Full => "full",
         }
     }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "default" | "summary" => Some(Self::Default),
+            "tools" => Some(Self::Tools),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
+/// 读取已封存章节时的结构化返回：同时提供目录元数据、确定性硬事实摘要与渲染正文。
+#[derive(Debug, Clone)]
+pub struct SegmentReadRecord {
+    pub meta: SegmentMeta,
+    pub digest: HandoffDigest,
+    pub content: String,
+}
+
+/// 从完整事件流中按时间升序提取全部已封存章节目录（可供归档只读冷读复用）。
+pub fn list_segments_from_entries(log: &[SessionEntry]) -> Vec<SegmentMeta> {
+    log.iter()
+        .filter_map(|entry| match &entry.event {
+            SessionEvent::Handoff { meta, .. } => Some(meta.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 渲染 `session://current#index` 章节索引文本。
+pub fn render_segment_index_for(session_id: &str, segments: &[SegmentMeta]) -> String {
+    if segments.is_empty() {
+        return "No sealed handoff segments in this session yet.".to_owned();
+    }
+    let mut out = format!(
+        "Session {session_id} — Sealed Handoff Segments ({}):\n",
+        segments.len()
+    );
+    for seg in segments {
+        let tags = if seg.tags.is_empty() {
+            "-".to_owned()
+        } else {
+            seg.tags.join(", ")
+        };
+        let _ = writeln!(
+            out,
+            "- {} [{}] {} | tags: [{}] | seq: {}..{} | uri: session://current#{}",
+            seg.id,
+            seg.kind.as_str(),
+            seg.title,
+            tags,
+            seg.seq_start,
+            seg.seq_end,
+            seg.id
+        );
+    }
+    out.push_str("\nUse read(\"session://current#<id>\") for conversation text, or append ?detail=tools / ?detail=full.");
+    out
+}
+
+/// 从完整事件流中读取指定已封存段的结构化记录与渲染正文（可供归档只读冷读复用）。
+pub fn read_segment_record_from_entries(
+    log: &[SessionEntry],
+    segment_id: &str,
+    detail: SegmentDetail,
+) -> Result<SegmentReadRecord, String> {
+    let handoff_indices: Vec<usize> = log
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| {
+            matches!(entry.event, SessionEvent::Handoff { .. }).then_some(idx)
+        })
+        .collect();
+    read_segment_record_with_indices(log, &handoff_indices, segment_id, detail)
+}
+
+fn read_segment_record_with_indices(
+    log: &[SessionEntry],
+    handoff_indices: &[usize],
+    segment_id: &str,
+    detail: SegmentDetail,
+) -> Result<SegmentReadRecord, String> {
+    let handoff_entry = handoff_indices
+        .iter()
+        .map(|&idx| &log[idx])
+        .find(|entry| {
+            matches!(
+                &entry.event,
+                SessionEvent::Handoff { meta, .. } if meta.id == segment_id
+            )
+        })
+        .ok_or_else(|| {
+            let known: Vec<&str> = handoff_indices
+                .iter()
+                .filter_map(|&idx| match &log[idx].event {
+                    SessionEvent::Handoff { meta, .. } => Some(meta.id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if known.is_empty() {
+                format!(
+                    "Unknown segment '{segment_id}': this session has no sealed handoff segments yet."
+                )
+            } else {
+                format!(
+                    "Unknown segment '{segment_id}'. Available segments: {}",
+                    known.join(", ")
+                )
+            }
+        })?;
+
+    let SessionEvent::Handoff {
+        meta,
+        summary,
+        next_step,
+        digest,
+        ..
+    } = &handoff_entry.event
+    else {
+        unreachable!();
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(out, "# {} — {}", meta.id, meta.title);
+    let tags = if meta.tags.is_empty() {
+        "-".to_owned()
+    } else {
+        meta.tags.join(", ")
+    };
+    let _ = writeln!(
+        out,
+        "Kind: {} | Tags: [{}] | Seq: {}..{} | Detail: {}",
+        meta.kind.as_str(),
+        tags,
+        meta.seq_start,
+        meta.seq_end,
+        detail.as_str()
+    );
+    let _ = writeln!(out, "\n## Handoff Summary\n{}", summary.trim());
+    if let Some(next) = next_step
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = writeln!(out, "\n## Next Step\n{next}");
+    }
+    if !digest.modified_files.is_empty() {
+        out.push_str("\n## Modified Files\n");
+        for path in &digest.modified_files {
+            let _ = writeln!(out, "- {path}");
+        }
+    }
+    if !digest.commands_run.is_empty() {
+        out.push_str("\n## Commands Run\n");
+        for cmd in &digest.commands_run {
+            let _ = writeln!(out, "- {cmd}");
+        }
+    }
+
+    out.push_str("\n## Transcript\n");
+    let mut rendered_any = false;
+    for entry in log {
+        if entry.seq < meta.seq_start || entry.seq > meta.seq_end {
+            continue;
+        }
+        if entry.seq == handoff_entry.seq {
+            continue;
+        }
+        match &entry.event {
+            SessionEvent::User { text, images, .. } => {
+                rendered_any = true;
+                let _ = writeln!(out, "\n[seq {} | user]", entry.seq);
+                out.push_str(text.trim_end());
+                out.push('\n');
+                if !images.is_empty() {
+                    let _ = writeln!(out, "({} image attachment(s))", images.len());
+                }
+            }
+            SessionEvent::ContextNotice { source, text, .. }
+                if matches!(detail, SegmentDetail::Full) =>
+            {
+                rendered_any = true;
+                let _ = writeln!(out, "\n[seq {} | notice:{source}]", entry.seq);
+                out.push_str(text.trim_end());
+                out.push('\n');
+            }
+            SessionEvent::Assistant { blocks, .. } => {
+                let mut buf = String::new();
+                for block in blocks {
+                    match block {
+                        ContentBlock::Text { text } if !text.trim().is_empty() => {
+                            buf.push_str(text.trim_end());
+                            buf.push('\n');
+                        }
+                        ContentBlock::Reasoning { text }
+                            if matches!(detail, SegmentDetail::Full) && !text.trim().is_empty() =>
+                        {
+                            let _ = writeln!(buf, "<reasoning>\n{}\n</reasoning>", text.trim_end());
+                        }
+                        ContentBlock::ToolCall {
+                            name, arguments, ..
+                        } if matches!(detail, SegmentDetail::Tools | SegmentDetail::Full) => {
+                            let preview = if matches!(detail, SegmentDetail::Full) {
+                                arguments.as_str()
+                            } else {
+                                truncate_chars(arguments, 240)
+                            };
+                            let _ = writeln!(buf, "[tool_call {name}] {preview}");
+                        }
+                        _ => {}
+                    }
+                }
+                if !buf.is_empty() {
+                    rendered_any = true;
+                    let _ = writeln!(out, "\n[seq {} | assistant]", entry.seq);
+                    out.push_str(&buf);
+                }
+            }
+            SessionEvent::ToolResult {
+                name,
+                content,
+                is_error,
+                ..
+            } if matches!(detail, SegmentDetail::Tools | SegmentDetail::Full) => {
+                rendered_any = true;
+                let status = if *is_error { "error" } else { "ok" };
+                let _ = writeln!(out, "\n[seq {} | tool_result:{name} ({status})]", entry.seq);
+                if matches!(detail, SegmentDetail::Full) {
+                    out.push_str(content.trim_end());
+                } else {
+                    out.push_str(truncate_chars(content.trim_end(), 400));
+                }
+                out.push('\n');
+            }
+            SessionEvent::BashExecution {
+                command,
+                output,
+                exit_code,
+                ..
+            } => {
+                rendered_any = true;
+                let _ = writeln!(
+                    out,
+                    "\n[seq {} | bash] `{command}` (exit={exit_code:?})",
+                    entry.seq
+                );
+                if matches!(detail, SegmentDetail::Tools | SegmentDetail::Full)
+                    && !output.trim().is_empty()
+                {
+                    if matches!(detail, SegmentDetail::Full) {
+                        out.push_str(output.trim_end());
+                    } else {
+                        out.push_str(truncate_chars(output.trim_end(), 400));
+                    }
+                    out.push('\n');
+                }
+            }
+            _ => {}
+        }
+    }
+    if !rendered_any {
+        out.push_str("(no transcript entries recorded in this seq range)\n");
+    }
+    Ok(SegmentReadRecord {
+        meta: meta.clone(),
+        digest: digest.clone(),
+        content: out,
+    })
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> &str {
@@ -1376,12 +1464,14 @@ fn project_history_page_from_indices(
     pruned_map: &HashMap<u64, String>,
     before_seq: Option<u64>,
     limit: Option<usize>,
+    segments_override: Option<&[SegmentMeta]>,
 ) -> HistoryPage {
     let (page, has_more) = history_page_slice(indices, before_seq, limit, |&i| log[i].seq);
     let mut all = Vec::with_capacity(page.len());
     for &idx in page {
         let entry = &log[idx];
-        if let Some((message, source, metadata)) = project_entry_for_history(log, entry, pruned_map)
+        if let Some((message, source, metadata)) =
+            project_entry_for_history(log, entry, pruned_map, segments_override)
         {
             all.push(HistoryMessage {
                 seq: entry.seq,
@@ -1404,6 +1494,7 @@ fn project_entry_message(
     log: &[SessionEntry],
     entry: &SessionEntry,
     pruned_map: &HashMap<u64, String>,
+    segments_override: Option<&[SegmentMeta]>,
 ) -> Option<Message> {
     match &entry.event {
         SessionEvent::User { text, images, .. }
@@ -1432,13 +1523,23 @@ fn project_entry_message(
             digest,
             ..
         } => {
-            let segments = collect_segments_up_to(log, entry.seq);
+            let owned_segments;
+            let segments: &[SegmentMeta] = match segments_override {
+                Some(all) => match all.iter().position(|seg| seg.id == meta.id) {
+                    Some(pos) => &all[..=pos],
+                    None => all,
+                },
+                None => {
+                    owned_segments = collect_segments_up_to(log, entry.seq);
+                    &owned_segments
+                }
+            };
             Some(Message::user(render_handoff_message(
                 meta,
                 summary,
                 next_step.as_deref(),
                 digest,
-                &segments,
+                segments,
             )))
         }
         SessionEvent::BashExecution {
@@ -1482,8 +1583,9 @@ fn project_entry_for_history(
     log: &[SessionEntry],
     entry: &SessionEntry,
     pruned_map: &HashMap<u64, String>,
+    segments_override: Option<&[SegmentMeta]>,
 ) -> Option<(Message, Option<String>, Option<serde_json::Value>)> {
-    let message = project_entry_message(log, entry, pruned_map)?;
+    let message = project_entry_message(log, entry, pruned_map, segments_override)?;
     let (source, metadata) = match &entry.event {
         SessionEvent::User { metadata, .. } => (None, metadata.clone()),
         SessionEvent::ContextNotice { source, .. } => (Some(source.clone()), None),
@@ -1492,11 +1594,13 @@ fn project_entry_for_history(
             next_step,
             tokens_before,
             tokens_after,
+            digest,
             ..
         } => (
             Some("handoff".to_owned()),
             Some(serde_json::json!({
                 "handoff": meta,
+                "digest": digest,
                 "nextStep": next_step,
                 "tokensBefore": tokens_before,
                 "tokensAfter": tokens_after,
@@ -1514,7 +1618,7 @@ fn project_messages(
 ) -> Vec<Message> {
     let mut messages = Vec::with_capacity(indices.len());
     for &idx in indices {
-        if let Some(message) = project_entry_message(log, &log[idx], pruned_map) {
+        if let Some(message) = project_entry_message(log, &log[idx], pruned_map, None) {
             messages.push(message);
         }
     }

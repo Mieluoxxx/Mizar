@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use mizar_llm_types::sha256_hex;
 use mizar_session::persistence::ArchivedHistory;
 use mizar_session::{
-    HistoryPage, PersistenceError, PersistenceResult, SessionEntry, SessionEvent, SessionHeader,
-    history_page_slice, project_history_page,
+    HistoryPage, PersistenceError, PersistenceResult, SegmentMeta, SessionEntry, SessionEvent,
+    SessionHeader, history_page_slice, project_history_page_with_segments,
 };
 use serde_json::Value;
 
@@ -24,13 +24,22 @@ pub(crate) struct Offsets {
     rows: Vec<(u64, u64)>,
     #[serde(skip)]
     checkpoint: Option<(u64, u64, u64)>,
+    #[serde(default)]
+    segments: Vec<SegmentMeta>,
+    #[serde(skip)]
+    segments_by_seq: Vec<(u64, SegmentMeta)>,
     pruned: HashMap<u64, (u64, String)>,
 }
 
 impl Offsets {
     pub fn observe(&mut self, seq: u64, offset: u64, event: &SessionEvent) {
         match event {
-            SessionEvent::Handoff { first_kept_seq, .. } => {
+            SessionEvent::Handoff {
+                meta,
+                first_kept_seq,
+                ..
+            } => {
+                self.segments_by_seq.push((seq, meta.clone()));
                 if self.checkpoint.is_none_or(|(last, ..)| seq > last) {
                     self.checkpoint = Some((seq, offset, *first_kept_seq));
                 }
@@ -91,7 +100,7 @@ impl Offsets {
             }
             entries.push(SessionEntry { seq, ts, event });
         }
-        let mut page = project_history_page(&entries, None, None);
+        let mut page = project_history_page_with_segments(&entries, None, None, &self.segments);
         page.has_more = has_more;
         Ok(page)
     }
@@ -112,7 +121,7 @@ impl Snapshot {
         if stamp.file_size < Self::DISK_THRESHOLD {
             return None;
         }
-        let bytes = fs::read(path.with_extension("jsonl.offsets-v1")).ok()?;
+        let bytes = fs::read(path.with_extension("jsonl.offsets-v2")).ok()?;
         // 对原始 JSON 字节校验，缺行、剪枝信息损坏或旧版无摘要时均回退到日志。
         let (digest, json) = bytes.split_at_checked(64)?;
         if digest != sha256_hex(json).as_bytes() {
@@ -140,7 +149,7 @@ impl Snapshot {
         };
         if file.write_all(sha256_hex(&json).as_bytes()).is_ok()
             && file.write_all(&json).is_ok()
-            && fs::rename(&temp, path.with_extension("jsonl.offsets-v1")).is_ok()
+            && fs::rename(&temp, path.with_extension("jsonl.offsets-v2")).is_ok()
         {
             return;
         }
@@ -205,6 +214,14 @@ impl HistoryCache {
                         continue;
                     }
                     offsets.rows.sort_unstable_by_key(|&(seq, _)| seq);
+                    offsets
+                        .segments_by_seq
+                        .sort_unstable_by_key(|(seq, _)| *seq);
+                    offsets.segments = offsets
+                        .segments_by_seq
+                        .drain(..)
+                        .map(|(_, meta)| meta)
+                        .collect();
                     if let Some((seq, offset, first)) = offsets.checkpoint.take() {
                         let cut = offsets.rows.partition_point(|r| r.0 < first);
                         offsets.rows.splice(..cut, [(seq, offset)]);

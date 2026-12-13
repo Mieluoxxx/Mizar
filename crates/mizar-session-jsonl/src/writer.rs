@@ -639,11 +639,13 @@ pub(crate) fn run_indexed_writer(
                                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                                     Err(err) => return Err(err.into()),
                                 }
-                                let offsets = path.with_file_name(format!(
-                                    "{}.offsets-v1",
-                                    path.file_name().unwrap_or_default().to_string_lossy()
-                                ));
-                                let _ = std::fs::remove_file(offsets);
+                                let file_name =
+                                    path.file_name().unwrap_or_default().to_string_lossy();
+                                for suffix in ["offsets-v1", "offsets-v2"] {
+                                    let offsets =
+                                        path.with_file_name(format!("{file_name}.{suffix}"));
+                                    let _ = std::fs::remove_file(offsets);
+                                }
                                 state.index.forget_file(&path);
                             }
                             let lock_path = state
