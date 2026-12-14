@@ -552,6 +552,112 @@ pub fn extract_inline_meta(
     }
 }
 
+pub const CODEMODE_FAILURE_LINES: usize = 16;
+
+/// Leave room for both the label and the last value of a long log line.
+pub fn truncate_middle_display(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if text
+        .chars()
+        .filter_map(UnicodeWidthChar::width)
+        .sum::<usize>()
+        <= width
+    {
+        return text.to_owned();
+    }
+    if width < 3 {
+        return truncate_display(text, width);
+    }
+    let left = width * 2 / 3;
+    let mut head = truncate_display(text, left + 1);
+    let tail = truncate_display_chars(text.chars().rev(), width - left);
+    // Both slices include an ellipsis at the cut. Keep only the first one.
+    head.extend(tail.chars().rev().skip(1));
+    head
+}
+
+/// Live events have lengths so script text cannot masquerade as a section heading.
+fn codemode_failure_preview(content: &str, details: Option<&Value>) -> Option<String> {
+    let body = content
+        .strip_prefix("[ERROR ")
+        .and_then(|s| s.split_once('\n'))
+        .map_or(content, |(_, body)| body);
+    let lines: Vec<_> = body.lines().collect();
+    let (summary, error, logs) =
+        if let Some(layout) = details.and_then(|v| v.get("failure_sections")) {
+            let count = |key: &str| usize::try_from(layout.get(key)?.as_u64()?).ok();
+            let (summary, rest) = lines.split_at_checked(count("summary_lines")?)?;
+            // Each subsequent section starts with a blank line and a heading.
+            let (error, rest) = rest.get(2..)?.split_at_checked(count("error_lines")?)?;
+            let logs = match count("output_lines")? {
+                0 => &[][..],
+                n => rest.get(2..)?.get(..n)?,
+            };
+            (summary, error, logs)
+        } else {
+            // JSONL replay and older runtimes only have the plain-text receipt.
+            let start = lines.iter().position(|l| *l == "Script error:")?;
+            let rest = &lines[start + 1..];
+            let rest = match rest.last() {
+                Some(line) if line.starts_with("[Truncated") => &rest[..rest.len() - 1],
+                _ => rest,
+            };
+            let end = rest
+                .windows(2)
+                .position(|pair| pair == ["", "Full script error:"])
+                .unwrap_or(rest.len());
+            let rest = &rest[..end];
+            let (error, logs) = rest
+                .windows(2)
+                .position(|pair| pair == ["", "Script output:"])
+                .map_or((rest, &[][..]), |i| (&rest[..i], &rest[i + 2..]));
+            (&lines[..start], error, logs)
+        };
+    let nonempty = |s: &&str| !s.trim().is_empty();
+    let error: Vec<_> = error.iter().copied().filter(nonempty).collect();
+    let logs: Vec<_> = logs.iter().copied().filter(nonempty).collect();
+    let clip = |s: &str| truncate_middle_display(s, MAX_PREVIEW_LINE_COLS);
+    // Keep three summary lines, the error and up to five recent logs. Reuse spare
+    // rows for the stack, older output and finally the individual nested calls.
+    let available = CODEMODE_FAILURE_LINES - 1 - usize::from(!logs.is_empty());
+    let error_rows = error.len().min(available - 3 - logs.len().min(5));
+    let log_rows = logs.len().min(available - 3 - error_rows);
+    let mut out: Vec<_> = summary
+        .iter()
+        .copied()
+        .filter(nonempty)
+        .take(available - error_rows - log_rows)
+        .map(clip)
+        .collect();
+    out.push("Script error:".into());
+    let omitted = error.len() > error_rows;
+    out.extend(
+        error
+            .into_iter()
+            .take(error_rows - usize::from(omitted))
+            .map(clip),
+    );
+    if omitted {
+        out.push(ui_text("⋯ 已省略部分错误信息", "... error details omitted").to_string());
+    }
+    if !logs.is_empty() {
+        let skip = logs.len() - log_rows;
+        out.push(if skip == 0 {
+            "Script output:".into()
+        } else {
+            ui_format!(
+                "Script output:（已折叠前 {} 行）",
+                "Script output: ({} earlier lines folded)",
+                skip
+            )
+        });
+        out.extend(logs.into_iter().skip(skip).map(clip));
+    }
+    Some(out.join("\n"))
+}
+
 pub fn summarize_tool_result(
     name: &str,
     content: &str,
@@ -559,6 +665,12 @@ pub fn summarize_tool_result(
     is_error: bool,
 ) -> String {
     if is_error {
+        if name == "codemode"
+            && content.lines().nth(CODEMODE_FAILURE_LINES).is_some()
+            && let Some(preview) = codemode_failure_preview(content, details)
+        {
+            return preview;
+        }
         if name == "bash" {
             let tail = preview_tail(bash_output_lines(content, true), 4);
             return if tail.is_empty() {
