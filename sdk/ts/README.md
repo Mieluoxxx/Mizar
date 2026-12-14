@@ -4,10 +4,10 @@ Official zero-runtime-dependency TypeScript SDK for driving the Mizar long-lived
 
 ## Installation
 
-Install directly from a Mizar GitHub Release tarball (for example `v0.3.2`):
+Install directly from a Mizar GitHub Release tarball (for example `v0.3.3`):
 
 ```sh
-pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.3.2/mizar-sdk-v0.3.2.tgz
+pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.3.3/mizar-sdk-v0.3.3.tgz
 ```
 
 Pre-download and SHA-256 verify the matching `mizar` binary for your platform:
