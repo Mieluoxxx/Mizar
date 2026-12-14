@@ -112,7 +112,6 @@ impl Tool {
     async fn install(&self) -> InstallResult {
         let target = match (env::consts::OS, env::consts::ARCH) {
             ("macos", "aarch64") => "aarch64-apple-darwin",
-            ("macos", "x86_64") => "x86_64-apple-darwin",
             ("linux", "aarch64") => "aarch64-unknown-linux-musl",
             ("linux", "x86_64") => "x86_64-unknown-linux-musl",
             (os, arch) => {
@@ -142,9 +141,7 @@ impl Tool {
             .then_some(mirror);
         let client = || Client::builder().user_agent(format!("mizar/{}", current_version()));
 
-        let version = if self.name == "fd" && target == "x86_64-apple-darwin" {
-            "10.3.0".into()
-        } else {
+        let version = {
             let client = client()
                 .redirect(Policy::none())
                 .timeout(HEADER_TIMEOUT)

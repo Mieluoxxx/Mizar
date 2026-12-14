@@ -214,7 +214,7 @@ pub async fn fetch_latest_tag(
 
 /// TUI 启动后在后台静默检查更新；断网、超时或无新版均返回 `None`。
 pub async fn check_for_new_version() -> Option<String> {
-    if is_version_check_disabled() {
+    if is_version_check_disabled() || detect_release_target().is_err() {
         return None;
     }
     let client = build_release_client(VERSION_CHECK_TIMEOUT).ok()?;
@@ -243,7 +243,7 @@ pub struct UpdateOptions {
 pub fn detect_release_target() -> Result<&'static str, String> {
     match (env::consts::OS, env::consts::ARCH) {
         ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
-        ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
+        ("macos", "x86_64") => Err("macOS 预编译包仅支持 Apple Silicon。Intel Mac 请从源码构建，或使用 v0.3.4 的历史发行包。".to_string()),
         ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
         ("linux", "aarch64") => Ok("aarch64-unknown-linux-gnu"),
         _ => Err(
@@ -452,6 +452,7 @@ pub async fn run_update_with_base_and_exe(
         return Err("当前处于离线模式（MIZAR_OFFLINE），无法检查或下载更新".to_string());
     }
 
+    let target_triple = detect_release_target()?;
     let client = build_release_client(DOWNLOAD_TIMEOUT)?;
     let target_tag = match &opts.version {
         Some(v) => normalize_tag(v),
@@ -490,7 +491,6 @@ pub async fn run_update_with_base_and_exe(
     // 下载大文件前先试探目录写权限，避免白下几十 MB 后才报权限错误
     drop(StagingDirGuard::create_in(exe_dir, "mizar-update")?);
 
-    let target_triple = detect_release_target()?;
     let archive_name = format!("mizar-{target_tag}-{target_triple}.tar.gz");
     let base = base_url.trim_end_matches('/');
     let checksums_url = format!("{base}/releases/download/{target_tag}/checksums.txt");

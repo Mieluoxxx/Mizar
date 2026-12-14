@@ -10,6 +10,8 @@ Install directly from a Mizar GitHub Release tarball (for example `v0.3.4`):
 pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.3.4/mizar-sdk-v0.3.4.tgz
 ```
 
+Prebuilt downloads support Apple Silicon with native arm64 Node.js and Linux on x64 or arm64. For a local source build, set `MIZAR_BIN` to the executable path.
+
 Pre-download and SHA-256 verify the matching `mizar` binary for your platform:
 
 ```sh
