@@ -108,9 +108,14 @@ impl Plugin for ApprovalGatePlugin {
 
 /// 判断给定工具在 `Ask` 模式下是否需要向用户请求交互审批（只读工具自动豁免）。
 pub fn tool_needs_approval(ctx: &Context, tool_name: &str) -> bool {
-    !ctx.get::<ToolRuntime>("tools").is_some_and(|rt| {
-        rt.has_matching_tool(|tool| tool.name == tool_name && tool.annotations.read_only)
-    })
+    let args = serde_json::Value::Null;
+    tool_call_needs_approval(ctx, tool_name, &args)
+}
+
+/// 按具体参数判断工具调用是否需要审批：静态只读或按参数只读回调通过时豁免。
+pub fn tool_call_needs_approval(ctx: &Context, tool_name: &str, args: &serde_json::Value) -> bool {
+    !ctx.get::<ToolRuntime>("tools")
+        .is_some_and(|rt| rt.is_tool_call_read_only(tool_name, args))
 }
 
 /// 注册 `tools/pre-execute` 审批瀑布流钩子，并通过 `mpsc::UnboundedSender<ClientEvent>` 投递弹窗请求。
@@ -148,7 +153,7 @@ where
                 let needs_prompt = snap_lock.read().ok().is_some_and(|g| {
                     g.mode == ApprovalMode::Ask
                         && !g.always_allowed.contains(&exec.name)
-                        && tool_needs_approval(&ctx_inner, &exec.name)
+                        && tool_call_needs_approval(&ctx_inner, &exec.name, &exec.args)
                 });
                 if !needs_prompt {
                     return next.call(exec).await;

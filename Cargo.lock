@@ -1616,6 +1616,7 @@ dependencies = [
  "mizar-agent-spine",
  "mizar-handoff",
  "mizar-image",
+ "mizar-jobs",
  "mizar-llm",
  "mizar-llm-router",
  "mizar-llm-types",
@@ -1661,6 +1662,7 @@ dependencies = [
  "mizar-codemode",
  "mizar-handoff",
  "mizar-instructions",
+ "mizar-jobs",
  "mizar-llm",
  "mizar-llm-router",
  "mizar-mcp",
@@ -1689,6 +1691,7 @@ dependencies = [
  "mizar-agent-spine",
  "mizar-codemode",
  "mizar-handoff",
+ "mizar-jobs",
  "mizar-llm",
  "mizar-llm-router",
  "mizar-llm-types",
@@ -1801,6 +1804,21 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio-util",
+]
+
+[[package]]
+name = "mizar-jobs"
+version = "0.3.2"
+dependencies = [
+ "cordis",
+ "mizar-agent-loop",
+ "mizar-session",
+ "mizar-tools",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]
@@ -2032,6 +2050,7 @@ dependencies = [
  "libc",
  "memchr",
  "mizar-image",
+ "mizar-jobs",
  "mizar-session",
  "mizar-system-prompt",
  "mizar-tools",
@@ -2084,6 +2103,7 @@ dependencies = [
  "mizar-client",
  "mizar-client-core",
  "mizar-instructions",
+ "mizar-jobs",
  "mizar-llm",
  "mizar-llm-router",
  "mizar-mcp",

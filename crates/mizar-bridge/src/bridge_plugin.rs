@@ -16,6 +16,7 @@ use mizar_handoff::{
     EVENT_HANDOFF_END, EVENT_HANDOFF_PROGRESS, EVENT_HANDOFF_START, HandoffEndEvent,
     HandoffProgressEvent, HandoffStartEvent,
 };
+use mizar_jobs::{EVENT_JOB_FINISHED, EVENT_JOB_STARTED, JobEventPayload};
 use mizar_llm_types::{ErrorDiagnostic, ImageAttachment, env_secret_values};
 use mizar_session::{Session, SessionHeader};
 use mizar_tools::{
@@ -625,6 +626,24 @@ fn subscribe_events(ctx: &Context, state: Arc<BridgeState>) -> Result<(), Cordis
             rpc_params! {
                 session_id: &ev.session.id,
                 usage: &ev.usage,
+            },
+        );
+    })?;
+    fwd.on(EVENT_JOB_STARTED, |peer, ev: &JobEventPayload| {
+        peer.notify_params(
+            "job.started",
+            rpc_params! {
+                session_id: &ev.session_id,
+                job: ev.job.to_event_json(),
+            },
+        );
+    })?;
+    fwd.on(EVENT_JOB_FINISHED, |peer, ev: &JobEventPayload| {
+        peer.notify_params(
+            "job.finished",
+            rpc_params! {
+                session_id: &ev.session_id,
+                job: ev.job.to_event_json(),
             },
         );
     })?;

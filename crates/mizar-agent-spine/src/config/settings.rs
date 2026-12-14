@@ -104,6 +104,13 @@ pub struct UiSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
+pub struct JobsSettings {
+    pub enabled: Option<bool>,
+    pub notify: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct SettingsConfig {
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
@@ -125,6 +132,7 @@ pub struct SettingsConfig {
     pub skills: Option<SkillsSettings>,
     pub instructions: Option<InstructionsSettings>,
     pub handoff: Option<HandoffSettings>,
+    pub jobs: Option<JobsSettings>,
     pub session_title: Option<SessionTitleSettings>,
     pub ui: Option<UiSettings>,
 }
@@ -222,6 +230,12 @@ impl SettingsConfig {
             overlay_opt(&mut dst.project_root_markers, inst.project_root_markers);
             overlay_opt(&mut dst.max_bytes, inst.max_bytes);
             overlay_opt(&mut dst.max_source_bytes, inst.max_source_bytes);
+        });
+        overlay_nested(&mut self.jobs, other.jobs, |dst, jobs| {
+            if dst.enabled != Some(false) {
+                overlay_opt(&mut dst.enabled, jobs.enabled);
+            }
+            overlay_opt(&mut dst.notify, jobs.notify);
         });
         overlay_nested(&mut self.handoff, other.handoff, |dst, hf| {
             overlay_opt(&mut dst.enabled, hf.enabled);

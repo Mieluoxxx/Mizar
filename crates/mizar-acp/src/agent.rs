@@ -616,7 +616,7 @@ impl AcpAgent {
             tools.clear_session_config(&sid_str);
         }
         if let Ok(store) = self.session_store() {
-            let _ = store.unload(&sid_str);
+            let _ = mizar_jobs::unload_session_with_jobs(&self.app_ctx, &store, &sid_str).await;
         }
         Ok(schema::CloseSessionResponse::new())
     }
@@ -1084,7 +1084,7 @@ impl AcpAgent {
                 tools.clear_session_config(&sid);
             }
             if let Ok(store) = self.session_store() {
-                let _ = store.unload(&sid);
+                let _ = mizar_jobs::unload_session_with_jobs(&self.app_ctx, &store, &sid).await;
             }
         }
     }

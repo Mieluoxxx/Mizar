@@ -101,6 +101,12 @@ pub async fn run_bridge(cfg: BridgeCliConfig) -> Result<(), String> {
     };
     let mut runs = std::mem::take(&mut *started.state.run_tasks.lock().unwrap());
     while runs.join_next().await.is_some() {}
+    if let Some(jobs) = started
+        .app
+        .get::<mizar_jobs::JobsRuntime>(mizar_jobs::SERVICE_JOBS)
+    {
+        jobs.shutdown().await;
+    }
     let mcp_fiber = started.state.mcp_fiber.lock().await.take();
     if let Some(mcp_fiber) = mcp_fiber {
         mcp_fiber.dispose().await;

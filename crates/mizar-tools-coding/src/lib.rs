@@ -76,12 +76,13 @@ impl CodingToolsConfig {
 }
 
 pub fn build_coding_tools(config: &CodingToolsConfig) -> Vec<ToolDefinition> {
-    build_coding_tools_with_sessions(config, None)
+    build_coding_tools_with_sessions(config, None, Default::default())
 }
 
 fn build_coding_tools_with_sessions(
     config: &CodingToolsConfig,
     sessions_slot: Option<read::SessionsSlot>,
+    producers: bash::ProducerSlot,
 ) -> Vec<ToolDefinition> {
     let cwd = config.workspace.clone();
     let restrict = config.restrict_to_workspace;
@@ -92,7 +93,7 @@ fn build_coding_tools_with_sessions(
     )];
     if config.preset != CodingToolsPreset::ReadOnly {
         tools.extend([
-            create_bash_tool(cwd.clone(), config.managed_bins),
+            bash::create_bash_with_jobs(cwd.clone(), config.managed_bins, producers),
             create_edit_tool(cwd.clone(), restrict),
             create_write_tool(cwd.clone(), restrict),
         ]);
@@ -204,7 +205,35 @@ impl Plugin for CodingToolsPlugin {
             if ctx.get::<mizar_session::SessionStore>("sessions").is_some() {
                 sessions_fiber.wait_settled().await?;
             }
-            let defs = build_coding_tools_with_sessions(&config, Some(sessions_slot));
+            let producers: bash::ProducerSlot = Default::default();
+            if config.preset != CodingToolsPreset::ReadOnly {
+                let slot = std::sync::Arc::clone(&producers);
+                let jobs_fiber = ctx.try_inject([mizar_jobs::SERVICE_JOBS], move |c| {
+                    let slot = std::sync::Arc::clone(&slot);
+                    async move {
+                        let jobs =
+                            c.service::<mizar_jobs::JobsRuntime>(mizar_jobs::SERVICE_JOBS)?;
+                        c.effect("tools-coding.jobs", move || {
+                            let producer = jobs.new_producer();
+                            *slot.lock().unwrap() = Some(producer.clone());
+                            Ok::<_, cordis::CordisError>(Some(Cleanup::async_fn(
+                                move || async move {
+                                    slot.lock().unwrap().take();
+                                    producer.close().await;
+                                },
+                            )))
+                        })?;
+                        Ok::<_, cordis::CordisError>(())
+                    }
+                })?;
+                if ctx
+                    .get::<mizar_jobs::JobsRuntime>(mizar_jobs::SERVICE_JOBS)
+                    .is_some()
+                {
+                    jobs_fiber.wait_settled().await?;
+                }
+            }
+            let defs = build_coding_tools_with_sessions(&config, Some(sessions_slot), producers);
             let mut cleanups = Vec::with_capacity(defs.len());
             for def in defs {
                 let key = format!("tools-coding.{}", def.name);

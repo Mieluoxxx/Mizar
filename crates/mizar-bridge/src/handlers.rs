@@ -984,10 +984,8 @@ async fn handle_session_unload(state: Arc<BridgeState>, params: Value) -> Result
     let sessions = sessions_service(&state)?;
     let tools = state.ctx.tools().ok();
 
-    let sid = p.session_id.clone();
-    let unloaded = tokio::task::spawn_blocking(move || sessions.unload(&sid))
+    let unloaded = mizar_jobs::unload_session_with_jobs(&state.ctx, &sessions, &p.session_id)
         .await
-        .map_err(|e| RpcError::internal(format!("session unload task failed: {e}")))?
         .map_err(persistence_rpc_error)?;
 
     state.clear_history_version(&p.session_id);

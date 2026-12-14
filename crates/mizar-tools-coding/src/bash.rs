@@ -5,8 +5,10 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mizar_jobs::{JobRegistry, JobSettlement, OwnerToken, StopReason};
 use mizar_tools::truncate::{
     BASH_MAX_BYTES, BASH_MAX_LINE_BYTES, BASH_MAX_LINES, TruncatedBy, create_temp_output_file,
     format_size, join_head_tail_lines, slice_utf8_head, slice_utf8_tail, truncate_head_tail,
@@ -144,22 +146,55 @@ fn log_bash_job_control(event: &str, extra: Value) {
         .open(path)
     {
         use std::io::Write as _;
-        let _ = writeln!(file, "{}", Value::Object(obj));
+        let line = format!("{}\n", Value::Object(obj));
+        let _ = file.write_all(line.as_bytes());
     }
 }
 
 pub fn kill_process_tree(child: &mut tokio::process::Child) {
+    let _ = force_stop(child);
+}
+
+fn force_stop(child: &mut tokio::process::Child) -> bool {
     #[cfg(unix)]
-    if let Some(pid) = child.id()
-        && let Ok(pgid) = libc::pid_t::try_from(pid)
-        && pgid > 1
+    if let Some(pgid) = child
+        .id()
+        .and_then(|pid| libc::pid_t::try_from(pid).ok())
+        .filter(|p| *p > 1)
     {
-        // SAFETY: 仅向以当前未回收子进程为首的独立进程组发信号。
-        unsafe {
-            libc::kill(-pgid, libc::SIGKILL);
+        // SAFETY: 只向仍由调用方持有、尚未回收的独立进程组发信号。
+        if unsafe { libc::kill(-pgid, libc::SIGKILL) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return true;
         }
+        let error = std::io::Error::last_os_error();
+        #[cfg(target_os = "macos")]
+        if error.raw_os_error() == Some(libc::EPERM) {
+            // Darwin 在组内仅剩待回收的组长时也可能返回 EPERM。回收前先确认组内无其他成员。
+            let mut members = [0 as libc::pid_t; 2];
+            // SAFETY: 缓冲区为两个 pid_t，传入字节数与实际容量一致。
+            let count = unsafe {
+                libc::proc_listpgrppids(
+                    pgid,
+                    members.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&members) as i32,
+                )
+            };
+            if (count == 0 || (count == 1 && members[0] == pgid))
+                && matches!(child.try_wait(), Ok(Some(_)))
+            {
+                return true;
+            }
+        }
+        log_bash_job_control(
+            "bash_group_stop_failed",
+            json!({"pgid":pgid,"error":error.to_string()}),
+        );
+        let _ = child.start_kill();
+        return false;
     }
-    let _ = child.start_kill();
+    child.start_kill().is_ok()
 }
 
 struct ProcessGroupGuard(tokio::process::Child);
@@ -325,35 +360,6 @@ async fn read_pipe_opt<R: tokio::io::AsyncRead + Unpin>(
 
 const BASH_CHUNK_FLUSH_BYTES: usize = 16 * 1024;
 
-async fn ingest_pipe_chunk<F: FnMut(&str, &[u8])>(
-    res: std::io::Result<usize>,
-    buf: &[u8],
-    eof: &mut bool,
-    collector: &mut OutputCollector,
-    pending_chunk: &mut Vec<u8>,
-    on_preview: &mut Option<F>,
-    last_update: &mut Instant,
-) {
-    match res {
-        Ok(0) | Err(_) => *eof = true,
-        Ok(n) => {
-            let chunk = &buf[..n];
-            collector.push(chunk).await;
-            if on_preview.is_some() {
-                pending_chunk.extend_from_slice(chunk);
-            }
-            if let Some(preview) = on_preview
-                && (last_update.elapsed() >= BASH_UPDATE_THROTTLE
-                    || pending_chunk.len() >= BASH_CHUNK_FLUSH_BYTES)
-            {
-                *last_update = Instant::now();
-                preview(&collector.preview_tail(), pending_chunk);
-                pending_chunk.clear();
-            }
-        }
-    }
-}
-
 #[cfg(unix)]
 fn unix_signal_name(sig: i32) -> String {
     match sig {
@@ -379,6 +385,8 @@ pub struct LocalBashResult {
     pub truncated_output: String,
     pub truncation_notice: Option<String>,
     pub exit_code: Option<i32>,
+    /// 是否真正取得进程退出状态（缺失状态或内部哨兵不算正常退出）。
+    pub exit_status_known: bool,
     pub signal: Option<String>,
     pub cancelled: bool,
     pub timed_out: bool,
@@ -437,172 +445,285 @@ async fn run_bash<F: FnMut(&str, &[u8]) + Send>(
     cwd: &Path,
     timeout_secs: Option<f64>,
     cancel: CancellationToken,
-    mut on_preview: Option<F>,
+    on_preview: Option<F>,
     BashEnvironment {
         managed,
         extra_env,
         redaction_pairs,
     }: BashEnvironment<'_>,
 ) -> Result<LocalBashResult, String> {
-    if let Some(secs) = timeout_secs
-        && (!secs.is_finite() || secs <= 0.0)
-    {
-        return Err("timeout must be a positive number".into());
-    }
-
+    let timeout = checked_timeout(timeout_secs)?;
     if cancel.is_cancelled() {
-        return Ok(LocalBashResult {
-            display: "Command aborted".to_string(),
-            structured_output: String::new(),
-            truncated_output: String::new(),
-            truncation_notice: None,
-            exit_code: Some(-1),
-            signal: None,
-            cancelled: true,
-            timed_out: false,
-            duration_ms: 0,
-            truncated: false,
-            full_output_path: None,
-        });
+        return Err("Command aborted".into());
     }
+    let process = spawn_shell(command, cwd, managed, extra_env)?;
+    supervise(
+        process,
+        timeout,
+        cancel,
+        on_preview,
+        redaction_pairs.to_vec(),
+        None,
+    )
+    .await?
+    .ok_or_else(|| "Foreground process unexpectedly detached".into())
+}
 
-    let shell = resolve_shell();
-    let mut cmd = Command::new(&shell);
-    cmd.kill_on_drop(true)
-        .arg("-c")
-        .arg(command)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+fn checked_timeout(seconds: Option<f64>) -> Result<Option<Duration>, String> {
+    seconds
+        .map(|s| {
+            Duration::try_from_secs_f64(s)
+                .ok()
+                .filter(|t| !t.is_zero() && Instant::now().checked_add(*t).is_some())
+                .ok_or_else(|| "timeout must be a positive representable duration".to_owned())
+        })
+        .transpose()
+}
 
-    if managed
-        && let Some(mizar_bin) = mizar_bin_dir()
-        && mizar_bin.is_dir()
-    {
-        let merged_path = append_path_if_missing(std::env::var_os("PATH").as_deref(), &mizar_bin);
-        cmd.env("PATH", merged_path);
+struct RunningJob {
+    registry: Arc<JobRegistry>,
+    id: String,
+    yield_ms: u64,
+    receipt: Option<tokio::sync::oneshot::Sender<BackgroundStart>>,
+    stop: CancellationToken,
+    settled: bool,
+}
+
+impl Drop for RunningJob {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.registry.settle(
+                &self.id,
+                JobSettlement {
+                    orphaned: true,
+                    output_incomplete: true,
+                    ..Default::default()
+                },
+            );
+        }
     }
+}
 
-    if !extra_env.is_empty() {
-        cmd.envs(extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+async fn until(deadline: Option<Instant>) {
+    match deadline {
+        Some(when) => tokio::time::sleep_until(when.into()).await,
+        None => std::future::pending().await,
     }
+}
 
-    detach_controlling_tty(&mut cmd);
-
-    let started = Instant::now();
-    let mut guard = ProcessGroupGuard(
-        cmd.spawn()
-            .map_err(|e| format!("Failed to spawn shell `{shell}`: {e}"))?,
-    );
-    let child = &mut guard.0;
-    let child_pid = child.id();
-    log_bash_job_control(
-        "bash_spawn",
-        json!({
-            "child_pid": child_pid,
-            "child_pgid": child_pid,
-            "timeout_secs": timeout_secs,
-        }),
-    );
-
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-
-    let mut collector = OutputCollector::default();
-    let mut pending_chunk = Vec::new();
-    let mut out_buf = [0u8; 4096];
-    let mut err_buf = [0u8; 4096];
-    let mut out_eof = stdout.is_none();
-    let mut err_eof = stderr.is_none();
-    let mut last_update = Instant::now() - BASH_UPDATE_THROTTLE;
-    let mut timed_out = false;
-    let mut reaped_on_timeout = false;
-    let mut aborted = false;
-    let mut exit_status: Option<std::process::ExitStatus> = None;
-    let mut wait_done = false;
-
-    let deadline = timeout_secs.map(|s| tokio::time::Instant::now() + Duration::from_secs_f64(s));
-    let timeout_fut = async {
-        if let Some(dl) = deadline {
-            tokio::time::sleep_until(dl).await;
+struct Capture<F> {
+    decoder: mizar_jobs::log::OutputDecoder,
+    redact: bool,
+    collector: Option<OutputCollector>,
+    pending: Vec<u8>,
+    preview: Option<F>,
+    last_update: Instant,
+}
+impl<F: FnMut(&str, &[u8])> Capture<F> {
+    async fn ingest(&mut self, chunk: &[u8], flush: bool, job: Option<&RunningJob>) {
+        let text = if self.redact || job.is_some() {
+            self.decoder.decode(chunk, flush)
         } else {
-            std::future::pending::<()>().await;
+            String::new()
+        };
+        if let Some(j) = job
+            && (!text.is_empty() || !chunk.is_empty())
+        {
+            j.registry.append_output(&j.id, &text);
         }
+        if let Some(collector) = &mut self.collector {
+            // 无脱敏规则时保留原始字节供前台二进制溢写。日志坐标仍以解码后的文本为准。
+            let bytes = if self.redact { text.as_bytes() } else { chunk };
+            collector.push(bytes).await;
+            if let Some(preview) = self.preview.as_mut() {
+                self.pending.extend_from_slice(bytes);
+                if !self.pending.is_empty()
+                    && (flush
+                        || self.pending.len() >= BASH_CHUNK_FLUSH_BYTES
+                        || self.last_update.elapsed() >= BASH_UPDATE_THROTTLE)
+                {
+                    preview(&collector.preview_tail(), &self.pending);
+                    self.pending.clear();
+                    self.last_update = Instant::now();
+                }
+            }
+        }
+    }
+    async fn detach(&mut self) {
+        self.preview = None;
+        self.pending.clear();
+        if let Some(mut collector) = self.collector.take()
+            && let Some((path, file)) = collector.spill.take()
+        {
+            drop(file);
+            let _ = tokio::fs::remove_file(path).await;
+        }
+    }
+}
+
+/// 唯一的进程所有者。发布时只切换输出和取消来源，不重启进程或重置执行期限。
+async fn supervise<F: FnMut(&str, &[u8]) + Send>(
+    proc: SharedProcess,
+    timeout: Option<Duration>,
+    cancel: CancellationToken,
+    on_preview: Option<F>,
+    redactions: Vec<(String, String)>,
+    mut job: Option<RunningJob>,
+) -> Result<Option<LocalBashResult>, String> {
+    let SharedProcess {
+        child,
+        mut stdout,
+        mut stderr,
+        started,
+        child_pid,
+    } = proc;
+    let mut guard = ProcessGroupGuard(child);
+    let child = &mut guard.0;
+    let mut capture = Capture {
+        redact: !redactions.is_empty(),
+        decoder: mizar_jobs::log::OutputDecoder::new(redactions),
+        collector: Some(OutputCollector::default()),
+        pending: Vec::new(),
+        preview: on_preview,
+        last_update: started,
     };
-    tokio::pin!(timeout_fut);
-
-    let drain_grace_fut = tokio::time::sleep(Duration::from_secs(86400));
-    tokio::pin!(drain_grace_fut);
-
-    while !(out_eof && err_eof && wait_done) {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                aborted = true;
-                drop(stdout.take());
-                drop(stderr.take());
-                kill_process_tree(child);
-                break;
-            }
-            _ = &mut timeout_fut, if deadline.is_some() && !wait_done => {
-                // 若宿主挂起期间子进程已正常退出（待回收状态），优先回收其真实退出码与残留管道输出，
-                // 避免恢复后因到期定时器同步就绪而误判为 timeout。
-                if let Ok(Some(status)) = child.try_wait() {
-                    wait_done = true;
-                    reaped_on_timeout = true;
-                    exit_status = Some(status);
-                    if out_eof && err_eof {
-                        break;
-                    }
-                    drain_grace_fut
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + POST_EXIT_DRAIN_GRACE);
-                    continue;
-                }
-                timed_out = true;
-                drop(stdout.take());
-                drop(stderr.take());
-                kill_process_tree(child);
-                break;
-            }
-            _ = &mut drain_grace_fut, if wait_done => {
-                // 主 shell 已退出但孤儿后台进程仍持有 stdout/stderr fd，宽限期满后主动断开避免无限挂起。
-                drop(stdout.take());
-                drop(stderr.take());
-                break;
-            }
-            wait_res = child.wait(), if !wait_done => {
+    let mut out_buf = [0u8; 8192];
+    let mut err_buf = [0u8; 8192];
+    let mut wait_done = false;
+    let mut exit_status = None;
+    let mut output_incomplete = false;
+    let mut orphaned = false;
+    let mut reason = None;
+    let mut drain = None;
+    let mut escalation = None;
+    let mut reap_limit = None;
+    let mut published = false;
+    let mut handoff = job
+        .as_ref()
+        .map(|j| started + Duration::from_millis(j.yield_ms));
+    let deadline = timeout.map(|d| started.checked_add(d).unwrap_or(started));
+    let stop = job.as_ref().map(|j| j.stop.clone()).unwrap_or_default();
+    if let Some(j) = &job {
+        j.registry.mark_running(&j.id, started);
+    }
+    while !wait_done || stdout.is_some() || stderr.is_some() {
+        // 先处理零等待发布。正数窗口结束时先检查真实退出状态，包括正在排空管道的情况。
+        if let Some(j) = &mut job
+            && !wait_done
+            && reason.is_none()
+            && handoff.is_some_and(|t| t <= Instant::now())
+            && !cancel.is_cancelled()
+            && !stop.is_cancelled()
+            && (j.yield_ms == 0 || deadline.is_none_or(|d| d > Instant::now()))
+        {
+            handoff = None;
+            if j.yield_ms > 0
+                && let Ok(Some(status)) = child.try_wait()
+            {
                 wait_done = true;
-                exit_status = wait_res.ok();
-                if out_eof && err_eof {
-                    break;
+                exit_status = Some(status);
+                j.registry.mark_exited(&j.id);
+                drain = Some(Instant::now() + POST_EXIT_DRAIN_GRACE);
+                continue;
+            }
+            if let Ok((snapshot, page)) = j.registry.publish(&j.id, &cancel) {
+                published = true;
+                if let Some(tx) = j.receipt.take() {
+                    let _ = tx.send(BackgroundStart::Published {
+                        job_id: j.id.clone(),
+                        snapshot,
+                        page,
+                    });
                 }
-                drain_grace_fut
-                    .as_mut()
-                    .reset(tokio::time::Instant::now() + POST_EXIT_DRAIN_GRACE);
+                capture.detach().await;
+            } else {
+                stop.cancel();
             }
-            res = read_pipe_opt(&mut stdout, &mut out_buf), if !out_eof => {
-                ingest_pipe_chunk(res, &out_buf, &mut out_eof, &mut collector, &mut pending_chunk, &mut on_preview, &mut last_update).await;
+            continue;
+        }
+        let running = !wait_done && reason.is_none();
+        let stop_request = tokio::select! {
+            _ = cancel.cancelled(), if running && !published => Some(StopReason::Killed),
+            _ = stop.cancelled(), if running => Some(StopReason::Killed),
+            _ = until(deadline), if running => Some(StopReason::TimedOut),
+            _ = until(handoff), if running => continue,
+            _ = until(escalation) => {
+                // TERM 后暂不回收组长，直到完成升级，避免使用已被复用的 PID。
+                escalation = None;
+                orphaned |= !force_stop(child);
+                reap_limit = Some(Instant::now() + Duration::from_secs(1));
+                continue;
             }
-            res = read_pipe_opt(&mut stderr, &mut err_buf), if !err_eof => {
-                ingest_pipe_chunk(res, &err_buf, &mut err_eof, &mut collector, &mut pending_chunk, &mut on_preview, &mut last_update).await;
+            _ = until(reap_limit), if !wait_done => {
+                orphaned = true;
+                output_incomplete = true;
+                break;
+            }
+            _ = until(drain) => {
+                output_incomplete = true;
+                break;
+            }
+            result = child.wait(), if !wait_done && escalation.is_none() => {
+                exit_status = result.ok();
+                orphaned |= exit_status.is_none();
+                None
+            }
+            result = read_pipe_opt(&mut stdout, &mut out_buf) => {
+                match result {
+                    Ok(0) => stdout = None,
+                    Err(_) => { stdout = None; output_incomplete = true; }
+                    Ok(n) => capture.ingest(&out_buf[..n], false, job.as_ref()).await,
+                }
+                continue;
+            }
+            result = read_pipe_opt(&mut stderr, &mut err_buf) => {
+                match result {
+                    Ok(0) => stderr = None,
+                    Err(_) => { stderr = None; output_incomplete = true; }
+                    Ok(n) => capture.ingest(&err_buf[..n], false, job.as_ref()).await,
+                }
+                continue;
+            }
+        };
+        if let Some(request) = stop_request {
+            if let Ok(Some(status)) = child.try_wait() {
+                exit_status = Some(status);
+            } else {
+                reason = Some(
+                    job.as_ref()
+                        .map_or(request, |j| j.registry.begin_stop(&j.id, request)),
+                );
+                #[cfg(unix)]
+                if job.is_some()
+                    && let Some(pid) = child
+                        .id()
+                        .and_then(|p| libc::pid_t::try_from(p).ok())
+                        .filter(|p| *p > 1)
+                {
+                    // SAFETY: 组长由本执行器持有且尚未回收，进程组由 spawn_shell 创建。
+                    if unsafe { libc::kill(-pid, libc::SIGTERM) } == 0 {
+                        escalation = Some(Instant::now() + Duration::from_secs(1));
+                        continue;
+                    }
+                }
+                orphaned |= !force_stop(child);
+                reap_limit = Some(Instant::now() + Duration::from_secs(1));
+                continue;
             }
         }
+        wait_done = true;
+        if let Some(j) = &job {
+            j.registry.mark_exited(&j.id);
+        }
+        drain = Some(Instant::now() + POST_EXIT_DRAIN_GRACE);
     }
-
-    if !pending_chunk.is_empty()
-        && let Some(preview) = on_preview.as_mut()
-    {
-        preview(&collector.preview_tail(), &pending_chunk);
-        pending_chunk.clear();
-    }
-
-    if !wait_done {
-        exit_status = tokio::time::timeout(Duration::from_secs(1), child.wait())
-            .await
-            .ok()
-            .and_then(Result::ok);
-    }
+    drop(stdout);
+    drop(stderr);
+    capture.ingest(&[], true, job.as_ref()).await;
+    let timed_out = reason == Some(StopReason::TimedOut);
+    let aborted = reason == Some(StopReason::Killed);
+    let timeout_secs = timeout.map(|t| t.as_secs_f64());
+    let exit_status_known = exit_status.is_some();
     let (exit_code, killed_signal) = match exit_status {
         Some(s) => {
             if let Some(code) = s.code() {
@@ -632,12 +753,35 @@ async fn run_bash<F: FnMut(&str, &[u8]) + Send>(
             "exit_code": exit_code,
             "killed_signal": killed_signal,
             "timed_out": timed_out,
-            "reaped_on_timeout": reaped_on_timeout,
+            "orphaned": orphaned,
             "cancelled": aborted,
             "duration_ms": duration_ms,
         }),
     );
 
+    #[cfg(unix)]
+    let signal = killed_signal.map(unix_signal_name);
+    #[cfg(not(unix))]
+    let signal: Option<String> = None;
+    if let Some(j) = &mut job {
+        j.registry.settle(
+            &j.id,
+            JobSettlement {
+                exit_code: exit_code.filter(|_| exit_status_known),
+                signal: signal.clone(),
+                output_incomplete,
+                orphaned,
+                stop_reason: reason,
+            },
+        );
+        j.settled = true;
+    }
+    let Some(mut collector) = capture.collector else {
+        return Ok(None);
+    };
+    if orphaned {
+        return Err("Bash process cleanup unconfirmed".into());
+    }
     if let Some(error) = collector.spill_error {
         return Err(format!("Failed to save full bash output: {error}"));
     }
@@ -652,15 +796,6 @@ async fn run_bash<F: FnMut(&str, &[u8]) + Send>(
     ) = if let Some((path, mut file)) = collector.spill.take() {
         file.flush().await.map_err(|e| e.to_string())?;
         drop(file);
-        if !redaction_pairs.is_empty()
-            && let Ok(full_raw) = tokio::fs::read(&path).await
-        {
-            let sanitized = mizar_tools::redact_secrets_in_str(
-                &String::from_utf8_lossy(&full_raw),
-                redaction_pairs,
-            );
-            let _ = tokio::fs::write(&path, sanitized.as_bytes()).await;
-        }
         let mut bytes = Vec::new();
         tokio::fs::File::open(&path)
             .await
@@ -698,14 +833,7 @@ async fn run_bash<F: FnMut(&str, &[u8]) + Send>(
             BASH_MAX_LINE_BYTES,
         );
         let full_path = if truncation.truncated {
-            let bytes_to_save: std::borrow::Cow<'_, [u8]> = if redaction_pairs.is_empty() {
-                std::borrow::Cow::Borrowed(&collector.in_mem)
-            } else {
-                std::borrow::Cow::Owned(
-                    mizar_tools::redact_secrets_in_str(&full_text, redaction_pairs).into_bytes(),
-                )
-            };
-            let path = write_temp_bytes("mizar-bash-", &bytes_to_save)
+            let path = write_temp_bytes("mizar-bash-", &collector.in_mem)
                 .await
                 .map_err(|e| format!("Failed to save full bash output: {e}"))?;
             Some(path.to_string_lossy().into_owned())
@@ -770,31 +898,166 @@ async fn run_bash<F: FnMut(&str, &[u8]) + Send>(
         display.push_str(&format!("\n\nCommand exited with code {code}"));
     }
 
-    #[cfg(unix)]
-    let signal = killed_signal.map(unix_signal_name);
-    #[cfg(not(unix))]
-    let signal: Option<String> = None;
-
-    Ok(LocalBashResult {
+    Ok(Some(LocalBashResult {
         display,
         structured_output,
         truncated_output,
         truncation_notice,
         exit_code,
+        exit_status_known,
         signal,
         cancelled: aborted,
         timed_out,
         duration_ms,
         truncated,
         full_output_path,
+    }))
+}
+
+/// 后台启动参数：由 `bash` 工具在审批后解析。
+struct BackgroundRequest {
+    pub yield_ms: u64,
+    pub timeout_secs: Option<f64>,
+    pub registry: Arc<JobRegistry>,
+    pub owner: OwnerToken,
+    pub label: String,
+}
+
+/// 后台启动后交给调用方的结果。
+enum BackgroundStart {
+    /// 在等待窗口内完成：等价于普通前台结果（不发布 ID、事件或通知）。
+    Completed(LocalBashResult),
+    /// 已发布任务 ID，返回首屏分页信息。
+    Published {
+        job_id: String,
+        page: mizar_jobs::LogPage,
+        snapshot: mizar_jobs::JobSnapshot,
+    },
+}
+
+struct SharedProcess {
+    child: tokio::process::Child,
+    stdout: Option<tokio::process::ChildStdout>,
+    stderr: Option<tokio::process::ChildStderr>,
+    started: Instant,
+    child_pid: Option<u32>,
+}
+
+/// 启动一个带独立进程组的 shell 命令。
+fn spawn_shell(
+    command: &str,
+    cwd: &Path,
+    managed: bool,
+    extra_env: &[(String, String)],
+) -> Result<SharedProcess, String> {
+    let shell = resolve_shell();
+    let mut cmd = Command::new(&shell);
+    cmd.kill_on_drop(true)
+        .arg("-c")
+        .arg(command)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if managed
+        && let Some(mizar_bin) = mizar_bin_dir()
+        && mizar_bin.is_dir()
+    {
+        let merged_path = append_path_if_missing(std::env::var_os("PATH").as_deref(), &mizar_bin);
+        cmd.env("PATH", merged_path);
+    }
+    if !extra_env.is_empty() {
+        cmd.envs(extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    }
+    detach_controlling_tty(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn shell `{shell}`: {e}"))?;
+    let started = Instant::now();
+    let child_pid = child.id();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    log_bash_job_control(
+        "bash_spawn",
+        json!({
+            "child_pid": child_pid,
+            "child_pgid": child_pid,
+        }),
+    );
+    Ok(SharedProcess {
+        child,
+        stdout,
+        stderr,
+        started,
+        child_pid,
     })
 }
 
+/// 调用方中途被丢弃时，未发布的监督任务仍负责停止并回收。发布后监督任务忽略调用方取消。
+async fn run_bash_background<F: FnMut(&str, &[u8]) + Send + 'static>(
+    command: &str,
+    cwd: &Path,
+    req: BackgroundRequest,
+    env: BashEnvironment<'_>,
+    cancel: CancellationToken,
+    preview: Option<F>,
+) -> Result<BackgroundStart, String> {
+    let timeout = checked_timeout(req.timeout_secs)?;
+    let (id, stop) = req.registry.register(&req.owner, "bash", &req.label)?;
+    if stop.is_cancelled() || cancel.is_cancelled() {
+        req.registry.release_reservation(&id);
+        return Err("Command aborted".into());
+    }
+    let proc = match spawn_shell(command, cwd, env.managed, env.extra_env) {
+        Ok(proc) => proc,
+        Err(e) => {
+            req.registry.release_reservation(&id);
+            return Err(e);
+        }
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let job = RunningJob {
+        registry: req.registry,
+        id,
+        yield_ms: req.yield_ms,
+        receipt: Some(tx),
+        stop,
+        settled: false,
+    };
+    let cancel = cancel.child_token();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let task = tokio::spawn(supervise(
+        proc,
+        timeout,
+        cancel,
+        preview,
+        env.redaction_pairs.to_vec(),
+        Some(job),
+    ));
+    // 两个分支按顺序取值，防止瞬间退出时 join 比已发送的回执先被观察到。
+    if let Ok(receipt) = rx.await {
+        return Ok(receipt);
+    }
+    task.await
+        .map_err(|e| format!("Bash supervisor failed: {e}"))??
+        .map(BackgroundStart::Completed)
+        .ok_or_else(|| "Missing job receipt".into())
+}
+
+pub(crate) type ProducerSlot = Arc<std::sync::Mutex<Option<mizar_jobs::JobsProducer>>>;
+
 pub fn create_bash_tool(cwd: PathBuf, managed: bool) -> ToolDefinition {
+    create_bash_with_jobs(cwd, managed, Default::default())
+}
+pub(crate) fn create_bash_with_jobs(
+    cwd: PathBuf,
+    managed: bool,
+    producers: ProducerSlot,
+) -> ToolDefinition {
     ToolDefinition::async_rich_tool(
         "bash",
         format!(
-            "Execute a bash command in the current working directory. Returns stdout and stderr. Default timeout is {}s (max {}s). Output is capped at {} lines / {}KB (head + tail with middle omitted) and {}B per line; full output is saved to a temp file when truncated.",
+            "Execute a bash command in the current working directory. Returns stdout and stderr. Default timeout is {}s (max {}s). Output is capped at {} lines / {}KB (head + tail with middle omitted) and {}B per line; full output is saved to a temp file when truncated. Pass background: true (or yieldMs: 0..30000) to keep a long command running and manage it with the job tool.",
             DEFAULT_BASH_TIMEOUT_SECS as u64,
             MAX_BASH_TIMEOUT_SECS as u64,
             BASH_MAX_LINES,
@@ -805,87 +1068,16 @@ pub fn create_bash_tool(cwd: PathBuf, managed: bool) -> ToolDefinition {
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "Bash command to execute" },
-                "timeout": { "type": "number", "description": "Optional timeout in seconds (default: 120, max: 600)" }
+                "timeout": { "type": "number", "description": "Optional timeout in seconds (default: 120, max: 600; background mode has no default deadline and accepts positive representable durations)" },
+                "allowFailure": { "type": "boolean", "description": "Return the original exit_code and output when the shell exits normally with a nonzero status (default: false)" },
+                "background": { "type": "boolean", "description": "Start the command as a background job and return its job ID immediately (default: false)" },
+                "yieldMs": { "type": "integer", "minimum": 0, "maximum": 30000, "description": "For background-capable calls, wait up to this many milliseconds; if still running, return a job ID (0 returns immediately)" }
             },
             "required": ["command"]
         }),
         move |args, call_ctx| {
-            let cwd = cwd.clone();
-            async move {
-                let command = args
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .ok_or("Missing required parameter: command")?
-                    .to_string();
-                let raw_timeout = args.get("timeout").and_then(Value::as_f64);
-                let effective_timeout = clamp_tool_timeout(raw_timeout)
-                    .map_err(|e| -> cordis::BoxError { e.into() })?;
-
-                if call_ctx.cancel.is_cancelled() {
-                    return Err("Command aborted".into());
-                }
-                let (eff_cwd, _, _) = call_ctx.resolve_workspace(&cwd, false);
-                let extra_env = call_ctx.extra_env();
-                let redaction_pairs = call_ctx.redaction_pairs();
-                let preview = call_ctx.on_update.map(|cb| {
-                    let pairs = redaction_pairs.clone();
-                    move |text: &str, bytes: &[u8]| {
-                        let details = (!bytes.is_empty()).then(|| {
-                            use base64::Engine as _;
-                            let encoded = if pairs.is_empty() {
-                                base64::engine::general_purpose::STANDARD.encode(bytes)
-                            } else {
-                                let sanitized = mizar_tools::redact_secrets_in_str(
-                                    &String::from_utf8_lossy(bytes),
-                                    &pairs,
-                                );
-                                base64::engine::general_purpose::STANDARD.encode(sanitized.as_bytes())
-                            };
-                            json!({ "terminal_chunk_base64": encoded })
-                        });
-                        cb(mizar_tools::ToolUpdate {
-                            preview: text.to_owned(),
-                            details,
-                        });
-                    }
-                });
-                let res = run_bash(
-                    &command,
-                    &eff_cwd,
-                    Some(effective_timeout),
-                    call_ctx.cancel.clone(),
-                    preview,
-                    BashEnvironment {managed, extra_env:&extra_env,redaction_pairs:&redaction_pairs},
-                )
-                .await?;
-
-                let is_error = res.cancelled || res.timed_out || res.exit_code.unwrap_or(0) != 0;
-                let structured = json!({
-                    "output": res.structured_output,
-                    "exit_code": res.exit_code,
-                    "timed_out": res.timed_out,
-                    "cancelled": res.cancelled,
-                    "full_output_path": res.full_output_path,
-                });
-                let details = json!({
-                    "cwd": eff_cwd.display().to_string(),
-                    "exit_code": res.exit_code,
-                    "signal": res.signal,
-                    "timed_out": res.timed_out,
-                    "cancelled": res.cancelled,
-                    "truncated": res.truncated,
-                    "full_output_path": res.full_output_path,
-                    "duration_ms": res.duration_ms,
-                });
-
-                Ok(ToolOutput {
-                    content: res.display,
-                    is_error,
-                    structured_content: Some(structured),
-                    details: Some(details),
-                    ..ToolOutput::default()
-                })
-            }
+            let producer = producers.lock().unwrap().clone();
+            execute_bash_tool(args, call_ctx, cwd.clone(), managed, producer)
         },
     )
     .with_execution_mode(ToolExecutionMode::Parallel)
@@ -895,15 +1087,250 @@ pub fn create_bash_tool(cwd: PathBuf, managed: bool) -> ToolDefinition {
         idempotent: false,
         open_world: true,
     })
-    .with_output_schema(json!({
-        "type": "object",
-        "properties": {
-            "output": { "type": "string", "description": "Raw stdout and stderr up to 1 MiB. For longer output, read full_output_path." },
-            "exit_code": { "type": "integer" },
-            "timed_out": { "type": "boolean" },
-            "cancelled": { "type": "boolean" },
-            "full_output_path": { "type": ["string", "null"] }
+    .with_output_schema(json!({"oneOf":[{
+        "type":"object",
+        "required":["output","exit_code","timed_out","cancelled","full_output_path"],
+        "additionalProperties":false,
+        "properties":{
+            "output":{"type":"string","description":"Up to 1 MiB. For longer output read full_output_path."},
+            "exit_code":{"type":["integer","null"]},
+            "timed_out":{"type":"boolean"},
+            "cancelled":{"type":"boolean"},
+            "full_output_path":{"type":["string","null"]}
         }
-    }))
+    },mizar_jobs::tool::page_schema()]}))
     .with_prompt_snippet("Execute bash commands in the workspace")
+}
+
+async fn execute_bash_tool(
+    args: Value,
+    call_ctx: mizar_tools::ToolCallContext,
+    cwd: PathBuf,
+    managed: bool,
+    producer: Option<mizar_jobs::JobsProducer>,
+) -> Result<ToolOutput, cordis::BoxError> {
+    let command = args
+        .get("command")
+        .and_then(Value::as_str)
+        .ok_or("Missing required parameter: command")?
+        .to_string();
+    let boolean = |name: &str| {
+        args.get(name)
+            .map(|v| {
+                v.as_bool()
+                    .ok_or_else(|| format!("{name} must be a boolean"))
+            })
+            .transpose()
+    };
+    let allow_failure = boolean("allowFailure")?.unwrap_or(false);
+    let background = boolean("background")?.unwrap_or(false);
+    let yield_ms = args
+        .get("yieldMs")
+        .map(|v| v.as_u64().ok_or("yieldMs must be a non-negative integer"))
+        .transpose()?;
+    let raw_timeout = args
+        .get("timeout")
+        .map(|v| v.as_f64().ok_or("timeout must be a number"))
+        .transpose()?;
+    if background && yield_ms.is_some_and(|ms| ms > 0) {
+        return Err("background: true cannot be combined with a positive yieldMs".into());
+    }
+    if let Some(ms) = yield_ms
+        && ms > 30_000
+    {
+        return Err("yieldMs must be between 0 and 30000".into());
+    }
+    let background_capable = background || yield_ms.is_some();
+
+    if call_ctx.cancel.is_cancelled() {
+        return Err("Command aborted".into());
+    }
+    let (eff_cwd, _, _) = call_ctx.resolve_workspace(&cwd, false);
+    let extra_env = call_ctx.extra_env();
+    let redaction_pairs = call_ctx.redaction_pairs();
+
+    let preview = call_ctx.on_update.clone().map(|cb| {
+        move |text: &str, bytes: &[u8]| {
+            use base64::Engine as _;
+            let details = (!bytes.is_empty()).then(|| {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+                json!({"terminal_chunk_base64": encoded})
+            });
+            cb(mizar_tools::ToolUpdate {
+                preview: text.to_owned(),
+                details,
+            });
+        }
+    });
+    let env = BashEnvironment {
+        managed,
+        extra_env: &extra_env,
+        redaction_pairs: &redaction_pairs,
+    };
+    if background_capable {
+        let producer = producer
+            .filter(|p| p.is_open())
+            .ok_or("job.unavailable: background jobs are not enabled")?;
+        let registry = producer.registry();
+        let Some(session_id) = call_ctx.session_id().map(str::to_string) else {
+            return Err("job.not_found: background jobs require an active session".into());
+        };
+        let jobs_tool_available = call_ctx
+            .ctx
+            .get::<mizar_tools::ToolRuntime>("tools")
+            .is_some_and(|rt| {
+                rt.list_callable(Some(&session_id))
+                    .iter()
+                    .any(|t| t.name == mizar_jobs::JOB_TOOL_NAME)
+            });
+        if !jobs_tool_available {
+            return Err("job.unavailable: the job tool is not available in this session".into());
+        }
+        let session = call_ctx
+            .ctx
+            .get::<mizar_session::SessionStore>("sessions")
+            .and_then(|s| s.get_loaded(&session_id))
+            .ok_or("job.not_found")?;
+        let req = BackgroundRequest {
+            yield_ms: yield_ms.unwrap_or(0),
+            timeout_secs: raw_timeout,
+            registry,
+            owner: producer.owner_for(&session)?,
+            label: redact_label(&command, &redaction_pairs),
+        };
+        let started = run_bash_background(
+            &command,
+            &eff_cwd,
+            req,
+            env,
+            call_ctx.cancel.clone(),
+            preview,
+        )
+        .await?;
+        return match started {
+            BackgroundStart::Completed(res) => {
+                finish_bash_output(res, allow_failure, &eff_cwd, &redaction_pairs)
+            }
+            BackgroundStart::Published {
+                job_id,
+                page,
+                snapshot,
+            } => {
+                let mut header = format!(
+                    "Started background job {job_id} (status={}, offset={}, next_offset={}, has_more={}, eof={}",
+                    snapshot.status.as_str(),
+                    page.offset,
+                    page.next_offset,
+                    page.has_more,
+                    page.eof
+                );
+                if let Some(code) = snapshot.exit_code {
+                    header.push_str(&format!(", exit_code={code}"));
+                }
+                if let Some(sig) = &snapshot.signal {
+                    header.push_str(&format!(", signal={sig}"));
+                }
+                if page.dropped_bytes > 0 {
+                    header.push_str(&format!(", dropped_bytes={}", page.dropped_bytes));
+                }
+                header.push(')');
+                let content = format!("{header}\n{}", page.output);
+                let structured = mizar_jobs::tool::page_json(&snapshot, &page, None);
+                let details = json!({
+                    "cwd": eff_cwd.display().to_string(),
+                    "job_id": job_id,
+                    "status": snapshot.status.as_str(),
+                });
+                Ok(ToolOutput {
+                    content,
+                    is_error: false,
+                    structured_content: Some(structured),
+                    details: Some(details),
+                    ..ToolOutput::default()
+                })
+            }
+        };
+    }
+
+    let effective_timeout =
+        clamp_tool_timeout(raw_timeout).map_err(|e| -> cordis::BoxError { e.into() })?;
+    let res = run_bash(
+        &command,
+        &eff_cwd,
+        Some(effective_timeout),
+        call_ctx.cancel.clone(),
+        preview,
+        env,
+    )
+    .await?;
+    finish_bash_output(res, allow_failure, &eff_cwd, &redaction_pairs)
+}
+
+/// 将前台或立即完成的结果转为统一工具输出。
+fn finish_bash_output(
+    res: LocalBashResult,
+    allow_failure: bool,
+    eff_cwd: &Path,
+    redaction_pairs: &[(String, String)],
+) -> Result<ToolOutput, cordis::BoxError> {
+    let nonzero_exit = res.exit_status_known
+        && res.signal.is_none()
+        && !res.cancelled
+        && !res.timed_out
+        && matches!(res.exit_code, Some(code) if code != 0 && code != -1);
+    let is_error = res.cancelled
+        || res.timed_out
+        || res.signal.is_some()
+        || !res.exit_status_known
+        || res.exit_code.is_none()
+        || (res.exit_code != Some(0) && !(allow_failure && nonzero_exit));
+    let mut structured = json!({
+        "output": res.structured_output,
+        "exit_code": res.exit_code,
+        "timed_out": res.timed_out,
+        "cancelled": res.cancelled,
+        "full_output_path": res.full_output_path,
+    });
+    if !redaction_pairs.is_empty() {
+        mizar_tools::redact_secrets_in_value(&mut structured, redaction_pairs);
+    }
+    let details = json!({
+        "cwd": eff_cwd.display().to_string(),
+        "exit_code": res.exit_code,
+        "signal": res.signal,
+        "timed_out": res.timed_out,
+        "cancelled": res.cancelled,
+        "truncated": res.truncated,
+        "full_output_path": res.full_output_path,
+        "duration_ms": res.duration_ms,
+    });
+    let content = if redaction_pairs.is_empty() {
+        res.display
+    } else {
+        mizar_tools::redact_secrets_in_str(&res.display, redaction_pairs)
+    };
+    Ok(ToolOutput {
+        content,
+        is_error,
+        structured_content: Some(structured),
+        details: Some(details),
+        ..ToolOutput::default()
+    })
+}
+
+fn redact_label(command: &str, pairs: &[(String, String)]) -> String {
+    let safe = mizar_tools::redact_secrets_in_str(command, pairs);
+    let redacted: String = safe
+        .lines()
+        .next()
+        .unwrap_or("bash")
+        .trim()
+        .chars()
+        .take(48)
+        .collect();
+    if redacted.trim().is_empty() {
+        "bash".to_string()
+    } else {
+        redacted
+    }
 }

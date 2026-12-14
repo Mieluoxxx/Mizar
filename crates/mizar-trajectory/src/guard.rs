@@ -162,7 +162,9 @@ impl Plugin for RepeatToolGuardPlugin {
                             || include.iter().any(|p| wildcard_matches(p, &tool_name)))
                             && !exclude.iter().any(|p| wildcard_matches(p, &tool_name));
 
+                        let mut result = next.call(input.clone()).await;
                         let observation = if tracked
+                            && !result.skip_repeat_count
                             && let Some(session_id) = input.exec.session_id.clone()
                         {
                             let canonical = canonicalize_json(&input.exec.args);
@@ -180,8 +182,6 @@ impl Plugin for RepeatToolGuardPlugin {
                         } else {
                             None
                         };
-
-                        let mut result = next.call(input).await;
 
                         if let Some((session_id, canonical, count)) = observation {
                             let hard_blocked =

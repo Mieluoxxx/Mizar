@@ -12,9 +12,9 @@ use std::path::PathBuf;
 
 pub use config::{
     CONFIG_DIR_NAME, CliLlmOverride, CodemodeSettings, EnvLlmOverride, EnvProviderKind,
-    HandoffSettings, InstructionsSettings, LoadedMizarConfig, SessionTitleSettings, SettingsConfig,
-    SkillsSettings, ToolSearchSettings, UiSettings, load_mizar_config, load_mizar_config_isolated,
-    load_mizar_config_with_global, normalize_disabled_plugins,
+    HandoffSettings, InstructionsSettings, JobsSettings, LoadedMizarConfig, SessionTitleSettings,
+    SettingsConfig, SkillsSettings, ToolSearchSettings, UiSettings, load_mizar_config,
+    load_mizar_config_isolated, load_mizar_config_with_global, normalize_disabled_plugins,
     normalize_session_title_thinking_level, parse_context_window, patch_settings_file,
     persist_plugin_toggle, resolve_default_sessions_dir, resolve_global_config_dir,
     resolve_project_config_dir,
@@ -111,6 +111,9 @@ pub struct AgentSpineConfig {
     pub session_title: Option<SessionTitleConfig>,
     /// 可选：JSONL 会话持久化目录；为 `None` 时保持纯内存模式（适合测试）。
     pub sessions_dir: Option<PathBuf>,
+    /// 是否启用会话后台任务管理服务（默认开启；仅可写编码模式装配）。
+    #[cfg(feature = "coding")]
+    pub jobs: Option<mizar_jobs::JobsConfig>,
     /// 启动阶段屏蔽的内置可选模块 ID 列表（如 `mcp`、`skills` 等）。
     pub disabled_plugins: Vec<String>,
     /// 本次宿主禁止装配的模块，不进入可热启停列表。
@@ -137,6 +140,8 @@ impl AgentSpineConfig {
             #[cfg(feature = "session-title")]
             session_title: Some(SessionTitleConfig::default()),
             sessions_dir: None,
+            #[cfg(feature = "coding")]
+            jobs: Some(mizar_jobs::JobsConfig::default()),
             disabled_plugins: Vec::new(),
             blocked_modules: Vec::new(),
         }
@@ -309,6 +314,13 @@ impl Plugin for AgentSpinePlugin {
                 instructions,
             } = config.tools_mode
             {
+                let jobs_cfg = config.jobs.unwrap_or_else(|| mizar_jobs::JobsConfig {
+                    enabled: false,
+                    ..Default::default()
+                });
+                if jobs_cfg.enabled && coding.preset != CodingToolsPreset::ReadOnly {
+                    specs.push(ModuleSpec::Jobs(jobs_cfg));
+                }
                 specs.extend([
                     ModuleSpec::ToolsCoding(coding),
                     ModuleSpec::ToolSearch(tool_search),

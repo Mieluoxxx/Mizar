@@ -69,8 +69,10 @@ pub fn assemble_host(
         return Err(diagnostics);
     }
     let mut spine = if profile == HostProfile::Bridge {
-        // Bridge 只继承路由；身份、工具和存储由连接宿主决定。
-        AgentSpineConfig::new(workspace)
+        // Bridge 继承路由和任务策略，身份、工具与存储由连接宿主决定。
+        let mut spine = AgentSpineConfig::new(workspace);
+        loaded.apply_jobs(&mut spine);
+        spine
     } else {
         let mut spine = AgentSpineConfig::coding(workspace);
         if !opts.isolated && !opts.no_persist {

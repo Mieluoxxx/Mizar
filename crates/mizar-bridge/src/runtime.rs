@@ -8,6 +8,7 @@ use mizar_agent_spine::{
     host::{HostOptions, HostProfile, assemble_host},
 };
 use mizar_codemode::CodemodePlugin;
+use mizar_jobs::JobsPlugin;
 use mizar_llm::LlmRuntime;
 use mizar_llm_router::LlmRouter;
 use mizar_llm_types::{env_secret_values, sanitize_diagnostic_text};
@@ -116,12 +117,16 @@ pub(crate) async fn start_runtime(
     spine_cfg.personality = cfg.personality;
     let sessions_dir = cfg.sessions_dir.filter(|_| !cfg.isolated);
     spine_cfg.sessions_dir = sessions_dir.clone();
+    let jobs_cfg = spine_cfg.jobs.take();
     let result = async {
         mount_plugin(&app, "AgentSpinePlugin", AgentSpinePlugin, spine_cfg)?;
 
         if cfg.tools_mode == BridgeToolsMode::Coding {
             // 桥接进程自身已独立挂载 ToolSearch / Codemode / Skills / bridge-scope MCP，
             // 这里仅补挂内置编码工具插件，避免与热重载 MCP 或服务名冲突。
+            if let Some(jobs) = jobs_cfg.filter(|j| j.enabled) {
+                mount_plugin(&app, "JobsPlugin", JobsPlugin, jobs)?;
+            }
             let mut coding_cfg = CodingToolsConfig::new(&workspace);
             coding_cfg.preset = CodingToolsPreset::All;
             coding_cfg.managed_bins = !cfg.isolated;

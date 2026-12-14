@@ -39,6 +39,12 @@ const MOCK_TOOL_RULES: &[MockToolRule] = &[
         example: "项目里有哪些文件",
     },
     MockToolRule {
+        name: "bash",
+        keywords: &["后台任务", "background job", "后台命令"],
+        arguments: r#"{"command":"printf 'ready\n'; sleep 30","background":true}"#,
+        example: "启动后台任务",
+    },
+    MockToolRule {
         name: "grep",
         keywords: &["搜索", "查找", "grep"],
         arguments: r#"{"pattern":"Cargo","literal":true}"#,

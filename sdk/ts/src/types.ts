@@ -554,6 +554,36 @@ export interface AgentUsageEvent {
   usage: TokenUsage;
 }
 
+/** Redacted metadata for a session-owned background task. Times are milliseconds. */
+export interface JobSnapshot {
+  id: string;
+  kind: "bash";
+  label: string;
+  status:
+    | "running"
+    | "stopping"
+    | "completed"
+    | "failed"
+    | "signaled"
+    | "killed"
+    | "timed_out"
+    | "orphaned";
+  startedAt: number;
+  finishedAt: number | null;
+  durationMs: number;
+  quietMs: number;
+  exitCode: number | null;
+  signal: string | null;
+  outputBytes: number;
+  earliestOffset: number;
+  outputIncomplete: boolean;
+}
+
+export interface JobEvent {
+  sessionId: string;
+  job: JobSnapshot;
+}
+
 export interface HandoffStartEvent {
   sessionId: string;
   trigger: HandoffTrigger;
@@ -598,6 +628,8 @@ export interface BridgeEventMap {
   "agent.tool_result": AgentToolResultEvent;
   "agent.retry": AgentRetryEvent;
   "agent.usage": AgentUsageEvent;
+  "job.started": JobEvent;
+  "job.finished": JobEvent;
   "handoff.start": HandoffStartEvent;
   "handoff.progress": HandoffProgressEvent;
   "handoff.end": HandoffEndEvent;

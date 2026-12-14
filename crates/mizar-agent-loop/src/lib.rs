@@ -50,6 +50,7 @@ pub const EVENT_AGENT_TURN_END: &str = "agent/turn-end";
 pub const EVENT_AGENT_STEP_START: &str = "agent/step-start";
 pub const EVENT_AGENT_STEP_FIRST_TOKEN: &str = "agent/step-first-token";
 pub const EVENT_AGENT_STEP_END: &str = "agent/step-end";
+pub const EVENT_AGENT_STEER: &str = "agent/steer";
 
 fn ensure_environment_context(session: &Arc<Session>) {
     if session.has_visible_context_notice(ENVIRONMENT_CONTEXT_SOURCE) {
@@ -237,6 +238,12 @@ pub struct AgentToolUpdateEvent {
     pub name: String,
     pub preview: String,
     pub details: Option<Value>,
+}
+
+/// 用户插话成功入队后广播（在释放队列锁之后），供 `job.wait` 唤醒等待者。
+#[derive(Clone)]
+pub struct AgentSteerEvent {
+    pub session_id: String,
 }
 
 #[derive(Clone)]
@@ -912,6 +919,15 @@ impl AgentLoop {
         })
     }
 
+    /// 等待类工具先订阅插话事件，再复查队列以覆盖订阅前已入队的消息。
+    pub fn has_pending_steer(&self, session_id: &str) -> bool {
+        self.active_sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .is_some_and(|s| !s.steers.is_empty())
+    }
+
     /// 向正在执行的会话投递步间插话消息；仅当会话活跃且尚未进入收尾阶段时返回 `true`。
     pub fn steer(&self, session_id: &str, msg: SteerInput) -> bool {
         let mut active = self.active_sessions.lock().unwrap();
@@ -922,6 +938,13 @@ impl AgentLoop {
             return false;
         }
         state.steers.push_back(msg);
+        drop(active);
+        self.ctx.emit(
+            EVENT_AGENT_STEER,
+            AgentSteerEvent {
+                session_id: session_id.to_string(),
+            },
+        );
         true
     }
 

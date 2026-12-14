@@ -162,6 +162,24 @@ fn apply_if_some<T>(dst: &mut T, src: Option<T>) {
 }
 
 impl LoadedMizarConfig {
+    #[cfg(feature = "coding")]
+    pub(crate) fn apply_jobs(&self, spine: &mut AgentSpineConfig) {
+        if let Some(jobs) = &self.settings.jobs
+            && let Some(dst) = spine.jobs.as_mut()
+        {
+            if let Some(enabled) = jobs.enabled {
+                dst.enabled = enabled;
+            }
+            if let Some(mode) = jobs
+                .notify
+                .as_deref()
+                .and_then(mizar_jobs::JobNotificationMode::parse)
+            {
+                dst.notify = mode;
+            }
+        }
+    }
+
     pub fn apply_to_spine(&self, spine: &mut AgentSpineConfig) {
         apply_opt_clone(&mut spine.personality, &self.settings.personality);
         apply_opt_clone(&mut spine.agent.provider, &self.settings.default_provider);
@@ -184,6 +202,9 @@ impl LoadedMizarConfig {
             spine.disabled_plugins = normalize_disabled_plugins(merged);
         }
         apply_opt_clone(&mut spine.sessions_dir, &self.settings.sessions_dir);
+
+        #[cfg(feature = "coding")]
+        self.apply_jobs(spine);
 
         #[cfg(feature = "handoff")]
         if let Some(hf) = &self.settings.handoff

@@ -174,6 +174,9 @@ pub struct ToolResult {
     /// 为 `true` 时，Agent Loop 在写完本步工具结果后优雅让出回合（不再发下一轮模型请求）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub yield_turn: bool,
+    /// 执行器内部标记：该调用确实阻塞等待并被正常超时或插话唤醒，重复调用守卫跳过本次计数。
+    #[serde(skip)]
+    pub skip_repeat_count: bool,
 }
 
 impl ToolResult {
@@ -188,6 +191,7 @@ impl ToolResult {
             details: None,
             error: None,
             yield_turn: false,
+            skip_repeat_count: false,
         }
     }
 
@@ -233,7 +237,13 @@ impl ToolResult {
             details: output.details,
             error: output.error,
             yield_turn: output.yield_turn,
+            skip_repeat_count: output.skip_repeat_count,
         }
+    }
+
+    pub fn with_skip_repeat_count(mut self, skip: bool) -> Self {
+        self.skip_repeat_count = skip;
+        self
     }
 
     pub fn with_structured(mut self, structured: Value) -> Self {
@@ -279,6 +289,8 @@ pub struct ToolOutput {
     pub error: Option<ErrorDiagnostic>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub yield_turn: bool,
+    #[serde(skip)]
+    pub skip_repeat_count: bool,
 }
 
 impl ToolOutput {
@@ -324,6 +336,11 @@ impl ToolOutput {
 
     pub fn with_yield_turn(mut self, yield_turn: bool) -> Self {
         self.yield_turn = yield_turn;
+        self
+    }
+
+    pub fn with_skip_repeat_count(mut self, skip: bool) -> Self {
+        self.skip_repeat_count = skip;
         self
     }
 }
@@ -631,6 +648,9 @@ pub type ToolRichExecFn = Arc<
         + Sync,
 >;
 
+/// 按参数判定工具调用是否只读的可选回调。
+pub type ReadOnlyWithFn = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
+
 #[derive(Clone)]
 pub struct ToolDefinition {
     pub name: String,
@@ -646,6 +666,8 @@ pub struct ToolDefinition {
     pub prompt_guidelines: Vec<String>,
     pub declarable: bool,
     pub prepare_loadout: Option<PrepareLoadoutFn>,
+    /// 可选按参数判定只读回调（例如 `job` 的 `list/status/read/wait`）。
+    pub read_only_with: Option<ReadOnlyWithFn>,
     pub execute: ToolRichExecFn,
 }
 
@@ -709,6 +731,7 @@ impl ToolDefinition {
             prompt_guidelines: Vec::new(),
             declarable: true,
             prepare_loadout: None,
+            read_only_with: None,
             execute: Arc::new(move |args, call_ctx| Box::pin(execute(args, call_ctx))),
         }
     }
@@ -730,6 +753,14 @@ impl ToolDefinition {
 
     pub fn with_annotations(mut self, annotations: ToolAnnotations) -> Self {
         self.annotations = annotations;
+        self
+    }
+
+    pub fn with_read_only_with<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&Value) -> bool + Send + Sync + 'static,
+    {
+        self.read_only_with = Some(Arc::new(f));
         self
     }
 
@@ -1258,6 +1289,15 @@ impl ToolRuntime {
         st.tools
             .iter()
             .any(|t| !st.is_excluded(&t.name) && matches(t))
+    }
+
+    /// 判断具体工具调用是否只读：静态注解为真，或工具声明的按参数回调返回真。
+    pub fn is_tool_call_read_only(&self, name: &str, args: &Value) -> bool {
+        let st = self.state.lock().unwrap();
+        st.find(name).is_some_and(|t| {
+            !st.is_excluded(&t.name)
+                && (t.annotations.read_only || t.read_only_with.as_ref().is_some_and(|f| f(args)))
+        })
     }
 
     /// Select unexcluded document IDs from the same generation as the returned catalog.
