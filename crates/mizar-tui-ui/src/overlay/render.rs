@@ -90,6 +90,7 @@ pub fn render_overlay(
         return;
     };
 
+    let jobs = &mut state.jobs;
     let state = geometry;
     match active {
         OverlayKind::SlashComplete {
@@ -166,9 +167,6 @@ pub fn render_overlay(
                         mizar_llm_types::ReasoningEffort::Off => {
                             ui_text("关闭显式思考", "Disable explicit reasoning")
                         }
-                        mizar_llm_types::ReasoningEffort::Minimal => {
-                            ui_text("极少推理 token", "Minimal reasoning")
-                        }
                         mizar_llm_types::ReasoningEffort::Low => {
                             ui_text("轻量快速推理", "Fast reasoning")
                         }
@@ -183,7 +181,7 @@ pub fn render_overlay(
                             ui_text("最大推理深度", "Maximum reasoning depth")
                         }
                     };
-                    (format!("{e:?}").to_lowercase(), desc.to_string())
+                    (e.as_str().to_string(), desc.to_string())
                 })
                 .collect();
             render_centered_list(
@@ -319,6 +317,7 @@ pub fn render_overlay(
                 row,
             );
         }
+        OverlayKind::Jobs => jobs.render(frame, full_area, theme, state),
         OverlayKind::HelpModal { scroll } => {
             render_help_modal(frame, full_area, *scroll, theme, state);
         }

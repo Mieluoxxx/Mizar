@@ -65,6 +65,8 @@ Root keys live under `providers` using **camelCase**:
 | `samplingParams` / `samplingParamsByThinkingLevel` | `object` | Fixed or effort-keyed sampling params (`temperature`, `top_p`, etc.) |
 | `headers` / `compat` | `object` | Per-model headers or overrides for the 18 compat flags |
 
+For Responses models, `off` sends `reasoning.effort` as `none` by default. Set `thinkingLevelMap.off` to `null` to omit the parameter or to a supported level such as `low` to send that level. Mizar applies `modelOverrides` before resolving this mapping.
+
 ## All 18 `CompatConfig` Flags
 
 Third-party gateways and local inference servers (vLLM, Ollama, LiteLLM, Azure, OneAPI, DeepSeek) vary in wire expectations. All **18 `CompatConfig` fields** can be tuned at either provider or model level:

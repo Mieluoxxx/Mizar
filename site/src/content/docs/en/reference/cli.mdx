@@ -29,7 +29,7 @@ The `mizar` binary exposes five entrypoints sharing the same config resolution, 
 | `--model <id>` | Model ID | Global | Override active model ID |
 | `--protocol <kind>` | `completions` \| `responses` \| `messages` | Global | Select protocol adapter (accepts `openai-completions`, `openai-responses`, `anthropic-messages`) |
 | `--base-url <url>` | URL string | Global | Override API endpoint URL |
-| `--reasoning-effort <level>` | `off` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` | Global | Override reasoning effort |
+| `--reasoning-effort <level>` | `off` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` | Global | Override reasoning effort |
 | `--max-steps <n>` | Positive integer | Both | Model request budget per turn, including retries and handoff |
 | `--max-tokens <n>` | Positive integer | Global | Override max output tokens per LLM response |
 | `--context-window <tokens>` | Positive integer (`>= 1`) | Global (TUI / `exec`) | Override model context window (takes precedence over `MIZAR_CONTEXT_WINDOW` and catalog) |
@@ -56,6 +56,8 @@ The `mizar` binary exposes five entrypoints sharing the same config resolution, 
 | `--theme <name>` | Theme name (`auto`) | TUI | Initial theme: `auto` \| `mist-dark` \| `mist-light` \| `sakura-dark` \| `system` \| `ansi16` |
 | `-h`, `--help` | — | Global | Print CLI help text |
 | `-V`, `--version` | — | Global | Print binary version and exit |
+
+`-s` and `-c` restore the saved provider, model and reasoning effort ahead of settings defaults. An explicit route from CLI flags or the environment takes precedence over the saved provider and model. `--reasoning-effort` overrides the saved level independently.
 
 ## `mizar exec` Automation Contract
 
@@ -148,7 +150,7 @@ Each line is a flushed JSON object carrying `type` and `ts_ms`: `session`, `step
 Each GitHub Release also publishes the zero-runtime-dependency `@mizar/sdk` tarball (`mizar-sdk-<tag>.tgz`, source in `sdk/ts/`), providing a strict `\n`-delimited NDJSON parser, typed methods for all 29 RPCs (including `toolsMode`, `configureSession`, `setSessionToolPolicy`, `steerTurn`, `unloadSession`, `listSessionSegments`, `readSessionSegment`, `getHandoffConfig`, `setHandoffConfig`, and `llmComplete`) and 17 events (including `handoff.start`, `handoff.progress`, and `handoff.end`), reverse `tool.invoke` callbacks, `onUnexpectedExit`, and SHA-256 verified binary resolution (`mizar-sdk install` / `ensureMizarBinary`):
 
 ```sh title="Install and provision @mizar/sdk"
-pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.3.3/mizar-sdk-v0.3.3.tgz
+pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.3.4/mizar-sdk-v0.3.4.tgz
 pnpm exec mizar-sdk install   # Download and SHA-256 verify matching mizar binary
 ```
 

@@ -5,16 +5,18 @@ use std::path::Path;
 
 use cordis::Context;
 use mizar_agent_spine::{
-    HandoffContextExt, SpinePluginsContextExt, normalize_session_title_thinking_level,
-    patch_settings_file, persist_plugin_toggle,
+    HandoffContextExt, SpinePluginsContextExt, patch_settings_file, persist_plugin_toggle,
 };
-use mizar_client_core::{ApprovalMode, NoticeLevel, SettingEntry, SettingItemKind};
+use mizar_client_core::{
+    ApprovalMode, InteractionMode, NoticeLevel, SettingEntry, SettingItemKind,
+};
 use mizar_llm::ReasoningEffort;
 use mizar_session_title::{SessionTitleContextExt, parse_model_ref};
 
 /// 前端传递给设置列表构建器的纯视图状态快照（零终端/UI 结构依赖）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsViewSnapshot {
+    pub interaction_mode: InteractionMode,
     pub show_thinking: bool,
     pub verbose_expanded: bool,
     pub show_diagnostics: bool,
@@ -28,6 +30,7 @@ pub struct SettingsViewSnapshot {
 impl Default for SettingsViewSnapshot {
     fn default() -> Self {
         Self {
+            interaction_mode: InteractionMode::default(),
             show_thinking: true,
             verbose_expanded: false,
             show_diagnostics: false,
@@ -130,10 +133,6 @@ fn parse_idle_seal_minutes_label(label: &str) -> u64 {
     }
 }
 
-fn effort_label(effort: ReasoningEffort) -> String {
-    format!("{effort:?}").to_lowercase()
-}
-
 fn toggle_entry(
     key: impl Into<String>,
     category: &str,
@@ -182,13 +181,12 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
         "ansi16",
     ];
     const APPROVAL_OPTS: &[&str] = &["auto", "ask"];
-    const EFFORT_OPTS: &[&str] = &[
-        "default", "off", "minimal", "low", "medium", "high", "xhigh", "max",
-    ];
+    let efforts = ReasoningEffort::ALL.map(ReasoningEffort::as_str);
+    let mut effort_options = vec!["default"];
+    effort_options.extend(efforts);
     let current_effort = snap
         .reasoning_effort
-        .map(effort_label)
-        .unwrap_or_else(|| "default".to_string());
+        .map_or("default", ReasoningEffort::as_str);
 
     let mut items = vec![
         choice_entry(
@@ -201,6 +199,17 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
             ),
             THEME_OPTS,
             &snap.theme_preset_id,
+        ),
+        choice_entry(
+            "ui.interactionMode",
+            ui_text("界面", "UI"),
+            ui_text("交互模式", "Interaction mode"),
+            ui_text(
+                "复制友好模式保留源码缩进和换行，常规模式显示行首竖线",
+                "Copy-friendly preserves code spacing. Normal shows the left border.",
+            ),
+            &InteractionMode::ALL.map(InteractionMode::as_str),
+            snap.interaction_mode.as_str(),
         ),
         toggle_entry(
             "ui.showThinking",
@@ -227,8 +236,8 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
             ui_text("界面", "UI"),
             ui_text("显示内部诊断日志", "Show diagnostics"),
             ui_text(
-                "在对话流中显示工具执行失败与回合错误的底层 trace 诊断日志（[tools] / [agent-loop]）",
-                "Show tool and agent loop error traces",
+                "在对话流中显示耗时告警、工具和回合错误的诊断日志",
+                "Show latency warnings and tool and agent loop diagnostics in chat",
             ),
             snap.show_diagnostics,
         ),
@@ -271,8 +280,8 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
                 "控制推理模型的思考预算（default 使用模型默认；也可用 Tab 快速循环）",
                 "Use model default or cycle with Tab",
             ),
-            EFFORT_OPTS,
-            &current_effort,
+            &effort_options,
+            current_effort,
         ),
     ];
 
@@ -335,7 +344,6 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
 
     if let Ok(st) = ctx.session_title() {
         let cfg = st.config();
-        let current_thinking = effort_label(cfg.reasoning_effort.unwrap_or(ReasoningEffort::Low));
         items.extend([
             toggle_entry(
                 "sessionTitle.enabled",
@@ -369,8 +377,9 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
                     "控制后台生成标题时的推理强度，默认 low 兼顾速度与成本",
                     "Reasoning effort for title generation (default: low)",
                 ),
-                &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
-                &current_thinking,
+                &effort_options,
+                cfg.reasoning_effort
+                    .map_or("default", ReasoningEffort::as_str),
             ),
         ]);
     }
@@ -538,7 +547,11 @@ pub fn apply_runtime_setting_change(ctx: &Context, key: &str, value: &str) {
                 }
             }
             "sessionTitle.thinkingLevel" => {
-                cfg.reasoning_effort = Some(normalize_session_title_thinking_level(Some(value)));
+                if value == "default" {
+                    cfg.reasoning_effort = None;
+                } else if let Some(effort) = ReasoningEffort::parse(value) {
+                    cfg.reasoning_effort = Some(effort);
+                }
             }
             _ => {}
         });
@@ -579,6 +592,15 @@ fn remove_nested_json(
 pub fn persist_setting_change_to(path: &Path, key: &str, value: &str) -> Result<(), String> {
     use serde_json::Value;
 
+    if matches!(key, "reasoningEffort" | "sessionTitle.thinkingLevel")
+        && value != "default"
+        && !ReasoningEffort::ALL.iter().any(|e| e.as_str() == value)
+    {
+        return Err(ui_format!(
+            "未知推理强度 `{value}`",
+            "Unknown effort `{value}`"
+        ));
+    }
     patch_settings_file(path, |root| {
         match key {
             "reasoningEffort" if value == "default" => {
@@ -590,7 +612,7 @@ pub fn persist_setting_change_to(path: &Path, key: &str, value: &str) -> Result<
                     Value::String(value.to_string()),
                 );
             }
-            "ui.theme" | "ui.approvalMode" => {
+            "ui.theme" | "ui.approvalMode" | "ui.interactionMode" => {
                 upsert_nested_json(
                     root,
                     "ui",

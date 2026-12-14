@@ -284,7 +284,11 @@ pub enum SessionEvent {
         provider: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            alias = "reasoningEffort",
+            skip_serializing_if = "Option::is_none"
+        )]
         reasoning_effort: Option<ReasoningEffort>,
     },
 }

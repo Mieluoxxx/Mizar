@@ -112,6 +112,7 @@ pub struct AppState {
     pub default_context_window: u64,
     pub user_skill_names: Vec<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub interaction_mode: mizar_client_core::InteractionMode,
     pub show_thinking: bool,
     pub verbose_expanded: bool,
     pub show_diagnostics: bool,
@@ -198,6 +199,7 @@ impl AppState {
             default_context_window: 128_000,
             user_skill_names: Vec::new(),
             reasoning_effort,
+            interaction_mode: Default::default(),
             show_thinking: true,
             verbose_expanded: false,
             show_diagnostics: false,
@@ -716,7 +718,7 @@ impl AppState {
         {
             self.metrics.effort_ignition_at = Some(Instant::now());
         }
-        let label = format!("{effort:?}").to_lowercase();
+        let label = effort.as_str();
         self.set_flash(ui_format!("思考等级：{label}", "Effort: {label}"));
         if with_notice {
             self.push_notice(

@@ -103,7 +103,7 @@ impl AppState {
                 .is_some_and(|c| {
                     matches!(
                         c.to_ascii_lowercase().as_str(),
-                        "exit" | "quit" | "q" | "help" | "h" | "mouse" | "session"
+                        "exit" | "quit" | "q" | "help" | "h" | "mouse" | "session" | "jobs"
                     )
                 });
             if !is_safe_slash {
@@ -181,6 +181,11 @@ impl AppState {
             "exit" | "quit" | "q" => {
                 self.should_quit = true;
                 AppAction::Quit
+            }
+            "jobs" => {
+                self.selection.clear();
+                self.overlay.open_jobs();
+                AppAction::None
             }
             "help" | "h" => {
                 self.overlay.open_help();
@@ -325,7 +330,7 @@ impl AppState {
                     } else {
                         self.push_notice(
                             NoticeLevel::Warn,
-                            ui_format!("未知推理强度 `{raw_effort}`，可选：off / minimal / low / medium / high / xhigh / max", "Unknown effort `{raw_effort}`. Use off / minimal / low / medium / high / xhigh / max"
+                            ui_format!("未知推理强度 `{raw_effort}`，可选：off / low / medium / high / xhigh / max", "Unknown effort `{raw_effort}`. Use off / low / medium / high / xhigh / max"
                             ),
                         );
                     }
@@ -379,6 +384,7 @@ fn is_builtin_slash_cmd(cmd: &str) -> bool {
         "exit"
             | "quit"
             | "q"
+            | "jobs"
             | "help"
             | "h"
             | "resume"
@@ -408,14 +414,5 @@ fn is_builtin_slash_cmd(cmd: &str) -> bool {
 }
 
 pub(super) fn parse_effort(raw: &str) -> Option<ReasoningEffort> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "off" => Some(ReasoningEffort::Off),
-        "minimal" => Some(ReasoningEffort::Minimal),
-        "low" => Some(ReasoningEffort::Low),
-        "medium" => Some(ReasoningEffort::Medium),
-        "high" => Some(ReasoningEffort::High),
-        "xhigh" => Some(ReasoningEffort::XHigh),
-        "max" => Some(ReasoningEffort::Max),
-        _ => None,
-    }
+    ReasoningEffort::parse(raw)
 }

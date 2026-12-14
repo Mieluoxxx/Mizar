@@ -89,10 +89,12 @@ impl AppState {
 
     pub(super) fn apply_overlay_action(&mut self, action: OverlayAction) -> AppAction {
         let out = match action {
+            OverlayAction::StopJob(id) => AppAction::StopJob(id),
             OverlayAction::None => AppAction::None,
             OverlayAction::Close => {
                 if let Some(closed) = self.overlay.active.take() {
                     match closed {
+                        OverlayKind::Jobs => self.overlay.jobs.reset_view(),
                         OverlayKind::FileMention {
                             token_start, query, ..
                         } => {
@@ -321,6 +323,16 @@ impl AppState {
                         if let Some(preset) = ThemePreset::parse(&value) {
                             self.set_theme_preset(preset);
                         }
+                    }
+                    "ui.interactionMode" => {
+                        let Some(mode) = mizar_client_core::InteractionMode::parse(&value) else {
+                            return AppAction::None;
+                        };
+                        self.interaction_mode = mode;
+                        self.selection.clear();
+                        self.item_cache.invalidate_layout();
+                        self.set_flash(mode.label());
+                        return AppAction::ApplySetting { key, value };
                     }
                     "ui.showThinking" => {
                         self.show_thinking = value == "true";

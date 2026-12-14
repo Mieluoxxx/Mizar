@@ -24,6 +24,17 @@ impl AppState {
 
         let col = mouse.column;
         let row = mouse.row;
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && !self.overlay.is_open()
+            && self
+                .frame
+                .jobs_rect
+                .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.selection.clear();
+            self.overlay.open_jobs();
+            return AppAction::None;
+        }
         let total_w = self.frame.last_frame_width;
 
         match mouse.kind {

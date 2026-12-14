@@ -73,6 +73,7 @@ pub(super) struct EventLoopArgs<'a> {
     pub loop_rx: &'a mut mpsc::UnboundedReceiver<LoopClientMsg>,
     pub ui_tx: &'a mpsc::UnboundedSender<UiEvent>,
     pub ui_rx: &'a mut mpsc::UnboundedReceiver<UiEvent>,
+    pub job_changes: &'a mut mpsc::Receiver<()>,
     pub skill_changes: &'a mut watch::Receiver<u64>,
     pub approval_snap: &'a Arc<RwLock<ApprovalSnapshot>>,
     pub task_state: &'a mut RunController,
@@ -91,6 +92,7 @@ pub(super) async fn run_event_loop(
         loop_rx,
         ui_tx,
         ui_rx,
+        job_changes,
         skill_changes,
         approval_snap,
         task_state,
@@ -128,6 +130,9 @@ pub(super) async fn run_event_loop(
     let mut deferred = std::collections::HashMap::<String, std::sync::Weak<Session>>::new();
     let mut unload_tick = tokio::time::interval(Duration::from_secs(10));
     unload_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut job_tick = tokio::time::interval(Duration::from_millis(350));
+    job_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    super::background_jobs::refresh(ctx, active_session, app);
     let mut needs_redraw = true;
     let mut last_reported_persistence_error: Option<String> = None;
 
@@ -199,6 +204,7 @@ pub(super) async fn run_event_loop(
                     (skills_key, workspace, session, skills)
                 });
             }
+            let jobs_were_open = app.overlay.jobs_open();
             let (action, step_dirty) = tokio::select! {
                 _ = unload_tick.tick(), if !deferred.is_empty() => {
                     if let Ok(sessions) = ctx.sessions() {
@@ -283,6 +289,14 @@ pub(super) async fn run_event_loop(
                     if current { data.apply(app); }
                     (AppAction::None, current)
                 }
+                Some(()) = job_changes.recv() => {
+                    super::background_jobs::refresh(ctx, active_session, app);
+                    (AppAction::None, true)
+                }
+                _ = job_tick.tick(), if !terminal_suspended && app.overlay.jobs_open() => {
+                    super::background_jobs::refresh(ctx, active_session, app);
+                    (AppAction::None, true)
+                }
                 _ = skill_changes.changed() => (AppAction::None, false),
                 Some(Ok((key, ws, sid, skills))) = skill_jobs.join_next(), if !skill_jobs.is_empty() => {
                     let current = key == (app.revisions.skills, *skill_changes.borrow()) && ws == app.workspace && sid == app.session_id;
@@ -324,9 +338,9 @@ pub(super) async fn run_event_loop(
                     let ticked = app.metrics.reveal.tick();
                     (AppAction::None, ticked || app.metrics.effort_ignition_at.is_some())
                 }
-                _ = spinner_tick.tick(), if !terminal_suspended && (app.is_running_activity() || (!app.terminal_focused && (app.metrics.reveal.has_pending() || app.metrics.effort_ignition_at.is_some()))) => {
+                _ = spinner_tick.tick(), if !terminal_suspended && (app.is_running_activity() || app.overlay.jobs.running() > 0 || (!app.terminal_focused && (app.metrics.reveal.has_pending() || app.metrics.effort_ignition_at.is_some()))) => {
                     let mut dirty = false;
-                    if app.is_running_activity() {
+                    if app.is_running_activity() || app.overlay.jobs.running() > 0 {
                         app.metrics.spinner_tick = app.metrics.spinner_tick.wrapping_add(1);
                         dirty = true;
                     }
@@ -366,6 +380,9 @@ pub(super) async fn run_event_loop(
             }
             .handle(action)
             .await;
+            if switching || (!jobs_were_open && app.overlay.jobs_open()) {
+                super::background_jobs::refresh(ctx, active_session, app);
+            }
             // 切换成功后才卸载；分叉仍可读取父会话，恢复失败时保留当前会话。
             if let Some(id) = old_id && id != active_session.id && let Ok(sessions) = ctx.sessions() {
                 let has_jobs = ctx

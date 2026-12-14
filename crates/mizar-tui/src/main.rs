@@ -161,7 +161,7 @@ async fn tui(
     })?;
     let app = Context::new();
     app.logger().set_silent();
-    let spine_cfg = if host.isolated {
+    let mut spine_cfg = if host.isolated {
         spine
     } else {
         spine.with_ensure_bin(interactive_bin_resolver(&app))
@@ -170,13 +170,13 @@ async fn tui(
     tui_cfg.isolated = host.isolated;
     tui_cfg.max_steps = spine_cfg.agent.max_steps;
     tui_cfg.sessions_dir = spine_cfg.sessions_dir.clone();
-    tui_cfg.reasoning_effort = spine_cfg.agent.reasoning_effort;
-    tui_cfg.reasoning_effort_from_settings =
-        host.llm.reasoning_effort.is_some() || loaded_cfg.settings.reasoning_effort.is_some();
-    tui_cfg.model_from_env = host.mock
-        || host.llm.provider.is_some()
-        || host.llm.model.is_some()
-        || std::env::var("MODEL").is_ok_and(|s| !s.trim().is_empty());
+    // 由 TUI 合并启动配置与会话，避免 AgentLoop 用启动模型覆盖其他供应商的默认值。
+    tui_cfg.provider = spine_cfg.agent.provider.take();
+    tui_cfg.model = spine_cfg.agent.model.take();
+    tui_cfg.reasoning_effort = spine_cfg.agent.reasoning_effort.take();
+    tui_cfg.reasoning_effort_from_settings = loaded_cfg.settings.reasoning_effort.is_some();
+    tui_cfg.model_from_env = host.has_route_override();
+    tui_cfg.effort_from_cli = host.llm.reasoning_effort.is_some();
     tui_cfg.model_from_settings = loaded_cfg.settings.default_model.is_some();
     tui_cfg.disabled_plugins = spine_cfg.disabled_plugins.clone();
     tui_cfg.settings_path = loaded_cfg.settings_path;
@@ -185,6 +185,11 @@ async fn tui(
         if let Some(ref theme_name) = ui.theme {
             tui_cfg.theme_preset = mizar_tui_ui::theme::ThemePreset::parse(theme_name);
         }
+        tui_cfg.interaction_mode = ui
+            .interaction_mode
+            .as_deref()
+            .and_then(mizar_client_core::InteractionMode::parse)
+            .unwrap_or_default();
         tui_cfg.show_thinking = ui.show_thinking;
         tui_cfg.verbose_expanded = ui.verbose_expanded;
         tui_cfg.show_diagnostics = ui.show_diagnostics;

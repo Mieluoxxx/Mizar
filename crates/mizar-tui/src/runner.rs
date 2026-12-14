@@ -11,7 +11,7 @@ use cordis::{
 use mizar_agent_spine::{HandoffContextExt, SpinePluginsContextExt};
 use mizar_client::approval::{ApprovalSnapshot, register_approval_hook_with};
 use mizar_client::mentions::{FileMentionsConfig, FileMentionsPlugin};
-use mizar_client_core::{HostExtensionFlags, PLUGIN_TUI_EMPHASIS};
+use mizar_client_core::{HostExtensionFlags, InteractionMode, PLUGIN_TUI_EMPHASIS};
 use mizar_llm::{LlmContextExt, ReasoningEffort};
 use mizar_session::{
     Session, SessionContextExt, SessionListQuery, SessionPersistenceContextExt, SessionStore,
@@ -31,6 +31,7 @@ use mizar_tui_ui::theme::ThemePreset;
 use tokio::sync::{mpsc, watch};
 
 mod actions;
+mod background_jobs;
 mod event_loop;
 mod hyperlink_backend;
 mod job_control;
@@ -157,14 +158,16 @@ pub struct TuiConfig {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
-    /// 模型是否由环境变量 `MODEL` 显式指定（优先级最高，会压过会话记录）。
+    /// CLI、环境变量或 mock 显式指定路由时，覆盖会话记录。
     pub model_from_env: bool,
     /// 模型是否由 `settings.json` 的 `defaultModel` 指定（优先级低于会话记录）。
     pub model_from_settings: bool,
     /// 强度是否由 `settings.json` 的 `reasoningEffort` 指定（优先级低于会话记录）。
     pub reasoning_effort_from_settings: bool,
+    pub effort_from_cli: bool,
     pub approval_mode: ApprovalMode,
     pub theme_preset: Option<ThemePreset>,
+    pub interaction_mode: InteractionMode,
     pub show_thinking: Option<bool>,
     pub verbose_expanded: Option<bool>,
     pub show_diagnostics: Option<bool>,
@@ -192,8 +195,10 @@ impl TuiConfig {
             model_from_env: false,
             model_from_settings: false,
             reasoning_effort_from_settings: false,
+            effort_from_cli: false,
             approval_mode: ApprovalMode::Auto,
             theme_preset: None,
+            interaction_mode: InteractionMode::default(),
             show_thinking: None,
             verbose_expanded: None,
             show_diagnostics: None,
@@ -286,8 +291,54 @@ pub fn build_session_info_report(
     )
 }
 
+// 启动与会话选择器共用同一套优先级，避免继承上一个会话的临时选择。
+fn apply_selection(
+    ctx: &Context,
+    config: &TuiConfig,
+    app: &mut AppState,
+    sessions: &SessionStore,
+    active_session: &Session,
+    resumed: bool,
+) -> bool {
+    let sources = SelectionSources {
+        model_from_env: config.model_from_env,
+        model_from_settings: config.model_from_settings,
+        reasoning_effort_from_settings: config.reasoning_effort_from_settings,
+        effort_from_cli: config.effort_from_cli,
+        startup: SessionSelection {
+            provider: config.provider.clone(),
+            model: config.model.clone(),
+            reasoning_effort: config.reasoning_effort,
+        },
+        session: resumed
+            .then(|| active_session.latest_selection())
+            .flatten()
+            .map(to_ui_selection),
+        latest_workspace: if resumed {
+            None
+        } else {
+            latest_workspace_selection(sessions, &config.workspace).map(to_ui_selection)
+        },
+    };
+    let resolved = resolve_selection(&sources, resumed);
+    let inherited = resolved.is_some();
+    let selection = resolved.unwrap_or(sources.startup);
+    app.provider = selection.provider;
+    app.model = selection.model.or_else(|| {
+        let provider = app.provider.as_deref()?;
+        ctx.llm()
+            .ok()?
+            .model_route(Some(provider), None)?
+            .model
+            .map(|model| model.id)
+    });
+    app.reasoning_effort = selection.reasoning_effort;
+    inherited
+}
+
 fn settings_snapshot_from_app(app: &AppState) -> SettingsViewSnapshot {
     SettingsViewSnapshot {
+        interaction_mode: app.interaction_mode,
         show_thinking: app.show_thinking,
         verbose_expanded: app.verbose_expanded,
         show_diagnostics: app.show_diagnostics,
@@ -531,6 +582,7 @@ struct BootstrappedTui {
     loop_rx: mpsc::UnboundedReceiver<LoopClientMsg>,
     ui_tx: mpsc::UnboundedSender<UiEvent>,
     ui_rx: mpsc::UnboundedReceiver<UiEvent>,
+    job_changes: mpsc::Receiver<()>,
     skill_changes: watch::Receiver<u64>,
     approval_snap: Arc<RwLock<ApprovalSnapshot>>,
     _logger_restore: LoggerRestoreGuard,
@@ -607,7 +659,7 @@ async fn bootstrap_tui_session(
         providers,
         config.provider.clone(),
         config.model.clone(),
-        config.reasoning_effort,
+        None,
     );
     if let Ok(handoff) = ctx.handoff() {
         let cfg = handoff.config();
@@ -617,29 +669,7 @@ async fn bootstrap_tui_session(
     app.session_title = active_session.header().title;
     app.set_features(TuiFeatures::from(ext_flags));
 
-    let sources = SelectionSources {
-        model_from_env: config.model_from_env,
-        model_from_settings: config.model_from_settings,
-        reasoning_effort_from_settings: config.reasoning_effort_from_settings,
-        startup: SessionSelection {
-            provider: app.provider.clone(),
-            model: app.model.clone(),
-            reasoning_effort: app.reasoning_effort,
-        },
-        session: resumed
-            .then(|| active_session.latest_selection())
-            .flatten()
-            .map(to_ui_selection),
-        latest_workspace: if resumed {
-            None
-        } else {
-            latest_workspace_selection(&sessions, &config.workspace).map(to_ui_selection)
-        },
-    };
-    if let Some(resolved) = resolve_selection(&sources, resumed) {
-        app.provider = resolved.provider;
-        app.model = resolved.model;
-        app.reasoning_effort = resolved.reasoning_effort;
+    if apply_selection(ctx, config, &mut app, &sessions, &active_session, resumed) {
         app.push_notice(
             NoticeLevel::Info,
             ui_format!(
@@ -675,6 +705,17 @@ async fn bootstrap_tui_session(
         }
     }
 
+    // 仅唤醒 UI。刷新时按当前会话实例读取快照，合并同一批任务的通知。
+    let (job_tx, job_changes) = mpsc::channel(1);
+    for event in [
+        mizar_jobs::EVENT_JOB_STARTED,
+        mizar_jobs::EVENT_JOB_FINISHED,
+    ] {
+        let tx = job_tx.clone();
+        let _ = scope_ctx.on(event, move |_: &mizar_jobs::JobEventPayload| {
+            let _ = tx.try_send(());
+        })?;
+    }
     let (skills_changed, skill_changes) = watch::channel(0_u64);
     let _ = scope_ctx.on_signal(EVENT_SKILLS_CHANGE, move || {
         skills_changed.send_modify(|rev| *rev = rev.wrapping_add(1));
@@ -682,6 +723,7 @@ async fn bootstrap_tui_session(
     {
         let tx_tools = ui_tx.clone();
         let _ = scope_ctx.on_signal(EVENT_TOOLS_CHANGE, move || {
+            let _ = job_tx.try_send(());
             let _ = tx_tools.send(UiEvent::ToolsUpdated);
         })?;
     }
@@ -704,6 +746,7 @@ async fn bootstrap_tui_session(
     }
 
     app.approval_mode = config.approval_mode;
+    app.interaction_mode = config.interaction_mode;
     if let Some(v) = config.show_thinking {
         app.show_thinking = v;
     }
@@ -769,6 +812,7 @@ async fn bootstrap_tui_session(
         loop_rx,
         ui_tx,
         ui_rx,
+        job_changes,
         skill_changes,
         approval_snap,
         _logger_restore: logger_restore,
@@ -851,6 +895,7 @@ pub async fn run_tui_with_summary(
         loop_rx: &mut boot.loop_rx,
         ui_tx: &boot.ui_tx,
         ui_rx: &mut boot.ui_rx,
+        job_changes: &mut boot.job_changes,
         skill_changes: &mut boot.skill_changes,
         approval_snap: &boot.approval_snap,
         task_state: &mut task_state,

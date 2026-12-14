@@ -437,8 +437,8 @@ pub struct Theme {
     pub pill_owner: (Color, Color),
     pub pill_neutral: (Color, Color),
 
-    // 7 档思考深度光谱 (Off -> Max)
-    pub effort_colors: [Color; 7],
+    // 6 档思考深度光谱 (Off -> Max)
+    pub effort_colors: [Color; 6],
 }
 
 /// 粗略探测当前终端是否支持 24-bit TrueColor。
@@ -561,7 +561,6 @@ impl Theme {
             pill_neutral: (rgb(208, 218, 234), rgb(48, 56, 72)),
             effort_colors: [
                 rgb(110, 118, 134),
-                rgb(128, 156, 196),
                 rgb(125, 161, 222),
                 rgb(146, 152, 235),
                 rgb(186, 144, 238),
@@ -629,7 +628,6 @@ impl Theme {
             pill_neutral: (rgb(56, 66, 84), rgb(226, 232, 242)),
             effort_colors: [
                 rgb(142, 148, 162),
-                rgb(88, 124, 168),
                 rgb(58, 102, 178),
                 rgb(98, 96, 192),
                 rgb(142, 72, 194),
@@ -811,7 +809,6 @@ impl Theme {
             pill_neutral: (Color::White, Color::DarkGray),
             effort_colors: [
                 Color::DarkGray,
-                Color::Gray,
                 Color::Cyan,
                 Color::Blue,
                 Color::Magenta,

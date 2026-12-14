@@ -15,9 +15,9 @@ use super::welcome::cached_welcome_section;
 use crate::app::{AppState, AssistantRows, ChatItem, ItemRenderKey, NoticeLevel, truncate_display};
 use crate::emphasis::EmphasisConfig;
 use crate::markdown::{
-    RenderedLine, extend_rendered_lines_reindexed, extend_rendered_lines_with_base,
-    render_inline_line_rich, render_markdown_rich, wrap_spans_with_bare_links,
-    wrap_styled_spans_rich,
+    CopySource, MarkdownView, RenderedLine, extend_rendered_lines_reindexed,
+    extend_rendered_lines_with_base, render_inline_line_rich, render_with_view,
+    wrap_spans_with_bare_links, wrap_styled_spans_rich,
 };
 use crate::reveal::RevealSlot;
 use crate::selection::{LogicalPoint, LogicalRow, SelectionPane, extract_line_slice};
@@ -42,6 +42,10 @@ fn prepare_item(app: &mut AppState, idx: usize, width: usize) -> Option<Arc<[Ren
     };
     let lines = match item {
         ChatItem::Assistant { reasoning, text } => {
+            let view = MarkdownView {
+                thinking: false,
+                mode: app.interaction_mode,
+            };
             if !streaming
                 && cache
                     .stream
@@ -90,11 +94,14 @@ fn prepare_item(app: &mut AppState, idx: usize, width: usize) -> Option<Arc<[Ren
                     width.saturating_sub(2),
                     theme,
                     &app.emphasis,
-                    true,
+                    MarkdownView {
+                        thinking: true,
+                        ..view
+                    },
                 );
                 stream
                     .body
-                    .update(vis_text, width, theme, &app.emphasis, false);
+                    .update(vis_text, width, theme, &app.emphasis, view);
                 let heading = (folded, reasoning.is_empty() && vis_text.is_empty());
                 if stream.heading != Some(heading) {
                     stream.leading = if folded > 0 {
@@ -114,10 +121,10 @@ fn prepare_item(app: &mut AppState, idx: usize, width: usize) -> Option<Arc<[Ren
                 return Some(lines);
             }
             build_assistant_lines(
-                reasoning,
+                &key,
                 vis_reason,
                 vis_text,
-                app.show_thinking,
+                view,
                 width,
                 theme,
                 &app.emphasis,
@@ -224,7 +231,7 @@ pub(crate) fn extract_chat_selection(
     let mut out = String::new();
     let mut first_emitted = true;
 
-    let mut emit_row = |lrow: LogicalRow, rl: &RenderedLine| {
+    let mut emit_row = |lrow: LogicalRow, rl: &RenderedLine, item: Option<&ChatItem>| {
         let col_lo = if lrow == start.row {
             start.col.min(max_col)
         } else {
@@ -238,7 +245,22 @@ pub(crate) fn extract_chat_selection(
         if col_hi < col_lo {
             return;
         }
-        let clean = extract_line_slice(&mut scratch, &rl.line, width, col_lo, col_hi);
+        let clean = match &rl.copy {
+            CopySource::Decoration => return,
+            CopySource::Code { range, thinking } => {
+                let Some(ChatItem::Assistant { text, reasoning }) = item else {
+                    return;
+                };
+                let source = if *thinking { reasoning } else { text };
+                let Some(row) = source.get(range.clone()) else {
+                    return;
+                };
+                crate::markdown::selected_code(row, col_lo, col_hi)
+            }
+            CopySource::Rendered => {
+                extract_line_slice(&mut scratch, &rl.line, width, col_lo, col_hi)
+            }
+        };
         if first_emitted && clean.is_empty() && lrow == start.row && col_lo > 0 {
             return;
         }
@@ -261,7 +283,7 @@ pub(crate) fn extract_chat_selection(
         let empty_rl = RenderedLine::hard(Line::raw(""));
         for line_idx in w0..=w_end {
             let rl = welcome.lines.get(line_idx).unwrap_or(&empty_rl);
-            emit_row(LogicalRow::ChatWelcome(line_idx), rl);
+            emit_row(LogicalRow::ChatWelcome(line_idx), rl, None);
         }
     }
 
@@ -303,7 +325,11 @@ pub(crate) fn extract_chat_selection(
                 let rl = rows
                     .as_ref()
                     .map_or_else(|| stream.unwrap().row_with_part(i).0, |r| &r[i]);
-                emit_row(LogicalRow::ChatItem { item: idx, line: i }, rl);
+                emit_row(
+                    LogicalRow::ChatItem { item: idx, line: i },
+                    rl,
+                    Some(&app.items[idx]),
+                );
             }
         }
     }
@@ -610,54 +636,45 @@ fn build_user_lines(text: &str, width: usize, theme: &Theme) -> Vec<RenderedLine
 }
 
 fn build_assistant_lines(
-    full_reasoning: &str,
+    key: &ItemRenderKey,
     vis_reasoning: &str,
     vis_text: &str,
-    show_thinking: bool,
+    view: MarkdownView,
     width: usize,
     theme: &Theme,
     emphasis: &EmphasisConfig,
 ) -> Vec<RenderedLine> {
     let mut out = Vec::new();
 
-    let mut emitted_reasoning = false;
-    if !full_reasoning.is_empty() {
-        if show_thinking {
-            if !vis_reasoning.is_empty() {
-                let quote_w = width.saturating_sub(2).max(2);
-                let r_lines = render_markdown_rich(vis_reasoning, quote_w, theme, emphasis);
-                for rl in r_lines {
-                    let mut spans = vec![Span::styled("┆ ", Style::default().fg(theme.text_dim))];
-                    for s in rl.line.spans {
-                        spans.push(Span::styled(
-                            s.content,
-                            s.style.fg(theme.text_dim).add_modifier(Modifier::ITALIC),
-                        ));
-                    }
-                    out.push(RenderedLine {
-                        line: Line::from(spans),
-                        soft_wrapped: rl.soft_wrapped,
-                        links: rl.links.iter().map(|l| l.shifted(2)).collect(),
-                    });
-                    emitted_reasoning = true;
-                }
-            }
-        } else {
-            let line_count = full_reasoning.lines().count().max(1);
-            out.extend(collapsed_reasoning(line_count, width, theme));
-            emitted_reasoning = true;
+    if key.folded_lines > 0 {
+        out.extend(collapsed_reasoning(key.folded_lines, width, theme));
+    } else if !vis_reasoning.is_empty() {
+        let quote_w = width.saturating_sub(2).max(2);
+        let r_lines = render_with_view(
+            vis_reasoning,
+            quote_w,
+            theme,
+            emphasis,
+            MarkdownView {
+                thinking: true,
+                ..view
+            },
+        );
+        for mut rl in r_lines {
+            rl.style_reasoning(theme);
+            out.push(rl);
         }
     }
 
     if !vis_text.is_empty() {
-        if emitted_reasoning {
+        if !out.is_empty() {
             out.push(RenderedLine::hard(Line::raw("")));
         }
         extend_rendered_lines_reindexed(
             &mut out,
-            render_markdown_rich(vis_text, width, theme, emphasis),
+            render_with_view(vis_text, width, theme, emphasis, view),
         );
-    } else if full_reasoning.is_empty() {
+    } else if !key.has_reasoning {
         out.push(waiting_line(theme));
     }
 

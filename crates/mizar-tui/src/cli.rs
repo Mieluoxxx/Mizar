@@ -88,7 +88,7 @@ pub struct CommonAgentArgs {
     /// Override the provider endpoint
     #[arg(long,value_parser=nonempty)]
     base_url: Option<String>,
-    /// off, minimal, low, medium, high, xhigh or max
+    /// off, low, medium, high, xhigh or max
     #[arg(long,value_parser=effort)]
     reasoning_effort: Option<ReasoningEffort>,
     /// Per-turn model request budget, including handoff

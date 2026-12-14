@@ -84,6 +84,7 @@ impl AppState {
         self.side_panel.changed();
         self.touched_files.clear();
         self.anomalies.clear();
+        self.overlay.jobs = Default::default();
         self.queue.clear();
         self.activity = ActivityState::Idle;
         self.always_allowed_tools.clear();

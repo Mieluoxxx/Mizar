@@ -281,6 +281,35 @@ pub struct SessionPickerItem {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InteractionMode {
+    #[default]
+    CopyFriendly,
+    Normal,
+}
+
+impl InteractionMode {
+    pub const ALL: [Self; 2] = [Self::CopyFriendly, Self::Normal];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CopyFriendly => "copy-friendly",
+            Self::Normal => "normal",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.as_str() == value)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CopyFriendly => ui_text("复制友好模式", "Copy-friendly"),
+            Self::Normal => ui_text("常规模式", "Normal"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SettingItemKind {
     Toggle {
@@ -317,7 +346,16 @@ impl SettingEntry {
             }
             SettingItemKind::Choice { options, selected } => options
                 .get(*selected)
-                .map(|v| format!("◂ {v} ▸"))
+                .map(|v| {
+                    let label = if self.key == "ui.interactionMode" {
+                        InteractionMode::parse(v)
+                            .map(InteractionMode::label)
+                            .unwrap_or(v)
+                    } else {
+                        v
+                    };
+                    format!("◂ {label} ▸")
+                })
                 .unwrap_or_default(),
             SettingItemKind::Model { provider, model } => {
                 let p = provider.as_deref().map(str::trim).unwrap_or("");
@@ -512,7 +550,10 @@ pub enum ClientEvent {
         details: Option<Value>,
     },
     Usage(TokenUsage),
-    Anomaly(String),
+    Anomaly {
+        rule_id: String,
+        summary: String,
+    },
     Flash(String),
     Notice {
         level: NoticeLevel,

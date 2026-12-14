@@ -38,7 +38,6 @@ export interface JsonRpcResponse {
 
 export type ReasoningEffort =
   | "off"
-  | "minimal"
   | "low"
   | "medium"
   | "high"

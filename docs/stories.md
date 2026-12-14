@@ -41,6 +41,17 @@
   - 重启后历史消息、工具执行记录与 token/成本统计完整保留。
   - 原分支与分叉分支历史互不污染；若前序运行被强行中断导致悬空 tool_call，恢复后仍可正常继续对话而不报错。
 
+### S3a. 恢复模型与思考档位（Agent + Computer Use，#91）
+
+在临时工作区配置两个可记录请求的本地 Responses 供应商。默认使用第一个供应商的模型 A，思考强度为 `high`。第二个供应商有模型 B、C，通过 `modelOverrides` 将 B 的 `thinkingLevelMap.off` 设为 `null`，将 C 的 `off` 映射为 `low`。
+
+| 操作 | 可观测结果 |
+| --- | --- |
+| 查看 CLI 帮助、ACP `thought_level`、TUI `/effort`、Tab 轮换及 `/settings`。再向各入口和 Bridge `turn.run`、`llm.complete` 显式传入 `minimal`。 | 可选档位为 `off`、`low`、`medium`、`high`、`xhigh`、`max`，可按模型能力缩减。`minimal` 被拒绝。`--minimal` 仍可选择精简工具集。 |
+| 用 `exec --provider second --model B --reasoning-effort off` 完成一轮，再分别用 `exec -s <id>`、`exec -c` 继续，带上 `--ndjson --trace-out <path>`。让 A 缺少凭据后重复恢复。 | 历史消息完整，`session` 事件、导出轨迹和实际请求均指向第二个供应商的 B。请求省略 `reasoning`。A 的凭据不影响恢复。 |
+| 用 `-s` 恢复时仅指定 `--reasoning-effort medium`，再用 `-c` 恢复并显式选 C 和 `off`。分别从 TUI 与 ACP 恢复该会话。 | 首次仍请求 B，发送 `medium`。随后请求 C，界面显示 `off`，实际发送 `low`。换到未声明 `off` 映射的 A 并选择 `off`，实际发送 `none`。 |
+| 让保存的供应商不可用，再次用 `exec -s <id>` 恢复。 | 返回启动错误，默认供应商未收到请求。显式传入可用的 `--provider` 与 `--model` 可以继续。 |
+
 ## S4. `mizar exec` 非交互 CLI 契约（Agent）
 
 - **前置条件**：构造临时工作区与 mock/真实端点，同时在用户全局配置目录放入干扰配置（如全局 MCP/skills）。
@@ -260,6 +271,12 @@
 | 运行 `mizar exec --json` 触发输入校验错误或上游模型失败（且环境变量含密钥）。 | stdout JSON 终帧同时输出 `error` 与脱敏后的 `error_detail`（含 `traceId`、`code`、`retryable`），stderr 报错行打印相同的 `[<code> \| trace=<traceId>]` 且不泄露密钥。 |
 | 两个并发 `mizar bridge` 进程指向同一 `--sessions-dir`，进程 A 对会话 `s1` 完成写入并保持活跃，进程 B 尝试向 `s1` 写入，随后关闭进程 A 再重试。 | 进程 A 持有 `<sessions_dir>/.locks/s1.lock` OS 内核独占锁期间，进程 B 写入显式报 `persistence.session_busy`（可重试、不毒化写入线程）；进程 A 退出释放内核锁后，进程 B 恢复正常写入。 |
 
+### S19a. 耗时告警的显示范围（Agent + Computer Use）
+
+- 在没有 `ui.showDiagnostics` 配置的会话中，让工具耗时超过 30 秒后成功返回，另让模型首 token 超过 15 秒、单步响应超过 60 秒。检查对话流没有对应的耗时告警，统计侧栏与 `/trace` 保留 `R06_HIGH_LATENCY` 诊断信息。
+- 通过 `/settings showDiagnostics` 打开诊断，重复上述操作，确认新告警出现在对话流。重启后设置仍有效。关闭后再次触发，已有消息保持原样，新耗时告警不再插入对话。
+- 在两种设置下分别触发工具真正超时、连续调用失败及重复调用守卫。工具错误和相应的非耗时告警始终可见。
+
 ## S20. 多会话隔离、内核脱敏、差量工具策略、步间插话与桥接扩展（Agent）
 
 独立上下文的 Agent 使用本地构建的 `mizar bridge --tools-mode coding` 与可控本地回放 LLM 端点（以及 `@mizar/sdk`）逐项核验多 Bot 宿主核心原语。
@@ -426,6 +443,20 @@
   2. 松开左键后 OSC 52 与剪贴板包含完整跨屏连续文本（含已滚出屏幕的顶部/底部行与软换行无缝拼接），对话区与侧栏均严格保持多栏围栏、不误抓相邻栏或吸顶条；滚轮与 `PgUp`/`PgDn` 滚动后逻辑选区保持不丢，`Shift + 左键` 可跨屏延伸选区，右键及 `Ctrl+C` / `Cmd+C` / `Ctrl+Shift+C` / `Ctrl+Insert` 均可复制。
   3. 收到 `FocusOut`、`F2` 关闭捕获、挂起信号或中/右键按下时立即停止自动滚动并保留已选高亮；按 `Esc` 清除选区/拖拽；丢失 `MouseUp` 后收到无按键 `Moved` 立即收口选区、完成复制并停止自动滚动，绝不出现“停不下来的逃逸滚动”。
 
+### S34a. 切换代码复制模式（Computer Use，#94）
+
+在没有 `ui.interactionMode` 设置的工作区中，使用中文和英文界面各执行一次。让模型分段输出下列 Rust 围栏，再输出一行正文。另准备包含空行、制表符、中文、字面量 `│` 和连续空格的超长代码行。
+
+```rust
+if requested == ReasoningEffort::Off {
+    return Some(ReasoningEffort::Off);
+}
+```
+
+- 默认选择「复制友好模式」。代码正文从第一列开始，保留高亮和源码缩进。待输出结束，从标题拖到下边框，粘贴后只有三行代码，第二行缩进四个空格。单独选取 `requested` 只复制该词。
+- 缩窄窗口让长行折行，跨行选择并粘贴。原始空格、制表符、空行和 `│` 保留，没有额外换行或竖线。对流式输出和恢复的会话重复检查。
+- 输入 `/settings interactionMode`，用方向键切到「常规模式」，当前消息立即恢复 `│ ` 前缀。重启并恢复会话，确认模式保留。再切回复制友好模式，检查现有消息同步更新。
+
 ## S36. Bash 退出码语义与 allowFailure（Agent）
 
 - **前置**：本地构建的 `mizar`，连接可脚本化返回工具调用的本地 OpenAI 兼容端点，临时工作区。
@@ -449,6 +480,14 @@
 - **前置**：`mizar bridge --isolated --tools-mode coding`（或携带路由的 Bridge）与持久化 TUI 会话；临时工作区。
 - **操作**：在 Bridge 中启动与结束一项后台任务，核对 `job.started`/`job.finished` 各一次；卸载会话、重载同一会话 ID、断开 Bridge，确认进程被回收且旧 ID 返回 `job.not_found`。在 TUI 会话 A 启动编译，切到会话 B，等待编译结束后切回读取结果；再测试主动停止与退出 TUI。
 - **验收**：Bridge 事件带 `sessionId` 与任务快照且不逐块推送日志；卸载、重连或宿主退出后无残留进程，同 ID 重载不能操作旧任务；切走期间任务继续、切回可读日志，终态保留期后旧会话才按原流程卸载；空闲期间无新的模型请求，下一步正常请求前收到一次不超过 2 KiB 的简短摘要（`jobs.notify: "off"` 可关闭）。
+
+### S39a. 输入框上方的后台任务计数与 `/jobs`（Computer Use）
+
+在中英文界面的宽、窄终端分别启动 `mizar --isolated --mock --no-codemode --no-mcp`。
+
+- 输入 `/jobs` 验证空列表。连续两次提交 `background job`，按需批准。回合结束后输入框上方只显示旋转图标和任务数量，第二次启动后显示 `⠹ 2 个后台任务`。
+- 点击计数或输入 `/jobs`，用方向键选择任务，按 `Enter` 查看 `ready`。上滚后暂停跟随，按 `F` 或 `End` 恢复。按 `K` 再按 `N` 取消，任务仍运行。再次按 `K` 并按 `Y` 确认，只有所选任务停止，计数减为 1。剩余任务自然结束后计数行消失，列表仍能查看已结束的任务和退出码。
+- 在 S39 的持久化会话中切换 A、B，检查任务和日志不串会话。用持续输出中文的长任务拖选复制并检查软换行。日志超过 64 KiB 时显示尾部提示，暂停期间选区保持稳定，恢复跟随后显示最新输出。失败时显示短暂提示。
 
 ## S40. 后台任务边界回归（Agent）
 

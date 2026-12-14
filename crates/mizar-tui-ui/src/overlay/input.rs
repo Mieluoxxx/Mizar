@@ -157,6 +157,7 @@ impl OverlayState {
                 selected,
                 ..
             } => handle_settings_key(key, items, query, selected),
+            OverlayKind::Jobs => Some(self.jobs.key(key.code)),
             OverlayKind::Approval(ap) => handle_approval_key(key, ap),
         }
     }
@@ -167,6 +168,9 @@ impl OverlayState {
         skill_names: &[String],
     ) -> Option<OverlayAction> {
         let active = self.active.as_mut()?;
+        if matches!(active, OverlayKind::Jobs) {
+            return Some(self.jobs.mouse(mouse, &self.geometry));
+        }
         let (col, row) = (mouse.column, mouse.row);
         if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
             return None;
@@ -257,7 +261,7 @@ impl OverlayState {
                     *selected = idx;
                     Some(activate_setting(&mut items[item_idx]))
                 }
-                OverlayKind::HelpModal { .. } => None,
+                OverlayKind::Jobs | OverlayKind::HelpModal { .. } => None,
             };
         }
         if let Some(box_r) = self.geometry.last_box

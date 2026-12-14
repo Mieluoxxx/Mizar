@@ -65,6 +65,8 @@ order: 9
 | `samplingParams` / `samplingParamsByThinkingLevel` | `object` | 静态或分档位采样参数（如 `temperature`、`top_p`） |
 | `headers` / `compat` | `object` | 单模型覆盖自定义头或下方 18 项兼容开关 |
 
+对 Responses 模型，选择 `off` 默认发送 `reasoning.effort` 为 `none`。将 `thinkingLevelMap.off` 设为 `null` 可省略该参数，也可以指定 `low` 等目标档位。Mizar 先应用 `modelOverrides`，再解析映射。
+
 ## 全部 18 项 `CompatConfig` 兼容开关
 
 面对各家第三方兼容代理、网关或本地推理引擎（vLLM、Ollama、LiteLLM、Azure、DeepSeek 等）细微的参数差异，可在 `provider.compat` 或 `model.compat` 中精确微调 **全部 18 项兼容参数**：

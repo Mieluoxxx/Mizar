@@ -276,37 +276,15 @@ pub struct ModelOverrideConfig {
     pub compat: Option<CompatConfig>,
 }
 
-const THINKING_ORDER: [ReasoningEffort; 6] = [
-    ReasoningEffort::Minimal,
-    ReasoningEffort::Low,
-    ReasoningEffort::Medium,
-    ReasoningEffort::High,
-    ReasoningEffort::XHigh,
-    ReasoningEffort::Max,
-];
-
 pub fn effort_to_key(effort: ReasoningEffort) -> &'static str {
-    match effort {
-        ReasoningEffort::Off => "off",
-        ReasoningEffort::Minimal => "minimal",
-        ReasoningEffort::Low => "low",
-        ReasoningEffort::Medium => "medium",
-        ReasoningEffort::High => "high",
-        ReasoningEffort::XHigh => "xhigh",
-        ReasoningEffort::Max => "max",
-    }
+    effort.as_str()
 }
 
 pub fn parse_effort_key(raw: &str) -> Option<ReasoningEffort> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "off" | "none" => Some(ReasoningEffort::Off),
-        "minimal" => Some(ReasoningEffort::Minimal),
-        "low" => Some(ReasoningEffort::Low),
-        "medium" => Some(ReasoningEffort::Medium),
-        "high" => Some(ReasoningEffort::High),
-        "xhigh" => Some(ReasoningEffort::XHigh),
-        "max" => Some(ReasoningEffort::Max),
-        _ => None,
+    if raw.trim().eq_ignore_ascii_case("none") {
+        Some(ReasoningEffort::Off)
+    } else {
+        ReasoningEffort::parse(raw)
     }
 }
 
@@ -370,14 +348,28 @@ impl RouterModelConfig {
         }
     }
 
-    fn map_thinking_level(&self, eff: ReasoningEffort) -> Option<ReasoningEffort> {
+    fn resolve_exact_effort(&self, eff: ReasoningEffort) -> Option<ReasoningEffort> {
+        // 显式关闭只接受模型自身的映射，不参与相邻档位回退。
+        if eff == ReasoningEffort::Off {
+            return match self.thinking_level_map.get("off") {
+                Some(Some(mapped)) => parse_effort_key(mapped),
+                Some(None) => None,
+                None => Some(ReasoningEffort::Off),
+            };
+        }
+        if !self.reasoning_efforts.is_empty() && !self.reasoning_efforts.contains(&eff) {
+            return None;
+        }
+        if self.thinking_level_map.is_empty() {
+            return Some(eff);
+        }
         match self.thinking_level_map.get(effort_to_key(eff)) {
             Some(Some(mapped)) => match parse_effort_key(mapped) {
                 Some(ReasoningEffort::Off) => None,
                 other => other.or(Some(eff)),
             },
             Some(None) => None,
-            // Pi 规则：未在 thinkingLevelMap 映射的档位默认到 high 为止可用
+            // Pi 规则：未映射的档位默认到 high 为止可用。
             None => (!matches!(eff, ReasoningEffort::XHigh | ReasoningEffort::Max)).then_some(eff),
         }
     }
@@ -387,18 +379,22 @@ impl RouterModelConfig {
             return Vec::new();
         }
         if !self.reasoning_efforts.is_empty() {
-            return self.reasoning_efforts.clone();
-        }
-        if !self.thinking_level_map.is_empty() {
-            return THINKING_ORDER
+            return self
+                .reasoning_efforts
                 .iter()
                 .copied()
-                .filter(|&eff| self.map_thinking_level(eff).is_some())
+                .filter(|&eff| self.resolve_exact_effort(eff).is_some())
+                .collect();
+        }
+        if !self.thinking_level_map.is_empty() {
+            return ReasoningEffort::ALL[1..]
+                .iter()
+                .copied()
+                .filter(|&eff| self.resolve_exact_effort(eff).is_some())
                 .collect();
         }
         if self.reasoning == Some(true) {
             return vec![
-                ReasoningEffort::Minimal,
                 ReasoningEffort::Low,
                 ReasoningEffort::Medium,
                 ReasoningEffort::High,
@@ -413,51 +409,17 @@ impl RouterModelConfig {
             return None;
         }
         if requested == ReasoningEffort::Off {
-            if !self.thinking_level_map.is_empty() {
-                return match self.thinking_level_map.get("off") {
-                    Some(Some(mapped)) => parse_effort_key(mapped),
-                    Some(None) => None,
-                    None => Some(ReasoningEffort::Off),
-                };
-            }
-            return Some(ReasoningEffort::Off);
+            return self.resolve_exact_effort(requested);
         }
 
-        if self.thinking_level_map.is_empty() && self.reasoning_efforts.is_empty() {
-            return Some(requested);
-        }
-
-        let is_supported = |eff: ReasoningEffort| -> Option<ReasoningEffort> {
-            if !self.reasoning_efforts.is_empty() && !self.reasoning_efforts.contains(&eff) {
-                return None;
-            }
-            if self.thinking_level_map.is_empty() {
-                return Some(eff);
-            }
-            self.map_thinking_level(eff)
-        };
-
-        if let Some(exact) = is_supported(requested) {
-            return Some(exact);
-        }
-
-        let pos = THINKING_ORDER
+        // 先向下兼容最接近的可用档位，再向上回退。off 不参与回退。
+        let order = &ReasoningEffort::ALL[1..];
+        let pos = order.iter().position(|&e| e == requested)?;
+        order[..=pos]
             .iter()
-            .position(|&e| e == requested)
-            .unwrap_or(THINKING_ORDER.len() - 1);
-
-        // 先向下兼容最接近的可用档位，再向上回退
-        for idx in (0..pos).rev() {
-            if let Some(found) = is_supported(THINKING_ORDER[idx]) {
-                return Some(found);
-            }
-        }
-        for eff in &THINKING_ORDER[pos + 1..] {
-            if let Some(found) = is_supported(*eff) {
-                return Some(found);
-            }
-        }
-        None
+            .rev()
+            .chain(&order[pos + 1..])
+            .find_map(|&effort| self.resolve_exact_effort(effort))
     }
 
     pub fn effective_temperature(&self, effort: Option<ReasoningEffort>) -> Option<f32> {

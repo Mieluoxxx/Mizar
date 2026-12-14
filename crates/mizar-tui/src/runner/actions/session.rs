@@ -7,13 +7,12 @@ use cordis::Context;
 use mizar_agent_spine::{HandoffContextExt, HandoffError, ManualHandoffOptions};
 use mizar_client::events::{ActiveTaskKind, LoopClientMsg};
 use mizar_client::session_view::{
-    SelectionSources, collect_session_picker_items, project_fork_view, project_resume_view,
-    project_session_tree, resolve_selection, to_ui_selection,
+    collect_session_picker_items, project_fork_view, project_resume_view, project_session_tree,
 };
 use mizar_client_core::short_id;
 use mizar_session::{Session, SessionContextExt, SessionCreateOptions};
 use mizar_session_title::SessionTitleContextExt;
-use mizar_tui_ui::app::{AppState, NoticeLevel, SessionSelection, UiEvent};
+use mizar_tui_ui::app::{AppState, NoticeLevel, UiEvent};
 use mizar_tui_ui::overlay::ApprovalDecision;
 
 use super::{ActionCtx, request_panel_refresh};
@@ -47,24 +46,8 @@ pub async fn resume_session_into_app(
     app.pending_settings_model_pick = None;
     *active_sid.write().unwrap() = next.id.clone();
 
-    let sources = SelectionSources {
-        model_from_env: config.model_from_env,
-        model_from_settings: config.model_from_settings,
-        reasoning_effort_from_settings: config.reasoning_effort_from_settings,
-        startup: SessionSelection {
-            provider: config.provider.clone(),
-            model: config.model.clone(),
-            reasoning_effort: config.reasoning_effort,
-        },
-        session: next.latest_selection().map(to_ui_selection),
-        latest_workspace: None,
-    };
-    if let Some(resolved) = resolve_selection(&sources, true) {
-        app.provider = resolved.provider;
-        app.model = resolved.model;
-        app.revisions.bump_welcome();
-        app.reasoning_effort = resolved.reasoning_effort;
-    }
+    crate::runner::apply_selection(ctx, config, app, &sessions, &next, true);
+    app.revisions.bump_welcome();
 
     app.restore_session_view(project_resume_view(&next));
     *active_session = next;

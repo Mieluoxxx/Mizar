@@ -219,7 +219,6 @@ fn user_parts(parts: Vec<Value>) -> Value {
 fn effort_str(effort: ReasoningEffort) -> &'static str {
     match effort {
         ReasoningEffort::Off => "none",
-        ReasoningEffort::Minimal => "minimal",
         ReasoningEffort::Low => "low",
         ReasoningEffort::Medium => "medium",
         ReasoningEffort::High => "high",

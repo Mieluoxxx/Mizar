@@ -238,9 +238,8 @@ impl LoadedMizarConfig {
                     dst.model = None;
                 }
             }
-            dst.reasoning_effort = Some(normalize_session_title_thinking_level(
-                st.thinking_level.as_deref(),
-            ));
+            dst.reasoning_effort =
+                normalize_session_title_thinking_level(st.thinking_level.as_deref());
         }
 
         #[cfg(feature = "coding")]

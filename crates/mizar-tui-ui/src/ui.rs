@@ -99,7 +99,12 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
         1
     }
     .min(avail_h.saturating_sub(3));
-    let max_input_h = avail_h.saturating_sub(queued_h + 1).max(3).min(avail_h);
+    let n = app.overlay.jobs.running();
+    let jobs_h = u16::from(n > 0 && avail_h >= queued_h + 5);
+    let max_input_h = avail_h
+        .saturating_sub(queued_h + jobs_h + 1)
+        .max(3)
+        .min(avail_h);
     let (thumb_gap, thumb_inner_h) =
         thumb_strip_layout(app.input.has_images(), input_line_count, max_input_h);
     let thumb_strip_h = if thumb_inner_h > 0 {
@@ -110,7 +115,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
     let text_rows_cap = if thumb_inner_h > 0 { 4 } else { 6 };
     let input_h =
         ((input_line_count.clamp(1, text_rows_cap) + thumb_strip_h + 2) as u16).min(max_input_h);
-    let transcript_h = avail_h.saturating_sub(queued_h + input_h);
+    let transcript_h = avail_h.saturating_sub(queued_h + input_h + jobs_h);
 
     let transcript_area = Rect::new(chat_area.x, chat_area.y, chat_area.width, transcript_h);
     let queued_area = Rect::new(
@@ -121,16 +126,11 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
     );
     let input_area = Rect::new(
         chat_area.x,
-        chat_area.y + transcript_h + queued_h,
+        queued_area.bottom() + jobs_h,
         chat_area.width,
         input_h,
     );
-    let status_area = Rect::new(
-        chat_area.x,
-        chat_area.y + transcript_h + queued_h + input_h,
-        chat_area.width,
-        status_h,
-    );
+    let status_area = Rect::new(chat_area.x, input_area.bottom(), chat_area.width, status_h);
 
     // 4. 渲染对话历史（含顶部欢迎页序言）
     if transcript_area.height > 0 && transcript_area.width > 0 {
@@ -154,6 +154,24 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
     // 5. 渲染排队待发送条
     if queued_area.height > 0 {
         chrome::render_queued_strip(frame, queued_area, app);
+    }
+
+    if jobs_h > 0 {
+        let rect = Rect::new(chat_area.x, queued_area.bottom(), chat_area.width, 1);
+        app.frame.jobs_rect = Some(rect);
+        let spinner = BRAILLE_SPINNER[app.metrics.spinner_tick % BRAILLE_SPINNER.len()];
+        let label = if n == 1 {
+            mizar_client_core::ui_text("1 个后台任务", "1 background job").to_owned()
+        } else {
+            mizar_client_core::ui_format!("{n} 个后台任务", "{n} background jobs")
+        };
+        frame.render_widget(
+            ratatui::text::Line::styled(
+                format!(" {spinner} {label}"),
+                Style::default().fg(app.theme.text_muted),
+            ),
+            rect,
+        );
     }
 
     // 6. 渲染输入区（含 Effort 点火扫描光效与折叠粘贴块高亮，缩略图条延后至浮层之后按遮挡裁剪绘制）
@@ -244,7 +262,6 @@ pub(super) fn format_effort_label(effort: Option<ReasoningEffort>) -> &'static s
     match effort {
         None => "auto",
         Some(ReasoningEffort::Off) => "off",
-        Some(ReasoningEffort::Minimal) => "min",
         Some(ReasoningEffort::Low) => "low",
         Some(ReasoningEffort::Medium) => "med",
         Some(ReasoningEffort::High) => "high",
@@ -257,12 +274,11 @@ pub(super) fn effort_color(theme: &Theme, effort: Option<ReasoningEffort>) -> Co
     match effort {
         None => theme.text_muted,
         Some(ReasoningEffort::Off) => theme.effort_colors[0],
-        Some(ReasoningEffort::Minimal) => theme.effort_colors[1],
-        Some(ReasoningEffort::Low) => theme.effort_colors[2],
-        Some(ReasoningEffort::Medium) => theme.effort_colors[3],
-        Some(ReasoningEffort::High) => theme.effort_colors[4],
-        Some(ReasoningEffort::XHigh) => theme.effort_colors[5],
-        Some(ReasoningEffort::Max) => theme.effort_colors[6],
+        Some(ReasoningEffort::Low) => theme.effort_colors[1],
+        Some(ReasoningEffort::Medium) => theme.effort_colors[2],
+        Some(ReasoningEffort::High) => theme.effort_colors[3],
+        Some(ReasoningEffort::XHigh) => theme.effort_colors[4],
+        Some(ReasoningEffort::Max) => theme.effort_colors[5],
     }
 }
 

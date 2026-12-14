@@ -19,7 +19,7 @@ use super::tree::{
     tree_branch_cont_guide, tree_child_guide, update_tree_rails,
 };
 use super::wrap::{wrap_rich_spans_with_prefixes, wrap_styled_spans_rich};
-use super::{InlineCtx, RenderedLine, RichSpan};
+use super::{InlineCtx, MarkdownView, RenderedLine, RichSpan};
 
 /// 完整富文本 Markdown 渲染（支持表格、语法着色代码块、CJK 加粗修正与 `pi-emphasis` 胶囊/图标）。
 pub fn render_markdown_rich(
@@ -27,6 +27,16 @@ pub fn render_markdown_rich(
     max_width: usize,
     theme: &Theme,
     emphasis: &EmphasisConfig,
+) -> Vec<RenderedLine> {
+    render_with_view(text, max_width, theme, emphasis, MarkdownView::default())
+}
+
+pub(crate) fn render_with_view(
+    text: &str,
+    max_width: usize,
+    theme: &Theme,
+    emphasis: &EmphasisConfig,
+    view: MarkdownView,
 ) -> Vec<RenderedLine> {
     let width = max_width.max(4);
     let base_style = Style::default().fg(theme.text);
@@ -68,12 +78,13 @@ pub fn render_markdown_rich(
         let trimmed = raw_line.trim_start();
 
         // 1. 围栏代码块（``` 或 ~~~）
-        if let Some(fence) = Fence::open(trimmed) {
+        if let Some(fence) = Fence::open(trimmed, view) {
             tree_rails.clear();
+            let offset = |i: usize| lines[i].as_ptr() as usize - text.as_ptr() as usize;
             out.extend(fence.header(width, theme));
             idx += 1;
             while idx < lines.len() {
-                let (rows, closed) = fence.render_line(lines[idx], width, theme);
+                let (rows, closed) = fence.render_line(lines[idx], offset(idx), width, theme);
                 out.extend(rows);
                 idx += 1;
                 if closed {

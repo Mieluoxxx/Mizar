@@ -5,31 +5,6 @@ use agent_client_protocol::{Error, Result};
 use mizar_llm_router::LlmRouter;
 use mizar_llm_types::ReasoningEffort;
 
-fn effort_key(effort: ReasoningEffort) -> &'static str {
-    match effort {
-        ReasoningEffort::Off => "off",
-        ReasoningEffort::Minimal => "minimal",
-        ReasoningEffort::Low => "low",
-        ReasoningEffort::Medium => "medium",
-        ReasoningEffort::High => "high",
-        ReasoningEffort::XHigh => "xhigh",
-        ReasoningEffort::Max => "max",
-    }
-}
-
-fn parse_effort(raw: &str) -> Option<ReasoningEffort> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "off" => Some(ReasoningEffort::Off),
-        "minimal" => Some(ReasoningEffort::Minimal),
-        "low" => Some(ReasoningEffort::Low),
-        "medium" => Some(ReasoningEffort::Medium),
-        "high" => Some(ReasoningEffort::High),
-        "xhigh" => Some(ReasoningEffort::XHigh),
-        "max" => Some(ReasoningEffort::Max),
-        _ => None,
-    }
-}
-
 pub const CONFIG_ID_MODE: &str = "mode";
 pub const CONFIG_ID_MODEL: &str = "model";
 pub const CONFIG_ID_THOUGHT_LEVEL: &str = "thought_level";
@@ -156,29 +131,26 @@ pub fn build_config_options(
     }
 
     // 3. thought_level（按 ACP v2 规范从低到高排序）
-    let efforts = [
-        (ReasoningEffort::Off, "Off"),
-        (ReasoningEffort::Minimal, "Minimal"),
-        (ReasoningEffort::Low, "Low"),
-        (ReasoningEffort::Medium, "Medium"),
-        (ReasoningEffort::High, "High"),
-        (ReasoningEffort::XHigh, "Extra High"),
-        (ReasoningEffort::Max, "Max"),
-    ];
-    let effort_options = schema::SessionConfigSelectOptions::Ungrouped(
-        efforts
-            .into_iter()
-            .map(|(effort, label)| {
-                schema::SessionConfigSelectOption::new(effort_key(effort), label)
-            })
-            .collect(),
-    );
+    let effort_options: Vec<_> = ReasoningEffort::ALL
+        .into_iter()
+        .map(|effort| {
+            let label = match effort {
+                ReasoningEffort::Off => "Off",
+                ReasoningEffort::Low => "Low",
+                ReasoningEffort::Medium => "Medium",
+                ReasoningEffort::High => "High",
+                ReasoningEffort::XHigh => "Extra High",
+                ReasoningEffort::Max => "Max",
+            };
+            schema::SessionConfigSelectOption::new(effort.as_str(), label)
+        })
+        .collect();
     out.push(
         schema::SessionConfigOption::select(
             CONFIG_ID_THOUGHT_LEVEL,
             "Thinking Level",
-            effort_key(opts.reasoning_effort),
-            effort_options,
+            opts.reasoning_effort.as_str(),
+            schema::SessionConfigSelectOptions::Ungrouped(effort_options),
         )
         .category(schema::SessionConfigOptionCategory::ThoughtLevel)
         .description("Reasoning effort level from lowest to highest"),
@@ -235,7 +207,7 @@ pub fn apply_config_option(
             Ok(())
         }
         CONFIG_ID_THOUGHT_LEVEL => {
-            let effort = parse_effort(value_str).ok_or_else(|| {
+            let effort = ReasoningEffort::parse(value_str).ok_or_else(|| {
                 Error::invalid_params().data(format!("invalid thought_level value `{value_str}`"))
             })?;
             opts.reasoning_effort = effort;
