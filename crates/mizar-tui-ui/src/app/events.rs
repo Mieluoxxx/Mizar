@@ -146,16 +146,20 @@ impl AppState {
                 details,
             } => self.apply_tool_result(call_id, name, content, is_error, blocked, details),
             UiEvent::Usage(usage) => self.record_usage(usage),
-            UiEvent::Anomaly(summary) => {
+            UiEvent::Anomaly { rule_id, summary } => {
                 self.side_panel_data.findings.truncate(self.anomalies.len());
                 self.side_panel_data.findings.push(summary.clone());
                 self.side_panel
                     .tab_changed(crate::side_panel::SidePanelTab::Stats);
-                self.anomalies.push(summary.clone());
-                self.push_notice(
-                    NoticeLevel::Warn,
-                    ui_format!("轨迹告警：{summary}", "Trace warning: {summary}"),
-                );
+                if self.show_diagnostics
+                    || rule_id != mizar_trajectory_core::detector::HIGH_LATENCY_RULE
+                {
+                    self.push_notice(
+                        NoticeLevel::Warn,
+                        ui_format!("轨迹告警：{summary}", "Trace warning: {summary}"),
+                    );
+                }
+                self.anomalies.push(summary);
             }
             UiEvent::Flash(msg) => {
                 self.set_flash(msg);

@@ -391,7 +391,10 @@ where
     sub.on(
         EVENT_TRAJECTORY_ANOMALY,
         |ev: &TrajectoryAnomalyEvent| &ev.session_id,
-        |ev| ClientEvent::Anomaly(ev.finding.summary.clone()),
+        |ev| ClientEvent::Anomaly {
+            rule_id: ev.finding.rule_id.clone(),
+            summary: ev.finding.summary.clone(),
+        },
     )?;
     sub.on(
         EVENT_HANDOFF_START,

@@ -236,8 +236,8 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
             ui_text("界面", "UI"),
             ui_text("显示内部诊断日志", "Show diagnostics"),
             ui_text(
-                "在对话流中显示工具执行失败与回合错误的底层 trace 诊断日志（[tools] / [agent-loop]）",
-                "Show tool and agent loop error traces",
+                "在对话流中显示耗时告警、工具和回合错误的诊断日志",
+                "Show latency warnings and tool and agent loop diagnostics in chat",
             ),
             snap.show_diagnostics,
         ),

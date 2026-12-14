@@ -138,6 +138,9 @@ fn error_streak_to_finding(
     })
 }
 
+/// 模型、首 token 和工具耗时超过阈值，独立于调用本身的成功或失败。
+pub const HIGH_LATENCY_RULE: &str = "R06_HIGH_LATENCY";
+
 fn push_r06_for_record(
     rec: &TrajectoryRecord,
     cfg: &DetectorConfig,
@@ -145,7 +148,7 @@ fn push_r06_for_record(
 ) {
     let mut push = |title: String, summary: String, evidence: Value| {
         out.push(TrajectoryFinding {
-            rule_id: "R06_HIGH_LATENCY".to_string(),
+            rule_id: HIGH_LATENCY_RULE.to_string(),
             severity: Severity::Warn,
             title,
             summary,

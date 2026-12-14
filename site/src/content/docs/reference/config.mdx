@@ -104,6 +104,7 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 | `sessionTitle.thinkingLevel` | `string` | `"low"` | 标题摘要思考强度。缺省或无法识别时使用 `"low"`，`"default"` 表示由模型决定 |
 | `ui.theme` | `string` | `"auto"` | 默认 TUI 主题 |
 | `ui.interactionMode` | `string` | `"copy-friendly"` | `"copy-friendly"` 显示无行首装饰的源码，`"normal"` 恢复常规模式的竖线 |
+| `ui.showDiagnostics` | `boolean` | `false` | 在对话流中显示工具耗时、模型响应耗时、首 token 延迟告警和内部错误日志。关闭时仍可在统计侧栏和 `/trace` 查看耗时告警。 |
 | `ui.showThinking` | `boolean` | `true` | 默认是否展开模型思考块（快捷键 `Ctrl+O`） |
 | `ui.verboseExpanded` | `boolean` | `false` | 在对话流中按类型分级展开工具参数、输出摘要与 diff 预览（通过 `/settings` 切换） |
 | `ui.sidePanelOpen` | `boolean` | `false` | 终端够宽时是否默认展开右侧分栏面板 |

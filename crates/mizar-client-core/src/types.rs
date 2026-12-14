@@ -550,7 +550,10 @@ pub enum ClientEvent {
         details: Option<Value>,
     },
     Usage(TokenUsage),
-    Anomaly(String),
+    Anomaly {
+        rule_id: String,
+        summary: String,
+    },
     Flash(String),
     Notice {
         level: NoticeLevel,

@@ -271,6 +271,12 @@
 | 运行 `mizar exec --json` 触发输入校验错误或上游模型失败（且环境变量含密钥）。 | stdout JSON 终帧同时输出 `error` 与脱敏后的 `error_detail`（含 `traceId`、`code`、`retryable`），stderr 报错行打印相同的 `[<code> \| trace=<traceId>]` 且不泄露密钥。 |
 | 两个并发 `mizar bridge` 进程指向同一 `--sessions-dir`，进程 A 对会话 `s1` 完成写入并保持活跃，进程 B 尝试向 `s1` 写入，随后关闭进程 A 再重试。 | 进程 A 持有 `<sessions_dir>/.locks/s1.lock` OS 内核独占锁期间，进程 B 写入显式报 `persistence.session_busy`（可重试、不毒化写入线程）；进程 A 退出释放内核锁后，进程 B 恢复正常写入。 |
 
+### S19a. 耗时告警的显示范围（Agent + Computer Use）
+
+- 在没有 `ui.showDiagnostics` 配置的会话中，让工具耗时超过 30 秒后成功返回，另让模型首 token 超过 15 秒、单步响应超过 60 秒。检查对话流没有对应的耗时告警，统计侧栏与 `/trace` 保留 `R06_HIGH_LATENCY` 诊断信息。
+- 通过 `/settings showDiagnostics` 打开诊断，重复上述操作，确认新告警出现在对话流。重启后设置仍有效。关闭后再次触发，已有消息保持原样，新耗时告警不再插入对话。
+- 在两种设置下分别触发工具真正超时、连续调用失败及重复调用守卫。工具错误和相应的非耗时告警始终可见。
+
 ## S20. 多会话隔离、内核脱敏、差量工具策略、步间插话与桥接扩展（Agent）
 
 独立上下文的 Agent 使用本地构建的 `mizar bridge --tools-mode coding` 与可控本地回放 LLM 端点（以及 `@mizar/sdk`）逐项核验多 Bot 宿主核心原语。
