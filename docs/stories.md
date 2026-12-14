@@ -117,6 +117,8 @@
 | 先存入 `marker=before`。下一段脚本写入临时文件，把 `marker` 改为 `after`，然后抛错 | 回执显示 `write` 返回成功，文件确实写入，下一段 `load('marker')` 读到 `before` |
 | 在第一次工具调用前抛错 | 回执显示启动了 0 个子调用，并保留原始错误 |
 | 完成一次工具调用后触发脚本超时 | 回执保留该工具的已返回状态，并说明暂存值已丢弃 |
+| 检查工具声明并执行 `text("hello"); return [typeof text("world"), typeof console.log("end")]` | 声明明确两个打印函数均返回 `undefined`。三条日志按顺序出现，返回数组的两项均为字符串 `"undefined"` |
+| 执行 `console.log("before"); throw new Error("boom")`，再在另一段脚本中打印 `before`、成功调用 `read`、打印 `after`，最后执行 `text("marker").slice(0, 1)` | 下一条模型请求与 JSONL 中，第一段保留 `boom` 和 `before`，第二段保留 `read` 成功状态、真实的 `slice` 异常以及依次出现的 `before`、`after`、`marker` |
 | 打印超出预算的日志再抛错 | 输出有截断提示，子调用摘要和错误原因仍然可见 |
 | 分别通过正常返回和 `exit()` 结束脚本 | 后续调用都能读到已提交的值 |
 | 在 `queueMicrotask` 回调中抛错（分别在 `await` 期间与返回后的微任务收尾阶段触发），或在微任务中死循环超时、调用 `exit()` | 微任务抛错不会静默丢失且返回真实 JS 错误消息，暂存值被丢弃；先吞掉 `exit()` 后微任务抛错仍按失败回滚；微任务超时报告超时错误；微任务调用 `exit()` 按正常退出提交暂存值 |
