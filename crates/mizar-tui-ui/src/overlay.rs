@@ -16,6 +16,8 @@ use ratatui::layout::Rect;
 use crate::theme::ThemePreset;
 
 mod input;
+mod jobs;
+pub use jobs::{JobRow, JobsPanel};
 mod list;
 mod render;
 mod render_modals;
@@ -28,6 +30,7 @@ pub use list::{
 pub use render::{format_session_picker_row, render_overlay};
 
 pub enum OverlayKind {
+    Jobs,
     SlashComplete {
         token_start: usize,
         query: String,
@@ -88,6 +91,7 @@ pub enum OverlayKind {
 }
 
 pub enum OverlayAction {
+    StopJob(String),
     None,
     Close,
     CompleteSlash {
@@ -137,6 +141,7 @@ pub struct OverlayState {
     pub active: Option<OverlayKind>,
     /// 排队等待处理的工具审批请求，避免后到的审批静默覆盖当前浮层并丢弃 oneshot 响应器。
     pub approval_queue: std::collections::VecDeque<PendingApproval>,
+    pub jobs: JobsPanel,
     geometry: OverlayGeometry,
 }
 
@@ -297,6 +302,15 @@ impl OverlayState {
             selected,
             pan_x: 0,
         });
+    }
+
+    pub fn open_jobs(&mut self) {
+        self.jobs.reset_view();
+        self.active = Some(OverlayKind::Jobs);
+    }
+
+    pub fn jobs_open(&self) -> bool {
+        matches!(self.active, Some(OverlayKind::Jobs))
     }
 
     pub fn open_help(&mut self) {

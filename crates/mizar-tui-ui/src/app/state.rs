@@ -93,6 +93,7 @@ pub enum AppAction {
         exclude_from_context: bool,
     },
     CancelRun,
+    StopJob(String),
     CompactSession(Option<String>),
     NewSession,
     OpenSessionPicker,
@@ -125,6 +126,7 @@ pub enum AppAction {
 
 /// 每帧渲染期间同步重建的几何命中表、超链接映射与画面缓冲快照，用于输入命中与选区复制。
 pub struct FrameGeometry {
+    pub jobs_rect: Option<Rect>,
     pub selection_geom: SelectionGeometry,
     pub launchpad_hit_rects: Vec<(LaunchpadQuickAction, Rect)>,
     pub link_map: std::sync::Arc<ScreenLinkMap>,
@@ -139,6 +141,7 @@ pub struct FrameGeometry {
 impl Default for FrameGeometry {
     fn default() -> Self {
         Self {
+            jobs_rect: None,
             selection_geom: SelectionGeometry::default(),
             launchpad_hit_rects: Vec::new(),
             link_map: Default::default(),
@@ -156,6 +159,7 @@ impl FrameGeometry {
     /// 渲染帧首重置所有瞬态命中区与导轨快照，保留上一帧复用的 `Buffer` 内存。
     pub fn begin_frame(&mut self, width: u16) {
         self.last_frame_width = width;
+        self.jobs_rect = None;
         self.selection_geom.clear();
         self.launchpad_hit_rects.clear();
         if let Some(map) = std::sync::Arc::get_mut(&mut self.link_map) {

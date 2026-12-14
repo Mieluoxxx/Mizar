@@ -31,6 +31,7 @@ use mizar_tui_ui::theme::ThemePreset;
 use tokio::sync::{mpsc, watch};
 
 mod actions;
+mod background_jobs;
 mod event_loop;
 mod hyperlink_backend;
 mod job_control;
@@ -581,6 +582,7 @@ struct BootstrappedTui {
     loop_rx: mpsc::UnboundedReceiver<LoopClientMsg>,
     ui_tx: mpsc::UnboundedSender<UiEvent>,
     ui_rx: mpsc::UnboundedReceiver<UiEvent>,
+    job_changes: mpsc::Receiver<()>,
     skill_changes: watch::Receiver<u64>,
     approval_snap: Arc<RwLock<ApprovalSnapshot>>,
     _logger_restore: LoggerRestoreGuard,
@@ -703,6 +705,17 @@ async fn bootstrap_tui_session(
         }
     }
 
+    // 仅唤醒 UI。刷新时按当前会话实例读取快照，合并同一批任务的通知。
+    let (job_tx, job_changes) = mpsc::channel(1);
+    for event in [
+        mizar_jobs::EVENT_JOB_STARTED,
+        mizar_jobs::EVENT_JOB_FINISHED,
+    ] {
+        let tx = job_tx.clone();
+        let _ = scope_ctx.on(event, move |_: &mizar_jobs::JobEventPayload| {
+            let _ = tx.try_send(());
+        })?;
+    }
     let (skills_changed, skill_changes) = watch::channel(0_u64);
     let _ = scope_ctx.on_signal(EVENT_SKILLS_CHANGE, move || {
         skills_changed.send_modify(|rev| *rev = rev.wrapping_add(1));
@@ -710,6 +723,7 @@ async fn bootstrap_tui_session(
     {
         let tx_tools = ui_tx.clone();
         let _ = scope_ctx.on_signal(EVENT_TOOLS_CHANGE, move || {
+            let _ = job_tx.try_send(());
             let _ = tx_tools.send(UiEvent::ToolsUpdated);
         })?;
     }
@@ -798,6 +812,7 @@ async fn bootstrap_tui_session(
         loop_rx,
         ui_tx,
         ui_rx,
+        job_changes,
         skill_changes,
         approval_snap,
         _logger_restore: logger_restore,
@@ -880,6 +895,7 @@ pub async fn run_tui_with_summary(
         loop_rx: &mut boot.loop_rx,
         ui_tx: &boot.ui_tx,
         ui_rx: &mut boot.ui_rx,
+        job_changes: &mut boot.job_changes,
         skill_changes: &mut boot.skill_changes,
         approval_snap: &boot.approval_snap,
         task_state: &mut task_state,

@@ -1,6 +1,6 @@
 ---
 title: Workbench, Keybindings & Slash Commands
-description: Fullscreen TUI, split side panel, !/!! local Bash, keybindings, and all 23 built-in slash commands.
+description: Fullscreen TUI, split side panel, !/!! local Bash, keybindings, and all 24 built-in slash commands.
 group: getting-started
 order: 2
 ---
@@ -19,6 +19,12 @@ Linux virtual consoles (`TERM=linux` or `/dev/ttyN`) default to English and use 
 - **Right Side Panel (`Ctrl+B` / `/panel`)**: Shown when terminal width `>= 96` cols (default 42 cols, min 30, draggable divider) with `Ctx` (context bar + TTFT/TPS), `File`, `Tool`, and `Stat` tabs.
 - **Copying code**. In the default Copy-friendly mode, code keeps its original indentation without a left border. Drag to select code in Mizar. Copying skips the block header and footer, rejoins wrapped lines and preserves spaces, tabs and blank lines. Open `/settings interactionMode` and select Normal to restore the border. The change applies immediately to existing replies.
 - **Native Selection Escape (`F2` / `/mouse`)**: Temporarily pauses in-app mouse capture in Fullscreen so your terminal emulator handles text selection directly.
+
+## Background jobs
+
+While jobs are active, a spinner and count appear above the composer. Click the count or type `/jobs` to see running and recent jobs for this session. The count disappears when the last job ends.
+
+Select a job with the arrow keys and press `Enter` to open its live log. The panel shows up to the latest 64 KiB of redacted output. Scroll up to pause, drag to copy, and press `F` or `End` to follow again. `Esc` goes back. To stop a running job, press `K` and confirm with `Y`. Closing the panel leaves it running.
 
 ## Input Ergonomics & Local Bash (`!` / `!!`)
 
@@ -53,9 +59,9 @@ Linux virtual consoles (`TERM=linux` or `/dev/ttyN`) default to English and use 
 | `PageUp` / `PageDown` / `Ctrl+U` / `Ctrl+Home` / `Ctrl+End` | Page transcript / scroll up / jump to top or bottom | `Esc` clears selection, closes modals, cancels, or clears input |
 | `?` (empty input) | Open keybindings & command help modal | Equivalent to `/help` |
 
-## Built-in Slash Commands (All 23)
+## Built-in Slash Commands (All 24)
 
-Typing `/` opens interactive completion. Alongside these **23 built-in commands**, any loaded skill can be triggered via `/<skill-name>`:
+Typing `/` opens interactive completion. Alongside these **24 built-in commands**, any loaded skill can be triggered via `/<skill-name>`:
 
 | Command | Aliases | Args | Description |
 | :--- | :--- | :--- | :--- |
@@ -66,6 +72,7 @@ Typing `/` opens interactive completion. Alongside these **23 built-in commands*
 | `/model` | — | `[spec]` | Open interactive model/provider selector (`Ctrl+L`) or switch directly |
 | `/effort` | — | `[level]` | Set reasoning effort (`off` / `low` / `medium` / `high` / `xhigh` / `max`) |
 | `/compact` | — | `[focus]` | Manually compact conversation context with optional focus instructions |
+| `/jobs` | — | — | View background jobs, inspect logs or stop a job |
 | `/session` | — | — | Inspect session ID, JSONL path, effective context window, event breakdown, and compaction boundary |
 | `/theme` | — | `[name]` | Switch theme (`auto` / `mist-dark` / `mist-light` / `sakura-dark` / `system` / `ansi16`) |
 | `/trace` | — | — | Open full-screen 3-lane trajectory profiler (`Ctrl+T`) |

@@ -271,7 +271,7 @@ pub(super) fn render_approval_modal(
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-static HELP_ITEMS: std::sync::LazyLock<[(&str, &str); 23]> = std::sync::LazyLock::new(|| {
+static HELP_ITEMS: std::sync::LazyLock<[(&str, &str); 24]> = std::sync::LazyLock::new(|| {
     [
         (
             ui_text("Enter (空闲 / 运行中)", "Enter (idle / busy)"),
@@ -404,6 +404,13 @@ static HELP_ITEMS: std::sync::LazyLock<[(&str, &str); 23]> = std::sync::LazyLock
             ui_text(
                 "打开交互式设置面板（即时生效并持久化）/ 手动压缩上下文",
                 "Change settings / compact context",
+            ),
+        ),
+        (
+            "/jobs",
+            ui_text(
+                "查看后台任务、日志或停止任务",
+                "Inspect logs or stop background jobs",
             ),
         ),
         (

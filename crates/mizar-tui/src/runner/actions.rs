@@ -125,6 +125,9 @@ impl ActionCtx<'_> {
                 command,
                 exclude_from_context,
             } => self.spawn_local_bash_run(command, exclude_from_context),
+            AppAction::StopJob(id) => {
+                super::background_jobs::stop(self.ctx, self.active_session, self.app, &id)
+            }
             AppAction::CancelRun => self.cancel_run(),
             AppAction::OpenExternalEditor => self.open_external_editor().await,
             AppAction::CompactSession(focus) => self.compact_session(focus),

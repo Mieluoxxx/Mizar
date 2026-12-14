@@ -90,6 +90,7 @@ pub fn render_overlay(
         return;
     };
 
+    let jobs = &mut state.jobs;
     let state = geometry;
     match active {
         OverlayKind::SlashComplete {
@@ -316,6 +317,7 @@ pub fn render_overlay(
                 row,
             );
         }
+        OverlayKind::Jobs => jobs.render(frame, full_area, theme, state),
         OverlayKind::HelpModal { scroll } => {
             render_help_modal(frame, full_area, *scroll, theme, state);
         }

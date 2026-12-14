@@ -89,10 +89,12 @@ impl AppState {
 
     pub(super) fn apply_overlay_action(&mut self, action: OverlayAction) -> AppAction {
         let out = match action {
+            OverlayAction::StopJob(id) => AppAction::StopJob(id),
             OverlayAction::None => AppAction::None,
             OverlayAction::Close => {
                 if let Some(closed) = self.overlay.active.take() {
                     match closed {
+                        OverlayKind::Jobs => self.overlay.jobs.reset_view(),
                         OverlayKind::FileMention {
                             token_start, query, ..
                         } => {

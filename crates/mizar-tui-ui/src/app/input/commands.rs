@@ -103,7 +103,7 @@ impl AppState {
                 .is_some_and(|c| {
                     matches!(
                         c.to_ascii_lowercase().as_str(),
-                        "exit" | "quit" | "q" | "help" | "h" | "mouse" | "session"
+                        "exit" | "quit" | "q" | "help" | "h" | "mouse" | "session" | "jobs"
                     )
                 });
             if !is_safe_slash {
@@ -181,6 +181,11 @@ impl AppState {
             "exit" | "quit" | "q" => {
                 self.should_quit = true;
                 AppAction::Quit
+            }
+            "jobs" => {
+                self.selection.clear();
+                self.overlay.open_jobs();
+                AppAction::None
             }
             "help" | "h" => {
                 self.overlay.open_help();
@@ -379,6 +384,7 @@ fn is_builtin_slash_cmd(cmd: &str) -> bool {
         "exit"
             | "quit"
             | "q"
+            | "jobs"
             | "help"
             | "h"
             | "resume"

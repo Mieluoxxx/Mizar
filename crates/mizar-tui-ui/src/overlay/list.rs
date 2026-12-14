@@ -12,12 +12,17 @@ pub struct SlashEntry {
     pub takes_arg: bool,
 }
 
-static BUILTIN_SLASH_COMMANDS: std::sync::LazyLock<[(&str, &str, bool); 23]> =
+static BUILTIN_SLASH_COMMANDS: std::sync::LazyLock<[(&str, &str, bool); 24]> =
     std::sync::LazyLock::new(|| {
         [
             (
                 "help",
                 ui_text("打开快捷键与命令帮助面板", "Show shortcuts and commands"),
+                false,
+            ),
+            (
+                "jobs",
+                ui_text("查看后台任务和日志", "View background jobs and logs"),
                 false,
             ),
             (
