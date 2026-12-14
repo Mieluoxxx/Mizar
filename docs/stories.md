@@ -117,8 +117,9 @@
 | 先存入 `marker=before`。下一段脚本写入临时文件，把 `marker` 改为 `after`，然后抛错 | 回执显示 `write` 返回成功，文件确实写入，下一段 `load('marker')` 读到 `before` |
 | 在第一次工具调用前抛错 | 回执显示启动了 0 个子调用，并保留原始错误 |
 | 完成一次工具调用后触发脚本超时 | 回执保留该工具的已返回状态，并说明暂存值已丢弃 |
-| 检查工具声明并执行 `text("hello"); return [typeof text("world"), typeof console.log("end")]` | 声明明确两个打印函数均返回 `undefined`。三条日志按顺序出现，返回数组的两项均为字符串 `"undefined"` |
-| 执行 `console.log("before"); throw new Error("boom")`，再在另一段脚本中打印 `before`、成功调用 `read`、打印 `after`，最后执行 `text("marker").slice(0, 1)` | 下一条模型请求与 JSONL 中，第一段保留 `boom` 和 `before`，第二段保留 `read` 成功状态、真实的 `slice` 异常以及依次出现的 `before`、`after`、`marker` |
+| 检查工具声明并执行 `print("hello"); return [typeof print("world"), typeof console.log("end")]` | 声明明确两个打印函数均返回 `undefined`。三条日志按顺序出现，返回数组的两项均为字符串 `"undefined"` |
+| 分别执行 `return typeof text`、`const text = "ok"; print(text)` 和 `const print = 1` | 旧全局名的类型为 `"undefined"`，局部变量 `text` 可正常打印。重复声明 `print` 时，报错提示改用其他局部变量名并列出 `print`。 |
+| 执行 `console.log("before"); throw new Error("boom")`，再在另一段脚本中打印 `before`、成功调用 `read`、打印 `after`，最后执行 `print("marker").slice(0, 1)` | 下一条模型请求与 JSONL 中，第一段保留 `boom` 和 `before`，第二段保留 `read` 成功状态、真实的 `slice` 异常以及依次出现的 `before`、`after`、`marker` |
 | 分别打印 3000 行短日志、超过 50 KiB 的多行日志、含中文与 emoji 的超长单行，在首尾放不同标记后抛错 | 失败回执含诊断头不超过 2000 行、50 KiB，保留子调用摘要、错误原因、首尾标记和中间省略提示。字符完整、首尾无重复，提示路径中的归档保留全部日志。改为成功返回时仍按原策略保留开头 |
 | 打印一行短日志后抛出超过 50 KiB 的异常 | 错误摘要和短日志均可见，完整异常可从归档读取，异常末尾不会被当成日志 |
 | 分别通过正常返回和 `exit()` 结束脚本 | 后续调用都能读到已提交的值 |
