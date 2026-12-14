@@ -13,7 +13,7 @@ pub mod workspace;
 
 pub use approval::{
     ApprovalGateConfig, ApprovalGatePlugin, ApprovalSnapshot, register_approval_hook,
-    register_approval_hook_with, tool_needs_approval,
+    register_approval_hook_with, tool_call_needs_approval, tool_needs_approval,
 };
 pub use events::{
     ActiveTask, ActiveTaskKind, LoopClientMsg, PendingPrompt, RunController, WaitServicesError,

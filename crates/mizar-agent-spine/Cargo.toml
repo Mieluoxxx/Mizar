@@ -11,6 +11,7 @@ workspace = true
 [features]
 default = ["coding", "jsonl", "trajectory", "router", "handoff", "session-title"]
 coding = [
+    "dep:mizar-jobs",
     "dep:mizar-tools-coding",
     "dep:mizar-tool-search",
     "dep:mizar-codemode",
@@ -37,6 +38,7 @@ mizar-session-jsonl = { workspace = true, optional = true }
 mizar-session-title = { workspace = true, optional = true }
 mizar-skills = { workspace = true, optional = true }
 mizar-instructions = { workspace = true, optional = true }
+mizar-jobs = { workspace = true, optional = true }
 mizar-system-prompt = { workspace = true }
 mizar-tool-search = { workspace = true, optional = true }
 mizar-tools = { workspace = true }

@@ -839,5 +839,6 @@ pub(crate) async fn run_script(
         details: Some(details),
         error: None,
         yield_turn: false,
+        skip_repeat_count: false,
     })
 }

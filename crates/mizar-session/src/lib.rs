@@ -1701,6 +1701,21 @@ impl SessionStore {
         let Some(session) = self.sessions.lock().unwrap().get(id).cloned() else {
             return Ok(false);
         };
+        self.unload_instance(&session)
+    }
+
+    /// 对异步排空前捕获的实例执行卸载，不能按字符串 ID 重新选中另一代会话。
+    pub fn unload_instance(&self, session: &Arc<Session>) -> PersistenceResult<bool> {
+        let id = session.id.as_str();
+        if !self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|s| Arc::ptr_eq(s, session))
+        {
+            return Ok(false);
+        }
         // 与标题 CAS 使用同一把锁：已入队的更新由 flush 排空，之后拒绝旧实例回写。
         {
             let mut inner = session.inner.lock().unwrap();
@@ -1721,7 +1736,7 @@ impl SessionStore {
         }
         {
             let mut sessions = self.sessions.lock().unwrap();
-            if !sessions.get(id).is_some_and(|s| Arc::ptr_eq(s, &session)) {
+            if !sessions.get(id).is_some_and(|s| Arc::ptr_eq(s, session)) {
                 return Ok(false);
             }
             sessions.remove(id);

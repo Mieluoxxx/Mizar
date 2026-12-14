@@ -425,3 +425,35 @@
   1. 向上与向下越界或纵向拖抵边缘按住不动时，视口持续平滑自动滚动且高亮选区随视口实时延伸，跨轮次懒测量高度修正不会导致选区锚点漂移；边行纯水平划词不误触发滚动；流式输出时按下即暂锁视口、空点击松手自动恢复贴底、有效拖选保持静止。
   2. 松开左键后 OSC 52 与剪贴板包含完整跨屏连续文本（含已滚出屏幕的顶部/底部行与软换行无缝拼接），对话区与侧栏均严格保持多栏围栏、不误抓相邻栏或吸顶条；滚轮与 `PgUp`/`PgDn` 滚动后逻辑选区保持不丢，`Shift + 左键` 可跨屏延伸选区，右键及 `Ctrl+C` / `Cmd+C` / `Ctrl+Shift+C` / `Ctrl+Insert` 均可复制。
   3. 收到 `FocusOut`、`F2` 关闭捕获、挂起信号或中/右键按下时立即停止自动滚动并保留已选高亮；按 `Esc` 清除选区/拖拽；丢失 `MouseUp` 后收到无按键 `Moved` 立即收口选区、完成复制并停止自动滚动，绝不出现“停不下来的逃逸滚动”。
+
+## S36. Bash 退出码语义与 allowFailure（Agent）
+
+- **前置**：本地构建的 `mizar`，连接可脚本化返回工具调用的本地 OpenAI 兼容端点，临时工作区。
+- **操作**：让模型依次直调 `bash`：`exit 7` 带 `allowFailure: true`、`exit 9` 默认、`kill -9 $$` 带 `allowFailure: true`、`timeout: 0.3` 的 `sleep 5` 带 `allowFailure: true`，再通过 `codemode` 调用同样四种命令并观察 Promise 结果。
+- **验收**：只有正常退出 7 的工具结果为 `is_error: false` 且保留原始 `exit_code` 与 `output`；退出 9、信号 9、超时均返回工具错误与诊断。Codemode 中仅放行项 resolve，其余 reject；取消中的调用不会变成成功。
+
+## S37. 显式后台任务与增量日志（Agent）
+
+- **前置**：同上；脚本化端点依次请求 `bash(background: true)`、`job.list`、`job.wait`、`job.read` 分页重读与 `job.kill`。
+- **操作**：在临时工作区启动长命令（每秒追加一行），分别读取 `offset`、`next_offset`、`limit`、同一范围二次读取、`list` 与 `status`；在两份不同会话里各自启动任务并交叉查询 ID；尝试未知动作、多余字段、越界游标和容量超限。再让脚本启动任务后抛错，用新脚本 `job.list` 找回 ID 并从旧游标重读。
+- **验收**：`yieldMs: 0` 或 `background: true` 立即返回任务 ID、状态、首屏 `output`/`offset`/`next_offset`/`has_more`/`eof`；`job.read` 不移动共享游标，可重读同一范围；终态任务 `job.kill` 返回 `requested: false`，命令退出 1 不让 `read/wait` 失败。跨会话 ID 返回 `job.not_found`，无效参数被拒绝，容量满时 `job.capacity` 且无额外进程；脚本抛错后任务仍可找回。
+
+## S38. 有限等待、匹配、淘汰与插话（Agent）
+
+- **前置**：同上；准备一条先输出半行 UTF-8 与分块敏感值、再输出就绪标记的长命令，并让脚本连续三次以阻塞等待超时。
+- **操作**：直调和 Codemode 分别运行短命令、超过 `yieldMs` 的命令、超过 `timeout` 的命令与带 `match` 的命令；检查启动标记只写一次；触发日志淘汰后再次 `read` 与带 `match` 的 `wait`；让 `job.wait` 运行时 `steer` 入队插话。
+- **验收**：短命令与 `yieldMs` 内完成的命令直接返回普通 Bash 结果；超过 `yieldMs` 返回任务 ID 且命令继续；超过执行期限后任务变为 `timed_out` 且进程已停止。匹配可跨块并返回左闭右开字节区间，UTF-8 分块与敏感值分块均不出现乱码或明文泄露；淘汰区请求从 `earliest_offset` 开始并报告 `dropped_bytes`，匹配模式报告 `job.output_gap`。连续三次阻塞超时不再触发重复调用提醒；插话让等待返回 `interrupted` 且进程继续运行。
+
+## S39. 后台任务通知、卸载与宿主（Agent + Computer Use）
+
+- **前置**：`mizar bridge --isolated --tools-mode coding`（或携带路由的 Bridge）与持久化 TUI 会话；临时工作区。
+- **操作**：在 Bridge 中启动与结束一项后台任务，核对 `job.started`/`job.finished` 各一次；卸载会话、重载同一会话 ID、断开 Bridge，确认进程被回收且旧 ID 返回 `job.not_found`。在 TUI 会话 A 启动编译，切到会话 B，等待编译结束后切回读取结果；再测试主动停止与退出 TUI。
+- **验收**：Bridge 事件带 `sessionId` 与任务快照且不逐块推送日志；卸载、重连或宿主退出后无残留进程，同 ID 重载不能操作旧任务；切走期间任务继续、切回可读日志，终态保留期后旧会话才按原流程卸载；空闲期间无新的模型请求，下一步正常请求前收到一次不超过 2 KiB 的简短摘要（`jobs.notify: "off"` 可关闭）。
+
+## S40. 后台任务边界回归（Agent）
+
+- 在同一段 Codemode 脚本里并发调用 `bash({command: "sleep 0.4", yieldMs: 1000})` 与 `job.list`。等待窗口内的预留对列表不可见。命令完成后返回普通结果，Bridge 没有发送任务事件。
+- 让命令在等待窗口内输出 20,003 字节，末尾标记为 `END`。检查脚本收到完整输出。直调如触发单行截断，应有明确提示，完整输出文件保留 `END`。
+- 后台输出 `a🍄b`，用 4 字节上限从 0 开始逐页读取。依次返回 `a`、`🍄`、`b`，续读位置为 1、5、6。每个游标都可重用。
+- 在 Unix 上启动有子进程的命令，子进程留在同一进程组并忽略正常终止请求。等到就绪后分别验证主动停止、会话卸载与宿主退出。检查组长先退出时仍能回收子进程，普通终止不会误报 `orphaned`。
+- 在 Bridge 同一加载实例内等待分块就绪日志，确认长脱敏值不会阻塞无关短消息。插话应打断等待并保留进程，用户消息出现在工具结果之后。卸载后用同一会话 ID 再创建，旧任务 ID 应返回 `job.not_found`。

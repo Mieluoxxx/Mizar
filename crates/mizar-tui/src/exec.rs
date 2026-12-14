@@ -299,7 +299,7 @@ fn register_gate(app: &Context, denied: Arc<AtomicBool>) -> Result<(), cordis::C
         EVENT_TOOLS_PRE_EXECUTE,
         move |exec: ToolExecution,
               next: Next<ToolExecution, BoxFuture<'static, PreExecuteDecision>>| {
-            if mizar_client::tool_needs_approval(&ctx, &exec.name) {
+            if mizar_client::tool_call_needs_approval(&ctx, &exec.name, &exec.args) {
                 denied.store(true, Ordering::SeqCst);
                 Box::pin(async move {
                     PreExecuteDecision::deny(format!("{}: {APPROVAL_ERROR}", exec.name))
@@ -664,7 +664,19 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
         Some(active_provider),
         active_model,
     );
-    let _ = tokio::time::timeout(Duration::from_secs(3), app.fiber().dispose()).await;
+    let cleanup = async {
+        if let Some(jobs) = app.get::<mizar_jobs::JobsRuntime>(mizar_jobs::SERVICE_JOBS) {
+            jobs.shutdown().await;
+        }
+        app.fiber().dispose().await;
+    };
+    if tokio::time::timeout(Duration::from_secs(3), cleanup)
+        .await
+        .is_err()
+    {
+        app.logger()
+            .warn("exec cleanup exceeded the 3 second shutdown budget");
+    }
     exit_code
 }
 

@@ -855,6 +855,7 @@ async fn format_mcp_tool_result(mut res: Value) -> Result<ToolOutput, BoxError> 
         details: None,
         error: None,
         yield_turn: false,
+        skip_repeat_count: false,
     })
 }
 

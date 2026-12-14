@@ -124,6 +124,10 @@ pub(super) async fn run_event_loop(
     let mut drag_scroll_tick = tokio::time::interval(Duration::from_millis(45));
     drag_scroll_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
+    // 在事件循环内串行复核，避免定时卸载和用户切回同一会话并发执行。
+    let mut deferred = std::collections::HashMap::<String, std::sync::Weak<Session>>::new();
+    let mut unload_tick = tokio::time::interval(Duration::from_secs(10));
+    unload_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut needs_redraw = true;
     let mut last_reported_persistence_error: Option<String> = None;
 
@@ -196,6 +200,25 @@ pub(super) async fn run_event_loop(
                 });
             }
             let (action, step_dirty) = tokio::select! {
+                _ = unload_tick.tick(), if !deferred.is_empty() => {
+                    if let Ok(sessions) = ctx.sessions() {
+                        let runtime = ctx.get::<mizar_jobs::JobsRuntime>(mizar_jobs::SERVICE_JOBS);
+                        for (id, weak) in std::mem::take(&mut deferred) {
+                            if id == active_session.id || !sessions.get_loaded(&id).is_some_and(|s| weak.ptr_eq(&Arc::downgrade(&s))) {
+                                continue;
+                            }
+                            if runtime.as_ref().is_some_and(|rt| rt.has_jobs(&id)) {
+                                deferred.insert(id, weak);
+                            } else if let Err(err) = mizar_jobs::unload_session_with_jobs(ctx, &sessions, &id).await {
+                                app.push_notice(NoticeLevel::Error, ui_format!(
+                                    "卸载旧会话失败：{err}", "Could not unload previous session: {err}"
+                                ));
+                                needs_redraw = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 event = job_control.next_event() => {
                     match event {
                         JobControlEvent::Stop(sig) => {
@@ -345,16 +368,24 @@ pub(super) async fn run_event_loop(
             .await;
             // 切换成功后才卸载；分叉仍可读取父会话，恢复失败时保留当前会话。
             if let Some(id) = old_id && id != active_session.id && let Ok(sessions) = ctx.sessions() {
-                let result = tokio::task::spawn_blocking(move || sessions.unload(&id)).await;
-                let error = match result {
-                    Ok(Ok(_)) => None,
-                    Ok(Err(err)) => Some(err.to_string()),
-                    Err(err) => Some(err.to_string()),
-                };
-                if let Some(err) = error {
-                    app.push_notice(NoticeLevel::Error, ui_format!(
-                        "卸载旧会话失败：{err}", "Could not unload previous session: {err}"
-                    ));
+                let has_jobs = ctx
+                    .get::<mizar_jobs::JobsRuntime>(mizar_jobs::SERVICE_JOBS)
+                    .is_some_and(|rt| rt.has_jobs(&id));
+                deferred.remove(&active_session.id);
+                if has_jobs {
+                    if let Some(old)=sessions.get_loaded(&id) {
+                        deferred.insert(id, Arc::downgrade(&old));
+                    }
+                } else {
+                    let error = mizar_jobs::unload_session_with_jobs(ctx, &sessions, &id)
+                        .await
+                        .err()
+                        .map(|err| err.to_string());
+                    if let Some(err) = error {
+                        app.push_notice(NoticeLevel::Error, ui_format!(
+                            "卸载旧会话失败：{err}", "Could not unload previous session: {err}"
+                        ));
+                    }
                 }
             }
 

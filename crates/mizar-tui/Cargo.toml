@@ -40,6 +40,7 @@ mizar-session-title = { workspace = true }
 mizar-skills = { workspace = true }
 mizar-system-prompt = { workspace = true }
 mizar-tools = { workspace = true }
+mizar-jobs = { workspace = true }
 mizar-tools-coding = { workspace = true }
 mizar-trajectory = { workspace = true }
 mizar-tui-ui = { workspace = true }

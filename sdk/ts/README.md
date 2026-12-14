@@ -48,9 +48,22 @@ The CLI still speaks protocol 1.0. With `isolated: true` sessions stay in memory
 
 ## Host Capabilities
 
-- **29 Forward RPCs & 17 Push Events**: Covers runtime lifecycle, model routing (`reloadRouter`, `llmComplete`), dynamic prompt sections (`setPromptSection` / `removePromptSection`), dynamic host tools (`registerTool` / `unregisterTool` / reverse `setToolInvokeHandler` with `yieldTurn`), and MCP management (`reloadMcp` / `mcpStatus`).
+- **29 Forward RPCs & 19 Push Events**: Covers runtime lifecycle, model routing (`reloadRouter`, `llmComplete`), dynamic prompt sections (`setPromptSection` / `removePromptSection`), dynamic host tools (`registerTool` / `unregisterTool` / reverse `setToolInvokeHandler` with `yieldTurn`), and MCP management (`reloadMcp` / `mcpStatus`).
 - **Multi-Session Isolation & Kernel Redaction**: Call `configureSession` per session to isolate `cwd`, `restrictToWorkspace`, `extraDirs`, `env`, and `secretEnv` (scrubbed by `ToolRuntime` into `[secret:<KEY>]` across outputs, stream previews, and diagnostics, never written to disk).
 - **Delta Policies, Mid-Turn Steer & Lifecycle**: Toggle tools incrementally with `setSessionToolPolicy`, inject mid-turn instructions via `steerTurn`, append notices via `appendNotice`, paginate or cold-read history with `getSessionHistory` (`beforeSeq` / `ifVersion`), monitor/tune context handoff (`getContextPressure` / `getHandoffConfig` / `setHandoffConfig`), inspect sealed chapters (`listSessionSegments` / `readSessionSegment`), and flush + release OS `flock` leases on idle sessions with `unloadSession`.
+
+## Background jobs
+
+In coding mode, subscribe before starting a turn to track Bash jobs across turns. Each event includes the session ID and a redacted snapshot. The `job` tool reads log pages using absolute byte offsets. Unloading the session or stopping the Bridge stops its jobs.
+
+```ts
+const offStart = client.on("job.started", ({ sessionId, job }) => {
+  console.log(sessionId, job.id, job.label);
+});
+const offFinish = client.on("job.finished", ({ sessionId, job }) => {
+  console.log(sessionId, job.id, job.status, job.exitCode, job.durationMs);
+});
+```
 
 ## Handoff & Sealed Segments
 

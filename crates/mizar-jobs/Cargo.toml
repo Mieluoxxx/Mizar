@@ -1,0 +1,20 @@
+[package]
+name = "mizar-jobs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Mizar 会话后台任务管理器：任务注册表、增量日志环、job 工具与生命周期回收"
+
+[lints]
+workspace = true
+
+[dependencies]
+cordis = { workspace = true }
+mizar-agent-loop = { workspace = true }
+uuid = { workspace = true }
+mizar-session = { workspace = true }
+mizar-tools = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time", "macros"] }
+tokio-util = { workspace = true }

@@ -19,6 +19,8 @@ use mizar_handoff::{HandoffConfig, HandoffRuntime};
 #[cfg(feature = "coding")]
 use mizar_instructions::{AgentInstructions, InstructionsConfig};
 #[cfg(feature = "coding")]
+use mizar_jobs::{JobsConfig, JobsPlugin};
+#[cfg(feature = "coding")]
 use mizar_mcp::{McpManager, McpPluginConfig};
 #[cfg(feature = "session-title")]
 use mizar_session_title::{SessionTitleConfig, SessionTitleRuntime};
@@ -74,6 +76,7 @@ const PROTECTED_MODULES: &[(&str, &str, &str)] = &[
 
 /// 所有已知的内置可选模块稳定 ID（含不同模式或 Cargo feature 下可能未激活的模块）。
 const KNOWN_OPTIONAL_IDS: &[&str] = &[
+    "jobs",
     "tools-coding",
     "tool-search",
     "codemode",
@@ -131,6 +134,8 @@ pub enum SpinePluginError {
 #[derive(Clone)]
 pub(crate) enum ModuleSpec {
     #[cfg(feature = "coding")]
+    Jobs(JobsConfig),
+    #[cfg(feature = "coding")]
     ToolsCoding(CodingToolsConfig),
     #[cfg(feature = "coding")]
     ToolSearch(ToolSearchConfig),
@@ -155,6 +160,8 @@ pub(crate) enum ModuleSpec {
 impl ModuleSpec {
     pub(crate) fn meta(&self) -> (&'static str, &'static str, &'static str) {
         match *self {
+            #[cfg(feature = "coding")]
+            Self::Jobs(_) => ("jobs", "后台任务", "管理会话后台命令与增量日志 (job)"),
             #[cfg(feature = "coding")]
             Self::ToolsCoding(_) => (
                 "tools-coding",
@@ -272,6 +279,8 @@ fn is_known_optional_id(id: &str) -> bool {
 fn mount_module_spawn(ctx: &Context, spec: &ModuleSpec) -> Result<Vec<Fiber>, CordisError> {
     let _ = ctx;
     match *spec {
+        #[cfg(feature = "coding")]
+        ModuleSpec::Jobs(ref cfg) => Ok(vec![ctx.try_plugin(JobsPlugin, cfg.clone())?]),
         #[cfg(feature = "coding")]
         ModuleSpec::ToolsCoding(ref cfg) => {
             Ok(vec![ctx.try_plugin(CodingToolsPlugin, cfg.clone())?])

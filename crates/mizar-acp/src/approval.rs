@@ -66,7 +66,7 @@ pub fn register_approval_hook(
                     return next.call(exec).await;
                 };
 
-                let read_only = tool_is_read_only(&ctx_inner, &exec.name);
+                let read_only = tool_is_read_only(&ctx_inner, &exec.name, &exec.args);
                 if read_only {
                     return next.call(exec).await;
                 }
@@ -179,11 +179,11 @@ pub fn register_approval_hook(
     )
 }
 
-fn tool_is_read_only(ctx: &Context, name: &str) -> bool {
+fn tool_is_read_only(ctx: &Context, name: &str, args: &serde_json::Value) -> bool {
     let Ok(tools) = ctx.tools() else {
         return false;
     };
-    tools.has_matching_tool(|tool| tool.name == name && tool.annotations.read_only)
+    tools.is_tool_call_read_only(name, args)
 }
 
 fn build_permission_request(

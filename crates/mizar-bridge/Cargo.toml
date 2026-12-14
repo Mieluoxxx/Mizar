@@ -28,6 +28,7 @@ mizar-skills = { workspace = true }
 mizar-system-prompt = { workspace = true }
 mizar-tool-search = { workspace = true }
 mizar-tools = { workspace = true }
+mizar-jobs = { workspace = true }
 mizar-tools-coding = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
