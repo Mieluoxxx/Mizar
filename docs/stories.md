@@ -176,6 +176,12 @@
 | 先返回一次 503，再让模型同批并行调用慢速工具与快速只读工具（含图片、普通文件和不存在的文件）。给参数加上长 Unicode 文本和假凭据。分别使用 `--json`、`--ndjson` 与 `--output-format ndjson`，完成后再用 `-s <id>` 跑一轮。 | 首行是 `session`。各行的 `ts_ms` 与 `type` 可读，步骤、重试、调用和回执均可配对；并行批次中各 `tool_result.duration_ms` 与 `result.tool_ms` 反映单工具各自实际耗时而非整批墙钟。预览脱敏且至多 512 字符。`images` 与出站附件数一致，`tool_errors` 与本轮错误回执数一致。各步六项 `usage` 逐项相加等于末行 `result.usage`，恢复后 `session_usage` 同时包括前一轮。 |
 | 输出重定向到文件，再改为管道；两次都让端点在第二个模型请求挂起。进程运行中读取已有行，再向该进程发送 `SIGKILL`。 | 强杀前即可解析 `session`、已完成步骤和工具回执。强杀后这些完整行仍可读取，调用方可以从缺少 `result` 识别这次中断。 |
 
+### S11a. 发布目标与 Apple Silicon 构建（Agent）
+
+- 在 Mini 上对同一已合入 `main` 的版本标签连续构建两次，检查 `lipo -archs` 仅返回 `arm64`，校验和与解包后的 `--version` 均正确。版本与清单不匹配、SHA 不一致、工作树有改动或可用空间低于 25 GiB 时停止构建。
+- 在发版时检查 Release 包含 macOS ARM64、Linux x86_64、Linux ARM64、SDK、安装脚本和对应校验和。手动派发 Release 工作流时使用 GitHub 托管的 macOS 构建。普通 PR 不派发 Mini 任务。
+- 在 Intel Mac 上检查安装脚本、SDK 下载与 `mizar update` 给出不支持预编译包的提示，不请求不存在的资源。Apple Silicon 上从 Rosetta shell 启动安装脚本仍选原生 ARM64。Linux 两种架构使用原有安装包。
+
 ## S12. 搜索工具安装、镜像回退与按需补齐（Agent + Computer Use）
 
 独立上下文的 Agent 使用本地构建的 `mizar`、临时工作区、专用 `MIZAR_HOME` 和可控制的 `PATH`。把 `MIZAR_GITHUB_BASE_URL`、`MIZAR_GITHUB_MIRROR` 指向两个记录请求时间的回环 HTTP 端点。让 `releases/latest` 返回带 `/releases/tag/<tag>` 的重定向。将本机可运行的 `rg`、`fd` 各放入带子目录的 `.tar.gz`。让本地模型端点回放 `grep` 或 `bash` 调用并记录回执。Computer Use 在真实终端操作交互案例，设置 `MIZAR_SKIP_VERSION_CHECK=1`。

@@ -73,7 +73,10 @@ detect_target() {
       fi
       case "$arch" in
         arm64|aarch64) echo "aarch64-apple-darwin" ;;
-        x86_64) echo "x86_64-apple-darwin" ;;
+        x86_64)
+          echo "error: macOS releases require Apple Silicon. For Intel Macs, build from source or use the v0.3.4 release page." >&2
+          exit 1
+          ;;
         *)
           echo "error: unsupported macOS architecture '$arch'" >&2
           exit 1

@@ -63,7 +63,9 @@ export function resolveTargetTriple(
     return "aarch64-apple-darwin";
   }
   if (platform === "darwin" && arch === "x64") {
-    return "x86_64-apple-darwin";
+    throw new Error(
+      "macOS downloads require Apple Silicon and native arm64 Node.js. For an existing build, set MIZAR_BIN.",
+    );
   }
   if (platform === "linux" && arch === "x64") {
     return "x86_64-unknown-linux-gnu";
@@ -72,7 +74,7 @@ export function resolveTargetTriple(
     return "aarch64-unknown-linux-gnu";
   }
   throw new Error(
-    `Unsupported platform "${platform}/${arch}". Supported targets: darwin/arm64, darwin/x64, linux/x64, linux/arm64.`,
+    `Unsupported platform "${platform}/${arch}". Supported targets: darwin/arm64, linux/x64, linux/arm64.`,
   );
 }
 

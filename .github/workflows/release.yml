@@ -25,6 +25,7 @@ jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
+      mini: ${{ github.repository == 'Mieluoxxx/Mizar' && github.event_name == 'push' && github.actor == github.repository_owner && vars.MIZAR_MACOS_BUILDER == 'mini' }}
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
@@ -74,61 +75,65 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-latest
-            cross: false
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            cross: true
+            os: ${{ needs.prepare.outputs.mini == 'true' && 'ubuntu-latest' || 'macos-latest' }}
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
-            cross: false
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
-            cross: false
     runs-on: ${{ matrix.os }}
+    env:
+      MINI: ${{ matrix.target == 'aarch64-apple-darwin' && needs.prepare.outputs.mini == 'true' }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ needs.prepare.outputs.tag }}
 
+      - name: Collect Apple Silicon package from Mini
+        if: env.MINI == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: bash scripts/mini/request.sh
+
       - name: Read Rust toolchain version
+        if: env.MINI != 'true'
         id: rust-version
         shell: bash
         run: echo "channel=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml | head -n 1)" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust toolchain
+        if: env.MINI != 'true'
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ steps.rust-version.outputs.channel }}
           targets: ${{ matrix.target }}
 
       - name: Rust cache
+        if: env.MINI != 'true'
         uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
 
       - name: Build release binary
+        if: env.MINI != 'true'
         env:
           MIZAR_VERSION: ${{ needs.prepare.outputs.version }}
         run: cargo build --release --locked --target "${{ matrix.target }}" -p mizar-tui --bin mizar
 
       - name: Verify built binary
+        if: env.MINI != 'true'
         env:
           EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
           TARGET: ${{ matrix.target }}
-          CROSS: ${{ matrix.cross }}
         run: |
           set -euo pipefail
           bin="target/${TARGET}/release/mizar"
           test -x "$bin"
-          if [ "$CROSS" = "true" ]; then
-            lipo "$bin" -info
-            lipo "$bin" -verify_arch x86_64
-          else
-            "$bin" --version | grep -Fx "mizar ${EXPECTED_VERSION}"
-          fi
+          "$bin" --version | grep -Fx "mizar ${EXPECTED_VERSION}"
 
       - name: Package release archive
+        if: env.MINI != 'true'
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
           TARGET: ${{ matrix.target }}
@@ -210,8 +215,16 @@ jobs:
           PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
+          if info=$(gh release view "$TAG" --json isDraft,name,author); then
+            if [[ $(jq -r .isDraft <<<"$info") == true ]]; then
+              title=$(jq -r .name <<<"$info")
+              [[ $(jq -r .author.login <<<"$info") == 'github-actions[bot]' ]]
+              [[ $title == "Mizar $TAG [mini:"*']' ]] || exit 1
+              gh release upload "$TAG" release-assets/* --clobber
+              gh release edit "$TAG" --title "Mizar $TAG" --draft=false
+            else
+              gh release upload "$TAG" release-assets/* --clobber
+            fi
           else
             flags=(--title "Mizar $TAG" --generate-notes)
             if [ "$PRERELEASE" = "true" ]; then

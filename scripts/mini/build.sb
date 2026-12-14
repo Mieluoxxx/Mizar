@@ -1,0 +1,15 @@
+;; Applied to offline Cargo, build scripts and the version check, not to GitHub CLI.
+(version 1)
+(allow default)
+(deny network*)
+(deny file-read-data
+  (require-all (subpath "/Users")
+    (require-not (subpath (param "SOURCE")))
+    (require-not (subpath (param "WORK")))
+    (require-not (subpath (param "DEPS")))
+    (require-not (subpath (param "TOOLCHAIN")))))
+(deny file-write*
+  (require-all (require-not (subpath (param "WORK")))
+    (require-not (subpath (param "DEPS")))
+    (require-not (literal "/dev/null"))
+    (require-not (literal "/dev/tty"))))

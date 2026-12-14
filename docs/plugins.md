@@ -176,7 +176,7 @@ ToolRuntime 通过代次绑定的 watch 发布命名空间，MCP 每个服务独
 
 `mizar-tui` 负责 `rg` 和 `fd` 的下载。非隔离交互式 TUI 挂载后在后台并发补齐两个工具。TUI 的 `grep` 通过 `AgentSpineConfig::with_ensure_bin` 复用同一次 `rg` 安装。无头 `exec` 只使用已有工具。`mizar install-tools [--force] [rg|fd ...]` 默认处理两者，显式指定名字可只装一项。`--force` 把指定工具重新安装到托管目录。命令打印来源、路径及 `--version` 输出。
 
-安装器支持 macOS、Linux 的 x86_64 和 aarch64，Linux 使用 musl 发行包。Intel Mac 的 `fd` 固定为 10.3.0，其余组合从 `releases/latest` 的重定向取 tag。版本查询失败、下载响应头超过 10 秒、HTTP 错误、慢速或停滞都可触发镜像回退。每次下载限时 120 秒，压缩包和提取的单个二进制各限 64 MiB。安装器用系统 `tar` 在独立暂存目录提取目标文件，运行 `--version`，退出码为 0 且标准输出含非空白内容时才原子替换目标。
+托管工具安装器支持 Apple Silicon Mac 以及 Linux 的 x86_64 和 aarch64，Linux 使用 musl 发行包。安装器从 `releases/latest` 的重定向取 tag。源码构建的 Intel Mac 可通过系统包管理器安装 `rg` 和 `fd`。版本查询失败、下载响应头超过 10 秒、HTTP 错误、慢速或停滞都可触发镜像回退。每次下载限时 120 秒，压缩包和提取的单个二进制各限 64 MiB。安装器用系统 `tar` 在独立暂存目录提取目标文件，运行 `--version`，退出码为 0 且标准输出含非空白内容时才原子替换目标。
 
 | 工具安装环境变量 | 取值及默认行为 |
 | --- | --- |
