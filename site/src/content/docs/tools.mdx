@@ -63,6 +63,8 @@ Mizar 默认只向模型暴露 4 个核心工具以节省上下文；外部 MCP 
 
 `codemode`（`mizar-codemode`）**默认休眠**，仅在传入 `--tools codemode`、配置 `codemode.enabled: true` / `onlyMode: true`，或存在 `codemode` 暴露的 MCP 服务（`autoEnableCodemode: true`）时激活；配置 `codemode.enabled: false`、`disabledPlugins` 或 `excludeTools` 可显式禁用。
 
+用 `return` 返回结果。`print(value)` 和 `console.log(...)` 将日志写入工具回执，两者都返回 `undefined`。旧脚本中的 `text(value)` 调用需改为 `print(value)`。
+
 - **并发编排与输出上限**：通过 `tools.<name>(args)`（如 `Promise.allSettled`）串联多工具并在堆内过滤大数据，只向模型返回精炼结果（上限 **`2000` 行 / `50 KB`**，超限落盘 `mizar-codemode-*`）；图片附件由宿主随外层回执传给视觉模型。混合模式下，后台 MCP 握手前后 `codemode` 声明与 `<mcp_servers>` 字节保持稳定。
 - **内建接口与隔离边界**：内嵌 `rquickjs` 限定 **`256 MiB` 内存、`1 MiB` 栈深、`workers = 2`、默认超时 `120_000 ms`**（可用首行 `// @options: {"timeoutMs": ...}` 覆盖），**无 Node、本地 FS、网络、定时器及 `URL` / `fetch` 等 Web API**。脚本内建 `ALL_TOOLS`、`searchTools()`、`describeTool()`、`describeNamespace()` 与事务性 `store()`/`load()`（仅在正常 `return` 或 `exit()` 时提交，抛错/超时/中止丢弃暂存写入）；`codemode.onlyMode: true` 可隐藏 `Direct` 声明。
 - **按需发现**：`await api()` 立即列出可调用工具和连接中的命名空间。`await api("github", {page: 1})` 只等指定服务。先用 `await api("tools.github.get_me")` 看签名，再调用 `tools.mcp.github.get_me({})` 或 `tools.mcp__github.get_me({})`。仅唯一匹配时忽略大小写和标点。MCP 结果包含 `content` 以及可选的 `structuredContent`、`isError`，图片另附。属性名不满足 `[a-zA-Z0-9_.-]{1,64}` 时不得直接声明，仍可从沙箱访问。

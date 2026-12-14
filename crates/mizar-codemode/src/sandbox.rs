@@ -285,8 +285,8 @@ const console = {
     error: (...args) => __host_log("error", args.map(__formatArg).join(" ")),
 };
 
-function text(v) {
-    __host_log("text", typeof v === "string" ? v : __formatArg(v));
+function print(v) {
+    __host_log("print", __formatArg(v));
 }
 
 function exit(msg) {
@@ -653,8 +653,9 @@ pub(crate) async fn run_script(
                 .catch(&ctx)
                 .map_err(|e| format!("Prelude error: {e}"))?;
 
+            let bindings = "api, tools, print, store, load, exit, console";
             let wrapped = format!(
-                "(async () => {{\n  try {{\n    const __v = await (async (api, tools, text, store, load, exit, console) => {{\n{code}\n    }})(api, tools, text, store, load, exit, console);\n    __host_clear_exit();\n    return __v === undefined ? null : JSON.stringify(__v, __number);\n  }} catch (__e) {{\n    if (!(__e && __e.__codemodeExit === true)) {{\n      __host_clear_exit();\n    }}\n    throw __e;\n  }}\n}})()"
+                "(async () => {{\n  try {{\n    const __v = await (async ({bindings}) => {{\n{code}\n    }})({bindings});\n    __host_clear_exit();\n    return __v === undefined ? null : JSON.stringify(__v, __number);\n  }} catch (__e) {{\n    if (!(__e && __e.__codemodeExit === true)) {{\n      __host_clear_exit();\n    }}\n    throw __e;\n  }}\n}})()"
             );
             let mut opts = EvalOptions::default();
             opts.promise = false;
@@ -665,7 +666,7 @@ pub(crate) async fn run_script(
                 .map_err(|e| {
                     let msg = e.to_string();
                     if msg.contains("redefinition of parameter") || msg.contains("redeclaration") || msg.contains("already been declared") {
-                        format!("{msg}. Rename the local binding; do not shadow sandbox globals (api, tools, text, store, load, exit, console).")
+                        format!("{}\nRename the local binding to avoid shadowing a sandbox global ({bindings}).", msg.trim_end())
                     } else { msg }
                 })?;
 
