@@ -90,6 +90,7 @@ pub fn normalize_session_title_thinking_level(raw: Option<&str>) -> Option<Reaso
 #[serde(rename_all = "camelCase", default)]
 pub struct UiSettings {
     pub theme: Option<String>,
+    pub interaction_mode: Option<String>,
     pub show_thinking: Option<bool>,
     pub verbose_expanded: Option<bool>,
     pub show_diagnostics: Option<bool>,
@@ -252,6 +253,7 @@ impl SettingsConfig {
         });
         overlay_nested(&mut self.ui, other.ui, |dst, ui| {
             overlay_opt(&mut dst.theme, ui.theme);
+            overlay_opt(&mut dst.interaction_mode, ui.interaction_mode);
             overlay_opt(&mut dst.show_thinking, ui.show_thinking);
             overlay_opt(&mut dst.verbose_expanded, ui.verbose_expanded);
             overlay_opt(&mut dst.show_diagnostics, ui.show_diagnostics);

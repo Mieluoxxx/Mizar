@@ -17,6 +17,7 @@ Linux virtual consoles (`TERM=linux` or `/dev/ttyN`) default to English and use 
 - **Bottom 4-Quadrant Status Layout**: The composer top border shows live status & throughput on the left and active model `[effort]` + `ctx` percentage on the right; the bottom bar shows workspace path, Git branch/dirty marker `*`, mode badges (`[Native selection]`, `[History]`, without any approval badge) or flash toasts on the left, and right-aligned global shortcuts (`Ctrl+O` / `Ctrl+B` / `?`) on the right.
 - **Background `rg` / `fd` Installer**: Interactive TUI concurrently ensures `rg` and `fd` under `~/.mizar/bin` (with `ghfast.top` mirror fallback on slow/stalled transfers), sharing the single-flight install with `grep`; you can also pre-install via `mizar install-tools`.
 - **Right Side Panel (`Ctrl+B` / `/panel`)**: Shown when terminal width `>= 96` cols (default 42 cols, min 30, draggable divider) with `Ctx` (context bar + TTFT/TPS), `File`, `Tool`, and `Stat` tabs.
+- **Copying code**. In the default Copy-friendly mode, code keeps its original indentation without a left border. Drag to select code in Mizar. Copying skips the block header and footer, rejoins wrapped lines and preserves spaces, tabs and blank lines. Open `/settings interactionMode` and select Normal to restore the border. The change applies immediately to existing replies.
 - **Native Selection Escape (`F2` / `/mouse`)**: Temporarily pauses in-app mouse capture in Fullscreen so your terminal emulator handles text selection directly.
 
 ## Input Ergonomics & Local Bash (`!` / `!!`)

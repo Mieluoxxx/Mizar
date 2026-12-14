@@ -269,6 +269,7 @@ fn clip_rendered_line(rl: RenderedLine, max_w: usize) -> (RenderedLine, usize) {
         .collect();
     (
         RenderedLine {
+            copy: Default::default(),
             line: Line::from(clipped),
             soft_wrapped: rl.soft_wrapped,
             links,
@@ -321,6 +322,7 @@ fn render_table_fallback_plain(
         if max_width < 2 {
             let (clipped, links, _) = clip_rich_spans_to_width(&joined, max_width, false);
             out.push(RenderedLine {
+                copy: Default::default(),
                 line: Line::from(clipped),
                 soft_wrapped: false,
                 links,
@@ -508,6 +510,7 @@ impl TableRows {
                     col_cursor += pad_x + w + pad_x + 1;
                 }
                 out.push(RenderedLine {
+                    copy: Default::default(),
                     line: Line::from(spans),
                     soft_wrapped: false,
                     links: row_links,

@@ -322,6 +322,16 @@ impl AppState {
                             self.set_theme_preset(preset);
                         }
                     }
+                    "ui.interactionMode" => {
+                        let Some(mode) = mizar_client_core::InteractionMode::parse(&value) else {
+                            return AppAction::None;
+                        };
+                        self.interaction_mode = mode;
+                        self.selection.clear();
+                        self.item_cache.invalidate_layout();
+                        self.set_flash(mode.label());
+                        return AppAction::ApplySetting { key, value };
+                    }
                     "ui.showThinking" => {
                         self.show_thinking = value == "true";
                         self.item_cache.invalidate_layout();

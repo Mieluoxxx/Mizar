@@ -35,11 +35,11 @@ pub use tool_format::{
 pub use tps::{MIN_TPS_DECODE_MS, TpsLedger, estimate_tokens_fraction};
 pub use types::{
     ActivityState, ApprovalDecision, ApprovalMode, BashInputMode, ClientEvent,
-    ContextBreakdownSnapshot, FileTouchRow, InstructionSummaryRow, LocalBashOutput, McpSummaryRow,
-    ModelPickerItem, NoticeLevel, PendingApproval, QueuedPrompt, SessionPickerItem,
-    SessionReplayItem, SessionSelection, SessionTreeEntry, SessionViewData, SettingEntry,
-    SettingItemKind, SidePanelData, SkillPickerItem, ToolExtraMeta, ToolState, ToolSummaryRow,
-    UiAgentStatus, UiLogLevel, UiLogRecord, UiStepOutcome, UiTurnEndReason,
+    ContextBreakdownSnapshot, FileTouchRow, InstructionSummaryRow, InteractionMode,
+    LocalBashOutput, McpSummaryRow, ModelPickerItem, NoticeLevel, PendingApproval, QueuedPrompt,
+    SessionPickerItem, SessionReplayItem, SessionSelection, SessionTreeEntry, SessionViewData,
+    SettingEntry, SettingItemKind, SidePanelData, SkillPickerItem, ToolExtraMeta, ToolState,
+    ToolSummaryRow, UiAgentStatus, UiLogLevel, UiLogRecord, UiStepOutcome, UiTurnEndReason,
 };
 pub use workspace_cache::{
     WorkspaceFileCache, expand_home_dir_prefix, list_path_candidates, rank_mention_candidates,

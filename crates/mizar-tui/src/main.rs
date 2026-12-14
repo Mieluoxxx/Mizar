@@ -185,6 +185,11 @@ async fn tui(
         if let Some(ref theme_name) = ui.theme {
             tui_cfg.theme_preset = mizar_tui_ui::theme::ThemePreset::parse(theme_name);
         }
+        tui_cfg.interaction_mode = ui
+            .interaction_mode
+            .as_deref()
+            .and_then(mizar_client_core::InteractionMode::parse)
+            .unwrap_or_default();
         tui_cfg.show_thinking = ui.show_thinking;
         tui_cfg.verbose_expanded = ui.verbose_expanded;
         tui_cfg.show_diagnostics = ui.show_diagnostics;

@@ -10,6 +10,7 @@ use crate::hyperlink::{LineLink, sanitize_link_url};
 use crate::theme::Theme;
 
 mod block;
+mod code;
 mod highlight;
 mod inline;
 mod links;
@@ -19,7 +20,10 @@ mod tree;
 mod wrap;
 
 pub use block::render_markdown_rich;
+pub(crate) use block::render_with_view;
+pub(crate) use code::{CopySource, selected_code};
 pub use inline::{parse_inline_rich, render_inline_line_rich, wrap_spans_with_bare_links};
+
 pub(crate) use streaming::StreamingMarkdown;
 pub(crate) use table::{clip_spans_to_width, spans_display_width};
 pub use wrap::wrap_styled_spans_rich;
@@ -27,20 +31,43 @@ pub use wrap::wrap_styled_spans_rich;
 use inline::parse_inline_segments;
 use links::{make_direct_link_span, try_parse_angle_autolink, try_parse_bare_url, try_parse_link};
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MarkdownView {
+    pub thinking: bool,
+    pub mode: mizar_client_core::InteractionMode,
+}
+
 /// 带软换行与超链接元信息的渲染行，供选区复制、OSC 8 发射与鼠标点击命中复用。
 #[derive(Debug, Clone, Default)]
 pub struct RenderedLine {
     pub line: Line<'static>,
     pub soft_wrapped: bool,
     pub links: Vec<LineLink>,
+    pub(crate) copy: CopySource,
 }
 
 impl RenderedLine {
+    pub(crate) fn style_reasoning(&mut self, theme: &Theme) {
+        for span in &mut self.line.spans {
+            span.style = span.style.fg(theme.text_dim).add_modifier(Modifier::ITALIC);
+        }
+        if matches!(self.copy, CopySource::Code { .. }) {
+            return;
+        }
+        self.line
+            .spans
+            .insert(0, Span::styled("┆ ", Style::default().fg(theme.text_dim)));
+        for link in &mut self.links {
+            *link = link.shifted(2);
+        }
+    }
+
     pub fn hard(line: Line<'static>) -> Self {
         Self {
             line,
             soft_wrapped: false,
             links: Vec::new(),
+            copy: Default::default(),
         }
     }
 }

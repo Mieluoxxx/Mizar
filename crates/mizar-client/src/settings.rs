@@ -7,13 +7,16 @@ use cordis::Context;
 use mizar_agent_spine::{
     HandoffContextExt, SpinePluginsContextExt, patch_settings_file, persist_plugin_toggle,
 };
-use mizar_client_core::{ApprovalMode, NoticeLevel, SettingEntry, SettingItemKind};
+use mizar_client_core::{
+    ApprovalMode, InteractionMode, NoticeLevel, SettingEntry, SettingItemKind,
+};
 use mizar_llm::ReasoningEffort;
 use mizar_session_title::{SessionTitleContextExt, parse_model_ref};
 
 /// 前端传递给设置列表构建器的纯视图状态快照（零终端/UI 结构依赖）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsViewSnapshot {
+    pub interaction_mode: InteractionMode,
     pub show_thinking: bool,
     pub verbose_expanded: bool,
     pub show_diagnostics: bool,
@@ -27,6 +30,7 @@ pub struct SettingsViewSnapshot {
 impl Default for SettingsViewSnapshot {
     fn default() -> Self {
         Self {
+            interaction_mode: InteractionMode::default(),
             show_thinking: true,
             verbose_expanded: false,
             show_diagnostics: false,
@@ -195,6 +199,17 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
             ),
             THEME_OPTS,
             &snap.theme_preset_id,
+        ),
+        choice_entry(
+            "ui.interactionMode",
+            ui_text("界面", "UI"),
+            ui_text("交互模式", "Interaction mode"),
+            ui_text(
+                "复制友好模式保留源码缩进和换行，常规模式显示行首竖线",
+                "Copy-friendly preserves code spacing. Normal shows the left border.",
+            ),
+            &InteractionMode::ALL.map(InteractionMode::as_str),
+            snap.interaction_mode.as_str(),
         ),
         toggle_entry(
             "ui.showThinking",
@@ -597,7 +612,7 @@ pub fn persist_setting_change_to(path: &Path, key: &str, value: &str) -> Result<
                     Value::String(value.to_string()),
                 );
             }
-            "ui.theme" | "ui.approvalMode" => {
+            "ui.theme" | "ui.approvalMode" | "ui.interactionMode" => {
                 upsert_nested_json(
                     root,
                     "ui",

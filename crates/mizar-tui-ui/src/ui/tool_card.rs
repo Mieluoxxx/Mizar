@@ -480,6 +480,7 @@ pub(super) fn build_tool_lines(
         let mut spans = vec![Span::styled(glyph, Style::default().fg(theme.border))];
         spans.extend(rl.line.spans);
         out.push(RenderedLine {
+            copy: Default::default(),
             line: Line::from(spans),
             soft_wrapped: rl.soft_wrapped,
             links: rl.links.iter().map(|l| l.shifted(4)).collect(),

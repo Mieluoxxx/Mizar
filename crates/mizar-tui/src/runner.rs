@@ -11,7 +11,7 @@ use cordis::{
 use mizar_agent_spine::{HandoffContextExt, SpinePluginsContextExt};
 use mizar_client::approval::{ApprovalSnapshot, register_approval_hook_with};
 use mizar_client::mentions::{FileMentionsConfig, FileMentionsPlugin};
-use mizar_client_core::{HostExtensionFlags, PLUGIN_TUI_EMPHASIS};
+use mizar_client_core::{HostExtensionFlags, InteractionMode, PLUGIN_TUI_EMPHASIS};
 use mizar_llm::{LlmContextExt, ReasoningEffort};
 use mizar_session::{
     Session, SessionContextExt, SessionListQuery, SessionPersistenceContextExt, SessionStore,
@@ -166,6 +166,7 @@ pub struct TuiConfig {
     pub effort_from_cli: bool,
     pub approval_mode: ApprovalMode,
     pub theme_preset: Option<ThemePreset>,
+    pub interaction_mode: InteractionMode,
     pub show_thinking: Option<bool>,
     pub verbose_expanded: Option<bool>,
     pub show_diagnostics: Option<bool>,
@@ -196,6 +197,7 @@ impl TuiConfig {
             effort_from_cli: false,
             approval_mode: ApprovalMode::Auto,
             theme_preset: None,
+            interaction_mode: InteractionMode::default(),
             show_thinking: None,
             verbose_expanded: None,
             show_diagnostics: None,
@@ -335,6 +337,7 @@ fn apply_selection(
 
 fn settings_snapshot_from_app(app: &AppState) -> SettingsViewSnapshot {
     SettingsViewSnapshot {
+        interaction_mode: app.interaction_mode,
         show_thinking: app.show_thinking,
         verbose_expanded: app.verbose_expanded,
         show_diagnostics: app.show_diagnostics,
@@ -729,6 +732,7 @@ async fn bootstrap_tui_session(
     }
 
     app.approval_mode = config.approval_mode;
+    app.interaction_mode = config.interaction_mode;
     if let Some(v) = config.show_thinking {
         app.show_thinking = v;
     }
