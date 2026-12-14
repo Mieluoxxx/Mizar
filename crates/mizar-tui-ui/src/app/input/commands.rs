@@ -325,7 +325,7 @@ impl AppState {
                     } else {
                         self.push_notice(
                             NoticeLevel::Warn,
-                            ui_format!("未知推理强度 `{raw_effort}`，可选：off / minimal / low / medium / high / xhigh / max", "Unknown effort `{raw_effort}`. Use off / minimal / low / medium / high / xhigh / max"
+                            ui_format!("未知推理强度 `{raw_effort}`，可选：off / low / medium / high / xhigh / max", "Unknown effort `{raw_effort}`. Use off / low / medium / high / xhigh / max"
                             ),
                         );
                     }
@@ -408,14 +408,5 @@ fn is_builtin_slash_cmd(cmd: &str) -> bool {
 }
 
 pub(super) fn parse_effort(raw: &str) -> Option<ReasoningEffort> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "off" => Some(ReasoningEffort::Off),
-        "minimal" => Some(ReasoningEffort::Minimal),
-        "low" => Some(ReasoningEffort::Low),
-        "medium" => Some(ReasoningEffort::Medium),
-        "high" => Some(ReasoningEffort::High),
-        "xhigh" => Some(ReasoningEffort::XHigh),
-        "max" => Some(ReasoningEffort::Max),
-        _ => None,
-    }
+    ReasoningEffort::parse(raw)
 }

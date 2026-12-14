@@ -15,7 +15,7 @@ use mizar_agent_spine::{
     host::{HostConfig, HostOptions, HostProfile, assemble_host},
 };
 use mizar_client::mentions::{FileMentionsConfig, FileMentionsPlugin};
-use mizar_client_core::{ClientEvent, HostExtensionFlags, NoticeLevel};
+use mizar_client_core::{ClientEvent, HostExtensionFlags, NoticeLevel, SessionSelection};
 use mizar_llm::{ErrorDiagnostic, LlmError, LlmErrorCode, ToDiagnostic, sanitize_diagnostic_text};
 use mizar_llm_router::LlmRouter;
 use mizar_mcp::McpManager;
@@ -29,7 +29,9 @@ use mizar_trajectory::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::runner::{ResumeTarget, wait_for_services};
+use crate::runner::{
+    ResumeTarget, SelectionSources, resolve_selection, to_ui_selection, wait_for_services,
+};
 use ndjson::{ExecStream, now_ms, write_event};
 
 /// 无头输出格式。
@@ -223,12 +225,15 @@ fn format_sanitized_llm_error(err: &LlmError, sanitized_msg: String) -> String {
     }
 }
 
-fn configure_exec_logger(app: &Context, secrets: Arc<[String]>) {
+fn configure_exec_logger(app: &Context, secrets: Arc<Mutex<Arc<[String]>>>) {
     app.logger().set_level(LogLevel::Warn);
     app.logger().set_handler(move |rec| {
         if matches!(rec.level, LogLevel::Warn | LogLevel::Error) {
             let line = format!("[{} {}] {}", rec.tag, rec.name, rec.message);
-            eprintln!("{}", sanitize_diagnostic_text(&line, &secrets));
+            eprintln!(
+                "{}",
+                sanitize_diagnostic_text(&line, &secrets.lock().unwrap())
+            );
         }
     });
 }
@@ -422,7 +427,7 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
     };
     let HostConfig {
         spine: mut spine_cfg,
-        resolved,
+        mut resolved,
         loaded,
         ask,
         ..
@@ -446,22 +451,21 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
             .values()
             .filter_map(|r| r.api_key.clone()),
     );
-    if !cfg.host.mock {
+    // 路由被显式指定时沿用启动选择。恢复会话时只校验真正要请求的路由。
+    let restore_route = cfg.resume_session.is_some() && !cfg.host.has_route_override();
+    let route_error = |err: LlmError, secrets: &[String]| {
+        let message =
+            format_sanitized_llm_error(&err, sanitize_diagnostic_text(&err.message, secrets));
+        TurnExitOutcome::failure_with_diagnostic("startup", message, err.to_diagnostic())
+    };
+    if !cfg.host.mock && !restore_route {
         match resolved.validate_active_route() {
             Ok(Some(secret)) => log_secrets.push(secret),
             Ok(None) => {}
             Err(err) => {
-                let message = format_sanitized_llm_error(
-                    &err,
-                    sanitize_diagnostic_text(&err.message, &log_secrets),
-                );
                 return finish(
                     &log_secrets,
-                    TurnExitOutcome::failure_with_diagnostic(
-                        "startup",
-                        message,
-                        err.to_diagnostic(),
-                    ),
+                    route_error(err, &log_secrets),
                     None,
                     None,
                     None,
@@ -480,17 +484,20 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
             None => extra,
         });
     }
-    let router = resolved.router;
-    let active_provider = resolved.active_provider;
-    let active_model = resolved.active_model;
-    let effective_effort = spine_cfg.agent.reasoning_effort;
+    let router = if restore_route {
+        resolved.router.clone()
+    } else {
+        std::mem::take(&mut resolved.router)
+    };
+    let startup_effort = spine_cfg.agent.reasoning_effort.take();
     let configured_max_steps = spine_cfg.agent.max_steps;
     let configured_max_tokens = spine_cfg.agent.max_tokens;
     let has_sessions_dir = spine_cfg.sessions_dir.is_some();
 
-    let log_secrets: Arc<[String]> = log_secrets.into();
+    let mut log_secrets: Arc<[String]> = log_secrets.into();
+    let logger_secrets = Arc::new(Mutex::new(Arc::clone(&log_secrets)));
     let app = Context::new();
-    configure_exec_logger(&app, Arc::clone(&log_secrets));
+    configure_exec_logger(&app, Arc::clone(&logger_secrets));
 
     let ext_flags = HostExtensionFlags::from_disabled_plugins(&spine_cfg.disabled_plugins);
     let restrict_to_workspace = match &spine_cfg.tools_mode {
@@ -510,13 +517,13 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
             None,
             None,
             None,
-            Some(active_provider),
-            active_model,
+            Some(resolved.active_provider),
+            resolved.active_model,
         );
     }
     app.plugin(LlmRouter::plugin(), router);
     if ext_flags.file_mentions {
-        let mention_secrets = Arc::clone(&log_secrets);
+        let mention_secrets = Arc::clone(&logger_secrets);
         let mention_ws = cfg.workspace.clone();
         app.plugin(
             FileMentionsPlugin,
@@ -527,7 +534,7 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
                         NoticeLevel::Warn => "W",
                         NoticeLevel::Error => "E",
                     };
-                    let clean = sanitize_diagnostic_text(&text, &mention_secrets);
+                    let clean = sanitize_diagnostic_text(&text, &mention_secrets.lock().unwrap());
                     eprintln!("[{tag} mentions] {clean}");
                 }
             }),
@@ -580,6 +587,50 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
                 Err(msg) => return (TurnExitOutcome::failure("invalid_request", msg), None, None),
             };
 
+        let sources = SelectionSources {
+            startup: SessionSelection {
+                provider: Some(resolved.active_provider.clone()),
+                model: resolved.active_model.clone(),
+                reasoning_effort: startup_effort,
+            },
+            session: session.latest_selection().map(to_ui_selection),
+            model_from_env: !restore_route,
+            effort_from_cli: cfg.host.llm.reasoning_effort.is_some(),
+            ..Default::default()
+        };
+        let selection = resolve_selection(&sources, resumed).unwrap_or(sources.startup);
+        if restore_route {
+            if let Some(provider) = selection.provider {
+                resolved.active_provider = provider;
+            }
+            resolved.active_model = selection.model.or_else(|| {
+                resolved
+                    .router
+                    .providers
+                    .get(&resolved.active_provider)
+                    .and_then(|r| r.default_model_id())
+            });
+            match resolved.validate_active_route() {
+                Ok(Some(secret)) => {
+                    let mut secrets = log_secrets.to_vec();
+                    secrets.push(secret);
+                    log_secrets = secrets.into();
+                    *logger_secrets.lock().unwrap() = Arc::clone(&log_secrets);
+                }
+                Ok(None) => {}
+                Err(err) => return (route_error(err, &log_secrets), None, None),
+            }
+        }
+        let active_provider = &resolved.active_provider;
+        let active_model = &resolved.active_model;
+        let effective_effort = selection.reasoning_effort;
+        if !cfg.host.mock && has_sessions_dir {
+            session.record_selection(
+                Some(active_provider.clone()),
+                active_model.clone(),
+                effective_effort,
+            );
+        }
         let turn_started = std::time::Instant::now();
         stream.lock().unwrap().configure(&cfg, configured_max_steps);
         ndjson::subscribe(&app, &session.id, &stream, &log_secrets);
@@ -661,8 +712,8 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
         Some(&app),
         session_info.as_ref().map(|(s, r, d)| (s.as_ref(), *r, *d)),
         report.as_ref(),
-        Some(active_provider),
-        active_model,
+        Some(resolved.active_provider),
+        resolved.active_model,
     );
     let cleanup = async {
         if let Some(jobs) = app.get::<mizar_jobs::JobsRuntime>(mizar_jobs::SERVICE_JOBS) {

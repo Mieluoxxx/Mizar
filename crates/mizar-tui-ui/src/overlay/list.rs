@@ -335,16 +335,8 @@ pub(super) fn filter_skills<'a>(
         .collect()
 }
 
-pub fn all_efforts() -> [ReasoningEffort; 7] {
-    [
-        ReasoningEffort::Off,
-        ReasoningEffort::Minimal,
-        ReasoningEffort::Low,
-        ReasoningEffort::Medium,
-        ReasoningEffort::High,
-        ReasoningEffort::XHigh,
-        ReasoningEffort::Max,
-    ]
+pub fn all_efforts() -> [ReasoningEffort; 6] {
+    ReasoningEffort::ALL
 }
 
 pub(super) fn filter_slash(skill_names: &[String], query: &str) -> Vec<SlashEntry> {

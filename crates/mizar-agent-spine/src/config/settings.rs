@@ -73,21 +73,17 @@ pub struct SessionTitleSettings {
     pub thinking_level: Option<String>,
 }
 
-/// 将 `sessionTitle.thinkingLevel` 字符串规范化为 `ReasoningEffort`（缺省或无法识别时回退为 `Low`）。
-pub fn normalize_session_title_thinking_level(raw: Option<&str>) -> ReasoningEffort {
-    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return ReasoningEffort::Low;
+/// 缺省或无法识别的标题档位沿用 low；显式 default 表示由模型决定。
+pub fn normalize_session_title_thinking_level(raw: Option<&str>) -> Option<ReasoningEffort> {
+    let raw = raw.unwrap_or_default().trim();
+    let effort = match raw.to_ascii_lowercase().as_str() {
+        "default" => return None,
+        "none" | "0" => ReasoningEffort::Off,
+        "med" => ReasoningEffort::Medium,
+        "x-high" => ReasoningEffort::XHigh,
+        _ => ReasoningEffort::parse(raw).unwrap_or(ReasoningEffort::Low),
     };
-    match s.to_ascii_lowercase().as_str() {
-        "off" | "none" | "0" => ReasoningEffort::Off,
-        "minimal" | "min" => ReasoningEffort::Minimal,
-        "low" => ReasoningEffort::Low,
-        "medium" | "med" => ReasoningEffort::Medium,
-        "high" => ReasoningEffort::High,
-        "xhigh" | "x-high" => ReasoningEffort::XHigh,
-        "max" => ReasoningEffort::Max,
-        _ => ReasoningEffort::Low,
-    }
+    Some(effort)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

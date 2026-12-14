@@ -34,6 +34,20 @@ pub struct HostOptions {
     pub approve: Option<bool>,
 }
 
+impl HostOptions {
+    /// CLI 和环境显式指定的路由优先于持久化的 provider/model 对。
+    pub fn has_route_override(&self) -> bool {
+        self.mock
+            || self.llm.provider.is_some()
+            || self.llm.model.is_some()
+            || self.llm.protocol.is_some()
+            || self.llm.base_url.is_some()
+            || ["MODEL", "PROTOCOL", "BASE_URL"]
+                .iter()
+                .any(|key| std::env::var(key).is_ok_and(|s| !s.trim().is_empty()))
+    }
+}
+
 pub struct HostDiagnostic {
     pub source: &'static str,
     pub message: String,

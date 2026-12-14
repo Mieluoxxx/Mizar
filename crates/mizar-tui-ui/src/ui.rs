@@ -244,7 +244,6 @@ pub(super) fn format_effort_label(effort: Option<ReasoningEffort>) -> &'static s
     match effort {
         None => "auto",
         Some(ReasoningEffort::Off) => "off",
-        Some(ReasoningEffort::Minimal) => "min",
         Some(ReasoningEffort::Low) => "low",
         Some(ReasoningEffort::Medium) => "med",
         Some(ReasoningEffort::High) => "high",
@@ -257,12 +256,11 @@ pub(super) fn effort_color(theme: &Theme, effort: Option<ReasoningEffort>) -> Co
     match effort {
         None => theme.text_muted,
         Some(ReasoningEffort::Off) => theme.effort_colors[0],
-        Some(ReasoningEffort::Minimal) => theme.effort_colors[1],
-        Some(ReasoningEffort::Low) => theme.effort_colors[2],
-        Some(ReasoningEffort::Medium) => theme.effort_colors[3],
-        Some(ReasoningEffort::High) => theme.effort_colors[4],
-        Some(ReasoningEffort::XHigh) => theme.effort_colors[5],
-        Some(ReasoningEffort::Max) => theme.effort_colors[6],
+        Some(ReasoningEffort::Low) => theme.effort_colors[1],
+        Some(ReasoningEffort::Medium) => theme.effort_colors[2],
+        Some(ReasoningEffort::High) => theme.effort_colors[3],
+        Some(ReasoningEffort::XHigh) => theme.effort_colors[4],
+        Some(ReasoningEffort::Max) => theme.effort_colors[5],
     }
 }
 

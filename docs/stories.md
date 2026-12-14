@@ -41,6 +41,17 @@
   - 重启后历史消息、工具执行记录与 token/成本统计完整保留。
   - 原分支与分叉分支历史互不污染；若前序运行被强行中断导致悬空 tool_call，恢复后仍可正常继续对话而不报错。
 
+### S3a. 恢复模型与思考档位（Agent + Computer Use，#91）
+
+在临时工作区配置两个可记录请求的本地 Responses 供应商。默认使用第一个供应商的模型 A，思考强度为 `high`。第二个供应商有模型 B、C，通过 `modelOverrides` 将 B 的 `thinkingLevelMap.off` 设为 `null`，将 C 的 `off` 映射为 `low`。
+
+| 操作 | 可观测结果 |
+| --- | --- |
+| 查看 CLI 帮助、ACP `thought_level`、TUI `/effort`、Tab 轮换及 `/settings`。再向各入口和 Bridge `turn.run`、`llm.complete` 显式传入 `minimal`。 | 可选档位为 `off`、`low`、`medium`、`high`、`xhigh`、`max`，可按模型能力缩减。`minimal` 被拒绝。`--minimal` 仍可选择精简工具集。 |
+| 用 `exec --provider second --model B --reasoning-effort off` 完成一轮，再分别用 `exec -s <id>`、`exec -c` 继续，带上 `--ndjson --trace-out <path>`。让 A 缺少凭据后重复恢复。 | 历史消息完整，`session` 事件、导出轨迹和实际请求均指向第二个供应商的 B。请求省略 `reasoning`。A 的凭据不影响恢复。 |
+| 用 `-s` 恢复时仅指定 `--reasoning-effort medium`，再用 `-c` 恢复并显式选 C 和 `off`。分别从 TUI 与 ACP 恢复该会话。 | 首次仍请求 B，发送 `medium`。随后请求 C，界面显示 `off`，实际发送 `low`。换到未声明 `off` 映射的 A 并选择 `off`，实际发送 `none`。 |
+| 让保存的供应商不可用，再次用 `exec -s <id>` 恢复。 | 返回启动错误，默认供应商未收到请求。显式传入可用的 `--provider` 与 `--model` 可以继续。 |
+
 ## S4. `mizar exec` 非交互 CLI 契约（Agent）
 
 - **前置条件**：构造临时工作区与 mock/真实端点，同时在用户全局配置目录放入干扰配置（如全局 MCP/skills）。

@@ -5,8 +5,7 @@ use std::path::Path;
 
 use cordis::Context;
 use mizar_agent_spine::{
-    HandoffContextExt, SpinePluginsContextExt, normalize_session_title_thinking_level,
-    patch_settings_file, persist_plugin_toggle,
+    HandoffContextExt, SpinePluginsContextExt, patch_settings_file, persist_plugin_toggle,
 };
 use mizar_client_core::{ApprovalMode, NoticeLevel, SettingEntry, SettingItemKind};
 use mizar_llm::ReasoningEffort;
@@ -130,10 +129,6 @@ fn parse_idle_seal_minutes_label(label: &str) -> u64 {
     }
 }
 
-fn effort_label(effort: ReasoningEffort) -> String {
-    format!("{effort:?}").to_lowercase()
-}
-
 fn toggle_entry(
     key: impl Into<String>,
     category: &str,
@@ -182,13 +177,12 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
         "ansi16",
     ];
     const APPROVAL_OPTS: &[&str] = &["auto", "ask"];
-    const EFFORT_OPTS: &[&str] = &[
-        "default", "off", "minimal", "low", "medium", "high", "xhigh", "max",
-    ];
+    let efforts = ReasoningEffort::ALL.map(ReasoningEffort::as_str);
+    let mut effort_options = vec!["default"];
+    effort_options.extend(efforts);
     let current_effort = snap
         .reasoning_effort
-        .map(effort_label)
-        .unwrap_or_else(|| "default".to_string());
+        .map_or("default", ReasoningEffort::as_str);
 
     let mut items = vec![
         choice_entry(
@@ -271,8 +265,8 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
                 "控制推理模型的思考预算（default 使用模型默认；也可用 Tab 快速循环）",
                 "Use model default or cycle with Tab",
             ),
-            EFFORT_OPTS,
-            &current_effort,
+            &effort_options,
+            current_effort,
         ),
     ];
 
@@ -335,7 +329,6 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
 
     if let Ok(st) = ctx.session_title() {
         let cfg = st.config();
-        let current_thinking = effort_label(cfg.reasoning_effort.unwrap_or(ReasoningEffort::Low));
         items.extend([
             toggle_entry(
                 "sessionTitle.enabled",
@@ -369,8 +362,9 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
                     "控制后台生成标题时的推理强度，默认 low 兼顾速度与成本",
                     "Reasoning effort for title generation (default: low)",
                 ),
-                &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
-                &current_thinking,
+                &effort_options,
+                cfg.reasoning_effort
+                    .map_or("default", ReasoningEffort::as_str),
             ),
         ]);
     }
@@ -538,7 +532,11 @@ pub fn apply_runtime_setting_change(ctx: &Context, key: &str, value: &str) {
                 }
             }
             "sessionTitle.thinkingLevel" => {
-                cfg.reasoning_effort = Some(normalize_session_title_thinking_level(Some(value)));
+                if value == "default" {
+                    cfg.reasoning_effort = None;
+                } else if let Some(effort) = ReasoningEffort::parse(value) {
+                    cfg.reasoning_effort = Some(effort);
+                }
             }
             _ => {}
         });
@@ -579,6 +577,15 @@ fn remove_nested_json(
 pub fn persist_setting_change_to(path: &Path, key: &str, value: &str) -> Result<(), String> {
     use serde_json::Value;
 
+    if matches!(key, "reasoningEffort" | "sessionTitle.thinkingLevel")
+        && value != "default"
+        && !ReasoningEffort::ALL.iter().any(|e| e.as_str() == value)
+    {
+        return Err(ui_format!(
+            "未知推理强度 `{value}`",
+            "Unknown effort `{value}`"
+        ));
+    }
     patch_settings_file(path, |root| {
         match key {
             "reasoningEffort" if value == "default" => {

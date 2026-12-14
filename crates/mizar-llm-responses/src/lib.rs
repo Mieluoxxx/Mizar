@@ -555,7 +555,6 @@ fn convert_responses_tool(tool: &ToolSchema, strict: Option<Value>) -> Value {
 fn effort_str(effort: ReasoningEffort) -> &'static str {
     match effort {
         ReasoningEffort::Off => "none",
-        ReasoningEffort::Minimal => "minimal",
         ReasoningEffort::Low => "low",
         ReasoningEffort::Medium => "medium",
         ReasoningEffort::High => "high",
@@ -628,6 +627,7 @@ fn build_request_body_with(
         for (pos, effort) in history
             .iter()
             .filter_map(|(i, r)| Some((*i, r["requestEffort"].as_str()?)))
+            .filter(|(_, effort)| *effort == "none" || ReasoningEffort::parse(effort).is_some())
             .chain(std::iter::once((end, effort_str(current))))
         {
             if previous.is_some_and(|prev| prev != effort) {

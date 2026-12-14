@@ -146,7 +146,6 @@ fn parse_tool_input_json(raw: &str) -> Value {
 fn thinking_budget(effort: ReasoningEffort, override_budget: Option<u32>) -> Option<u32> {
     let default = match effort {
         ReasoningEffort::Off => return None,
-        ReasoningEffort::Minimal => 1024,
         ReasoningEffort::Low => 2048,
         ReasoningEffort::Medium => 4096,
         ReasoningEffort::High => 8192,
@@ -385,7 +384,7 @@ fn request_parts(
     let adaptive_effort = if config.supports_reasoning_effort && config.force_adaptive_thinking {
         options.reasoning_effort.and_then(|effort| match effort {
             ReasoningEffort::Off => None,
-            ReasoningEffort::Minimal | ReasoningEffort::Low => Some("low"),
+            ReasoningEffort::Low => Some("low"),
             ReasoningEffort::Medium => Some("medium"),
             ReasoningEffort::High => Some("high"),
             ReasoningEffort::XHigh | ReasoningEffort::Max => Some("max"),

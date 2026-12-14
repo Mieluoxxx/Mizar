@@ -157,12 +157,13 @@ pub struct TuiConfig {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
-    /// 模型是否由环境变量 `MODEL` 显式指定（优先级最高，会压过会话记录）。
+    /// CLI、环境变量或 mock 显式指定路由时，覆盖会话记录。
     pub model_from_env: bool,
     /// 模型是否由 `settings.json` 的 `defaultModel` 指定（优先级低于会话记录）。
     pub model_from_settings: bool,
     /// 强度是否由 `settings.json` 的 `reasoningEffort` 指定（优先级低于会话记录）。
     pub reasoning_effort_from_settings: bool,
+    pub effort_from_cli: bool,
     pub approval_mode: ApprovalMode,
     pub theme_preset: Option<ThemePreset>,
     pub show_thinking: Option<bool>,
@@ -192,6 +193,7 @@ impl TuiConfig {
             model_from_env: false,
             model_from_settings: false,
             reasoning_effort_from_settings: false,
+            effort_from_cli: false,
             approval_mode: ApprovalMode::Auto,
             theme_preset: None,
             show_thinking: None,
@@ -284,6 +286,51 @@ pub fn build_session_info_report(
         app.metrics.last_prompt_tokens,
         &app.side_panel_data.context,
     )
+}
+
+// 启动与会话选择器共用同一套优先级，避免继承上一个会话的临时选择。
+fn apply_selection(
+    ctx: &Context,
+    config: &TuiConfig,
+    app: &mut AppState,
+    sessions: &SessionStore,
+    active_session: &Session,
+    resumed: bool,
+) -> bool {
+    let sources = SelectionSources {
+        model_from_env: config.model_from_env,
+        model_from_settings: config.model_from_settings,
+        reasoning_effort_from_settings: config.reasoning_effort_from_settings,
+        effort_from_cli: config.effort_from_cli,
+        startup: SessionSelection {
+            provider: config.provider.clone(),
+            model: config.model.clone(),
+            reasoning_effort: config.reasoning_effort,
+        },
+        session: resumed
+            .then(|| active_session.latest_selection())
+            .flatten()
+            .map(to_ui_selection),
+        latest_workspace: if resumed {
+            None
+        } else {
+            latest_workspace_selection(sessions, &config.workspace).map(to_ui_selection)
+        },
+    };
+    let resolved = resolve_selection(&sources, resumed);
+    let inherited = resolved.is_some();
+    let selection = resolved.unwrap_or(sources.startup);
+    app.provider = selection.provider;
+    app.model = selection.model.or_else(|| {
+        let provider = app.provider.as_deref()?;
+        ctx.llm()
+            .ok()?
+            .model_route(Some(provider), None)?
+            .model
+            .map(|model| model.id)
+    });
+    app.reasoning_effort = selection.reasoning_effort;
+    inherited
 }
 
 fn settings_snapshot_from_app(app: &AppState) -> SettingsViewSnapshot {
@@ -607,7 +654,7 @@ async fn bootstrap_tui_session(
         providers,
         config.provider.clone(),
         config.model.clone(),
-        config.reasoning_effort,
+        None,
     );
     if let Ok(handoff) = ctx.handoff() {
         let cfg = handoff.config();
@@ -617,29 +664,7 @@ async fn bootstrap_tui_session(
     app.session_title = active_session.header().title;
     app.set_features(TuiFeatures::from(ext_flags));
 
-    let sources = SelectionSources {
-        model_from_env: config.model_from_env,
-        model_from_settings: config.model_from_settings,
-        reasoning_effort_from_settings: config.reasoning_effort_from_settings,
-        startup: SessionSelection {
-            provider: app.provider.clone(),
-            model: app.model.clone(),
-            reasoning_effort: app.reasoning_effort,
-        },
-        session: resumed
-            .then(|| active_session.latest_selection())
-            .flatten()
-            .map(to_ui_selection),
-        latest_workspace: if resumed {
-            None
-        } else {
-            latest_workspace_selection(&sessions, &config.workspace).map(to_ui_selection)
-        },
-    };
-    if let Some(resolved) = resolve_selection(&sources, resumed) {
-        app.provider = resolved.provider;
-        app.model = resolved.model;
-        app.reasoning_effort = resolved.reasoning_effort;
+    if apply_selection(ctx, config, &mut app, &sessions, &active_session, resumed) {
         app.push_notice(
             NoticeLevel::Info,
             ui_format!(

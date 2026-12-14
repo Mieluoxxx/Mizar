@@ -246,9 +246,10 @@ impl OverlayState {
 
     pub fn open_effort_picker(&mut self, current: Option<ReasoningEffort>) {
         let all = all_efforts();
-        let selected = current
-            .and_then(|c| all.iter().position(|e| *e == c))
-            .unwrap_or(3);
+        let selected = all
+            .iter()
+            .position(|&e| e == current.unwrap_or(ReasoningEffort::Medium))
+            .unwrap_or_default();
         self.active = Some(OverlayKind::EffortPicker { selected });
     }
 

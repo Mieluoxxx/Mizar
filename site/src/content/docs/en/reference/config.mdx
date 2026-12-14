@@ -34,7 +34,7 @@ All JSON keys use **camelCase**:
 | :--- | :--- | :--- | :--- |
 | `defaultProvider` | `string` | `null` | Default provider ID (built-in or `models.json` key) |
 | `defaultModel` | `string` | `null` | Default model ID |
-| `reasoningEffort` | `string` | `null` | Default effort: `off`..`max` |
+| `reasoningEffort` | `string` | `null` | Default effort (`off`, `low`, `medium`, `high`, `xhigh`, `max`) |
 | `maxSteps` | `number` | `null` (unlimited) | Max tool steps per turn |
 | `personality` | `string` | `null` | Optional communication style inserted after `identity` (omitted/blank = `0` bytes) |
 | `toolsPreset` | `string` | `"minimal"` | Preset: `"minimal"` \| `"minimal-coding"` \| `"all"` \| `"read-only"` \| `"readonly"` |
@@ -101,7 +101,7 @@ All JSON keys use **camelCase**:
 | :--- | :--- | :--- | :--- |
 | `sessionTitle.enabled` | `boolean` | `true` | Enable async background session title generation |
 | `sessionTitle.model` | `string` | `null` | Dedicated model ID for title generation (defaults to active session route) |
-| `sessionTitle.thinkingLevel` | `string` | `"low"` | Thinking level used when generating titles (falls back to `"low"`) |
+| `sessionTitle.thinkingLevel` | `string` | `"low"` | Title generation effort. Missing or unrecognized values use `"low"`. Use `"default"` for the model default. |
 | `ui.theme` | `string` | `"auto"` | Active TUI theme |
 | `ui.showThinking` | `boolean` | `true` | Expand reasoning blocks by default (`Ctrl+O`) |
 | `ui.verboseExpanded` | `boolean` | `false` | Render tiered tool arguments, outputs, and diff previews in transcript (toggled via `/settings`) |

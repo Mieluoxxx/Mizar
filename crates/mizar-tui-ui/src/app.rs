@@ -716,7 +716,7 @@ impl AppState {
         {
             self.metrics.effort_ignition_at = Some(Instant::now());
         }
-        let label = format!("{effort:?}").to_lowercase();
+        let label = effort.as_str();
         self.set_flash(ui_format!("思考等级：{label}", "Effort: {label}"));
         if with_notice {
             self.push_notice(

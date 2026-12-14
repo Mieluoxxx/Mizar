@@ -23,7 +23,7 @@ use mizar_session::{
 ///
 /// 优先级链（高的先，逐字段独立判定）：
 /// ```text
-/// 1. 环境变量 MODEL            → 压过一切，包括会话记录
+/// 1. 显式路由和 CLI 推理强度    → 各自覆盖会话中的对应选择
 /// 2. 会话记录（仅 resume）     → 恢复语义：会话当时的模型优先于全局配置
 /// 3. settings.json 的默认值
 /// 4. 最近一个会话的记录（仅冷启动）  → 「沿用上次」
@@ -31,12 +31,14 @@ use mizar_session::{
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct SelectionSources {
-    /// 环境变量是否指定了模型。
+    /// 显式路由（CLI、环境变量或 mock）固定 provider 和 model。
     pub model_from_env: bool,
     /// `settings.json` 是否写了 `defaultModel`。
     pub model_from_settings: bool,
     /// `settings.json` 是否写了 `reasoningEffort`。
     pub reasoning_effort_from_settings: bool,
+    /// `--reasoning-effort` 优先于会话记录。
+    pub effort_from_cli: bool,
     /// 启动时已解析出的默认选择（来自 `models.json` 推导或 settings）。
     pub startup: SessionSelection,
     /// resume 时该会话自己的记录。
@@ -45,59 +47,27 @@ pub struct SelectionSources {
     pub latest_workspace: Option<SessionSelection>,
 }
 
-fn pick_selection<T>(
-    session: Option<&SessionSelection>,
-    latest: Option<&SessionSelection>,
-    from_settings: bool,
-    startup: &SessionSelection,
-    get: impl Fn(&SessionSelection) -> Option<T>,
-) -> Option<T> {
-    session
-        .and_then(&get)
-        .or_else(|| (!from_settings).then(|| latest.and_then(&get)).flatten())
-        .or_else(|| get(startup))
-}
-
-/// 按文档化的优先级链算出应采用的模型与思考强度。
-///
-/// 返回 `None` 表示启动值已经是最优解，调用方无需覆盖。
-/// 返回 `Some` 时三个字段各自可能为 `None` —— 表示该字段本次没有更高优先级的来源。
+/// 返回需要覆盖启动值的选择。显式路由与推理强度相互独立。
 pub fn resolve_selection(sources: &SelectionSources, resumed: bool) -> Option<SessionSelection> {
-    // 环境变量压过一切，直接不覆盖
-    if sources.model_from_env {
-        return None;
-    }
-
-    // resume：会话记录优先于 settings；冷启动：settings 优先于最近会话记录
-    let session = resumed.then_some(sources.session.as_ref()).flatten();
-    let latest = (!resumed)
-        .then_some(sources.latest_workspace.as_ref())
-        .flatten();
-
-    // provider 与 model 同源优先级，避免 provider/model 交错
-    let resolved = SessionSelection {
-        provider: pick_selection(
-            session,
-            latest,
-            sources.model_from_settings,
-            &sources.startup,
-            |s| s.provider.clone(),
-        ),
-        model: pick_selection(
-            session,
-            latest,
-            sources.model_from_settings,
-            &sources.startup,
-            |s| s.model.clone(),
-        ),
-        reasoning_effort: pick_selection(
-            session,
-            latest,
-            sources.reasoning_effort_from_settings,
-            &sources.startup,
-            |s| s.reasoning_effort,
-        ),
+    let saved = if resumed {
+        sources.session.as_ref()?
+    } else {
+        sources.latest_workspace.as_ref()?
     };
+    let mut resolved = sources.startup.clone();
+    if !sources.model_from_env && (resumed || !sources.model_from_settings) {
+        // 切换提供方时不要沿用原提供方的默认模型。
+        if saved.provider.is_some() && saved.provider != resolved.provider {
+            resolved.provider.clone_from(&saved.provider);
+            resolved.model = None;
+        }
+        if saved.model.is_some() {
+            resolved.model.clone_from(&saved.model);
+        }
+    }
+    if !sources.effort_from_cli && (resumed || !sources.reasoning_effort_from_settings) {
+        resolved.reasoning_effort = saved.reasoning_effort.or(resolved.reasoning_effort);
+    }
     (resolved != sources.startup).then_some(resolved)
 }
 

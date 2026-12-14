@@ -29,7 +29,7 @@ order: 7
 | `--model <id>` | 模型 ID | 全局 | 覆盖当前激活模型 ID |
 | `--protocol <kind>` | `completions` \| `responses` \| `messages` | 全局 | 指定协议适配器（支持别名 `openai-completions`、`openai-responses`、`anthropic-messages`） |
 | `--base-url <url>` | URL 字符串 | 全局 | 覆盖 API 根地址 |
-| `--reasoning-effort <level>` | `off` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` | 全局 | 设置推理/思考强度 |
+| `--reasoning-effort <level>` | `off` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` | 全局 | 设置推理/思考强度 |
 | `--max-steps <n>` | 正整数 | 通用 | 每轮模型请求上限，含重试与收尾 |
 | `--max-tokens <n>` | 正整数 | 全局 | 覆盖单次模型响应的最大输出 Token 数 |
 | `--context-window <tokens>` | 正整数（`>= 1`） | 全局（TUI / `exec`） | 覆盖模型上下文总窗口大小（优先于 `MIZAR_CONTEXT_WINDOW` 与模型目录） |
@@ -56,6 +56,8 @@ order: 7
 | `--theme <name>` | 主题名（默认 `auto`） | TUI | 设置初始主题：`auto` \| `mist-dark` \| `mist-light` \| `sakura-dark` \| `system` \| `ansi16` |
 | `-h`, `--help` | — | 全局 | 打印帮助信息 |
 | `-V`, `--version` | — | 全局 | 打印二进制版本号并退出 |
+
+`-s` 和 `-c` 优先恢复会话中的供应商、模型和思考强度，缺省时使用启动配置。命令行或环境变量显式指定的路由优先于会话路由。`--reasoning-effort` 单独覆盖思考强度。
 
 ## `mizar exec` 自动化输出契约
 
