@@ -1,5 +1,6 @@
 //! 工具调用卡片渲染、组上下文计算与窄宽度路径省略。
 
+use mizar_client_core::tool_format::{CODEMODE_FAILURE_LINES, truncate_middle_display};
 use mizar_client_core::ui_format;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -388,6 +389,13 @@ pub(super) fn build_tool_lines(
     }
 
     let mut body = tool_body(output_preview, extra);
+    let script_failure = name == "codemode" && status == ToolState::Error;
+    if script_failure
+        && body.lines().nth(CODEMODE_FAILURE_LINES).is_some()
+        && !output_preview.is_empty()
+    {
+        body = output_preview;
+    }
     if let Some(diff) = diff_opt {
         const MAX_DIFF_LINES: usize = 24;
         let preview = render_diff_preview(diff, body_w, theme, MAX_DIFF_LINES);
@@ -424,6 +432,16 @@ pub(super) fn build_tool_lines(
         let style = Style::default().fg(color);
         let total = body.lines().count();
         match kind {
+            _ if script_failure => {
+                for raw in body.lines().take(CODEMODE_FAILURE_LINES) {
+                    push_wrapped_detail_line(
+                        &mut detail_lines,
+                        truncate_middle_display(raw, body_w),
+                        style,
+                        body_w,
+                    );
+                }
+            }
             ToolExpandKind::Command => {
                 let limit = if is_err { 16 } else { 8 };
                 if total > limit {
