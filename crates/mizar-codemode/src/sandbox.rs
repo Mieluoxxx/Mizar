@@ -239,21 +239,15 @@ fn format_failure_nested_summary(calls: &[CodemodeNestedCall]) -> String {
 
 // 限制单行超长错误直接触发 `truncate_head` 整行丢弃，保留前缀诊断并把全文留作溢出存档。
 fn bound_failure_error_section(err: &str) -> (String, bool) {
-    let lines: Vec<&str> = err.split('\n').collect();
-    let needs_line_trim = lines.len() > MAX_FAILURE_ERROR_LINES;
-    let limited_lines = if needs_line_trim {
-        lines[..MAX_FAILURE_ERROR_LINES].join("\n")
-    } else {
-        err.to_string()
-    };
-    if limited_lines.len() <= MAX_FAILURE_ERROR_BYTES && !needs_line_trim {
-        return (limited_lines, false);
+    let bounded = slice_utf8_head(err, MAX_FAILURE_ERROR_BYTES);
+    let head = bounded
+        .match_indices('\n')
+        .nth(MAX_FAILURE_ERROR_LINES - 1)
+        .map_or(bounded, |(end, _)| &bounded[..end]);
+    if head.len() == err.len() {
+        return (err.to_owned(), false);
     }
-    let head = slice_utf8_head(&limited_lines, MAX_FAILURE_ERROR_BYTES);
-    (
-        format!("{head}\n[... error truncated; full error included below ...]"),
-        true,
-    )
+    (format!("{head}\n[... error truncated ...]"), true)
 }
 
 fn parse_timeout_override(code: &str, default_ms: u64) -> u64 {
@@ -793,14 +787,17 @@ pub(crate) async fn run_script(
         .and_then(|s| serde_json::from_str::<Value>(s).ok());
     let mut sections = Vec::new();
     let mut suffix = None;
+    let mut failure_sections = None;
     if is_error {
-        sections.push("Script failed".to_string());
         let store_line =
             "Session store: previous values retained. This run's staged writes were discarded.";
         let calls_summary = format_failure_nested_summary(&calls_snapshot);
-        sections.push(format!("{store_line}\n{calls_summary}"));
+        let summary = format!("Script failed\n\n{store_line}\n{calls_summary}");
+        let summary_lines = summary.lines().count();
+        sections.push(summary);
         if let Some(err) = &error_msg {
             let (bounded_err, err_truncated) = bound_failure_error_section(err);
+            failure_sections = Some((summary_lines, bounded_err.split('\n').count()));
             sections.push(format!("Script error:\n{bounded_err}"));
             if err_truncated {
                 suffix = Some(format!("Full script error:\n{err}"));
@@ -817,17 +814,24 @@ pub(crate) async fn run_script(
             suffix = Some(format!("Return value:\n{pretty}"));
         }
     }
-    let (final_text, truncated) = logs_snapshot
+    let output = logs_snapshot
         .finish(sections.join("\n\n"), is_error, suffix)
         .await;
 
-    let details = json!({
+    let mut details = json!({
         "nested_calls": calls_snapshot,
         "duration_ms": started.elapsed().as_millis() as u64,
-        "truncated": truncated,
+        "truncated": output.truncated,
     });
+    if let Some((summary_lines, error_lines)) = failure_sections {
+        details["failure_sections"] = json!({
+            "summary_lines": summary_lines,
+            "error_lines": error_lines,
+            "output_lines": output.log_lines,
+        });
+    }
     Ok(ToolOutput {
-        content: final_text,
+        content: output.content,
         images: attachments
             .lock()
             .unwrap()
