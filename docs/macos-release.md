@@ -1,18 +1,18 @@
 # 在 Mac mini 上构建 Mizar
 
-从 `v0.3.4` 的下一个版本开始，macOS 只发布 Apple Silicon 安装包。Linux 保留 x86_64 和 ARM64。已有版本的附件保持原样。
+从 `v0.3.5` 开始，macOS 只发布 Apple Silicon 安装包。Linux 保留 x86_64 和 ARM64。已有版本的附件保持原样。
 
 ## 手动构建
 
 工作站配置了 SSH 别名 `mini` 后，在仓库根目录运行下列命令。它们只构建和取回文件，不修改 GitHub Release。
 
 ```sh
-scripts/mini/collect.sh v0.3.4
+scripts/mini/collect.sh v0.3.5
 cd target/mini
-shasum -a 256 -c mizar-v0.3.4-aarch64-apple-darwin.tar.gz.sha256
+shasum -a 256 -c mizar-v0.3.5-aarch64-apple-darwin.tar.gz.sha256
 ```
 
-也可以直接运行 `ssh mini '~/Builds/mizar/bin/build-macos.sh v0.3.4'`。安装包和校验文件位于 Mini 的 `~/Builds/mizar/dist/`。
+也可以直接运行 `ssh mini '~/Builds/mizar/bin/build-macos.sh v0.3.5'`。安装包和校验文件位于 Mini 的 `~/Builds/mizar/dist/`。
 
 ## GitHub Actions 发版
 
