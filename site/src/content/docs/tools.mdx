@@ -18,8 +18,8 @@ Mizar 默认只向模型暴露精简核心工具以节省上下文；外部 MCP 
 | `read` | 完全并行 | 分页读文本（`2000` 行 / `50 KB` / 单行 `2000` 字符）、读图（`32 MiB` 上限）及回读 `session://current` 封存章节 |
 | `edit` | 按路径串行 | 支持批量 `edits[]` 原子替换与 `replaceAll`（精确/模糊匹配），保留 BOM 与 CRLF/LF |
 | `write` | 按路径串行 | 创建或覆写文件并自动建父目录（未读或交接封段后覆写大文件须先重读或改用 `edit`） |
-| `bash` | 完全并行 | 前台默认 `120s` / 上限 `600s`（摘要 `400` 行 / `20 KB`，完整输出落盘临时文件，信号退出记 `128 + sig`）；支持 `allowFailure`、`background: true` 与 `yieldMs`（`0..=30000`）转会话级后台任务 |
-| `job` | 串行 | 会话级后台任务管理（`mizar-jobs`）：`list` / `status` / `read`（脱敏日志环分页） / `wait`（`0..=60s`，支持字面 `match` 与插话打断） / `kill`；可写编码模式随 `bash` 声明，`--read-only` 不装配 |
+| `bash` | 完全并行 | `timeoutMs` 以毫秒计，前台默认 `120000`、上限 `600000`（摘要 `400` 行 / `20 KB`，完整输出落盘临时文件，信号退出记 `128 + sig`）；支持 `allowFailure`、`background: true` 与 `yieldMs`（`0..=30000`）转会话级后台任务 |
+| `job` | 串行 | 会话级后台任务管理（`mizar-jobs`）：`list` / `status` / `read`（脱敏日志环分页） / `wait`（`timeoutMs` 为 `0..=60000` 毫秒，默认 `30000`，`0` 只检查一次，支持字面 `match` 与插话打断） / `kill`；可写编码模式随 `bash` 声明，`--read-only` 不装配 |
 | `handoff` | 串行 | 常驻只读分段交接工具（`mizar-handoff`），用 `title` / `tags` / `summary` / `next_step` 封存阶段工作段并保留 `session://current` 回读索引 |
 | `grep` | 完全并行（默认休眠） | 优先使用 `$MIZAR_HOME/bin/rg`（TUI 自动安装），遵守 `.gitignore`，上限 `100` 匹配 / `50 KB` |
 | `find` | 完全并行（默认休眠） | 优先调用 `PATH` 中的 `fd`，缺失时回退 Rust `ignore` + `globset` 遍历，上限 `1000` 条 / `50 KB` |

@@ -18,8 +18,8 @@ By default, Mizar uses the **`MinimalCoding` preset** (`read`, `bash`, `edit`, `
 | `read` | Parallel | Paginated text (`2000` lines / `50 KB` / `2000` chars per line), image reading (`32 MiB` cap), and `session://current` segment recall |
 | `edit` | Serialized per path | Atomic `edits[]` & `replaceAll` (exact/fuzzy match), preserving BOM and CRLF/LF |
 | `write` | Serialized per path | Creates or overwrites files and parent dirs (re-read or `edit` required for unread/post-handoff large files) |
-| `bash` | Parallel | Foreground `120s` default / `600s` max (`400`-line / `20 KB` summary, raw bytes spilled to temp file, `128 + sig` on signals); supports `allowFailure`, `background: true`, and `yieldMs` (`0..=30000`) for session background jobs |
-| `job` | Serial | Session-scoped background job control (`mizar-jobs`): `list` / `status` / `read` (redacted ring buffer paging) / `wait` (`0..=60s`, literal `match`, steer-interruptible) / `kill`; declared alongside `bash` in writable mode, omitted in `--read-only` |
+| `bash` | Parallel | `timeoutMs` in milliseconds, foreground default `120000`, max `600000` (`400`-line / `20 KB` summary, raw bytes spilled to temp file, `128 + sig` on signals); supports `allowFailure`, `background: true`, and `yieldMs` (`0..=30000`) for session background jobs |
+| `job` | Serial | Session-scoped background job control (`mizar-jobs`): `list` / `status` / `read` (redacted ring buffer paging) / `wait` (`timeoutMs` in milliseconds, `0..=60000`, default `30000`, `0` checks once, literal `match`, steer-interruptible) / `kill`; declared alongside `bash` in writable mode, omitted in `--read-only` |
 | `handoff` | Serial | Always-declared read-only segment handoff tool (`mizar-handoff`) sealing a phase with `title`, `tags`, `summary`, and `next_step` while keeping `session://current` addressable |
 | `grep` | Parallel (dormant) | Prefers `$MIZAR_HOME/bin/rg` (auto-installed in TUI); `.gitignore`-aware, capped at `100` matches / `50 KB` |
 | `find` | Parallel (dormant) | Prefers `fd` on `PATH` with Rust `ignore` + `globset` fallback; capped at `1000` entries / `50 KB` |

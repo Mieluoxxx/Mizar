@@ -393,7 +393,7 @@
 | 操作 | 可观测结果 |
 | --- | --- |
 | 分别返回 `await api("tools.job")`、`await api("tools.job", {full:true})`、`await describeTool("job")`，再查一次紧凑签名。 | 两次默认文本一致，少于 2,000 个字符。`JobSnapshot`、`LogPage`、`WaitResult` 各定义一次，没有重复的 `// resolves to`。详细模式包含完整说明及整数标签。原始元数据仍有六个输出分支。 |
-| 对照签名调用 `tools.job({action:"list"})`，再试 `status` 缺少 `id`、`read` 多传 `timeout`。查看 `wait` 的结果类型。 | `list` 返回含 `jobs` 的对象，其余四项都要求 `id`。两个非法调用分别报告缺少 `id` 和不接受 `timeout`。`wait` 仅在 `reason` 为 `match` 时含匹配起止位置。 |
+| 对照签名调用 `tools.job({action:"list"})`，再试 `status` 缺少 `id`、`read` 多传 `timeoutMs`。查看 `wait` 的结果类型。 | `list` 返回含 `jobs` 的对象，其余四项都要求 `id`。两个非法调用分别报告缺少 `id` 和不接受 `timeoutMs`。`wait` 仅在 `reason` 为 `match` 时含匹配起止位置。 |
 | 查看 `read`、`bash`、MCP 工具的两种签名，在同一命名空间翻页。 | 简单工具的参数类型、单位、默认值和分页约束仍可读。较大的重复对象可复用同一别名，字段是否必填不同的对象不会合并。超长签名折叠说明后给出详细模式入口。命名空间列表中不会出现未定义的共享别名。 |
 
 ### 文件工具的返回值与截断提示
@@ -524,8 +524,14 @@ if requested == ReasoningEffort::Off {
 ## S36. Bash 退出码语义与 allowFailure（Agent）
 
 - **前置**：本地构建的 `mizar`，连接可脚本化返回工具调用的本地 OpenAI 兼容端点，临时工作区。
-- **操作**：让模型依次直调 `bash`：`exit 7` 带 `allowFailure: true`、`exit 9` 默认、`kill -9 $$` 带 `allowFailure: true`、`timeout: 0.3` 的 `sleep 5` 带 `allowFailure: true`，再通过 `codemode` 调用同样四种命令并观察 Promise 结果。
+- **操作**：让模型依次直调 `bash`：`exit 7` 带 `allowFailure: true`、`exit 9` 默认、`kill -9 $$` 带 `allowFailure: true`、`timeoutMs: 300` 的 `sleep 5` 带 `allowFailure: true`，再通过 `codemode` 调用同样四种命令并观察 Promise 结果。
 - **验收**：只有正常退出 7 的工具结果为 `is_error: false` 且保留原始 `exit_code` 与 `output`；退出 9、信号 9、超时均返回工具错误与诊断。Codemode 中仅放行项 resolve，其余 reject；取消中的调用不会变成成功。
+
+### Bash 和 job.wait 的毫秒参数（独立 Agent）
+
+- 在临时工作区用本地回放端点分别直调工具和通过 `codemode` 调用。核对首轮声明、OnlyMode 的 Bash 签名和 `api("job")` 的 wait 重载都只包含 `timeoutMs`。CLI 的 `--timeout` 仍以秒为单位。
+- 启动 `sleep 5`，传 `background: true, timeoutMs: 500`。立即用同一 ID 分别等待 0、50、2000 毫秒。前两次应返回 `reason: "timeout"` 且进程仍在运行，最后一次应看到任务状态为 `timed_out`。
+- 分别传入旧参数 `timeout` 和新旧参数组合。两种工具均提示改用 `timeoutMs`，Bash 命令不得创建预定的标记文件。Bash 拒绝 0 和负数，wait 接受 0 到 60000，拒绝负数和 60001。
 
 ## S37. 显式后台任务与增量日志（Agent）
 
@@ -536,7 +542,7 @@ if requested == ReasoningEffort::Off {
 ## S38. 有限等待、匹配、淘汰与插话（Agent）
 
 - **前置**：同上；准备一条先输出半行 UTF-8 与分块敏感值、再输出就绪标记的长命令，并让脚本连续三次以阻塞等待超时。
-- **操作**：直调和 Codemode 分别运行短命令、超过 `yieldMs` 的命令、超过 `timeout` 的命令与带 `match` 的命令；检查启动标记只写一次；触发日志淘汰后再次 `read` 与带 `match` 的 `wait`；让 `job.wait` 运行时 `steer` 入队插话。
+- **操作**：直调和 Codemode 分别运行短命令、超过 `yieldMs` 的命令、超过 `timeoutMs` 的命令与带 `match` 的命令；检查启动标记只写一次；触发日志淘汰后再次 `read` 与带 `match` 的 `wait`；让 `job.wait` 运行时 `steer` 入队插话。
 - **验收**：短命令与 `yieldMs` 内完成的命令直接返回普通 Bash 结果；超过 `yieldMs` 返回任务 ID 且命令继续；超过执行期限后任务变为 `timed_out` 且进程已停止。匹配可跨块并返回左闭右开字节区间，UTF-8 分块与敏感值分块均不出现乱码或明文泄露；淘汰区请求从 `earliest_offset` 开始并报告 `dropped_bytes`，匹配模式报告 `job.output_gap`。连续三次阻塞超时不再触发重复调用提醒；插话让等待返回 `interrupted` 且进程继续运行。
 
 ## S39. 后台任务通知、卸载与宿主（Agent + Computer Use）
