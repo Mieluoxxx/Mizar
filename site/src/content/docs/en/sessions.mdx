@@ -1,11 +1,11 @@
 ---
-title: Sessions, Compaction & Trajectory Tracing
-description: Tolerant JSONL single-session persistence, SHA-256 image blobs, /tree forking, hot-cache-aware pruning & B-5 compaction, /trace, and --trace-out.
+title: Sessions, Handoff & Trajectory Tracing
+description: Tolerant JSONL single-session persistence, SHA-256 image blobs, /tree forking, mizar-handoff segment handoffs & 0-LLM idle sealing, /trace, and --trace-out.
 group: core-concepts
 order: 4
 ---
 
-Mizar logs every prompt, model message, and tool call/result as an append-only event stream (`SessionEvent`), powering tolerant JSONL persistence, crash recovery, `/tree` branching, hot-cache-aware compaction, and trajectory profiling.
+Mizar logs every prompt, model message, and tool call/result as an append-only event stream (`SessionEvent`), powering tolerant JSONL persistence, crash recovery, `/tree` branching, hot-cache-aware segment handoffs, and trajectory profiling.
 
 <DiagramEmbed
   id="session-trace"
@@ -36,7 +36,7 @@ Mizar replaces sidecar summarization compaction completely with a **native `hand
    - **Hot-Cache & 8k Warm-Suffix Protection**: Sessions on cache-enabled OpenAI Responses, reasoning-capable Anthropic Messages, or containing Responses replay / signed `thinking` blocks keep their warm prefix untouched; unprotected sessions still preserve the newest **`8,000` tokens** (flushing only after `90` min idle). Prunes append `SessionEvent::ToolResultPrune` markers without mutating historical entries.
 2. **Segment Handoff & Reversible Lookup (`mizar-handoff`)**:
    - **Window Precedence**: `--context-window` > `MIZAR_CONTEXT_WINDOW` > model catalog `contextWindow` > `handoff.defaultContextWindow` > `128,000` (optionally capped by `handoff.maxContextTokens`).
-   - **Unified Handoff Flow**: The main model can call the always-declared `handoff` tool (`title`, `tags`, `summary`, `next_step`) when finishing a phase, receives a soft reminder at **75%**, and is guided via `ToolChoice::Named("handoff")` (with thinking temporarily disabled) at **90%** while reusing the hot Prompt Cache prefix. `/compact [focus]` invokes the exact same hot-cache `handoff` flow. Hard HTTP 400 overflows fall back immediately to a 0-LLM deterministic `Emergency` handoff.
+   - **Unified Handoff Flow**: ① The main model can call the always-declared `handoff` tool (`title`, `tags`, `summary`, `next_step`) when finishing a phase; ② It receives a soft reminder at **75%** and is guided via `ToolChoice::Named("handoff")` (with thinking temporarily disabled) at **90%** while reusing the hot Prompt Cache prefix (`/compact [focus]` runs the exact same hot-cache `handoff` flow); ③ **0-LLM Idle Sealing (`IdleSeal`)**: before a new turn (`agent/prepare-turn`), if the session has been idle for at least `handoff.idleSealMinutes` (default `60`, `0` disables) with at least `handoff.idleSealMinTokens` (default `20,000`) of unsealed history, older turns are sealed locally with zero LLM calls to avoid cold-cache prefix recomputation; ④ Hard HTTP 400 overflows fall back immediately to a 0-LLM deterministic `Emergency` handoff.
    - **`session://current` Recall & Write Guard**: Raw append-only JSONL history is never deleted. The fresh context starts with `<mizar-segments>`, deterministic `<mizar-digest>`, and `<mizar-handoff-note>`; models recall exact earlier details via `read("session://current#index")` or `read("session://current#seg-001?detail=tools|full")`. **`FileGuardTracker`** ignores `session://` URIs while continuing to block stale whole-file `write` overwrites.
 
 ## `/trace` Profiler & `--trace-out` Export

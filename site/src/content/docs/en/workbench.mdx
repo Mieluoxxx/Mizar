@@ -11,14 +11,14 @@ Linux virtual consoles (`TERM=linux` or `/dev/ttyN`) default to English and use 
 
 ## Fullscreen workspace and side panel
 
-- **Fullscreen**: Uses the alternate screen where supported with virtualized Markdown, word-level diffs, a 2-column `TimelineRail` (appears when width `>= 60` cols and `>= 2` turns; click nodes to jump), and the `Ctrl+B` split side panel.
+- **Fullscreen**: Uses the alternate screen where supported with virtualized Markdown, native Mermaid flowchart previews (`flowchart TD` rendered as layered Unicode boxes or compact trees once the fence closes; toggle source/preview via header click or `F3`, copy source via header click or `F4`, automatic fallback to raw code on unsupported syntax), word-level diffs, a 2-column `TimelineRail` (appears when width `>= 60` cols and `>= 2` turns; click nodes to jump), and the `Ctrl+B` split side panel.
 - **Markdown Links & Native OSC 8 Hyperlinks**: Renders inline, bold/italic nested, and table-cell Markdown links while keeping hyperlink metadata strictly outside `ratatui::Buffer` cells (preserving CJK width alignment and native drag selection). `HyperlinkBackend` emits paired `\x1b]8;id=mizar-...;{url}\x1b\\` sequences during frame updates, supports hover highlight + click-to-open, and blocks unsafe schemes such as `javascript:`.
 - **4-State Circular Tool Lights & Tiered Tool Expansion**: Each tool call shows a 4-state circular indicator: muted hollow `○` while arguments stream (`Drafting`), solid yellow `●` while executing (`Running`), solid green `●` on success (`Done`), and solid red `●` on failure or denial (`Error`/`Blocked`). By default, collapsed cards render strictly as **1 single header line** with zero preview lines; enabling "Expand tool details" (`ui.verboseExpanded`) in `/settings` shows tiered detail per tool kind — `bash` keeps tail output, `read`/`grep` preview head lines, `edit`/`write` prioritize colored diffs and suppress redundant confirmation text, and each expanded card closes with `╰`. Unfinished drafts transition to red on truncation or `Esc` cancellation.
-- **Bottom 4-Quadrant Status Layout**: The composer top border shows live status & throughput on the left and active model `[effort]` + `ctx` percentage on the right; the bottom bar shows workspace path, Git branch/dirty marker `*`, mode badges (`[Native selection]`, `[History]`, without any approval badge) or flash toasts on the left, and right-aligned global shortcuts (`Ctrl+O` / `Ctrl+B` / `?`) on the right.
+- **Bottom 4-Quadrant Status Layout & Calibrated TPS**: The composer top border shows live status & decode throughput (streaming `≈` estimate after 2s, calibrated at step end from provider `usage` while filtering burst-buffer spikes and tool latency) on the left and active model `[effort]` + `ctx` percentage on the right; the bottom bar shows workspace path, Git branch/dirty marker `*`, mode badges (`[Native selection]`, `[History]`, without any approval badge) or flash toasts on the left, and right-aligned global shortcuts (`Ctrl+O` / `Ctrl+B` / `?`) on the right.
 - **Background `rg` / `fd` Installer**: Interactive TUI concurrently ensures `rg` and `fd` under `~/.mizar/bin` (with `ghfast.top` mirror fallback on slow/stalled transfers), sharing the single-flight install with `grep`; you can also pre-install via `mizar install-tools`.
-- **Right Side Panel (`Ctrl+B` / `/panel`)**: Shown when terminal width `>= 96` cols (default 42 cols, min 30, draggable divider) with `Ctx` (context bar + TTFT/TPS), `File`, `Tool`, and `Stat` tabs.
+- **Right Side Panel (`Ctrl+B` / `/panel`)**: Shown when terminal width `>= 96` cols (default 42 cols, min 30, draggable divider) with `Ctx` (context bar + TTFT/TPS trend and median), `File`, `Tool`, and `Stat` tabs.
 - **Copying code**. In the default Copy-friendly mode, code keeps its original indentation without a left border. Drag to select code in Mizar. Copying skips the block header and footer, rejoins wrapped lines and preserves spaces, tabs and blank lines. Open `/settings interactionMode` and select Normal to restore the border. The change applies immediately to existing replies.
-- **Native Selection Escape (`F2` / `/mouse`)**: Temporarily pauses in-app mouse capture in Fullscreen so your terminal emulator handles text selection directly.
+- **Pane-Scoped Mouse Selection & Native Escape (`F2` / `/mouse`)**: In-app selection copies on mouse-up, supports double/triple-click, bidirectional edge auto-scroll, and `Shift+Click` cross-screen extension; press `F2` to pause capture for native terminal selection. Unix job control (`SIGTSTP` / `fg`) safely restores terminal state while keeping child processes isolated from the controlling terminal.
 
 ## Background jobs
 
@@ -50,6 +50,7 @@ Select a job with the arrow keys and press `Enter` to open its live log. The pan
 | `Ctrl+B` | Toggle right split side panel | Equivalent to `/panel` (`>= 96` cols) |
 | `Ctrl+L` | Open model & provider picker | Equivalent to `/model` |
 | `F2` | Toggle mouse capture for native text copy | Equivalent to `/mouse` |
+| `F3` / `F4` | Toggle source/preview or copy source of last visible Mermaid block | Header buttons are also clickable |
 | `Ctrl+W` / `Ctrl+K` | Delete word backward / kill to end of line | — |
 | `Ctrl+Z` / `Ctrl+Y` | Word-level undo / KillRing yank | — |
 | `Ctrl+R` / `Ctrl+E` / `Ctrl+G` | Fuzzy history search / expand collapsed pastes / `$EDITOR` | Honors `VISUAL` / `EDITOR` |
@@ -57,7 +58,7 @@ Select a job with the arrow keys and press `Enter` to open its live log. The pan
 | `Alt+←/→` / `Ctrl+←/→` | Move cursor by word | — |
 | `Alt+↑` / `↑` (empty draft) | Pull tail queued prompt / open queue selector | Supports `Enter`, `Ctrl+Enter`, `Delete`/`Ctrl+X` |
 | `PageUp` / `PageDown` / `Ctrl+U` / `Ctrl+Home` / `Ctrl+End` | Page transcript / scroll up / jump to top or bottom | `Esc` clears selection, closes modals, cancels, or clears input |
-| `?` (empty input) | Open keybindings & command help modal | Equivalent to `/help` |
+| `?` (empty input) | Open the quick reference | Also available via `/help`. Click a tab or press `←` `→` to switch tabs, `↑` `↓` to scroll, and `Esc` to close |
 
 ## Built-in Slash Commands (All 24)
 
@@ -71,9 +72,9 @@ Typing `/` opens interactive completion. Alongside these **24 built-in commands*
 | `/settings` | `/config` | — | Open live settings modal (`settings.json` + Cordis module toggles) |
 | `/model` | — | `[spec]` | Open interactive model/provider selector (`Ctrl+L`) or switch directly |
 | `/effort` | — | `[level]` | Set reasoning effort (`off` / `low` / `medium` / `high` / `xhigh` / `max`) |
-| `/compact` | — | `[focus]` | Manually compact conversation context with optional focus instructions |
+| `/compact` | — | `[focus]` | Manually trigger a context handoff (via `mizar-handoff`) with optional focus instructions |
 | `/jobs` | — | — | View background jobs, inspect logs or stop a job |
-| `/session` | — | — | Inspect session ID, JSONL path, effective context window, event breakdown, and compaction boundary |
+| `/session` | — | — | Inspect session ID, JSONL path, effective context window, event breakdown, and handoff boundary |
 | `/theme` | — | `[name]` | Switch theme (`auto` / `mist-dark` / `mist-light` / `sakura-dark` / `system` / `ansi16`) |
 | `/trace` | — | — | Open full-screen 3-lane trajectory profiler (`Ctrl+T`) |
 | `/panel` | — | — | Toggle right split panel (`Ctrl+B`) |

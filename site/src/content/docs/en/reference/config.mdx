@@ -21,7 +21,7 @@ Two on-disk scopes merge in ascending priority before env vars and CLI flags (`-
 3. **Live Persistence**: `/settings` shows the file selected at startup: project settings if present, otherwise global. A toggle changes only that plugin ID. Project settings cannot re-enable a globally disabled plugin.
 
 Dual-track merge behavior:
-- **Scalars & nested objects** (`defaultModel`, `compaction.triggerRatio`, `ui.theme`): Project keys override global keys field by field.
+- **Scalars & nested objects** (`defaultModel`, `handoff.softTriggerRatio`, `ui.theme`): Project keys override global keys field by field.
 - **Set/list fields**: `excludeTools`, `skills.customDirs`, and `disabledPlugins` **union-append and deduplicate**, so project configs never silently erase global guardrails.
 
 ## Complete `settings.json` Schema
@@ -92,8 +92,17 @@ All JSON keys use **camelCase**:
 | `handoff.maxContextTokens` | `number` | `null` | Optional ceiling capping computed `effective_window` |
 | `handoff.softTriggerRatio` | `number` | `0.75` | Soft reminder watermark encouraging the model to call `handoff` |
 | `handoff.hardTriggerRatio` | `number` | `0.90` | Hard watermark forcing `ToolChoice::Named("handoff")` on the next step |
+| `handoff.idleSealMinutes` | `number` | `60` | Idle minutes before automatic 0-LLM sealing runs ahead of the next turn (`0` disables) |
+| `handoff.idleSealMinTokens` | `number` | `20000` | Minimum unsealed estimated tokens required to trigger 0-LLM idle sealing |
 | `handoff.supersedeReads` | `boolean` | `true` | Tail-prune older `read` outputs superseded by a full re-read (protects hot cache & 8k suffix) |
 | `handoff.dropUseless` | `boolean` | `true` | Tail-prune zero-hit noise outputs (always protects `SKILL.md` / `session://`, hot cache, and 8k suffix) |
+
+### `jobs` — Session-Scoped Background Jobs
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `jobs.enabled` | `boolean` | `true` | Enable `"jobs"` runtime and `job` tool in writable coding sessions (omitted in `--read-only`) |
+| `jobs.notify` | `string` | `"quiet"` | Terminal job summary mode: `"quiet"` (appends brief notice before next model request) \| `"off"` |
 
 ### `sessionTitle` & `ui`
 
@@ -119,11 +128,15 @@ All JSON keys use **camelCase**:
   "codemode": {
     "timeoutMs": 120000
   },
-  "compaction": {
-    "triggerRatio": 0.80,
-    "keepRecentTokens": 20000,
+  "handoff": {
+    "softTriggerRatio": 0.75,
+    "hardTriggerRatio": 0.90,
+    "idleSealMinutes": 60,
     "supersedeReads": true,
     "dropUseless": true
+  },
+  "jobs": {
+    "notify": "quiet"
   },
   "ui": {
     "theme": "auto",
@@ -134,11 +147,11 @@ All JSON keys use **camelCase**:
 
 ## Complete `disabledPlugins` IDs
 
-### 1. Optional Built-In Cordis Modules (12 IDs)
+### 1. Optional Built-In Cordis Modules (11 IDs)
 
 Can be toggled at startup via `settings.json` or live in `/settings`:
 
-`compaction`, `tools-coding`, `tool-search`, `codemode`, `mcp`, `skills`, `instructions`, `session-title`, `trajectory`, `repeat-guard`
+`handoff`, `jobs`, `tools-coding`, `tool-search`, `codemode`, `mcp`, `skills`, `instructions`, `session-title`, `trajectory`, `repeat-guard`
 
 ### 2. Official Host & TUI Extension IDs (10 `KNOWN_HOST_EXTENSION_IDS`)
 

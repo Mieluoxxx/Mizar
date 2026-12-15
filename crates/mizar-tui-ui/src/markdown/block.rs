@@ -36,7 +36,7 @@ pub(crate) fn render_with_view(
     max_width: usize,
     theme: &Theme,
     emphasis: &EmphasisConfig,
-    view: MarkdownView,
+    view: MarkdownView<'_>,
 ) -> Vec<RenderedLine> {
     let width = max_width.max(4);
     let base_style = Style::default().fg(theme.text);
@@ -81,6 +81,20 @@ pub(crate) fn render_with_view(
         if let Some(fence) = Fence::open(trimmed, view) {
             tree_rails.clear();
             let offset = |i: usize| lines[i].as_ptr() as usize - text.as_ptr() as usize;
+            if fence.is_mermaid()
+                && let Some(count) = lines[idx + 1..].iter().position(|line| fence.closes(line))
+            {
+                let end = idx + 1 + count;
+                out.extend(fence.mermaid_rows(
+                    text,
+                    offset(idx + 1)..offset(end),
+                    view,
+                    width,
+                    theme,
+                ));
+                idx = end + 1;
+                continue;
+            }
             out.extend(fence.header(width, theme));
             idx += 1;
             while idx < lines.len() {

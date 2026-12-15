@@ -137,20 +137,7 @@ impl OverlayState {
                 selected,
                 pan_x,
             } => handle_tree_key(key, entries, selected, pan_x),
-            OverlayKind::HelpModal { scroll } => match key.code {
-                KeyCode::Escape | KeyCode::Char('q') | KeyCode::Char('?') => {
-                    Some(OverlayAction::Close)
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    *scroll = scroll.saturating_sub(1);
-                    Some(OverlayAction::None)
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    *scroll += 1;
-                    Some(OverlayAction::None)
-                }
-                _ => Some(OverlayAction::None),
-            },
+            OverlayKind::HelpModal { scroll } => Some(self.help.handle_key(key, scroll)),
             OverlayKind::SettingsModal {
                 items,
                 query,
@@ -173,7 +160,16 @@ impl OverlayState {
         }
         let (col, row) = (mouse.column, mouse.row);
         if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-            return None;
+            let OverlayKind::HelpModal { scroll } = active else {
+                return None;
+            };
+            let delta = match mouse.kind {
+                MouseEventKind::ScrollUp => -3,
+                MouseEventKind::ScrollDown => 3,
+                _ => return None,
+            };
+            self.help.scroll_by(scroll, delta);
+            return Some(OverlayAction::None);
         }
         if let Some(&(idx, _)) = self
             .geometry
@@ -261,7 +257,11 @@ impl OverlayState {
                     *selected = idx;
                     Some(activate_setting(&mut items[item_idx]))
                 }
-                OverlayKind::Jobs | OverlayKind::HelpModal { .. } => None,
+                OverlayKind::Jobs => None,
+                OverlayKind::HelpModal { scroll } => {
+                    self.help.select_tab(idx, scroll);
+                    Some(OverlayAction::None)
+                }
             };
         }
         if let Some(box_r) = self.geometry.last_box

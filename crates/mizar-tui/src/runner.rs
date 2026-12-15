@@ -501,52 +501,37 @@ pub fn interactive_bin_resolver(ctx: &Context) -> EnsureBinFn {
 
 fn drain_term_events(
     app: &mut AppState,
-    first: Option<std::io::Result<termina::Event>>,
+    first: std::io::Result<termina::Event>,
     session: &terminal_io::TerminalSession,
 ) -> (AppAction, bool) {
-    match first {
-        Some(Ok(ev)) => {
-            let (mut next_action, mut dirty) = handle_term_event_dirty(app, ev, session);
-            // 使用非阻塞 poll(0)+read() 排空底层就绪的连发键盘/滚动/鼠标事件，
-            // 绝不向 EventStream 注入 noop_waker（否则会占住后台 wake_task 导致后续输入失活）。
-            while next_action == AppAction::None
-                && matches!(
-                    session.reader.poll(Some(Duration::ZERO), |_| true),
-                    Ok(true)
-                )
-            {
-                match session.reader.read(|_| true) {
-                    Ok(more) => {
-                        let (act, ev_dirty) = handle_term_event_dirty(app, more, session);
-                        dirty |= ev_dirty;
-                        if act != AppAction::None {
-                            next_action = act;
-                            break;
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => break,
-                    Err(err) => {
-                        app.push_notice(
-                            NoticeLevel::Error,
-                            ui_format!("终端事件读取失败：{err}", "Terminal read failed: {err}"),
-                        );
-                        dirty = true;
-                        break;
-                    }
+    let mut event = first;
+    let mut dirty = false;
+    loop {
+        match event {
+            Ok(ev) => {
+                let (action, changed) = handle_term_event_dirty(app, ev, session);
+                dirty |= changed;
+                if action != AppAction::None {
+                    return (action, dirty);
                 }
             }
-            (next_action, dirty)
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => break,
+            Err(err) => {
+                // 终端断开后无法再显示错误提示，走正常退出流程以取消任务、刷新会话。
+                mizar_tui_ui::terminal::log_job_control_event(
+                    "terminal_read_failed",
+                    serde_json::json!({"error": err.to_string()}),
+                );
+                return (AppAction::Quit, false);
+            }
         }
-        Some(Err(err)) if err.kind() == std::io::ErrorKind::Interrupted => (AppAction::None, false),
-        Some(Err(err)) => {
-            app.push_notice(
-                NoticeLevel::Error,
-                ui_format!("终端事件读取失败：{err}", "Terminal read failed: {err}"),
-            );
-            (AppAction::None, true)
-        }
-        None => (AppAction::Quit, true),
+        event = match session.reader.poll(Some(Duration::ZERO), |_| true) {
+            Ok(false) => break,
+            Ok(true) => session.reader.read(|_| true),
+            Err(err) => Err(err),
+        };
     }
+    (AppAction::None, dirty)
 }
 
 fn drain_ui_channel<T>(

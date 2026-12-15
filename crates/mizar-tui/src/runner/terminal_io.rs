@@ -5,7 +5,6 @@ use std::io::{self, Write};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use futures::StreamExt;
 use mizar_client::events::{LoopClientMsg, RunController};
 use mizar_tui_ui::app::{AppAction, AppState, ChatItem, UiEvent};
 use mizar_tui_ui::hyperlink::ScreenLinkMap;
@@ -19,14 +18,54 @@ use ratatui::Terminal;
 use termina::escape::csi::{Csi, Mode};
 use termina::escape::osc::{ColorOrQuery, DynamicColorNumber, Osc};
 use termina::event::{KeyEventKind, MouseEventKind};
-use termina::{Event as TermEvent, EventReader, EventStream};
+use termina::{Event as TermEvent, EventReader};
+use tokio::sync::oneshot;
 
 use super::hyperlink_backend::HyperlinkBackend;
 
-/// 全程只有一个终端和解析队列。编辑器和 OSC 5522 只暂停异步等待，
-/// 下次 select 轮询时再从同一 reader 恢复，不丢已解析的事件。
+// termina 0.4 的 EventStream 在后台忽略 poll 错误，PTY 关闭后会不断重读 EOF。
+// 后台只等就绪，不取走事件。select! 的其他分支胜出时保留同一次等待。
+struct InputWait {
+    request: std::sync::mpsc::Sender<oneshot::Sender<io::Result<bool>>>,
+    pending: Option<oneshot::Receiver<io::Result<bool>>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl InputWait {
+    fn start(reader: EventReader) -> io::Result<Self> {
+        let (request, rx) = std::sync::mpsc::channel::<oneshot::Sender<io::Result<bool>>>();
+        let thread = std::thread::Builder::new()
+            .name("mizar-input".into())
+            .spawn(move || {
+                while let Ok(reply) = rx.recv() {
+                    let ready = reader.poll(None, |_| true);
+                    let _ = reply.send(ready);
+                }
+            })?;
+        Ok(Self {
+            request,
+            pending: None,
+            thread,
+        })
+    }
+
+    fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<bool>> {
+        let pending = self.pending.get_or_insert_with(|| {
+            let (tx, rx) = oneshot::channel();
+            let _ = self.request.send(tx);
+            rx
+        });
+        let result = std::task::ready!(std::pin::Pin::new(pending).poll(cx));
+        self.pending = None;
+        std::task::Poll::Ready(
+            result.unwrap_or_else(|_| Err(io::Error::other("terminal reader stopped"))),
+        )
+    }
+}
+
+/// 全程共用同一解析队列。编辑器与 OSC 5522 接管终端前先停止后台读取。
 pub(super) struct TerminalSession {
-    stream: RefCell<Option<EventStream>>,
+    input: RefCell<Option<InputWait>>,
     pub(super) reader: EventReader,
     pub(super) guard: RefCell<TerminalGuard>,
     query_colors: Cell<bool>,
@@ -35,7 +74,7 @@ pub(super) struct TerminalSession {
 impl TerminalSession {
     pub(super) fn new(guard: TerminalGuard) -> Rc<Self> {
         Rc::new(Self {
-            stream: RefCell::default(),
+            input: RefCell::default(),
             reader: guard.event_reader(),
             guard: RefCell::new(guard),
             query_colors: Cell::new(false),
@@ -43,17 +82,35 @@ impl TerminalSession {
     }
 
     pub(super) fn pause(&self) {
-        self.stream.take();
+        if let Some(wait) = self.input.take() {
+            drop(wait.request);
+            if wait.pending.is_some() {
+                let _ = self.reader.waker().wake();
+            }
+            let _ = wait.thread.join();
+        }
     }
 
-    pub(super) async fn next_event(&self) -> Option<io::Result<TermEvent>> {
-        std::future::poll_fn(|cx| {
-            self.stream
-                .borrow_mut()
-                .get_or_insert_with(|| EventStream::new(self.reader.clone(), |_| true))
-                .poll_next_unpin(cx)
-        })
-        .await
+    pub(super) async fn next_event(&self) -> io::Result<TermEvent> {
+        loop {
+            let ready = std::future::poll_fn(|cx| {
+                let mut input = self.input.borrow_mut();
+                if input.is_none() {
+                    *input = Some(InputWait::start(self.reader.clone())?);
+                }
+                input.as_mut().unwrap().poll_ready(cx)
+            })
+            .await?;
+            if ready {
+                return self.reader.read(|_| true);
+            }
+        }
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        self.pause();
     }
 }
 
@@ -99,7 +156,7 @@ pub(super) struct ManagedTerminal {
 impl ManagedTerminal {
     pub(super) fn draw_synced(&mut self, app: &mut AppState) -> io::Result<()> {
         let writer = self.terminal.backend_mut().writer_mut();
-        // 同一批通知只发一组查询；响应由 EventStream 异步接收，绘制绝不等颜色回包。
+        // 同一批通知只发一组查询；响应由输入线程异步接收，绘制绝不等颜色回包。
         let enhanced = !is_linux_console();
         if self.session.query_colors.take() && enhanced {
             writer.write_all(QUERY_TERMINAL_COLORS.as_bytes())?;

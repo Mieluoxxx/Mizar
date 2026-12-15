@@ -5,10 +5,10 @@ group: getting-started
 order: 1
 ---
 
-Mizar 是基于自研 **Cordis 微内核（34 个 Cargo Crate，含 29 个运行时/插件 + 5 个纯核心）** 构建的 Rust 终端 AI 编程 Agent，唯一可执行入口为 `mizar`。系统围绕「流式推理 → 并行/串行工具执行 → 只追加 JSONL 会话持久化 → KV Cache 前缀稳定」主循环设计，同时提供交互式全屏 TUI 工作台、确定性无头 `exec` 模式以及长驻 stdio JSON-RPC 2.0 桥接模式 `mizar bridge`。
+Mizar 是基于自研 **Cordis 微内核（34 个 Cargo Crate，含 29 个运行时/插件 + 5 个纯核心）** 构建的 Rust 终端 AI 编程 Agent，唯一可执行入口为 `mizar`。系统围绕「流式推理 → 并行/串行工具执行 → 只追加 JSONL 会话持久化 → KV Cache 前缀稳定」主循环设计，同时提供交互式全屏 TUI 工作台、确定性无头 `exec` 模式、长驻 stdio JSON-RPC 2.0 桥接模式 `mizar bridge` 以及原生 ACP v2 宿主模式 `mizar acp`。
 
 <Callout type="info" title="架构对齐说明">
-  本手册对应当前 **34-Crate Cordis 微内核架构（v0.3.4）**：对齐 Cordis 论文不变量（<code>arXiv:2608.25512</code>）、<code>MinimalCoding</code> 的 4 个核心工具与可写模式下的 <code>job</code> 后台任务管理、按需激活 QuickJS <code>codemode</code>（含事务 <code>store()</code> 与失败恢复摘要）、<code>&lt;available_skills&gt;</code> <code>&lt;location&gt;</code> 技能指针、热缓存感知尾部剪枝与 <code>Compaction B-5</code> 护栏、宽容单会话 JSONL + SHA-256 Blob + OS 内核 <code>flock</code> 写租约、成对 OSC 8 超链接、全链路 <code>traceId</code> 错误诊断，以及支持多会话隔离、内核密钥脱敏与步间插话的 <code>mizar bridge</code>（JSON-RPC 2.0 v1.0 / 29 RPC）。
+  本手册对应当前 **34-Crate Cordis 微内核架构（v0.3.4）**：对齐 Cordis 论文不变量（<code>arXiv:2608.25512</code>）、<code>MinimalCoding</code> 核心工具与可写模式下的 <code>job</code> 后台任务管理、按需激活 QuickJS <code>codemode</code>（<code>print()</code>、事务 <code>store()</code> 与失败回执归档）、<code>&lt;available_skills&gt;</code> <code>&lt;location&gt;</code> 技能指针、<code>mizar-handoff</code> 分段交接（75%/90% 水位、60 分钟闲置 0-LLM 封段 <code>IdleSeal</code>、热缓存感知清理与 <code>session://current</code> 回读）、宽容单会话 JSONL + SHA-256 Blob + OS 内核 <code>flock</code> 写租约、成对 OSC 8 超链接与 Mermaid 流程图预览、全链路 <code>traceId</code> 错误诊断，以及多会话 <code>mizar bridge</code>（JSON-RPC 2.0 v1.0 / 29 RPC / 19 事件）与原生 <code>mizar acp</code>（ACP v2）宿主。
 </Callout>
 
 ## 安装
@@ -84,16 +84,17 @@ mizar exec "解释 Cargo.toml 中的工作区结构"`,
   ]}
 />
 
-## 三种运行形态
+## 四种运行形态
 
 | 运行入口 | 适用场景 | 交互与协议能力 | 上下文与持久化 |
 | :--- | :--- | :--- | :--- |
-| `mizar [OPTIONS]` | 日常研发、多轮重构、代码审查 | 全屏 TUI、OSC 8 原生超链接、`!` / `!!` 本地命令、`--approve` 审批弹窗 | 默认按 `cwd` 分桶惰性写入 `~/.mizar/sessions/`（受 OS `flock` 单写者保护，`--no-persist` 关闭） |
+| `mizar [OPTIONS]` | 日常研发、多轮重构、代码审查 | 全屏 TUI、Mermaid 预览、跨屏鼠标拖选、OSC 8 超链接、`!` / `!!` 本地命令、`--approve` 审批弹窗 | 默认按 `cwd` 分桶惰性写入 `~/.mizar/sessions/`（受 OS `flock` 单写者保护，`--no-persist` 关闭） |
 | `mizar exec [OPTIONS] [<prompt>]` | CI 流水线、自动化评测、脚本批处理 | 无交互，支持纯文本、单对象 JSON（`--output-format json`）或实时刷新的 NDJSON 事件流（`--json`） | 支持 `--isolated`、`--timeout`、`--context-window`、`--trace-out` 与标准退出码 |
-| `mizar bridge [OPTIONS]` | 桌面端、编辑器与自定义多会话宿主（配套 `@mizar/sdk`） | 严格 `\n` 切分 NDJSON JSON-RPC 2.0（v1.0）：29 正向 RPC、17 事件流、反向 `tool.invoke` / `yieldTurn` 与 `turn.steer` | 支持 `--tools-mode`、每会话隔离 `cwd`/`env`、内核 `secretEnv` 脱敏、差量工具策略与空闲 `session.unload` |
+| `mizar bridge [OPTIONS]` | 桌面端、自定义多会话宿主（配套 `@mizar/sdk`） | 严格 `\n` 切分 NDJSON JSON-RPC 2.0（v1.0）：29 正向 RPC、19 推送事件、反向 `tool.invoke` / `yieldTurn` 与 `turn.steer` | 支持 `--tools-mode`、每会话隔离 `cwd`/`env`、内核 `secretEnv` 脱敏、差量工具策略与空闲 `session.unload` |
+| `mizar acp [OPTIONS]` | 支持 ACP v2 的 IDE 与编辑器客户端 | 原生 Agent Client Protocol v2 stdio JSON-RPC 2.0：`configOptions`（`mode`/`model`/`thought_level`）、权限审批、流式只读终端与会话级 MCP | 复用 JSONL 持久化与 `ReplayGate` 历史回放，支持 `--tools-preset` 与 `--approval-mode` |
 
 <Callout type="tip" title="无显式路由时的行为">
-  未配置模型路由时启动报错。离线演示请用 <code>mizar --mock</code> 或 <code>mizar bridge --mock</code>；无头模式也支持 <code>mizar exec --mock</code>。
+  未配置模型路由时启动报错。离线演示请用 <code>mizar --mock</code>、<code>mizar exec --mock</code>、<code>mizar bridge --mock</code> 或 <code>mizar acp --mock</code>。
 </Callout>
 
 ## 继续阅读
@@ -106,12 +107,12 @@ mizar exec "解释 Cargo.toml 中的工作区结构"`,
   />
   <DocCard
     title="工具与按需 Codemode"
-    description="理解五级 ToolExposure 模型、MinimalCoding 默认四件套、按需 QuickJS 沙箱编排与 MCP / SKILL.md 接入。"
+    description="理解五级 ToolExposure 模型、MinimalCoding 工具集与后台任务 job、按需 QuickJS 沙箱编排与 MCP / SKILL.md 接入。"
     slug="tools"
   />
   <DocCard
     title="CLI 与环境变量参考"
-    description="查询全部启动参数、mizar exec JSON 输出契约、退出码与系统级环境变量。"
+    description="查询 mizar、exec、bridge、acp、update 与 install-tools 全部参数、输出契约、退出码与环境变量。"
     slug="reference/cli"
   />
   <DocCard

@@ -206,8 +206,13 @@ pub(super) fn render_input_box(
                         .add_modifier(Modifier::BOLD),
                 ));
                 if let Some(tps) = app.metrics.tps.rate() {
+                    let prefix = if app.metrics.tps.is_estimated() {
+                        "≈"
+                    } else {
+                        ""
+                    };
                     left_spans.push(Span::styled(
-                        format!(" · {tps:.1}t/s"),
+                        format!(" · {prefix}{tps:.1}t/s"),
                         Style::default().fg(theme.info),
                     ));
                 }

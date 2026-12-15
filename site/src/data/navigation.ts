@@ -97,8 +97,8 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'Tools, On-Demand Codemode, MCP & Skills',
         },
         description: {
-          zh: '五级 ToolExposure 模型、MinimalCoding 默认四件套、按需 QuickJS codemode、tool_search、MCP 与 SKILL.md 目录注入。',
-          en: 'Five-tier ToolExposure model, MinimalCoding default 4 tools, on-demand QuickJS codemode, tool_search, MCP, and SKILL.md <location> catalog.',
+          zh: '五级 ToolExposure 模型、MinimalCoding 默认工具与后台任务 job、按需 QuickJS codemode、tool_search、MCP 与 SKILL.md 目录注入。',
+          en: 'Five-tier ToolExposure model, MinimalCoding defaults + background jobs, on-demand QuickJS codemode, tool_search, MCP, and SKILL.md <location> catalog.',
         },
       },
       {
@@ -109,12 +109,12 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'Sessions & Tracing',
         },
         title: {
-          zh: '会话持久化、压缩剪枝与轨迹分析',
-          en: 'Sessions, Compaction & Trajectory Tracing',
+          zh: '会话持久化、分段交接与轨迹分析',
+          en: 'Sessions, Handoff & Trajectory Tracing',
         },
         description: {
-          zh: '宽容 JSONL 单会话存储与 SHA-256 Blob 外置、/tree 分叉、热缓存感知剪枝与 B-5 压缩、/trace 与 --trace-out。',
-          en: 'Tolerant JSONL persistence + SHA-256 blobs, /tree forking, hot-cache-aware pruning & B-5 compaction, /trace, and --trace-out.',
+          zh: '宽容 JSONL 单会话存储与 SHA-256 Blob 外置、/tree 分叉、mizar-handoff 分段交接与 0-LLM 闲置封段、/trace 与 --trace-out。',
+          en: 'Tolerant JSONL persistence + SHA-256 blobs, /tree forking, mizar-handoff segment handoffs & idle sealing, /trace, and --trace-out.',
         },
       },
       {
@@ -166,12 +166,12 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'CLI & Env Vars',
         },
         title: {
-          zh: 'CLI 参数、Exec 与 Bridge 契约及环境变量',
-          en: 'CLI Flags, Exec & Bridge Contracts & Env Vars',
+          zh: 'CLI 参数、Exec / Bridge / ACP 契约及环境变量',
+          en: 'CLI Flags, Exec / Bridge / ACP Contracts & Env Vars',
         },
         description: {
-          zh: 'mizar / mizar exec / mizar bridge / mizar update 全量命令行参数、JSON 输出 Schema、退出码与全部环境变量。',
-          en: 'Complete CLI flags for mizar, mizar exec, mizar bridge, and mizar update, JSON schemas, exit codes, and environment variables.',
+          zh: 'mizar / exec / bridge / acp / update / install-tools 全量命令行参数、JSON 输出 Schema、退出码与全部环境变量。',
+          en: 'Complete CLI flags for mizar, exec, bridge, acp, update, and install-tools, JSON schemas, exit codes, and environment variables.',
         },
       },
       {
@@ -239,12 +239,12 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'Architecture & Dev',
         },
         title: {
-          zh: '32-Crate Cordis 微内核架构与开发指南',
-          en: '32-Crate Cordis Architecture & Development',
+          zh: '34-Crate Cordis 微内核架构与开发指南',
+          en: '34-Crate Cordis Architecture & Development',
         },
         description: {
-          zh: 'Cordis 微内核、32 个 Crate 分层（27 运行时 + 5 纯核心）、三段工具管线、feature 门控与静态/用户故事验收。',
-          en: 'Cordis microkernel, 32-crate layered topology (27 runtime + 5 pure core), tool waterfall, Cargo features, and static/story gates.',
+          zh: 'Cordis 微内核、34 个 Crate 分层（29 运行时 + 5 纯核心）、三段工具管线、feature 门控与静态/用户故事验收。',
+          en: 'Cordis microkernel, 34-crate layered topology (29 runtime + 5 pure core), tool waterfall, Cargo features, and static/story gates.',
         },
       },
     ],

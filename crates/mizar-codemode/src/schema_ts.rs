@@ -594,7 +594,15 @@ fn describe_union_fields(schema: &Value, root: &Value) -> Option<String> {
     }
     let described: Option<Vec<String>> = variants
         .iter()
-        .map(|v| describe_fields(v, root, 0))
+        .map(|v| {
+            let variant = follow_ref(v, root);
+            match variant.get("type").and_then(Value::as_str) {
+                Some("string" | "number" | "integer" | "boolean" | "null") => {
+                    Some(schema_to_type(variant, None))
+                }
+                _ => describe_fields(variant, root, 0),
+            }
+        })
         .collect();
     described.map(|parts| parts.join(" | "))
 }

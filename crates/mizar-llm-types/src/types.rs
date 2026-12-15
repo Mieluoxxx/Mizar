@@ -671,6 +671,11 @@ pub enum StreamChunk {
         index: usize,
         text: String,
     },
+    /// 推理摘要可展示和回放，但它的到达时间无法代表推理起点。
+    ReasoningSummaryDelta {
+        index: usize,
+        text: String,
+    },
     ToolCallDelta {
         index: usize,
         id: Option<String>,

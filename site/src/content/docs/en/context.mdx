@@ -19,8 +19,8 @@ Sections assemble by numeric `order` using a lean static English template (no bu
 | `40` | `runtime_protocol` | `DEFAULT_RUNTIME_PROTOCOL` describing `<environment_context>`, `<project_instructions>`, `<system-reminder>`, `<skill_content>`, and `<mizar-handoff>` (`handoff` tool & `session://current` recall) |
 | tail | `emphasis` (optional) | Interactive TUI only (unless `MIZAR_TUI_EMPHASIS_GUIDANCE=0`); omitted in headless `exec` |
 
-<Callout type="info" title="Turn-0 Ordering, Skill Catalog & Compaction Refresh">
-  Before Turn 0, <code>mizar-agent-loop</code> fires <code>EVENT_AGENT_PREPARE_TURN</code> to keep system instructions, workspace rules, and history deterministic. Whenever <code>read</code> or <code>bash</code> is declared, <code>mizar-skills</code> injects <code>&lt;available_skills&gt;</code> with <code>&lt;location&gt;</code> pointers or expands <code>/&lt;name&gt;</code> <code>&lt;skill_content&gt;</code>. After compaction or overflow recovery, both <code>system_prompt.build_for_session(Some(&amp;session.id))</code> and <code>tools.list_declared(Some(&amp;session.id))</code> refresh together.
+<Callout type="info" title="Turn-0 Ordering, Skill Catalog & Handoff Refresh">
+  Before Turn 0, <code>mizar-agent-loop</code> fires <code>EVENT_AGENT_PREPARE_TURN</code> to keep system instructions, idle handoff sealing, workspace rules, and history deterministic. Whenever <code>read</code> or <code>bash</code> is declared, <code>mizar-skills</code> injects <code>&lt;available_skills&gt;</code> with <code>&lt;location&gt;</code> pointers or expands <code>/&lt;name&gt;</code> <code>&lt;skill_content&gt;</code>. After segment handoff or overflow recovery, both <code>system_prompt.build_for_session(Some(&amp;session.id))</code> and <code>tools.list_declared(Some(&amp;session.id))</code> refresh together.
 </Callout>
 
 ## Startup-Static Workspace Instructions (`mizar-instructions`)
@@ -39,7 +39,7 @@ Sections assemble by numeric `order` using a lean static English template (no bu
 
 To avoid unnecessary prefix bloat and schema churn:
 
-- **`MinimalCoding` 4-tool default**: Declares only `read`, `bash`, `edit`, and `write` by default.
+- **`MinimalCoding` lean default**: Declares `read`, `bash`, `edit`, and `write` by default (plus stably declared `job` in writable mode and always-on `handoff`; starting or stopping background jobs never mutates the tool schema list).
 - **On-demand `codemode`**: Dormant unless enabled via MCP `codemode` config, `--tools codemode`, or `codemode.enabled`/`onlyMode`; in mixed mode, `codemode` declarations and `<mcp_servers>` summaries stay byte-identical before and after MCP handshake.
 - **Zero-dependency omission**: `tool_search` is skipped at 0 MCP tools; the standalone `skill` tool has been removed in favor of `<available_skills>` `<location>` pointers.
 

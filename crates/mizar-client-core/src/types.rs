@@ -436,7 +436,10 @@ pub struct ContextBreakdownSnapshot {
     pub tool_tokens: u64,
     pub context_window: u64,
     pub tps: Option<f64>,
+    #[serde(default)]
+    pub tps_estimated: bool,
     pub ttft_ms: Option<u64>,
+    /// 最近 32 次有效模型请求的实测速度，按时间排列。
     pub tps_history: Vec<f64>,
     pub ttft_history: Vec<u64>,
     /// 累计缓存读取量（provider 命中缓存、未计入 `input_tokens` 的部分）。
@@ -455,6 +458,17 @@ pub struct ContextBreakdownSnapshot {
 }
 
 impl ContextBreakdownSnapshot {
+    /// 最近有效请求的中位速度。最多 32 项，保留时间顺序供趋势图使用。
+    pub fn tps_median(&self) -> Option<f64> {
+        let n = self.tps_history.len();
+        if n == 0 {
+            return None;
+        }
+        let mut sorted = self.tps_history.clone();
+        sorted.sort_unstable_by(f64::total_cmp);
+        Some((sorted[(n - 1) / 2] + sorted[n / 2]) / 2.0)
+    }
+
     /// 累计请求过的 prompt 总量（含命中与写入缓存的部分）。
     pub fn cumulative_prompt_tokens(&self) -> u64 {
         self.input_tokens
@@ -497,6 +511,8 @@ pub enum ClientEvent {
         reason: UiTurnEndReason,
     },
     StepStart {
+        provider: Option<String>,
+        model: Option<String>,
         ts_ms: u128,
     },
     StepRetrying {
@@ -513,11 +529,13 @@ pub enum ClientEvent {
         ts_ms: u128,
         outcome: UiStepOutcome,
         usage: Option<TokenUsage>,
+        request_ms: Option<std::ops::Range<u128>>,
     },
     FirstToken {
         ts_ms: u128,
     },
     ReasoningDelta {
+        summary: bool,
         text: String,
         ts_ms: u128,
     },

@@ -780,7 +780,7 @@ pub fn parse_osc5522_packet_body(body: &str) -> Option<Osc5522Packet> {
     })
 }
 
-/// 在 raw mode 暂停 `EventStream` 后，直接面向 `/dev/tty`（回退 `stdin`）执行 OSC 5522 会话。
+/// 在 raw mode 暂停后台输入后，直接面向 `/dev/tty`（回退 `stdin`）执行 OSC 5522 会话。
 #[cfg(unix)]
 pub fn read_osc5522_from_tty() -> Result<ClipboardContent, ClipboardError> {
     let tty_file = std::fs::OpenOptions::new()

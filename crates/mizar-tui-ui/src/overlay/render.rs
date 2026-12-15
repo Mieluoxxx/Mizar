@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use super::list::{all_efforts, filter_models, filter_skills, filter_slash};
-use super::render_modals::{render_approval_modal, render_help_modal, render_settings_modal};
+use super::render_modals::{render_approval_modal, render_settings_modal};
 use super::{OverlayGeometry, OverlayKind, OverlayState, SessionMatches, SessionPickerItem};
 use crate::editor::{display_width, truncate_left_display, truncate_right_display};
 use crate::theme::{Theme, ThemePreset};
@@ -86,10 +86,11 @@ pub fn render_overlay(
     let geometry = &mut state.geometry;
     geometry.last_box = None;
     geometry.item_rects.clear();
-    let Some(active) = &state.active else {
+    let Some(active) = &mut state.active else {
         return;
     };
 
+    let help = &mut state.help;
     let jobs = &mut state.jobs;
     let state = geometry;
     match active {
@@ -319,7 +320,7 @@ pub fn render_overlay(
         }
         OverlayKind::Jobs => jobs.render(frame, full_area, theme, state),
         OverlayKind::HelpModal { scroll } => {
-            render_help_modal(frame, full_area, *scroll, theme, state);
+            help.render(frame, full_area, scroll, theme, state);
         }
         OverlayKind::SettingsModal {
             items,

@@ -16,14 +16,31 @@
 </p>
 
 <p align="center">
-  <a href="https://mieluoxxx.github.io/Mizar/en/">Docs</a> · <a href="https://mieluoxxx.github.io/Mizar/">中文文档</a> · <a href="https://github.com/Mieluoxxx/Mizar/releases">Releases</a> · <a href="docs/plugins.md">Architecture</a> · <a href="docs/cordis-paradigm.md">Cordis Paradigm</a> · <a href="docs/plugin-development.md">Plugin Guide</a> · <a href="CONTRIBUTING.md">Contributing</a>
+  <a href="https://mieluoxxx.github.io/Mizar/en/">Docs</a> ·
+  <a href="https://mieluoxxx.github.io/Mizar/">中文文档</a> ·
+  <a href="https://github.com/Mieluoxxx/Mizar/releases">Releases</a> ·
+  <a href="docs/plugins.md">Architecture</a> ·
+  <a href="docs/cordis-paradigm.md">Cordis Paradigm</a> ·
+  <a href="docs/plugin-development.md">Plugin Guide</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
 ---
 
-**Mizar** is a 32-crate Rust workspace built on the [`cordis`](docs/cordis-paradigm.md) plugin microkernel (`arXiv:2608.25512`), delivering a single `mizar` binary that serves three first-class modes: an interactive fullscreen TUI workbench, a deterministic headless `exec` runner for CI/evals, and a multi-session stdio JSON-RPC 2.0 `bridge` host for external applications.
+**Mizar** is a **34-crate Rust workspace** (`29` runtime/plugin crates + `5` pure core crates) powered by the [`cordis`](docs/cordis-paradigm.md) plugin microkernel ([`arXiv:2608.25512`](https://arxiv.org/abs/2608.25512)). A single `mizar` binary serves four first-class execution modes over the same routing, context-engineering, tool-execution, and JSONL persistence spine.
 
-### Quick Start
+## One Runtime, Four Modes
+
+| Mode | Command | Target Use Case | Key Capabilities |
+| :--- | :--- | :--- | :--- |
+| **TUI Workbench** | `mizar` | Interactive coding, refactoring & code review | Fullscreen TUI, native Mermaid previews, OSC 8 hyperlinks, auto-scrolling mouse selection, `!`/`!!` local Bash, `@file` mentions, `/tree`, `/trace` |
+| **Headless CLI** | `mizar exec` | CI pipelines, eval harnesses & automation | Text, single JSON (`--output-format json`) or live NDJSON (`--json`), `--trace-out`, `--timeout`, `--isolated`, deterministic exit codes |
+| **Bridge Host** | `mizar bridge` | Desktop apps & multi-session runtimes ([`@mizar/sdk`](sdk/ts/)) | Stdio NDJSON JSON-RPC 2.0 (`v1.0`): 29 RPCs, 19 events, reverse `tool.invoke` / `yieldTurn`, `turn.steer`, per-session `cwd`/`env` & `secretEnv` redaction |
+| **ACP v2 Host** | `mizar acp` | ACP-compatible IDEs & editors | Native Agent Client Protocol v2 (`protocolVersion: 2`), `configOptions` (`mode`/`model`/`thought_level`), `ReplayGate`, permission prompts, per-session MCP |
+
+## Quick Start
+
+### Install Prebuilt Binary
 
 Install the prebuilt binary on macOS (Apple Silicon) or Linux (`x86_64` / `arm64`) from [GitHub Releases](https://github.com/Mieluoxxx/Mizar/releases):
 
@@ -31,53 +48,109 @@ Install the prebuilt binary on macOS (Apple Silicon) or Linux (`x86_64` / `arm64
 curl -fsSL https://raw.githubusercontent.com/Mieluoxxx/Mizar/main/scripts/install.sh | sh
 ```
 
-Upgrade anytime with `mizar update` (set `MIZAR_SKIP_VERSION_CHECK=1` or `MIZAR_OFFLINE=1` to disable startup update checks). The built-in `grep` tool uses `ripgrep` (`rg`) and `bash` can use `fd`—interactive TUI installs both on demand into `~/.mizar/bin` (with automatic mirror fallback), or run `mizar install-tools`.
+On a fresh install, the script enables Codemode, creates starter coding instructions, and installs or verifies `rg` and `fd`. It preserves existing settings and instructions.
 
-Or build from source (requires **Rust 1.98.0+**, edition 2024, pinned in [`rust-toolchain.toml`](rust-toolchain.toml)):
+### Upgrading an existing installation
+
+`mizar update` updates the binary and leaves your configuration untouched. If you want the new installer defaults, follow these steps in `~/.mizar` (or `$MIZAR_HOME` if set).
+
+1. Try `mizar --tools +codemode` for one session. To keep it enabled, merge `"codemode": { "enabled": true }` into `settings.json`, preserving any other settings.
+2. Review the `# Working with Mizar` section in [the installer](scripts/install.sh) and copy any guidance you want into `AGENTS.md`.
+3. Run `mizar install-tools` to install or verify `rg` and `fd`.
+
+In air-gapped environments, set `MIZAR_OFFLINE=1` to skip downloads. `MIZAR_SKIP_VERSION_CHECK=1` disables automatic version checks.
+
+### Run Immediately
 
 ```sh
-# Offline TUI demo (no model credentials required)
-# Linux virtual consoles default to English. Override with MIZAR_TUI_LANG=en or zh.
-cargo run -p mizar-tui --bin mizar -- --mock --read-only
+# 1. Keyless offline TUI demo (no API credentials required)
+# Linux virtual consoles default to English; override with MIZAR_TUI_LANG=en|zh
+mizar --mock --read-only
 
-# Connect directly with an API key
-export DEEPSEEK_API_KEY="sk-..."   # also supports OPENAI_API_KEY / ANTHROPIC_API_KEY
-cargo run -p mizar-tui --bin mizar -- -C /path/to/repo
+# 2. Connect directly with a provider API key
+export DEEPSEEK_API_KEY="sk-..."   # also supports OPENAI_API_KEY / ANTHROPIC_API_KEY / OPENROUTER_API_KEY
+mizar -C /path/to/repo
 
-# Headless single-turn execution with live NDJSON & structured trace export
+# 3. Headless single-turn execution with live NDJSON & structured trace export
 mizar exec --json --trace-out trace.json -C /path/to/repo "Summarize workspace layout"
 
-# Or install locally from the workspace
-cargo install --locked --path crates/mizar-tui
+# 4. Start as a Bridge or ACP v2 host
+mizar bridge --tools-mode coding -C /path/to/repo
+mizar acp -C /path/to/repo
 ```
 
-### Highlights
+> Missing model configuration fails fast instead of silently entering mock mode. Pass `--mock` explicitly for offline demos, or build without the demo adapter using `cargo build -p mizar-tui --no-default-features`.
 
-- **Cordis Plugin Microkernel ([`arXiv:2608.25512`](docs/cordis-paradigm.md))**: 32 composable Rust crates with revertible effects, reactive dependency injection, and two-phase unload barriers so plugins, MCP servers, and model routes hot-reload cleanly without restarting the process. Pure core crates stay async-free, while `mizar-client` and `mizar-bridge` stay zero-terminal for direct desktop embedding.
-- **One Runtime, Three Modes (`mizar` / `exec` / `bridge`)**: Switch effortlessly between the interactive TUI workbench (`mizar`), deterministic headless automation (`mizar exec` with live NDJSON, `--trace-out`, and explicit exit codes), and a long-lived JSON-RPC 2.0 v1.0 host (`mizar bridge` + zero-dependency [`@mizar/sdk`](sdk/ts/)).
-- **KV-Cache-First Context Engineering**: Built around strict prompt-prefix stability—a minimal 4-tool default (`read`/`bash`/`edit`/`write`), startup-static `AGENTS.md` / `CLAUDE.md` budgeting (`64 KiB`), on-demand `tool_search` and `<available_skills>` (`SKILL.md`) pointers, hot-cache-aware tail pruning, and `Compaction B-5` with post-compaction stale-write guards.
-- **Isolated QuickJS `codemode` & MCP**: Connect Stdio and Streamable HTTP/SSE MCP servers (including resources) via `mcp.json`, and batch or chain tools in a single turn inside an isolated `rquickjs` sandbox with transactional `store()`/`load()` state and structured failure-recovery receipts.
-- **Multi-Session Isolation & Traceable Reliability**: Tolerant append-only JSONL sessions with SHA-256 image blobs, OS `flock` single-writer leases, `/tree` branching, and end-to-end `traceId` diagnostics with automatic secret scrubbing. In `mizar bridge` v1.0, each session supports isolated `cwd`/`env`, kernel-level `secretEnv` redaction (`[secret:<KEY>]`), delta tool policies, mid-turn `turn.steer`, reverse `tool.invoke` / `yieldTurn`, and idle `session.unload`.
-- **Terminal-Native Workbench & Built-In Profiler**: A fullscreen TUI with paired OSC 8 clickable hyperlinks, `!` / `!!` local Bash (context-injected or zero-token), `@file#L1-40` mentions, OpenAI Completions / Responses / Anthropic Messages adapters, and an interactive `/trace` 3-lane profiler (`Ctrl+T`).
+### Build from Source
 
-### Upgrading to 0.3.0
+Requires **Rust 1.98.0+** (Edition 2024, pinned in [`rust-toolchain.toml`](rust-toolchain.toml)):
 
-Missing model configuration now stops startup. For demos, use `mizar --mock` or `mizar bridge --mock`. Build without the demo adapter with `cargo build -p mizar-tui --no-default-features`. Provider configuration uses `api`, `name` and `authHeader`. The edit tool requires a nonempty `edits` array.
+```sh
+cargo install --locked --path crates/mizar-tui
+# Or run directly from the workspace
+cargo run -p mizar-tui --bin mizar -- --mock --read-only
+```
 
-The Bridge and SDK now accept only `none` (default) and `coding`. The former `legacy` mode is rejected, not upgraded to a toolset with write access. For read-only hosts, keep `none` and register only the tools you need. TUI and `exec` still support `--read-only`. See [Rust and configuration migration](docs/plugins.md#tool-migration).
+## Core Capabilities
 
-### Documentation & Development
+### Cordis Microkernel & Hot Composability
+- Built on [`cordis`](docs/cordis-paradigm.md) with revertible effects (`ctx.effect`), reactive dependency injection (`inject` / `provide`), realm isolation (`isolate`), and two-phase unload barriers (`L-Unload`).
+- Toggle 11 optional runtime modules and 10 host/TUI extensions live via `/settings` or `disabledPlugins`, and hot-reload model routes or MCP servers without restarting.
 
-- **Online Docs**: [English](https://mieluoxxx.github.io/Mizar/en/) · [中文文档](https://mieluoxxx.github.io/Mizar/) (deployed to GitHub Pages via [`.github/workflows/pages.yml`](.github/workflows/pages.yml))
-- **Docs Site Source**: [`site/`](site/) (Chinese & English Astro + Pagefind site)
+### KV-Cache-First Context Engineering & Segment Handoff
+- Strict prompt-prefix stability across OpenAI Completions, OpenAI Responses, and Anthropic Messages adapters (`cache_control` breakpoints, `developer` role alignment, and 18 `compat` flags).
+- Startup-static `AGENTS.md` / `CLAUDE.md` discovery (`64 KiB` budget, furthest-ancestor eviction) and progressive `<available_skills>` (`SKILL.md` `<location>` pointers + `/<skill>` expansion).
+- **`mizar-handoff`** replaces sidecar summarization with a native `handoff` tool: hot-cache-aware tail pruning (`8k` warm suffix), `75%` soft / `90%` forced hot-cache handoffs, `60`-minute 0-LLM `IdleSeal`, 0-LLM overflow recovery, `session://current` segment recall, and post-handoff stale-write guards.
+
+### Lean Tools, Background Jobs, MCP & QuickJS `codemode`
+- `MinimalCoding` exposes `read`, `bash`, `edit`, and `write` by default (keeping `grep` and `find` dormant until requested or in `--read-only`).
+- **Session-scoped background jobs (`mizar-jobs`)**: `bash` supports `allowFailure`, `background: true`, and `yieldMs`, paired with the `job` tool (`list` / `status` / `read` / `wait` with literal `match` & steer interruption / `kill`). See [`docs/background-jobs.md`](docs/background-jobs.md).
+- **MCP & on-demand `codemode`**: Connect stdio and Streamable HTTP/SSE MCP servers (including resources) via `mcp.json`, discover lazily via BM25 `tool_search`, or chain/filter tools inside an isolated `rquickjs` sandbox (`api()`, `print()`, `console.log()`, transactional `store()`/`load()`, and structured failure receipts with archived logs).
+
+### Terminal-Native Workbench & Built-In Profiler
+- Fullscreen TUI built on `ratatui` + sync `termina`, featuring virtualized Markdown, native `flowchart TD` Mermaid previews (`F3` toggle source/preview, `F4` copy source), paired OSC 8 clickable hyperlinks, pane-scoped mouse selection with bidirectional auto-scroll & `Shift+Click`, tabbed `?` / `/help` quick reference, `!` / `!!` local Bash, `@file` fuzzy mentions, 6 built-in themes, and 24 slash commands including `/jobs`.
+- Real-time calibrated TPS throughput ledger, `/tree` lossless session branching, and `/trace` (`Ctrl+T`) full-screen 3-lane profiler (WaveBand + Timeline/Hotspots + Inspector).
+
+### Multi-Session Isolation, Persistence & Security
+- Tolerant append-only JSONL sessions (`~/.mizar/sessions/<encoded-cwd>/...`) with content-addressed SHA-256 image blobs, OS `flock` single-writer leases, `.jsonl.offsets-v3` cold-read indexes, and crash-safe orphan `tool_call` healing.
+- Orthogonal safety guards: `restrictToWorkspace` (40-hop symlink-safe path scoping), `--approve` / `/approval ask` (per-argument read-only check for `job`), `--read-only`, kernel-level `secretEnv` redaction (`[secret:<KEY>]`) across tool output and background job logs, and end-to-end `traceId` diagnostics.
+
+## Workspace Architecture
+
+Mizar enforces two strict compile-time dependency firewalls across its **34 crates**:
+
+| Layer | Crates | Role |
+| :--- | :--- | :--- |
+| **L1 · Hosts & Spine** (`5`) | `mizar-tui`, `mizar-bridge`, `mizar-acp`, `mizar-client`, `mizar-agent-spine` | Binary CLI (`exec`/`bridge`/`acp`), terminal-free embeddable runtimes, and `spinePlugins` controller (6 Cargo features) |
+| **L2 · Loop, Trace & Storage** (`4`) | `mizar-agent-loop`, `mizar-trajectory`, `mizar-session-jsonl`, `mizar-session-title` | Streaming agent loop, trajectory profiler + `RepeatToolGuard`, JSONL + `flock` persistence, async titles |
+| **L3 · Tools, Jobs & Context** (`8`) | `mizar-tools-coding`, `mizar-jobs`, `mizar-tool-search`, `mizar-codemode`, `mizar-mcp`, `mizar-skills`, `mizar-instructions`, `mizar-handoff` | Hot-toggleable optional plugins for coding tools, background jobs, MCP, JS sandbox, skills, instructions & handoff |
+| **L4 · Core Services & LLM** (`11`) | `mizar-llm`, `mizar-session`, `mizar-system-prompt`, `mizar-tools`, `mizar-llm-{http,retry,router,completions,responses,messages,mock}` | Core service traits, shared HTTP/SSE transport, multi-provider router, and protocol adapters |
+| **L5 · Microkernel** (`1`) | `cordis` | `Context`, `Fiber` lifecycle FSM, LIFO `ctx.effect`, `isolate` realms, and 5 event dispatch modes |
+| **Pure Core Island** (`5`) | `mizar-client-core`, `mizar-tui-ui`, `mizar-trajectory-core`, `mizar-image`, `mizar-llm-types` | Zero async/heavy runtime dependencies (`tokio`, `cordis`, `reqwest`, `rquickjs` forbidden) |
+
+> **Zero-Terminal Host Boundary**: `mizar-client`, `mizar-client-core`, `mizar-bridge`, and `mizar-acp` never depend on `ratatui`, `termina`, or `mizar-tui-ui`, keeping desktop embedding and headless protocol hosts completely decoupled from terminal I/O.
+
+## Documentation & Development
+
+- **Online Handbook**: [English](https://mieluoxxx.github.io/Mizar/en/) · [中文文档](https://mieluoxxx.github.io/Mizar/) (built from [`site/`](site/) via Astro + Pagefind)
   ```sh
   pnpm --dir site install --frozen-lockfile
   pnpm --dir site dev
   ```
-- **Architecture & Theory**: [`docs/plugins.md`](docs/plugins.md) (32 workspace crates) · [`docs/cordis-paradigm.md`](docs/cordis-paradigm.md) (Cordis formal invariants) · [`docs/plugin-development.md`](docs/plugin-development.md) (Cordis native plugin development & replacement guide)
-- **TypeScript SDK**: [`sdk/ts/`](sdk/ts/) (`@mizar/sdk`, zero runtime dependencies, bundled as `mizar-sdk-<tag>.tgz` on GitHub Releases)
-- **Contributing**: [`CONTRIBUTING.md`](CONTRIBUTING.md) · **Repository Rules**: [`AGENTS.md`](AGENTS.md)
+- **Architecture & Guides**:
+  - [`docs/plugins.md`](docs/plugins.md) — Complete 34-crate manifest, service contracts & config reference
+  - [`docs/cordis-paradigm.md`](docs/cordis-paradigm.md) — Cordis formal invariants (`arXiv:2608.25512`) & source mapping
+  - [`docs/plugin-development.md`](docs/plugin-development.md) — Native Rust Cordis plugin authoring & replacement guide
+  - [`docs/background-jobs.md`](docs/background-jobs.md) — Session-scoped background job runtime design
+  - [`docs/stories.md`](docs/stories.md) — Black-box user stories for real-terminal and binary acceptance
+- **TypeScript SDK**: [`sdk/ts/`](sdk/ts/) (`@mizar/sdk`, zero runtime dependencies, published as `mizar-sdk-<tag>.tgz` on GitHub Releases)
+- **Contributing & Verification**: See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`AGENTS.md`](AGENTS.md). Before opening a PR, run the workspace static gates:
+  ```sh
+  cargo check --locked -p mizar-agent-spine --no-default-features --all-targets
+  cargo fmt --all -- --check
+  cargo clippy --locked --workspace --all-targets -- -D warnings
+  ```
 
-### License
+## License
 
 [MIT](LICENSE)

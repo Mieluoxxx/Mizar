@@ -15,6 +15,7 @@ use ratatui::layout::Rect;
 
 use crate::theme::ThemePreset;
 
+mod help;
 mod input;
 mod jobs;
 pub use jobs::{JobRow, JobsPanel};
@@ -143,6 +144,7 @@ pub struct OverlayState {
     pub approval_queue: std::collections::VecDeque<PendingApproval>,
     pub jobs: JobsPanel,
     geometry: OverlayGeometry,
+    help: help::HelpView,
 }
 
 impl OverlayState {
@@ -314,6 +316,7 @@ impl OverlayState {
     }
 
     pub fn open_help(&mut self) {
+        self.help = help::HelpView::default();
         self.active = Some(OverlayKind::HelpModal { scroll: 0 });
     }
 

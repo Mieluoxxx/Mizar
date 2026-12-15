@@ -3223,7 +3223,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "881a7f20ade48167027822c52a0aeca879afa3174b15c71997827826bce669f9"
 dependencies = [
  "bitflags",
- "futures-core",
  "parking_lot",
  "rustix 1.1.6",
  "signal-hook",

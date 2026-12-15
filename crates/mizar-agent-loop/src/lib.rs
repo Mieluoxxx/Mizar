@@ -202,6 +202,7 @@ pub struct AgentTextDeltaEvent {
 
 #[derive(Clone)]
 pub struct AgentReasoningDeltaEvent {
+    pub summary: bool,
     pub session: Arc<Session>,
     pub text: String,
     pub ts_ms: u128,
@@ -306,6 +307,8 @@ pub struct AgentTurnEndEvent {
 #[derive(Clone)]
 pub struct AgentStepStartEvent {
     pub session: Arc<Session>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
     pub turn: u64,
     pub step: usize,
     pub system_prompt_chars: usize,
@@ -330,6 +333,8 @@ pub struct AgentStepEndEvent {
     pub model: Option<String>,
     pub outcome: StepOutcome,
     pub usage: Option<TokenUsage>,
+    /// 最后一次模型调用的实际起止时间，排除重试退避、会话写入与事件回调。
+    pub request_ms: Option<std::ops::Range<u128>>,
     pub ts_ms: u128,
 }
 
@@ -611,6 +616,7 @@ struct StepGuard {
     model: Option<String>,
     outcome: StepOutcome,
     usage: Option<TokenUsage>,
+    request_ms: Option<std::ops::Range<u128>>,
 }
 
 #[derive(Default)]
@@ -664,7 +670,10 @@ impl StepGuard {
             StreamChunk::TextDelta { text, .. } if !text.is_empty() => {
                 progress.has_visible_output = true
             }
-            StreamChunk::ReasoningDelta { text, .. } if !text.is_empty() => {
+            StreamChunk::ReasoningDelta { text, .. }
+            | StreamChunk::ReasoningSummaryDelta { text, .. }
+                if !text.is_empty() =>
+            {
                 progress.saw_reasoning_delta = true
             }
             StreamChunk::BlockEnd {
@@ -715,9 +724,11 @@ impl StepGuard {
                     ts_ms,
                 },
             ),
-            StreamChunk::ReasoningDelta { text, .. } => self.ctx.emit(
+            StreamChunk::ReasoningDelta { text, .. }
+            | StreamChunk::ReasoningSummaryDelta { text, .. } => self.ctx.emit(
                 EVENT_AGENT_REASONING_DELTA,
                 AgentReasoningDeltaEvent {
+                    summary: matches!(chunk, StreamChunk::ReasoningSummaryDelta { .. }),
                     session: Arc::clone(&self.session),
                     text: text.clone(),
                     ts_ms,
@@ -852,6 +863,7 @@ impl Drop for StepGuard {
                 model: self.model.clone(),
                 outcome: self.outcome.clone(),
                 usage: self.usage,
+                request_ms: self.request_ms.take(),
                 ts_ms: now_millis(),
             },
         );
@@ -1171,6 +1183,8 @@ impl AgentLoop {
                 EVENT_AGENT_STEP_START,
                 AgentStepStartEvent {
                     session: Arc::clone(&session),
+                    provider: provider.clone(),
+                    model: model.clone(),
                     turn,
                     step,
                     system_prompt_chars,
@@ -1187,6 +1201,7 @@ impl AgentLoop {
                 model: model.clone(),
                 outcome: StepOutcome::Cancelled,
                 usage: None,
+                request_ms: None,
             };
 
             history.refresh(&session);
@@ -1252,11 +1267,13 @@ impl AgentLoop {
                 };
                 let mut assembler = BlockAssembler::new();
                 let mut progress = AttemptProgress::default();
+                let request_start = now_millis();
                 let mut error = collect_attempt(&llm, request, &mut assembler, |chunk| {
                     step_guard.observe_chunk(chunk, &mut progress);
                 })
                 .await
                 .err();
+                step_guard.request_ms = Some(request_start..now_millis());
                 let mut usage = assembler.usage();
                 let finish_reason = assembler.finish();
                 let response_hints = assembler.response_hints();

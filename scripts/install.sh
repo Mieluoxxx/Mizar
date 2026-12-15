@@ -7,7 +7,8 @@ VERSION="${MIZAR_VERSION:-}"
 
 usage() {
   cat <<'EOF'
-Install prebuilt mizar binary from GitHub Releases.
+Install Mizar from GitHub Releases, initialize settings.json and AGENTS.md,
+and install or verify rg and fd. Existing settings and instructions are preserved.
 
 Usage: install.sh [OPTIONS]
 
@@ -19,6 +20,7 @@ Options:
 Environment:
   MIZAR_VERSION         Same as --version
   MIZAR_INSTALL_DIR     Same as --dir
+  MIZAR_HOME            Settings, instructions and managed tools (default: ~/.mizar)
 EOF
 }
 
@@ -154,6 +156,33 @@ verify_sha256() {
   fi
 }
 
+init_defaults() (
+  umask 077
+  config_dir="${MIZAR_HOME:-${HOME}/.mizar}"
+  mkdir -p "$config_dir"
+  set -C
+  if [ ! -e "$config_dir/settings.json" ] && [ ! -L "$config_dir/settings.json" ]; then
+    cat > "$config_dir/settings.json" <<'SETTINGS'
+{
+  "codemode": { "enabled": true }
+}
+SETTINGS
+    echo "Created $config_dir/settings.json"
+  fi
+  if [ ! -e "$config_dir/AGENTS.md" ] && [ ! -L "$config_dir/AGENTS.md" ]; then
+    cat > "$config_dir/AGENTS.md" <<'INSTRUCTIONS'
+# Working with Mizar
+
+- Start with the user's goal. Inspect the relevant files and follow the project's conventions.
+- When available, prefer `codemode` for independent calls with `Promise.allSettled`. Filter large results before returning them and check rejected calls.
+- Use `rg` and `fd` to locate code. For known files, use `read` with `offset` and `limit`. Reuse its line numbers for citations and reread only when something changed or evidence is missing.
+- For long commands, use background `bash` and `job` when available. Continue independent work and check the final exit status.
+- Stop exploring once the evidence answers the question. After edits, run the relevant checks and report what passed, failed or remains unverified.
+INSTRUCTIONS
+    echo "Created $config_dir/AGENTS.md"
+  fi
+)
+
 TARGET=$(detect_target)
 TAG=$(resolve_tag)
 ARCHIVE="mizar-${TAG}-${TARGET}.tar.gz"
@@ -182,7 +211,10 @@ else
   chmod 755 "${INSTALL_DIR}/mizar"
 fi
 
-echo "Installed $("${INSTALL_DIR}/mizar" --version) to ${INSTALL_DIR}/mizar"
+MIZAR_BIN="${INSTALL_DIR}/mizar"
+version=$("$MIZAR_BIN" --version)
+echo "Installed $version to $MIZAR_BIN"
+init_defaults
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
   *)
@@ -190,3 +222,9 @@ case ":${PATH}:" in
     echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
     ;;
 esac
+
+echo "Checking rg and fd..."
+if ! "$MIZAR_BIN" install-tools </dev/null; then
+  echo "error: Mizar is installed but search tools are incomplete. Retry with \"$MIZAR_BIN\" install-tools" >&2
+  exit 1
+fi

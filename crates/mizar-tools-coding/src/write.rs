@@ -67,14 +67,13 @@ pub fn create_write_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefin
                 })
                 .await?;
 
-                let meta = json!({
+                let mut details = json!({
                     "path": raw_path,
                     "bytes": bytes,
                     "lines": lines,
+                    "abs_path": target.display().to_string(),
+                    "operation": operation,
                 });
-                let mut details = meta.clone();
-                details["abs_path"] = Value::String(target.display().to_string());
-                details["operation"] = Value::String(operation.to_owned());
                 if content.len() <= MAX_PATCH_CONTENT_BYTES {
                     details["new_content"] = Value::String(content);
                 }
@@ -84,7 +83,6 @@ pub fn create_write_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefin
                 Ok(ToolOutput::text(format!(
                     "Successfully wrote {bytes} bytes ({lines} lines) to {raw_path}"
                 ))
-                .with_structured(meta)
                 .with_details(details))
             }
         },
@@ -96,14 +94,6 @@ pub fn create_write_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefin
         idempotent: true,
         open_world: false,
     })
-    .with_output_schema(json!({
-        "type": "object",
-        "properties": {
-            "path": { "type": "string" },
-            "bytes": { "type": "integer" },
-            "lines": { "type": "integer" }
-        }
-    }))
     .with_prompt_snippet("Create or overwrite files")
     .with_prompt_guidelines(vec!["Use write only for new files or complete rewrites.".into()])
 }

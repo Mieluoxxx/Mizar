@@ -83,6 +83,7 @@ pub(crate) struct ItemMeta {
     pub generation: u64,
     pub(crate) revision: u64,
     pub reasoning_newlines: usize,
+    pub diagram_sources: Vec<(bool, usize)>,
     tool_bytes: usize,
 }
 

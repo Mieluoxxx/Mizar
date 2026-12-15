@@ -24,6 +24,39 @@ impl AppState {
         AppAction::None
     }
 
+    fn diagram_action(&mut self, idx: usize, header: crate::markdown::DiagramHeader, copy: bool) {
+        let Some(super::ChatItem::Assistant { reasoning, text }) = self.items.get(idx) else {
+            return;
+        };
+        let message = if header.thinking { reasoning } else { text };
+        let Some(source) = message.get(header.source.clone()) else {
+            return;
+        };
+        if copy {
+            let _ = copy_to_clipboard(source);
+            self.set_flash(ui_text("已复制 Mermaid 源码", "Copied Mermaid source"));
+        } else {
+            let key = (header.thinking, header.source.start);
+            let sources = &mut self.item_meta[idx].diagram_sources;
+            if let Some(i) = sources.iter().position(|k| *k == key) {
+                sources.swap_remove(i);
+            } else {
+                sources.push(key);
+            }
+            self.selection.clear();
+            self.viewport.auto_scroll = false;
+            self.item_changed(idx);
+            if self
+                .item_cache
+                .stream
+                .as_ref()
+                .is_some_and(|s| s.generation == self.item_meta[idx].generation)
+            {
+                self.item_cache.stream = None;
+            }
+        }
+    }
+
     pub(super) fn copy_active_selection(&mut self) -> bool {
         let Some((start, end)) = self.selection.normalized_bounds() else {
             return false;
@@ -223,6 +256,14 @@ impl AppState {
             KeyCode::Char('g') if ctrl => {
                 if !self.is_running_activity() {
                     return AppAction::OpenExternalEditor;
+                }
+                return AppAction::None;
+            }
+            KeyCode::Function(n @ (3 | 4)) if key.modifiers.is_empty() => {
+                if let Some((_, idx, header)) = self.frame.diagram_hits.last()
+                    && (n == 4 || header.can_toggle)
+                {
+                    self.diagram_action(*idx, header.clone(), n == 4);
                 }
                 return AppAction::None;
             }

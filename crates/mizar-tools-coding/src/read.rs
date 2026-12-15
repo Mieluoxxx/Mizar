@@ -388,9 +388,7 @@ fn read_session_uri(
             "has_more": false,
             "truncated": false,
         });
-        return Ok(ToolOutput::text("(empty session view)")
-            .with_structured(empty_meta.clone())
-            .with_details(empty_meta));
+        return Ok(ToolOutput::text("(empty session view)").with_details(empty_meta));
     }
     if offset > total_lines {
         return Err(format!(
@@ -439,9 +437,7 @@ fn read_session_uri(
         "truncated": truncated,
         "next_offset": next_offset,
     });
-    Ok(ToolOutput::text(output_text)
-        .with_structured(meta_json.clone())
-        .with_details(meta_json))
+    Ok(ToolOutput::text(output_text).with_details(meta_json))
 }
 
 pub fn create_read_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefinition {
@@ -467,7 +463,7 @@ pub fn create_read_tool_with_sessions(
                 "path": { "type": "string", "description": "Path to the file to read (relative or absolute), or session://current#index / session://current#<segment-id>[?detail=tools|full]" },
                 "offset": { "type": "integer", "minimum": 1, "description": "1-indexed line number to start reading from" },
                 "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of lines to read" },
-                "exact_total": { "type":"boolean", "description":"Scan to EOF for an exact total_lines on large files (slower). Otherwise follow next_offset while has_more is true." }
+                "exact_total": { "type":"boolean", "description":"Scan to EOF for an exact line count in pagination notices (slower on large files). To continue, use the offset shown in the notice." }
             },
             "required": ["path"]
         }),
@@ -546,9 +542,7 @@ pub fn create_read_tool_with_sessions(
                         "has_more": false,
                         "truncated": false,
                     });
-                    return Ok(ToolOutput::text("(empty file)")
-                        .with_structured(empty_meta.clone())
-                        .with_details(empty_meta));
+                    return Ok(ToolOutput::text("(empty file)").with_details(empty_meta));
                 }
 
                 if let Some(total_lines) = total_lines && offset > total_lines {
@@ -629,9 +623,7 @@ pub fn create_read_tool_with_sessions(
                 });
 
                 if let Some(total) = total_lines {meta_json["total_lines"] = json!(total);}
-                Ok(ToolOutput::text(output_text)
-                    .with_structured(meta_json.clone())
-                    .with_details(meta_json))
+                Ok(ToolOutput::text(output_text).with_details(meta_json))
             }
         },
     )
@@ -643,22 +635,21 @@ pub fn create_read_tool_with_sessions(
         open_world: false,
     })
     .with_output_schema(json!({
-        "type": "object",
-        "properties": {
-            "path": { "type": "string" },
-            "media_type": { "type": "string" },
-            "width": { "type": "integer" },
-            "height": { "type": "integer" },
-            "original_width": { "type": "integer" },
-            "original_height": { "type": "integer" },
-            "start_line": { "type": "integer" },
-            "end_line": { "type": "integer" },
-            "total_lines": { "type": "integer" },
-            "has_more": { "type": "boolean" },
-            "truncated": { "type": "boolean" },
-            "line_truncated": { "type": "boolean" },
-            "next_offset": { "type": ["integer", "null"] }
-        }
+        "anyOf": [
+            { "type": "string" },
+            {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "media_type": { "type": "string" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "original_width": { "type": "integer" },
+                    "original_height": { "type": "integer" }
+                },
+                "required": ["path", "media_type", "width", "height", "original_width", "original_height"]
+            }
+        ]
     }))
     .with_prompt_snippet("Read images or inspect text files with line numbers, offset and limit")
     .with_prompt_guidelines(vec!["Use read to examine files instead of cat or sed.".into()])
