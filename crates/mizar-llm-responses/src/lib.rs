@@ -977,12 +977,16 @@ impl ResponsesSseDecoder {
 
     fn handle_text_delta(
         &mut self,
-        is_reasoning: bool,
+        event_type: &str,
         output_index: Option<usize>,
         item_id: Option<&str>,
         delta: &str,
         emit: &mut dyn FnMut(StreamChunk) -> bool,
     ) -> bool {
+        let is_reasoning = matches!(
+            event_type,
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta"
+        );
         let fallback = if is_reasoning {
             SlotKey::FallbackReasoning
         } else {
@@ -1039,7 +1043,12 @@ impl ResponsesSseDecoder {
             }
         }
         text.push_str(delta);
-        let chunk = if is_reasoning {
+        let chunk = if event_type == "response.reasoning_summary_text.delta" {
+            StreamChunk::ReasoningSummaryDelta {
+                index: idx,
+                text: delta.to_string(),
+            }
+        } else if is_reasoning {
             StreamChunk::ReasoningDelta {
                 index: idx,
                 text: delta.to_string(),
@@ -1296,10 +1305,13 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                     }
                 }
             }
-            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+            "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.delta"
+            | "response.output_text.delta"
+            | "response.refusal.delta" => {
                 if let Some(delta) = non_empty_str(&payload, "delta")
                     && !self.handle_text_delta(
-                        true,
+                        event_type,
                         output_index,
                         payload.get("item_id").and_then(Value::as_str),
                         delta,
@@ -1325,25 +1337,12 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                 {
                     let idx = *stream_idx;
                     text.push_str("\n\n");
-                    if !emit(StreamChunk::ReasoningDelta {
+                    if !emit(StreamChunk::ReasoningSummaryDelta {
                         index: idx,
                         text: "\n\n".to_string(),
                     }) {
                         return Ok(true);
                     }
-                }
-            }
-            "response.output_text.delta" | "response.refusal.delta" => {
-                if let Some(delta) = non_empty_str(&payload, "delta")
-                    && !self.handle_text_delta(
-                        false,
-                        output_index,
-                        payload.get("item_id").and_then(Value::as_str),
-                        delta,
-                        emit,
-                    )
-                {
-                    return Ok(true);
                 }
             }
             "response.function_call_arguments.delta" => {

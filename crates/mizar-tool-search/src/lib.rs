@@ -141,7 +141,7 @@ impl Plugin for ToolSearchPlugin {
                 Ok::<_, mizar_tools::ToolError>(Some(tools.register(
                     ToolDefinition::async_rich_tool(
                         TOOL_SEARCH_TOOL_NAME,
-                        "Search over deferred tool metadata with BM25 and expose matching tools for your next model call. Use this when a deferred (`tool_search`) MCP tool is not yet declared to you; for `codemode` servers, prefer `await api()` inside `codemode` scripts.",
+                        "Search deferred tool metadata with BM25 and expose matches for your next model call. Use this to discover undeclared MCP tools (`mcp__<server>__<tool>`). For `codemode` servers, prefer `await api()` inside `codemode` scripts.",
                         json!({
                             "type": "object",
                             "properties": {

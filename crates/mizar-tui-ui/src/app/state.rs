@@ -128,6 +128,7 @@ pub enum AppAction {
 pub struct FrameGeometry {
     pub jobs_rect: Option<Rect>,
     pub selection_geom: SelectionGeometry,
+    pub(crate) diagram_hits: Vec<(Rect, usize, crate::markdown::DiagramHeader)>,
     pub launchpad_hit_rects: Vec<(LaunchpadQuickAction, Rect)>,
     pub link_map: std::sync::Arc<ScreenLinkMap>,
     pub hovered_link_group: Option<u64>,
@@ -144,6 +145,7 @@ impl Default for FrameGeometry {
             jobs_rect: None,
             selection_geom: SelectionGeometry::default(),
             launchpad_hit_rects: Vec::new(),
+            diagram_hits: Vec::new(),
             link_map: Default::default(),
             hovered_link_group: None,
             rail_geo: None,
@@ -162,6 +164,7 @@ impl FrameGeometry {
         self.jobs_rect = None;
         self.selection_geom.clear();
         self.launchpad_hit_rects.clear();
+        self.diagram_hits.clear();
         if let Some(map) = std::sync::Arc::get_mut(&mut self.link_map) {
             map.clear();
         } else {

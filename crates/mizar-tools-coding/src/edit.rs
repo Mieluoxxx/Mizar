@@ -123,16 +123,14 @@ pub fn create_edit_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
                 .map_err(|e| -> cordis::BoxError { e.into() })?;
 
                 let (diff, (compact_diff, diff_truncated), first_changed_line, used_fuzzy_match, replacements_applied, patch_contents) = result;
-                let base_meta = json!({
+                let mut details = json!({
                     "path": raw_path,
                     "edits_applied": edit_count,
                     "replacements_applied": replacements_applied,
                     "first_changed_line": first_changed_line,
                     "used_fuzzy_match": used_fuzzy_match,
+                    "diff_truncated": diff_truncated,
                 });
-                let mut structured = base_meta.clone();
-                structured["diff_truncated"] = Value::Bool(diff_truncated);
-                let mut details = base_meta;
                 details["diff"] = Value::String(diff);
                 details["abs_path"] = Value::String(target.display().to_string());
                 details["operation"] = Value::String("modify".to_owned());
@@ -153,9 +151,7 @@ pub fn create_edit_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
                     summary.push_str(&compact_diff);
                 }
 
-                Ok(ToolOutput::text(summary)
-                    .with_structured(structured)
-                    .with_details(details))
+                Ok(ToolOutput::text(summary).with_details(details))
             }
         },
     )
@@ -166,17 +162,6 @@ pub fn create_edit_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
         idempotent: false,
         open_world: false,
     })
-    .with_output_schema(json!({
-        "type": "object",
-        "properties": {
-            "path": { "type": "string" },
-            "edits_applied": { "type": "integer" },
-            "replacements_applied": { "type": "integer" },
-            "first_changed_line": { "type": ["integer", "null"] },
-            "used_fuzzy_match": { "type": "boolean" },
-            "diff_truncated": { "type": "boolean" }
-        }
-    }))
     .with_prompt_snippet("Make precise file edits with exact text replacement, including multiple disjoint edits in one call")
     .with_prompt_guidelines(vec![
         "Use edit for targeted changes. Batch changes to one file in a single call.".into(),

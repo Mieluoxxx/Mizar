@@ -5,9 +5,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use mizar_tools::truncate::{
-    DEFAULT_MAX_BYTES, GREP_MAX_LINE_LENGTH, format_size, truncate_head, truncate_line,
-};
+use mizar_tools::truncate::{DEFAULT_MAX_BYTES, GREP_MAX_LINE_LENGTH, format_size, truncate_line};
 use mizar_tools::{ToolAnnotations, ToolDefinition, ToolExecutionMode, ToolOutput};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -111,7 +109,7 @@ pub fn create_grep_tool(
     ToolDefinition::async_rich_tool(
         "grep",
         format!(
-            "Search file contents for a pattern using ripgrep. Respects .gitignore. Output is truncated to {} matches or {}KB. Long lines are truncated to {} chars.",
+            "Search file contents using ripgrep. Respects .gitignore. Returns up to {} matches by default. Output is capped at {}KB and {} chars per line. Notices indicate which limits omitted results.",
             DEFAULT_LIMIT,
             DEFAULT_MAX_BYTES / 1024,
             GREP_MAX_LINE_LENGTH
@@ -229,8 +227,9 @@ pub fn create_grep_tool(
 
                 let mut reader = BufReader::new(stdout);
                 let mut line_buf = String::new();
-                let mut output_lines = Vec::new();
-                let mut output_bytes = 0usize;
+                let mut text = String::new();
+                let mut lines_shown = 0usize;
+                let mut bytes_truncated = false;
                 let mut total_line_count = 0usize;
                 let mut match_count = 0usize;
                 let mut match_limit_reached = false;
@@ -272,20 +271,25 @@ pub fn create_grep_tool(
                         let file_changed = last_file != file;
                         if file_changed { file.as_ref().clone_into(&mut last_file); }
                         total_line_count += 1;
-                        let line = data.lines.and_then(RgField::decode).unwrap_or_default();
-                        let clean = line.trim_end_matches(['\r', '\n']);
-                        if output_bytes <= DEFAULT_MAX_BYTES {
+                        if !bytes_truncated {
+                            let line = data.lines.and_then(RgField::decode).unwrap_or_default();
+                            let clean = line.trim_end_matches(['\r', '\n']);
                             if file_changed || rel.is_empty() {
                                 rel = format_rel_path(&file, &search_path, is_dir);
                             }
                             let (short, capped) = truncate_line(clean, GREP_MAX_LINE_LENGTH);
-                            lines_truncated |= capped;
                             let sep = if is_match && !limit_hit { ':' } else { '-' };
                             let formatted = format!("{rel}{sep}{line_num}{sep} {short}");
-                            output_bytes += formatted.len() + 1;
-                            output_lines.push(formatted);
-                        } else if !lines_truncated {
-                            lines_truncated = clean.chars().nth(GREP_MAX_LINE_LENGTH).is_some();
+                            // 只计算行间换行。超出预算后继续统计匹配，不再拼接正文。
+                            let separator = if text.is_empty() { "" } else { "\n" };
+                            if text.len() + separator.len() + formatted.len() > DEFAULT_MAX_BYTES {
+                                bytes_truncated = true;
+                            } else {
+                                text.push_str(separator);
+                                text.push_str(&formatted);
+                                lines_shown += 1;
+                                lines_truncated |= capped;
+                            }
                         }
                     }
                     if limit_hit {
@@ -320,22 +324,22 @@ pub fn create_grep_tool(
                 }
 
                 if match_count == 0 {
-                    return Ok(ToolOutput::text("No matches found")
-                        .with_structured(json!({ "matches": 0, "output": "" })));
+                    text.push_str("No matches found");
                 }
 
-                let raw_joined = output_lines.join("\n");
-                let trunc = truncate_head(&raw_joined, usize::MAX, DEFAULT_MAX_BYTES);
-                let mut text = trunc.content.clone();
                 let mut notices = Vec::new();
                 if match_limit_reached {
-                    notices.push(format!(
-                        "{effective_limit} matches limit reached. Use limit={} for more, or refine pattern",
-                        effective_limit.saturating_mul(2)
-                    ));
+                    let mut notice = format!("Match limit reached ({effective_limit}). More matches exist");
+                    if !bytes_truncated {
+                        notice.push_str(&format!(". Use limit={} or refine the pattern", effective_limit.saturating_mul(2)));
+                    }
+                    notices.push(notice);
                 }
-                if trunc.truncated || output_bytes > DEFAULT_MAX_BYTES {
-                    notices.push(format!("{} limit reached", format_size(DEFAULT_MAX_BYTES)));
+                if bytes_truncated {
+                    notices.push(format!(
+                        "Output exceeded {}. Showing {lines_shown} of {total_line_count} lines. Narrow the search",
+                        format_size(DEFAULT_MAX_BYTES)
+                    ));
                 }
                 if lines_truncated {
                     notices.push(format!(
@@ -346,18 +350,14 @@ pub fn create_grep_tool(
                     text.push_str(&format!("\n\n[{}]", notices.join(". ")));
                 }
 
-                Ok(ToolOutput::text(text)
-                    .with_structured(json!({
-                        "matches": match_count,
-                        "limit_reached": match_limit_reached,
-                        "truncated": trunc.truncated || output_bytes > DEFAULT_MAX_BYTES,
-                        "lines_shown": trunc.output_lines,
-                        "total_lines": total_line_count,
-                    }))
-                    .with_details(json!({
-                        "matches": match_count,
-                        "limit_reached": match_limit_reached,
-                    })))
+                Ok(ToolOutput::text(text).with_details(json!({
+                    "matches": match_count,
+                    "limit_reached": match_limit_reached,
+                    "bytes_truncated": bytes_truncated,
+                    "lines_truncated": lines_truncated,
+                    "lines_shown": lines_shown,
+                    "total_lines": total_line_count,
+                })))
             }
         },
     )
@@ -368,13 +368,5 @@ pub fn create_grep_tool(
         idempotent: true,
         open_world: false,
     })
-    .with_output_schema(json!({
-        "type": "object",
-        "properties": {
-            "matches": { "type": "integer" },
-            "limit_reached": { "type": "boolean" },
-            "truncated": { "type": "boolean" }
-        }
-    }))
     .with_prompt_snippet("Search file contents by regex or literal pattern (ripgrep)")
 }

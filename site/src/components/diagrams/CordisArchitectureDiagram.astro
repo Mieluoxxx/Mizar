@@ -14,7 +14,7 @@ const isEn = locale === 'en';
 
 <DiagramFrame
   fig="FIG 06"
-  title={isEn ? 'Cordis 32-Crate Architecture & Pure Core Boundaries' : 'Cordis 32-Crate 分层架构与编译隔离红线'}
+  title={isEn ? 'Cordis 34-Crate Architecture & Pure Core Boundaries' : 'Cordis 34-Crate 分层架构与编译隔离红线'}
   caption={caption}
   locale={locale}
 >
@@ -24,8 +24,8 @@ const isEn = locale === 'en';
     height="600"
     role="img"
     aria-label={isEn
-      ? 'Mizar 32-crate layered architecture and compile-time isolation boundary: 27 runtime/plugin crates on the left from host, mizar-bridge, and mizar-client down to cordis microkernel, a strict dependency firewall in the center forbidding tokio/cordis/reqwest/rquickjs and terminal libs on mizar-client*/mizar-bridge, and 5 pure core crates on the right'
-      : 'Mizar 32 个 Crate 分层架构与编译隔离红线：左侧为宿主、mizar-bridge 与跨端运行时、编排观测、工具/压缩插件、核心服务、HTTP 协议栈与底层 cordis 微内核共 27 个 crate；中间为禁止引入重型运行时的编译隔离红线；右侧为受保护的 5 个纯核心 crate'}
+      ? 'Mizar 34-crate layered architecture and compile-time isolation boundary: 29 runtime/plugin crates on the left from host, mizar-bridge, mizar-acp, and mizar-client down to cordis microkernel, a strict dependency firewall in the center forbidding tokio/cordis/reqwest/rquickjs and terminal libs on mizar-client*/mizar-bridge/mizar-acp, and 5 pure core crates on the right'
+      : 'Mizar 34 个 Crate 分层架构与编译隔离红线：左侧为宿主、mizar-bridge、mizar-acp 与跨端运行时、编排观测、工具/交接/任务插件、核心服务、HTTP 协议栈与底层 cordis 微内核共 29 个 crate；中间为禁止引入重型运行时的编译隔离红线；右侧为受保护的 5 个纯核心 crate'}
   >
     <defs>
       <pattern id="cord-hatch-firewall" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
@@ -48,34 +48,34 @@ const isEn = locale === 'en';
       </marker>
     </defs>
 
-    {/* ================= 左侧：运行时与插件栈 (27 Crates) ================= */}
+    {/* ================= 左侧：运行时与插件栈 (29 Crates) ================= */}
 
-    {/* 第 1 层：宿主、桥接、跨端运行时与装配层 (4) */}
+    {/* 第 1 层：宿主、桥接、ACP、跨端运行时与装配层 (5) */}
     <g>
       <rect x="21" y="20" width="514" height="72" fill="var(--grey-2)" stroke="var(--border-strong)" stroke-width="1.3" />
       <rect x="21" y="20" width="514" height="22" fill="var(--grey-3)" stroke="var(--border-strong)" stroke-width="1.3" />
-      <text x="33" y="35" font-size={isEn ? 9.8 : 10.5} font-weight="700" fill="var(--grey-11)">{isEn ? 'L1 Host, Bridge, Client & Spine (4 Crates)' : 'L1 终端宿主、桥接、跨端运行时 & 装配层 (4 Crates)'}</text>
+      <text x="33" y="35" font-size={isEn ? 9.6 : 10.2} font-weight="700" fill="var(--grey-11)">{isEn ? 'L1 Host, Bridge, ACP, Client & Spine (5 Crates)' : 'L1 终端宿主、桥接、ACP、跨端运行时 & 装配层 (5 Crates)'}</text>
       <text x="523" y="35" font-size="9" text-anchor="end" fill="var(--grey-8)">HOST / SPINE</text>
 
-      <rect x="30" y="49" width="106" height="35" fill="var(--grey-1)" stroke="var(--link)" stroke-width="1.1" />
-      <text x="83" y="64" font-size="9.2" font-weight="700" text-anchor="middle" fill="var(--grey-11)">mizar-tui</text>
-      <text x="83" y="77" font-size="7.5" text-anchor="middle" fill="var(--grey-8)">{isEn ? 'CLI · exec · TUI' : 'CLI · exec · 终端'}</text>
+      <rect x="28" y="49" width="84" height="35" fill="var(--grey-1)" stroke="var(--link)" stroke-width="1.1" />
+      <text x="70" y="64" font-size="8.8" font-weight="700" text-anchor="middle" fill="var(--grey-11)">mizar-tui</text>
+      <text x="70" y="77" font-size="7.2" text-anchor="middle" fill="var(--grey-8)">{isEn ? 'CLI · exec · TUI' : 'CLI · exec · 终端'}</text>
 
-      <line x1="136" y1="66" x2="146" y2="66" stroke="var(--grey-9)" stroke-width="1.1" marker-end="url(#cord-arr-ink)" />
+      <rect x="118" y="49" width="94" height="35" fill="var(--grey-1)" stroke="var(--link)" stroke-width="1.1" />
+      <text x="165" y="64" font-size="8.6" font-weight="700" text-anchor="middle" fill="var(--grey-11)">mizar-bridge</text>
+      <text x="165" y="77" font-size="7.1" text-anchor="middle" fill="var(--grey-8)">{isEn ? 'RPC · Zero TUI' : 'RPC · 零终端'}</text>
 
-      <rect x="148" y="49" width="118" height="35" fill="var(--grey-1)" stroke="var(--link)" stroke-width="1.1" />
-      <text x="207" y="64" font-size="9.2" font-weight="700" text-anchor="middle" fill="var(--grey-11)">mizar-bridge</text>
-      <text x="207" y="77" font-size="7.4" text-anchor="middle" fill="var(--grey-8)">{isEn ? 'JSON-RPC · Zero TUI' : 'JSON-RPC · 零终端'}</text>
+      <rect x="218" y="49" width="86" height="35" fill="var(--grey-1)" stroke="var(--link)" stroke-width="1.1" />
+      <text x="261" y="64" font-size="8.6" font-weight="700" text-anchor="middle" fill="var(--grey-11)">mizar-acp</text>
+      <text x="261" y="77" font-size="7.1" text-anchor="middle" fill="var(--grey-8)">{isEn ? 'ACP v2 · Zero TUI' : 'ACP v2 · 零终端'}</text>
 
-      <rect x="274" y="49" width="118" height="35" fill="var(--grey-1)" stroke="var(--link)" stroke-width="1.1" />
-      <text x="333" y="64" font-size="9.2" font-weight="700" text-anchor="middle" fill="var(--grey-11)">mizar-client</text>
-      <text x="333" y="77" font-size="7.4" text-anchor="middle" fill="var(--grey-8)">{isEn ? 'Zero TUI (Merak)' : '零终端 (Merak)'}</text>
+      <rect x="310" y="49" width="96" height="35" fill="var(--grey-1)" stroke="var(--link)" stroke-width="1.1" />
+      <text x="358" y="64" font-size="8.6" font-weight="700" text-anchor="middle" fill="var(--grey-11)">mizar-client</text>
+      <text x="358" y="77" font-size="7.1" text-anchor="middle" fill="var(--grey-8)">{isEn ? 'Zero TUI (Merak)' : '零终端 (Merak)'}</text>
 
-      <line x1="392" y1="66" x2="402" y2="66" stroke="var(--grey-9)" stroke-width="1.1" marker-end="url(#cord-arr-ink)" />
-
-      <rect x="404" y="49" width="122" height="35" fill="var(--grey-1)" stroke="var(--border-strong)" stroke-width="1.1" />
-      <text x="465" y="64" font-size="8.8" font-weight="700" text-anchor="middle" fill="var(--grey-11)">mizar-agent-spine</text>
-      <text x="465" y="77" font-size="7.4" text-anchor="middle" fill="var(--grey-8)">"spinePlugins" · 7 feat</text>
+      <rect x="412" y="49" width="116" height="35" fill="var(--grey-1)" stroke="var(--border-strong)" stroke-width="1.1" />
+      <text x="470" y="64" font-size="8.5" font-weight="700" text-anchor="middle" fill="var(--grey-11)">mizar-agent-spine</text>
+      <text x="470" y="77" font-size="7.2" text-anchor="middle" fill="var(--grey-8)">"spinePlugins" · 6 feat</text>
 
       <rect x="19" y="18" width="4" height="4" fill="var(--grey-1)" stroke="var(--grey-7)" stroke-width="1" />
     </g>
@@ -109,14 +109,14 @@ const isEn = locale === 'en';
     {/* L2 -> L3 */}
     <line x1="278" y1="172" x2="278" y2="184" stroke="var(--grey-9)" stroke-width="1.2" marker-end="url(#cord-arr-ink)" />
 
-    {/* 第 3 层：工具、上下文压缩与指令插件层 (7) */}
+    {/* 第 3 层：工具、后台任务、交接与指令插件层 (8) */}
     <g>
       <rect x="21" y="186" width="514" height="145" fill="var(--grey-2)" stroke="var(--border-strong)" stroke-width="1.3" />
       <rect x="21" y="186" width="514" height="22" fill="var(--grey-3)" stroke="var(--border-strong)" stroke-width="1.3" />
-      <text x="33" y="201" font-size={isEn ? 9.5 : 10.5} font-weight="700" fill="var(--grey-11)">
+      <text x="33" y="201" font-size={isEn ? 9.3 : 10.3} font-weight="700" fill="var(--grey-11)">
         {isEn
-          ? 'L3 Tool, Compaction & Instruction Plugins (7 Crates · optional via spinePlugins)'
-          : 'L3 工具、压缩与指令插件层 (7 Crates · 由 spinePlugins 热启停)'}
+          ? 'L3 Tool, Jobs, Handoff & Instruction Plugins (8 Crates · optional via spinePlugins)'
+          : 'L3 工具、后台任务、交接与指令插件层 (8 Crates · 由 spinePlugins 热启停)'}
       </text>
 
       {/* Row 1 */}
@@ -133,16 +133,19 @@ const isEn = locale === 'en';
       <text x="472" y="230" font-size="9.5" font-weight="600" text-anchor="middle" fill="var(--grey-11)">mizar-mcp</text>
 
       {/* Row 2 */}
-      <rect x="33" y="243" width="190" height="24" fill="var(--grey-1)" stroke="var(--border-strong)" stroke-width="1" />
-      <text x="128" y="259" font-size="9.2" font-weight="600" text-anchor="middle" fill="var(--grey-11)">mizar-skills</text>
+      <rect x="33" y="243" width="120" height="24" fill="var(--grey-1)" stroke="var(--border-strong)" stroke-width="1" />
+      <text x="93" y="259" font-size="9.2" font-weight="600" text-anchor="middle" fill="var(--grey-11)">mizar-jobs ("jobs")</text>
 
-      <rect x="230" y="243" width="293" height="24" fill="var(--code-add-tint)" stroke="var(--status-ok)" stroke-width="1" />
-      <text x="376.5" y="259" font-size="9.2" font-weight="600" text-anchor="middle" fill="var(--callout-tip-ink)">mizar-instructions (inject: systemPrompt)</text>
+      <rect x="160" y="243" width="112" height="24" fill="var(--grey-1)" stroke="var(--border-strong)" stroke-width="1" />
+      <text x="216" y="259" font-size="9.2" font-weight="600" text-anchor="middle" fill="var(--grey-11)">mizar-skills</text>
+
+      <rect x="279" y="243" width="244" height="24" fill="var(--code-add-tint)" stroke="var(--status-ok)" stroke-width="1" />
+      <text x="401" y="259" font-size="9" font-weight="600" text-anchor="middle" fill="var(--callout-tip-ink)">mizar-instructions (inject: systemPrompt)</text>
 
       {/* Row 3: Handoff */}
       <rect x="33" y="272" width="490" height="24" fill="var(--code-mark-tint)" stroke="var(--link)" stroke-width="1" />
-      <text x="278" y="288" font-size="9" font-weight="600" text-anchor="middle" fill="var(--grey-11)">
-        {isEn ? 'mizar-handoff (handoff Tool · 75%/90% Watermarks · Hot-Cache Prune · FileGuard)' : 'mizar-handoff (handoff 分段交接 · 75%/90% 水位引导 · 热缓存清理 · FileGuard 写前护栏)'}
+      <text x="278" y="288" font-size="8.8" font-weight="600" text-anchor="middle" fill="var(--grey-11)">
+        {isEn ? 'mizar-handoff (handoff · 75%/90% · IdleSeal · Hot-Cache Prune · FileGuard)' : 'mizar-handoff (handoff 分段交接 · 75%/90% · IdleSeal 闲置封段 · 热缓存清理 · FileGuard)'}
       </text>
 
       {/* Waterfall 管线条 */}
@@ -246,7 +249,7 @@ const isEn = locale === 'en';
       <text x="587" y="275" font-size="9.5" font-weight="700" text-anchor="middle" fill="var(--grey-11)">✕ rquickjs</text>
       <line x1="558" y1="285" x2="616" y2="285" stroke="var(--status-outage)" stroke-width="0.7" stroke-dasharray="2 2" />
       <text x="587" y="300" font-size="7.8" font-weight="700" text-anchor="middle" fill="var(--callout-danger-ink)">✕ ratatui*</text>
-      <text x="587" y="314" font-size="7" text-anchor="middle" fill="var(--grey-8)">(client*/bridge)</text>
+      <text x="587" y="314" font-size="6.4" text-anchor="middle" fill="var(--grey-8)">(client*/bridge/acp)</text>
 
       {/* 红线底部说明 */}
       <rect x="552" y="468" width="70" height="86" fill="var(--grey-2)" stroke="var(--status-outage)" stroke-width="1.2" />
@@ -333,11 +336,11 @@ const isEn = locale === 'en';
       <line x1="729" y1="262" x2="729" y2="270" stroke="var(--link)" stroke-width="1.2" marker-end="url(#cord-arr-link)" />
       <line x1="729" y1="346" x2="729" y2="363" stroke="var(--link)" stroke-width="1.2" stroke-dasharray="3 2" marker-end="url(#cord-arr-link)" />
 
-      {/* 右下总结卡：32 Crates 统计与边界 */}
+      {/* 右下总结卡：34 Crates 统计与边界 */}
       <rect x="639" y="462" width="180" height="105" fill="var(--grey-3)" stroke="var(--border-strong)" stroke-width="1.2" />
       <text x="729" y="483" font-size={isEn ? 10 : 10.5} font-weight="700" text-anchor="middle" fill="var(--grey-11)">{isEn ? 'Pure Cores (5 Crates)' : '纯核心孤岛 (5 Crates)'}</text>
-      <text x="651" y="503" font-size="9.2" fill="var(--grey-10)">{isEn ? '• 32 Workspace Crates' : '• 全仓 32 Crates Virtual'}</text>
-      <text x="651" y="520" font-size="9.2" fill="var(--grey-9)">{isEn ? '• 27 Runtime + 5 Pure Core' : '• 27 运行时 + 5 纯核心'}</text>
+      <text x="651" y="503" font-size="9.2" fill="var(--grey-10)">{isEn ? '• 34 Workspace Crates' : '• 全仓 34 Crates Virtual'}</text>
+      <text x="651" y="520" font-size="9.2" fill="var(--grey-9)">{isEn ? '• 29 Runtime + 5 Pure Core' : '• 29 运行时 + 5 纯核心'}</text>
       <text x="651" y="537" font-size="9.2" fill="var(--grey-9)">• Rust 1.98 · Ed 2024</text>
       <text x="651" y="554" font-size={isEn ? 8.8 : 9.2} fill="var(--grey-9)">{isEn ? '• Merak & Headless Ready' : '• Merak 跨端 & 无终端回归'}</text>
 

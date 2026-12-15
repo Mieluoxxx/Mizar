@@ -45,6 +45,7 @@ fn prepare_item(app: &mut AppState, idx: usize, width: usize) -> Option<Arc<[Ren
             let view = MarkdownView {
                 thinking: false,
                 mode: app.interaction_mode,
+                show_source: &meta.diagram_sources,
             };
             if !streaming
                 && cache
@@ -530,6 +531,16 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
             let (rl, is_reasoning_part) = rows
                 .as_ref()
                 .map_or_else(|| stream.unwrap().row_with_part(i), |r| (&r[i], false));
+            if let Some(header) = rl.diagram.as_deref() {
+                let indent = if header.thinking { 2 } else { 0 };
+                let rect = Rect::new(
+                    content_area.x + indent,
+                    content_area.y + row_off as u16,
+                    content_area.width.saturating_sub(indent),
+                    1,
+                );
+                app.frame.diagram_hits.push((rect, idx, header.clone()));
+            }
             let scope_id = if is_reasoning_part {
                 base_scope
             } else {
@@ -639,7 +650,7 @@ fn build_assistant_lines(
     key: &ItemRenderKey,
     vis_reasoning: &str,
     vis_text: &str,
-    view: MarkdownView,
+    view: MarkdownView<'_>,
     width: usize,
     theme: &Theme,
     emphasis: &EmphasisConfig,

@@ -209,6 +209,19 @@ impl AppState {
                         self.viewport.auto_scroll = true;
                     }
                 }
+                if let Some((rect, idx, header)) = self
+                    .frame
+                    .diagram_hits
+                    .iter()
+                    .find(|(rect, _, _)| rect_contains(*rect, col, row))
+                {
+                    let x = usize::from(col - rect.x);
+                    let copy = header.copy.contains(&x);
+                    if copy || header.toggle.contains(&x) {
+                        self.diagram_action(*idx, header.clone(), copy);
+                        return AppAction::None;
+                    }
+                }
                 // 单击未拖动：检查是否点中 Launchpad 快捷入口
                 if let Some(qa) = self
                     .frame

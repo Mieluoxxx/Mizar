@@ -32,7 +32,7 @@ pub(super) struct Fence {
 }
 
 impl Fence {
-    pub(super) fn open(trimmed: &str, view: MarkdownView) -> Option<Self> {
+    pub(super) fn open(trimmed: &str, view: MarkdownView<'_>) -> Option<Self> {
         let marker = fence_opener(trimmed)? as u8;
         let len = trimmed.bytes().take_while(|&b| b == marker).count();
         Some(Self {
@@ -42,6 +42,10 @@ impl Fence {
             len,
             language: trimmed[len..].trim().to_owned(),
         })
+    }
+
+    pub(super) fn is_mermaid(&self) -> bool {
+        self.language.eq_ignore_ascii_case("mermaid")
     }
 
     pub(super) fn closes(&self, line: &str) -> bool {
@@ -115,13 +119,15 @@ impl Fence {
     }
 }
 
-/// Complete rows are immutable. Only the undecided Markdown block or partial code line is reparsed.
+/// Commit stable rows incrementally. A Mermaid fence stays in source form until closed.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct StreamingMarkdown {
     scanned: usize,
     line_start: usize,
     committed: usize,
     fence: Option<Fence>,
+    // Body byte offset and first rendered row of an open Mermaid fence.
+    mermaid_start: Option<(usize, usize)>,
     pending_header: Option<std::ops::Range<usize>>,
     in_table: bool,
     tree: bool,
@@ -145,6 +151,27 @@ impl StreamingMarkdown {
         self.blocks
             .get(i)
             .map_or_else(|| &self.tail[row - start], |(_, rows)| &rows[row - start])
+    }
+
+    // The open fence was streamed as ordinary code. Replace just those rows
+    // when its closing delimiter is complete, even across multiple updates.
+    fn truncate_rows(&mut self, rows: &mut Vec<RenderedLine>, keep: usize) {
+        let committed = self.blocks.last().map_or(0, |b| b.0);
+        if keep >= committed {
+            rows.truncate(keep - committed);
+            return;
+        }
+        rows.clear();
+        let block = self.blocks.partition_point(|(end, _)| *end <= keep);
+        self.blocks.truncate(block + 1);
+        if let Some((_, lines)) = self.blocks.pop() {
+            let prefix = keep - self.blocks.last().map_or(0, |b| b.0);
+            if prefix > 0 {
+                let mut lines = lines.into_vec();
+                lines.truncate(prefix);
+                self.blocks.push((keep, lines.into_boxed_slice()));
+            }
+        }
     }
 
     /// 未闭合的长列表、树或超长单行只重算尾块；闭合或回合结束后走完整语义排版。
@@ -228,7 +255,7 @@ impl StreamingMarkdown {
         width: usize,
         theme: &Theme,
         emphasis: &EmphasisConfig,
-        view: MarkdownView,
+        view: MarkdownView<'_>,
     ) {
         if text.len() < self.scanned {
             *self = Self::default();
@@ -247,7 +274,13 @@ impl StreamingMarkdown {
             let line = &text[start..end];
             if let Some(fence) = &self.fence {
                 let (code, closed) = fence.render_line(line, start, width, theme);
-                rows.extend(code);
+                if closed && let Some((body, first)) = self.mermaid_start.take() {
+                    let preview = fence.mermaid_rows(text, body..start, view, width, theme);
+                    self.truncate_rows(&mut rows, first);
+                    rows.extend(preview);
+                } else {
+                    rows.extend(code);
+                }
                 if closed {
                     self.fence = None;
                 }
@@ -275,6 +308,10 @@ impl StreamingMarkdown {
                         theme,
                         emphasis,
                     ));
+                }
+                if fence.is_mermaid() {
+                    self.mermaid_start =
+                        Some((end + 1, self.blocks.last().map_or(0, |b| b.0) + rows.len()));
                 }
                 rows.extend(fence.header(width, theme));
                 self.fence = Some(fence);

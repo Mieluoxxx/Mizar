@@ -24,7 +24,7 @@ clap = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
 cordis = { workspace = true }
-termina = { workspace = true, features = ["event-stream"] }
+termina = { workspace = true }
 mizar-acp = { workspace = true }
 mizar-agent-loop = { workspace = true }
 mizar-agent-spine = { workspace = true }

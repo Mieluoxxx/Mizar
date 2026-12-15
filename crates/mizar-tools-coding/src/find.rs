@@ -258,18 +258,17 @@ pub fn create_find_tool(
                     Err(e) => return Err(e.into()),
                 };
 
-                if results.is_empty() {
-                    return Ok(ToolOutput::text("No files found matching pattern")
-                        .with_structured(json!({ "count": 0, "files": [] })));
-                }
-
                 let limit_reached = results.len() > effective_limit;
                 results.truncate(effective_limit);
                 results.sort_by_cached_key(|s| s.to_ascii_lowercase());
 
                 let joined = results.join("\n");
                 let trunc = truncate_head(&joined, usize::MAX, DEFAULT_MAX_BYTES);
-                let mut text = trunc.content.clone();
+                let mut text = if results.is_empty() {
+                    "No files found matching pattern".to_owned()
+                } else {
+                    trunc.content
+                };
                 let mut notices = Vec::new();
                 if limit_reached {
                     notices.push(format!("{effective_limit} results limit reached"));
@@ -281,17 +280,11 @@ pub fn create_find_tool(
                     text.push_str(&format!("\n\n[{}]", notices.join(". ")));
                 }
 
-                Ok(ToolOutput::text(text)
-                    .with_structured(json!({
-                        "count": results.len(),
-                        "limit_reached": limit_reached,
-                        "truncated": trunc.truncated,
-                        "files": results,
-                    }))
-                    .with_details(json!({
-                        "count": results.len(),
-                        "limit_reached": limit_reached,
-                    })))
+                Ok(ToolOutput::text(text).with_details(json!({
+                    "count": results.len(),
+                    "limit_reached": limit_reached,
+                    "truncated": trunc.truncated,
+                })))
             }
         },
     )
@@ -302,14 +295,5 @@ pub fn create_find_tool(
         idempotent: true,
         open_world: false,
     })
-    .with_output_schema(json!({
-        "type": "object",
-        "properties": {
-            "count": { "type": "integer" },
-            "limit_reached": { "type": "boolean" },
-            "truncated": { "type": "boolean" },
-            "files": { "type": "array", "items": { "type": "string" } }
-        }
-    }))
     .with_prompt_snippet("Find files by glob pattern respecting .gitignore (fd / ignore walker)")
 }

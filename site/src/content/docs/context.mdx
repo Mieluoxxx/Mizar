@@ -19,8 +19,8 @@ order: 5
 | `40` | `runtime_protocol` | `DEFAULT_RUNTIME_PROTOCOL`：说明 `<environment_context>`、`<project_instructions>`、`<system-reminder>`、`<skill_content>` 与 `<mizar-handoff>`（`handoff` 工具与 `session://current` 回读） |
 | 末尾 | `emphasis`（可选） | 仅交互 TUI 且未关闭 `MIZAR_TUI_EMPHASIS_GUIDANCE` 时挂载，约定 `[[Done]]` 等胶囊语法；无头 `exec` 模式下从不注入 |
 
-<Callout type="info" title="Turn-0 顺序、技能注入与压缩刷新">
-  发起 Turn 0 前，<code>mizar-agent-loop</code> 通过 <code>EVENT_AGENT_PREPARE_TURN</code> 固定上下文片段装配顺序；若会话声明了 <code>read</code> 或 <code>bash</code>，<code>mizar-skills</code> 会在其间按需注入含 <code>&lt;location&gt;</code> 的 <code>&lt;available_skills&gt;</code> 目录或展开 <code>/&lt;name&gt;</code> 的 <code>&lt;skill_content&gt;</code>。当压缩或上下文溢出重试改变可见历史后，<code>build_for_session(Some(&amp;session.id))</code> 与 <code>tools.list_declared(Some(&amp;session.id))</code> 会按会话同步刷新。
+<Callout type="info" title="Turn-0 顺序、技能注入与交接刷新">
+  发起 Turn 0 前，<code>mizar-agent-loop</code> 通过 <code>EVENT_AGENT_PREPARE_TURN</code> 固定上下文片段装配顺序（先执行 <code>mizar-handoff</code> 闲置封段检查，再按需注入技能）；若会话声明了 <code>read</code> 或 <code>bash</code>，<code>mizar-skills</code> 会在其间按需注入含 <code>&lt;location&gt;</code> 的 <code>&lt;available_skills&gt;</code> 目录或展开 <code>/&lt;name&gt;</code> 的 <code>&lt;skill_content&gt;</code>。当分段交接或上下文溢出重试改变可见历史后，<code>build_for_session(Some(&amp;session.id))</code> 与 <code>tools.list_declared(Some(&amp;session.id))</code> 会按会话同步刷新。
 </Callout>
 
 ## 启动期静态工作区指令发现（`mizar-instructions`）
@@ -39,7 +39,7 @@ order: 5
 
 为消除无效前缀占位与中途声明抖动：
 
-- **`MinimalCoding` 默认 4 件套**：默认仅声明 `read`、`bash`、`edit`、`write`，省去独立 `grep`/`find` 与沙箱 Schema 开销。
+- **`MinimalCoding` 精简默认工具**：默认声明 `read`、`bash`、`edit`、`write`（可写模式附带稳定声明的 `job` 以及常驻 `handoff`，后台任务启停不改动工具表），省去独立 `grep`/`find` 与沙箱 Schema 开销。
 - **`codemode` 按需稳定激活**：默认休眠；仅在 MCP 静态配置启用 `codemode`、`--tools codemode` 或配置 `codemode.enabled`/`onlyMode` 时于首轮即加入声明，且在后台 MCP 握手前后维持 `codemode` 声明与 `<mcp_servers>` 摘要字节完全一致。
 - **零冗余省略**：未配置 MCP Server 时跳过 `tool_search`；已移除独立 `skill` 工具（改由 `<available_skills>` `<location>` 按需读取 `SKILL.md`）。
 

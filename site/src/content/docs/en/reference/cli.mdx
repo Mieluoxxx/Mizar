@@ -1,11 +1,11 @@
 ---
-title: CLI Flags, Exec & Bridge Contracts & Env Vars
-description: Complete CLI flags for mizar, mizar exec, mizar bridge, mizar update, and mizar install-tools, JSON schemas, exit codes, and environment variables.
+title: CLI Flags, Exec / Bridge / ACP Contracts & Env Vars
+description: Complete CLI flags for mizar, mizar exec, mizar bridge, mizar acp, mizar update, and mizar install-tools, JSON schemas, exit codes, and environment variables.
 group: reference
 order: 7
 ---
 
-The `mizar` binary exposes five entrypoints sharing the same config resolution, routing logic, and Cordis plugin spine.
+The `mizar` binary exposes six entrypoints sharing the same config resolution, routing logic, and Cordis plugin spine.
 
 ## CLI Entrypoints
 
@@ -14,6 +14,7 @@ The `mizar` binary exposes five entrypoints sharing the same config resolution, 
 | `mizar [OPTIONS]` | Launch interactive TUI workbench; passing `-p` / `--prompt` / `--prompt-file` enters headless exec | Interactive input or `-p` / `--prompt-file` |
 | `mizar exec [OPTIONS] [<prompt>]` | Headless single-turn execution for CI, benchmarks, and shell scripts | Positional `<prompt>`, `-p`, `--prompt-file`, or piped `stdin` |
 | `mizar bridge [OPTIONS]` | Long-lived stdio NDJSON JSON-RPC 2.0 bridge (protocol v1.0) for external host runtimes | stdin/stdout NDJSON frames (internal logs routed to stderr) |
+| `mizar acp [OPTIONS]` | Native ACP v2 (Agent Client Protocol v2) stdio JSON-RPC 2.0 host for ACP-compatible IDEs & editors | stdin/stdout ACP v2 frames (redacted internal logs on stderr) |
 | `mizar update [FLAGS]` | Verify SHA-256 and update binary from GitHub Releases | `-v/--version <ver>`, `-f/--force`, `--check`, `-h/--help` |
 | `mizar install-tools [--force] [rg\|fd ...]` | Install or locate managed `rg` & `fd` binaries in `$MIZAR_HOME/bin` | Installs both by default; `--force` reinstalls, with `ghfast.top` mirror fallback |
 
@@ -42,7 +43,7 @@ The `mizar` binary exposes five entrypoints sharing the same config resolution, 
 | `--trace-out <path>` | File path | `exec` | Atomically write structured `TrajectoryExport` JSON on exit (overrides `MIZAR_TRACE_OUT`) |
 | `--isolated` | Flag | Both | Skip personal roots and persistence, even with project sessionsDir; project config still applies |
 | `--minimal` | Boolean flag | Global | Select default `MinimalCoding` preset (`read`, `bash`, `edit`, `write` only) |
-| `--read-only` | Flag | Both | Only read, grep and find. Disables codemode and MCP by default; conflicts with `--minimal` |
+| `--read-only` | Flag | Both | Only `read`, `grep`, `find`, and `handoff`. Omits `job`, `codemode`, and default MCP; conflicts with `--minimal` |
 | `-t`, `--tools <csv>` | Patterns | Both | Allowlist; -t and -xt accumulate and accept `*` ; alternatively use `-t +grep,-bash` relative to defaults or the restored session. Mixing forms exits 2. |
 | `--no-mcp` / `--only-mcp <csv>` | Exclusive | Both | Disable MCP or connect only named servers, including explicit read-only exceptions |
 | `--no-codemode`, `--no-skills`, `--no-mentions` | Flags | Both | Independently disable JS orchestration, skill discovery or @path expansion |
@@ -124,7 +125,7 @@ Each line is a flushed JSON object carrying `type` and `ts_ms`: `session`, `step
 | `--sessions-dir <dir\|none>` | `MIZAR_SESSIONS_DIR` / `~/.mizar/sessions` | JSONL sessions directory, or `none` / `off` / `memory` to disable (always disabled under `--isolated`) |
 | `--isolated` | Boolean flag | Skip user `~/.mizar` global config, MCP, skills, and sessions |
 | `--mock` | Boolean flag | Use the offline demo route. Without this flag, configure a provider before starting. |
-| `--tools-mode <mode>` | `none` (default) / `coding` | `none` omits built-in coding tools. `coding` adds `read`, `bash`, `edit`, `write`, `grep`, and `find`. Both modes support host tools, `codemode`, and `tool_search`. |
+| `--tools-mode <mode>` | `none` (default) / `coding` | `none` omits built-in coding tools and `job`. `coding` adds `read`, `bash`, `edit`, `write`, `grep`, `find`, and background `job`. Both modes support host tools, `codemode`, and `tool_search`. |
 | `--identity <text>` | String | Override system identity prompt (defaults to `DEFAULT_IDENTITY`) |
 | `--identity-file <path>` | File path | Read system identity prompt from file |
 | `--personality <text>` | String | Optional system personality prompt section |
@@ -142,12 +143,12 @@ Each line is a flushed JSON object carrying `type` and `ts_ms`: `session`, `step
   - Dynamic tools: `tools.register` (partial camelCase `annotations`), `tools.unregister`, `tools.list`, `tools.set_session_active`, `tool.emit_update`
   - MCP management: `mcp.reload`, `mcp.status`
   - Turn control: `turn.run` (supports persisted `metadata`), `turn.steer` (atomic mid-turn injection; returns `accepted: false, reason: "idle"` when idle), `turn.cancel`
-- **17 Push Notifications, Reverse `tool.invoke` & `traceId`**: Streams `bridge.ready`, `turn.completed`, `handoff.start`, `handoff.progress`, `handoff.end`, and 12 `agent.*` events including `agent.turn_notice`; dynamically registered host tools execute via reverse `tool.invoke` RPC (supporting timeouts, cancellation, and `yieldTurn: true` ending the turn with `reason: "yielded"`); all RPC errors carry scrubbed `error.data.traceId`.
+- **19 Push Notifications, Reverse `tool.invoke` & `traceId`**: Streams `bridge.ready`, `turn.completed`, `job.started`, `job.finished`, `handoff.start`, `handoff.progress`, `handoff.end`, and 12 `agent.*` events including `agent.turn_notice`; dynamically registered host tools execute via reverse `tool.invoke` RPC (supporting timeouts, cancellation, and `yieldTurn: true` ending the turn with `reason: "yielded"`); all RPC errors carry scrubbed `error.data.traceId`.
 - **Graceful Shutdown**: Exits cleanly with code `0` on `runtime.shutdown` RPC (flushing `{"ok": true}` first), `stdin` EOF, or `SIGTERM` / `SIGINT`, cancelling active runs and disposing MCP/Cordis resources.
 
 ### Official TypeScript SDK (`@mizar/sdk`)
 
-Each GitHub Release also publishes the zero-runtime-dependency `@mizar/sdk` tarball (`mizar-sdk-<tag>.tgz`, source in `sdk/ts/`), providing a strict `\n`-delimited NDJSON parser, typed methods for all 29 RPCs (including `toolsMode`, `configureSession`, `setSessionToolPolicy`, `steerTurn`, `unloadSession`, `listSessionSegments`, `readSessionSegment`, `getHandoffConfig`, `setHandoffConfig`, and `llmComplete`) and 17 events (including `handoff.start`, `handoff.progress`, and `handoff.end`), reverse `tool.invoke` callbacks, `onUnexpectedExit`, and SHA-256 verified binary resolution (`mizar-sdk install` / `ensureMizarBinary`):
+Each GitHub Release also publishes the zero-runtime-dependency `@mizar/sdk` tarball (`mizar-sdk-<tag>.tgz`, source in `sdk/ts/`), providing a strict `\n`-delimited NDJSON parser, typed methods for all 29 RPCs (including `toolsMode`, `configureSession`, `setSessionToolPolicy`, `steerTurn`, `unloadSession`, `listSessionSegments`, `readSessionSegment`, `getHandoffConfig`, `setHandoffConfig`, and `llmComplete`) and 19 events (including `job.started`, `job.finished`, `handoff.start`, `handoff.progress`, and `handoff.end`), reverse `tool.invoke` callbacks, `onUnexpectedExit`, and SHA-256 verified binary resolution (`mizar-sdk install` / `ensureMizarBinary`):
 
 ```sh title="Install and provision @mizar/sdk"
 pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.3.4/mizar-sdk-v0.3.4.tgz
@@ -172,6 +173,25 @@ await client.runTurnAndWait({ sessionId, input: "Summarize README.md" });
 off();
 await client.stop();
 ```
+
+## `mizar acp` Native ACP v2 Host
+
+`mizar acp` (backed by terminal-free `mizar-acp`) implements native **ACP v2** (`protocolVersion: 2`) over stdio JSON-RPC 2.0 using the official `agent-client-protocol` Rust SDK for direct integration with ACP-capable IDEs and editors.
+
+| Flag | Value / Default | Description |
+| :--- | :--- | :--- |
+| `-C`, `--workspace <dir>` | Path (default `.`) | Default workspace root directory |
+| `--sessions-dir <dir\|none>` | `MIZAR_SESSIONS_DIR` / `~/.mizar/sessions` | JSONL sessions directory, or `none` / `off` / `memory` to disable (always disabled under `--isolated`) |
+| `--isolated` | Boolean flag | Skip user `~/.mizar` global config and persistence |
+| `--mock` | Boolean flag | Use the offline demo route (requires a configured route otherwise) |
+| `--tools-preset <preset>` | `minimal` \| `all` \| `read-only` | Override built-in coding tool preset |
+| `--approval-mode <mode>` | `auto` \| `ask` \| `read_only` | Set tool permission policy (`ask` prompts via `session/request_permission`; `read_only` denies mutating calls) |
+| `--protocol-version` | — | Print supported ACP protocol version (`2`) to `stdout` and exit |
+| `-V`, `--version` | — | Print binary version and exit |
+
+- **Protocol & Session Isolation**: Supports `session/new`, `list`, `resume` (ordered `ReplayGate` replay), `close`, `delete`, `set_title`, `prompt` (with mid-turn `steer` injection and idempotent `MessageId` dedup), `set_config_option`, `auth/status`, `tool_call/cancel`, and `terminal/cancel`.
+- **Config Options (`configOptions`)**: Exposes `mode` (`auto` / `ask` / `read_only`), `model` (grouped provider catalog), and `thought_level` (`off` / `low` / `medium` / `high` / `xhigh` / `max`, plus `default` when unset).
+- **Streaming Output & Per-Session MCP**: Emits structured `git_patch` diffs, agent-owned read-only terminal streams (`terminal_update` / `terminal_output_chunk`), and `availableCommands` (workspace skills + `/compact`); per-session `mcpServers` (`stdio` / `http`) run isolated inside Cordis `isolate("mcp", ...)` realms.
 
 ## Environment Variables Reference
 
@@ -199,6 +219,8 @@ await client.stop();
 | `MIZAR_CONTEXT_WINDOW` | Override context window size (lower priority than `--context-window`, higher than model catalog) |
 | `MIZAR_CACHE_RETENTION` | Override default cache retention policy (`none` / `short` / `long`) |
 | `MIZAR_LLM_IDLE_TIMEOUT_SECS` | Override HTTP / SSE idle progress timeout in seconds |
+| `MIZAR_RETRY_*` | Override LLM retry tuning: `MIZAR_RETRY_MAX_RETRIES`, `MIZAR_RETRY_MAX_MID_THINKING`, `MIZAR_RETRY_INITIAL_DELAY_MS`, `MIZAR_RETRY_MAX_DELAY_MS`, `MIZAR_RETRY_MAX_RETRY_AFTER_MS` |
+| `MIZAR_CODEMODE_MAX_WORKERS` | Override process-wide QuickJS worker concurrency cap (takes precedence over `codemode.maxWorkers`, default `2`) |
 | `MIZAR_BUNDLED_SKILL_DIR` | Override bundled skills directory (lower priority than `skills.bundledDir`) |
 | `MIZAR_TRACE_OUT` | Default output path for `mizar exec` `TrajectoryExport` JSON |
 | `CORDIS_LOG` | Control Cordis microkernel log verbosity (e.g. `debug` / `warn`) |
@@ -234,6 +256,7 @@ await client.stop();
 | `TERM` / `COLORFGBG` | Used for capability probing and `auto` dark/light detection |
 | `SHELL` | Fallback shell for `bash` tool when `/bin/bash`, `/usr/bin/bash`, and `/bin/sh` are absent |
 | `VISUAL` / `EDITOR` | External editor binary |
+| `MIZAR_TUI_LANG` | Override TUI interface language (`zh` or `en`; defaults to `en` on Linux virtual consoles and `zh` elsewhere; does not translate prompts or replies) |
 | `MIZAR_TUI_EMPHASIS` | Set `0`/`false`/`off` to disable `pi-emphasis` visual rendering |
 | `MIZAR_TUI_ROUND_CAPS` | Set `0`/`false`/`off` to turn off rounded pill caps |
 | `MIZAR_TUI_PILL_ICONS` | Set `0`/`false`/`off` to hide Nerd Font pill icons |

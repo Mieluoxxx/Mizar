@@ -85,7 +85,8 @@ impl BlockAssembler {
                     buf.push_str(&text);
                 }
             }
-            StreamChunk::ReasoningDelta { index, text } => {
+            StreamChunk::ReasoningDelta { index, text }
+            | StreamChunk::ReasoningSummaryDelta { index, text } => {
                 if let PartialBlock::Open(ContentBlock::Reasoning { text: buf }) =
                     self.ensure(index, ContentBlockKind::Reasoning)
                 {

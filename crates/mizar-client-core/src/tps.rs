@@ -1,12 +1,8 @@
-//! 解码吞吐（tok/s）折叠账本。
-//!
-//! 对应 TS 原版 `dsh-TUI/src/channel/projection.ts` 的 TPS 账本
-//! （`tpsTurn` / `tpsStep` / `tpsTurnDecodeMs` / `tpsTurnDecodeTokens`）
-//! 与 `src/channel/usage.ts` 的脚本加权估算。
-//!
-//! 口径：一轮（turn）内跨步累加，`Σ(真实 output tokens) / Σ(首 token → 步结束)`。
-//! 工具执行时间和每次请求的 TTFT 都不进分母；分子优先用 provider 上报的
-//! `usage.output_tokens`，缺失时才回退到字符估算。
+//! 请求进行中按模型估算，结束后用供应商用量校准。时间一律取事件时间戳，
+//! 避免 UI 批量消费积压的增量时将整批记成同一毫秒。
+//! 一轮内累加有效请求的输出量和生成时间，工具执行与重试退避不入账。
+
+use std::collections::VecDeque;
 
 use mizar_llm_types::TokenUsage;
 
@@ -18,7 +14,12 @@ const CHARS_PER_TOKEN_CJK: f64 = 1.4;
 const CHARS_PER_TOKEN_OTHER: f64 = 2.0;
 
 /// 短于该跨度的投递不是可靠的解码样本。
-pub const MIN_TPS_DECODE_MS: u128 = 500;
+pub const MIN_TPS_DECODE_MS: u128 = 100;
+const LIVE_MIN_MS: u128 = 2_000;
+const MAX_TPS: f64 = 10_000.0;
+const MIN_REPLIES: usize = 3;
+const MAX_MODELS: usize = 256;
+const MAX_MARKS: usize = 65_536;
 
 /// 估算一段文本的 token 数，**保留小数**。
 ///
@@ -74,146 +75,311 @@ fn is_dense_script(code_point: u32) -> bool {
     )
 }
 
-/// 一次进行中的模型调用步：首个 token 的边界与流式估算量。
+/// 按供应商与模型隔离。只在请求结束时更新，流式增量使用步开始时的快照。
 #[derive(Debug, Clone, Default)]
-struct OpenStep {
-    first_token_ms: Option<u128>,
-    estimate: f64,
+struct ModelRate {
+    key: (String, String),
+    bytes: u128,
+    tokens: u128,
+    replies: usize,
 }
 
-/// 一轮对话的解码吞吐折叠。
-///
-/// 所有时间都来自事件自带的时间戳，不用事件消费时刻：UI 主循环会把积压的
-/// delta 一次性排空，用消费时刻会把一整批 delta 算作零耗时。
+/// 记录有效内容的累计字节数。同毫秒的增量合并，超长响应放弃突发检测。
+#[derive(Debug, Clone, Default)]
+struct Flow {
+    marks: Vec<(u128, usize)>,
+    bytes: usize,
+}
+
+impl Flow {
+    fn add(&mut self, ts: u128, bytes: usize) {
+        self.bytes += bytes;
+        if let Some((last, total)) = self.marks.last_mut()
+            && *last == ts
+        {
+            *total = self.bytes;
+        } else if self.marks.len() <= MAX_MARKS {
+            self.marks.push((ts, self.bytes));
+        }
+    }
+
+    // 中间 80% 字节的到达跨度折算到整段，若不到回答窗口的 1/4，
+    // 很可能看到的是网关集中释放缓冲的速度。
+    fn burst(&self, window: u128) -> bool {
+        if self.marks.is_empty() || self.marks.len() > MAX_MARKS {
+            return false;
+        }
+        let at = |threshold| self.marks[self.marks.partition_point(|&(_, n)| n < threshold)].0;
+        let span = at(self.bytes - self.bytes / 10).saturating_sub(at(self.bytes.div_ceil(10)));
+        (span * 10 / 8).max(1) * 4 < window
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct OpenStep {
+    first: Option<u128>,
+    first_delta: Option<u128>,
+    first_reasoning: Option<u128>,
+    last_reasoning: Option<u128>,
+    reasoning_bytes: usize,
+    summary: bool,
+    answer_start: Option<u128>,
+    flow: Flow,
+    bytes: usize,
+    fallback: f64,
+    ratio: Option<f64>,
+}
+
+impl OpenStep {
+    fn estimate(&self) -> f64 {
+        self.ratio
+            .map_or(self.fallback, |rate| self.bytes as f64 * rate)
+    }
+
+    fn add(&mut self, text: &str, ts: u128, reasoning: bool) {
+        self.first.get_or_insert(ts);
+        self.first_delta.get_or_insert(ts);
+        self.bytes += text.len();
+        if self.ratio.is_none() {
+            self.fallback += estimate_tokens_fraction(text);
+        }
+        if reasoning {
+            self.first_reasoning.get_or_insert(ts);
+            self.last_reasoning = Some(ts);
+            self.reasoning_bytes += text.len();
+            self.answer_start = None;
+        } else if self.answer_start.is_none() {
+            // 推理后重新计量回答段，避免长时间思考被误判为缓冲。
+            self.answer_start = Some(ts);
+            self.flow.marks.clear();
+            self.flow.bytes = 0;
+        }
+        self.flow.add(ts, text.len());
+    }
+
+    fn decode(&self, start: Option<u128>, end: u128, usage: Option<TokenUsage>) -> Option<Sample> {
+        let first = self.first?;
+        let reasoning = usage.and_then(|u| u.reasoning_tokens).unwrap_or(0);
+        let output = usage.map_or(0, |u| u.output_tokens);
+        if reasoning > output || (output == 0 && self.bytes == 0) {
+            return None;
+        }
+        // 推理未流出、仅有短摘要或一次性返回时，不能把全部推理量摊到正文上。
+        let reasoning_ms = self
+            .last_reasoning
+            .zip(self.first_reasoning)
+            .map_or(0, |(last, first)| last.saturating_sub(first));
+        let hidden = self.summary
+            || (reasoning > 0
+                && ((self.reasoning_bytes as u64) < reasoning || reasoning_ms < MIN_TPS_DECODE_MS));
+        let from = if hidden { start? } else { first };
+        let elapsed = end.checked_sub(from)?;
+        let wait = first.checked_sub(start.unwrap_or(first))?;
+        if elapsed < MIN_TPS_DECODE_MS || (elapsed < 1000 && !hidden && wait > 4 * elapsed) {
+            return None;
+        }
+        let answer = if reasoning > 0 || self.first_reasoning.is_some() {
+            self.answer_start.unwrap_or(first)
+        } else {
+            first
+        };
+        let tail = end.checked_sub(answer)?;
+        if self.flow.burst(tail)
+            || (reasoning > 0
+                && (output - reasoning) as u128 * answer.saturating_sub(first)
+                    > 20 * reasoning as u128 * tail)
+        {
+            return None;
+        }
+        let tokens = if output > 0 {
+            output as f64
+        } else {
+            self.estimate()
+        };
+        let sample = Sample {
+            tokens,
+            elapsed,
+            measured: output > 0,
+            hidden,
+        };
+        (tokens > 0.0 && sample.rate() <= MAX_TPS).then_some(sample)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Sample {
+    tokens: f64,
+    elapsed: u128,
+    measured: bool,
+    hidden: bool,
+}
+
+impl Sample {
+    fn rate(self) -> f64 {
+        self.tokens * 1000.0 / self.elapsed as f64
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TpsLedger {
-    rate: Option<f64>,
-    /// 进入本轮前的读数：本轮没有可测量样本时恢复它，而不是留空或归零。
-    rate_before_turn: Option<f64>,
-    /// 已归入分母的步解码耗时（毫秒），跨步累加。
-    decode_ms: u128,
-    /// 已归入分子的输出 token 数，跨步累加。
-    decode_tokens: f64,
-    sampled: bool,
+    models: VecDeque<ModelRate>,
+    model: Option<(String, String)>,
     open: Option<OpenStep>,
+    live: Option<f64>,
+    completed: Option<Sample>,
+    previous: Option<Sample>,
 }
 
 impl TpsLedger {
-    /// 当前读数（tok/s）。没有可靠样本时为 `None`。
     pub fn rate(&self) -> Option<f64> {
-        self.rate
+        // 新请求尚未积累足够内容时，不将上一轮的读数显示成当前速度。
+        if self.open.is_some() {
+            self.live
+        } else {
+            self.completed.or(self.previous).map(Sample::rate)
+        }
     }
 
-    /// 清空账本（切换会话时用）。
+    pub fn is_estimated(&self) -> bool {
+        if self.open.is_some() {
+            self.live.is_some()
+        } else {
+            self.completed
+                .or(self.previous)
+                .is_some_and(|s| !s.measured)
+        }
+    }
+
+    /// 会话切换只保留模型的累计字节和 token 比例。
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            models: std::mem::take(&mut self.models),
+            ..Self::default()
+        };
     }
 
-    /// 开启新一轮：跨步合计归零，先留住旧读数作为本轮无样本时的回退。
     pub fn on_turn_start(&mut self) {
-        self.rate_before_turn = self.rate;
-        self.decode_ms = 0;
-        self.decode_tokens = 0.0;
-        self.sampled = false;
-        self.open = None;
+        self.previous = self.completed.take().or(self.previous);
+        self.discard_step();
     }
 
-    /// 开启新的一步模型调用：解码跨度从本步的首个 token 重新起算，
-    /// 但本轮的 `decode_ms` / `decode_tokens` 继续累加。
     pub fn on_step_start(&mut self) {
-        self.open = Some(OpenStep::default());
+        self.on_model_step_start(None);
     }
 
-    /// 退避与首字等待都不属于解码耗时，下一次尝试须从自己的首个 token 起算。
+    pub fn on_model_step_start(&mut self, key: Option<(String, String)>) {
+        self.model = key;
+        let ratio = self
+            .models
+            .iter()
+            .find(|s| Some(&s.key) == self.model.as_ref() && s.replies >= MIN_REPLIES)
+            .map(|s| s.tokens as f64 / s.bytes as f64);
+        self.open = Some(OpenStep {
+            ratio,
+            ..OpenStep::default()
+        });
+        self.live = None;
+    }
+
     pub fn reset_open_step(&mut self, _ts_ms: u128) {
-        if let Some(open) = &mut self.open {
-            *open = OpenStep::default();
-            self.restore_completed_rate();
-        }
-    }
-
-    /// 记录本步首个 token 的时间边界（同一步内重复到达只认第一次）。
-    pub fn on_first_token(&mut self, ts_ms: u128) {
-        if let Some(open) = &mut self.open {
-            open.first_token_ms.get_or_insert(ts_ms);
-        }
-    }
-
-    /// 喂入一个流式增量。首次增量自身也建立边界，以覆盖没有独立首 token 事件的后端。
-    pub fn on_token_delta(&mut self, text: &str, ts_ms: u128) {
-        let estimate = estimate_tokens_fraction(text);
-        if estimate <= 0.0 {
-            return;
-        }
-        let (elapsed, total_estimate) = {
-            let Some(open) = &mut self.open else {
-                return;
+        if let Some(step) = &mut self.open {
+            *step = OpenStep {
+                ratio: step.ratio,
+                ..OpenStep::default()
             };
-            let first = *open.first_token_ms.get_or_insert(ts_ms);
-            open.estimate += estimate;
-            (ts_ms.saturating_sub(first), open.estimate)
-        };
-        if elapsed <= MIN_TPS_DECODE_MS {
-            return;
         }
-        self.publish(
-            self.decode_ms + elapsed,
-            self.decode_tokens + total_estimate.ceil(),
-        );
+        self.live = None;
     }
 
-    /// 一步结束：落入本步的真实解码跨度，并用 provider 的 usage 定案。
-    ///
-    /// 只有同时具备首 token 与合法用量的步才贡献分子；有跨度但没有 token 数
-    /// （隐藏生成、或后端不报用量且没有内容）时保留跨度而不采样零速率。
-    pub fn on_step_end(&mut self, ts_ms: u128, usage: Option<TokenUsage>) {
-        let Some(open) = self.open.take() else {
-            return;
-        };
-        let Some(first) = open.first_token_ms else {
-            return;
-        };
-        let elapsed = ts_ms.saturating_sub(first);
-        if elapsed <= MIN_TPS_DECODE_MS {
-            return;
-        }
-        let tokens = usage
-            .map(|u| u.output_tokens as f64)
-            .or_else(|| (open.estimate > 0.0).then(|| open.estimate.ceil()));
-        self.decode_ms += elapsed;
-        if let Some(tokens) = tokens {
-            self.decode_tokens += tokens;
-            self.sampled = true;
-            self.publish(self.decode_ms, self.decode_tokens);
-        }
-    }
-
-    /// 一轮结束：取整轮加权读数作为历史样本。
-    ///
-    /// 返回 `Some(rate)` 表示本轮有可测量样本；`None` 表示没有，
-    /// 此时读数回退到进入本轮前的值。
-    pub fn on_turn_end(&mut self) -> Option<f64> {
+    pub fn discard_step(&mut self) {
         self.open = None;
-        self.restore_completed_rate()
+        self.live = None;
     }
 
-    fn restore_completed_rate(&mut self) -> Option<f64> {
-        if self.sampled && self.decode_ms > 0 {
-            let rate = self.decode_tokens / (self.decode_ms as f64 / 1000.0);
-            self.rate = Some(rate);
-            return Some(rate);
+    pub fn on_first_token(&mut self, ts_ms: u128) {
+        if let Some(step) = &mut self.open {
+            step.first.get_or_insert(ts_ms);
         }
-        self.rate = self.rate_before_turn;
-        None
     }
 
-    fn publish(&mut self, decode_ms: u128, tokens: f64) {
-        if decode_ms == 0 {
+    pub fn on_token_delta(&mut self, text: &str, ts_ms: u128) {
+        self.delta(text, ts_ms, false);
+    }
+
+    pub fn on_reasoning_delta(&mut self, text: &str, ts_ms: u128, summary: bool) {
+        if let Some(step) = &mut self.open {
+            step.summary |= summary;
+        }
+        self.delta(text, ts_ms, true);
+    }
+
+    fn delta(&mut self, text: &str, ts: u128, reasoning: bool) {
+        let Some(step) = &mut self.open else { return };
+        if text.is_empty() {
             return;
         }
-        let rate = tokens / (decode_ms as f64 / 1000.0);
-        if rate.is_finite() {
-            self.rate = Some(rate);
+        step.add(text, ts, reasoning);
+        let elapsed = ts.saturating_sub(step.first_delta.unwrap_or(ts));
+        if elapsed >= LIVE_MIN_MS {
+            let rate = step.estimate() * 1000.0 / elapsed as f64;
+            self.live = (rate > 0.0 && rate <= MAX_TPS).then_some(rate);
         }
+    }
+
+    pub fn on_step_end(&mut self, ts_ms: u128, usage: Option<TokenUsage>) {
+        self.finish_step(None, ts_ms, usage);
+    }
+
+    /// 只返回可入历史的单步实测值。缺少 usage 的估算只用于显示。
+    pub fn finish_step(
+        &mut self,
+        start: Option<u128>,
+        end: u128,
+        usage: Option<TokenUsage>,
+    ) -> Option<f64> {
+        self.live = None;
+        let step = self.open.take()?;
+        let sample = step.decode(start, end, usage)?;
+        if !sample.measured {
+            if self.completed.is_none_or(|s| !s.measured) {
+                self.completed = Some(sample);
+            }
+            return None;
+        }
+        // 隐藏推理缺少对应字节，不参与可见内容的比例学习。
+        if !sample.hidden
+            && step.bytes > 0
+            && let Some(output) = usage.map(|u| u.output_tokens)
+            && let Some(key) = self.model.take()
+        {
+            let mut stats = self
+                .models
+                .iter()
+                .position(|s| s.key == key)
+                .and_then(|i| self.models.remove(i))
+                .unwrap_or(ModelRate {
+                    key,
+                    ..ModelRate::default()
+                });
+            stats.bytes += step.bytes as u128;
+            stats.tokens += u128::from(output);
+            stats.replies += 1;
+            self.models.push_front(stats);
+            self.models.truncate(MAX_MODELS);
+        }
+        if let Some(total) = &mut self.completed
+            && total.measured
+        {
+            total.tokens += sample.tokens;
+            total.elapsed += sample.elapsed;
+        } else {
+            self.completed = Some(sample);
+        }
+        Some(sample.rate())
+    }
+
+    pub fn on_turn_end(&mut self) -> Option<f64> {
+        self.discard_step();
+        self.completed.filter(|s| s.measured).map(Sample::rate)
     }
 }

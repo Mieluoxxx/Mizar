@@ -1,11 +1,11 @@
 ---
-title: 会话持久化、压缩剪枝与轨迹观测
-description: 宽容 JSONL 单会话存储、SHA-256 Blob 图片外置、/tree 分叉、热缓存感知剪枝与 B-5 压缩、/trace 与 --trace-out。
+title: 会话持久化、分段交接与轨迹观测
+description: 宽容 JSONL 单会话存储、SHA-256 Blob 图片外置、/tree 分叉、mizar-handoff 分段交接与 0-LLM 闲置封段、/trace 与 --trace-out。
 group: core-concepts
 order: 4
 ---
 
-Mizar 将每轮用户提示、模型输出、工具参数与返回结果都记录为只追加事件流（`SessionEvent`），并在此之上构建了宽容 JSONL 持久化、断点恢复、树形分叉、热缓存感知压缩与三泳道性能剖析五套能力。
+Mizar 将每轮用户提示、模型输出、工具参数与返回结果都记录为只追加事件流（`SessionEvent`），并在此之上构建了宽容 JSONL 持久化、断点恢复、树形分叉、热缓存感知分段交接与三泳道性能剖析五套能力。
 
 <DiagramEmbed
   id="session-trace"
@@ -36,7 +36,7 @@ Mizar 已用**主模型原生 `handoff` 工具**彻底取代旁路摘要压缩�
    - **热缓存与 8k 热尾保护**：对于启用缓存的 OpenAI Responses、具备推理能力的 Anthropic Messages，或历史中仍包含 Responses 回放 / 签名 `thinking` 块的会话，常规步前处于**热缓存保护期**，不改写旧回执；其余会话也会保留最近 **`8,000` Token 热尾**不动（仅闲置超过 `90` 分钟冷缓存后清仓）。通过向事件流追加轻量 `SessionEvent::ToolResultPrune` 标记实现，既有历史永不原地修改。
 2. **分段交接与可逆回读（`mizar-handoff`）**：
    - **窗口计算优先级**：`--context-window` > `MIZAR_CONTEXT_WINDOW` > 模型目录 `contextWindow` > `handoff.defaultContextWindow` > `128,000`；可由 `handoff.maxContextTokens` 设软上限。
-   - **三类触发全走统一 `Handoff` 节点**：① 主模型完成阶段任务时主动调用常驻 `handoff` 工具（带 `title` / `tags` / `summary` / `next_step`）；② 水位达到 `75%` 注入一次软提醒，达到 `90%` 通过 `ToolChoice::Named("handoff")` 强制当步交接并自动关闭当步 thinking（100% 吃热缓存前缀），`/compact [focus]` 底层同样复刻热缓存前缀单步调用 `handoff`；③ 物理撞穿 HTTP 400 溢出或弱端点连续无视强制工具时，纯本地 0-LLM 生成确定性 `Emergency` 交接单瞬间解卡。
+   - **四类触发全走统一 `Handoff` 节点**：① 主模型完成阶段任务时主动调用常驻 `handoff` 工具（带 `title` / `tags` / `summary` / `next_step`）；② 水位达到 `75%` 注入一次软提醒，达到 `90%` 通过 `ToolChoice::Named("handoff")` 强制当步交接并自动关闭当步 thinking（100% 吃热缓存前缀），`/compact [focus]` 底层同样复刻热缓存前缀单步调用 `handoff`；③ **0-LLM 闲置自动封段（`IdleSeal`）**：当会话闲置超过 `handoff.idleSealMinutes`（默认 `60` 分钟，`0` 关闭）且未封存旧历史估算达到 `handoff.idleSealMinTokens`（默认 `20,000` tokens）时，新一轮用户输入前（`agent/prepare-turn`）自动 0-LLM 原地封存旧段，省去冷缓存前缀重算；④ 物理撞穿 HTTP 400 溢出或弱端点连续无视强制工具时，纯本地 0-LLM 生成确定性 `Emergency` 交接单瞬间解卡。
    - **`session://current` 回读与写前护栏**：原始日志一字不删，新上下文顶部渲染 `<mizar-segments>` 章节目录 + `<mizar-digest>` 代码提取硬事实 + `<mizar-handoff-note>`；模型可用 `read("session://current#index")` 或 `read("session://current#seg-001?detail=tools|full")` 按需回读历史。挂载在 `tools/pre-execute` 的 **`FileGuardTracker`** 会忽略 `session://` 并继续拦截对已封存大文件的盲目整文件 `write` 覆写。
 
 ## `/trace` 剖析器与 `--trace-out` 结构化导出

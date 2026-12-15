@@ -30,7 +30,7 @@ Implemented by `ApprovalGatePlugin` (`mizar-client`) on the `tools/pre-execute` 
 Project settings cannot relax global `ask`, tool allowlists or workspace restrictions. Under `ask`, exec starts normally but denies non-read-only calls at execution time. Use `--no-approve` for a trusted run only. Neither approval flag changes the settings file. Read-only mode disables MCP and codemode; `--only-mcp` explicitly adds selected servers, which may expose mutating tools.
 
 - **Activation**: Pass `--approve` on launch, set `ui.approvalMode: "ask"`, or toggle interactively via `/approval ask` (`/approval auto` restores auto-run).
-- **Gated Tools**: Read-only tools (`read`, `grep`, `find`) run without prompts. Every mutating or execution tool — **`write`, `edit`, `bash`, `codemode`, and mutating MCP tools** — requires approval (including nested mutating tool calls triggered inside `codemode`).
+- **Gated Tools**: Read-only tools (`read`, `grep`, `find`, `handoff`, `tool_search`, and `job` with `list`/`status`/`read`/`wait`) run without prompts. Every mutating or execution tool — **`write`, `edit`, `bash` (including background mode, displaying background intent and deadline), `job.kill`, `codemode`, and mutating MCP tools** — requires approval (including nested mutating tool calls triggered inside `codemode`).
 - **Four Approval Actions**:
   1. **Allow once**: Approve this single invocation.
   2. **Always allow tool**: Whitelist this tool name for the current session.
@@ -46,7 +46,7 @@ Project settings cannot relax global `ask`, tool allowlists or workspace restric
 Across `mizar bridge`, headless `exec`, and interactive sessions, the core runtime adds data-plane leak protection:
 
 - **Per-Session Workspace & Env Isolation (`session.configure`)**: Independent sessions inside one `mizar bridge` process can each bind distinct `cwd`, `restrictToWorkspace`, `extraDirs`, and `env`; built-in coding tools resolve paths and workspace boundaries dynamically per session.
-- **Kernel-Level `secretEnv` Redaction**: Secrets injected via `session.configure` (`secretEnv`) are forwarded only to that session's subprocesses, **never persisted to JSONL**, and echoed back as key names only (`secretEnvKeys`). `ToolRuntime` centrally scrubs every tool output, streaming `ToolUpdate` preview, and `ErrorDiagnostic` (for values `>= 4` bytes) into `[secret:<KEY>]`.
+- **Kernel-Level `secretEnv` Redaction**: Secrets injected via `session.configure` (`secretEnv`) are forwarded only to that session's subprocesses, **never persisted to JSONL**, and echoed back as key names only (`secretEnvKeys`). `ToolRuntime` and `mizar-jobs` centrally scrub every tool output, streaming `ToolUpdate` preview, background job ring buffer (across chunk boundaries), and `ErrorDiagnostic` into `[secret:<KEY>]`.
 - **End-to-End `traceId` Diagnostics & Credential Scrubbing**: `mizar-llm-types::ErrorDiagnostic` assigns a unique `traceId` to every error, propagated consistently across `stderr` logs, `exec --json` results, and `bridge` JSON-RPC `error.data`, always scrubbed via `sanitize_diagnostic_text`.
 
 ## Defense-in-Depth Recipes
@@ -54,7 +54,7 @@ Across `mizar bridge`, headless `exec`, and interactive sessions, the core runti
 | Scenario | Recommended Flags / Config | Effective Guarantee |
 | :--- | :--- | :--- |
 | **Untrusted repo audit & edits** | `mizar --approve -C /path/to/repo` + `restrictToWorkspace: true` | File tools locked inside repo (symlink-safe); every `bash`/`write`/`edit`/`codemode` requires consent |
-| **Read-only code review** | `mizar --read-only -C /path/to/repo` | Reduces coding tools to `read` / `grep` / `find` |
+| **Read-only code review** | `mizar --read-only -C /path/to/repo` | Reduces active tools to `read` / `grep` / `find` / `handoff` (no `bash`, `write`, `edit`, `job`, `codemode`, or default MCP) |
 | **Code edits without shell access** | `"restrictToWorkspace": true, "excludeTools": ["bash"]` | Symlink-guarded file access with no OS command execution channel |
 | **Block dangerous MCP subsets** | `"excludeTools": ["mcp__prod__*", "*_drop_*"]` | Matched tools become `Hidden` in both LLM schemas and `codemode` |
 | **Ephemeral zero-trace run** | `mizar --isolated --no-persist -C /tmp/sandbox` | Ignores disk configs under `~/.mizar` and skips JSONL persistence under `~/.mizar/sessions` |

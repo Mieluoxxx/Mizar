@@ -259,7 +259,7 @@ impl Backend for HyperlinkBackend {
         };
         let deadline = Instant::now() + Duration::from_millis(500);
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-            // EventStream 析构时的 wake 也可能使 poll 提前返回 false。
+            // 暂停后台输入时的 wake 也可能使 poll 提前返回 false。
             if reader.poll(Some(remaining), is_position)?
                 && let Event::Csi(Csi::Cursor(Cursor::ActivePositionReport { line, col })) =
                     reader.read(is_position)?

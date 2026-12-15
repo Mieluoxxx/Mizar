@@ -55,11 +55,17 @@ impl AppState {
             }
             UiEvent::TurnStart { .. } => self.begin_turn(),
             UiEvent::TurnEnd { reason } => self.finish_turn(reason),
-            UiEvent::StepStart { ts_ms } => {
+            UiEvent::StepStart {
+                provider,
+                model,
+                ts_ms,
+            } => {
                 self.fail_unfinished_tool_drafts();
                 self.draft = Default::default();
                 self.metrics.last_step_start_ms = Some(ts_ms);
-                self.metrics.tps.on_step_start();
+                // 本轮工具执行期间用户可能已切换下一轮的模型。
+                self.metrics.tps.on_model_step_start(provider.zip(model));
+                self.sync_live_tps();
             }
             UiEvent::StepRetrying {
                 attempt,
@@ -74,6 +80,7 @@ impl AppState {
                 ts_ms,
                 outcome,
                 usage,
+                request_ms,
             } => {
                 // 正常的工具步骤先结束生成，再分批派发；排队中的调用此时仍有效。
                 if outcome != UiStepOutcome::ToolCalls {
@@ -82,11 +89,30 @@ impl AppState {
                 }
                 self.metrics.last_step_start_ms = None;
                 self.close_streaming_assistant();
+                if matches!(
+                    outcome,
+                    UiStepOutcome::Cancelled | UiStepOutcome::Error { .. }
+                ) {
+                    self.metrics.tps.discard_step();
+                } else {
+                    let (start, end) = request_ms.map_or((None, ts_ms), |r| (Some(r.start), r.end));
+                    if let Some(rate) = self.metrics.tps.finish_step(start, end, usage) {
+                        let history = &mut self.metrics.tps_history;
+                        history.push(rate);
+                        if history.len() > 32 {
+                            history.remove(0);
+                        }
+                    }
+                }
                 self.last_step_outcome = Some((step, outcome));
-                self.metrics.tps.on_step_end(ts_ms, usage);
+                self.refresh_context_breakdown();
             }
             UiEvent::FirstToken { ts_ms } => self.record_first_token(ts_ms),
-            UiEvent::ReasoningDelta { text, ts_ms } => {
+            UiEvent::ReasoningDelta {
+                text,
+                ts_ms,
+                summary,
+            } => {
                 let busy = self.is_busy();
                 let (idx, item) = self.ensure_open_assistant();
                 let len = if let ChatItem::Assistant { reasoning, .. } = item {
@@ -101,7 +127,8 @@ impl AppState {
                 self.metrics
                     .reveal
                     .observe(RevealSlot::AssistantReasoning(idx), len, busy);
-                self.metrics.tps.on_token_delta(&text, ts_ms);
+                self.metrics.tps.on_reasoning_delta(&text, ts_ms, summary);
+                self.sync_live_tps();
             }
             UiEvent::TextDelta { text, ts_ms } => {
                 let busy = self.is_busy();
@@ -117,13 +144,26 @@ impl AppState {
                     .reveal
                     .observe(RevealSlot::AssistantText(idx), len, busy);
                 self.metrics.tps.on_token_delta(&text, ts_ms);
+                self.sync_live_tps();
             }
             UiEvent::ToolCallDraft {
                 call_id,
                 name,
                 arguments_delta,
-                ..
+                ts_ms,
             } => {
+                // 每个草稿增量都携带完整工具名；只计算新增的后缀。最终 ToolCall 不再计数。
+                let suffix = match self.tool_call_index(&call_id).map(|i| &self.items[i]) {
+                    Some(ChatItem::ToolCall {
+                        name: old,
+                        status: ToolState::Drafting,
+                        ..
+                    }) => name.strip_prefix(old).unwrap_or(&name),
+                    _ => &name,
+                };
+                self.metrics.tps.on_token_delta(suffix, ts_ms);
+                self.metrics.tps.on_token_delta(&arguments_delta, ts_ms);
+                self.sync_live_tps();
                 self.apply_tool_arguments(call_id, name, arguments_delta, ToolState::Drafting);
             }
             UiEvent::ToolCallDraftId {
@@ -261,6 +301,19 @@ impl AppState {
         }
     }
 
+    // 高频增量只更新速度，避免每个分片都重建整个上下文快照。
+    fn sync_live_tps(&mut self) {
+        let ctx = &mut self.side_panel_data.context;
+        let rate = self.metrics.tps.rate();
+        let estimated = self.metrics.tps.is_estimated();
+        if ctx.tps != rate || ctx.tps_estimated != estimated {
+            ctx.tps = rate;
+            ctx.tps_estimated = estimated;
+            self.side_panel
+                .tab_changed(crate::side_panel::SidePanelTab::Context);
+        }
+    }
+
     fn begin_turn(&mut self) {
         let preserved_handoff = match &mut self.activity {
             ActivityState::Agent { handoff_status, .. } => handoff_status.take(),
@@ -329,12 +382,7 @@ impl AppState {
             UiTurnEndReason::Error { .. } => {}
         }
         self.last_turn_end_reason = Some(reason);
-        if let Some(tps) = self.metrics.tps.on_turn_end() {
-            self.metrics.tps_history.push(tps);
-            if self.metrics.tps_history.len() > 32 {
-                self.metrics.tps_history.remove(0);
-            }
-        }
+        self.metrics.tps.on_turn_end();
         self.refresh_context_breakdown();
     }
 

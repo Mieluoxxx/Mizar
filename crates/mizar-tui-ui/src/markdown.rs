@@ -14,6 +14,7 @@ mod code;
 mod highlight;
 mod inline;
 mod links;
+mod mermaid;
 mod streaming;
 mod table;
 mod tree;
@@ -23,6 +24,7 @@ pub use block::render_markdown_rich;
 pub(crate) use block::render_with_view;
 pub(crate) use code::{CopySource, selected_code};
 pub use inline::{parse_inline_rich, render_inline_line_rich, wrap_spans_with_bare_links};
+pub(crate) use mermaid::DiagramHeader;
 
 pub(crate) use streaming::StreamingMarkdown;
 pub(crate) use table::{clip_spans_to_width, spans_display_width};
@@ -32,8 +34,9 @@ use inline::parse_inline_segments;
 use links::{make_direct_link_span, try_parse_angle_autolink, try_parse_bare_url, try_parse_link};
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct MarkdownView {
+pub(crate) struct MarkdownView<'a> {
     pub thinking: bool,
+    pub show_source: &'a [(bool, usize)],
     pub mode: mizar_client_core::InteractionMode,
 }
 
@@ -43,6 +46,7 @@ pub struct RenderedLine {
     pub line: Line<'static>,
     pub soft_wrapped: bool,
     pub links: Vec<LineLink>,
+    pub(crate) diagram: Option<Box<DiagramHeader>>,
     pub(crate) copy: CopySource,
 }
 
@@ -67,6 +71,7 @@ impl RenderedLine {
             line,
             soft_wrapped: false,
             links: Vec::new(),
+            diagram: None,
             copy: Default::default(),
         }
     }

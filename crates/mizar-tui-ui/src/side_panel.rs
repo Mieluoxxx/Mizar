@@ -549,9 +549,10 @@ fn build_context_lines(
         ui_text("实时生成仪表", "Generation"),
         Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
     )));
+    let prefix = if ctx.tps_estimated { "≈" } else { "" };
     let tps_str = ctx
         .tps
-        .map(|v| format!("{v:.1} tok/s"))
+        .map(|v| format!("{prefix}{v:.1} tok/s"))
         .unwrap_or_else(|| "-".to_string());
     let tps_col = match ctx.tps {
         Some(v) if v >= 50.0 => theme.success,
@@ -566,7 +567,26 @@ fn build_context_lines(
             Style::default().fg(tps_col).add_modifier(Modifier::BOLD),
         ),
     ]));
-    if !ctx.tps_history.is_empty() {
+    if let Some(median) = ctx.tps_median() {
+        let n = ctx.tps_history.len();
+        out.push(Line::from(vec![
+            Span::styled(
+                ui_text("中位数 ", "Median "),
+                Style::default().fg(theme.text_muted),
+            ),
+            Span::styled(
+                format!("{median:.1} tok/s"),
+                Style::default().fg(theme.text),
+            ),
+            Span::styled(
+                if n == 1 {
+                    ui_text(" · 1 次", " · 1 call").to_owned()
+                } else {
+                    ui_format!(" · {n} 次", " · {n} calls")
+                },
+                Style::default().fg(theme.text_dim),
+            ),
+        ]));
         let spark = unicode_sparkline(&ctx.tps_history, width.saturating_sub(7).max(6));
         out.push(Line::from(vec![
             Span::styled("      ", Style::default().fg(theme.text_dim)),

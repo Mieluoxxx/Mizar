@@ -293,7 +293,11 @@ where
     sub.on(
         EVENT_AGENT_STEP_START,
         |ev: &AgentStepStartEvent| &ev.session.id,
-        |ev| ClientEvent::StepStart { ts_ms: ev.ts_ms },
+        |ev| ClientEvent::StepStart {
+            provider: ev.provider.clone(),
+            model: ev.model.clone(),
+            ts_ms: ev.ts_ms,
+        },
     )?;
     sub.on(
         EVENT_AGENT_RETRY,
@@ -320,6 +324,7 @@ where
             step: ev.step,
             ts_ms: ev.ts_ms,
             outcome: to_ui_step_outcome(&ev.outcome),
+            request_ms: ev.request_ms.clone(),
             usage: ev.usage,
         },
     )?;
@@ -335,6 +340,7 @@ where
         EVENT_AGENT_REASONING_DELTA,
         |ev: &AgentReasoningDeltaEvent| &ev.session.id,
         |ev| ClientEvent::ReasoningDelta {
+            summary: ev.summary,
             text: ev.text.clone(),
             ts_ms: ev.ts_ms,
         },

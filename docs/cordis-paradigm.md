@@ -2,7 +2,7 @@
 
 > **论文出处**：Yifan Shi（北京大学 / DeepSeek-AI）, Wei Zhang（北京大学）, Tianyi Cui（DeepSeek-AI），***A Programming Paradigm for Spatiotemporal Composability***，[arXiv:2608.25512](https://arxiv.org/abs/2608.25512)。
 >
-> 本文档提炼原论文的核心思想、形式化不变量与工程推论，并将其映射到 Mizar 的 `crates/cordis` 及 32-Crate 插件主线，作为人类与 AI 维护者理解与演进架构的权威依据。
+> 本文档提炼原论文的核心思想、形式化不变量与工程推论，并将其映射到 Mizar 的 `crates/cordis` 及 34-Crate 插件主线，作为人类与 AI 维护者理解与演进架构的权威依据。
 
 ---
 
@@ -102,7 +102,7 @@
 
 ## 四、论文概念 ↔ Mizar 源码映射与维护红线
 
-Mizar 曾在 `v0.2.2`（`5d4faf3` / `00f1dc5`）尝试过“10-Crate 拍扁 + 静态 `MizarRuntime` 退出 `cordis`”，随后在 `v0.2.3`（`6b6e39e`, PR #51）明确回归 33/34-Crate Cordis 主线。**今后演进必须忠于 Cordis 范式，把力气花在补齐论文不变量与 Rust 类型化表达上，而非拆除 Cordis。**
+Mizar 曾在 `v0.2.2`（`5d4faf3` / `00f1dc5`）尝试过“10-Crate 拍扁 + 静态 `MizarRuntime` 退出 `cordis`”，随后在 `v0.2.3`（`6b6e39e`, PR #51）明确回归 Cordis 主线并演进至当前 34-Crate 拓扑。**今后演进必须忠于 Cordis 范式，把力气花在补齐论文不变量与 Rust 类型化表达上，而非拆除 Cordis。**
 
 | 论文概念（章节） | Mizar 现有映射 | 当前成熟度与演进方向 |
 | :--- | :--- | :--- |
@@ -110,7 +110,7 @@ Mizar 曾在 `v0.2.2`（`5d4faf3` / `00f1dc5`）尝试过“10-Crate 拍扁 + �
 | **Reactive Coeffects `inject` / `provide`**（§3.2, §5.1.2） | `crates/cordis/src/{reflect,service}.rs` + 各 crate `*ContextExt` | 已具备严格 `Active` 校验、基于 `reg_id` 的精准撤销与 `epoch` 计算、`Service` / `ServicePlugin<S>` 抽象，以及论文 §6.4 推荐的 Rust 扩展 trait（`*ContextExt`）强类型访问 |
 | **Commutativity Witness**（§3.4.2 Def. 46） | `ReflectService`（`reg_id`）、`LlmRuntime`（`id`）、`ToolRuntime` | `ReflectService` 与 `LlmRuntime` 撤销严格比对注册编号，避免按裸名称误删覆盖后的新注册；支持热重载的注册表应统一遵守此原则 |
 | **`isolate` / `intercept`**（§3.2.3, §4.4, §6.3） | `crates/cordis/src/{context,fiber,reflect}.rs`（`isolate`、`realm_of`） | 已落地创建时固定的服务隔离域表（`(name, realm)` 键，仅同域通知，`provisions` 与注入快照分离）；`intercept` 暂不提前建空壳，待业务需要服务层合并语义时再补 |
-| **Service Broker & Cross-Process**（§6.2, §6.7） | `LlmRuntime`、`ToolRuntime`、`SkillRegistry`、`mizar-bridge`、`mizar-tui` | 已契合 Broker 模型；`mizar-bridge` 复用 `AgentSpinePlugin` 并将单条连接挂载在 `try_scope("bridge-connection")` 专属子 `Fiber` 作用域；`mizar-tui` / `mizar-client` 的长驻订阅后续可继续收拢到子作用域 |
+| **Service Broker & Cross-Process**（§6.2, §6.7） | `LlmRuntime`、`ToolRuntime`、`SkillRegistry`、`mizar-bridge`、`mizar-acp`、`mizar-tui` | 已契合 Broker 模型；`mizar-bridge` 与 `mizar-acp` 分别将单条连接挂载在 `try_scope("bridge-connection")` / `try_scope("acp-connection")` 专属子 `Fiber` 作用域（`mizar-acp` 同时用 `isolate("mcp", ...)` 隔离会话级 MCP）；`mizar-tui` 也已建立 `tui-session` 子作用域集中回收每次交互式运行的订阅与插件 |
 | **Component Loader & Reconciliation**（§5.2.1） | `mizar-agent-spine`（`AgentSpinePlugin`） | 统一装配核心服务与受管扩展；通过 `identity` 与配置控制插件集合，保持声明式加载边界清晰 |
 | **System Boundary（Emission）**（§6.1） | `mizar-session-jsonl`（写线程 + `lease.rs`）、`mizar-bridge` stdio 帧、文件工具 | 外部落盘与副作用不在 Fiber 回滚保证内，由显式 `flush` / `shutdown` 屏障、OS 内核 `flock` 写租约（`File::try_lock()` + `dev/ino` 校验，对齐 DeepSeek Harness `lease.ts`）与 `tools/pre-execute` 守卫兜底 |
 

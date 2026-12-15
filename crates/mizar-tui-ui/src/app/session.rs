@@ -46,6 +46,7 @@ impl AppState {
             tool_tokens: ((est(tool_chars) as f64) * scale).round() as u64,
             context_window: self.active_context_window(),
             tps: self.metrics.tps.rate(),
+            tps_estimated: self.metrics.tps.is_estimated(),
             ttft_ms: self.metrics.last_ttft_ms,
             tps_history: self.metrics.tps_history.clone(),
             ttft_history: self.metrics.ttft_history.clone(),
