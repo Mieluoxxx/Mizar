@@ -1,6 +1,6 @@
 //! 轨迹领域模型：原始边界事件、纯折叠账本记录、全会话统计与检测告警结构。
 
-use mizar_llm_types::{TokenUsage, ToolCall};
+use mizar_llm_types::{NestedToolCall, TokenUsage, ToolCall};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -75,6 +75,8 @@ pub enum TraceEventKind {
     },
     ToolResult {
         tool_call_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        nested_calls: Vec<NestedToolCall>,
         name: String,
         content: String,
         #[serde(default)]
@@ -166,6 +168,8 @@ pub struct TrajectoryRecord {
     pub call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nested_calls: Vec<NestedToolCall>,
     pub started_at_ms: Option<u128>,
     /// 未落定记录保持 `None`，不伪造耗时。
     pub duration_ms: Option<u64>,

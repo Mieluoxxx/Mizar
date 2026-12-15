@@ -200,6 +200,7 @@ impl AppState {
                 }
                 SessionReplayItem::ToolResult {
                     tool_call_id,
+                    details,
                     content,
                     is_error,
                 } => {
@@ -219,11 +220,17 @@ impl AppState {
                         } else {
                             ToolState::Done
                         };
-                        *output_preview =
-                            summarize_tool_result(&matched_name, &content, None, is_error);
+                        *output_preview = summarize_tool_result(
+                            &matched_name,
+                            &content,
+                            details.as_ref(),
+                            is_error,
+                        );
                     }
                     let inline_meta = (!matched_name.is_empty())
-                        .then(|| extract_inline_meta(&matched_name, &content, None, is_error))
+                        .then(|| {
+                            extract_inline_meta(&matched_name, &content, details.as_ref(), is_error)
+                        })
                         .flatten();
                     let ext = self.tool_extras.entry(tool_call_id).or_default();
                     ext.full_content = content;

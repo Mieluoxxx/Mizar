@@ -1,8 +1,10 @@
 //! 固定声明；可变目录仅在沙箱内按需读取。
 use mizar_tools::{ToolExposure, ToolLoadout, ToolLoadoutChanges};
 
+use crate::schema_ts::input_shape;
+
 pub const CODEMODE_TOOL_NAME: &str = "codemode";
-pub const CODEMODE_DESCRIPTION: &str = r#"Run an async JavaScript body in QuickJS (no Node, network or timers). Use await api() for the index, await api("github") for a namespace, await api("tools.github.get_me") for a compact signature (add {full:true} for details) or await describeTool("read") for metadata. Returning ALL_TOOLS can exceed the output limit. Call await tools.name(args) or tools.mcp.github.get_me({}). Failures reject. Use Promise.allSettled for independent calls. Use return for results. print(value) and console.log(...) print output and return undefined. store(key,value)/load(key) persist JSON in this session on success or exit()."#;
+pub const CODEMODE_DESCRIPTION: &str = r#"Run an async JavaScript body in QuickJS (no Node, network or timers). Use await api() for the index, await api("github") for a namespace, await api("tools.github.get_me") for a compact signature (add {full:true} for details) or await describeTool("read") for metadata. Returning ALL_TOOLS can exceed the output limit. Call await tools.name(args) or tools.mcp.github.get_me({}). Failures reject. Use Promise.allSettled for independent calls. Use return for results. print(...args) and console.log(...args) print output and return undefined. store(key,value)/load(key) persist JSON in this session on success or exit()."#;
 /// 将工具原始名转为合法 JS 标识符（如 `mcp__fff__grep` 原样可用，`-`/`.` 等替换为 `_`）。
 pub fn to_codemode_identifier(name: &str) -> String {
     let mut out: String = name
@@ -25,19 +27,60 @@ pub fn prepare_codemode_loadout(
     loadout: &ToolLoadout,
     hide_direct_in_only_mode: bool,
 ) -> ToolLoadoutChanges {
-    let hidden_declarations = if hide_direct_in_only_mode {
-        loadout
-            .declared
-            .iter()
-            .filter(|t| t.exposure == ToolExposure::Direct && t.name != CODEMODE_TOOL_NAME)
-            .map(|t| t.name.clone())
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    ToolLoadoutChanges {
-        descriptions: Default::default(),
-        hidden_declarations,
+    let mut changes = ToolLoadoutChanges::default();
+    if !hide_direct_in_only_mode {
+        return changes;
     }
+    changes.hidden_declarations = loadout
+        .declared
+        .iter()
+        .filter(|t| t.exposure == ToolExposure::Direct && t.name != CODEMODE_TOOL_NAME)
+        .map(|t| t.name.clone())
+        .collect();
+
+    // 固定顺序，只取会话可调用的本地工具。MCP 握手与远端说明不进入前缀。
+    let mut rules = Vec::new();
+    for name in [
+        "bash", "read", "write", "edit", "job", "handoff", "grep", "find",
+    ] {
+        let Some(tool) = loadout
+            .callable
+            .iter()
+            .find(|t| t.name == name && t.namespace.is_none())
+        else {
+            continue;
+        };
+        if matches!(name, "bash" | "read" | "write" | "edit") {
+            let shape = input_shape(tool);
+            if shape.len() <= 512 {
+                rules.push(format!("tools.{name}(args: {shape})"));
+                rules.extend(tool.prompt_guidelines.iter().cloned());
+                match name {
+                    "bash" => rules.push("Bash runs in the session workspace. Omit cwd. Use allowFailure for expected nonzero exits and check exit_code and output.".into()),
+                    "read" => rules.push("Image reads attach images and return metadata. Batch independent reads with const rs = await Promise.allSettled(paths.map(path => tools.read({path}))).".into()),
+                    _ => {}
+                }
+                continue;
+            }
+        }
+        let summary = tool.prompt_snippet.as_deref().unwrap_or_else(|| {
+            tool.description
+                .split_once(". ")
+                .map_or(tool.description.as_str(), |(first, _)| first)
+        });
+        let summary = summary
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(160)
+            .collect::<String>();
+        rules.push(format!("tools.{name} — {summary}"));
+    }
+    if !rules.is_empty() {
+        changes
+            .additional_guidelines
+            .insert(CODEMODE_TOOL_NAME.into(), rules);
+    }
+    changes
 }

@@ -657,11 +657,14 @@ pub fn project_session_view(
                 }
                 SessionEvent::ToolResult {
                     tool_call_id,
+                    nested_calls,
                     content,
                     is_error,
                     ..
                 } => items.push(SessionReplayItem::ToolResult {
                     tool_call_id: tool_call_id.clone(),
+                    details: (!nested_calls.is_empty())
+                        .then(|| serde_json::json!({"nested_calls": nested_calls})),
                     content: content.clone(),
                     is_error: *is_error,
                 }),

@@ -123,6 +123,7 @@ impl ExecStream {
             SessionEvent::Trace { detail } => detail,
             SessionEvent::ToolResult {
                 tool_call_id,
+                nested_calls,
                 name,
                 is_error,
                 images,
@@ -136,8 +137,12 @@ impl ExecStream {
                     .or_else(|| start.map(|s| ts.saturating_sub(s)));
                 self.tool_ms += duration.unwrap_or(0);
                 self.tool_errors += usize::from(*is_error);
-                self.emit(json!({"type": "tool_result", "step": self.step, "call_id": tool_call_id,
-                    "name": name, "is_error": is_error, "duration_ms": duration, "images": images.len()}), ts);
+                let mut event = json!({"type": "tool_result", "step": self.step, "call_id": tool_call_id,
+                    "name": name, "is_error": is_error, "duration_ms": duration, "images": images.len()});
+                if !nested_calls.is_empty() {
+                    event["nested_calls"] = json!(nested_calls);
+                }
+                self.emit(event, ts);
                 return;
             }
             _ => return,

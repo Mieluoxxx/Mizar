@@ -852,10 +852,7 @@ async fn format_mcp_tool_result(mut res: Value) -> Result<ToolOutput, BoxError> 
         images,
         is_error,
         structured_content: Some(res),
-        details: None,
-        error: None,
-        yield_turn: false,
-        skip_repeat_count: false,
+        ..ToolOutput::default()
     })
 }
 

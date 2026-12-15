@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mizar_llm::{TokenUsage, now_millis};
+use mizar_llm::{NestedToolCall, TokenUsage, now_millis};
 use mizar_session::{SessionEntry, SessionEvent, SessionTraceEvent};
 use mizar_trajectory_core::{
     RecordKind, SessionStats, TrajectoryReport, TrajectorySnapshot, preview_chars,
@@ -145,6 +145,8 @@ pub struct TraceToolResultSummary {
     pub step: Option<usize>,
     pub tool_call_id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nested_calls: Vec<NestedToolCall>,
     pub content_summary: String,
     pub original_chars: usize,
     pub truncated: bool,
@@ -438,6 +440,7 @@ pub fn build_trajectory_export(
                 step: rec.step,
                 tool_call_id: call_id,
                 name: tool_name,
+                nested_calls: rec.nested_calls.clone(),
                 content_summary: summary,
                 original_chars,
                 truncated,

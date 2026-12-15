@@ -243,6 +243,7 @@ pub fn project_entries_for_replay(entries: &[SessionEntry]) -> Vec<schema::Sessi
                 content,
                 is_error,
                 images,
+                ..
             } => {
                 let status = if *is_error {
                     schema::ToolCallStatus::Failed

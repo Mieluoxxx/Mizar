@@ -389,6 +389,20 @@ pub(super) fn build_tool_lines(
     }
 
     let mut body = tool_body(output_preview, extra);
+    // 成功时完整回执不含子调用状态，保留预览首行。旧会话无子调用元数据。
+    if name == "codemode"
+        && status == ToolState::Done
+        && inline_meta.is_some()
+        && extra.is_some_and(|e| !e.full_content.is_empty())
+        && let Some(summary) = output_preview.lines().next()
+    {
+        push_wrapped_detail_line(
+            &mut detail_lines,
+            summary.to_owned(),
+            Style::default().fg(theme.text_dim),
+            body_w,
+        );
+    }
     let script_failure = name == "codemode" && status == ToolState::Error;
     if script_failure
         && body.lines().nth(CODEMODE_FAILURE_LINES).is_some()

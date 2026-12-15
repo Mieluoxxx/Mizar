@@ -148,6 +148,7 @@ impl IncrementalFolder {
             reasoning_detail: None,
             call_id: None,
             tool_name: None,
+            nested_calls: Vec::new(),
             started_at_ms: Some(ev.ts_ms),
             duration_ms: None,
             ttft_ms: None,
@@ -381,6 +382,7 @@ impl IncrementalFolder {
             }
             TraceEventKind::ToolResult {
                 tool_call_id,
+                nested_calls,
                 name,
                 content,
                 is_error,
@@ -397,6 +399,7 @@ impl IncrementalFolder {
                     self.stats.tool_ms += dur;
                     if let Some(rec) = self.records.get_mut(pending.rec_idx) {
                         rec.output_detail = Some(content.clone());
+                        rec.nested_calls.clone_from(nested_calls);
                         rec.duration_ms = Some(dur);
                         rec.is_error = *is_error;
                         rec.blocked = *blocked;
@@ -404,6 +407,7 @@ impl IncrementalFolder {
                 } else {
                     let rec = self.push_record(ev, RecordKind::Tool, name.clone(), "tool");
                     rec.output_detail = Some(content.clone());
+                    rec.nested_calls.clone_from(nested_calls);
                     rec.call_id = Some(tool_call_id.clone());
                     rec.tool_name = Some(name.clone());
                     rec.is_error = *is_error;

@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use mizar_tool_search::{Bm25Ranker, search_index};
 use mizar_tools::truncate::slice_utf8_head;
 use mizar_tools::{
-    MAX_IMAGES_PER_MESSAGE, ToolCallContext, ToolExecution, ToolOutput, ToolRuntime, ToolUpdate,
+    MAX_IMAGES_PER_MESSAGE, NestedToolCall, NestedToolStatus, ToolCallContext, ToolExecution,
+    ToolOutput, ToolRuntime, ToolUpdate,
 };
 use rquickjs::context::EvalOptions;
 use rquickjs::prelude::{Async, Func};
@@ -54,6 +55,21 @@ pub struct CodemodeNestedCall {
     pub args_preview: String,
     pub status: String,
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocked: bool,
+}
+
+impl From<CodemodeNestedCall> for NestedToolCall {
+    fn from(call: CodemodeNestedCall) -> Self {
+        let status = call.outcome();
+        Self {
+            id: call.id,
+            name: call.name,
+            duration_ms: (status != NestedToolStatus::Unconfirmed).then_some(call.duration_ms),
+            status,
+            blocked: call.blocked,
+        }
+    }
 }
 
 fn preview_json(v: &Value, max_chars: usize) -> String {
@@ -141,34 +157,27 @@ fn format_preview_calls(calls: &[CodemodeNestedCall]) -> String {
         .join("\n")
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum NestedCallOutcome {
-    Unconfirmed = 0,
-    Failed = 1,
-    Succeeded = 2,
-}
-
-impl NestedCallOutcome {
-    fn from_status(status: &str) -> Self {
-        match status {
-            "✓" => Self::Succeeded,
-            "✗" => Self::Failed,
-            _ => Self::Unconfirmed,
+impl CodemodeNestedCall {
+    fn outcome(&self) -> NestedToolStatus {
+        match self.status.as_str() {
+            "✓" => NestedToolStatus::Succeeded,
+            "✗" => NestedToolStatus::Failed,
+            _ => NestedToolStatus::Unconfirmed,
         }
     }
+}
 
-    fn label(self) -> &'static str {
-        match self {
-            Self::Unconfirmed => "unconfirmed",
-            Self::Failed => "returned error",
-            Self::Succeeded => "returned successfully",
-        }
+fn outcome_label(status: NestedToolStatus) -> &'static str {
+    match status {
+        NestedToolStatus::Unconfirmed => "unconfirmed",
+        NestedToolStatus::Failed => "returned error",
+        NestedToolStatus::Succeeded => "returned successfully",
     }
 }
 
 fn format_outcome_counts(
-    outcomes: impl Iterator<Item = NestedCallOutcome>,
-    order: [NestedCallOutcome; 3],
+    outcomes: impl Iterator<Item = NestedToolStatus>,
+    order: [NestedToolStatus; 3],
 ) -> String {
     let mut counts = [0usize; 3];
     for outcome in outcomes {
@@ -178,7 +187,7 @@ fn format_outcome_counts(
         .into_iter()
         .filter_map(|outcome| {
             let n = counts[outcome as usize];
-            (n > 0).then(|| format!("{n} {}", outcome.label()))
+            (n > 0).then(|| format!("{n} {}", outcome_label(outcome)))
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -189,17 +198,17 @@ fn format_failure_nested_summary(calls: &[CodemodeNestedCall]) -> String {
         return "Nested calls: 0 started".to_string();
     }
 
-    let mut prioritized: Vec<(NestedCallOutcome, usize, &CodemodeNestedCall)> = calls
+    let mut prioritized: Vec<(NestedToolStatus, usize, &CodemodeNestedCall)> = calls
         .iter()
         .enumerate()
-        .map(|(idx, call)| (NestedCallOutcome::from_status(&call.status), idx, call))
+        .map(|(idx, call)| (call.outcome(), idx, call))
         .collect();
     let header_counts = format_outcome_counts(
         prioritized.iter().map(|(o, _, _)| *o),
         [
-            NestedCallOutcome::Succeeded,
-            NestedCallOutcome::Failed,
-            NestedCallOutcome::Unconfirmed,
+            NestedToolStatus::Succeeded,
+            NestedToolStatus::Failed,
+            NestedToolStatus::Unconfirmed,
         ],
     );
     let mut lines = vec![format!(
@@ -214,7 +223,7 @@ fn format_failure_nested_summary(calls: &[CodemodeNestedCall]) -> String {
             "  {}  {}  ({})",
             call.id,
             call.name,
-            outcome.label()
+            outcome_label(*outcome)
         ));
     }
 
@@ -223,9 +232,9 @@ fn format_failure_nested_summary(calls: &[CodemodeNestedCall]) -> String {
         let omitted_counts = format_outcome_counts(
             omitted.iter().map(|(o, _, _)| *o),
             [
-                NestedCallOutcome::Unconfirmed,
-                NestedCallOutcome::Failed,
-                NestedCallOutcome::Succeeded,
+                NestedToolStatus::Unconfirmed,
+                NestedToolStatus::Failed,
+                NestedToolStatus::Succeeded,
             ],
         );
         lines.push(format!(
@@ -285,8 +294,8 @@ const console = {
     error: (...args) => __host_log("error", args.map(__formatArg).join(" ")),
 };
 
-function print(v) {
-    __host_log("print", __formatArg(v));
+function print(...args) {
+    __host_log("print", args.map(__formatArg).join(" "));
 }
 
 function exit(msg) {
@@ -556,6 +565,7 @@ pub(crate) async fn run_script(
                     "tools": ids.iter().map(|&id| { let t = &cat.tools()[id]; json!({"name": t.name, "id": to_codemode_identifier(&t.name), "description": t.description}) }).collect::<Vec<_>>() }).to_string())
             })).map_err(|e| e.to_string())?;
 
+            let warned_cwd = Arc::new(AtomicBool::new(false));
             let call_fn = Function::new(
                 ctx.clone(),
                 Async(move |raw_name: String, args_json: String| {
@@ -565,6 +575,8 @@ pub(crate) async fn run_script(
                     let updates = updates.clone();
 
                     let child_cancel = nested_cancel.clone();
+                    let warned_cwd = Arc::clone(&warned_cwd);
+                    let warnings = Arc::clone(&logs_host);
                     let nested = Arc::clone(&nested_host);
                     let attachments = Arc::clone(&attachments_host);
                     let seq = Arc::clone(&seq_host);
@@ -582,12 +594,20 @@ pub(crate) async fn run_script(
                         let Ok(parsed_args) = serde_json::from_str::<Value>(&args_json) else {
                             return Ok(json!({"ok":false,"error":"Invalid JSON tool arguments"}).to_string());
                         };
+                        let tool = &catalog.tools()[id];
+                        if raw_name == "bash" && tool.namespace.is_none()
+                            && parsed_args.get("cwd").is_some()
+                            && tool.parameters.pointer("/properties/cwd").is_none()
+                            && !warned_cwd.swap(true, Ordering::Relaxed)
+                        {
+                            warnings.lock().unwrap().push("[warn] tools.bash ignores cwd and runs in the session workspace. Omit cwd or use cd inside command.".into());
+                        }
                         let args_preview = preview_json(&parsed_args, ARGS_PREVIEW_CHARS);
 
                         let (slot, preview) = {
                             let mut list = nested.lock().unwrap();
                             let slot = list.len();
-                            list.push(CodemodeNestedCall { id: call_id, name: raw_name.clone(), args_preview, status: "⏳".into(), duration_ms: 0 });
+                            list.push(CodemodeNestedCall { id: call_id, name: raw_name.clone(), args_preview, status: "⏳".into(), duration_ms: 0, blocked: false });
                             (slot, updates.as_ref().map(|_| format_preview_calls(&list)))
                         };
                         if let (Some(cb), Some(preview)) = (&updates, preview) { cb(ToolUpdate {preview, details: None}); }
@@ -609,6 +629,7 @@ pub(crate) async fn run_script(
                             if let Some(entry) = list.get_mut(slot) {
                                 entry.status = if res.is_error { "✗" } else { "✓" }.into();
                                 entry.duration_ms = elapsed;
+                                entry.blocked = res.blocked;
                                 updates.as_ref().map(|_| format_preview_calls(&list))
                             } else { None }
                         };
@@ -653,9 +674,10 @@ pub(crate) async fn run_script(
                 .catch(&ctx)
                 .map_err(|e| format!("Prelude error: {e}"))?;
 
-            let bindings = "api, tools, print, store, load, exit, console";
+            // Prelude bindings are already in the outer scope. A parameterless body lets
+            // a script use local names such as `const tools = await api()`.
             let wrapped = format!(
-                "(async () => {{\n  try {{\n    const __v = await (async ({bindings}) => {{\n{code}\n    }})({bindings});\n    __host_clear_exit();\n    return __v === undefined ? null : JSON.stringify(__v, __number);\n  }} catch (__e) {{\n    if (!(__e && __e.__codemodeExit === true)) {{\n      __host_clear_exit();\n    }}\n    throw __e;\n  }}\n}})()"
+                "(async () => {{\n  try {{\n    const __v = await (async () => {{\n{code}\n    }})();\n    __host_clear_exit();\n    return __v === undefined ? null : JSON.stringify(__v, __number);\n  }} catch (__e) {{\n    if (!(__e && __e.__codemodeExit === true)) {{\n      __host_clear_exit();\n    }}\n    throw __e;\n  }}\n}})()"
             );
             let mut opts = EvalOptions::default();
             opts.promise = false;
@@ -663,12 +685,7 @@ pub(crate) async fn run_script(
             let promise: Promise = ctx
                 .eval_with_options(wrapped, opts)
                 .catch(&ctx)
-                .map_err(|e| {
-                    let msg = e.to_string();
-                    if msg.contains("redefinition of parameter") || msg.contains("redeclaration") || msg.contains("already been declared") {
-                        format!("{}\nRename the local binding to avoid shadowing a sandbox global ({bindings}).", msg.trim_end())
-                    } else { msg }
-                })?;
+                .map_err(|e| e.to_string())?;
 
             let awaited: JsValue = promise
                 .into_future::<JsValue>()
@@ -842,8 +859,7 @@ pub(crate) async fn run_script(
         is_error,
         structured_content: structured,
         details: Some(details),
-        error: None,
-        yield_turn: false,
-        skip_repeat_count: false,
+        nested_calls: calls_snapshot.into_iter().map(Into::into).collect(),
+        ..ToolOutput::default()
     })
 }

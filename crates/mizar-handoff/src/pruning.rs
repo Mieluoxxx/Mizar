@@ -367,6 +367,7 @@ fn plan_pruning<'a>(
                 content,
                 is_error,
                 images,
+                ..
             } = &entry.event
             else {
                 continue;

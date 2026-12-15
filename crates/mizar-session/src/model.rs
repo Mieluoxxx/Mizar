@@ -1,7 +1,8 @@
 //! 会话事件日志的数据模型、头信息与可见性定义。
 
 use mizar_llm::{
-    ContentBlock, ImageAttachment, Message, ReasoningEffort, ReplayEnvelope, TokenUsage,
+    ContentBlock, ImageAttachment, Message, NestedToolCall, ReasoningEffort, ReplayEnvelope,
+    TokenUsage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -234,6 +235,8 @@ pub enum SessionEvent {
     },
     ToolResult {
         tool_call_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        nested_calls: Vec<NestedToolCall>,
         name: String,
         content: String,
         is_error: bool,

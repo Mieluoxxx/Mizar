@@ -112,7 +112,7 @@ Bash 的后台执行、日志续读与会话清理见[后台任务设计](backgr
 | Crate | 插件结构体 | 插件名 | 注册工具 | `inject` | 作用 | 内部 Crate 依赖 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`mizar-tool-search`** | `ToolSearchPlugin` | `"tool-search"` | `tool_search` | `["tools"]` | **BM25 工具发现**：对 `Codemode` / `Deferred` 暴露等级的工具建索引（名称权重 4.0、命名空间 2.0），命中后按会话（或全局）激活，使其出现在下一次模型调用的声明中。存在可搜索工具时自动激活，`default_limit` 默认 8 | `cordis`、`mizar-tools` |
-| **`mizar-codemode`** | `CodemodePlugin` | `"codemode"` | `codemode` | `["tools"]` | 可选 QuickJS 编排工具。默认休眠，`--tools codemode`、`codemode.enabled: true`、`onlyMode` 或 MCP 静态配置可激活。工具进入会话声明时，`<rules>` 收录它用 `Promise.allSettled` 批量调用、串联工具和裁剪输出的指南。显式 `enabled: false` 禁用工具。两种模式都使用固定声明。`onlyMode` 隐藏直连声明。`await api()` 列可用工具与连接状态，`await api("github")` 显示命名空间，`await api("tools.github.get_me")` 显示紧凑签名，`await api("tools.github.get_me", {full:true})` 展开说明和约束。`describeTool()` 保留原始 Schema。`job` 通过 `ToolOverloads` 提供按 action 区分的参数与返回类型。成员支持扁平或点分路径，仅唯一匹配时忽略大小写和标点。脚本接收图片元数据，宿主随外层结果附图。进程共享并发槽（`MIZAR_CODEMODE_MAX_WORKERS` 优先于 `codemode.maxWorkers`，默认 2），超时 120 秒，取消传递给嵌套调用。宿主 `store` 每会话最多 256 键、4 MiB（键与 JSON 原文的 UTF-8 字节总和），超限报错，卸载后清空 | `cordis`、`mizar-session`、`mizar-tool-search`、`mizar-tools` |
+| **`mizar-codemode`** | `CodemodePlugin` | `"codemode"` | `codemode` | `["tools"]` | 可选 QuickJS 编排工具。默认休眠，`--tools codemode`、`codemode.enabled: true`、`onlyMode` 或 MCP 静态配置可激活。工具进入会话声明时，`<rules>` 收录它用 `Promise.allSettled` 批量调用、串联工具和裁剪输出的指南。显式 `enabled: false` 禁用工具。两种模式都使用固定声明。`onlyMode` 隐藏直连声明，借助 `ToolLoadoutChanges.additional_guidelines` 从会话可调用的本地工具生成系统提示。bash、read、write、edit 常驻紧凑输入签名，job、handoff、grep、find 只列用途。脚本可用局部变量遮蔽沙箱绑定，`print(...args)` 按顺序格式化所有参数。`await api()` 列可用工具与连接状态，`await api("github")` 显示命名空间，`await api("tools.github.get_me")` 显示紧凑签名，`await api("tools.github.get_me", {full:true})` 展开说明和约束。`describeTool()` 保留原始 Schema。`job` 通过 `ToolOverloads` 提供按 action 区分的参数与返回类型。成员支持扁平或点分路径，仅唯一匹配时忽略大小写和标点。脚本接收图片元数据，宿主随外层结果附图。进程共享并发槽（`MIZAR_CODEMODE_MAX_WORKERS` 优先于 `codemode.maxWorkers`，默认 2），超时 120 秒，取消传递给嵌套调用。宿主 `store` 每会话最多 256 键、4 MiB（键与 JSON 原文的 UTF-8 字节总和），超限报错，卸载后清空 | `cordis`、`mizar-session`、`mizar-tool-search`、`mizar-tools` |
 
 ### 4.4 MCP 接入
 
@@ -121,6 +121,8 @@ Bash 的后台执行、日志续读与会话清理见[后台任务设计](backgr
 | **`mizar-mcp`** | `McpManager` | `"mcp"` | `mcp__<server>__<tool>`、`list_mcp_resources`、`list_mcp_resource_templates`、`read_mcp_resource` | `["tools"]`，可选 `systemPrompt` | 合并全局与项目 `mcp.json`，项目同名条目可覆盖 `exposure` 和 `toolExposure`。`autoEnableCodemode` 默认开启。启用的服务或其工具覆盖使用 `codemode` 暴露时，初始化立即激活沙箱。`<mcp_servers>` 按配置名排序，描述取自配置。stdio 和 Streamable HTTP 后台握手、工具发现和远端 instructions 不改变这段摘要。MCP `image` 块经解码、校验、压缩后作为附件返回，损坏图片返回文本说明。卸载撤销自动激活并关闭连接 | `cordis`、`mizar-image`、`mizar-llm`、`mizar-llm-http`、`mizar-system-prompt`、`mizar-tools` |
 
 MCP 的 `protocol` 默认 `auto`，先走旧握手；拒绝 initialize 后改发 server/discover。显式 `2026-07-28` 跳过握手，逐请求传 `_meta` 和 HTTP 版本头，不复用 session ID。输入 schema 中各层 properties 名仅允许 1–64 位 ASCII 字母、数字及下划线、点、连字符。不合规工具保留为不可直接声明的脚本工具，搜索激活与白名单不能绕过。脚本收到去除 `_meta` 和图片载荷的 CallToolResult，内容类型 McpContent 每次答复只声明一次。Bridge 注册和查询支持 `outputSchema`，查询还返回 `declarable`。
+
+`SessionEvent::ToolResult.nested_calls` 保存父调用内的子调用 ID、工具名、终态、已确认耗时和拦截标记，省略参数预览和返回正文。NDJSON、轨迹导出和终端回放复用该摘要。它不进入模型消息，子调用耗时不重复累加到顶层耗时。旧会话缺省为空。
 
 ToolRuntime 通过代次绑定的 watch 发布命名空间，MCP 每个服务独立完成登记或报告错误。无参数索引不等待，脚本只在具名发现或调用成员时等待；取消、超时与卸载结束等待。后台握手完成前后，`codemode` 的声明和 `<mcp_servers>` 的字节相同。开启自动激活时，`tool_search` 根据已配置的间接命名空间提前声明，目录连接后不再插入新声明。无头 `exec` 显式选择直连 MCP 工具时会等待远端工具清单，确保第一步即可调用。
 

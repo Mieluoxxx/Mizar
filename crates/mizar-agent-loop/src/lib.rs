@@ -1624,6 +1624,7 @@ impl AgentLoop {
         }
         session.append(SessionEvent::ToolResult {
             tool_call_id: call.id.clone(),
+            nested_calls: result.nested_calls,
             name: call.name.clone(),
             content: result.content,
             images: result.images,

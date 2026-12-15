@@ -140,12 +140,14 @@ fn project_entry(session_id: &str, entry: &SessionEntry) -> Option<ProjectedEntr
         }
         SessionEvent::ToolResult {
             tool_call_id,
+            nested_calls,
             name,
             content,
             is_error,
             ..
         } => TraceEventKind::ToolResult {
             tool_call_id: tool_call_id.clone(),
+            nested_calls: nested_calls.clone(),
             name: name.clone(),
             content: content.clone(),
             is_error: *is_error,
@@ -1081,6 +1083,7 @@ impl Service for TrajectoryRuntime {
                         tool_call_id: call_id,
                         name: ev.exec.name.clone(),
                         content: ev.result.content.clone(),
+                        nested_calls: ev.result.nested_calls.clone(),
                         is_error: ev.result.is_error,
                         blocked: ev.result.blocked,
                     },

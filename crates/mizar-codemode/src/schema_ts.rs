@@ -682,6 +682,11 @@ fn render_discovery_types(
     }
 }
 
+/// OnlyMode 常驻输入签名。返回值与完整参数说明由 api(name) 按需提供。
+pub(super) fn input_shape(info: &ToolRuntimeInfo) -> String {
+    render_type(&info.parameters, Detail::Shape, None)
+}
+
 /// 超过软预算时折叠说明，优先保留输入约束，即使返回类型本身已经很大。
 pub(super) fn discovery_signature(info: &ToolRuntimeInfo, single: bool, full: bool) -> String {
     const SOFT_LIMIT: usize = 2_000;

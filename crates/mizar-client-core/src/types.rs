@@ -202,6 +202,8 @@ pub enum SessionReplayItem {
     },
     ToolResult {
         tool_call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<Value>,
         content: String,
         is_error: bool,
     },

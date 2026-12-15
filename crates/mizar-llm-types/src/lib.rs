@@ -24,7 +24,7 @@ pub use request::RequestMessage;
 pub use sse::{SseEvent, SseParser, prefix_digest};
 pub use types::{
     CacheRetention, CompletionRequest, ContentBlock, ContentBlockKind, FinishReason,
-    ImageAttachment, MAX_IMAGES_PER_MESSAGE, Message, ModelInfo,
+    ImageAttachment, MAX_IMAGES_PER_MESSAGE, Message, ModelInfo, NestedToolCall, NestedToolStatus,
     OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH, ProviderInfo, ReasoningEffort, ReplayEnvelope,
     SessionAffinityMode, StreamChunk, TokenUsage, ToolCall, ToolChoice, ToolSchema,
     clamp_openai_prompt_cache_key, detect_session_affinity_mode, parse_session_affinity_mode,

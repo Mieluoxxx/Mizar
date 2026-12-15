@@ -126,7 +126,7 @@
 | 在第一次工具调用前抛错 | 回执显示启动了 0 个子调用，并保留原始错误 |
 | 完成一次工具调用后触发脚本超时 | 回执保留该工具的已返回状态，并说明暂存值已丢弃 |
 | 检查工具声明并执行 `print("hello"); return [typeof print("world"), typeof console.log("end")]` | 声明明确两个打印函数均返回 `undefined`。三条日志按顺序出现，返回数组的两项均为字符串 `"undefined"` |
-| 分别执行 `return typeof text`、`const text = "ok"; print(text)` 和 `const print = 1` | 旧全局名的类型为 `"undefined"`，局部变量 `text` 可正常打印。重复声明 `print` 时，报错提示改用其他局部变量名并列出 `print`。 |
+| 分别执行 `return typeof text`、`const text = "ok"; print(text)`、`const print = 1; return print` 和 `const tools = await api(); print("index", tools, 42, undefined)` | 旧全局名的类型为 `"undefined"`。局部变量可遮蔽同名沙箱绑定，返回 `1`，最后一段依次打印标签、目录、数字和 `undefined`。下一段可正常使用 `tools` 和 `print`。同一作用域两次 `const x` 仍报 JS 语法错误。 |
 | 执行 `console.log("before"); throw new Error("boom")`，再在另一段脚本中打印 `before`、成功调用 `read`、打印 `after`，最后执行 `print("marker").slice(0, 1)` | 下一条模型请求与 JSONL 中，第一段保留 `boom` 和 `before`，第二段保留 `read` 成功状态、真实的 `slice` 异常以及依次出现的 `before`、`after`、`marker` |
 | 分别打印 3000 行短日志、超过 50 KiB 的多行日志、含中文与 emoji 的超长单行，在首尾放不同标记后抛错 | 失败回执含诊断头不超过 2000 行、50 KiB，保留子调用摘要、错误原因、首尾标记和中间省略提示。字符完整、首尾无重复，提示路径中的归档保留全部日志。改为成功返回时仍按原策略保留开头 |
 | 打印一行短日志后抛出超过 50 KiB 的异常 | 错误摘要和短日志均可见，完整异常可从归档读取，异常末尾不会被当成日志 |
@@ -166,7 +166,7 @@
 | 操作 | 可观测结果 |
 | --- | --- |
 | 空配置启动，记录首个模型请求。依次改用 `toolsPreset: "all"`、`--tools read,bash,grep`、`--read-only` 和 `--tools codemode`。 | 默认声明的编码工具只有 `read`、`bash`、`edit`、`write`，声明和系统提示均无 `codemode`。引导允许用 bash 执行 `ls`、`rg`、`find`。`all` 增加两个独立搜索工具，显式名单只声明所选项，只读预设提供 `read`、`grep`、`find`。提供独立搜索工具时仍允许 shell 管道。显式选中沙箱后，模型可传 `code` 执行 JavaScript。 |
-| 配置一个默认 `codemode` 服务，另一个服务仅用 `toolExposure` 将某个工具设为 `codemode`。等待模型首个请求再让这两个服务完成握手，第二步用沙箱检索并调用新工具。分别设置 `codemode.enabled: false`、`disabledPlugins: ["codemode"]`、`autoEnableCodemode: false` 再启动。 | 无须等待握手，首个请求已声明 `codemode`。连接前后，该工具完整 JSON 声明和按配置名排序的 `<mcp_servers>` 段落逐字节相同。第二步可取得远端结果。三种显式关闭配置下，MCP 均未自动激活沙箱。单独开启 `onlyMode` 后，直连声明隐藏，本地工具经 `await api()` 发现，沙箱说明不变。 |
+| 配置一个默认 `codemode` 服务，另一个服务仅用 `toolExposure` 将某个工具设为 `codemode`。等待模型首个请求再让这两个服务完成握手，第二步用沙箱检索并调用新工具。分别设置 `codemode.enabled: false`、`disabledPlugins: ["codemode"]`、`autoEnableCodemode: false` 再启动。 | 无须等待握手，首个请求已声明 `codemode`。连接前后，该工具完整 JSON 声明和按配置名排序的 `<mcp_servers>` 段落逐字节相同。第二步可取得远端结果。三种显式关闭配置下，MCP 均未自动激活沙箱。单独开启 `onlyMode` 后，直连声明隐藏，沙箱说明不变。系统提示按会话可调用范围展示常用本地工具，`await api()` 仍可发现完整目录。 |
 | 直接和通过 `codemode` 分别调用 `bash`，生成含首中尾标记的多行输出、超长单行、非 UTF-8 字节（≤ 64 KiB 但触发展示截断）、跨过 1 MiB 边界的 UTF-8 字符以及被信号终止的命令（如 `kill -9 $$`）；另让模型直调未在当前步声明的工具。 | 模型直读保留首尾和省略提示，显示预算为 20 KiB、400 行、每行 768 字节。脚本能取到显示中省略的文字和原始末尾换行，最多 1,048,576 字节，边界上的半个字符被舍弃。落盘文件（含 ≤ 64 KiB 截断场景）与完整命令输出逐字节一致；信号终止时 `exit_code` 为 `128 + sig`、`is_error` 为真且显示信号提示。未声明的直调工具直接返回错误而不执行，不影响 `codemode` 内部嵌套调用。 |
 | 让视觉模型在一批调用里读取无扩展名 PNG、文本文件并调用返回图片的 MCP 工具。分别使用 Messages、Responses 和 Chat Completions，并换成目录未登记的模型。 | Messages 的 `tool_result.content` 依次为文本块和 base64 图块，Responses 的 `function_call_output.output` 依次为 `input_text` 和 `input_image`。Completions 按调用顺序先写完所有 `tool` 字符串回执，有图的回执结尾为 `(see attached image)`。紧接的一条合成 `user` 按相同顺序携带全部图像。三种协议的纯文本回执均为字符串，未知模型也收到图片。 |
 | 读取旋转 JPEG、动图和长边超过 2048 像素的图片，再读超 32 MiB、超 1 亿像素和非图片二进制文件。让 MCP 返回损坏图片、超过 20 张不同图片，再由沙箱并行调用读图工具。 | 方向、首帧、原始和最终尺寸可核对。超限或非图片二进制返回错误。MCP 损坏块变为简短说明，多图只保留前 20 张并提示截断。沙箱读到文本或元数据，模型在外层回执中收到相应附件，脚本结果和工具说明中均无图片 base64。 |
@@ -384,7 +384,7 @@
 
 - **前置**：临时工作区有两个间接 MCP，github 延迟 1 秒并提供 get_me，slow 延迟 12 秒。另备含 21 个工具、局部 JSON Pointer 和错误百分号转义的目录。
 - **操作**：启动 exec，首步读取 api()、调用 tools.Bash，再查询 api("github") 和 api("tools.github.get_me")；分别用 tools.mcp__github.get_me 与 tools.mcp.github.get_me 调用。翻看第二页，尝试缺失工具、顶层 const api 和等待 slow 时取消。
-- **验收**：首次索引标注 connecting，本地调用立刻返回；github 约 1 秒可用，不等 slow。签名中只展示一次返回类型，McpContent 不重复；非法引用不会崩溃。缺失工具指向 api，重名提示改名，取消后新脚本可取得工作位。两种模式下握手前后的 codemode 声明一致。
+- **验收**：首次索引标注 connecting，本地调用立刻返回；github 约 1 秒可用，不等 slow。签名中只展示一次返回类型，McpContent 不重复；非法引用不会崩溃。缺失工具指向 api，脚本局部变量可与沙箱绑定同名，取消后新脚本可取得工作位。两种模式下握手前后的 codemode 声明一致。
 
 ### 单工具签名与完整说明（独立 Agent）
 
@@ -407,6 +407,17 @@
 | 用 `write` 新建文件，`edit` 替换一行。分别用 `grep` 和 `find` 查询命中与未命中的情况。 | 四个工具的返回值都是字符串，依次可见写入摘要、含增删行的 diff、匹配行和路径列表。零命中时可见与直调一致的提示。 |
 | 直调和通过脚本调用 `grep`，让匹配行数恰好等于和多于 `limit`，让带路径、行号和行间换行的正文恰好达到和超过 50 KiB，再尝试两者同时超限及单行超过 500 字符。 | 恰好达到上限时没有误报。更多匹配、超出字节预算和单行裁剪各有独立提示，可同时出现。 |
 | 在单独目录放入 101 行以 `Cargo` 开头、每行超过 500 字符的文本。用 `mizar bridge --isolated --mock --tools-mode coding` 打开该目录，收到 `bridge.ready` 后启用 `grep`，让模型搜索 `Cargo`。 | `agent.tool_result` 的 `details` 中 `matches` 为 100，`limit_reached`、`bytes_truncated` 和 `lines_truncated` 同时为真。`lines_shown` 只统计展示的正文行，少于 `total_lines`。 |
+
+### OnlyMode 工具指南与嵌套调用回放（Agent + Computer Use）
+
+使用本地构建的 `mizar exec` 连接可控回放端点。工作区开启 `codemode.onlyMode`，准备一个可读文件和一个不存在的路径。启用持久化、`--ndjson` 和 `--trace-out`。
+
+| 操作 | 可观测结果 |
+|---|---|
+| 启用 codemode、bash、read、write、edit、job、handoff、grep、find，再排除 write、edit 重试。 | 直连工具保持隐藏。系统提示按固定顺序展示可调用核心工具的输入签名、读写规则、独立读取的并发示例和扩展工具的单行用途。find 保留 `.gitignore`。排除工具的签名和指南一并消失。关闭 onlyMode 后没有额外的沙箱签名。 |
+| 同一脚本两次向内置 bash 传入未声明的 cwd，运行 pwd。 | 两次均返回会话工作目录，回执只出现一次忽略 cwd 的提示。 |
+| 用 Promise.allSettled 并发读取两个路径，逐项打印状态和内容或错误。接着成功读取后显式抛错，再以短超时执行长命令。 | 首次外层成功，子调用分别成功和失败。第二次外层失败，子调用成功。超时前未返回的子调用为 unconfirmed，耗时缺省。JSONL、NDJSON 和导出文件 tool_results 的 nested_calls 保留父调用下的 ID、工具名、状态、已确认耗时和拦截标记，不含参数预览。顶层调用次数不重复计数，后续模型请求的工具正文不追加这些字段。 |
+| Computer Use 在真实终端继续该会话，再打开旧版没有 nested_calls 的会话。 | 成功脚本的回放卡片恢复调用数和子调用状态。旧会话仍可读取，缺少子调用数据时不臆造状态。 |
 
 ## S28. MCP 协商与声明过滤（Agent）
 

@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use cordis::{BoxError, BoxFuture, Cleanup, Context, CordisError, Service};
 use mizar_llm::ToolSchema;
 pub use mizar_llm::{
-    ErrorDiagnostic, ImageAttachment, MAX_IMAGES_PER_MESSAGE, ToDiagnostic, escape_xml_attr,
-    normalize_lexical, now_millis, sha256_hex, wildcard_matches,
+    ErrorDiagnostic, ImageAttachment, MAX_IMAGES_PER_MESSAGE, NestedToolCall, NestedToolStatus,
+    ToDiagnostic, escape_xml_attr, normalize_lexical, now_millis, sha256_hex, wildcard_matches,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -157,6 +157,9 @@ pub struct ToolResult {
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageAttachment>,
+    /// 持久化的子调用摘要，独立于仅供实时 UI 使用的 details。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nested_calls: Vec<NestedToolCall>,
     pub is_error: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
@@ -184,6 +187,7 @@ impl ToolResult {
         Self {
             content: content.into(),
             images: Vec::new(),
+            nested_calls: Vec::new(),
             is_error: false,
             blocked: false,
             additional_contexts: Vec::new(),
@@ -230,6 +234,7 @@ impl ToolResult {
         Self {
             content: output.content,
             images: output.images,
+            nested_calls: output.nested_calls,
             is_error: output.is_error,
             blocked: false,
             additional_contexts: Vec::new(),
@@ -282,6 +287,9 @@ pub struct ToolOutput {
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageAttachment>,
+    /// 持久化的子调用摘要，独立于仅供实时 UI 使用的 details。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nested_calls: Vec<NestedToolCall>,
     pub is_error: bool,
     pub structured_content: Option<Value>,
     pub details: Option<Value>,
@@ -654,6 +662,8 @@ pub struct ToolLoadout {
 #[derive(Debug, Clone, Default)]
 pub struct ToolLoadoutChanges {
     pub descriptions: HashMap<String, String>,
+    /// 附加到可见工具的提示规则，不改变发给提供方的工具声明。
+    pub additional_guidelines: HashMap<String, Vec<String>>,
     pub hidden_declarations: Vec<String>,
 }
 
@@ -1669,12 +1679,16 @@ impl ToolRuntime {
             )
         };
         let mut description_overrides: HashMap<String, String> = HashMap::new();
+        let mut guidelines: HashMap<String, Vec<String>> = HashMap::new();
         let mut hidden: HashSet<String> = HashSet::new();
 
         for hook in hooks {
             if let Some(changes) = hook(&loadout) {
                 for (name, desc) in changes.descriptions {
                     description_overrides.insert(name, desc);
+                }
+                for (name, rules) in changes.additional_guidelines {
+                    guidelines.entry(name).or_default().extend(rules);
                 }
                 for name in changes.hidden_declarations {
                     hidden.insert(name);
@@ -1689,6 +1703,9 @@ impl ToolRuntime {
             .map(|mut info| {
                 if let Some(desc) = description_overrides.remove(&info.name) {
                     info.description = desc;
+                }
+                if let Some(rules) = guidelines.remove(&info.name) {
+                    info.prompt_guidelines.extend(rules);
                 }
                 info
             })
@@ -1957,6 +1974,10 @@ impl ToolRuntime {
         // 避免任意内置工具、MCP 或动态工具泄漏明文凭证。
         if !redaction_pairs.is_empty() {
             redact_in_place(&mut result.content, &redaction_pairs);
+            for call in &mut result.nested_calls {
+                redact_in_place(&mut call.name, &redaction_pairs);
+                redact_in_place(&mut call.id, &redaction_pairs);
+            }
             if let Some(details) = &mut result.details {
                 redact_secrets_in_value(details, &redaction_pairs);
             }
