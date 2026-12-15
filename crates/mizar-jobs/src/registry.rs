@@ -935,16 +935,17 @@ pub fn parse_job_args(args: &Value) -> Result<JobAction, String> {
         .get("action")
         .and_then(Value::as_str)
         .ok_or_else(|| "Missing required parameter: action".to_string())?;
-    let allowed: &[&str] = match action {
-        "list" => &["action"],
-        "status" => &["action", "id"],
-        "read" => &["action", "id", "offset", "limit"],
-        "wait" => &["action", "id", "timeout", "offset", "limit", "match"],
-        "kill" => &["action", "id"],
-        other => return Err(format!("Unknown job action: {other}")),
-    };
+    let actions = &*crate::tool::JOB_ACTIONS;
+    let variant = actions
+        .variants
+        .iter()
+        .find(|v| v.value == action)
+        .ok_or_else(|| format!("Unknown job action: {action}"))?;
     for key in obj.keys() {
-        if !allowed.contains(&key.as_str()) {
+        if key != actions.discriminator
+            && !variant.required.contains(&key.as_str())
+            && !variant.optional.contains(&key.as_str())
+        {
             return Err(format!("Unexpected parameter for job.{action}: {key}"));
         }
     }

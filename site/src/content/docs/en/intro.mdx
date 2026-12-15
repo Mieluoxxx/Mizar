@@ -8,7 +8,7 @@ order: 1
 Mizar is a Rust terminal AI coding agent built on the **34-crate Cordis microkernel** (`29` runtime/plugin + `5` pure core crates, `mizar` binary). It pairs a streaming inference loop (`stream → tools → append-only JSONL session persistence`) with strict KV-cache prefix stability, offering an interactive fullscreen TUI workbench, a deterministic headless `exec` runner, a long-lived stdio JSON-RPC 2.0 `mizar bridge` host, and a native ACP v2 host (`mizar acp`).
 
 <Callout type="info" title="Architecture Alignment">
-  This handbook matches the **34-crate Cordis architecture (v0.3.5)**: aligned with Cordis formal invariants (<code>arXiv:2608.25512</code>), <code>MinimalCoding</code> core tools plus <code>job</code> background task management in writable sessions, on-demand QuickJS <code>codemode</code> (<code>print()</code>, transactional <code>store()</code>, and archived failure receipts), <code>&lt;available_skills&gt;</code> <code>&lt;location&gt;</code> pointers, <code>mizar-handoff</code> segment handoffs (75%/90% watermarks, 60-minute 0-LLM <code>IdleSeal</code>, hot-cache-aware pruning, and <code>session://current</code> recall), tolerant single-session JSONL + SHA-256 blobs + OS <code>flock</code> write leases, paired OSC 8 hyperlinks and native Mermaid flowchart previews, end-to-end <code>traceId</code> diagnostics, multi-session <code>mizar bridge</code> (JSON-RPC 2.0 v1.0 / 29 RPCs / 19 events), and native <code>mizar acp</code> (ACP v2).
+  This handbook matches the **34-crate Cordis architecture (v0.3.6)**: aligned with Cordis formal invariants (<code>arXiv:2608.25512</code>), <code>MinimalCoding</code> core tools plus <code>job</code> background task management in writable sessions, on-demand QuickJS <code>codemode</code> (<code>print()</code>, transactional <code>store()</code>, and archived failure receipts), <code>&lt;available_skills&gt;</code> <code>&lt;location&gt;</code> pointers, <code>mizar-handoff</code> segment handoffs (75%/90% watermarks, 60-minute 0-LLM <code>IdleSeal</code>, hot-cache-aware pruning, and <code>session://current</code> recall), tolerant single-session JSONL + SHA-256 blobs + OS <code>flock</code> write leases, paired OSC 8 hyperlinks and native Mermaid flowchart previews, end-to-end <code>traceId</code> diagnostics, multi-session <code>mizar bridge</code> (JSON-RPC 2.0 v1.0 / 29 RPCs / 19 events), and native <code>mizar acp</code> (ACP v2).
 </Callout>
 
 ## Installation
@@ -37,7 +37,7 @@ cargo install --locked --path crates/mizar-tui`,
       lang: 'sh',
       code: `mizar update --check      # Check latest release only
 mizar update              # Upgrade to latest stable release
-mizar update -v 0.3.5 -f  # Force-install a specific tag
+mizar update -v 0.3.6 -f  # Force-install a specific tag
 mizar install-tools       # Install/verify managed rg & fd`,
     },
   ]}

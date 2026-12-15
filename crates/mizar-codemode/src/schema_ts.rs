@@ -1,6 +1,6 @@
 //! JSON Schema 到 TypeScript 类型声明渲染（直接对齐 `pi-codemode` `declarations.ts` 与 `describeOutput`）。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use mizar_tools::ToolRuntimeInfo;
 use serde_json::Value;
@@ -111,32 +111,111 @@ pub fn resolve_schema_ref<'a>(ref_str: &str, root: &'a Value) -> Option<&'a Valu
     matches!(current, Value::Bool(_) | Value::Object(_)).then_some(current)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Detail {
+    Full,
+    Compact,
+    Output,
+    Constraints,
+    Shape,
+}
+
+/// 按渲染后的完整对象类型比较，避免把可选性、引用目标或约束不同的字段合并。
+/// 只在类型节点处替换，不能对声明文本做全局替换（枚举值和注释也可能包含代码）。
+enum Aliases {
+    Named(Vec<(String, String)>),
+    Count(HashMap<String, usize>),
+    Shared {
+        counts: HashMap<String, usize>,
+        definitions: Vec<(String, String)>,
+    },
+}
+
+impl Aliases {
+    fn extract(&mut self, schema: &Value, ty: String) -> String {
+        let (definitions, name) = match self {
+            Self::Named(definitions) => {
+                // 只有工具提供的重载元数据可以指定类型名，外部 title 可能只是说明文字。
+                let Some(name) = schema
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .filter(|n| is_valid_js_identifier(n))
+                else {
+                    return ty;
+                };
+                if let Some((_, prior)) = definitions.iter().find(|(n, _)| n == name) {
+                    return if *prior == ty { name.to_owned() } else { ty };
+                }
+                (definitions, name.to_owned())
+            }
+            _ if ty.len() < 80 || !schema.get("properties").is_some_and(Value::is_object) => {
+                return ty;
+            }
+            Self::Count(counts) => {
+                *counts.entry(ty.clone()).or_default() += 1;
+                return ty;
+            }
+            Self::Shared {
+                counts,
+                definitions,
+            } => {
+                if counts.get(&ty).copied().unwrap_or(0) < 2 {
+                    return ty;
+                }
+                if let Some((name, _)) = definitions.iter().find(|(_, prior)| *prior == ty) {
+                    return name.clone();
+                }
+                let name = format!("Shared{}", definitions.len() + 1);
+                (definitions, name)
+            }
+        };
+        definitions.push((name.clone(), ty));
+        name
+    }
+
+    fn lines(self) -> Vec<String> {
+        match self {
+            Self::Named(defs)
+            | Self::Shared {
+                definitions: defs, ..
+            } => defs
+                .into_iter()
+                .map(|(name, ty)| format!("type {name} = {ty};"))
+                .collect(),
+            Self::Count(_) => Vec::new(),
+        }
+    }
+}
+
 struct SchemaContext<'a> {
     root: &'a Value,
     resolving: HashSet<String>,
     expansions: usize,
-    tags: bool,
+    detail: Detail,
+    aliases: Option<&'a mut Aliases>,
 }
 
-/// 将 JSON Schema 转为紧凑 TypeScript 类型表达式，超长时先剥离注释标签再退化为 `unknown`。
-pub fn schema_to_type(schema: &Value, max_chars: Option<usize>) -> String {
-    let render = |tags: bool| -> String {
-        let mut ctx = SchemaContext {
-            root: schema,
-            resolving: HashSet::new(),
-            expansions: 0,
-            tags,
-        };
-        to_type(schema, &mut ctx)
+fn render_type(schema: &Value, detail: Detail, aliases: Option<&mut Aliases>) -> String {
+    let mut ctx = SchemaContext {
+        root: schema,
+        resolving: HashSet::new(),
+        expansions: 0,
+        detail,
+        aliases,
     };
-    let rendered = render(true);
+    to_type(schema, &mut ctx)
+}
+
+/// 将 JSON Schema 转为 TypeScript，超长时先剥离注释再退化为 `unknown`。
+pub fn schema_to_type(schema: &Value, max_chars: Option<usize>) -> String {
+    let rendered = render_type(schema, Detail::Full, None);
     let Some(limit) = max_chars else {
         return rendered;
     };
     if rendered.chars().count() <= limit {
         return rendered;
     }
-    let untagged = render(false);
+    let untagged = render_type(schema, Detail::Shape, None);
     if untagged.chars().count() <= limit {
         untagged
     } else {
@@ -158,6 +237,14 @@ fn required_set(obj: &serde_json::Map<String, Value>) -> HashSet<&str> {
 }
 
 fn to_type(schema: &Value, ctx: &mut SchemaContext<'_>) -> String {
+    let ty = inline_type(schema, ctx);
+    match &mut ctx.aliases {
+        Some(aliases) => aliases.extract(schema, ty),
+        None => ty,
+    }
+}
+
+fn inline_type(schema: &Value, ctx: &mut SchemaContext<'_>) -> String {
     if let Some(b) = schema.as_bool() {
         return if b { "unknown" } else { "never" }.to_string();
     }
@@ -457,17 +544,32 @@ fn object_type(obj: &serde_json::Map<String, Value>, ctx: &mut SchemaContext<'_>
         return "{}".to_string();
     }
 
+    if ctx.detail == Detail::Shape {
+        return format!("{{ {} }}", members.join(" "));
+    }
     let comments: Vec<Vec<String>> = names
         .iter()
         .map(|&name| {
             let prop_val = &properties[name];
+            if ctx.detail == Detail::Constraints {
+                return constraint_tags(prop_val);
+            }
             let mut lines = prop_val
                 .get("description")
                 .and_then(Value::as_str)
                 .map(split_comment_lines)
                 .unwrap_or_default();
-            if ctx.tags {
-                lines.extend(constraint_tags(prop_val));
+            let tags = constraint_tags(prop_val);
+            if matches!(ctx.detail, Detail::Compact | Detail::Output) {
+                // TS 的 number 已覆盖整数返回字段，避免仅为一个标签展开整段对象。
+                if ctx.detail != Detail::Output || tags.as_slice() != ["@integer"] {
+                    lines.extend(tags);
+                }
+                if !lines.is_empty() {
+                    return vec![lines.join(" ")];
+                }
+            } else {
+                lines.extend(tags);
             }
             lines
         })
@@ -490,6 +592,125 @@ fn object_type(obj: &serde_json::Map<String, Value>, ctx: &mut SchemaContext<'_>
     }
     lines.push("}".to_string());
     lines.join("\n")
+}
+
+/// 参数列表由工具显式关联，不能从两个独立的输入、输出联合类型按顺序猜测对应关系。
+fn render_overloads(info: &ToolRuntimeInfo, full: bool) -> Option<String> {
+    let overloads = info.overloads?;
+    let props = info.parameters.get("properties")?.as_object()?;
+    let name = property_key(&to_codemode_identifier(&info.name));
+    let key = property_key(overloads.discriminator);
+    let mut aliases = Aliases::Named(Vec::new());
+    let mut members = Vec::new();
+    let detail = if full { Detail::Full } else { Detail::Output };
+    for variant in &overloads.variants {
+        let value = serde_json::to_string(variant.value).ok()?;
+        let mut args = vec![format!("{key}: {value}")];
+        for (names, opt) in [(variant.required, ""), (variant.optional, "?")] {
+            for &field in names {
+                let ty = render_type(props.get(field)?, Detail::Shape, None);
+                args.push(format!("{}{opt}: {ty}", property_key(field)));
+            }
+        }
+        let result = render_type(&variant.output, detail, Some(&mut aliases));
+        members.push(format!(
+            "  {name}(args: {{ {} }}): Promise<{result}>;",
+            args.join("; ")
+        ));
+    }
+    let mut lines = aliases.lines();
+    lines.push("declare const tools: {".into());
+    lines.extend(members);
+    lines.push("};".into());
+    // 多个重载共享参数说明和约束，每个字段只渲染一次。
+    for (field, schema) in props {
+        if field == overloads.discriminator {
+            continue;
+        }
+        let mut notes = schema
+            .get("description")
+            .and_then(Value::as_str)
+            .map(split_comment_lines)
+            .unwrap_or_default();
+        notes.extend(constraint_tags(schema));
+        if !notes.is_empty() {
+            lines.push(format!("// {}: {}", property_key(field), notes.join(" ")));
+        }
+    }
+    Some(lines.join("\n"))
+}
+
+fn render_discovery_types(
+    info: &ToolRuntimeInfo,
+    input: Detail,
+    output: Detail,
+    share_types: bool,
+) -> String {
+    let id = to_codemode_identifier(&info.name);
+    let render = |mut aliases: Option<&mut Aliases>| {
+        let args = render_type(&info.parameters, input, aliases.as_deref_mut());
+        let result = info
+            .output_schema
+            .as_ref()
+            .map_or_else(|| "string".into(), |s| render_type(s, output, aliases));
+        format!("tools.{id}(args: {args}): Promise<{result}>;")
+    };
+    // SharedN 别名只在独立签名内生效，避免命名空间列表中不同工具的别名冲突。
+    if !share_types {
+        return render(None);
+    }
+    let mut aliases = Aliases::Count(HashMap::new());
+    let inline = render(Some(&mut aliases));
+    let Aliases::Count(counts) = aliases else {
+        return inline;
+    };
+    if !counts.values().any(|&count| count > 1) {
+        return inline;
+    }
+    let mut aliases = Aliases::Shared {
+        counts,
+        definitions: Vec::new(),
+    };
+    let body = render(Some(&mut aliases));
+    let mut lines = aliases.lines();
+    lines.push(body);
+    let shared = lines.join("\n");
+    if shared.len() < inline.len() {
+        shared
+    } else {
+        inline
+    }
+}
+
+/// 超过软预算时折叠说明，优先保留输入约束，即使返回类型本身已经很大。
+pub(super) fn discovery_signature(info: &ToolRuntimeInfo, single: bool, full: bool) -> String {
+    const SOFT_LIMIT: usize = 2_000;
+    if let Some(signature) = render_overloads(info, full) {
+        return signature;
+    }
+    if full {
+        return render_discovery_types(info, Detail::Full, Detail::Full, false);
+    }
+    let signature = render_discovery_types(info, Detail::Compact, Detail::Output, single);
+    if signature.chars().count() <= SOFT_LIMIT {
+        return signature;
+    }
+    let id = to_codemode_identifier(&info.name);
+    let mut short = render_discovery_types(info, Detail::Constraints, Detail::Shape, single);
+    if short.chars().count() > DEFAULT_INPUT_SCHEMA_MAX_CHARS {
+        short = render_discovery_types(info, Detail::Shape, Detail::Shape, single);
+    }
+    if short.chars().count() > DEFAULT_INPUT_SCHEMA_MAX_CHARS {
+        return format!(
+            "tools.{id} — large schema, use await api(\"tools.{id}\", {{full:true}}) or describeTool(\"{id}\")"
+        );
+    }
+    let hint = format!("{short}\n// Details: await api(\"tools.{id}\", {{full:true}})");
+    if hint.len() < signature.len() {
+        hint
+    } else {
+        signature
+    }
 }
 
 /// 渲染工具在 `tools` 命名空间下的单个 TypeScript 成员签名：`id(args: T): Promise<R>;`。

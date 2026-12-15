@@ -157,10 +157,12 @@ impl AppState {
                     for b in blocks {
                         match b {
                             ContentBlock::Reasoning { text: thinking } => {
-                                if !reasoning.is_empty() {
-                                    reasoning.push('\n');
+                                if !thinking.trim().is_empty() {
+                                    if !reasoning.is_empty() {
+                                        reasoning.push('\n');
+                                    }
+                                    reasoning.push_str(&thinking);
                                 }
-                                reasoning.push_str(&thinking);
                             }
                             ContentBlock::Text { text: t } => text.push_str(&t),
                             ContentBlock::ToolCall {

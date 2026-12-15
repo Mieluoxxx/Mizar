@@ -3,9 +3,7 @@ use std::collections::BTreeSet;
 use mizar_tools::{ToolRuntime, ToolRuntimeInfo};
 
 use crate::catalog::{CallableCatalog, callable_catalog};
-use crate::schema_ts::{
-    DEFAULT_INPUT_SCHEMA_MAX_CHARS, describe_output, render_tool_signature, schema_to_type,
-};
+use crate::schema_ts::{discovery_signature, schema_to_type};
 
 pub(super) fn loose(name: &str) -> String {
     name.chars()
@@ -84,7 +82,7 @@ impl Waiting {
     }
 }
 
-fn signatures(tools: &[ToolRuntimeInfo], ids: &[usize], full: bool) -> String {
+fn signatures(tools: &[ToolRuntimeInfo], ids: &[usize], single: bool, full: bool) -> String {
     let mut lines = Vec::new();
     if let Some(schema) = ids
         .iter()
@@ -103,28 +101,27 @@ fn signatures(tools: &[ToolRuntimeInfo], ids: &[usize], full: bool) -> String {
     }
     for &id in ids {
         let t = &tools[id];
-        if full {
-            lines.push(t.description.clone());
+        if single || full {
+            let description = if full {
+                &t.description
+            } else {
+                t.prompt_snippet.as_ref().unwrap_or(&t.description)
+            };
+            lines.push(description.clone());
             lines.extend(t.prompt_guidelines.iter().cloned());
         }
-        lines.push(format!(
-            "tools.{}",
-            render_tool_signature(t, DEFAULT_INPUT_SCHEMA_MAX_CHARS)
-        ));
-        if full {
-            lines.push(format!(
-                "// resolves to {}",
-                describe_output(&t.name, t.output_schema.as_ref())
-                    .lines()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ));
-        }
+        lines.push(discovery_signature(t, single, full));
     }
     lines.join("\n")
 }
 
-pub(super) fn api(rt: &ToolRuntime, session: Option<&str>, name: &str, page: usize) -> String {
+pub(super) fn api(
+    rt: &ToolRuntime,
+    session: Option<&str>,
+    name: &str,
+    page: usize,
+    full: bool,
+) -> String {
     let (catalog, view) = callable_catalog(rt, session);
     let tools = catalog.tools();
     let name = clean(name);
@@ -163,7 +160,7 @@ pub(super) fn api(rt: &ToolRuntime, session: Option<&str>, name: &str, page: usi
         let page = page.clamp(1, pages);
         let slice = &ids[(page - 1) * SIZE..ids.len().min(page * SIZE)];
         let mut body = if pages == 1 {
-            signatures(tools, slice, false)
+            signatures(tools, slice, false, full)
         } else {
             String::new()
         };
@@ -183,7 +180,7 @@ pub(super) fn api(rt: &ToolRuntime, session: Option<&str>, name: &str, page: usi
         );
     }
     if let Some(id) = view.resolve(name) {
-        return signatures(tools, &[id], true);
+        return signatures(tools, &[id], true, full);
     }
     format!("Unknown or ambiguous tool or namespace {name:?}; see api()")
 }

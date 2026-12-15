@@ -2,7 +2,7 @@
 use mizar_tools::{ToolExposure, ToolLoadout, ToolLoadoutChanges};
 
 pub const CODEMODE_TOOL_NAME: &str = "codemode";
-pub const CODEMODE_DESCRIPTION: &str = r#"Run an async JavaScript body in QuickJS (no Node, network or timers). Use await api() for the index, await api("github") for a namespace, await api("tools.github.get_me") for a signature or await describeTool("read") for metadata. Returning ALL_TOOLS can exceed the output limit. Call await tools.name(args) or tools.mcp.github.get_me({}). Failures reject. Use Promise.allSettled for independent calls. Use return for results. print(value) and console.log(...) print output and return undefined. store(key,value)/load(key) persist JSON in this session on success or exit()."#;
+pub const CODEMODE_DESCRIPTION: &str = r#"Run an async JavaScript body in QuickJS (no Node, network or timers). Use await api() for the index, await api("github") for a namespace, await api("tools.github.get_me") for a compact signature (add {full:true} for details) or await describeTool("read") for metadata. Returning ALL_TOOLS can exceed the output limit. Call await tools.name(args) or tools.mcp.github.get_me({}). Failures reject. Use Promise.allSettled for independent calls. Use return for results. print(value) and console.log(...) print output and return undefined. store(key,value)/load(key) persist JSON in this session on success or exit()."#;
 /// 将工具原始名转为合法 JS 标识符（如 `mcp__fff__grep` 原样可用，`-`/`.` 等替换为 `_`）。
 pub fn to_codemode_identifier(name: &str) -> String {
     let mut out: String = name

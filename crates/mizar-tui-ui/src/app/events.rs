@@ -113,20 +113,33 @@ impl AppState {
                 ts_ms,
                 summary,
             } => {
-                let busy = self.is_busy();
-                let (idx, item) = self.ensure_open_assistant();
-                let len = if let ChatItem::Assistant { reasoning, .. } = item {
-                    reasoning.push_str(&text);
-                    reasoning.len()
-                } else {
-                    0
+                // 部分推理模型在跳过思考时会发送单个空格占位；尚未出现实质思考前不要为此打开空助手块。
+                let has_open_reasoning = matches!(
+                    self.items.last(),
+                    Some(ChatItem::Assistant { reasoning, .. }) if !reasoning.is_empty()
+                ) && match &self.activity {
+                    ActivityState::Agent {
+                        streaming_assistant_open,
+                        ..
+                    } => *streaming_assistant_open,
+                    _ => true,
                 };
-                self.context_bytes.reasoning += text.len();
-                self.item_meta[idx].reasoning_newlines +=
-                    text.bytes().filter(|&b| b == b'\n').count();
-                self.metrics
-                    .reveal
-                    .observe(RevealSlot::AssistantReasoning(idx), len, busy);
+                if has_open_reasoning || !text.trim().is_empty() {
+                    let busy = self.is_busy();
+                    let (idx, item) = self.ensure_open_assistant();
+                    let len = if let ChatItem::Assistant { reasoning, .. } = item {
+                        reasoning.push_str(&text);
+                        reasoning.len()
+                    } else {
+                        0
+                    };
+                    self.context_bytes.reasoning += text.len();
+                    self.item_meta[idx].reasoning_newlines +=
+                        text.bytes().filter(|&b| b == b'\n').count();
+                    self.metrics
+                        .reveal
+                        .observe(RevealSlot::AssistantReasoning(idx), len, busy);
+                }
                 self.metrics.tps.on_reasoning_delta(&text, ts_ms, summary);
                 self.sync_live_tps();
             }
