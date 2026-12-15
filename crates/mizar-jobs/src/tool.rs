@@ -1,9 +1,11 @@
 //! `job` 工具定义与执行：list / status / read / wait / kill。
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use mizar_tools::{ToolAnnotations, ToolDefinition, ToolExecutionMode, ToolOutput};
+use mizar_tools::{
+    ToolAnnotations, ToolDefinition, ToolExecutionMode, ToolOutput, ToolOverloads, ToolVariant,
+};
 use serde_json::{Value, json};
 
 use crate::registry::{
@@ -21,7 +23,7 @@ pub fn create_job_tool(registry: Arc<JobRegistry>) -> ToolDefinition {
         json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["list", "status", "read", "wait", "kill"] },
+                "action": { "type": "string", "enum": JOB_ACTIONS.variants.iter().map(|v| v.value).collect::<Vec<_>>() },
                 "id": { "type": "string", "description": "Job ID returned by bash in background mode" },
                 "offset": { "type": "integer", "minimum": 0, "description": "Absolute byte offset in redacted UTF-8 log (default 0)" },
                 "limit": { "type": "integer", "minimum": 4, "maximum": 262144, "description": "Page size in bytes (default 16 KiB, 4 B to 256 KiB)" },
@@ -43,6 +45,7 @@ pub fn create_job_tool(registry: Arc<JobRegistry>) -> ToolDefinition {
     })
     .with_read_only_with(is_read_only_job_action)
     .with_output_schema(job_output_schema())
+    .with_overloads(&JOB_ACTIONS)
     .with_prompt_snippet("Manage background bash jobs (list, status, read, wait, kill)")
     .with_prompt_guidelines(vec![
         "Use job.read/wait with the returned next_offset to follow background command output; the shared log is never consumed by reads.".into(),
@@ -189,41 +192,104 @@ fn snapshot_fields() -> Value {
     })
 }
 
-fn page_fields() -> Value {
-    let mut fields = snapshot_fields();
-    let page = json!({
+fn log_fields() -> Value {
+    json!({
             "output": { "type": "string" },
             "offset": { "type": "integer" },
             "next_offset": { "type": "integer" },
             "dropped_bytes": { "type": "integer" },
             "has_more": { "type": "boolean" },
             "eof": { "type": "boolean" }
-    });
+    })
+}
+
+fn wait_fields(matched: bool) -> Value {
+    if matched {
+        json!({"reason":{"const":"match"},"match_start":{"type":"integer"},"match_end":{"type":"integer"}})
+    } else {
+        json!({"reason":{"type":"string","enum":["exit","timeout","interrupted"]}})
+    }
+}
+
+fn merge_fields(mut fields: Value, extra: Value) -> Value {
+    let Value::Object(extra) = extra else {
+        unreachable!("expected schema properties")
+    };
+    fields.as_object_mut().unwrap().extend(extra);
     fields
-        .as_object_mut()
-        .unwrap()
-        .extend(page.as_object().unwrap().clone());
-    fields
+}
+
+fn list_schema(snapshot: &Value) -> Value {
+    object_schema(json!({"jobs":{"type":"array","items":snapshot}}))
+}
+
+fn kill_fields() -> Value {
+    json!({"requested":{"type":"boolean"}})
 }
 
 /// Bash 后台启动回执和 job.read 使用相同的返回结构。
 pub fn page_schema() -> Value {
-    object_schema(page_fields())
+    object_schema(merge_fields(snapshot_fields(), log_fields()))
 }
 
 fn job_output_schema() -> Value {
     let snapshot = object_schema(snapshot_fields());
-    let list = object_schema(json!({"jobs":{"type":"array","items":snapshot}}));
-    let mut kill = snapshot_fields();
-    kill["requested"] = json!({"type":"boolean"});
-    let mut wait = page_fields();
-    wait["reason"] = json!({"type":"string","enum":["exit","timeout","interrupted"]});
-    let basic_wait = object_schema(wait.clone());
-    wait["reason"] = json!({"const":"match"});
-    wait["match_start"] = json!({"type":"integer"});
-    wait["match_end"] = json!({"type":"integer"});
-    json!({"oneOf":[list,snapshot,page_schema(),basic_wait,object_schema(wait),object_schema(kill)]})
+    let list = list_schema(&snapshot);
+    let kill = merge_fields(snapshot_fields(), kill_fields());
+    let wait = |matched| {
+        object_schema(merge_fields(
+            merge_fields(snapshot_fields(), log_fields()),
+            wait_fields(matched),
+        ))
+    };
+    json!({"oneOf":[list,snapshot,page_schema(),wait(false),wait(true),object_schema(kill)]})
 }
+
+/// 解析器和签名共用允许的参数。仅在展示类型中组合字段，保持原始输出 Schema 的闭合对象语义。
+pub(crate) static JOB_ACTIONS: LazyLock<ToolOverloads> = LazyLock::new(|| {
+    // allOf 的各部分必须允许其他部分的属性。实际输出 Schema 只在合并后关闭额外属性。
+    let component = |fields| {
+        let mut schema = object_schema(fields);
+        schema
+            .as_object_mut()
+            .unwrap()
+            .remove("additionalProperties");
+        schema
+    };
+    let mut snapshot = component(snapshot_fields());
+    snapshot["title"] = json!("JobSnapshot");
+    let mut page = component(log_fields());
+    page["title"] = json!("LogPage");
+    let wait = json!({"title":"WaitResult", "oneOf":[component(wait_fields(false)), component(wait_fields(true))]});
+    let variant = |value, optional, output| ToolVariant {
+        value,
+        required: if value == "list" { &[] } else { &["id"] },
+        optional,
+        output,
+    };
+    ToolOverloads {
+        discriminator: "action",
+        variants: vec![
+            variant("list", &[], list_schema(&snapshot)),
+            variant("status", &[], snapshot.clone()),
+            variant(
+                "read",
+                &["offset", "limit"],
+                json!({"allOf":[snapshot, page]}),
+            ),
+            variant(
+                "wait",
+                &["offset", "limit", "timeout", "match"],
+                json!({"allOf":[snapshot, page, wait]}),
+            ),
+            variant(
+                "kill",
+                &[],
+                json!({"allOf":[snapshot, component(kill_fields())]}),
+            ),
+        ],
+    }
+});
 
 pub fn page_json(
     snapshot: &JobSnapshot,

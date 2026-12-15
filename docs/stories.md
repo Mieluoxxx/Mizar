@@ -384,7 +384,17 @@
 
 - **前置**：临时工作区有两个间接 MCP，github 延迟 1 秒并提供 get_me，slow 延迟 12 秒。另备含 21 个工具、局部 JSON Pointer 和错误百分号转义的目录。
 - **操作**：启动 exec，首步读取 api()、调用 tools.Bash，再查询 api("github") 和 api("tools.github.get_me")；分别用 tools.mcp__github.get_me 与 tools.mcp.github.get_me 调用。翻看第二页，尝试缺失工具、顶层 const api 和等待 slow 时取消。
-- **验收**：首次索引标注 connecting，本地调用立刻返回；github 约 1 秒可用，不等 slow。输出显示签名、单行返回类型，McpContent 不重复；非法引用不会崩溃。缺失工具指向 api，重名提示改名，取消后新脚本可取得工作位。两种模式下握手前后的 codemode 声明一致。
+- **验收**：首次索引标注 connecting，本地调用立刻返回；github 约 1 秒可用，不等 slow。签名中只展示一次返回类型，McpContent 不重复；非法引用不会崩溃。缺失工具指向 api，重名提示改名，取消后新脚本可取得工作位。两种模式下握手前后的 codemode 声明一致。
+
+### 单工具签名与完整说明（独立 Agent）
+
+使用本地编译的 `mizar exec` 连接回放端点，启用 `codemode`、`job`、`bash`、`read` 和一个含重复对象及局部 `$ref` 的 MCP 工具。在下一步请求中检查实际返回的发现文本。
+
+| 操作 | 可观测结果 |
+| --- | --- |
+| 分别返回 `await api("tools.job")`、`await api("tools.job", {full:true})`、`await describeTool("job")`，再查一次紧凑签名。 | 两次默认文本一致，少于 2,000 个字符。`JobSnapshot`、`LogPage`、`WaitResult` 各定义一次，没有重复的 `// resolves to`。详细模式包含完整说明及整数标签。原始元数据仍有六个输出分支。 |
+| 对照签名调用 `tools.job({action:"list"})`，再试 `status` 缺少 `id`、`read` 多传 `timeout`。查看 `wait` 的结果类型。 | `list` 返回含 `jobs` 的对象，其余四项都要求 `id`。两个非法调用分别报告缺少 `id` 和不接受 `timeout`。`wait` 仅在 `reason` 为 `match` 时含匹配起止位置。 |
+| 查看 `read`、`bash`、MCP 工具的两种签名，在同一命名空间翻页。 | 简单工具的参数类型、单位、默认值和分页约束仍可读。较大的重复对象可复用同一别名，字段是否必填不同的对象不会合并。超长签名折叠说明后给出详细模式入口。命名空间列表中不会出现未定义的共享别名。 |
 
 ### 文件工具的返回值与截断提示
 
@@ -408,7 +418,7 @@
 
 - **前置**：可观察请求的 Responses 路由，别名与服务端模型 ID 不同。使用独立 JSONL 目录。
 - **Agent**：首轮用 -t read,bash 调工具，再以 -s ID -t +grep,-bash 恢复；混用 read,+grep 退出 2。截断 JSON 或非法 Unicode 参数应出现 tool.invalid_args 且无工具副作用。禁用所有工具时两种 OpenAI 请求都没有 tools。Messages 错误图片排在所有 tool_result 之后。
-- **验收**：保留 read、增加 grep、移除 bash。回放有 status: "completed"；开启两个 compat 开关后调整推理等级，顶层保持原值，增量用 configuration_update、additional_tools，关闭时没有扩展条目。换模型不带旧思考。首轮、压缩后和小于等于 1024 的缺口不计浪费。已命中过的 5000 token 历史随后完全未命中时计 5000，不因别名误报切换。核对 exec JSON、Bridge 用量和真实终端 /session 与侧栏。
+- **验收**：保留 read、增加 grep、移除 bash。回放有 status: "completed"；同模型 Responses 返回的无 `encrypted_content` 明文 `reasoning`（`summary` 或 `content` 含非空白内容）与带 `encrypted_content` 推理条目均落盘 `outputItems` 并在后续步原序回放，纯空白明文 `reasoning`（如单空格占位）不进入回放也不在终端渲染空折叠提示或空 `┆` 行，且已有密文条目不被无密文快照覆盖；开启两个 compat 开关后调整推理等级，顶层保持原值，增量用 configuration_update、additional_tools，关闭时没有扩展条目。换模型不带旧思考。首轮、压缩后和小于等于 1024 的缺口不计浪费。已命中过的 5000 token 历史随后完全未命中时计 5000，不因别名误报切换。核对 exec JSON、Bridge 用量和真实终端 /session 与侧栏。
 
 ## S30. 摘要输出余量（Agent）
 

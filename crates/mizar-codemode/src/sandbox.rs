@@ -335,7 +335,7 @@ async function __callTool(prop, args) {
 
 async function api(name = "", options = {}) {
     if (typeof name === "object" && name) { options = name; name = options.namespace || ""; }
-    return await __host_api(String(name), Math.max(1, Math.floor(options.page || 1)));
+    return await __host_api(String(name), Math.max(1, Math.floor(options.page || 1)), options.full === true);
 }
 function __members(path) {
     return new Proxy((args) => __callTool(path, args), {
@@ -450,13 +450,13 @@ pub(crate) async fn run_script(
             let call_wait = waiting.clone();
             let api_rt = tools_host.clone();
             let api_session = parent_session.clone();
-            let discover = Function::new(ctx.clone(), Async(move |name: String, page: usize| {
+            let discover = Function::new(ctx.clone(), Async(move |name: String, page: usize, full: bool| {
                 let wait = api_wait.clone();
                 let rt = api_rt.clone();
                 let session = api_session.clone();
                 async move {
                     if let Err(error) = wait.wait(&rt, &name).await { return error; }
-                    crate::discovery::api(&rt, session.as_deref(), &name, page)
+                    crate::discovery::api(&rt, session.as_deref(), &name, page, full)
                 }
             })).map_err(|e| e.to_string())?;
             globals.set("__host_api", discover).map_err(|e| e.to_string())?;

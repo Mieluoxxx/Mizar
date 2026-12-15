@@ -55,7 +55,8 @@ fn prepare_item(app: &mut AppState, idx: usize, width: usize) -> Option<Arc<[Ren
             {
                 cache.stream = None;
             }
-            let vis_reason = if app.show_thinking {
+            let has_reasoning = !reasoning.trim().is_empty();
+            let vis_reason = if app.show_thinking && has_reasoning {
                 app.metrics
                     .reveal
                     .visible_slice(RevealSlot::AssistantReasoning(idx), reasoning)
@@ -66,7 +67,7 @@ fn prepare_item(app: &mut AppState, idx: usize, width: usize) -> Option<Arc<[Ren
                 .metrics
                 .reveal
                 .visible_slice(RevealSlot::AssistantText(idx), text);
-            let folded = if !app.show_thinking && !reasoning.is_empty() {
+            let folded = if !app.show_thinking && has_reasoning {
                 meta.reasoning_newlines + usize::from(!reasoning.ends_with('\n'))
             } else {
                 0
@@ -74,7 +75,7 @@ fn prepare_item(app: &mut AppState, idx: usize, width: usize) -> Option<Arc<[Ren
             key.reasoning_len = vis_reason.len();
             key.text_len = vis_text.len();
             key.folded_lines = folded;
-            key.has_reasoning = !reasoning.is_empty();
+            key.has_reasoning = has_reasoning;
             if streaming {
                 let ready = cache
                     .stream
@@ -103,7 +104,7 @@ fn prepare_item(app: &mut AppState, idx: usize, width: usize) -> Option<Arc<[Ren
                 stream
                     .body
                     .update(vis_text, width, theme, &app.emphasis, view);
-                let heading = (folded, reasoning.is_empty() && vis_text.is_empty());
+                let heading = (folded, !has_reasoning && vis_text.is_empty());
                 if stream.heading != Some(heading) {
                     stream.leading = if folded > 0 {
                         collapsed_reasoning(folded, width, theme)
@@ -121,15 +122,19 @@ fn prepare_item(app: &mut AppState, idx: usize, width: usize) -> Option<Arc<[Ren
             if let Some(lines) = cache.get_lines(idx, &key) {
                 return Some(lines);
             }
-            build_assistant_lines(
-                &key,
-                vis_reason,
-                vis_text,
-                view,
-                width,
-                theme,
-                &app.emphasis,
-            )
+            if !has_reasoning && text.is_empty() {
+                Vec::new()
+            } else {
+                build_assistant_lines(
+                    &key,
+                    vis_reason,
+                    vis_text,
+                    view,
+                    width,
+                    theme,
+                    &app.emphasis,
+                )
+            }
         }
         _ => {
             if let Some(lines) = cache.get_lines(idx, &key) {
@@ -659,7 +664,7 @@ fn build_assistant_lines(
 
     if key.folded_lines > 0 {
         out.extend(collapsed_reasoning(key.folded_lines, width, theme));
-    } else if !vis_reasoning.is_empty() {
+    } else if !vis_reasoning.trim().is_empty() {
         let quote_w = width.saturating_sub(2).max(2);
         let r_lines = render_with_view(
             vis_reasoning,

@@ -591,6 +591,22 @@ impl std::ops::DerefMut for ToolResultEvent {
     }
 }
 
+/// 仅用于文档的重载信息。字段类型取自工具输入 Schema，返回类型可用 title 标注公共结构。
+/// 不参与模型工具声明、调用路由或权限判断。
+#[derive(Debug)]
+pub struct ToolOverloads {
+    pub discriminator: &'static str,
+    pub variants: Vec<ToolVariant>,
+}
+
+#[derive(Debug)]
+pub struct ToolVariant {
+    pub value: &'static str,
+    pub required: &'static [&'static str],
+    pub optional: &'static [&'static str],
+    pub output: Value,
+}
+
 /// 已注册工具的只读元数据视图（供 `tool_search`、`codemode`、`prepare_loadout` 与系统提示词读取）。
 #[derive(Debug, Clone)]
 pub struct ToolRuntimeInfo {
@@ -599,6 +615,7 @@ pub struct ToolRuntimeInfo {
     pub description: String,
     pub parameters: Value,
     pub output_schema: Option<Value>,
+    pub overloads: Option<&'static ToolOverloads>,
     pub exposure: ToolExposure,
     pub execution_mode: ToolExecutionMode,
     pub annotations: ToolAnnotations,
@@ -657,6 +674,7 @@ pub struct ToolDefinition {
     pub description: String,
     pub parameters: Value,
     pub output_schema: Option<Value>,
+    pub overloads: Option<&'static ToolOverloads>,
     pub exposure: ToolExposure,
     pub execution_mode: ToolExecutionMode,
     pub annotations: ToolAnnotations,
@@ -722,6 +740,7 @@ impl ToolDefinition {
             description: description.into(),
             parameters,
             output_schema: None,
+            overloads: None,
             exposure: ToolExposure::Direct,
             execution_mode: ToolExecutionMode::Sequential,
             annotations: ToolAnnotations::default(),
@@ -774,6 +793,11 @@ impl ToolDefinition {
         self
     }
 
+    pub fn with_overloads(mut self, overloads: &'static ToolOverloads) -> Self {
+        self.overloads = Some(overloads);
+        self
+    }
+
     pub fn with_prompt_snippet(mut self, snippet: impl Into<String>) -> Self {
         self.prompt_snippet = Some(snippet.into());
         self
@@ -798,6 +822,7 @@ impl ToolDefinition {
             description: self.description.clone(),
             parameters: self.parameters.clone(),
             output_schema: self.output_schema.clone(),
+            overloads: self.overloads,
             declarable: self.declarable,
             exposure: self.exposure,
             execution_mode: self.execution_mode,
