@@ -33,7 +33,7 @@ use mizar_trajectory_core::{
 };
 
 use crate::export::{TraceExportMeta, TrajectoryExport, build_trajectory_export};
-use crate::guard::{EVENT_GUARD_REPEAT, GuardRepeatEvent};
+use crate::guard::{EVENT_GUARD_REPEAT, GuardRepeatEvent, GuardSignalKind};
 
 pub const EVENT_TRAJECTORY_EVENT: &str = "trajectory/event";
 pub const EVENT_TRAJECTORY_ANOMALY: &str = "trajectory/anomaly";
@@ -1115,39 +1115,79 @@ impl Service for TrajectoryRuntime {
 
             let rt_guard = Arc::clone(&rt);
             ctx.on(EVENT_GUARD_REPEAT, move |ev: &GuardRepeatEvent| {
-                let (turn, step) = {
+                let (turn, step) = if ev.turn > 0 || ev.step > 0 {
+                    (ev.turn, ev.step)
+                } else {
                     let buffers = rt_guard.buffers.lock().unwrap();
                     buffers
                         .get(&ev.session_id)
                         .map(|b| (b.current_turn, b.current_step))
                         .unwrap_or((0, 0))
                 };
-                let severity = if ev.blocked || ev.count >= 5 {
-                    Severity::Error
-                } else {
-                    Severity::Warn
+                let (rule_id, signal_name, severity, title, summary) = match ev.kind {
+                    GuardSignalKind::SameErrorFamily => (
+                        "GUARD_ERROR_LOOP",
+                        "same_error_family",
+                        Severity::Error,
+                        format!("同类报错空转守卫触发 ({})", ev.tool_name),
+                        format!(
+                            "守卫检测到工具 {} 连续 {} 次触发同类错误{}",
+                            ev.tool_name,
+                            ev.count,
+                            if ev.reminded {
+                                "（已向模型注入提醒）"
+                            } else {
+                                "（仅观测记录）"
+                            }
+                        ),
+                    ),
+                    GuardSignalKind::ExactActionRepeat => (
+                        "GUARD_REPEAT_TOOL",
+                        "exact_action_repeat",
+                        if ev.count >= 5 {
+                            Severity::Error
+                        } else {
+                            Severity::Warn
+                        },
+                        format!("重复调用守卫触发 ({})", ev.tool_name),
+                        format!(
+                            "守卫检测到工具 {} 连续重复调用 {} 次{}",
+                            ev.tool_name,
+                            ev.count,
+                            if ev.reminded {
+                                "（已向模型注入提醒）"
+                            } else {
+                                "（仅观测记录）"
+                            }
+                        ),
+                    ),
+                    GuardSignalKind::AbabActionCycle => (
+                        "GUARD_ABAB_CYCLE",
+                        "abab_action_cycle",
+                        Severity::Warn,
+                        "步级交替空转守卫触发".to_string(),
+                        format!(
+                            "守卫检测到最近 {} 步呈 A -> B -> A -> B 交替空转{}",
+                            ev.count,
+                            if ev.reminded {
+                                "（已向模型注入提醒）"
+                            } else {
+                                "（仅观测记录）"
+                            }
+                        ),
+                    ),
                 };
-                let title = format!("重复调用守卫触发 ({})", ev.tool_name);
-                let summary = format!(
-                    "守卫检测到工具 {} 连续重复调用 {} 次{}",
-                    ev.tool_name,
-                    ev.count,
-                    if ev.blocked {
-                        "（已强制拦截）"
-                    } else {
-                        "（已向模型注入提醒）"
-                    }
-                );
                 let evidence = json!({
+                    "signal": signal_name,
                     "tool": ev.tool_name,
                     "count": ev.count,
-                    "blocked": ev.blocked,
-                    "arguments": preview_chars(&ev.canonical_args, 240),
+                    "reminded": ev.reminded,
+                    "detail": preview_chars(&ev.detail, 240),
                 });
 
                 let seq = if let Some(session) = rt_guard.resolve_session(&ev.session_id) {
                     session.append_trace(SessionTraceEvent::Anomaly {
-                        rule_id: "GUARD_REPEAT_TOOL".to_string(),
+                        rule_id: rule_id.to_string(),
                         severity: map_to_session_severity(severity),
                         title: title.clone(),
                         summary: summary.clone(),
@@ -1161,7 +1201,7 @@ impl Service for TrajectoryRuntime {
                         &ev.session_id,
                         now_millis(),
                         TraceEventKind::Anomaly {
-                            rule_id: "GUARD_REPEAT_TOOL".to_string(),
+                            rule_id: rule_id.to_string(),
                             severity,
                             turn: (turn > 0).then_some(turn),
                             step: (step > 0).then_some(step),
@@ -1180,7 +1220,7 @@ impl Service for TrajectoryRuntime {
                         .entry(ev.session_id.clone())
                         .or_default()
                         .emitted_finding_keys
-                        .insert(("GUARD_REPEAT_TOOL".to_string(), Some(seq_val)));
+                        .insert((rule_id.to_string(), Some(seq_val)));
                 }
 
                 rt_guard.ctx.emit(
@@ -1188,7 +1228,7 @@ impl Service for TrajectoryRuntime {
                     TrajectoryAnomalyEvent {
                         session_id: ev.session_id.clone(),
                         finding: TrajectoryFinding {
-                            rule_id: "GUARD_REPEAT_TOOL".to_string(),
+                            rule_id: rule_id.to_string(),
                             severity,
                             title,
                             summary,

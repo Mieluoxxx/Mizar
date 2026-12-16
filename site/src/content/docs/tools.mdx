@@ -59,7 +59,7 @@ Mizar 默认只向模型暴露精简核心工具以节省上下文；外部 MCP 
 
 ### 按需激活的 `tool_search`
 
-`mizar-tool-search` 对 `Codemode` / `Deferred` 工具池建 BM25 索引（默认返回 `8` 条）。**未配置 MCP 工具时完全省略、零前缀开销**；存在可搜索 MCP 工具且未关闭 `toolSearch.autoEnable` 时自动启用，命中的工具会在**下一轮请求**加入模型声明。
+混合模式下，存在可搜索的 `Codemode` / `Deferred` MCP 工具且未关闭 `toolSearch.autoEnable` 时，`tool_search` 自动启用。BM25 搜索忽略公共词 `mcp`，要求命中过半去重有效词，精确名称命中时仅加载同名工具。下一轮请求默认最多新增 8 项声明。
 
 ### 按需激活的 `codemode`（QuickJS 沙箱）
 
@@ -67,9 +67,9 @@ Mizar 默认只向模型暴露精简核心工具以节省上下文；外部 MCP 
 
 用 `return` 返回结果。`print(value)` 和 `console.log(...)` 将日志写入工具回执，两者都返回 `undefined`。旧脚本中的 `text(value)` 调用需改为 `print(value)`。
 
-- **并发编排与输出上限**：通过 `tools.<name>(args)`（如 `Promise.allSettled`）串联多工具并在堆内过滤大数据，只向模型返回精炼结果（上限 **`2000` 行 / `50 KB`**，超限落盘 `mizar-codemode-*`）；图片附件由宿主随外层回执传给视觉模型。混合模式下，后台 MCP 握手前后 `codemode` 声明与 `<mcp_servers>` 字节保持稳定。
-- **内建接口与隔离边界**：内嵌 `rquickjs` 限定 **`256 MiB` 内存、`1 MiB` 栈深、`workers = 2`、默认超时 `120_000 ms`**（可用首行 `// @options: {"timeoutMs": ...}` 覆盖），**无 Node、本地 FS、网络、定时器及 `URL` / `fetch` 等 Web API**。脚本内建 `api()`、`searchTools()`、`describeTool()`、`describeNamespace()`、`ALL_TOOLS`（直接返回可能超输出上限，优先用 `api()`）与事务性 `store()`/`load()`（单会话限 `256` 键 / `4 MiB`，仅在正常 `return` 或 `exit()` 时提交，抛错/超时/中止丢弃暂存写入）；`codemode.onlyMode: true` 可隐藏 `Direct` 声明。
-- **按需发现**：`await api()` 立即列出可调用工具和连接中的命名空间。`await api("github", {page: 1})` 只等指定服务。先用 `await api("tools.github.get_me")` 看签名，再调用 `tools.mcp.github.get_me({})` 或 `tools.mcp__github.get_me({})`。仅唯一匹配时忽略大小写和标点。MCP 结果包含 `content` 以及可选的 `structuredContent`、`isError`，图片另附。属性名不满足 `[a-zA-Z0-9_.-]{1,64}` 时不得直接声明，仍可从沙箱访问。
+- **并发编排与输出上限**：通过 `tools.<name>(args)`（如 `Promise.allSettled`）串联多工具并在堆内过滤大数据，只向模型返回精炼结果（上限 **`2000` 行 / `8 KiB`**，超限时完整输出保存到 `mizar-codemode-*`）；图片附件由宿主随外层回执传给视觉模型。混合模式下，后台 MCP 握手前后 `codemode` 声明与 `<mcp_servers>` 字节保持稳定。
+- **内建接口与隔离边界**：内嵌 `rquickjs` 限定 **`256 MiB` 内存、`1 MiB` 栈深、`workers = 2`、默认超时 `120_000 ms`**（可用首行 `// @options: {"timeoutMs": ...}` 覆盖），**无 Node、本地 FS、网络、定时器及 `URL` / `fetch` 等 Web API**。脚本内建 `api()`、`searchTools()`、`describeTool()`、`describeNamespace()`、`ALL_TOOLS`（直接返回可能超输出上限，优先用 `api()`）与事务性 `store()`/`load()`（单会话限 `256` 键 / `4 MiB`，仅在正常 `return` 或 `exit()` 时提交，抛错/超时/中止丢弃暂存写入）；`codemode.onlyMode: true` 隐藏 `tool_search` 和所有沙箱可调用工具的顶层声明，已激活的 MCP 工具也留在沙箱内。
+- **按需发现**：先用 `await api()` 查看可用工具和命名空间。`api()` 成功时返回字符串，名称未知、有歧义或目标连接失败时可捕获 `Error`。`await api("github", {page: 1})` 只等指定服务。先用 `await api("tools.github.get_me")` 看签名，再调用 `tools.mcp.github.get_me({})` 或 `tools.mcp__github.get_me({})`。仅唯一匹配时忽略大小写和标点。MCP 结果包含 `content` 以及可选的 `structuredContent`、`isError`，图片另附。属性名不满足 `[a-zA-Z0-9_.-]{1,64}` 时不得直接声明，仍可从沙箱访问。
 - 用 `await api("tools.job")` 查看每个 action 的必填参数、可选参数和返回类型。`await api("tools.job", {full:true})` 展开说明和约束，`await describeTool("job")` 返回原始 Schema。
 - **失败恢复摘要**：异常、超时或中止立即退出不阻塞收尾，并在回执置顶展示 `Session store` 保留/丢弃状态、`Nested calls` 摘要（优先展示 `unconfirmed` / `returned error`，最多 8 条）与限长 `Script error`，脚本日志后置以防关键死因被截断。
 
@@ -86,6 +86,6 @@ Mizar 默认只向模型暴露精简核心工具以节省上下文；外部 MCP 
 
 Mizar 已移除独立 `skill` 工具，改由 `SkillRegistry` 与 `SkillsPlugin` 在会话前按需注入技能目录或正文：
 
-- **分层扫描与热失效**：按 **`项目 .agents/skills (rank 200)` > `运行时注册 (250)` > `customDirs (300)` > `用户 ~/.agents/skills (500)` > `内置包 (600)`** 扫描并仲裁同名 `SKILL.md`（或根目录 `<name>.md`），`--isolated` 跳过用户目录。快照缓存用文件大小与 `mtime` 哈希校验，`write`/`edit` 修改命中技能目录时自动失效缓存。
-- **目录注入（`<available_skills>`）**：仅当会话声明了 `read` 或 `bash` 且存在可由模型调用的技能时，在 `<system-reminder>` 中注入含 `<name>`、`<description>`（默认截断 `500` 字符）与 `SKILL.md` 绝对路径 `<location>` 的目录，按 `(seq, state)` 去重保住前缀，仅在热更新或交接清理旧目录后重注。
+- **分层扫描与热失效**：按 **`项目 .agents/skills (rank 200)` > `运行时注册 (250)` > `customDirs (300)` > `用户 ~/.agents/skills (500)` > `内置包 (600)`** 扫描并仲裁同名 `SKILL.md`（或根目录 `<name>.md`），`--isolated` 跳过用户目录。快照缓存用文件大小与 `mtime` 哈希校验，直调或在 `codemode` 内用 `write`/`edit` 成功修改技能文件后，缓存立即失效。
+- **目录注入（`<available_skills>`）**：仅当会话可直接或通过 `codemode` 调用 `read` 或 `bash` 且存在可由模型调用的技能时，在 `<system-reminder>` 中注入含 `<name>`、`<description>`（默认截断 `500` 字符）与 `SKILL.md` 绝对路径 `<location>` 的目录，按 `(seq, state)` 去重保住前缀，仅在热更新或交接清理旧目录后重注。
 - **手势直展（`/<skill-name>`）**：用户输入空白分隔的 `/<name>` 时，直接将 `SKILL.md` 正文与资源目录渲染为 `<skill_content>` 注入对话，模型无需再调 `read` 即可执行（TUI 中 `/skills` 亦由此选取）。

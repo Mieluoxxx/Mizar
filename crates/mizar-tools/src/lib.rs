@@ -2018,7 +2018,8 @@ impl ToolRuntime {
         }
     }
 
-    fn can_call_nested(&self, session_id: Option<&str>, name: &str) -> bool {
+    /// 按嵌套调用的实际策略检查单个工具，避免复制整份沙箱目录。
+    pub fn can_call_nested(&self, session_id: Option<&str>, name: &str) -> bool {
         let st = self.state.lock().unwrap();
         st.is_callable_in_sandbox(session_id, name)
     }

@@ -246,7 +246,7 @@ fn format_failure_nested_summary(calls: &[CodemodeNestedCall]) -> String {
     lines.join("\n")
 }
 
-// 限制单行超长错误直接触发 `truncate_head` 整行丢弃，保留前缀诊断并把全文留作溢出存档。
+// 限制异常摘要长度，为日志和归档路径留出空间。
 fn bound_failure_error_section(err: &str) -> (String, bool) {
     let bounded = slice_utf8_head(err, MAX_FAILURE_ERROR_BYTES);
     let head = bounded
@@ -358,6 +358,16 @@ function __members(path) {
 const tools = __members("");
 "#;
 
+struct ApiResult(Result<String, String>);
+
+impl<'js> rquickjs::IntoJs<'js> for ApiResult {
+    fn into_js(self, ctx: &rquickjs::Ctx<'js>) -> rquickjs::Result<JsValue<'js>> {
+        self.0
+            .map_err(|message| Exception::throw_message(ctx, &message))?
+            .into_js(ctx)
+    }
+}
+
 async fn resolve_job_error(
     qctx: &AsyncContext,
     job_err: &JobError,
@@ -464,8 +474,8 @@ pub(crate) async fn run_script(
                 let rt = api_rt.clone();
                 let session = api_session.clone();
                 async move {
-                    if let Err(error) = wait.wait(&rt, &name).await { return error; }
-                    crate::discovery::api(&rt, session.as_deref(), &name, page, full)
+                    ApiResult(wait.wait(&rt, &name).await
+                        .and_then(|()| crate::discovery::api(&rt, session.as_deref(), &name, page, full)))
                 }
             })).map_err(|e| e.to_string())?;
             globals.set("__host_api", discover).map_err(|e| e.to_string())?;

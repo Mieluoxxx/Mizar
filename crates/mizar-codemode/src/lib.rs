@@ -26,7 +26,7 @@ pub use sandbox::{CodemodeNestedCall, DEFAULT_CODEMODE_TIMEOUT_MS};
 #[derive(Debug, Clone)]
 pub struct CodemodeConfig {
     pub enabled: Option<bool>,
-    /// 为 `true` 时类似 `pi` 的 `only` 模式：隐藏 `Direct` 工具的直接声明，改由脚本统一调度（默认 false）。
+    /// 隐藏沙箱工具与 `tool_search` 的顶层声明，改由脚本统一调度（默认 false）。
     pub only_mode: bool,
     pub max_workers: usize,
     pub timeout_ms: u64,
@@ -143,7 +143,10 @@ impl Plugin for CodemodePlugin {
                         Some(prepare_codemode_loadout(loadout, only_mode))
                     })
                     .with_prompt_snippet("Execute sandboxed JavaScript to compose multiple tools in one turn")
-                    .with_prompt_guidelines(vec!["Combine independent calls in one codemode script with Promise.allSettled and inspect rejections. Await dependent calls in order. Return only the results needed for the next decision.".into()]),
+                    .with_prompt_guidelines(vec![
+                        "Combine independent calls in one codemode script with Promise.allSettled and inspect rejections. Await dependent calls in order. Return only what the next decision needs. For example, to extract errors from settled Bash calls: return rs.map(r => r.status === 'fulfilled' ? r.value.output.split('\\n').filter(line => /error/i.test(line)).slice(0, 5) : String(r.reason))".into(),
+                        "Use JavaScript in codemode for geometry and numerical calculations. For visual or frontend work, build a minimal renderable version early, take a screenshot when possible, and refine it based on what you see.".into(),
+                    ]),
                 )?))
             })?;
 

@@ -682,9 +682,18 @@ fn render_discovery_types(
     }
 }
 
-/// OnlyMode 常驻输入签名。返回值与完整参数说明由 api(name) 按需提供。
+/// OnlyMode 常驻输入签名。完整参数说明由 api(name) 按需提供。
 pub(super) fn input_shape(info: &ToolRuntimeInfo) -> String {
     render_type(&info.parameters, Detail::Shape, None)
+}
+
+/// OnlyMode 常驻紧凑返回类型；过长的联合 Schema 返回 `None` 交由上层折叠。
+pub(super) fn compact_output_shape(info: &ToolRuntimeInfo, max_chars: usize) -> Option<String> {
+    let rendered = match info.output_schema.as_ref() {
+        Some(schema) => render_type(schema, Detail::Shape, None),
+        None => "string".to_string(),
+    };
+    (rendered.len() <= max_chars).then_some(rendered)
 }
 
 /// 超过软预算时折叠说明，优先保留输入约束，即使返回类型本身已经很大。

@@ -94,7 +94,13 @@ pub fn search_inactive_tools(
 
     let (catalog, candidates) =
         tools.matching_catalog(|tool| searchable_definition(tool) && !active.contains(&tool.name));
-    let matches = search_index(&catalog).rank(&Bm25Ranker::default(), query, candidates, limit);
+    let matches = search_index(&catalog).rank_candidates(
+        &Bm25Ranker::default(),
+        query,
+        candidates,
+        limit,
+        ranker::SearchMode::Activate,
+    );
     let matched_names: Vec<_> = matches
         .iter()
         .map(|(id, _)| catalog.tools()[*id].name.clone())
@@ -145,7 +151,7 @@ impl Plugin for ToolSearchPlugin {
                         json!({
                             "type": "object",
                             "properties": {
-                                "query": { "type": "string", "description": "Search query for deferred or MCP tools" },
+                                "query": { "type": "string", "description": "Tool name or focused keywords for deferred or MCP tools" },
                                 "limit": { "type": "integer", "minimum": 1, "description": format!("Maximum number of tools to return. Defaults to {default_limit}.") }
                             },
                             "required": ["query"]
@@ -173,9 +179,15 @@ impl Plugin for ToolSearchPlugin {
                             let loaded_names: Vec<String> =
                                 loaded.iter().map(|t| t.name.clone()).collect();
                             let text = if loaded.is_empty() {
-                                let mut connecting = rt.namespace_statuses().into_iter().filter_map(|(name,state)| state.borrow().is_none().then_some(name)).collect::<Vec<_>>();
-                connecting.sort();
-                if connecting.is_empty() {"No matching tools found.".to_string()} else {format!("No match yet. Still connecting: {}. Retry after connection.", connecting.join(", "))}
+                                let mut connecting = rt.namespace_statuses().into_iter()
+                                    .filter_map(|(name, state)| state.borrow().is_none().then_some(name))
+                                    .collect::<Vec<_>>();
+                                if connecting.is_empty() {
+                                    "No matching tools found.".to_string()
+                                } else {
+                                    connecting.sort();
+                                    format!("No match yet. Still connecting: {}. Retry after connection.", connecting.join(", "))
+                                }
                             } else {
                                 let lines: Vec<String> = loaded
                                     .iter()

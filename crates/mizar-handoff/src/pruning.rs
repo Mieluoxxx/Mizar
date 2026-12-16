@@ -243,7 +243,6 @@ fn is_useless_result(tool_name: &str, content: &str, is_error: bool) -> bool {
             trimmed == "No files found matching pattern"
                 || trimmed.starts_with("No files found matching pattern\n")
         }
-        "tool_search" => trimmed == "No matching tools found.",
         _ => false,
     }
 }
