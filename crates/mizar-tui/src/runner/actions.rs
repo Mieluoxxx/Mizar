@@ -121,6 +121,7 @@ impl ActionCtx<'_> {
             AppAction::SteerPromptWithImages { text, images } => {
                 self.submit_images(text, images, true)
             }
+            AppAction::ResumeInterruptedTurn => self.resume_interrupted_turn(),
             AppAction::RunLocalBash {
                 command,
                 exclude_from_context,

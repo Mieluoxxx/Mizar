@@ -128,8 +128,9 @@
 | 检查工具声明并执行 `print("hello"); return [typeof print("world"), typeof console.log("end")]` | 声明明确两个打印函数均返回 `undefined`。三条日志按顺序出现，返回数组的两项均为字符串 `"undefined"` |
 | 分别执行 `return typeof text`、`const text = "ok"; print(text)`、`const print = 1; return print` 和 `const tools = await api(); print("index", tools, 42, undefined)` | 旧全局名的类型为 `"undefined"`。局部变量可遮蔽同名沙箱绑定，返回 `1`，最后一段依次打印标签、目录、数字和 `undefined`。下一段可正常使用 `tools` 和 `print`。同一作用域两次 `const x` 仍报 JS 语法错误。 |
 | 执行 `console.log("before"); throw new Error("boom")`，再在另一段脚本中打印 `before`、成功调用 `read`、打印 `after`，最后执行 `print("marker").slice(0, 1)` | 下一条模型请求与 JSONL 中，第一段保留 `boom` 和 `before`，第二段保留 `read` 成功状态、真实的 `slice` 异常以及依次出现的 `before`、`after`、`marker` |
-| 分别打印 3000 行短日志、超过 50 KiB 的多行日志、含中文与 emoji 的超长单行，在首尾放不同标记后抛错 | 失败回执含诊断头不超过 2000 行、50 KiB，保留子调用摘要、错误原因、首尾标记和中间省略提示。字符完整、首尾无重复，提示路径中的归档保留全部日志。改为成功返回时仍按原策略保留开头 |
-| 打印一行短日志后抛出超过 50 KiB 的异常 | 错误摘要和短日志均可见，完整异常可从归档读取，异常末尾不会被当成日志 |
+| 检查工具声明和系统提示，分别让脚本返回含标题恰好 8 KiB 和超过 8 KiB 的单行文本 | 声明说明日志和返回值共用预算，系统提示给出筛选并发结果的示例。恰好达到上限时完整返回。超限时预览和路径合计不超过 8 KiB，打开路径可读到完整文本。 |
+| 分别打印 3000 行短日志、超过 8 KiB 的多行日志、含中文与 emoji 的超长单行，在首尾放不同标记后抛错 | 失败回执含诊断头不超过 2000 行、8 KiB，保留子调用摘要、错误原因、首尾标记和中间省略提示。字符完整、首尾无重复，提示路径中的归档保留全部日志。改为成功返回时仍按原策略保留开头 |
+| 打印一行短日志后抛出超过 8 KiB 的异常 | 错误摘要和短日志均可见，完整异常可从归档读取，异常末尾不会被当成日志 |
 | 分别通过正常返回和 `exit()` 结束脚本 | 后续调用都能读到已提交的值 |
 | 在 `queueMicrotask` 回调中抛错（分别在 `await` 期间与返回后的微任务收尾阶段触发），或在微任务中死循环超时、调用 `exit()` | 微任务抛错不会静默丢失且返回真实 JS 错误消息，暂存值被丢弃；先吞掉 `exit()` 后微任务抛错仍按失败回滚；微任务超时报告超时错误；微任务调用 `exit()` 按正常退出提交暂存值 |
 
@@ -231,6 +232,8 @@
 | --- | --- |
 | 默认包含 `read` 启动会话，检查出站工具声明与 `<available_skills>`，并按 `<location>` 调用 `read` 加载技能。 | 工具声明中不含 `skill`。`<available_skills>` 内含 `<name>`、`<description>` 与指向 `SKILL.md` 的 `<location>`，指引使用 `read` 加载，并说明相对路径基于 `SKILL.md` 父目录解析。 |
 | 分别仅声明 `bash`（`--tools bash`）、既无 `read` 也无 `bash`（`--tools grep`），以及清空可用技能后以默认工具启动。 | 仅声明 `bash` 时指引使用 `bash` 读取技能文件；既无 `read` 也无 `bash` 或无可用技能时，均不注入 `<available_skills>`。 |
+| 开启 `codemode.onlyMode`，分别保留两种读取工具、只保留 bash、同时排除 read 和 bash。 | 前两种情况下，首轮目录分别指引使用 `await tools.read({ path })` 和 `await tools.bash({ command })`，可以按绝对路径读到技能正文。两种工具均不可用时没有目录。 |
+| 在脚本内用 `edit` 修改技能描述后抛错，再用 `write` 新增技能。 | 已完成的两次写入各在下一次模型请求中触发一次目录替换。外层脚本失败不影响已完成的写入。重复读取不追加目录。 |
 | 运行中用 `write` 或 `edit` 修改技能目录中的 `SKILL.md`（或切换 `disable-model-invocation`），继续下一轮请求。 | 触发热更新并用新目录替换此前所有 `<available_skills>` 列表；无可用模型技能时提示当前无可用技能、勿沿用旧条目。 |
 | 用户消息携带 `/<skill-name>` 手势。 | 上下文直接展开对应 `<skill_content>`，无需再次读取技能文件。 |
 
@@ -290,11 +293,11 @@
 | 运行 `mizar exec --json` 触发输入校验错误或上游模型失败（且环境变量含密钥）。 | stdout JSON 终帧同时输出 `error` 与脱敏后的 `error_detail`（含 `traceId`、`code`、`retryable`），stderr 报错行打印相同的 `[<code> \| trace=<traceId>]` 且不泄露密钥。 |
 | 两个并发 `mizar bridge` 进程指向同一 `--sessions-dir`，进程 A 对会话 `s1` 完成写入并保持活跃，进程 B 尝试向 `s1` 写入，随后关闭进程 A 再重试。 | 进程 A 持有 `<sessions_dir>/.locks/s1.lock` OS 内核独占锁期间，进程 B 写入显式报 `persistence.session_busy`（可重试、不毒化写入线程）；进程 A 退出释放内核锁后，进程 B 恢复正常写入。 |
 
-### S19a. 耗时告警的显示范围（Agent + Computer Use）
+### S19a. 轨迹告警的显示范围（Agent + Computer Use）
 
-- 在没有 `ui.showDiagnostics` 配置的会话中，让工具耗时超过 30 秒后成功返回，另让模型首 token 超过 15 秒、单步响应超过 60 秒。检查对话流没有对应的耗时告警，统计侧栏与 `/trace` 保留 `R06_HIGH_LATENCY` 诊断信息。
-- 通过 `/settings showDiagnostics` 打开诊断，重复上述操作，确认新告警出现在对话流。重启后设置仍有效。关闭后再次触发，已有消息保持原样，新耗时告警不再插入对话。
-- 在两种设置下分别触发工具真正超时、连续调用失败及重复调用守卫。工具错误和相应的非耗时告警始终可见。
+- 在未配置 `ui.showDiagnostics` 的会话中，分别触发同参数连续调用 3 次（R01 和重复调用守卫）、连续 3 次工具失败（R02）、被拦截后原样重试（R03）、达到步数上限（R04）、未闭合的工具调用（R05）和工具成功返回但耗时超过 30 秒（R06）。确认对话流没有“轨迹告警”消息，统计侧栏和 `/trace` 仍保留告警记录。
+- 通过 `/settings showDiagnostics` 打开“显示轨迹告警和诊断日志”，确认仅新触发的告警插入对话流。重启后设置仍有效。关闭后再次触发，已有消息保持原样，新告警不再插入对话流。
+- 在两种设置下分别触发工具超时和执行失败，确认工具结果中的错误信息始终可见。
 
 ## S20. 多会话隔离、内核脱敏、差量工具策略、步间插话与桥接扩展（Agent）
 
@@ -415,6 +418,9 @@
 | 操作 | 可观测结果 |
 |---|---|
 | 启用 codemode、bash、read、write、edit、job、handoff、grep、find，再排除 write、edit 重试。 | 直连工具保持隐藏。系统提示按固定顺序展示可调用核心工具的输入签名、读写规则、独立读取的并发示例和扩展工具的单行用途。find 保留 `.gitignore`。排除工具的签名和指南一并消失。关闭 onlyMode 后没有额外的沙箱签名。 |
+| 配置包含 Codemode 和 Deferred 工具的 MCP 服务，使用 `-t '*'` 显式激活所有工具。比较握手前后、沙箱查询后和直接请求 `tool_search` 后的请求。 | 顶层只有 `codemode`，工具声明和系统提示逐字节相同。未声明的搜索调用被拒绝，提示通过沙箱发现工具。系统提示含 JS 计算与尽早渲染、截图迭代的指南。 |
+| 依次用 `await api()`、命名空间和工具名查询，再查询不存在的名称、歧义别名和连接失败的服务。 | 成功返回字符串，失败可捕获 `Error`。在沙箱内查找 MCP 工具不改变顶层声明。 |
+| 关闭 onlyMode，撤销显式激活。在 MCP 服务 demo 就绪后，用 `tool_search` 搜索 `mcp__demo__nonexistent`，再按确切的工具名搜索。 | 只有命名空间命中时，下一次请求保留 `No matching tools found.` 且无新增声明。精确命中只加载同名工具。 |
 | 同一脚本两次向内置 bash 传入未声明的 cwd，运行 pwd。 | 两次均返回会话工作目录，回执只出现一次忽略 cwd 的提示。 |
 | 用 Promise.allSettled 并发读取两个路径，逐项打印状态和内容或错误。接着成功读取后显式抛错，再以短超时执行长命令。 | 首次外层成功，子调用分别成功和失败。第二次外层失败，子调用成功。超时前未返回的子调用为 unconfirmed，耗时缺省。JSONL、NDJSON 和导出文件 tool_results 的 nested_calls 保留父调用下的 ID、工具名、状态、已确认耗时和拦截标记，不含参数预览。顶层调用次数不重复计数，后续模型请求的工具正文不追加这些字段。 |
 | Computer Use 在真实终端继续该会话，再打开旧版没有 nested_calls 的会话。 | 成功脚本的回放卡片恢复调用数和子调用状态。旧会话仍可读取，缺少子调用数据时不臆造状态。 |
@@ -567,7 +573,7 @@ if requested == ReasoningEffort::Off {
 - 在 Unix 上启动有子进程的命令，子进程留在同一进程组并忽略正常终止请求。等到就绪后分别验证主动停止、会话卸载与宿主退出。检查组长先退出时仍能回收子进程，普通终止不会误报 `orphaned`。
 - 在 Bridge 同一加载实例内等待分块就绪日志，确认长脱敏值不会阻塞无关短消息。插话应打断等待并保留进程，用户消息出现在工具结果之后。卸载后用同一会话 ID 再创建，旧任务 ID 应返回 `job.not_found`。
 
-## S41. Mermaid 流程图预览与源码复制（Computer Use）
+## S41. Mermaid 图表预览与源码复制（Computer Use）
 
 在支持鼠标和 OSC 52 的终端中启动 `mizar`。让模型分段返回以下围栏，在第二条分支前停顿，闭合后继续输出一段正文。
 
@@ -585,4 +591,83 @@ flowchart TD
 | 在 96 列终端观察生成过程，结束后重新打开会话。 | 未闭合时显示源码，闭合后显示一张字符图。中文边框对齐，“是”指向“进入审核”，“否”指向“补充资料”。回路箭头指向“提交申请”，虚线指向“发送通知”。图前后正文完整且只出现一次。 |
 | 缩至 30 列，再将条件改成长中文短句。 | 空间不足时按起点分组列出连线，节点和条件折行可读，实线、虚线及箭头方向可辨。放宽后重新排版。 |
 | 在同一消息放两张图。单击其中一张的“源码”和“预览”，在两种视图分别单击“复制源码”。滚动到目标图的操作栏是屏幕上最后一条可见的 Mermaid 操作栏，按 `F3` 切换、`F4` 复制。 | 另一张图保持原状。粘贴结果与围栏内的 Mermaid 文本一致，保留缩进和空行，没有围栏、边框、软换行或控制序列。 |
-| 依次回放 `sequenceDiagram`、包含未知语句的流程图、未闭合的 Mermaid 围栏及普通 Rust 代码块。 | 不支持的图整块显示源码，可复制且没有预览入口。未闭合围栏不生成半张图。普通代码块保留原有样式。 |
+| 依次回放 `gantt`、包含未知语句的流程图、未闭合的 Mermaid 围栏及普通 Rust 代码块。 | 不支持的图整块显示源码，可复制且没有预览入口。未闭合围栏不生成半张图。普通代码块保留原有样式。 |
+| 分别在 120 列与 70 列终端回放含 `flowchart LR`、多个 `subgraph ... end`（含中文 ID 与引号标题）、`{...}` 判断节点与 `((...))` 圆形节点的流程图。 | 120 列下横向渲染为多列 Unicode 流程图，顶部带对齐的子图分组标头，分支标签、判断 `◇` 与圆形 `◎` 形态清晰；缩至 70 列放不下横向时自动降级为纵向分层图（保留子图分组分隔栏），继续缩至 30 列时降级为紧凑列表视图。 |
+| 依次回放 `sequenceDiagram`（含 `autonumber`、`actor`/`participant ... as`、`activate`/`deactivate`、自调用与 `alt`/`else`/`end`）、`stateDiagram-v2`（含 `[*]` 与复合状态 `{ ... }`）、`classDiagram`、`erDiagram` 与 `pie showData`。 | `sequenceDiagram` 渲染多列生命线、加粗激活条 `┃`、带编号箭头、自调用环回与 `[alt]`/`[else]` 逻辑框（窄终端降级为缩进步骤列表）；`stateDiagram-v2` 渲染带起止圆点与复合分组的状态流图；`classDiagram` 与 `erDiagram` 渲染分栏卡片与关系列表；`pie` 渲染水平百分比占比条。每张图标题栏均显示“源码”与“复制源码”。 |
+
+## S42. 步级空转守卫与批后提醒（Agent）
+
+- **前置**：使用本地编译的 `mizar exec --isolated --trace-out` 连接脚本化回放端点，启用默认 `repeat-guard`、`trajectory` 与 `handoff`。
+- **操作**：
+  1. 在单步并行调用两项工具且第一项已连续重复达到 3 次；
+  2. 令模型连续 3 步调用不同参数但返回同类错误（仅行号/数字不同）的工具；
+  3. 令模型连续 4 步呈 `A -> B -> A -> B` 交替调用两组不同工具；
+  4. 在冷却窗口内继续重复并在第 5 步触发 `handoff` 封段后开始新窗口；
+  5. 发起新一轮用户输入重复前述动作。
+- **验收**：
+  1. `repeat-tool-reminder` 的 `<system-reminder>` `ContextNotice` 总是落在整步全部 `ToolResult` 之后，绝不插在并行批次的 `ToolResult` 中间；
+  2. 同类报错优先触发 `GUARD_ERROR_LOOP`，精确重复触发 `GUARD_REPEAT_TOOL`，步级交替触发 `GUARD_ABAB_CYCLE`，导出轨迹的 `anomalies` 记录对应 `rule_id` 与 `reminded` 标记；
+  3. 冷却步数内与超出单轮上限后不再重复注入提醒，且 `handoff` 封段或新一轮 `turn-start` 会清零旧连击状态；`skip_repeat_count` 标记的调用（如 `job.wait` 阻塞超时）保持透明不计入空转。
+
+## S43. 独立身份文件 `SOUL.md` 加载与权重覆盖（Agent）
+
+- **前置**：使用临时 `MIZAR_HOME` 与临时工作区，连接本地回放端点检查实际发给模型的 `system` 消息；准备超长项目 `AGENTS.md`（接近 64 KiB）。
+- **操作**：
+  1. 在 `$MIZAR_HOME/SOUL.md` 写入全局人格，在工作区写入接近 64 KiB 的 `AGENTS.md`，运行 `mizar exec`；
+  2. 在工作区 `<workspace>/.mizar/SOUL.md` 写入项目人格再次运行；
+  3. 分别加上 `--isolated`、在 `settings.json` 中设置 `"personality": ""`、以及在 `mizar exec` 传 `--append-system-prompt`。
+- **验收**：
+  1. 全局 `SOUL.md` 出现在 `system` 提示词靠前的 `personality` 位置（`identity` 之后、`coding_tools` 与 `<project_instructions>` 之前），且不会被超大项目 `AGENTS.md` 淘汰；
+  2. 项目 `.mizar/SOUL.md` 覆盖全局 `SOUL.md`；`--isolated` 跳过全局 `SOUL.md` 仅读项目 `.mizar/SOUL.md`；
+  3. `settings.json` 中 `"personality": ""` 可显式关闭 `SOUL.md` 注入；`--append-system-prompt` 追加在 `SOUL.md` 之后；超过 64 KiB 的 `SOUL.md` 返回明确配置错误。
+
+## S44. Handoff 进度累计字数、手动压缩用量与侧边栏占用一致（Computer Use）
+
+- **前置**：启动本地构建的 `mizar` 连接流式模型端点，展开侧边栏并积累至少两轮对话后执行 `/compact`。
+- **操作**：观察交接过程中状态栏的字数变化；交接结束后对比侧边栏「累计用量」与「上下文占用」数值以及顶栏 `ctx %`。
+- **验收**：
+  1. 交接进行中状态栏显示「生成交接单 N 字」单调递增（为分片累计总字数，不再在单个分片字数间来回跳动），新一轮交接时从 0 重新累计；
+  2. 手动 `/compact` 完成后侧边栏 `Input / Output / Total` 累计用量计入本次交接模型调用；
+  3. 交接完成后侧边栏五项上下文分布之和精确等于 `tokens_after`，其百分比与顶栏 `ctx %` 一致。
+
+## S45. 按模型 ID 最长匹配注入高权重提示词 `mizar-model-prompts`（Agent）
+
+- **前置**：使用空临时 `MIZAR_HOME` 与临时工作区，连接本地回放端点检查实际发给模型的 `system` 消息；在 `$MIZAR_HOME/SOUL.md` 写入人格并在工作区写入 `AGENTS.md`。
+- **操作**：
+  1. 不建任何 `$MIZAR_HOME/prompt/` 文件，分别以 `--model mayoru-responses/deepseek-flash`、`--model deepseek-pro` 与 `--model claude-sonnet-4` 运行 `mizar exec`；
+  2. 在 `$MIZAR_HOME/prompt/deepseek.md` 写入自定义内容测试同名覆写，再改为空文件测试屏蔽内置；
+  3. 删除空 `deepseek.md` 并新增 `$MIZAR_HOME/prompt/deepseek-flash.md` 写入 flash 专属规则，再次分别以 `--model mayoru-responses/deepseek-flash` 与 `--model deepseek-pro` 运行 `mizar exec`；
+  4. 分别测试 `--isolated`、在 `settings.json` 中加入 `"disabledPlugins": ["model-prompts"]`，以及在运行期不重启的前提下修改文件后继续同会话第二轮。
+- **验收**：
+  1. 零用户配置时，`mayoru-responses/deepseek-flash` 与 `deepseek-pro` 自动在 `system` 提示词高权重位置（`identity(0)` 之后、`SOUL.md` / `coding_tools` / `<project_instructions>` 之前）收到内置 `<model_instructions id="deepseek">` 段落，`claude-sonnet-4` 不含该段落；
+  2. 用户同名非空 `deepseek.md` 覆写内置内容，用户同名空 `deepseek.md` 显式屏蔽内置（不再注入 `<model_instructions id="deepseek">`）；
+  3. 新增 `deepseek-flash.md` 后，`mayoru-responses/deepseek-flash` 仅收到 `<model_instructions id="deepseek-flash">`（最长匹配覆盖内置 `deepseek.md`，不叠加），而 `deepseek-pro` 仍命中内置 `deepseek.md`；
+  4. `--isolated` 跳过用户目录但保留内置 `deepseek.md`，`disabledPlugins: ["model-prompts"]` 彻底关闭注入；运行期修改文件不触发热刷新，开启新进程后生效。
+
+## S46. 空输入框按 Enter 恢复中断的 Agent Loop（Computer Use / Agent）
+
+- **前置**：启动本地构建的 `mizar` 连接可编程本地回放端点，并持久化会话 JSONL 至临时 `MIZAR_SESSIONS_DIR`。
+- **操作**：
+  1. 发送一条需要调用工具的任务，令第 1 步正常调用只读工具并提交结果；令第 2 步模型流式输出半截内容后意外断链（返回不可重试错误或中途断开连接）；
+  2. 观察输入框旁提示，留空输入框直接按 `Enter`；检查服务端收到的请求消息序列与持久化 JSONL；
+  3. 正常完成后再留空输入框按 `Enter`；
+  4. 再发一条慢流式任务，在思考/文本输出中途按 `Esc` 中断，观察输入框旁提示并留空按 `Enter` 恢复。
+- **验收**：
+  1. 第 2 步意外中断后，输入框顶栏显示 `· Enter 恢复` 且占位符提示可按 Enter 恢复；中断步骤的半截内容未写入会话 JSONL 上下文；
+  2. 留空按 `Enter` 后作为运行时控制操作恢复原回合：JSONL 中不新增 `TurnStart`、不新增「继续」用户消息，恢复后的 `StepStart`/`TurnEnd` 沿用原 `turn` 编号；
+  3. 恢复后发给模型的请求完整复用已提交的工具结果，未包含中断半截草稿，且在请求副本末尾附带不污染历史的防副作用重复核实提醒；
+  4. 正常完成后（空闲态）不显示 `Enter 恢复`，留空按 `Enter` 保持原有无操作/队首行为；
+  5. `Esc` 中断生成时半截未完成输出同样不写入上下文，输入框显示 `● 已中断 · Enter 恢复`，留空按 `Enter` 沿用原 `turn` 清理半截残影并完成回答。
+
+## S47. TUI 忙碌时 Enter 回合末排队与 Ctrl+Enter 真·步间 Steer（Computer Use / Agent）
+
+- **前置**：启动本地构建的 `mizar` 连接可编程本地回放端点，并持久化会话 JSONL 至临时 `MIZAR_SESSIONS_DIR`。
+- **操作**：
+  1. 发送一条首步会调用耗时只读/命令工具（如 `bash` 执行 `sleep 1.2 && echo STEP1_TOOL_OK`）的任务；
+  2. 在该工具仍在执行期间：先输入一条排队消息按普通 `Enter` 入队；再输入一条纠偏消息按 `Ctrl+Enter`（或空草稿+有队列时按 `Alt+Enter`）发起步间 Steer；
+  3. 等待整个流程自然结束，检查服务端收到的请求历史与持久化 JSONL。
+- **验收**：
+  1. 触发 `Ctrl+Enter` 后，顶栏显示待注入插话计数，**正在执行的 `bash` 工具不被打断**并完整输出 `STEP1_TOOL_OK` 提交 `ToolResult`；
+  2. 同一 `turn=1` 的第 2 步模型请求直接紧跟在 `ToolResult` 之后收到步间插话内容（不创建新 Turn），界面在真实注入位置展示该条用户消息；
+  3. 普通 `Enter` 排队的消息不会在步间抢跑，直到 `turn=1` 完整 `Completed` 后才自动出队开启 `turn=2`；
+  4. 若步间插话尚未注入前回合因 `Esc` 或错误提前结束，未注入的插话自动退回待发队列队首，不静默丢弃。

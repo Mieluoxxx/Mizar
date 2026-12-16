@@ -54,6 +54,31 @@ impl AppState {
                 self.set_busy_state(matches!(status, UiAgentStatus::Busy));
             }
             UiEvent::TurnStart { .. } => self.begin_turn(),
+            UiEvent::SteerApplied { text } => {
+                self.pending_steers = self.pending_steers.saturating_sub(1);
+                self.push_user_message(&text);
+            }
+            UiEvent::SteerReturned { items } => {
+                self.pending_steers = 0;
+                if !items.is_empty() {
+                    let count = items.len();
+                    for (text, images) in items.into_iter().rev() {
+                        let labeled = images
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, img)| (format!("[image #{}]", idx + 1), img))
+                            .collect();
+                        self.queue.enqueue_front(text, labeled);
+                    }
+                    self.push_notice(
+                        NoticeLevel::Warn,
+                        ui_format!(
+                            "当前回合已结束，{count} 条未注入的步间插话已移入待发队列",
+                            "Turn ended before injecting {count} steer message(s); moved to queue"
+                        ),
+                    );
+                }
+            }
             UiEvent::TurnEnd { reason } => self.finish_turn(reason),
             UiEvent::StepStart {
                 provider,
@@ -83,6 +108,12 @@ impl AppState {
                 request_ms,
             } => {
                 // 正常的工具步骤先结束生成，再分批派发；排队中的调用此时仍有效。
+                if matches!(
+                    outcome,
+                    UiStepOutcome::Error { .. } | UiStepOutcome::Cancelled
+                ) {
+                    self.interrupted_draft_start = self.draft.first_item;
+                }
                 if outcome != UiStepOutcome::ToolCalls {
                     self.fail_unfinished_tool_drafts();
                     self.draft = Default::default();
@@ -199,14 +230,12 @@ impl AppState {
                 details,
             } => self.apply_tool_result(call_id, name, content, is_error, blocked, details),
             UiEvent::Usage(usage) => self.record_usage(usage),
-            UiEvent::Anomaly { rule_id, summary } => {
+            UiEvent::Anomaly { summary, .. } => {
                 self.side_panel_data.findings.truncate(self.anomalies.len());
                 self.side_panel_data.findings.push(summary.clone());
                 self.side_panel
                     .tab_changed(crate::side_panel::SidePanelTab::Stats);
-                if self.show_diagnostics
-                    || rule_id != mizar_trajectory_core::detector::HIGH_LATENCY_RULE
-                {
+                if self.show_diagnostics {
                     self.push_notice(
                         NoticeLevel::Warn,
                         ui_format!("轨迹告警：{summary}", "Trace warning: {summary}"),
@@ -267,6 +296,7 @@ impl AppState {
                 }
             }
             UiEvent::HandoffStarted { trigger } => {
+                self.metrics.handoff_progress_chars = 0;
                 let label = match trigger.as_str() {
                     "manual" => ui_text("手动交接中…", "Handing off manually..."),
                     "overflow" => ui_text("溢出紧急交接中…", "Emergency handoff after overflow..."),
@@ -278,10 +308,17 @@ impl AppState {
             }
             UiEvent::HandoffProgress { stage, delta_chars } => {
                 let status = match stage.as_str() {
-                    "handoff" => ui_format!(
-                        "交接中 · 生成交接单 {delta_chars} 字",
-                        "Handing off · {delta_chars} chars"
-                    ),
+                    "handoff" => {
+                        self.metrics.handoff_progress_chars = self
+                            .metrics
+                            .handoff_progress_chars
+                            .saturating_add(delta_chars);
+                        let total = self.metrics.handoff_progress_chars;
+                        ui_format!(
+                            "交接中 · 生成交接单 {total} 字",
+                            "Handing off · {total} chars"
+                        )
+                    }
                     other => ui_format!("交接中 · {other}", "Handing off · {other}"),
                 };
                 self.set_handoff_state(status);
@@ -328,6 +365,22 @@ impl AppState {
     }
 
     fn begin_turn(&mut self) {
+        self.interrupted_draft_start = None;
+        self.failed_draft_tool_ids.clear();
+        self.can_resume_interrupted_turn = false;
+        self.enter_agent_activity();
+    }
+
+    /// 运行时恢复中断回合：沿用原上下文进入运行态，清理上次失败步骤未提交的半截草稿，不插入用户消息。
+    pub fn begin_resume_turn(&mut self) {
+        self.remove_uncommitted_interrupted_draft();
+        self.can_resume_interrupted_turn = false;
+        self.enter_agent_activity();
+        self.refresh_context_breakdown();
+        self.scroll_to_bottom();
+    }
+
+    fn enter_agent_activity(&mut self) {
         let preserved_handoff = match &mut self.activity {
             ActivityState::Agent { handoff_status, .. } => handoff_status.take(),
             _ => None,
@@ -348,6 +401,7 @@ impl AppState {
     fn finish_turn(&mut self, reason: UiTurnEndReason) {
         self.fail_unfinished_tool_drafts();
         self.draft = Default::default();
+        self.pending_steers = 0;
         self.metrics.last_step_start_ms = None;
         self.activity = ActivityState::Idle;
         self.metrics.reveal.snap_all();

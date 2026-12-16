@@ -27,11 +27,22 @@ impl AppState {
         let preview = self.input.text().trim();
         if preview.is_empty() {
             self.input.take();
-            // 草稿为空时队列才是「主人现在想发的东西」：立即发送插队发队首，
-            // 普通回车在空闲时直接发队首，运行中则保留排队等本轮收尾。
             if self.queue.selected_id().is_some() {
                 return AppAction::None;
             }
+            // 上一轮意外中断且可恢复时，留空按普通 Enter 优先从原回合继续（而非跳过原回合去发排队消息）；
+            // 正常空闲或显式 Ctrl+Enter 插队仍保留现有队列行为。
+            if !immediate
+                && self.can_resume_interrupted_turn
+                && !self.is_running_activity()
+                && !self.is_bash_running()
+                && !self.is_handing_off()
+                && self.bash_mode().is_none()
+            {
+                return AppAction::ResumeInterruptedTurn;
+            }
+            // 草稿为空时队列才是「主人现在想发的东西」：立即发送插队发队首，
+            // 普通回车在空闲时直接发队首，运行中则保留排队等本轮收尾。
             if !self.queue.is_empty() {
                 if immediate {
                     return self.steer_queue_head();
@@ -162,8 +173,8 @@ impl AppState {
         let raw_images: Vec<ImageAttachment> = images.into_iter().map(|(_, img)| img).collect();
         if self.is_busy() {
             self.set_flash(ui_text(
-                "⚡ 正在中断当前回合并立即发送…",
-                "Interrupting and sending now...",
+                "⚡ 已提交步间插话，将在当前步骤完成后注入…",
+                "Steer queued; will inject after the current step...",
             ));
             return Self::prompt_action(trimmed.to_string(), raw_images, true);
         }

@@ -454,7 +454,9 @@ impl Service for SessionTitleRuntime {
             let cancel_on_dispose = self.dispose_token.clone();
             ctx.effect("session-title.turn-input", move || {
                 let h = c.on(EVENT_AGENT_TURN_INPUT, move |ev: &AgentTurnInputEvent| {
-                    rt.handle_turn_input(ev);
+                    if !ev.is_steer {
+                        rt.handle_turn_input(ev);
+                    }
                 })?;
                 Ok::<_, CordisError>(Some(Cleanup::async_fn(move || async move {
                     cancel_on_dispose.cancel();

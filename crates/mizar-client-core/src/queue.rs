@@ -64,6 +64,25 @@ impl PromptQueue {
         id
     }
 
+    /// 将未注入的插话按原顺序插回队首并清空选择器高亮。
+    pub fn enqueue_front(
+        &mut self,
+        text: impl Into<String>,
+        images: Vec<(String, ImageAttachment)>,
+    ) -> u64 {
+        let id = self.alloc_id();
+        self.items.insert(
+            0,
+            QueuedPrompt {
+                id,
+                text: text.into(),
+                images,
+            },
+        );
+        self.selected = None;
+        id
+    }
+
     /// 直接压入已带有 `id` 的队列项（例如恢复持久化队列），同时推进 `next_id` 防止后续碰撞。
     pub fn push_raw(&mut self, item: QueuedPrompt) {
         self.next_id = self.next_id.max(item.id.saturating_add(1));

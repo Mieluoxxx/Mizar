@@ -310,6 +310,7 @@ pub(super) fn handle_term_event_dirty(
 
 pub(super) fn process_loop_ui_msg_dirty(
     app: &mut AppState,
+    active_session: &mizar_session::Session,
     task_state: &mut RunController,
     msg: LoopClientMsg,
 ) -> (AppAction, bool) {
@@ -320,7 +321,7 @@ pub(super) fn process_loop_ui_msg_dirty(
     let had_assistant = matches!(app.items().last(), Some(ChatItem::Assistant { .. }));
     let prev_reveal_gen = app.metrics.reveal.generation();
 
-    let action = super::process_loop_ui_msg(app, task_state, msg);
+    let action = super::process_loop_ui_msg(app, active_session, task_state, msg);
     if action != AppAction::None {
         return (action, true);
     }

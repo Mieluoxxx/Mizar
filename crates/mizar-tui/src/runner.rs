@@ -8,6 +8,7 @@ use std::time::Duration;
 use cordis::{
     BoxError, BoxFuture, Cleanup, Context, CordisError, Inject, LogLevel, LogSink, Plugin,
 };
+use mizar_agent_loop::AgentLoop;
 use mizar_agent_spine::{HandoffContextExt, SpinePluginsContextExt};
 use mizar_client::approval::{ApprovalSnapshot, register_approval_hook_with};
 use mizar_client::mentions::{FileMentionsConfig, FileMentionsPlugin};
@@ -373,6 +374,7 @@ fn pending_prompt_into_action(prompt: PendingPrompt) -> AppAction {
 
 pub(super) fn process_loop_ui_msg(
     app: &mut AppState,
+    active_session: &Session,
     task_state: &mut RunController,
     msg: LoopClientMsg,
 ) -> AppAction {
@@ -423,6 +425,8 @@ pub(super) fn process_loop_ui_msg(
             return AppAction::None;
         }
         app.apply_ui_event(event);
+        app.can_resume_interrupted_turn =
+            AgentLoop::inspect_recoverable_turn(active_session).is_some();
         return AppAction::RefreshSidePanelData;
     }
 
@@ -445,10 +449,22 @@ pub(super) fn process_loop_ui_msg(
                 None | Some(UiTurnEndReason::Completed)
             );
         app.apply_ui_event(event);
+        app.pending_steers = 0;
+        app.can_resume_interrupted_turn =
+            AgentLoop::inspect_recoverable_turn(active_session).is_some();
 
-        if let Some(steer) = finished_task.pending_steer.take() {
-            app.push_user_message(&steer.text);
-            return pending_prompt_into_action(steer);
+        if let Some(deferred) = finished_task.deferred_prompt.take() {
+            if !was_aborted && turn_completed {
+                app.push_user_message(&deferred.text);
+                return pending_prompt_into_action(deferred);
+            }
+            let labeled = deferred
+                .images
+                .into_iter()
+                .enumerate()
+                .map(|(idx, img)| (format!("[image #{}]", idx + 1), img))
+                .collect();
+            app.queue.enqueue_front(deferred.text, labeled);
         }
         if !was_aborted
             && turn_completed
@@ -536,6 +552,7 @@ fn drain_term_events(
 
 fn drain_ui_channel<T>(
     app: &mut AppState,
+    active_session: &Session,
     task_state: &mut RunController,
     first: Option<T>,
     rx: &mut mpsc::UnboundedReceiver<T>,
@@ -544,12 +561,14 @@ fn drain_ui_channel<T>(
     let Some(first) = first else {
         return (AppAction::Quit, true);
     };
-    let (mut next_action, mut dirty) = process_loop_ui_msg_dirty(app, task_state, to_msg(first));
+    let (mut next_action, mut dirty) =
+        process_loop_ui_msg_dirty(app, active_session, task_state, to_msg(first));
     // 把缓冲区积压的 delta 一次性排空，降低高并发流式输出时的重绘次数
     while next_action == AppAction::None
         && let Ok(more) = rx.try_recv()
     {
-        let (act, ev_dirty) = process_loop_ui_msg_dirty(app, task_state, to_msg(more));
+        let (act, ev_dirty) =
+            process_loop_ui_msg_dirty(app, active_session, task_state, to_msg(more));
         dirty |= ev_dirty;
         if act != AppAction::None {
             next_action = act;

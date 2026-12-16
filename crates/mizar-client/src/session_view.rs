@@ -6,6 +6,7 @@ use std::path::Path;
 
 use chrono::{DateTime, Local};
 use cordis::Context;
+use mizar_agent_loop::AgentLoop;
 use mizar_agent_spine::{SettingsConfig, resolve_global_config_dir, resolve_project_config_dir};
 use mizar_client_core::tool_format::truncate_display_chars;
 use mizar_client_core::{
@@ -717,6 +718,7 @@ pub fn project_session_view(
     if saw_usage {
         total_usage.total_tokens = Some(total_usage.grand_total());
     }
+    let can_resume_interrupted_turn = AgentLoop::inspect_recoverable_turn(session).is_some();
     SessionViewData {
         session_id: session.id.clone(),
         session_title: header.title,
@@ -725,6 +727,7 @@ pub fn project_session_view(
         selection,
         total_usage,
         last_prompt_tokens,
+        can_resume_interrupted_turn,
     }
 }
 

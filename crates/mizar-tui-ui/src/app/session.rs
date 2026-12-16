@@ -24,26 +24,43 @@ impl AppState {
         } = self.context_bytes;
         self.side_panel.tab_changed(SidePanelTab::Context);
         self.side_panel.tab_changed(SidePanelTab::Stats);
-        // ~3.5 chars/token 估算比例，总占用以实测 total_usage 为主
         let est = |chars: usize| -> u64 { (chars as u64).div_ceil(4) };
-        let used_est =
-            (est(user_chars) + est(asst_chars) + est(reason_chars) + est(tool_chars)).max(1);
-        // 上下文占用优先用最近一次请求的实测 prompt 全量（含缓存命中与写入），
-        // 缺失时才以字符估算为基准；`scale` 仅用于把各段字符比例拉回字数。
+        let user_est = est(user_chars);
+        let asst_est = est(asst_chars);
+        let reason_est = est(reason_chars);
+        let tool_est = est(tool_chars);
+        let body_est = user_est + asst_est + reason_est + tool_est;
+        // 上下文占用优先用最近一次请求的实测 prompt 全量（或 handoff 后的 tokens_after），
+        // 该总量本身已包含系统提示与工具开销，因此先拆出 system 份额，再把剩余预算按字符比例分摊，
+        // 保证五项总和与顶部状态栏 ctx% 严格一致。
         let measured = self.metrics.last_prompt_tokens.filter(|v| *v > 0);
-        let scale = match measured {
-            Some(v) => v as f64 / used_est as f64,
-            None => 1.0,
-        };
+        let (system_tokens, user_tokens, assistant_tokens, reasoning_tokens, tool_tokens) =
+            match measured {
+                Some(total) => {
+                    if body_est == 0 {
+                        (total, 0, 0, 0, 0)
+                    } else {
+                        let sys = (total / 10).max(512).min(total);
+                        let body_budget = total.saturating_sub(sys);
+                        let alloc = |part: u64| -> u64 {
+                            ((part as u128 * body_budget as u128) / body_est as u128) as u64
+                        };
+                        let u = alloc(user_est);
+                        let a = alloc(asst_est);
+                        let r = alloc(reason_est);
+                        let t = alloc(tool_est);
+                        let rem = body_budget.saturating_sub(u + a + r + t);
+                        (sys + rem, u, a, r, t)
+                    }
+                }
+                None => (512, user_est, asst_est, reason_est, tool_est),
+            };
         self.side_panel_data.context = ContextBreakdownSnapshot {
-            system_tokens: match measured {
-                Some(v) => (v / 10).max(512),
-                None => 512,
-            },
-            user_tokens: ((est(user_chars) as f64) * scale).round() as u64,
-            assistant_tokens: ((est(asst_chars) as f64) * scale).round() as u64,
-            reasoning_tokens: ((est(reason_chars) as f64) * scale).round() as u64,
-            tool_tokens: ((est(tool_chars) as f64) * scale).round() as u64,
+            system_tokens,
+            user_tokens,
+            assistant_tokens,
+            reasoning_tokens,
+            tool_tokens,
             context_window: self.active_context_window(),
             tps: self.metrics.tps.rate(),
             tps_estimated: self.metrics.tps.is_estimated(),
@@ -94,6 +111,10 @@ impl AppState {
         self.viewport.reset_for_session();
         self.dismissed_mention = None;
         self.last_turn_end_reason = None;
+        self.can_resume_interrupted_turn = false;
+        self.pending_steers = 0;
+        self.interrupted_draft_start = None;
+        self.failed_draft_tool_ids.clear();
         self.last_step_outcome = None;
         self.last_program_status = None;
         self.refresh_context_breakdown();
@@ -264,6 +285,17 @@ impl AppState {
                         status,
                         inline_meta,
                     );
+                }
+            }
+        }
+        self.can_resume_interrupted_turn = view.can_resume_interrupted_turn;
+        if view.can_resume_interrupted_turn {
+            for idx in 0..self.items.len() {
+                if let ChatItem::ToolCall { status, .. } = &mut self.items[idx]
+                    && *status == ToolState::Running
+                {
+                    *status = ToolState::Error;
+                    self.item_changed(idx);
                 }
             }
         }

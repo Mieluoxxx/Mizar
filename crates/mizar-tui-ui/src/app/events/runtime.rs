@@ -79,10 +79,11 @@ impl AppState {
     pub(super) fn fail_unfinished_tool_drafts(&mut self) {
         if let Some(start) = self.draft.first_item {
             for idx in start..self.items.len() {
-                if let ChatItem::ToolCall { status, .. } = &mut self.items[idx]
+                if let ChatItem::ToolCall { id, status, .. } = &mut self.items[idx]
                     && *status == ToolState::Drafting
                 {
                     *status = ToolState::Error;
+                    self.failed_draft_tool_ids.insert(id.clone());
                     self.item_changed(idx);
                 }
             }
@@ -301,6 +302,7 @@ impl AppState {
         message: Option<String>,
         is_manual: bool,
     ) {
+        self.metrics.handoff_progress_chars = 0;
         match &mut self.activity {
             ActivityState::Agent { handoff_status, .. } => *handoff_status = None,
             ActivityState::HandingOff { .. } => self.activity = ActivityState::Idle,
