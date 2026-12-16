@@ -11,13 +11,13 @@ pub mod plugins;
 use std::path::PathBuf;
 
 pub use config::{
-    CONFIG_DIR_NAME, CliLlmOverride, CodemodeSettings, EnvLlmOverride, EnvProviderKind,
-    HandoffSettings, InstructionsSettings, JobsSettings, LoadedMizarConfig, SessionTitleSettings,
-    SettingsConfig, SkillsSettings, ToolSearchSettings, UiSettings, load_mizar_config,
-    load_mizar_config_isolated, load_mizar_config_with_global, normalize_disabled_plugins,
-    normalize_session_title_thinking_level, parse_context_window, patch_settings_file,
-    persist_plugin_toggle, resolve_default_sessions_dir, resolve_global_config_dir,
-    resolve_project_config_dir,
+    CONFIG_DIR_NAME, CliLlmOverride, CodemodeSettings, DEFAULT_MAX_SOUL_BYTES, EnvLlmOverride,
+    EnvProviderKind, HandoffSettings, InstructionsSettings, JobsSettings, LoadedMizarConfig,
+    SOUL_FILE_NAME, SessionTitleSettings, SettingsConfig, SkillsSettings, ToolSearchSettings,
+    UiSettings, load_mizar_config, load_mizar_config_isolated, load_mizar_config_with_global,
+    normalize_disabled_plugins, normalize_session_title_thinking_level, parse_context_window,
+    patch_settings_file, persist_plugin_toggle, resolve_default_sessions_dir,
+    resolve_global_config_dir, resolve_project_config_dir,
 };
 #[cfg(feature = "router")]
 pub use config::{LlmRouteError, ResolvedLlmRouter};
@@ -32,6 +32,13 @@ pub use mizar_handoff::{
 pub use mizar_instructions::{
     AGENT_INSTRUCTIONS_SECTION_ID, AgentInstructions, InstructionScopeKind, InstructionScopeStatus,
     InstructionsConfig, InstructionsContextExt, SessionInstructionsReport,
+};
+#[cfg(feature = "model-prompts")]
+pub use mizar_model_prompts::{
+    BUILTIN_MODEL_PROMPTS, DEFAULT_MAX_FILE_BYTES as MODEL_PROMPTS_DEFAULT_MAX_FILE_BYTES,
+    MODEL_PROMPTS_SECTION_ID, MODEL_PROMPTS_SECTION_ORDER, ModelPromptEntry, ModelPromptSource,
+    ModelPrompts, ModelPromptsConfig, ModelPromptsContextExt, PLUGIN_MODEL_PROMPTS,
+    SERVICE_MODEL_PROMPTS,
 };
 #[cfg(feature = "session-title")]
 pub use mizar_session_title::{
@@ -106,6 +113,9 @@ pub struct AgentSpineConfig {
     /// 是否启用上下文分段交接、缓存感知去重清理与写前读守卫服务（默认开启）。
     #[cfg(feature = "handoff")]
     pub handoff: Option<HandoffConfig>,
+    /// 是否启用按模型 ID 前缀最长匹配注入 `~/.mizar/prompt/<id>.md` 的特化提示词服务（默认开启）。
+    #[cfg(feature = "model-prompts")]
+    pub model_prompts: Option<ModelPromptsConfig>,
     /// 是否启用基于对话主题的会话标题自动生成服务（默认开启）。
     #[cfg(feature = "session-title")]
     pub session_title: Option<SessionTitleConfig>,
@@ -137,6 +147,8 @@ impl AgentSpineConfig {
             repeat_guard: Some(RepeatGuardConfig::default()),
             #[cfg(feature = "handoff")]
             handoff: Some(HandoffConfig::default()),
+            #[cfg(feature = "model-prompts")]
+            model_prompts: Some(ModelPromptsConfig::default()),
             #[cfg(feature = "session-title")]
             session_title: Some(SessionTitleConfig::default()),
             sessions_dir: None,
@@ -289,12 +301,18 @@ impl Plugin for AgentSpinePlugin {
                 not(any(
                     feature = "coding",
                     feature = "handoff",
+                    feature = "model-prompts",
                     feature = "session-title",
                     feature = "trajectory"
                 )),
                 allow(unused_mut)
             )]
             let mut specs: Vec<ModuleSpec> = Vec::new();
+
+            #[cfg(feature = "model-prompts")]
+            if let Some(mp_cfg) = config.model_prompts {
+                specs.push(ModuleSpec::ModelPrompts(mp_cfg));
+            }
 
             // 在 `instructions` / `skills` 之前装配 `handoff`：
             // 使同一次 `agent/pre-step` 中先完成去重清理与水位检查，

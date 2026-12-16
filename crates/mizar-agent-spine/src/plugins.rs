@@ -6,7 +6,13 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-#[cfg(any(feature = "coding", feature = "handoff", feature = "trajectory"))]
+#[cfg(any(
+    feature = "coding",
+    feature = "handoff",
+    feature = "model-prompts",
+    feature = "session-title",
+    feature = "trajectory"
+))]
 use cordis::Service;
 use cordis::{Context, CordisError, Fiber};
 use thiserror::Error;
@@ -22,6 +28,8 @@ use mizar_instructions::{AgentInstructions, InstructionsConfig};
 use mizar_jobs::{JobsConfig, JobsPlugin};
 #[cfg(feature = "coding")]
 use mizar_mcp::{McpManager, McpPluginConfig};
+#[cfg(feature = "model-prompts")]
+use mizar_model_prompts::{ModelPrompts, ModelPromptsConfig};
 #[cfg(feature = "session-title")]
 use mizar_session_title::{SessionTitleConfig, SessionTitleRuntime};
 #[cfg(feature = "coding")]
@@ -83,6 +91,7 @@ const KNOWN_OPTIONAL_IDS: &[&str] = &[
     "mcp",
     "skills",
     "instructions",
+    "model-prompts",
     "handoff",
     "session-title",
     "trajectory",
@@ -147,6 +156,8 @@ pub(crate) enum ModuleSpec {
     Skills(SkillsConfig),
     #[cfg(feature = "coding")]
     Instructions(InstructionsConfig),
+    #[cfg(feature = "model-prompts")]
+    ModelPrompts(ModelPromptsConfig),
     #[cfg(feature = "handoff")]
     Handoff(HandoffConfig),
     #[cfg(feature = "session-title")]
@@ -197,6 +208,12 @@ impl ModuleSpec {
                 "instructions",
                 "项目指令",
                 "自动发现并注入 AGENTS.md / CLAUDE.md 指令规范",
+            ),
+            #[cfg(feature = "model-prompts")]
+            Self::ModelPrompts(_) => (
+                "model-prompts",
+                "模型提示词",
+                "按模型 ID 前缀最长匹配注入 ~/.mizar/prompt/<id>.md 高权重提示词",
             ),
             #[cfg(feature = "handoff")]
             Self::Handoff(_) => (
@@ -308,6 +325,10 @@ fn mount_module_spawn(ctx: &Context, spec: &ModuleSpec) -> Result<Vec<Fiber>, Co
         ModuleSpec::Instructions(ref cfg) => Ok(vec![
             ctx.try_plugin(AgentInstructions::plugin(), cfg.clone())?,
         ]),
+        #[cfg(feature = "model-prompts")]
+        ModuleSpec::ModelPrompts(ref cfg) => {
+            Ok(vec![ctx.try_plugin(ModelPrompts::plugin(), cfg.clone())?])
+        }
         #[cfg(feature = "handoff")]
         ModuleSpec::Handoff(ref cfg) => {
             Ok(vec![ctx.try_plugin(HandoffRuntime::plugin(), cfg.clone())?])

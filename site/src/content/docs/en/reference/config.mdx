@@ -51,7 +51,7 @@ All JSON keys use **camelCase**:
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `codemode.enabled` | `boolean` | `null` (on-demand) | Explicit opt-in (`true`) or opt-out (`false`); defaults to `onlyMode` or static MCP config |
-| `codemode.onlyMode` | `boolean` | `false` | Hide `Direct` coding schemas from model so all tool calls go through `codemode` JS |
+| `codemode.onlyMode` | `boolean` | `false` | Hide `tool_search` and all sandbox-callable tools from top-level declarations, including activated MCP tools |
 | `codemode.maxWorkers` | `number` | `2` | Process-wide QuickJS concurrency cap; `MIZAR_CODEMODE_MAX_WORKERS` takes precedence. |
 | `codemode.timeoutMs` | `number` | `120000` | QuickJS execution timeout in milliseconds |
 
@@ -66,7 +66,7 @@ All JSON keys use **camelCase**:
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `skills.enabled` | `boolean` | `true` | Enable `SKILL.md` scanning, `<available_skills>` injection (when `read`/`bash` declared), and `/<name>` expansion |
+| `skills.enabled` | `boolean` | `true` | Enable `SKILL.md` scanning, `<available_skills>` injection (when `read` or `bash` is available directly or through `codemode`), and `/<name>` expansion |
 | `skills.customDirs` | `string[]` | `[]` | Additional skill root directories (union-merged) |
 | `skills.bundledDir` | `string` | `null` | Override bundled skills directory path |
 | `skills.catalogDescriptionMaxLength` | `number` | `500` | Max chars per skill description in catalog |
@@ -113,7 +113,7 @@ All JSON keys use **camelCase**:
 | `sessionTitle.thinkingLevel` | `string` | `"low"` | Title generation effort. Missing or unrecognized values use `"low"`. Use `"default"` for the model default. |
 | `ui.theme` | `string` | `"auto"` | Active TUI theme |
 | `ui.interactionMode` | `string` | `"copy-friendly"` | `"copy-friendly"` shows code without line prefixes. `"normal"` restores the vertical border. |
-| `ui.showDiagnostics` | `boolean` | `false` | Show tool, model and first-token latency warnings and internal error traces in chat. Latency findings remain available in Stats and `/trace`. |
+| `ui.showDiagnostics` | `boolean` | `false` | Show all trace alerts and internal error diagnostics in chat. When off, alerts remain available in Stats and `/trace`, and tool results still show errors. |
 | `ui.showThinking` | `boolean` | `true` | Expand reasoning blocks by default (`Ctrl+O`) |
 | `ui.verboseExpanded` | `boolean` | `false` | Render tiered tool arguments, outputs, and diff previews in transcript (toggled via `/settings`) |
 | `ui.sidePanelOpen` | `boolean` | `false` | Open split side panel on startup when terminal is wide enough |
@@ -147,11 +147,13 @@ All JSON keys use **camelCase**:
 
 ## Complete `disabledPlugins` IDs
 
-### 1. Optional Built-In Cordis Modules (11 IDs)
+### 1. Optional Built-In Cordis Modules (12 IDs)
 
 Can be toggled at startup via `settings.json` or live in `/settings`:
 
-`handoff`, `jobs`, `tools-coding`, `tool-search`, `codemode`, `mcp`, `skills`, `instructions`, `session-title`, `trajectory`, `repeat-guard`
+`model-prompts`, `handoff`, `jobs`, `tools-coding`, `tool-search`, `codemode`, `mcp`, `skills`, `instructions`, `session-title`, `trajectory`, `repeat-guard`
+
+> Note: `mizar-model-prompts` bundles official defaults (e.g. `deepseek.md`, updated via `mizar update`) and overlays `$MIZAR_HOME/prompt/<id>.md` (non-empty same-name files override built-ins; empty files mask them; loaded once at startup with no hot reload, injected at `order = 10` via boundary-prefix longest-match override). See [Static Prompts & Instructions](/en/context/).
 
 ### 2. Official Host & TUI Extension IDs (10 `KNOWN_HOST_EXTENSION_IDS`)
 

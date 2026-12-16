@@ -14,14 +14,28 @@ order: 5
 | `order` | 段落 ID | 职责说明 |
 | :--- | :--- | :--- |
 | `0` | `identity` | `DEFAULT_IDENTITY`（`You are a coding assistant running inside Mizar...` 及随用户语言回复规则） |
-| `20` | `personality`（可选） | 仅采用 `settings.json` 中显式配置的非空 `personality`（省略、空串或纯空白均占 `0` 字节） |
-| `30` | `tools_guide` | 由 `mizar-tools-coding::build_tools_guide` 按当前会话声明组装 `<tools>` 与去重后的 `<rules>`（含独立并行原则与路径清晰规范） |
-| `40` | `runtime_protocol` | `DEFAULT_RUNTIME_PROTOCOL`：说明 `<environment_context>`、`<project_instructions>`、`<system-reminder>`、`<skill_content>` 与 `<mizar-handoff>`（`handoff` 工具与 `session://current` 回读） |
+| `10` | `model_prompts`（可选） | 由 `mizar-model-prompts` 结合内置默认（如 `deepseek.md`）与 `$MIZAR_HOME/prompt/*.md` 按目标模型 ID 最长匹配注入高权重 `<model_instructions id="...">`（启动期静态加载、无热刷新） |
+| `20` | `personality`（可选） | 仅采用 `SOUL.md` 或 `settings.json` 中显式配置的非空 `personality`（省略、空串或纯空白均占 `0` 字节） |
+| `30` | `coding_tools` | 由 `mizar-tools-coding::build_tools_guide` 按当前会话声明组装 `<tools>` 与去重后的 `<rules>`（含独立并行原则与路径清晰规范） |
+| `40` | `runtime_protocol` | `DEFAULT_RUNTIME_PROTOCOL`：说明 `<environment_context>`、`<model_instructions>`、`<project_instructions>`、`<system-reminder>`、`<skill_content>` 与 `<mizar-handoff>`（`handoff` 工具与 `session://current` 回读） |
 | 末尾 | `emphasis`（可选） | 仅交互 TUI 且未关闭 `MIZAR_TUI_EMPHASIS_GUIDANCE` 时挂载，约定 `[[Done]]` 等胶囊语法；无头 `exec` 模式下从不注入 |
 
 <Callout type="info" title="Turn-0 顺序、技能注入与交接刷新">
-  发起 Turn 0 前，<code>mizar-agent-loop</code> 通过 <code>EVENT_AGENT_PREPARE_TURN</code> 固定上下文片段装配顺序（先执行 <code>mizar-handoff</code> 闲置封段检查，再按需注入技能）；若会话声明了 <code>read</code> 或 <code>bash</code>，<code>mizar-skills</code> 会在其间按需注入含 <code>&lt;location&gt;</code> 的 <code>&lt;available_skills&gt;</code> 目录或展开 <code>/&lt;name&gt;</code> 的 <code>&lt;skill_content&gt;</code>。当分段交接或上下文溢出重试改变可见历史后，<code>build_for_session(Some(&amp;session.id))</code> 与 <code>tools.list_declared(Some(&amp;session.id))</code> 会按会话同步刷新。
+  发起 Turn 0 前，<code>mizar-agent-loop</code> 通过 <code>EVENT_AGENT_PREPARE_TURN</code> 固定上下文片段装配顺序（先执行 <code>mizar-handoff</code> 闲置封段检查，再按需注入技能）；若会话可直接或通过 <code>codemode</code> 调用 <code>read</code> 或 <code>bash</code>，<code>mizar-skills</code> 会在其间按需注入含 <code>&lt;location&gt;</code> 的 <code>&lt;available_skills&gt;</code> 目录或展开 <code>/&lt;name&gt;</code> 的 <code>&lt;skill_content&gt;</code>。当分段交接或上下文溢出重试改变可见历史后，<code>system_prompt.build_for_model(...)</code>（经 <code>PromptRenderContext</code> 透传会话与模型）与 <code>tools.list_declared(Some(&amp;session.id))</code> 会按会话同步刷新。
 </Callout>
+
+## 模型特化高权重提示词（`mizar-model-prompts`）
+
+不同模型家族在工具编排、计数精度与思考收敛上各有习性。`mizar-model-prompts` 作为独立可选 Cordis 插件（`inject: ["systemPrompt"]`，模块 ID `"model-prompts"`），采用「**内置官方默认 + 用户目录覆盖/屏蔽**」模式按模型 ID 注入专属指令：
+
+- **内置默认与用户覆盖**：
+  - 二进制内嵌官方调优模板（当前内置 `deepseek.md`：落实思考中选定的更轻参数/边界、计数与统计交由脚本计算、先落最小可运行骨架再按反馈迭代、每轮思考保持精简且不在思考中预写正文），随 `mizar update` 自动获得更新；
+  - 将纯 Markdown 文件放入 `~/.mizar/prompt/<id>.md`（遵循 `MIZAR_HOME`，单文件上限 `65,536 B`）：同名非空文件覆写内置，**同名空文件（或纯空白）显式屏蔽对应内置模板**；`--isolated` 跳过个人目录但保留框架内置默认。
+- **边界前缀最长匹配覆盖**：
+  - 自动剥离模型 ID 中的网关/路由前缀（例如 `mayoru-responses/deepseek-flash` 归一化为 `deepseek-flash`）；
+  - 与 ID（小写）做精确匹配或分隔符（`-`、`_`、`.`、`:`、`@`）边界前缀匹配——`deepseek.md` 可覆盖 `deepseek`、`deepseek-flash`、`deepseek-pro` 等全部 `deepseek-*` 变体；
+  - 多条同时命中时按**最长匹配覆盖**（例如新增 `~/.mizar/prompt/deepseek-flash.md` 时，`deepseek-flash` 仅加载该文件覆盖内置 `deepseek.md`，`deepseek-pro` 仍命中内置 `deepseek.md`，不叠加）。
+- **高权重位置与 KV Cache 稳定**：注入于 `order = 10`（紧跟 `identity(0)` 之后、高于 `personality(20)` / `coding_tools(30)` / `<project_instructions>(80)`），以 `<model_instructions id="...">` 包裹。仅在启动期加载一次进内存，运行期**不热刷新**，守住同模型多步前缀缓存。可通过 `disabledPlugins: ["model-prompts"]` 或 `/settings` 彻底关闭。
 
 ## 启动期静态工作区指令发现（`mizar-instructions`）
 

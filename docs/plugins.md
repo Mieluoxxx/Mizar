@@ -29,7 +29,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`mizar-llm`** | `LlmRuntime` | `"llm"` | 抽象 LLM 服务：重导出 `mizar-llm-types`，提供 `llm/stream` 拦截通道。按目标适配器的模型目录推断视觉能力，显式 `GenerateOptions.supports_images` 优先。目录缺项时允许图片 | 无 | `cordis`、`mizar-llm-types` |
 | **`mizar-session`** | `SessionStore` | `"sessions"` | 会话成功刷盘、释放写租约并摘除内存实例后，锁外广播 `session/unloaded`（`SessionUnloadedPayload { session_id }`）；空卸载不广播。轨迹、交接、标题、技能、文件提及、AgentLoop 与 CodeMode 在各自 Fiber 内按 ID 清理；不删除归档。会话事件日志管理：以只追加日志保存对话、工具调用与回放状态。用户消息和工具回执可带图片，剪枝投影同时移除旧回执的文本和附件。定义 `SessionPersistence` 持久化 trait 占位 `"sessionPersistence"` | 无 | `cordis`、`mizar-llm` |
-| **`mizar-system-prompt`** | `SystemPrompt` | `"systemPrompt"` | 按 `order` 拼接插件段落。`identity`（0）给出 Mizar 身份与回复语言。显式配置的非空 `personality`（20）排在工具指南（30）之前。Spine 提供 `runtime_protocol`（40）说明消息中的上下文标签 | 无 | `cordis` |
+| **`mizar-system-prompt`** | `SystemPrompt` | `"systemPrompt"` | 按 `order` 与 `PromptRenderContext { session_id, provider, model }` 拼接插件段落，并以 `reg_id` 实现可交换卸载。`identity`（0）给出 Mizar 身份与回复语言，可选高权重 `model_prompts`（10）按目标模型注入特化指令，显式配置的非空 `personality`（20）排在工具指南（30）之前，Spine 提供 `runtime_protocol`（40）说明消息与系统提示词中的上下文标签 | 无 | `cordis` |
 | **`mizar-tools`** | `ToolRuntime` | `"tools"` | 工具注册表与三段执行管线（`tools/pre-execute` → `tools/execute` → `tools/post-execute`），生成工具 Schema 并统一派发执行。每次工具回执最多保留 20 张图片，超限会在正文说明。定义 `ToolExposure` / `ToolExecutionMode` / `ToolAnnotations` | 无 | `cordis`、`mizar-llm` |
 
 ---
@@ -60,7 +60,7 @@ HTTP 传输实现收敛在 `mizar-llm-http`，其余协议与路由插件运行�
 
 ## 四、工具插件
 
-以下插件中，4.1–4.4 与 4.7 向 `"tools"` 运行时注册可执行工具并注入 `"tools"` 服务；**4.5 `mizar-skills` 与 4.6 `mizar-instructions` 是例外**：`mizar-skills` 不注册工具（仅读取声明表按需注入 `<available_skills>` 与展开 `/<name>` 手势），`mizar-instructions` 仅在启动期向 `"systemPrompt"` 注入静态工作区指令段落，`mizar-handoff` 提供 `"handoff"` 服务、注册常驻 `handoff` 工具并通过步前/工具后与工具管线执行缓存感知去重清理、75%/90% 水位交接引导、60 分钟闲置 0-LLM 自动封段（`IdleSeal`）、0-LLM 溢出紧急交接与写前读守卫。
+以下插件中，4.1–4.4 与 4.8 向 `"tools"` 运行时注册可执行工具并注入 `"tools"` 服务；**4.5 `mizar-skills`、4.6 `mizar-instructions` 与 4.7 `mizar-model-prompts` 是例外**：`mizar-skills` 不注册工具（按会话可用的读取方式注入 `<available_skills>` 与展开 `/<name>` 手势），`mizar-instructions` 与 `mizar-model-prompts` 均仅在启动期读取磁盘并向 `"systemPrompt"` 注入静态段落（无热刷新），`mizar-handoff` 提供 `"handoff"` 服务、注册常驻 `handoff` 工具并通过步前/工具后与工具管线执行缓存感知去重清理、75%/90% 水位交接引导、60 分钟闲置 0-LLM 自动封段（`IdleSeal`）、0-LLM 溢出紧急交接与写前读守卫。
 
 工具的可达性由 `mizar-tools` 的 **`ToolExposure`** 统一控制：
 
@@ -69,10 +69,10 @@ HTTP 传输实现收敛在 `mizar-llm-http`，其余协议与路由插件运行�
 | `Direct` | ✓ 激活后 | ✓ 激活后 | `onlyMode` 预算内的本地工具 | `read` / `bash` / `edit` / `write` / `grep` / `find` |
 | `ModelOnly` | ✓ 激活后 | ✗（自身是编排工具） | — | `tool_search`、`codemode` |
 | `Codemode` | 激活后可声明 | ✓ | 通过沙箱检索 | MCP 工具默认、`codemode` 内部依赖的工具 |
-| `Deferred` | ✗（需激活） | ✓ | ✗（靠 `tool_search` / `searchTools()` 发现） | MCP 工具可选项 |
+| `Deferred` | 激活后可声明 | ✓ | 通过 `api()` / `searchTools()` 发现 | MCP 工具可选项 |
 | `Hidden` | ✗ | ✗ | ✗ | 显式屏蔽（`exclude_tools`） |
 
-激活与排除的优先级依次为（`mizar-tools` 的 `is_default_active`）：**`global_active_overrides`** > **`include_tools` 通配白名单** > **`auto_default_active`**（MCP 按配置激活 `codemode`，`tool_search` 随可搜索工具激活） > 工具的 `default_active`；任何情况下 `ToolExposure::Hidden` 与命中 `exclude_tools` 的工具都不可激活。显式激活过的工具会在下一次模型调用时重新参与声明，而 `Codemode` / `Deferred` 工具即使未激活也仍可被脚本或 `tool_search` 调用（`resolve_callable_infos`）。
+激活与排除的优先级依次为（`mizar-tools` 的 `is_default_active`）：**`global_active_overrides`** > **`include_tools` 通配白名单** > **`auto_default_active`**（MCP 按配置激活 `codemode`，`tool_search` 随可搜索工具激活） > 工具的 `default_active`；任何情况下 `ToolExposure::Hidden` 与命中 `exclude_tools` 的工具都不可激活。混合模式下显式激活的工具会在下一次请求中参与声明。`onlyMode` 下 `codemode` 隐藏所有沙箱可调用工具和 `tool_search` 的顶层声明。两种模式下脚本都可以发现并调用未激活的 `Codemode` / `Deferred` 工具。
 
 <a id="tool-migration"></a>
 
@@ -111,8 +111,8 @@ Bash 的后台执行、日志续读与会话清理见[后台任务设计](backgr
 
 | Crate | 插件结构体 | 插件名 | 注册工具 | `inject` | 作用 | 内部 Crate 依赖 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`mizar-tool-search`** | `ToolSearchPlugin` | `"tool-search"` | `tool_search` | `["tools"]` | **BM25 工具发现**：对 `Codemode` / `Deferred` 暴露等级的工具建索引（名称权重 4.0、命名空间 2.0），命中后按会话（或全局）激活，使其出现在下一次模型调用的声明中。存在可搜索工具时自动激活，`default_limit` 默认 8 | `cordis`、`mizar-tools` |
-| **`mizar-codemode`** | `CodemodePlugin` | `"codemode"` | `codemode` | `["tools"]` | 可选 QuickJS 编排工具。默认休眠，`--tools codemode`、`codemode.enabled: true`、`onlyMode` 或 MCP 静态配置可激活。工具进入会话声明时，`<rules>` 收录它用 `Promise.allSettled` 批量调用、串联工具和裁剪输出的指南。显式 `enabled: false` 禁用工具。两种模式都使用固定声明。`onlyMode` 隐藏直连声明，借助 `ToolLoadoutChanges.additional_guidelines` 从会话可调用的本地工具生成系统提示。bash、read、write、edit 常驻紧凑输入签名，job、handoff、grep、find 只列用途。脚本可用局部变量遮蔽沙箱绑定，`print(...args)` 按顺序格式化所有参数。`await api()` 列可用工具与连接状态，`await api("github")` 显示命名空间，`await api("tools.github.get_me")` 显示紧凑签名，`await api("tools.github.get_me", {full:true})` 展开说明和约束。`describeTool()` 保留原始 Schema。`job` 通过 `ToolOverloads` 提供按 action 区分的参数与返回类型。成员支持扁平或点分路径，仅唯一匹配时忽略大小写和标点。脚本接收图片元数据，宿主随外层结果附图。进程共享并发槽（`MIZAR_CODEMODE_MAX_WORKERS` 优先于 `codemode.maxWorkers`，默认 2），超时 120 秒，取消传递给嵌套调用。宿主 `store` 每会话最多 256 键、4 MiB（键与 JSON 原文的 UTF-8 字节总和），超限报错，卸载后清空 | `cordis`、`mizar-session`、`mizar-tool-search`、`mizar-tools` |
+| **`mizar-tool-search`** | `ToolSearchPlugin` | `"tool-search"` | `tool_search` | `["tools"]` | **BM25 工具发现**：对 `Codemode` / `Deferred` 暴露等级的工具建索引（名称权重 4.0、命名空间 2.0），顶层搜索忽略公共词 `mcp`，要求命中过半去重有效词，有精确名称匹配时只激活精确项。沙箱 `searchTools()` 只检索，不激活。`default_limit` 默认 8 | `cordis`、`mizar-tools` |
+| **`mizar-codemode`** | `CodemodePlugin` | `"codemode"` | `codemode` | `["tools"]` | 可选 QuickJS 编排工具。默认休眠，`--tools codemode`、`codemode.enabled: true`、`onlyMode` 或 MCP 静态配置可激活。工具进入会话声明时，`<rules>` 收录它用 `Promise.allSettled` 批量调用、串联工具和裁剪输出的指南。显式 `enabled: false` 禁用工具。两种模式都使用固定声明。`onlyMode` 隐藏 `tool_search` 及所有可在沙箱调用的工具声明（包括已激活的 MCP 工具），借助 `ToolLoadoutChanges.additional_guidelines` 从会话可调用的本地工具生成系统提示。bash、read、write、edit 常驻紧凑输入与返回签名，job、handoff、grep、find 只列用途。脚本可用局部变量遮蔽沙箱绑定，`print(...args)` 按顺序格式化所有参数。`api()` 返回 `Promise<string>`，未知或歧义名称以及连接失败会拒绝并给出 `Error`。`await api()` 列可用工具与连接状态，`await api("github")` 显示命名空间，`await api("tools.github.get_me")` 显示紧凑签名，`await api("tools.github.get_me", {full:true})` 展开说明和约束。`describeTool()` 保留原始 Schema。`job` 通过 `ToolOverloads` 提供按 action 区分的参数与返回类型。成员支持扁平或点分路径，仅唯一匹配时忽略大小写和标点。脚本接收图片元数据，宿主随外层结果附图。进程共享并发槽（`MIZAR_CODEMODE_MAX_WORKERS` 优先于 `codemode.maxWorkers`，默认 2），超时 120 秒，取消传递给嵌套调用。宿主 `store` 每会话最多 256 键、4 MiB（键与 JSON 原文的 UTF-8 字节总和），超限报错，卸载后清空 | `cordis`、`mizar-session`、`mizar-tool-search`、`mizar-tools` |
 
 ### 4.4 MCP 接入
 
@@ -124,13 +124,13 @@ MCP 的 `protocol` 默认 `auto`，先走旧握手；拒绝 initialize 后改发
 
 `SessionEvent::ToolResult.nested_calls` 保存父调用内的子调用 ID、工具名、终态、已确认耗时和拦截标记，省略参数预览和返回正文。NDJSON、轨迹导出和终端回放复用该摘要。它不进入模型消息，子调用耗时不重复累加到顶层耗时。旧会话缺省为空。
 
-ToolRuntime 通过代次绑定的 watch 发布命名空间，MCP 每个服务独立完成登记或报告错误。无参数索引不等待，脚本只在具名发现或调用成员时等待；取消、超时与卸载结束等待。后台握手完成前后，`codemode` 的声明和 `<mcp_servers>` 的字节相同。开启自动激活时，`tool_search` 根据已配置的间接命名空间提前声明，目录连接后不再插入新声明。无头 `exec` 显式选择直连 MCP 工具时会等待远端工具清单，确保第一步即可调用。
+ToolRuntime 通过代次绑定的 watch 发布命名空间，MCP 每个服务独立完成登记或报告错误。无参数索引不等待，脚本只在具名发现或调用成员时等待；取消、超时与卸载结束等待。后台握手完成前后，`codemode` 的声明和 `<mcp_servers>` 的字节相同。混合模式开启自动激活时，`tool_search` 根据已配置的间接命名空间提前声明，目录连接后不再插入新声明。无头 `exec` 显式选择直连 MCP 工具时会等待远端工具清单，确保第一步即可调用。
 
 ### 4.5 技能系统
 
 | Crate | 服务 / 插件结构体 | 提供服务名 / 插件名 | 注册工具 | `inject` | 作用 | 内部 Crate 依赖 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`mizar-skills`** | `SkillRegistry` + `SkillsPlugin` | `"skills"` / `"skills-plugin"` | —（不注册工具） | `["tools", "skills"]` | **渐进式技能发现与目录注入**：扫描分层技能根（项目 `.agents/skills` → 自定义目录 → 用户 `~/.agents/skills` → 内置包），解析 `SKILL.md` frontmatter，按 rank 升序仲裁同名技能；当会话声明了 `read` 或 `bash` 时通过合成消息注入含 `<location>`（`SKILL.md` 绝对路径）的 `<available_skills>` 目录并支持热失效——监听 `write` / `edit` 写入命中技能目录时自动刷新缓存，广播 `skills/change`；同时保留 `/<name>` 手势直接展开 `<skill_content>` | `cordis`、`mizar-agent-loop`、`mizar-llm`、`mizar-session`、`mizar-tools` |
+| **`mizar-skills`** | `SkillRegistry` + `SkillsPlugin` | `"skills"` / `"skills-plugin"` | —（不注册工具） | `["tools", "skills"]` | **渐进式技能发现与目录注入**：扫描分层技能根（项目 `.agents/skills` → 自定义目录 → 用户 `~/.agents/skills` → 内置包），解析 `SKILL.md` frontmatter，按 rank 升序仲裁同名技能；当会话可直接或通过 `codemode` 调用 `read` 或 `bash` 时通过合成消息注入含 `<location>`（`SKILL.md` 绝对路径）的 `<available_skills>` 目录并支持热失效——通过 `tools/result` 监听直调和嵌套的 `write` / `edit`，成功写入技能路径时自动刷新缓存，广播 `skills/change`；同时保留 `/<name>` 手势直接展开 `<skill_content>` | `cordis`、`mizar-agent-loop`、`mizar-llm`、`mizar-session`、`mizar-tools` |
 
 ### 4.6 工作区指令系统
 
@@ -138,7 +138,13 @@ ToolRuntime 通过代次绑定的 watch 发布命名空间，MCP 每个服务独
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`mizar-instructions`** | `AgentInstructions` | `"agentInstructions"` / `"agent-instructions"` | —（不注册工具） | `["systemPrompt"]` | **启动期静态 `AGENTS.md` / `CLAUDE.md` 发现与系统提示词注入**：启动期一次性扫描 `~/.mizar/`（`MIZAR_HOME`）与 `~/.agents/`（`MIZAR_AGENTS_HOME`）以及由 `.git` 项目根到工作区的祖先链；默认候选 `AGENTS.md` / `CLAUDE.md` 与 `.local.md` 变体。同组按去空白 SHA-256 摘要去重、不同内容并存；超预算时**优先淘汰最宽泛的祖先**以保住近目录指令，并在正文做 UTF-8 安全截断。默认 `max_bytes` 65 536、`max_source_bytes` 1 MiB；通过 `ctx.effect` 向 `SystemPrompt` 注入静态只读段落，运行期不做每步磁盘 `stat`，保持 KV Cache 前缀稳定 | `cordis`、`mizar-agent-loop`、`mizar-session`、`mizar-system-prompt`、`mizar-tools` |
 
-### 4.7 上下文分段交接
+### 4.7 模型特化提示词
+
+| Crate | 服务结构体 | 提供服务名 / 插件名 | 注册工具 | `inject` | 作用 | 内部 Crate 依赖 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`mizar-model-prompts`** | `ModelPrompts` | `"modelPrompts"` / `"model-prompts"` | —（不注册工具） | `["systemPrompt"]` | **内置默认 + 用户覆盖的模型特化高权重提示词**：二进制内置官方模型家族模板（如 `deepseek.md`，随 `mizar update` 同步更新），启动期一次性叠加扫描 `$MIZAR_HOME/prompt/*.md`（默认 `~/.mizar/prompt/*.md`，`--isolated` 跳过个人目录但保留内置；单文件上限 `65 536` 字节；用户同名非空文件覆写内置，同名空文件显式屏蔽内置），运行期不做磁盘 IO 与热刷新以稳住 KV Cache；匹配时对目标模型 ID 取最后一个 `/` 后的末段并转小写，做精确或边界分隔符（`-`/`_`/`.`/`:`/`@`）前缀匹配，多条同时命中时按**最长匹配覆盖**；通过 `ctx.effect` 向 `SystemPrompt` 注入高权重段落（`order = 10`，紧跟 `identity(0)` 之后、高于 `personality(20)` 与 `coding_tools(30)`），以 `<model_instructions id="...">` 包裹 | `cordis`、`mizar-system-prompt` |
+
+### 4.8 上下文分段交接
 
 | Crate | 服务 / 插件结构体 | 提供服务名 / 插件名 | 注册工具 | `inject` | 作用 | 内部 Crate 依赖 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -162,7 +168,7 @@ ToolRuntime 通过代次绑定的 watch 发布命名空间，MCP 每个服务独
 | Crate | 插件 / 服务结构体 | 插件名 / 提供服务 | 作用 | 运行时服务依赖（`inject`） | 内部 Crate 依赖 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`mizar-agent-loop`** | `AgentLoop` | `"AgentLoop"` / 提供 `"agentLoop"` | **Agent 主循环**：串联「记录用户输入 → 拼装提示词与历史 → 流式调模型 → 执行工具并写回会话 → 直到最终回答」，同一步内重试首字前或仅有思考的瞬时断流，通过 `agent/retry` 通知客户端清理草稿；overflow 交接恢复后按 `session_id` 刷新系统提示词与声明工具；直调工具强制校验当前步公布白名单并独立统计各工具真实耗时（`duration_ms`）；`max_steps` 默认 `None` 不限步数，靠模型收敛、重复守卫与 `CancellationToken` 终止 | `["llm", "tools", "sessions", "systemPrompt"]` | `cordis`、`mizar-llm`、`mizar-llm-retry`、`mizar-session`、`mizar-system-prompt`、`mizar-tools` |
-| **`mizar-trajectory`** | `TrajectoryRuntime` + `RepeatToolGuardPlugin` | `"trajectory"`（服务）/ `"repeat-tool-guard"` | **轨迹观测运行时**：基于 `mizar-trajectory-core` 模型与检测器提供 `"trajectory"` 服务，订阅会话与 `agent/*` 事件实时采集 `TraceEvent`（广播 `trajectory/anomaly`），支持结构化 `TrajectoryExport`（`mizar exec --trace-out` / `MIZAR_TRACE_OUT`）与可选 `{export_dir}/{session_id}.jsonl` 落盘；`RepeatToolGuardPlugin` 在 `tools/post-execute` waterfall 上捕捉连续重复调用并追加提醒或强制拦截 | 无（全部通过事件订阅接入） | `cordis`、`mizar-agent-loop`、`mizar-llm`、`mizar-session`、`mizar-tools`、`mizar-trajectory-core` |
+| **`mizar-trajectory`** | `TrajectoryRuntime` + `RepeatToolGuardPlugin` | `"trajectory"`（服务）/ `"repeat-tool-guard"` | **轨迹观测运行时与步级空转守卫**：基于 `mizar-trajectory-core` 模型与检测器提供 `"trajectory"` 服务，订阅会话与 `agent/*` 事件实时采集 `TraceEvent`（广播 `trajectory/anomaly`），支持结构化 `TrajectoryExport`（`mizar exec --trace-out` / `MIZAR_TRACE_OUT`）与可选 `{export_dir}/{session_id}.jsonl` 落盘；`RepeatToolGuardPlugin` 挂载在 `agent/post-tools`（`priority = 20`，位于 `mizar-handoff` 之后），单步所有工具结果落盘后按优先级统一检测同类报错连击、精确重复调用与 `A -> B -> A -> B` 步级振荡，以带冷却与单轮上限的 `ContextNotice`（`<system-reminder>`）提醒模型调整策略，遇 `handoff` 封段自动清零 | 无（全部通过事件订阅接入） | `cordis`、`mizar-agent-loop`、`mizar-llm`、`mizar-session`、`mizar-tools`、`mizar-trajectory-core` |
 
 ---
 
@@ -170,7 +176,7 @@ ToolRuntime 通过代次绑定的 watch 发布命名空间，MCP 每个服务独
 
 | Crate | 插件 / 入口 | 插件名 / 形态 | 作用 | 运行时服务依赖（`inject`） | 内部 Crate 依赖 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`mizar-agent-spine`** | `AgentSpinePlugin` / `SpinePlugins` | `"agent-spine"` / 提供服务 `"spinePlugins"` | **核心装配套件与模块控制器**：先挂载核心内核服务（含按 `jsonl` feature 与 `sessions_dir` 挂载的 `sessionPersistence`），再按顺序通过 `SpinePlugins`（`SpinePluginsContextExt`）管理内置可选模块（`handoff`、`jobs`、`tools-coding`、`tool-search`、`codemode`、`mcp`、`skills`、`instructions`、`session-title`、`trajectory`、`repeat-guard`）的 `Fiber` 生命周期与运行期热启停（`set_enabled`）；对 `llm` / `sessions` / `tools` / `systemPrompt` / `agentLoop` / `spinePlugins`实施 Gate 2 自保护（严禁禁用），同时识别 `KNOWN_HOST_EXTENSION_IDS` 10 个官方宿主/TUI 扩展 ID 以避免 `disabledPlugins` 误报未知模块警告。支持 Cargo features（`coding` / `handoff` / `jsonl` / `session-title` / `trajectory` / `router`）裁剪（`--no-default-features` 仅拉起核心服务），并将配置加载与路由解析拆分为 `config.rs` + `config/{settings,route}.rs`（提供 `load_mizar_config` / `patch_settings_file` / `persist_disabled_plugins` 原子读写） | 无（自身负责装配与控制） | `cordis`、`mizar-agent-loop`、`mizar-llm`、`mizar-session`、`mizar-system-prompt`、`mizar-tools` 及按 Cargo features 选配的后端 crate |
+| **`mizar-agent-spine`** | `AgentSpinePlugin` / `SpinePlugins` | `"agent-spine"` / 提供服务 `"spinePlugins"` | **核心装配套件与模块控制器**：先挂载核心内核服务（含按 `jsonl` feature 与 `sessions_dir` 挂载的 `sessionPersistence`），再按顺序通过 `SpinePlugins`（`SpinePluginsContextExt`）管理内置可选模块（`model-prompts`、`handoff`、`jobs`、`tools-coding`、`tool-search`、`codemode`、`mcp`、`skills`、`instructions`、`session-title`、`trajectory`、`repeat-guard`）的 `Fiber` 生命周期与运行期热启停（`set_enabled`）；对 `llm` / `sessions` / `tools` / `systemPrompt` / `agentLoop` / `spinePlugins`实施 Gate 2 自保护（严禁禁用），同时识别 `KNOWN_HOST_EXTENSION_IDS` 10 个官方宿主/TUI 扩展 ID 以避免 `disabledPlugins` 误报未知模块警告。支持 Cargo features（`coding` / `handoff` / `jsonl` / `model-prompts` / `session-title` / `trajectory` / `router`）裁剪（`--no-default-features` 仅拉起核心服务），并将配置加载与路由解析拆分为 `config.rs` + `config/{settings,route}.rs`（提供 `load_mizar_config` / `patch_settings_file` / `persist_disabled_plugins` 原子读写，并自动按「项目 `<workspace>/.mizar/SOUL.md` > 全局 `~/.mizar/SOUL.md`」加载独立人格文件注入 `SystemPrompt` 的 `personality` 段 `order = 20`，不与 64 KiB 项目指令预算竞争，`settings.json` 的 `personality` 字段可覆盖或以空串关闭） | 无（自身负责装配与控制） | `cordis`、`mizar-agent-loop`、`mizar-llm`、`mizar-session`、`mizar-system-prompt`、`mizar-tools` 及按 Cargo features 选配的后端 crate |
 | **`mizar-client`** | `FileMentionsPlugin`、`ApprovalGatePlugin` 与宿主运行时模块 | `"file-mentions"` / `"approval-gate"`（前端无关宿主运行时） | **跨端宿主运行时（零 `ratatui` / `termina` / `mizar-tui-ui`）**：供 `mizar-tui` 与未来桌面端 Merak 共用。内置两个标准 Cordis 插件——`FileMentionsPlugin`（`mentions`：在 `agent/pre-step` 展开 `@` 文件/目录/图片引用为 `ContextNotice`）与 `ApprovalGatePlugin`（`approval`：在 `tools/pre-execute` 拦截高危工具执行并等待决策）；并提供前端无关运行时子模块：`images`（重导出 `mizar-image` 的共享管线）、`session_view`（只读会话投影/模型选择优先级解析/会话信息报告）、`settings`（设置条目构建、热更新与 `SpinePlugins` 启停原子写回）、`local_bash`（`!` / `!!` 本地 Shell 执行与会话审计）、`events`（核心服务等待、事件订阅与 `LoopClientMsg` / `RunController` 代次控制）以及 `workspace`（`WorkspacePanelSnapshot` 工具/MCP/指令/Git/轨迹聚合） | `FileMentionsPlugin` 依赖 `["llm"]`；`ApprovalGatePlugin` 依赖 `["tools"]`；其余运行时工具按需访问 `agentLoop`、`sessions`、`spinePlugins`、`handoff`、`sessionTitle`、`instructions`、`mcp`、`skills`、`trajectory` | `cordis`、`mizar-agent-loop`、`mizar-agent-spine`、`mizar-client-core`、`mizar-image`、`mizar-instructions`、`mizar-llm`、`mizar-mcp`、`mizar-session`、`mizar-session-title`、`mizar-skills`、`mizar-tools`、`mizar-tools-coding`、`mizar-trajectory` |
 | **`mizar-bridge`** | `BridgePlugin`（`mizar bridge` 后端库） | `"mizar-bridge-plugin"` / 无终端 UI 依赖 | **长驻 stdio NDJSON JSON-RPC 2.0 桥接宿主运行时**（零 `ratatui` / `termina` / `mizar-tui-ui`）：复用 `AgentSpinePlugin` 统一装配核心服务与 JSONL 持久化，支持 `--tools-mode <none\|coding>` 按需挂载内置工具（`coding` 模式补挂 `JobsPlugin` 与 `CodingToolsPlugin`，避免与连接级 MCP 冲突），挂载 `ToolSearchPlugin`、`CodemodePlugin`、`SkillRegistry` / `SkillsPlugin`，并在专属子作用域 `try_scope("bridge-connection")` 下挂载 `BridgePlugin` 与 `McpManager`（`mcp.reload` 同样留在连接作用域内）；按宿主隔离策略继承路由和 `jobs` 策略，跳过 `settings.json` 中的 `handoff` 等项（宿主启动后按需调 `handoff.set_config` 恢复）；向外部宿主（如 Megrez）暴露 v1.0（`protocolVersion: "1.0"`）29 个正向 RPC（含每会话 `session.configure` / `session.set_tool_policy` / `session.unload`（清理 SID 专属提示段、历史版本和工具配置，保留全局提示段） / `session.append_notice` / 分页冷读 `session.history` / 章节索引与回读 `session.list_segments` / `session.read_segment`（支持驻留与归档只读） / `session.compact`（底层走 `handoff`） / `session.context_pressure` / `handoff.set_config` / `turn.steer` / `llm.complete`）、推送事件（含 `job.started`、`job.finished`、 `handoff.start`、`handoff.progress`、`handoff.end`、`agent.turn_notice`）（含全链路 `ErrorDiagnostic` / `errorDetail` 与会话级 `secretEnv` 自动脱敏）及反向 `tool.invoke`（支持 `yieldTurn`），支持动态提示词段落/动态工具注册、MCP 热重载与 `runtime.shutdown` / stdin EOF / `SIGTERM` 优雅退出；所有内部日志强制脱敏路由至 `stderr`，`stdout` 独占合法 JSON-RPC 帧 | 注入 `["llm", "sessions", "tools", "systemPrompt", "agentLoop"]`；按需访问 `"handoff"`、`"mcp"`、`"llmRouter"` | `cordis`、`futures`、`mizar-agent-loop`、`mizar-agent-spine`、`mizar-codemode`、`mizar-handoff`、`mizar-jobs`、`mizar-llm`、`mizar-llm-router`、`mizar-llm-types`、`mizar-mcp`、`mizar-session`、`mizar-skills`、`mizar-system-prompt`、`mizar-tool-search`、`mizar-tools`、`mizar-tools-coding` |
 | **`mizar-acp`** | `AcpAgent`（`mizar acp` 后端库） | ACP v2 stdio 宿主 / 无终端 UI 依赖 | **原生 ACP v2（Agent Client Protocol v2）stdio JSON-RPC 2.0 宿主**（零 `ratatui` / `termina` / `mizar-tui-ui`）：基于官方 `agent-client-protocol` Rust SDK（`unstable_protocol_v2`）与 `AgentSpinePlugin`（`HostProfile::Acp`）装配，连接级事件投影器与审批钩子统一挂在 `try_scope("acp-connection")` 子作用域，会话级 `mcpServers`（`stdio` / `http`）通过 `isolate("mcp", ...)` 子作用域独立隔离；完整实现 ACP v2 基线 7 方法（`session/new` / `list` / `resume` / `close` / `prompt` / `cancel` / `update`）、异步 Prompt 生命周期（`ForegroundState` 四态/三态机、`idempotencyKey` SHA-256 跨重启幂等、忙碌期 `AgentLoop::steer` 与有序排队）、`ReplayGate`（`replayFrom: start` + `replay_complete` + 实时事件保序缓冲）、`tools/pre-execute` 权限审批（`session/request_permission` + `command`/`tool_call` subject + `$/cancel_request` 精确撤销）、无 `a/` `b/` 绝对路径 `git_patch` 结构化 Diff、Agent 自有只读终端展示流（`terminal_update` / `terminal_output_chunk` + `\r\n` 归一化 + `terminal/cancel` / `tool_call/cancel`）、`configOptions`（`mode` / `model` / `thought_level`）、`availableCommands`（skills + `/compact`）、`session/delete`、`session/set_title`、`auth/status`、`usage_update`、`compaction_update` 与 `session_info_update`；日志脱敏输出 `stderr`，`stdout` 独占 ACP 帧 | 按需访问 `llm` / `sessions` / `tools` / `systemPrompt` / `agentLoop` / `handoff` / `skills` / `llmRouter` | `agent-client-protocol`、`base64`、`chrono`、`cordis`、`futures`、`mizar-agent-loop`、`mizar-agent-spine`、`mizar-handoff`、`mizar-image`、`mizar-jobs`、`mizar-llm`、`mizar-llm-router`、`mizar-llm-types`、`mizar-mcp`、`mizar-session`、`mizar-session-title`、`mizar-skills`、`mizar-system-prompt`、`mizar-tools`、`mizar-tools-coding`、`similar` |
@@ -234,7 +240,7 @@ ToolRuntime 通过代次绑定的 watch 发布命名空间，MCP 每个服务独
 ┌─ 工具与上下文管理插件层 ───────────────────────────────────────────────────┐
 │  coding: mizar-tools-coding / mizar-jobs / mizar-tool-search / mizar-codemode │
 │  extra : mizar-mcp / mizar-skills                                          │
-│  ctx   : mizar-handoff（handoff）/ mizar-instructions（SystemPrompt）      │
+│  ctx   : mizar-handoff / mizar-instructions / mizar-model-prompts          │
 └───────────────────────────────┬────────────────────────────────────────────┘
                                 v
 ┌─ 基础服务与模型层 ─────────────────────────────────────────────────────────┐

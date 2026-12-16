@@ -1666,6 +1666,7 @@ dependencies = [
  "mizar-llm",
  "mizar-llm-router",
  "mizar-mcp",
+ "mizar-model-prompts",
  "mizar-session",
  "mizar-session-jsonl",
  "mizar-session-title",
@@ -1947,6 +1948,15 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "mizar-model-prompts"
+version = "0.3.6"
+dependencies = [
+ "cordis",
+ "dirs",
+ "mizar-system-prompt",
 ]
 
 [[package]]

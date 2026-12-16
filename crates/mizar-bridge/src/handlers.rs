@@ -1056,12 +1056,12 @@ async fn handle_prompt_set_section(
         let shared = Arc::new(RwLock::new(next));
 
         let reader = Arc::clone(&shared);
-        let cleanup = sp.section(PromptSection::new_for_session(
+        let cleanup = sp.section(PromptSection::new_contextual(
             p.id.clone(),
             order,
-            move |sid| {
+            move |render_ctx| {
                 let guard = reader.read().unwrap();
-                if let Some(sid) = sid
+                if let Some(sid) = render_ctx.session_id
                     && let Some(s) = guard.per_session.get(sid)
                 {
                     return Some(s.clone());

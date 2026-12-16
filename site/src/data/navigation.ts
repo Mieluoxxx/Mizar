@@ -239,12 +239,12 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'Architecture & Dev',
         },
         title: {
-          zh: '34-Crate Cordis 微内核架构与开发指南',
-          en: '34-Crate Cordis Architecture & Development',
+          zh: '35-Crate Cordis 微内核架构与开发指南',
+          en: '35-Crate Cordis Architecture & Development',
         },
         description: {
-          zh: 'Cordis 微内核、34 个 Crate 分层（29 运行时 + 5 纯核心）、三段工具管线、feature 门控与静态/用户故事验收。',
-          en: 'Cordis microkernel, 34-crate layered topology (29 runtime + 5 pure core), tool waterfall, Cargo features, and static/story gates.',
+          zh: 'Cordis 微内核、35 个 Crate 分层（30 运行时 + 5 纯核心）、三段工具管线、feature 门控与静态/用户故事验收。',
+          en: 'Cordis microkernel, 35-crate layered topology (30 runtime + 5 pure core), tool waterfall, Cargo features, and static/story gates.',
         },
       },
     ],

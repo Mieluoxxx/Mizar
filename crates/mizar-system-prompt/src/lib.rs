@@ -2,6 +2,7 @@
 //!
 //! 系统提示词不是写死的字符串，而是由多个插件各自贡献「段落」按 `order` 拼起来的。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cordis::{BoxFuture, Cleanup, Context, CordisError, Service};
@@ -12,7 +13,7 @@ You are a coding assistant running inside Mizar, a coding agent harness. Help us
 
 /// 默认运行时上下文标签协议说明（`order = 40`，纯英文静态前缀）。
 pub const DEFAULT_RUNTIME_PROTOCOL: &str = "\
-`<environment_context>` gives the workspace and date. Follow workspace instructions in `<project_instructions>`, updates in `<system-reminder>`, and loaded instructions in `<skill_content>`.
+`<environment_context>` gives the workspace and date. Follow model-specific instructions in `<model_instructions>`, workspace instructions in `<project_instructions>`, updates in `<system-reminder>`, and loaded instructions in `<skill_content>`.
 `<mizar-handoff>` seals earlier work into tagged segments; call `handoff` when completing a major phase or reminded about context budget, and use `read(\"session://current#index\")` or `read(\"session://current#<id>\")` if you need exact earlier details. Prefer newer messages or current files on conflict.";
 
 #[derive(Debug, Clone, Default)]
@@ -24,7 +25,15 @@ pub struct SystemPromptConfig {
     pub runtime_protocol: Option<String>,
 }
 
-type RenderSectionFn = dyn Fn(Option<&str>) -> Option<String> + Send + Sync;
+/// 渲染系统提示词段落时传入的请求上下文。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PromptRenderContext<'a> {
+    pub session_id: Option<&'a str>,
+    pub provider: Option<&'a str>,
+    pub model: Option<&'a str>,
+}
+
+type RenderSectionFn = dyn Fn(PromptRenderContext<'_>) -> Option<String> + Send + Sync;
 
 #[derive(Clone)]
 pub struct PromptSection {
@@ -40,14 +49,14 @@ impl PromptSection {
         order: i32,
         render: impl Fn() -> Option<String> + Send + Sync + 'static,
     ) -> Self {
-        Self::new_for_session(id, order, move |_| render())
+        Self::new_contextual(id, order, move |_| render())
     }
 
-    /// 注册可感知 `session_id` 的提示词段落（用于按会话隔离工具或增量段）。
-    pub fn new_for_session(
+    /// 注册可感知会话与目标模型的提示词段落。
+    pub fn new_contextual(
         id: impl Into<String>,
         order: i32,
-        render: impl Fn(Option<&str>) -> Option<String> + Send + Sync + 'static,
+        render: impl Fn(PromptRenderContext<'_>) -> Option<String> + Send + Sync + 'static,
     ) -> Self {
         Self {
             id: id.into(),
@@ -57,11 +66,18 @@ impl PromptSection {
     }
 }
 
+#[derive(Clone)]
+struct RegisteredSection {
+    reg_id: u64,
+    section: PromptSection,
+}
+
 pub struct SystemPrompt {
     identity: Option<String>,
     personality: Option<String>,
     runtime_protocol: Option<String>,
-    sections: Mutex<Arc<[PromptSection]>>,
+    next_reg_id: AtomicU64,
+    sections: Mutex<Arc<[RegisteredSection]>>,
 }
 
 impl SystemPrompt {
@@ -71,7 +87,11 @@ impl SystemPrompt {
         provider: Option<&str>,
         model: Option<&str>,
     ) -> String {
-        let mut prompt = self.build_for_session(Some(session_id));
+        let mut prompt = self.build_with_context(PromptRenderContext {
+            session_id: Some(session_id),
+            provider,
+            model,
+        });
         if let Some(model) = model {
             prompt.push_str("\n\nCurrent model: ");
             if let Some(provider) = provider {
@@ -82,21 +102,33 @@ impl SystemPrompt {
         }
         prompt
     }
+
     /// 其他插件调用它贡献一段提示词，返回 `Cleanup` 放入 `ctx.effect` 即可随插件卸载移除。
     pub fn section(self: &Arc<Self>, section: PromptSection) -> Cleanup {
         let id = section.id.clone();
+        let reg_id = self.next_reg_id.fetch_add(1, Ordering::Relaxed) + 1;
         {
             let mut sections = self.sections.lock().unwrap();
-            let mut next: Vec<_> = sections.iter().filter(|s| s.id != id).cloned().collect();
-            next.push(section);
-            next.sort_unstable_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+            let mut next: Vec<_> = sections
+                .iter()
+                .filter(|entry| entry.section.id != id)
+                .cloned()
+                .collect();
+            next.push(RegisteredSection { reg_id, section });
+            next.sort_unstable_by(|a, b| {
+                a.section
+                    .order
+                    .cmp(&b.section.order)
+                    .then_with(|| a.section.id.cmp(&b.section.id))
+            });
             *sections = next.into();
         }
         let weak = Arc::downgrade(self);
         Cleanup::sync(move || {
             if let Some(sp) = weak.upgrade() {
                 let mut sections = sp.sections.lock().unwrap();
-                if let Some(pos) = sections.iter().position(|s| s.id == id) {
+                // 仅移除本次注册的 reg_id，避免卸载旧段落时误删同名新段落。
+                if let Some(pos) = sections.iter().position(|entry| entry.reg_id == reg_id) {
                     *sections = sections[..pos]
                         .iter()
                         .chain(&sections[pos + 1..])
@@ -108,16 +140,16 @@ impl SystemPrompt {
     }
 
     pub fn build(&self) -> String {
-        self.build_for_session(None)
+        self.build_with_context(PromptRenderContext::default())
     }
 
-    /// 按会话上下文拼装静态系统提示词（将 `session_id` 透传给需要会话隔离的段落）。
-    pub fn build_for_session(&self, session_id: Option<&str>) -> String {
+    /// 按请求上下文拼装系统提示词（透传 `session_id`、`provider` 与 `model`）。
+    pub fn build_with_context(&self, ctx: PromptRenderContext<'_>) -> String {
         let sections = Arc::clone(&self.sections.lock().unwrap());
         let mut prompt = String::new();
         for text in sections
             .iter()
-            .filter_map(|s| (s.render)(session_id))
+            .filter_map(|entry| (entry.section.render)(ctx))
             .filter(|s| !s.is_empty())
         {
             if prompt.is_empty() {
@@ -154,6 +186,7 @@ impl Service for SystemPrompt {
             identity,
             personality,
             runtime_protocol,
+            next_reg_id: AtomicU64::new(0),
             sections: Mutex::default(),
         }))
     }

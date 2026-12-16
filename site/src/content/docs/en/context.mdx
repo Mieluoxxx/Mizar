@@ -14,14 +14,28 @@ Sections assemble by numeric `order` using a lean static English template (no bu
 | `order` | Section ID | Responsibility |
 | :--- | :--- | :--- |
 | `0` | `identity` | `DEFAULT_IDENTITY` (`You are a coding assistant running inside Mizar...` and language-matching rule) |
-| `20` | `personality` (optional) | Inserted only when `settings.json` sets a non-empty `personality` (omitted/blank = `0` bytes) |
-| `30` | `tools_guide` | `<tools>` and deduplicated `<rules>` assembled by `mizar-tools-coding::build_tools_guide` from declared session tools |
-| `40` | `runtime_protocol` | `DEFAULT_RUNTIME_PROTOCOL` describing `<environment_context>`, `<project_instructions>`, `<system-reminder>`, `<skill_content>`, and `<mizar-handoff>` (`handoff` tool & `session://current` recall) |
+| `10` | `model_prompts` (optional) | High-priority `<model_instructions id="...">` injected by `mizar-model-prompts` combining built-in defaults (e.g. `deepseek.md`) and `$MIZAR_HOME/prompt/*.md` via longest prefix match (loaded once at startup; no hot reload) |
+| `20` | `personality` (optional) | Inserted from `SOUL.md` or when `settings.json` sets a non-empty `personality` (omitted/blank = `0` bytes) |
+| `30` | `coding_tools` | `<tools>` and deduplicated `<rules>` assembled by `mizar-tools-coding::build_tools_guide` from declared session tools |
+| `40` | `runtime_protocol` | `DEFAULT_RUNTIME_PROTOCOL` describing `<environment_context>`, `<model_instructions>`, `<project_instructions>`, `<system-reminder>`, `<skill_content>`, and `<mizar-handoff>` (`handoff` tool & `session://current` recall) |
 | tail | `emphasis` (optional) | Interactive TUI only (unless `MIZAR_TUI_EMPHASIS_GUIDANCE=0`); omitted in headless `exec` |
 
 <Callout type="info" title="Turn-0 Ordering, Skill Catalog & Handoff Refresh">
-  Before Turn 0, <code>mizar-agent-loop</code> fires <code>EVENT_AGENT_PREPARE_TURN</code> to keep system instructions, idle handoff sealing, workspace rules, and history deterministic. Whenever <code>read</code> or <code>bash</code> is declared, <code>mizar-skills</code> injects <code>&lt;available_skills&gt;</code> with <code>&lt;location&gt;</code> pointers or expands <code>/&lt;name&gt;</code> <code>&lt;skill_content&gt;</code>. After segment handoff or overflow recovery, both <code>system_prompt.build_for_session(Some(&amp;session.id))</code> and <code>tools.list_declared(Some(&amp;session.id))</code> refresh together.
+  Before Turn 0, <code>mizar-agent-loop</code> fires <code>EVENT_AGENT_PREPARE_TURN</code> to keep system instructions, idle handoff sealing, workspace rules, and history deterministic. When <code>read</code> or <code>bash</code> is available directly or through <code>codemode</code>, <code>mizar-skills</code> injects <code>&lt;available_skills&gt;</code> with <code>&lt;location&gt;</code> pointers or expands <code>/&lt;name&gt;</code> <code>&lt;skill_content&gt;</code>. After segment handoff or overflow recovery, both <code>system_prompt.build_for_model(...)</code> (passing session and model via <code>PromptRenderContext</code>) and <code>tools.list_declared(Some(&amp;session.id))</code> refresh together.
 </Callout>
+
+## High-Priority Model-Specific Prompts (`mizar-model-prompts`)
+
+Model families exhibit distinct habits around tool orchestration, counting accuracy, and reasoning verbosity. `mizar-model-prompts` is a standalone optional Cordis plugin (`inject: ["systemPrompt"]`, module ID `"model-prompts"`) using a **built-in defaults + user override/mask** model:
+
+- **Built-In Defaults & User Overrides**:
+  - Official model-family prompts are embedded in the binary (currently `deepseek.md`: enforce planned command bounds/flags, offload counting/aggregation to scripts, build a minimal runnable skeleton before iterating, and keep per-turn reasoning terse without pre-drafting replies) so `mizar update` delivers improvements automatically;
+  - Place plain Markdown files at `~/.mizar/prompt/<id>.md` (respects `MIZAR_HOME`; `65,536 B` max per file): a non-empty same-name file overrides the built-in entry, while an **empty/whitespace-only file masks that built-in entry**; `--isolated` skips personal files while retaining built-in defaults.
+- **Boundary-Prefix Longest-Match Override**:
+  - Gateway/routing prefixes are stripped before matching (`mayoru-responses/deepseek-flash` normalizes to `deepseek-flash`);
+  - Lowercase IDs match exact names or prefixes followed by a boundary delimiter (`-`, `_`, `.`, `:`, `@`) — so `deepseek.md` matches `deepseek`, `deepseek-flash`, `deepseek-pro`, and other `deepseek-*` models;
+  - When multiple entries match, **the longest ID overrides** (e.g., adding `~/.mizar/prompt/deepseek-flash.md` overrides built-in `deepseek.md` for `deepseek-flash` while `deepseek-pro` still uses built-in `deepseek.md`, without stacking).
+- **High-Priority Slot & KV-Cache Stability**: Injected at `order = 10` (immediately after `identity(0)`, ahead of `personality(20)`, `coding_tools(30)`, and `<project_instructions>(80)`), wrapped in `<model_instructions id="...">`. Loaded once at startup with **no hot reload** to keep prefixes immutable mid-session. Disable completely via `disabledPlugins: ["model-prompts"]` or `/settings`.
 
 ## Startup-Static Workspace Instructions (`mizar-instructions`)
 

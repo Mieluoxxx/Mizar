@@ -51,7 +51,7 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `codemode.enabled` | `boolean` | `null`（按需） | 显式开启（`true`）或关闭（`false`）；省略时由 `onlyMode` 与 MCP 静态配置按需决定 |
-| `codemode.onlyMode` | `boolean` | `false` | 为 `true` 时隐藏 `Direct` 编码工具声明，强制模型全部经由 `codemode` JS 调用工具 |
+| `codemode.onlyMode` | `boolean` | `false` | 隐藏 `tool_search` 和沙箱可调用工具的顶层声明，包括已激活的 MCP 工具 |
 | `codemode.maxWorkers` | `number` | `2` | 全进程共享 QuickJS 并发上限，环境变量 `MIZAR_CODEMODE_MAX_WORKERS` 优先。 |
 | `codemode.timeoutMs` | `number` | `120000` | 单段 QuickJS 沙箱脚本的执行超时毫秒数 |
 
@@ -66,7 +66,7 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `skills.enabled` | `boolean` | `true` | 是否扫描 `SKILL.md` 并在声明 `read`/`bash` 时注入 `<available_skills>` 目录及展开 `/<name>` |
+| `skills.enabled` | `boolean` | `true` | 是否扫描 `SKILL.md` 并在可直接或通过 `codemode` 调用 `read`/`bash` 时注入 `<available_skills>` 目录及展开 `/<name>` |
 | `skills.customDirs` | `string[]` | `[]` | 额外自定义技能扫描目录列表（跨层并集去重） |
 | `skills.bundledDir` | `string` | `null` | 显式覆盖内置技能包根目录 |
 | `skills.catalogDescriptionMaxLength` | `number` | `500` | 合成技能目录中每项描述截断上限 |
@@ -113,7 +113,7 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 | `sessionTitle.thinkingLevel` | `string` | `"low"` | 标题摘要思考强度。缺省或无法识别时使用 `"low"`，`"default"` 表示由模型决定 |
 | `ui.theme` | `string` | `"auto"` | 默认 TUI 主题 |
 | `ui.interactionMode` | `string` | `"copy-friendly"` | `"copy-friendly"` 显示无行首装饰的源码，`"normal"` 恢复常规模式的竖线 |
-| `ui.showDiagnostics` | `boolean` | `false` | 在对话流中显示工具耗时、模型响应耗时、首 token 延迟告警和内部错误日志。关闭时仍可在统计侧栏和 `/trace` 查看耗时告警。 |
+| `ui.showDiagnostics` | `boolean` | `false` | 在对话流中显示所有轨迹告警和内部错误诊断日志。关闭时仍可在统计侧栏和 `/trace` 查看告警，工具错误仍显示在工具结果中。 |
 | `ui.showThinking` | `boolean` | `true` | 默认是否展开模型思考块（快捷键 `Ctrl+O`） |
 | `ui.verboseExpanded` | `boolean` | `false` | 在对话流中按类型分级展开工具参数、输出摘要与 diff 预览（通过 `/settings` 切换） |
 | `ui.sidePanelOpen` | `boolean` | `false` | 终端够宽时是否默认展开右侧分栏面板 |
@@ -147,11 +147,13 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 
 ## `disabledPlugins` 全量模块 ID
 
-### 1. 内置可选 Cordis 模块（11 个）
+### 1. 内置可选 Cordis 模块（12 个）
 
 加入 `disabledPlugins` 后会在装配或运行期停止对应 Fiber（可在 TUI `/settings` 实时热启停）：
 
-`handoff`、`jobs`、`tools-coding`、`tool-search`、`codemode`、`mcp`、`skills`、`instructions`、`session-title`、`trajectory`、`repeat-guard`
+`model-prompts`、`handoff`、`jobs`、`tools-coding`、`tool-search`、`codemode`、`mcp`、`skills`、`instructions`、`session-title`、`trajectory`、`repeat-guard`
+
+> 提示：`mizar-model-prompts` 内置官方默认模型提示词（如 `deepseek.md`，随 `mizar update` 更新），并叠加读取 `$MIZAR_HOME/prompt/<id>.md`（同名非空文件覆写内置、空文件屏蔽内置；启动期静态加载不热刷新，按边界前缀最长匹配覆盖注入到 `order = 10`）；详见 [静态提示词与指令发现](/context/)。
 
 ### 2. 官方宿主 / TUI 扩展 ID（10 个 `KNOWN_HOST_EXTENSION_IDS`）
 

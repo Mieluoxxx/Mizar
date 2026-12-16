@@ -1,0 +1,14 @@
+[package]
+name = "mizar-model-prompts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "按模型 ID 前缀最长匹配注入 ~/.mizar/prompt/<id>.md 的高权重系统提示词插件"
+
+[lints]
+workspace = true
+
+[dependencies]
+cordis = { workspace = true }
+dirs = { workspace = true }
+mizar-system-prompt = { workspace = true }

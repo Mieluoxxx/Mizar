@@ -5,10 +5,10 @@ group: getting-started
 order: 1
 ---
 
-Mizar 是基于自研 **Cordis 微内核（34 个 Cargo Crate，含 29 个运行时/插件 + 5 个纯核心）** 构建的 Rust 终端 AI 编程 Agent，唯一可执行入口为 `mizar`。系统围绕「流式推理 → 并行/串行工具执行 → 只追加 JSONL 会话持久化 → KV Cache 前缀稳定」主循环设计，同时提供交互式全屏 TUI 工作台、确定性无头 `exec` 模式、长驻 stdio JSON-RPC 2.0 桥接模式 `mizar bridge` 以及原生 ACP v2 宿主模式 `mizar acp`。
+Mizar 是基于自研 **Cordis 微内核（35 个 Cargo Crate，含 30 个运行时/插件 + 5 个纯核心）** 构建的 Rust 终端 AI 编程 Agent，唯一可执行入口为 `mizar`。系统围绕「流式推理 → 并行/串行工具执行 → 只追加 JSONL 会话持久化 → KV Cache 前缀稳定」主循环设计，同时提供交互式全屏 TUI 工作台、确定性无头 `exec` 模式、长驻 stdio JSON-RPC 2.0 桥接模式 `mizar bridge` 以及原生 ACP v2 宿主模式 `mizar acp`。
 
 <Callout type="info" title="架构对齐说明">
-  本手册对应当前 **34-Crate Cordis 微内核架构（v0.3.6）**：对齐 Cordis 论文不变量（<code>arXiv:2608.25512</code>）、<code>MinimalCoding</code> 核心工具与可写模式下的 <code>job</code> 后台任务管理、按需激活 QuickJS <code>codemode</code>（<code>print()</code>、事务 <code>store()</code> 与失败回执归档）、<code>&lt;available_skills&gt;</code> <code>&lt;location&gt;</code> 技能指针、<code>mizar-handoff</code> 分段交接（75%/90% 水位、60 分钟闲置 0-LLM 封段 <code>IdleSeal</code>、热缓存感知清理与 <code>session://current</code> 回读）、宽容单会话 JSONL + SHA-256 Blob + OS 内核 <code>flock</code> 写租约、成对 OSC 8 超链接与 Mermaid 流程图预览、全链路 <code>traceId</code> 错误诊断，以及多会话 <code>mizar bridge</code>（JSON-RPC 2.0 v1.0 / 29 RPC / 19 事件）与原生 <code>mizar acp</code>（ACP v2）宿主。
+  本手册对应当前 **35-Crate Cordis 微内核架构（v0.3.6）**：对齐 Cordis 论文不变量（<code>arXiv:2608.25512</code>）、<code>MinimalCoding</code> 核心工具与可写模式下的 <code>job</code> 后台任务管理、按需激活 QuickJS <code>codemode</code>（<code>print()</code>、事务 <code>store()</code> 与失败回执归档）、<code>&lt;available_skills&gt;</code> <code>&lt;location&gt;</code> 技能指针、<code>mizar-model-prompts</code> 高权重模型特化提示词（<code>~/.mizar/prompt/&lt;id&gt;.md</code> 最长匹配覆盖）、<code>mizar-handoff</code> 分段交接（75%/90% 水位、60 分钟闲置 0-LLM 封段 <code>IdleSeal</code>、热缓存感知清理与 <code>session://current</code> 回读）、宽容单会话 JSONL + SHA-256 Blob + OS 内核 <code>flock</code> 写租约、成对 OSC 8 超链接与原生 Mermaid 图表预览、全链路 <code>traceId</code> 错误诊断，以及多会话 <code>mizar bridge</code>（JSON-RPC 2.0 v1.0 / 29 RPC / 19 事件）与原生 <code>mizar acp</code>（ACP v2）宿主。
 </Callout>
 
 ## 安装
