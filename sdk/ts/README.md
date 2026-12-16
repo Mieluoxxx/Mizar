@@ -4,10 +4,10 @@ Official zero-runtime-dependency TypeScript SDK for driving the Mizar long-lived
 
 ## Installation
 
-Install directly from a Mizar GitHub Release tarball (for example `v0.3.6`):
+Install directly from a Mizar GitHub Release tarball (for example `v0.3.7`):
 
 ```sh
-pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.3.6/mizar-sdk-v0.3.6.tgz
+pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.3.7/mizar-sdk-v0.3.7.tgz
 ```
 
 Prebuilt downloads support Apple Silicon with native arm64 Node.js and Linux on x64 or arm64. For a local source build, set `MIZAR_BIN` to the executable path.
@@ -41,7 +41,10 @@ console.log("Bridge ready:", ready.protocolVersion, ready.activeProvider);
 const { sessionId } = await client.createSession({ title: "demo" });
 const off = client.on("agent.text_delta", (ev) => process.stdout.write(ev.text));
 
-await client.runTurnAndWait({ sessionId, input: "Summarize README.md" });
+const res = await client.runTurnAndWait({ sessionId, input: "Summarize README.md" });
+if (!res.ok && res.canResume) {
+  await client.resumeTurnAndWait({ sessionId });
+}
 off();
 await client.stop();
 ```
@@ -50,7 +53,7 @@ The CLI still speaks protocol 1.0. With `isolated: true` sessions stay in memory
 
 ## Host Capabilities
 
-- **29 Forward RPCs & 19 Push Events**: Covers runtime lifecycle, model routing (`reloadRouter`, `llmComplete`), dynamic prompt sections (`setPromptSection` / `removePromptSection`), dynamic host tools (`registerTool` / `unregisterTool` / reverse `setToolInvokeHandler` with `yieldTurn`), and MCP management (`reloadMcp` / `mcpStatus`).
+- **30 Forward RPCs & 21 Push Events**: Covers runtime lifecycle, model routing (`reloadRouter`, `llmComplete`), dynamic prompt sections (`setPromptSection` / `removePromptSection`), dynamic host tools (`registerTool` / `unregisterTool` / reverse `setToolInvokeHandler` with `yieldTurn`), turn recovery (`resumeTurn` / `resumeTurnAndWait` with `turn.completed.canResume`), steer lifecycle events (`agent.steer_applied` / `agent.steer_returned`), and MCP management (`reloadMcp` / `mcpStatus`).
 - **Multi-Session Isolation & Kernel Redaction**: Call `configureSession` per session to isolate `cwd`, `restrictToWorkspace`, `extraDirs`, `env`, and `secretEnv` (scrubbed by `ToolRuntime` into `[secret:<KEY>]` across outputs, stream previews, and diagnostics, never written to disk).
 - **Delta Policies, Mid-Turn Steer & Lifecycle**: Toggle tools incrementally with `setSessionToolPolicy`, inject mid-turn instructions via `steerTurn`, append notices via `appendNotice`, paginate or cold-read history with `getSessionHistory` (`beforeSeq` / `ifVersion`), monitor/tune context handoff (`getContextPressure` / `getHandoffConfig` / `setHandoffConfig`), inspect sealed chapters (`listSessionSegments` / `readSessionSegment`), and flush + release OS `flock` leases on idle sessions with `unloadSession`.
 

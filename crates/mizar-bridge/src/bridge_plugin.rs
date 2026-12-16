@@ -5,12 +5,14 @@ use std::time::Duration;
 
 use cordis::{BoxError, BoxFuture, Cleanup, Context, CordisError, Fiber, Inject, Plugin};
 use mizar_agent_loop::{
-    AgentLoop, AgentReasoningDeltaEvent, AgentRetryEvent, AgentStepEndEvent, AgentStepStartEvent,
-    AgentTextDeltaEvent, AgentToolCallEvent, AgentToolResultEvent, AgentToolUpdateEvent,
-    AgentTurnEndEvent, AgentTurnStartEvent, AgentUsageEvent, EVENT_AGENT_REASONING_DELTA,
-    EVENT_AGENT_RETRY, EVENT_AGENT_STEP_END, EVENT_AGENT_STEP_START, EVENT_AGENT_TEXT_DELTA,
-    EVENT_AGENT_TOOL_CALL, EVENT_AGENT_TOOL_RESULT, EVENT_AGENT_TOOL_UPDATE, EVENT_AGENT_TURN_END,
-    EVENT_AGENT_TURN_START, EVENT_AGENT_USAGE,
+    AgentLoop, AgentReasoningDeltaEvent, AgentRetryEvent, AgentSteerReturnedEvent,
+    AgentStepEndEvent, AgentStepStartEvent, AgentTextDeltaEvent, AgentToolCallEvent,
+    AgentToolResultEvent, AgentToolUpdateEvent, AgentTurnEndEvent, AgentTurnInputEvent,
+    AgentTurnStartEvent, AgentUsageEvent, EVENT_AGENT_REASONING_DELTA, EVENT_AGENT_RETRY,
+    EVENT_AGENT_STEER_RETURNED, EVENT_AGENT_STEP_END, EVENT_AGENT_STEP_START,
+    EVENT_AGENT_TEXT_DELTA, EVENT_AGENT_TOOL_CALL, EVENT_AGENT_TOOL_RESULT,
+    EVENT_AGENT_TOOL_UPDATE, EVENT_AGENT_TURN_END, EVENT_AGENT_TURN_INPUT, EVENT_AGENT_TURN_START,
+    EVENT_AGENT_USAGE,
 };
 use mizar_handoff::{
     EVENT_HANDOFF_END, EVENT_HANDOFF_PROGRESS, EVENT_HANDOFF_START, HandoffEndEvent,
@@ -494,6 +496,43 @@ fn subscribe_events(ctx: &Context, state: Arc<BridgeState>) -> Result<(), Cordis
             },
         );
     })?;
+    fwd.on(EVENT_AGENT_TURN_INPUT, |peer, ev: &AgentTurnInputEvent| {
+        if ev.is_steer {
+            peer.notify_params(
+                "agent.steer_applied",
+                rpc_params! {
+                    session_id: &ev.session.id,
+                    turn: ev.turn,
+                    seq: ev.seq,
+                    text: &ev.text,
+                    ts_ms: ev.ts_ms,
+                },
+            );
+        }
+    })?;
+    fwd.on(
+        EVENT_AGENT_STEER_RETURNED,
+        |peer, ev: &AgentSteerReturnedEvent| {
+            let items: Vec<Value> = ev
+                .steers
+                .iter()
+                .map(|s| {
+                    json!({
+                        "input": s.input,
+                        "images": s.images,
+                        "metadata": s.metadata,
+                    })
+                })
+                .collect();
+            peer.notify_params(
+                "agent.steer_returned",
+                rpc_params! {
+                    session_id: &ev.session.id,
+                    items: items,
+                },
+            );
+        },
+    )?;
     fwd.on(EVENT_AGENT_TURN_END, |peer, ev: &AgentTurnEndEvent| {
         peer.notify_params(
             "agent.turn_end",

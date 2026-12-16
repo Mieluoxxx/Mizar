@@ -42,7 +42,7 @@ pub async fn dispatch_rpc(
     let lifecycle = state.session_lifecycle.clone();
     let (_write, _read) = match method.as_str() {
         "session.unload" => (Some(lifecycle.write().await), None),
-        "turn.run" | "tools.set_session_active" | "prompt.set_section" => {
+        "turn.run" | "turn.resume" | "tools.set_session_active" | "prompt.set_section" => {
             (None, Some(lifecycle.read().await))
         }
         name if name.starts_with("session.") => (None, Some(lifecycle.read().await)),
@@ -86,6 +86,7 @@ pub async fn dispatch_rpc(
         "mcp.reload" => handle_mcp_reload(state, params).await,
         "mcp.status" => handle_mcp_status(state).await,
         "turn.run" => handle_turn_run(state, params).await,
+        "turn.resume" => handle_turn_resume(state, params).await,
         "turn.steer" => handle_turn_steer(state, params).await,
         "turn.cancel" => handle_turn_cancel(state, params).await,
         _ => Err(RpcError::method_not_found(&method)),
@@ -1280,14 +1281,92 @@ struct TurnRunParams {
     reasoning_effort: Option<ReasoningEffort>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TurnResumeParams {
+    session_id: String,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    max_steps: Option<usize>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    reasoning_effort: Option<ReasoningEffort>,
+}
+
+enum BridgeTurnRequest {
+    New { input: String },
+    Resume,
+}
+
 async fn handle_turn_run(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
     let p: TurnRunParams = parse_params(params)?;
+    let (provider, model) = state.resolve_route(p.provider, p.model);
+    let opts = RunOptions {
+        prepare_input: None,
+        provider: Some(provider),
+        model,
+        max_steps: p.max_steps,
+        max_tokens: p.max_tokens,
+        temperature: p.temperature,
+        reasoning_effort: p.reasoning_effort,
+        images: p.images,
+        metadata: p.metadata,
+    };
+    spawn_bridge_turn(
+        state,
+        p.session_id,
+        BridgeTurnRequest::New { input: p.input },
+        opts,
+    )
+    .await
+}
+
+async fn handle_turn_resume(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
+    let p: TurnResumeParams = parse_params(params)?;
+    let (provider, model) = state.resolve_route(p.provider, p.model);
+    let opts = RunOptions {
+        prepare_input: None,
+        provider: Some(provider),
+        model,
+        max_steps: p.max_steps,
+        max_tokens: p.max_tokens,
+        temperature: p.temperature,
+        reasoning_effort: p.reasoning_effort,
+        images: Vec::new(),
+        metadata: None,
+    };
+    spawn_bridge_turn(state, p.session_id, BridgeTurnRequest::Resume, opts).await
+}
+
+async fn spawn_bridge_turn(
+    state: Arc<BridgeState>,
+    session_id: String,
+    request: BridgeTurnRequest,
+    opts: RunOptions,
+) -> Result<Value, RpcError> {
     if state.stop_runs.is_cancelled() {
         return Err(RpcError::app(-32006, "bridge is shutting down"));
     }
     let agent_loop = agent_loop_service(&state)?;
     let sessions = sessions_service(&state)?;
-    let session = sessions.get_or_create(Some(p.session_id.clone()));
+    let session = sessions.get_or_create(Some(session_id));
+    if matches!(request, BridgeTurnRequest::Resume)
+        && AgentLoop::inspect_recoverable_turn(&session).is_none()
+    {
+        return Err(RpcError::app(
+            -32006,
+            format!(
+                "session \"{}\" has no recoverable interrupted turn",
+                session.id
+            ),
+        ));
+    }
     // 卸载后再唤醒时，若内存工具配置已释放但磁盘头信息存有 cwd，自动同步回 ToolRuntime。
     if let Some(header_cwd) = session.header().cwd
         && let Ok(tools) = state.ctx.tools()
@@ -1325,18 +1404,6 @@ async fn handle_turn_run(state: Arc<BridgeState>, params: Value) -> Result<Value
         session_id: session.id.clone(),
         run_id: run_id.clone(),
     };
-    let (provider, model) = state.resolve_route(p.provider, p.model);
-    let opts = RunOptions {
-        prepare_input: None,
-        provider: Some(provider),
-        model,
-        max_steps: p.max_steps,
-        max_tokens: p.max_tokens,
-        temperature: p.temperature,
-        reasoning_effort: p.reasoning_effort,
-        images: p.images,
-        metadata: p.metadata,
-    };
 
     let run_id_ret = run_id.clone();
     let session_id_ret = session.id.clone();
@@ -1345,10 +1412,21 @@ async fn handle_turn_run(state: Arc<BridgeState>, params: Value) -> Result<Value
     while tasks.try_join_next().is_some() {}
     tasks.spawn(async move {
         let sid = session.id.clone();
-        let res = state_task
-            .peer
-            .produce(agent_loop.run_with_report(session, p.input, cancel, opts))
-            .await;
+        let res = match request {
+            BridgeTurnRequest::New { input } => {
+                state_task
+                    .peer
+                    .produce(agent_loop.run_with_report(Arc::clone(&session), input, cancel, opts))
+                    .await
+            }
+            BridgeTurnRequest::Resume => {
+                state_task
+                    .peer
+                    .produce(agent_loop.resume_turn_with_report(Arc::clone(&session), cancel, opts))
+                    .await
+            }
+        };
+        let can_resume = AgentLoop::inspect_recoverable_turn(&session).is_some();
 
         drop(run_guard);
 
@@ -1365,6 +1443,7 @@ async fn handle_turn_run(state: Arc<BridgeState>, params: Value) -> Result<Value
                         last_step_outcome: report.last_step_outcome.map(|o| o.as_str()),
                         steps: report.steps,
                         usage: &report.usage,
+                        can_resume: can_resume,
                     },
                 );
             }
@@ -1394,6 +1473,7 @@ async fn handle_turn_run(state: Arc<BridgeState>, params: Value) -> Result<Value
                         ok: false,
                         error: &diag.message,
                         error_detail: &diag,
+                        can_resume: can_resume,
                     },
                 );
             }

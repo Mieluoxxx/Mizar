@@ -435,6 +435,16 @@ export interface TurnRunParams {
   reasoningEffort?: ReasoningEffort;
 }
 
+export interface TurnResumeParams {
+  sessionId: string;
+  provider?: string;
+  model?: string;
+  maxSteps?: number;
+  maxTokens?: number;
+  temperature?: number;
+  reasoningEffort?: ReasoningEffort;
+}
+
 export interface TurnSteerParams {
   sessionId: string;
   input: string;
@@ -463,6 +473,7 @@ export interface TurnCompletedEvent {
   steps?: number;
   error?: string;
   errorDetail?: ErrorDiagnostic;
+  canResume?: boolean;
 }
 
 export interface AgentTextDeltaEvent {
@@ -527,6 +538,25 @@ export interface AgentTurnStartEvent {
   sessionId: string;
   turn: number;
   tsMs: number;
+}
+
+export interface AgentSteerAppliedEvent {
+  sessionId: string;
+  turn: number;
+  seq: number;
+  text: string;
+  tsMs: number;
+}
+
+export interface ReturnedSteerItem {
+  input: string;
+  images: ImageAttachment[];
+  metadata?: unknown;
+}
+
+export interface AgentSteerReturnedEvent {
+  sessionId: string;
+  items: ReturnedSteerItem[];
 }
 
 export interface AgentTurnEndEvent {
@@ -613,6 +643,8 @@ export interface HandoffEndEvent {
 export interface BridgeEventMap {
   "bridge.ready": BridgeReadyEvent;
   "agent.turn_start": AgentTurnStartEvent;
+  "agent.steer_applied": AgentSteerAppliedEvent;
+  "agent.steer_returned": AgentSteerReturnedEvent;
   "agent.turn_end": AgentTurnEndEvent;
   "agent.turn_notice": AgentTurnStartEvent & {
     severity: "info" | "warn" | "error";
