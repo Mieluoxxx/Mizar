@@ -88,6 +88,7 @@ pub enum AppAction {
         text: String,
         images: Vec<ImageAttachment>,
     },
+    ResumeInterruptedTurn,
     RunLocalBash {
         command: String,
         exclude_from_context: bool,
@@ -270,6 +271,8 @@ pub struct MetricsState {
     pub total_usage: TokenUsage,
     /// 最近一次完成步骤的完整 prompt 体积（含缓存命中/写入），用于上下文占用估算。
     pub last_prompt_tokens: Option<u64>,
+    /// 本次 handoff 流式生成交接单的累计字数。
+    pub handoff_progress_chars: usize,
     pub last_step_start_ms: Option<u128>,
     pub last_ttft_ms: Option<u64>,
     pub ttft_history: Vec<u64>,
@@ -286,6 +289,7 @@ impl Default for MetricsState {
         Self {
             total_usage: TokenUsage::default(),
             last_prompt_tokens: None,
+            handoff_progress_chars: 0,
             last_step_start_ms: None,
             last_ttft_ms: None,
             ttft_history: Vec::new(),
@@ -328,6 +332,7 @@ impl MetricsState {
         self.reveal.clear();
         self.total_usage = TokenUsage::default();
         self.last_prompt_tokens = None;
+        self.handoff_progress_chars = 0;
         self.last_step_start_ms = None;
         self.last_ttft_ms = None;
         self.ttft_history.clear();

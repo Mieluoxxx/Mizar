@@ -16,7 +16,10 @@ pub use export::{
     TraceTurnSummary, TraceUsageSummary, TrajectoryExport, build_trajectory_export,
     extract_handoff_events_from_entries, truncate_tool_result_summary, write_trace_export_atomic,
 };
-pub use guard::{EVENT_GUARD_REPEAT, GuardRepeatEvent, RepeatGuardConfig, RepeatToolGuardPlugin};
+pub use guard::{
+    EVENT_GUARD_REPEAT, GuardRepeatEvent, GuardSignalKind, REPEAT_REMINDER_SOURCE,
+    RepeatGuardConfig, RepeatToolGuardPlugin,
+};
 pub use mizar_trajectory_core::{
     DetectorConfig, RecordKind, SessionStats, Severity, TimelineMode, TimelineModel, TimelineSpan,
     TimelineTurnBoundary, TraceEvent, TraceEventKind, TrajectoryFinding, TrajectoryRecord,

@@ -1,151 +1,196 @@
 ---
-title: models.json 路由协议与 18 项 compat 开关
-description: 内置提供方与凭据解析顺序、models.json Schema、三协议适配器、全部 18 项 CompatConfig 参数及常用模板。
+title: 模型与兼容参数
+description: 内置提供方探测顺序、models.json 字段规范、三类协议适配器、全部 18 项 compat 兼容开关及常用配置模板。
 group: reference
 order: 9
 ---
 
-`mizar-llm-router` 将声明式路由配置 `~/.mizar/models.json`（及工作区 `.mizar/models.json`）与 CLI/环境变量统一映射为四类协议适配器：`openai-completions`、`openai-responses`、`anthropic-messages` 与离线 `mock`。
+`mizar-llm-router` 将 `~/.mizar/models.json`（及项目 `.mizar/models.json`）、环境变量与命令行参数统一映射到三类协议适配器：`openai-completions`、`openai-responses` 与 `anthropic-messages`（离线演示可显式传入 `--mock`）。基础写法示例见 [配置](/reference/config/)，本页汇总完整字段与全部 18 项兼容开关。
 
-## 内置提供方与凭据解析顺序
+## 内置提供方与路由探测
 
-未配置 `models.json` 时，只要导出对应环境变量或通过 CLI 指定参数即可直接运行四大内置提供方：
+未编写 `models.json` 时，导出对应环境变量即可直接使用四个内置提供方：
 
-| 内置 `--provider` ID | 默认协议 | 默认 `baseUrl` | 默认模型 | 对应凭据环境变量 |
-| :--- | :--- | :--- | :--- | :--- |
-| `openai` | `openai-completions` | `https://api.openai.com/v1` | `gpt-4o` | `API_KEY` → `OPENAI_API_KEY` |
-| `openai-responses` | `openai-responses` | `https://api.openai.com/v1` | `gpt-5` | `API_KEY` → `OPENAI_API_KEY` |
-| `anthropic` | `anthropic-messages` | `https://api.anthropic.com` | `claude-sonnet-4-5` | `API_KEY` → `ANTHROPIC_API_KEY` |
-| `deepseek` | `openai-completions` | `https://api.deepseek.com/v1` | `deepseek-chat` | `API_KEY` → `DEEPSEEK_API_KEY` |
+<div data-table-nowrap="first-column">
 
-未传 `--provider` 时，路由探测顺序为：激活的 `models.json` 默认提供方 → 显式 `--protocol` / `--base-url` / `API_KEY` 构造的临时路由 → 环境变量嗅探（`OPENAI_API_KEY` → `ANTHROPIC_API_KEY` → `DEEPSEEK_API_KEY`）；若全部缺失则明确报 `LlmRouteError::NoRouteConfigured`。
+| 内置 `--provider` | 默认协议 | 默认 `baseUrl` | 凭据环境变量顺序 |
+| :--- | :--- | :--- | :--- |
+| `openai` | `openai-completions` | `https://api.openai.com/v1` | `API_KEY` → `OPENAI_API_KEY` |
+| `openai-responses` | `openai-responses` | `https://api.openai.com/v1` | `API_KEY` → `OPENAI_API_KEY` |
+| `anthropic` | `anthropic-messages` | `https://api.anthropic.com` | `API_KEY` → `ANTHROPIC_API_KEY` |
+| `deepseek` | `openai-completions` | `https://api.deepseek.com/v1` | `API_KEY` → `DEEPSEEK_API_KEY` |
 
-## `models.json` 结构与凭据语法
+</div>
 
-根对象包含 `providers` 映射，每项对应一个提供方；单个字段均采用 **camelCase**：
+未传 `--provider` 时的探测优先级：`models.json` 默认提供方 → 显式 `--protocol` / `--base-url` / `API_KEY` 构造的临时路由 → 环境变量嗅探（`OPENAI_API_KEY` → `ANTHROPIC_API_KEY` → `DEEPSEEK_API_KEY`）。均缺失时返回 `NoRouteConfigured`。
 
-- **动态密钥解析（`apiKey`）**：支持三种形式：
-  1. `$VAR_NAME` 或 `${VAR_NAME}`：从环境变量读取
-  2. `!shell command`：启动时执行命令读取系统钥匙串输出（例如 macOS `security find-generic-password`）
-  3.  literal 字符串：直接填密钥（或单独配合 `apiKeyEnv: "ENV_NAME"`）
+## `models.json` 字段参考
+
+根对象包含 `providers` 映射，字段统一使用 **camelCase**。其中 `apiKey` 支持三种解析语法：`$VAR` / `${VAR}`（读取环境变量）、`!shell command`（启动时执行命令取输出）以及字面量字符串（或配合 `apiKeyEnv`）。
 
 ### Provider 级字段
 
+<div data-table-nowrap="first-column">
+
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
-| `api` | `string` | `openai-completions`、`openai-responses`、`anthropic-messages`、`mock` |
-| `name` | `string` | UI 选择器展示名称 |
-| `baseUrl` | `string` | 接口基地址 |
-| `apiKey` / `apiKeyEnv` | `string` | 密钥字面量、`$VAR`、`!cmd` 或环境变量名 |
-| `model` | `string` | 该提供方默认模型 ID（缺省取 `models[0].id`） |
-| `maxTokens` | `number` | 默认输出 Token 上限 |
-| `anthropicVersion` | `string` | Anthropic `anthropic-version` 头覆写 |
-| `authHeader` | `boolean` | 在需要强制 `Authorization: Bearer` 鉴权头时设为 `true` |
+| `api` | `string` | 协议适配器：`openai-completions`、`openai-responses`、`anthropic-messages` |
+| `name` | `string` | `/model` 选择器中的显示名称 |
+| `baseUrl` | `string` | API 基地址 |
+| `apiKey` / `apiKeyEnv` | `string` | 密钥表达式（`$VAR` / `!cmd` / 字面量）或环境变量名 |
+| `model` | `string` | 默认模型 ID（省略时取 `models[0].id`） |
+| `maxTokens` | `number` | 默认单次最大输出 Token 数 |
+| `anthropicVersion` | `string` | 覆盖 Anthropic `anthropic-version` 请求头 |
+| `authHeader` | `boolean` | 设为 `true` 时强制使用 `Authorization: Bearer` 鉴权头 |
 | `thinkingBudgetTokens` | `number` | Anthropic 推理思考预算 Token 数 |
 | `headers` | `Record<string, string>` | 附加自定义 HTTP 请求头 |
-| `compat` | `CompatConfig` | 提供方级兼容开关，见下表 18 项 |
-| `models` | `RouterModelConfig[]` | 模型目录定义列表 |
+| `compat` | `CompatConfig` | 提供方级兼容开关（见下节 18 项） |
+| `models` | `RouterModelConfig[]` | 模型目录列表 |
 | `modelOverrides` | `Record<string, ModelOverride>` | 按模型 ID 增量覆盖 `models` 中的字段与 `compat` |
+
+</div>
 
 ### Model 级字段（`models[]` 与 `modelOverrides`）
 
+<div data-table-nowrap="first-column">
+
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
-| `id` | `string` | 模型唯一标识（向网关发送的 `model` 字段） |
-| `name` | `string` | 展示名称 |
-| `api` / `baseUrl` | `string` | 单模型级覆盖提供方协议或端点 |
-| `reasoning` | `boolean` | 声明是否支持推理档位切换 |
-| `reasoningEfforts` | `string[]` | 允许的思考档位白名单（如 `["low","medium","high"]`） |
-| `thinkingLevelMap` | `Record<string, string\|null>` | 将统一 `off..max` 映射或置空为目标模型期望参数值 |
-| `input` | `string[]` | 支持模态，如 `["text", "image"]`；若模型目录仅含 `["text"]`（`supportsImages: false`），三种协议都会在序列化前将图像替换为 `[image omitted: current model does not support image input]`（未知模型默认允许传图） |
-| `contextWindow` | `number` | 上下文总窗口大小（供 `mizar-handoff` 计算 75%/90% 水位阈值） |
-| `maxTokens` | `number` | 模型单次最大输出 Token 数 |
-| `cost` | `object` | 计费单价：`input`、`output`、`cacheRead`、`cacheWrite` 及分级 `tiers` |
-| `promptCache` | `{ short?: number, long?: number }` | 声明缓存保留策略 |
-| `samplingParams` / `samplingParamsByThinkingLevel` | `object` | 静态或分档位采样参数（如 `temperature`、`top_p`） |
-| `headers` / `compat` | `object` | 单模型覆盖自定义头或下方 18 项兼容开关 |
+| `id` / `name` | `string` | 向网关发送的模型 ID 与界面展示名称 |
+| `api` / `baseUrl` | `string` | 单模型级覆写协议适配器或端点地址 |
+| `reasoning` | `boolean` | 是否支持思考/推理强度切换 |
+| `reasoningEfforts` | `string[]` | 允许的思考档位列表（如 DeepSeek 用 `["low", "high", "max"]`，其他模型支持 `["low", "medium", "high", "xhigh", "max"]`） |
+| `thinkingLevelMap` | `Record<string, string \| null>` | 将统一的 `off..max` 映射或置空（`null` 表示省略该字段）；Responses 模型选 `off` 时默认发 `none` |
+| `input` | `string[]` | 支持的输入模态，如 `["text", "image"]`；仅含 `["text"]` 时自动对图片做文本降级（未知模型默认允许传图） |
+| `contextWindow` / `maxTokens` | `number` | 上下文总窗口（供 `mizar-handoff` 计算 `75%`/`90%` 水位）与最大输出上限 |
+| `cost` | `object` | 计费单价：`input`、`output`、`cacheRead`、`cacheWrite` 及分段 `tiers` |
+| `promptCache` | `{ short?: number, long?: number }` | 缓存保留策略提示 |
+| `samplingParams` / `samplingParamsByThinkingLevel` | `object` | 静态或按思考档位区分的采样参数（如 `temperature`、`top_p`） |
+| `headers` / `compat` | `object` | 单模型覆写请求头或下方 18 项兼容开关 |
 
-对 Responses 模型，选择 `off` 默认发送 `reasoning.effort` 为 `none`。将 `thinkingLevelMap.off` 设为 `null` 可省略该参数，也可以指定 `low` 等目标档位。Mizar 先应用 `modelOverrides`，再解析映射。
+</div>
 
-## 全部 18 项 `CompatConfig` 兼容开关
+## 全部 18 项 `compat` 兼容开关
 
-面对各家第三方兼容代理、网关或本地推理引擎（vLLM、Ollama、LiteLLM、Azure、DeepSeek 等）细微的参数差异，可在 `provider.compat` 或 `model.compat` 中精确微调 **全部 18 项兼容参数**：
+面对中转网关或私有推理引擎（OneAPI、LiteLLM、vLLM、Ollama、Azure 等）的参数差异，可在 `provider.compat` 或 `model.compat` 中按需微调：
 
-| # | 字段名（与别名） | 类型 | 默认 / 行为与适用协议 |
+### 通用与缓存控制（7 项）
+
+<div data-table-nowrap="first-column">
+
+| # | 字段 | 类型 | 作用 |
 | :--- | :--- | :--- | :--- |
-| 1 | `thinkingFormat` | `string` | Completions：控制思考/推理字段解析与发送格式，支持 `"none"` \| `"deepseek"` \| `"openai"` \| `"openrouter"` \| `"qwen"` |
-| 2 | `maxTokensField` | `string` | Completions：控制输出上限字段名为 `"max_tokens"` 或 `"max_completion_tokens"` |
-| 3 | `supportsUsageInStreaming` | `boolean` | Completions：控制流式请求是否发送 `stream_options: { include_usage: true }` |
-| 4 | `supportsMaxOutputTokens` | `boolean` | 控制是否在请求体携带 `max_output_tokens` |
-| 5 | `forceAdaptiveThinking` | `boolean` | Anthropic：强制按自适应思考模式提交参数 |
-| 6 | `sendSessionAffinityHeaders` | `boolean` | 是否在请求头发送会话亲和字段以提升服务端缓存路由命中 |
-| 7 | `sessionAffinityFormat` | `string` | 亲和头格式：`"none"` \| `"openai"` \| `"openrouter"` |
-| 8 | `supportsLongCacheRetention` | `boolean` | 声明是否允许发送长保留时间 Prompt Cache 策略参数（Anthropic `ttl: "1h"` / Responses `prompt_cache_retention: "24h"`） |
-| 9 | `supportsPromptCacheKey` | `boolean` | 声明网关是否接受 `prompt_cache_key` 请求字段（设为 `false` 时从请求体省略） |
-| 10 | `supportsTemperature` | `boolean` | 当模型或网关禁止传 `temperature`（如部分推理模型报 400）时设为 `false`（从请求体完全省略） |
-| 11 | `supportsCacheControlOnTools` | `boolean` | Anthropic Messages：是否在工具声明末尾放置 `cache_control` 断点（所有断点均在 `prefixDigest` 计算之后写入，避免破坏签名 `thinking` 回放） |
-| 12 | `supportsStore` | `boolean` | OpenAI Responses：控制是否显式下发 `store: false` 字段（设为 `false` 时完全省略） |
-| 13 | `supportsDeveloperRole` | `boolean` | OpenAI Responses：默认 **`true`**，将系统消息作为首位 `developer` role 内联进 `input`；设为 **`false`** 时准确退回 `"system"` 角色 |
-| 14 | `supportsReasoningEffort` | `boolean` | 控制是否下发 `reasoning` / `reasoning_effort`（以及 Anthropic `thinking`）参数（设为 `false` 时省略） |
-| 15 | `supportsStrictMode` | `boolean` | OpenAI Responses / Tools：默认 **`false`**，是否在函数声明中发送 `strict: true` Schema 约束 |
-| 16 | `useTopLevelInstructions` | `boolean` | OpenAI Responses：默认 **`false`**（推荐内联 `developer` 以命中前缀缓存）；仅要求必须走顶层 `instructions` 字段的网关才设为 `true` |
-| 17 | `supportsConfigurationUpdate` | `boolean` | 仅 Responses，默认关闭。固定初始推理等级，后续变更追加 `configuration_update`。 |
-| 18 | `supportsAdditionalTools` | `boolean` | 仅 Responses，默认关闭。在输入中以 `additional_tools` 分批声明工具。仅在网关明确支持时开启。 |
+| 1 | `supportsMaxOutputTokens` | `boolean` | 是否在请求体发送 `max_output_tokens` |
+| 2 | `supportsTemperature` | `boolean` | 是否发送 `temperature`（部分推理模型报 400 时设 `false` 完全省略） |
+| 3 | `supportsReasoningEffort` | `boolean` | 是否下发 `reasoning` / `reasoning_effort` / `thinking` 参数（设 `false` 省略） |
+| 4 | `supportsPromptCacheKey` | `boolean` | 网关是否接受 `prompt_cache_key`（设 `false` 省略） |
+| 5 | `supportsLongCacheRetention` | `boolean` | 是否允许发送长缓存保留策略（Anthropic `ttl: "1h"` / Responses `prompt_cache_retention: "24h"`） |
+| 6 | `sendSessionAffinityHeaders` | `boolean` | 是否发送会话亲和头以提升服务端缓存路由命中 |
+| 7 | `sessionAffinityFormat` | `string` | 会话亲和头格式：`"none"` \| `"openai"` \| `"openrouter"` |
 
-## 常用接入配置模板
+</div>
+
+### OpenAI Completions 专属（3 项）
+
+<div data-table-nowrap="first-column">
+
+| # | 字段 | 类型 | 作用 |
+| :--- | :--- | :--- | :--- |
+| 8 | `thinkingFormat` | `string` | 思考字段格式：`"none"` \| `"deepseek"` \| `"openai"` \| `"openrouter"` \| `"qwen"` |
+| 9 | `maxTokensField` | `string` | 输出上限字段名：`"max_tokens"` 或 `"max_completion_tokens"` |
+| 10 | `supportsUsageInStreaming` | `boolean` | 流式请求是否附带 `stream_options: { include_usage: true }` |
+
+</div>
+
+### OpenAI Responses 与 Anthropic Messages 专属（8 项）
+
+<div data-table-nowrap="first-column">
+
+| # | 字段 | 类型 | 适用协议与作用 |
+| :--- | :--- | :--- | :--- |
+| 11 | `supportsDeveloperRole` | `boolean` | Responses（默认 `true`）：系统提示词作为 `developer` 内联到 `input[0]`；设 `false` 降级为 `system` |
+| 12 | `useTopLevelInstructions` | `boolean` | Responses（默认 `false`）：仅网关强制要求顶层 `instructions` 字段时设为 `true` |
+| 13 | `supportsStore` | `boolean` | Responses：是否显式发送 `store: false`（设 `false` 省略） |
+| 14 | `supportsStrictMode` | `boolean` | Responses / Tools（默认 `false`）：是否在工具声明中附带 `strict: true` |
+| 15 | `supportsConfigurationUpdate` | `boolean` | Responses（默认 `false`）：固定初始推理等级，后续变更以 `configuration_update` 追加 |
+| 16 | `supportsAdditionalTools` | `boolean` | Responses（默认 `false`）：在输入中以 `additional_tools` 分批声明工具（仅网关支持时开启） |
+| 17 | `forceAdaptiveThinking` | `boolean` | Anthropic：强制按自适应思考模式提交参数 |
+| 18 | `supportsCacheControlOnTools` | `boolean` | Anthropic：是否在最后一个工具声明上写入 `cache_control` 断点 |
+
+</div>
+
+## 常用接入模板
 
 <CodeTabs
   tabs={[
     {
-      label: 'OpenAI Responses + DeepSeek',
+      label: '多提供方主力配置',
       lang: 'json',
       code: `{
   "providers": {
-    "openai-responses": {
-      "api": "openai-responses",
-      "baseUrl": "https://api.openai.com/v1",
-      "apiKey": "$OPENAI_API_KEY",
-      "model": "gpt-5",
-      "compat": {
-        "supportsDeveloperRole": true,
-        "useTopLevelInstructions": false,
-        "supportsStrictMode": false
-      }
-    },
     "deepseek": {
       "api": "openai-completions",
       "baseUrl": "https://api.deepseek.com/v1",
       "apiKey": "$DEEPSEEK_API_KEY",
-      "model": "deepseek-chat",
-      "compat": {
-        "thinkingFormat": "deepseek"
-      }
+      "model": "deepseek-flash",
+      "compat": { "thinkingFormat": "deepseek" },
+      "models": [
+        {
+          "id": "deepseek-flash",
+          "contextWindow": 131072,
+          "reasoning": true,
+          "reasoningEfforts": ["low", "high", "max"]
+        }
+      ]
+    },
+    "openai-responses": {
+      "api": "openai-responses",
+      "baseUrl": "https://api.openai.com/v1",
+      "apiKey": "$OPENAI_API_KEY",
+      "model": "gpt-6.3-astra",
+      "models": [
+        {
+          "id": "gpt-6.3-astra",
+          "contextWindow": 200000,
+          "reasoning": true,
+          "reasoningEfforts": ["low", "medium", "high", "xhigh", "max"],
+          "input": ["text", "image"]
+        }
+      ]
+    },
+    "anthropic": {
+      "api": "anthropic-messages",
+      "baseUrl": "https://api.anthropic.com",
+      "apiKey": "$ANTHROPIC_API_KEY",
+      "model": "claude-opus-5-5",
+      "models": [
+        {
+          "id": "claude-opus-5-5",
+          "contextWindow": 200000,
+          "reasoning": true,
+          "reasoningEfforts": ["low", "medium", "high", "xhigh", "max"],
+          "input": ["text", "image"]
+        }
+      ]
     }
   }
 }`,
     },
     {
-      label: 'macOS 钥匙串 + 本地 vLLM',
+      label: '中转网关 / 本地 vLLM 兼容调优',
       lang: 'json',
       code: `{
   "providers": {
-    "anthropic": {
-      "api": "anthropic-messages",
-      "baseUrl": "https://api.anthropic.com",
-      "apiKey": "!security find-generic-password -a $USER -s mizar-anthropic -w",
-      "models": [
-        { "id": "claude-sonnet-4-5", "contextWindow": 200000, "reasoning": true }
-      ]
-    },
     "local-vllm": {
       "api": "openai-completions",
       "baseUrl": "http://127.0.0.1:8000/v1",
-      "apiKey": "dummy",
+      "apiKey": "$VLLM_API_KEY",
       "model": "qwen2.5-coder-32b",
       "compat": {
         "thinkingFormat": "qwen",
+        "maxTokensField": "max_tokens",
         "supportsUsageInStreaming": false,
-        "maxTokensField": "max_tokens"
+        "supportsPromptCacheKey": false
       }
     }
   }

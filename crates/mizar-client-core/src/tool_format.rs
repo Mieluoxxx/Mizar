@@ -543,11 +543,23 @@ pub fn extract_inline_meta(
                 None
             }
         }
-        "codemode" => details
-            .and_then(|d| d.get("nested_calls"))
-            .and_then(Value::as_array)
-            .filter(|arr| !arr.is_empty())
-            .map(|arr| plural_unit(arr.len(), "call", "calls")),
+        "codemode" => {
+            let calls = details?.get("nested_calls")?.as_array()?;
+            if calls.is_empty() {
+                return None;
+            }
+            let count = calls.len();
+            let failed = calls
+                .iter()
+                .filter(|c| matches!(c["status"].as_str(), Some("failed" | "✗")))
+                .count();
+            let meta = plural_unit(count, "call", "calls");
+            Some(if failed == 0 {
+                meta
+            } else {
+                ui_format!("{count} 次调用，{failed} 次失败", "{meta}, {failed} failed")
+            })
+        }
         _ => None,
     }
 }
@@ -707,7 +719,13 @@ pub fn summarize_tool_result(
                     .iter()
                     .take(3)
                     .map(|c| {
-                        let status = c.get("status").and_then(Value::as_str).unwrap_or("✓");
+                        let status = match c.get("status").and_then(Value::as_str) {
+                            Some("succeeded") => "✓",
+                            Some("failed") => "✗",
+                            Some("unconfirmed") => "?",
+                            Some(status) => status,
+                            None => "?",
+                        };
                         let cname = c.get("name").and_then(Value::as_str).unwrap_or("?");
                         format!("{status} {cname}")
                     })

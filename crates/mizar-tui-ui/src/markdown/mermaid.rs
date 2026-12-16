@@ -1,8 +1,11 @@
 //! Native Mermaid previews and per-fence controls. All offsets refer to the
 //! original message, never to highlighted, soft-wrapped or generated text.
 
+mod cards;
 mod layout;
 mod parse;
+mod pie;
+mod sequence;
 
 use std::ops::Range;
 
@@ -23,6 +26,46 @@ pub(crate) struct DiagramHeader {
     pub copy: Range<usize>,
 }
 
+enum Diagram<'a> {
+    Flow(parse::Graph<'a>),
+    Sequence(sequence::SequenceDiagram<'a>),
+    Cards(cards::CardDiagram),
+    Pie(pie::PieDiagram<'a>),
+}
+
+impl<'a> Diagram<'a> {
+    fn parse(source: &'a str) -> Option<Self> {
+        if let Some(g) = parse::Graph::parse(source) {
+            return Some(Self::Flow(g));
+        }
+        if let Some(g) = parse::Graph::parse_state_diagram(source) {
+            return Some(Self::Flow(g));
+        }
+        if let Some(s) = sequence::SequenceDiagram::parse(source) {
+            return Some(Self::Sequence(s));
+        }
+        if let Some(c) = cards::CardDiagram::parse_class_diagram(source) {
+            return Some(Self::Cards(c));
+        }
+        if let Some(c) = cards::CardDiagram::parse_er_diagram(source) {
+            return Some(Self::Cards(c));
+        }
+        if let Some(p) = pie::PieDiagram::parse(source) {
+            return Some(Self::Pie(p));
+        }
+        None
+    }
+
+    fn render(&self, width: usize, theme: &Theme) -> Vec<RenderedLine> {
+        match self {
+            Self::Flow(g) => layout::render(g, width, theme),
+            Self::Sequence(s) => sequence::render(s, width, theme),
+            Self::Cards(c) => cards::render(c, width, theme),
+            Self::Pie(p) => pie::render(p, width, theme),
+        }
+    }
+}
+
 impl Fence {
     pub(super) fn mermaid_rows(
         &self,
@@ -37,14 +80,14 @@ impl Fence {
             .strip_suffix("\r\n")
             .or_else(|| raw.strip_suffix('\n'))
             .unwrap_or(raw);
-        let graph = parse::Graph::parse(source);
-        let preview = graph
+        let diagram = Diagram::parse(source);
+        let preview = diagram
             .as_ref()
             .filter(|_| !view.show_source.contains(&(view.thinking, range.start)));
         let mut header = DiagramHeader {
             source: range.start..range.start + source.len(),
             thinking: view.thinking,
-            can_toggle: graph.is_some(),
+            can_toggle: diagram.is_some(),
             toggle: 0..0,
             copy: 0..0,
         };
@@ -52,7 +95,7 @@ impl Fence {
         let action = Style::default()
             .fg(theme.link)
             .add_modifier(Modifier::UNDERLINED);
-        let toggle = if graph.is_none() {
+        let toggle = if diagram.is_none() {
             ""
         } else if preview.is_some() {
             ui_text("源码", "Source")
@@ -105,11 +148,8 @@ impl Fence {
         row.diagram = Some(Box::new(header));
         rows.push(row);
         self.mark_chrome(&mut rows);
-        if let Some(graph) = preview {
-            rows.extend(
-                layout::layered(graph, width, theme)
-                    .unwrap_or_else(|| layout::compact(graph, width, theme)),
-            );
+        if let Some(diagram) = preview {
+            rows.extend(diagram.render(width, theme));
         } else {
             for line in raw.lines() {
                 let offset = line.as_ptr() as usize - text.as_ptr() as usize;

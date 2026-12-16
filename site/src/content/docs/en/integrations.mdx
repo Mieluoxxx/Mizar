@@ -1,0 +1,141 @@
+---
+title: Bridge, SDK & ACP
+description: Embed Mizar into desktop apps, IDEs, or orchestration backends with mizar bridge (JSON-RPC 2.0 v1.0 / 30 RPCs / 21 events), zero-dependency @mizar/sdk, and native mizar acp (ACP v2).
+group: reference
+order: 10
+---
+
+Beyond the fullscreen TUI and one-shot `mizar exec`, Mizar ships two long-lived stdio protocol hosts with zero terminal UI dependencies: **`mizar bridge` + `@mizar/sdk`** for desktop apps and automation backends, and **`mizar acp`** for editors supporting the Agent Client Protocol.
+
+## Choosing an Integration
+
+<div data-table-nowrap="first-column">
+
+| Option | Protocol & Transport | Best For | Highlights |
+| :--- | :--- | :--- | :--- |
+| **`mizar bridge` + `@mizar/sdk`** | Stdio NDJSON · JSON-RPC 2.0 (`v1.0`) | Desktop apps (e.g. Merak Desktop), web backends, multi-session orchestrators | 30 forward RPCs, 21 push events, reverse `tool.invoke`, per-session workspace & `secretEnv` isolation, live router reload |
+| **`mizar acp`** | Stdio JSON-RPC 2.0 · Native **ACP v2** | Zed, Neovim, and ACP-compatible IDEs | Standard session lifecycle, live `configOptions`, interactive approvals, `git_patch` diffs, read-only terminal stream, per-session MCP isolation |
+| **`mizar exec`** | One-shot CLI (`text` / `json` / `ndjson`) | CI/CD pipelines, shell automation | Deterministic exit codes (`0`/`1`/`2`/`3`/`124`/`130`) and `--trace-out` export |
+
+</div>
+
+## `mizar bridge` Protocol (`v1.0`)
+
+`mizar bridge` emits strict `\n`-delimited NDJSON frames on `stdout` while routing all internal logs to `stderr`. Once initialized, it emits `bridge.ready` containing `protocolVersion: "1.0"`, `bridgeVersion`, `workspace`, `toolsMode`, `activeProvider`, and `activeModel`.
+
+```sh title="Start a long-lived Bridge in coding mode"
+mizar bridge --tools-mode coding -C /path/to/workspace
+```
+
+- `--tools-mode none` (default): omits built-in coding tools and `job` so the host owns tool execution via `tools.register`.
+- `--tools-mode coding`: mounts built-in `read`, `bash`, `edit`, `write`, `grep`, `find`, and background `job`.
+- `runtime.shutdown`, `stdin` EOF, or `SIGINT`/`SIGTERM` cancels active turns, shuts down MCP child processes, and exits with code `0`.
+
+### 30 Forward RPCs
+
+<div data-table-nowrap="first-column">
+
+| Group | Methods | Capabilities |
+| :--- | :--- | :--- |
+| **Runtime & Routing** | `runtime.info`, `runtime.shutdown`, `router.reload`, `llm.complete` | Inspect runtime state, graceful shutdown, hot-reload model routing, stateless one-shot completion |
+| **Session Lifecycle** | `session.create`, `session.configure`, `session.append_notice`, `session.list`, `session.history`, `session.fork`, `session.unload` | Create/list/fork sessions; configure per-session `cwd`, `restrictToWorkspace`, `extraDirs`, `env`, and scrubbed `secretEnv`; reverse-paginated cold history reads; flush and release OS `flock` leases when idle |
+| **Context & Handoff** | `session.compact`, `session.context_pressure`, `session.list_segments`, `session.read_segment`, `handoff.set_config` | Trigger handoffs, inspect context pressure, list and cold-read segments (without decoding image blobs), tune in-process handoff settings (Bridge does not inherit `settings.json` `handoff` implicitly) |
+| **Prompts & Policies** | `prompt.set_section`, `prompt.remove_section`, `session.set_tool_policy` | Dynamically manage system prompt sections and per-session tool allow/deny deltas |
+| **Dynamic Tools & MCP** | `tools.register`, `tools.unregister`, `tools.list`, `tools.set_session_active`, `tool.emit_update`, `mcp.reload`, `mcp.status` | Register host-side tools, stream progress updates, reload and inspect MCP servers |
+| **Turn Control** | `turn.run`, `turn.resume`, `turn.steer`, `turn.cancel` | Run new turns (with persisted `metadata`); resume interrupted or cancelled turns on the original turn ID without adding a user message; steer between steps (`accepted: false` when idle); cancel active turns |
+
+</div>
+
+### 21 Push Events & Reverse `tool.invoke`
+
+- **Handshake & completion (2)**: `bridge.ready`, `turn.completed` (includes `ok`, `reason`, `usage`, `errorDetail.traceId`, and **`canResume`** indicating whether `turn.resume` can continue the turn).
+- **Agent stream & steering (14)**: `agent.turn_start`, `agent.turn_end`, `agent.turn_notice`, `agent.steer_applied` (when an in-turn steer is injected), `agent.steer_returned` (when unconsumed steers are returned on early turn end), `agent.step_start`, `agent.step_end`, `agent.text_delta`, `agent.reasoning_delta`, `agent.tool_call`, `agent.tool_update`, `agent.tool_result`, `agent.retry`, `agent.usage`.
+- **Jobs & handoffs (5)**: `job.started`, `job.finished`, `handoff.start`, `handoff.progress`, `handoff.end`.
+- **Reverse `tool.invoke` RPC**: invoked when the model calls a tool registered via `tools.register`. Returning `{ yieldTurn: true }` yields the turn cleanly with `reason: "yielded"` for UI forms or human approvals.
+
+## Official TypeScript SDK (`@mizar/sdk`)
+
+`@mizar/sdk` (`sdk/ts/`, zero runtime dependencies) ships with every GitHub Release as `mizar-sdk-v<version>.tgz`. It wraps all 30 RPCs, 21 typed events (`BridgeEventMap`), `onUnexpectedExit`, and a SHA-256-verified binary downloader.
+
+```sh title="Install @mizar/sdk and download the matching mizar binary"
+pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.3.7/mizar-sdk-v0.3.7.tgz
+pnpm exec mizar-sdk install
+```
+
+Point to a local build during development via `MIZAR_BIN=/path/to/mizar` or `new MizarClient({ binaryPath })`.
+
+```ts title="MizarClient end-to-end example: streaming, steer, resume & host tools"
+import { MizarClient, ensureMizarBinary } from "@mizar/sdk";
+
+await ensureMizarBinary();
+
+const client = new MizarClient({
+  workspace: process.cwd(),
+  toolsMode: "coding",
+  onUnexpectedExit: ({ code, signal }) => {
+    console.error(`mizar bridge exited: code=${code} signal=${signal}`);
+  },
+});
+
+// 1. Register reverse host-side tool handler
+client.setToolHandler(async (req) => {
+  if (req.name === "ask_user") {
+    return { text: "waiting for UI confirmation", yieldTurn: true };
+  }
+  return { text: `handled ${req.name}` };
+});
+
+await client.start();
+
+// 2. Isolate per-session workspace & secrets (scrubbed as [secret:<KEY>])
+const { sessionId } = await client.createSession({ title: "sdk-demo" });
+await client.configureSession({
+  sessionId,
+  cwd: process.cwd(),
+  restrictToWorkspace: true,
+  secretEnv: { DEPLOY_TOKEN: process.env.DEPLOY_TOKEN ?? "" },
+});
+
+// 3. Subscribe to text deltas and steer lifecycle events
+const offText = client.on("agent.text_delta", (ev) => process.stdout.write(ev.text));
+const offSteer = client.on("agent.steer_applied", (ev) => {
+  console.log(`\n[steer injected into turn #${ev.turn}] ${ev.text}`);
+});
+const offReturned = client.on("agent.steer_returned", (ev) => {
+  console.warn(`returned ${ev.items.length} unconsumed steer(s)`);
+});
+
+// 4. Start a turn (call client.steerTurn({ sessionId, input }) mid-turn if needed)
+const result = await client.runTurnAndWait({ sessionId, input: "Run checks and fix issues" });
+
+// 5. Resume on the original turn ID if interrupted or cancelled
+if (!result.ok && result.canResume) {
+  const resumed = await client.resumeTurnAndWait({ sessionId });
+  console.log("\nresumed:", resumed.ok, resumed.reason);
+}
+
+offText();
+offSteer();
+offReturned();
+await client.stop();
+```
+
+## Native ACP v2 Host (`mizar acp`)
+
+`mizar acp` implements native **ACP v2** (`protocolVersion: 2`) on the official `agent-client-protocol` Rust SDK for editors such as Zed:
+
+```json title="Editor ACP configuration (stdio)"
+{
+  "agent_servers": {
+    "Mizar": {
+      "command": "mizar",
+      "args": ["acp", "--approval-mode", "ask"]
+    }
+  }
+}
+```
+
+- **Protocol coverage**: `session/new`, `list`, `resume` (ordered replay via `ReplayGate`), `close`, `delete`, `set_title`, `prompt`, `set_config_option`, `auth/status`, `tool_call/cancel`, and `terminal/cancel`.
+- **In-turn steering & idempotency**: `session/prompt` arriving while busy steers the active turn first, falls back cleanly to queuing if the steer window closed, and deduplicates replays via `MessageId`.
+- **Live `configOptions`**: switch `mode` (`auto` / `ask` / `read_only`), `model`, and `thought_level` (`off` / `low` / `medium` / `high` / `xhigh` / `max`) directly from the editor UI.
+- **Structured output & per-session MCP**: edits emit structured `git_patch` diffs, shell runs stream read-only terminal output, workspace skills and `/compact` expose as `availableCommands`, and per-session `mcpServers` run in isolated Cordis `isolate("mcp", ...)` realms that clean up on session close.

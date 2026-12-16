@@ -157,6 +157,14 @@ pub struct AppState {
     last_ctrl_c_at: Option<Instant>,
     /// 最近一次回合结束原因，供状态栏与排队消息调度区分完成/截断/步数上限/中断/失败。
     pub last_turn_end_reason: Option<UiTurnEndReason>,
+    /// 当前会话末尾是否处于意外中断且可通过空输入框 Enter 恢复的状态（以 Session 真相为准）。
+    pub can_resume_interrupted_turn: bool,
+    /// 已投递到 AgentLoop、等待本步结束后注入同一回合的步间插话数量。
+    pub pending_steers: usize,
+    /// 上一次失败步骤未写入会话上下文的草稿起始项索引，供恢复前清理残影。
+    interrupted_draft_start: Option<usize>,
+    /// 上一次失败步骤尚未提交就被标错的 Drafting 工具草稿 ID 集合。
+    failed_draft_tool_ids: HashSet<String>,
     /// 最近一次 step 结束编号与结果，用于截断提示定位具体步骤。
     pub last_step_outcome: Option<(usize, UiStepOutcome)>,
     /// 最近一次上报的终端 ProgramStatus，用于直接观测非 Completed 终态不产生 Done。
@@ -237,6 +245,10 @@ impl AppState {
             terminal_focused: true,
             last_ctrl_c_at: None,
             last_turn_end_reason: None,
+            can_resume_interrupted_turn: false,
+            pending_steers: 0,
+            interrupted_draft_start: None,
+            failed_draft_tool_ids: HashSet::new(),
             last_step_outcome: None,
             last_program_status: None,
         }
@@ -618,6 +630,59 @@ impl AppState {
             .truncate(self.user_items.partition_point(|&i| i < start));
         self.items
             .extract_if(start.., |item| matches!(item, ChatItem::Assistant { .. }))
+            .for_each(drop);
+        for idx in start..self.items.len() {
+            self.index_item(idx);
+        }
+        if start > 0
+            && matches!(self.items[start - 1], ChatItem::ToolCall { .. })
+            && prev_was_group_end
+                == matches!(self.items.get(start), Some(ChatItem::ToolCall { .. }))
+        {
+            self.item_changed(start - 1);
+        }
+    }
+
+    /// 恢复中断回合前清理上一次失败步骤残留的未提交草稿（半截 Assistant 与未提交工具草稿），
+    /// 保留已提交的工具卡片与历史对话，使界面状态与 Session 上下文保持一致。
+    pub(super) fn remove_uncommitted_interrupted_draft(&mut self) {
+        let Some(start) = self.interrupted_draft_start.take() else {
+            self.failed_draft_tool_ids.clear();
+            return;
+        };
+        let failed_drafts = std::mem::take(&mut self.failed_draft_tool_ids);
+        if start >= self.items.len() {
+            return;
+        }
+        let prev_was_group_end = !matches!(self.items.get(start), Some(ChatItem::ToolCall { .. }));
+        self.item_cache.truncate(start);
+        for (offset, meta) in self.item_meta.drain(start..).enumerate() {
+            let idx = start + offset;
+            self.metrics.reveal.remove_item(idx);
+            match &self.items[idx] {
+                ChatItem::Assistant { reasoning, text } => {
+                    self.context_bytes.reasoning -= reasoning.len();
+                    self.context_bytes.assistant -= text.len();
+                }
+                ChatItem::User { text } => self.context_bytes.user -= text.len(),
+                ChatItem::ToolCall { id, .. } => {
+                    self.call_indices.remove(id);
+                    self.context_bytes.tools -= meta.tool_bytes;
+                }
+                ChatItem::Notice { .. } => {}
+            }
+        }
+        self.user_items
+            .truncate(self.user_items.partition_point(|&i| i < start));
+        for id in &failed_drafts {
+            self.tool_extras.remove(id);
+        }
+        self.items
+            .extract_if(start.., |item| match item {
+                ChatItem::Assistant { .. } => true,
+                ChatItem::ToolCall { id, .. } => failed_drafts.contains(id),
+                ChatItem::User { .. } | ChatItem::Notice { .. } => false,
+            })
             .for_each(drop);
         for idx in start..self.items.len() {
             self.index_item(idx);

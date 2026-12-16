@@ -49,6 +49,7 @@ import type {
   ToolInvokeRequest,
   ToolRuntimeInfo,
   TurnCompletedEvent,
+  TurnResumeParams,
   TurnRunAck,
   TurnRunParams,
   TurnSteerParams,
@@ -633,11 +634,18 @@ export class MizarClient {
     return this.call("turn.run", params);
   }
 
+  resumeTurn(params: TurnResumeParams): Promise<TurnRunAck> {
+    return this.call("turn.resume", params);
+  }
+
   steerTurn(params: TurnSteerParams): Promise<TurnSteerResponse> {
     return this.call("turn.steer", params);
   }
 
-  async runTurnAndWait(params: TurnRunParams): Promise<TurnCompletedEvent> {
+  private waitForTurnStart(
+    sessionId: string,
+    starter: () => Promise<TurnRunAck>,
+  ): Promise<TurnCompletedEvent> {
     let ack: TurnRunAck | null = null;
     const buffered: TurnCompletedEvent[] = [];
 
@@ -652,7 +660,7 @@ export class MizarClient {
 
       offCompleted = this.on("turn.completed", (ev) => {
         if (!ack) {
-          if (ev.sessionId === params.sessionId) {
+          if (ev.sessionId === sessionId) {
             buffered.push(ev);
           }
           return;
@@ -672,7 +680,7 @@ export class MizarClient {
         );
       });
 
-      this.runTurn(params)
+      starter()
         .then((res) => {
           ack = res;
           const match = buffered.find((e) => e.runId === res.runId);
@@ -686,6 +694,14 @@ export class MizarClient {
           reject(err);
         });
     });
+  }
+
+  runTurnAndWait(params: TurnRunParams): Promise<TurnCompletedEvent> {
+    return this.waitForTurnStart(params.sessionId, () => this.runTurn(params));
+  }
+
+  resumeTurnAndWait(params: TurnResumeParams): Promise<TurnCompletedEvent> {
+    return this.waitForTurnStart(params.sessionId, () => this.resumeTurn(params));
   }
 
   cancelTurn(sessionId: string): Promise<{ cancelled: boolean }> {

@@ -1,0 +1,4 @@
+- Follow through on planned optimizations: when your reasoning chooses a tighter flag, filter, scope, or strategy, apply it in the actual tool call—never fall back to a broader or unbounded command.
+- Offload counting and aggregation to code: never count, group, or tally list items by eye in reasoning—compute exact figures with a script before reporting them.
+- Build a minimal runnable skeleton first, then iterate from real tool or visual feedback: never draft full code or detailed layouts inside reasoning before writing a file, and never re-design the same artifact twice.
+- Keep reasoning terse on every turn: stop polishing minor details once core checks pass; before replying, verify facts and outline structure only—never pre-draft or format the final answer inside reasoning.

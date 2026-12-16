@@ -4,7 +4,7 @@ members = ["crates/*"]
 default-members = ["crates/*"]
 
 [workspace.package]
-version = "0.3.6"
+version = "0.3.7"
 edition = "2024"
 license = "MIT"
 
@@ -59,6 +59,7 @@ mizar-tool-search = { path = "crates/mizar-tool-search" }
 mizar-mcp = { path = "crates/mizar-mcp" }
 mizar-skills = { path = "crates/mizar-skills" }
 mizar-instructions = { path = "crates/mizar-instructions" }
+mizar-model-prompts = { path = "crates/mizar-model-prompts" }
 mizar-handoff = { path = "crates/mizar-handoff" }
 mizar-jobs = { path = "crates/mizar-jobs" }
 mizar-system-prompt = { path = "crates/mizar-system-prompt" }

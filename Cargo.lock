@@ -451,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "cordis"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "futures",
  "thiserror 2.0.21",
@@ -1605,7 +1605,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-acp"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "agent-client-protocol",
  "base64 0.23.1",
@@ -1637,7 +1637,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-agent-loop"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "chrono",
  "cordis",
@@ -1655,7 +1655,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-agent-spine"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "cordis",
  "mizar-agent-loop",
@@ -1666,6 +1666,7 @@ dependencies = [
  "mizar-llm",
  "mizar-llm-router",
  "mizar-mcp",
+ "mizar-model-prompts",
  "mizar-session",
  "mizar-session-jsonl",
  "mizar-session-title",
@@ -1683,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-bridge"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "cordis",
  "futures",
@@ -1711,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-client"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "chrono",
  "cordis",
@@ -1737,7 +1738,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-client-core"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "dirs",
  "futures",
@@ -1750,7 +1751,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-codemode"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "cordis",
  "mizar-session",
@@ -1765,7 +1766,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-handoff"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "cordis",
  "mizar-agent-loop",
@@ -1783,7 +1784,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-image"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "base64 0.23.1",
  "image",
@@ -1793,7 +1794,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-instructions"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "cordis",
  "dirs",
@@ -1808,7 +1809,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-jobs"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "cordis",
  "mizar-agent-loop",
@@ -1823,7 +1824,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-llm"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "cordis",
  "futures",
@@ -1833,7 +1834,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-llm-completions"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "cordis",
  "futures",
@@ -1846,7 +1847,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-llm-http"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "chrono",
  "futures",
@@ -1859,7 +1860,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-llm-messages"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "cordis",
  "futures",
@@ -1872,7 +1873,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-llm-mock"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "futures",
  "mizar-llm",
@@ -1882,7 +1883,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-llm-responses"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "cordis",
  "futures",
@@ -1895,7 +1896,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-llm-retry"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "futures",
  "mizar-llm",
@@ -1905,7 +1906,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-llm-router"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "cordis",
  "futures",
@@ -1921,7 +1922,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-llm-types"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "memchr",
  "serde",
@@ -1932,7 +1933,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-mcp"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "cordis",
  "libc",
@@ -1950,8 +1951,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mizar-model-prompts"
+version = "0.3.7"
+dependencies = [
+ "cordis",
+ "dirs",
+ "mizar-system-prompt",
+]
+
+[[package]]
 name = "mizar-session"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "cordis",
  "mizar-llm",
@@ -1963,7 +1973,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-session-jsonl"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "chrono",
  "cordis",
@@ -1976,7 +1986,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-session-title"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "chrono",
  "cordis",
@@ -1992,7 +2002,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-skills"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "cordis",
  "dirs",
@@ -2008,14 +2018,14 @@ dependencies = [
 
 [[package]]
 name = "mizar-system-prompt"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "cordis",
 ]
 
 [[package]]
 name = "mizar-tool-search"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "cordis",
  "mizar-tools",
@@ -2025,7 +2035,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-tools"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "cordis",
  "dirs",
@@ -2040,7 +2050,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-tools-coding"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "base64 0.23.1",
  "cordis",
@@ -2064,7 +2074,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-trajectory"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "cordis",
  "mizar-agent-loop",
@@ -2079,7 +2089,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-trajectory-core"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "mizar-llm-types",
  "serde",
@@ -2088,7 +2098,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-tui"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -2126,7 +2136,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-tui-ui"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "base64 0.23.1",
  "futures",

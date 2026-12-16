@@ -401,12 +401,12 @@ fn build_stats_tool(default_workspace: PathBuf, max_files: usize) -> ToolDefinit
 | :--- | :--- | :--- | :--- | :--- |
 | `EVENT_TOOLS_PRE_EXECUTE` (`"tools/pre-execute"`) | `mizar-tools` | `waterfall` | `ToolExecution` → `BoxFuture<'static, PreExecuteDecision>` | 审批拦截、写前读护栏、策略拒止 |
 | `EVENT_TOOLS_EXECUTE` (`"tools/execute"`) | `mizar-tools` | `waterfall` | `ToolExecution` → `BoxFuture<'static, ToolResult>` | 包裹工具执行（计时、mock、重试、隔离） |
-| `EVENT_TOOLS_POST_EXECUTE` (`"tools/post-execute"`) | `mizar-tools` | `waterfall` | `PostExecuteInput` → `BoxFuture<'static, ToolResult>` | 改写回执、追加 `additional_contexts`、重复调用拦截 |
+| `EVENT_TOOLS_POST_EXECUTE` (`"tools/post-execute"`) | `mizar-tools` | `waterfall` | `PostExecuteInput` → `BoxFuture<'static, ToolResult>` | 改写回执、追加 `additional_contexts` |
 | `EVENT_TOOLS_RESULT` (`"tools/result"`) | `mizar-tools` | `emit` | `&ToolResultEvent` | 只读审计工具执行结果 |
 | `EVENT_AGENT_PREPARE_TURN` (`"agent/prepare-turn"`) | `mizar-agent-loop` | `serial` | `AgentPrepareTurnEvent` → `Option<()>` | 回合开始前预处理用户输入（如 `IdleSeal` 闲置自动封段、`/<skill>` 展开） |
 | `EVENT_AGENT_PRE_STEP` (`"agent/pre-step"`) | `mizar-agent-loop` | `serial` | `AgentPreStepEvent` → `Option<()>` | 每步发模型前注入上下文、去重清理、交接水位引导、`@` 提及展开 |
 | `EVENT_AGENT_REQUEST` (`"agent/request"`) | `mizar-agent-loop` | `serial` | `AgentRequestEvent` → `Option<()>` | 请求发往模型前追加上下文通知（如 `mizar-jobs` 注入后台任务终态摘要） |
-| `EVENT_AGENT_POST_TOOLS` (`"agent/post-tools"`) | `mizar-agent-loop` | `serial` | `AgentPostToolsEvent` → `Option<()>` | 单步工具批次结束后执行原子落盘（如 `mizar-handoff` 提交暂存的交接节点） |
+| `EVENT_AGENT_POST_TOOLS` (`"agent/post-tools"`) | `mizar-agent-loop` | `serial` | `AgentPostToolsEvent` → `Option<()>` | 单步工具批次落盘后的原子收口（`mizar-handoff` 封段交接、`RepeatToolGuardPlugin` 步级空转检测与提醒） |
 | `EVENT_AGENT_STEER` (`"agent/steer"`) | `mizar-agent-loop` | `emit` | `&AgentSteerEvent` | 监听回合进行中的用户插话（如 `mizar-jobs` 及时打断阻塞中的 `job.wait`） |
 | `EVENT_AGENT_CONTEXT_OVERFLOW` (`"agent/context-overflow"`) | `mizar-agent-loop` | `serial` | `AgentContextOverflowEvent` → `Option<bool>` | 捕获上下文溢出并尝试恢复（返回 `Some(true)` 触发本步重试） |
 | `EVENT_AGENT_TURN_INPUT` / `TURN_END` / `STEP_END` | `mizar-agent-loop` | `emit` | 对应 `*Event` | 异步生成标题、轨迹采集、统计埋点 |
@@ -512,6 +512,7 @@ impl Plugin for BashRateLimitPlugin {
 | `"mcp"` | `McpManager` | `mizar-mcp` | `McpContextExt::mcp()` | 可选模块 |
 | `"skills"` | `SkillRegistry` | `mizar-skills` | `SkillsContextExt::skills()` | 可选模块 |
 | `"agentInstructions"` | `AgentInstructions` | `mizar-instructions` | `InstructionsContextExt::agent_instructions()` | 可选模块 |
+| `"modelPrompts"` | `ModelPrompts` | `mizar-model-prompts` | `ModelPromptsContextExt::model_prompts()` | 可选模块 |
 | `"sessionTitle"` | `SessionTitleRuntime` | `mizar-session-title` | `SessionTitleContextExt::session_title()` | 可选模块 |
 | `"trajectory"` | `TrajectoryRuntime` | `mizar-trajectory` | `TrajectoryContextExt::trajectory()` | 可选模块 |
 

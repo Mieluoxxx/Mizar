@@ -1,102 +1,159 @@
 ---
-title: Workbench, Keybindings & Slash Commands
-description: Fullscreen TUI, split side panel, !/!! local Bash, keybindings, and all 24 built-in slash commands.
+title: Workbench
+description: Fullscreen TUI reading and Mermaid previews, queue/steer/resume controls, local Bash, background jobs, keybindings, and all 24 slash commands.
 group: getting-started
-order: 2
+order: 3
 ---
 
-Mizar runs a fullscreen TUI. Use `PageUp` and `PageDown` to review messages. For a single task without the workbench, use `mizar exec`.
+Mizar runs as a fullscreen terminal workbench (TUI) with `PageUp` / `PageDown` scrolling. For single-shot automation or CI pipelines, use `mizar exec`.
 
-Linux virtual consoles (`TERM=linux` or `/dev/ttyN`) default to English and use ANSI 16 colors with the auto theme. Set `MIZAR_TUI_LANG=en` or `MIZAR_TUI_LANG=zh` to override the UI language. This does not translate prompts or replies.
+Linux virtual consoles (`TERM=linux` or `/dev/ttyN`) default to English with ANSI 16 colors. Set `MIZAR_TUI_LANG=zh` or `MIZAR_TUI_LANG=en` to override the UI language without translating conversation content.
 
-## Fullscreen workspace and side panel
+## Reading & Transcript Experience
 
-- **Fullscreen**: Uses the alternate screen where supported with virtualized Markdown, native Mermaid flowchart previews (`flowchart TD` rendered as layered Unicode boxes or compact trees once the fence closes; toggle source/preview via header click or `F3`, copy source via header click or `F4`, automatic fallback to raw code on unsupported syntax), word-level diffs, a 2-column `TimelineRail` (appears when width `>= 60` cols and `>= 2` turns; click nodes to jump), and the `Ctrl+B` split side panel.
-- **Markdown Links & Native OSC 8 Hyperlinks**: Renders inline, bold/italic nested, and table-cell Markdown links while keeping hyperlink metadata strictly outside `ratatui::Buffer` cells (preserving CJK width alignment and native drag selection). `HyperlinkBackend` emits paired `\x1b]8;id=mizar-...;{url}\x1b\\` sequences during frame updates, supports hover highlight + click-to-open, and blocks unsafe schemes such as `javascript:`.
-- **4-State Circular Tool Lights & Tiered Tool Expansion**: Each tool call shows a 4-state circular indicator: muted hollow `○` while arguments stream (`Drafting`), solid yellow `●` while executing (`Running`), solid green `●` on success (`Done`), and solid red `●` on failure or denial (`Error`/`Blocked`). By default, collapsed cards render strictly as **1 single header line** with zero preview lines; enabling "Expand tool details" (`ui.verboseExpanded`) in `/settings` shows tiered detail per tool kind — `bash` keeps tail output, `read`/`grep` preview head lines, `edit`/`write` prioritize colored diffs and suppress redundant confirmation text, and each expanded card closes with `╰`. Unfinished drafts transition to red on truncation or `Esc` cancellation.
-- **Bottom 4-Quadrant Status Layout & Calibrated TPS**: The composer top border shows live status & decode throughput (streaming `≈` estimate after 2s, calibrated at step end from provider `usage` while filtering burst-buffer spikes and tool latency) on the left and active model `[effort]` + `ctx` percentage on the right; the bottom bar shows workspace path, Git branch/dirty marker `*`, mode badges (`[Native selection]`, `[History]`, without any approval badge) or flash toasts on the left, and right-aligned global shortcuts (`Ctrl+O` / `Ctrl+B` / `?`) on the right.
-- **Background `rg` / `fd` Installer**: Interactive TUI concurrently ensures `rg` and `fd` under `~/.mizar/bin` (with `ghfast.top` mirror fallback on slow/stalled transfers), sharing the single-flight install with `grep`; you can also pre-install via `mizar install-tools`.
-- **Right Side Panel (`Ctrl+B` / `/panel`)**: Shown when terminal width `>= 96` cols (default 42 cols, min 30, draggable divider) with `Ctx` (context bar + TTFT/TPS trend and median), `File`, `Tool`, and `Stat` tabs.
-- **Copying code**. In the default Copy-friendly mode, code keeps its original indentation without a left border. Drag to select code in Mizar. Copying skips the block header and footer, rejoins wrapped lines and preserves spaces, tabs and blank lines. Open `/settings interactionMode` and select Normal to restore the border. The change applies immediately to existing replies.
-- **Pane-Scoped Mouse Selection & Native Escape (`F2` / `/mouse`)**: In-app selection copies on mouse-up, supports double/triple-click, bidirectional edge auto-scroll, and `Shift+Click` cross-screen extension; press `F2` to pause capture for native terminal selection. Unix job control (`SIGTSTP` / `fg`) safely restores terminal state while keeping child processes isolated from the controlling terminal.
+### Native Mermaid Diagram Previews
 
-## Background jobs
+Once a `mermaid` code fence closes, the workbench renders it directly as an adaptive Unicode diagram:
 
-While jobs are active, a spinner and count appear above the composer. Click the count or type `/jobs` to see running and recent jobs for this session. The count disappears when the last job ends.
+| Diagram Type | Supported Features |
+| :--- | :--- |
+| `flowchart` / `graph` | `TD` / `TB` / `BT` / `LR` / `RL` (defaults to `TD`), `subgraph`, YAML frontmatter, `<br/>` breaks, 6+ node shapes, pipe/inline labels, skip/return lanes, `classDef`/`class` |
+| `sequenceDiagram` | `autonumber`, `actor`/`participant ... as`, bold `activate`/`deactivate` lifelines, `alt`/`else`/`opt`/`loop`/`par`/`Note`, self-calls |
+| `stateDiagram-v2` / `stateDiagram` | Start/end `[*]` circles, aliases, composite `{ ... }` states, labeled return edges |
+| `classDiagram` / `erDiagram` | Multi-column card grids (`<<stereotype>>`, fields, methods) and relation lists |
+| `pie` | `showData`, `title`, and colored horizontal percentage bars |
 
-Select a job with the arrow keys and press `Enter` to open its live log. The panel shows up to the latest 64 KiB of redacted output. Scroll up to pause, drag to copy, and press `F` or `End` to follow again. `Esc` goes back. To stop a running job, press `K` and confirm with `Y`. Closing the panel leaves it running.
+- **Toggle & copy**: Click the fence header actions, or press `F3` to toggle source/preview and `F4` to copy raw Mermaid source.
+- **Graceful fallback**: Unclosed streaming fences, unsupported diagram types (such as `gantt`), or malformed statements fall back cleanly to copyable raw source.
 
-## Input Ergonomics & Local Bash (`!` / `!!`)
+### 4-State Tool Cards & Status Bar
 
-- **`@` Fuzzy File Mentions**: Typing `@` triggers background `.gitignore`-aware suggestions from `WorkspaceFileCache`; submitted mentions are expanded by `FileMentionsPlugin` as `ContextNotice` items before the step runs.
-- **Multiline & Queue Controls**: `Shift+Enter`, `Alt+Enter`, or `Ctrl+J` inserts newlines; submitting while streaming pushes follow-ups into `PromptQueue`. When the draft is empty, press `↑` to open the queue selector (`Enter` to edit, `Ctrl+Enter` to steer immediately, `Delete`/`Ctrl+X` to discard), or press `Alt+↑` to pull the tail queued prompt back into the editor directly.
-- **Clipboard Images (`Ctrl+V`)**: Pastes text or sniffs/normalizes clipboard images via `mizar-client` for vision-capable models.
-- **Local Bash Prefixes**:
-  - `! <command>`: Runs locally **and feeds stdout/stderr into the next model turn** (ideal after fixing tests).
-  - `!! <command>`: Runs locally at **zero token cost** — skipped automatically by `derive_messages()`.
+Each tool call displays a circular status light:
+
+| Light | Meaning |
+| :--- | :--- |
+| Hollow gray `○` | Streaming tool arguments (`Drafting`) |
+| Solid yellow `●` | Tool currently executing (`Running`) |
+| Solid green `●` | Completed successfully (`Done`) |
+| Solid red `●` | Failed, denied by approval, or cancelled (`Error` / `Blocked`) |
+
+- Tool cards collapse to a single title line by default. Enable **Expand tool details** (`ui.verboseExpanded`) in `/settings` for tiered previews: tail output for `bash`, head lines for `read`/`grep`, and colored diffs for `edit`/`write`.
+- The composer top border shows live status, retry/steer progress, and calibrated decode throughput (`t/s`) on the left, with active model, `[effort]`, and `ctx %` on the right; the bottom bar shows workspace path, Git branch/dirty status, and global shortcut hints.
+
+### Copy-Friendly Mode, Links, Timeline & Side Panel
+
+- **Copy-friendly code**: Code blocks omit left border chrome by default. Dragging to copy inside Mizar skips borders, rejoins soft-wrapped lines, and preserves spaces, tabs, and blank lines. Run `/settings interactionMode` to switch back to bordered mode anytime.
+- **Pane selection & native escape**: In-app drag selection copies on mouse-up with double/triple-click, edge auto-scroll, and `Shift+Click` extension. Press `F2` (`/mouse`) to pause mouse capture for native terminal selection.
+- **Clickable links & timeline rail**: Markdown links emit native OSC 8 hyperlinks (hover highlight, click to open, dangerous schemes blocked). On terminals `>= 60` columns wide with `>= 2` turns, `TimelineRail` appears on the right so you can jump directly to any user turn.
+- **Right side panel (`Ctrl+B`)**: Available at `>= 96` columns with a draggable divider, offering `Ctx` (context breakdown + TTFT/TPS trends), `File`, `Tool`, and `Stat` views.
+- **Background search tools & job control**: Startup installs `rg` and `fd` into `~/.mizar/bin` on demand (with mirror fallback on slow/stalled transfers; or pre-install via `mizar install-tools`). Full Unix job control (`Ctrl+Z` / `fg`) is supported.
+
+## Runtime Controls: Queue, In-Turn Steer & Turn Resume
+
+Mizar separates queuing, mid-turn steering, hard interruption, and recovery into distinct primitives so running commands are never killed accidentally:
+
+| State | Key | Behavior |
+| :--- | :--- | :--- |
+| Busy (with input) | `Enter` | **Queue for next turn**: Appends to the follow-up queue without disturbing the current run; dispatches automatically after the turn finishes `Completed` |
+| Busy (with input) | `Ctrl+Enter` | **In-turn steer**: Submits to `AgentLoop::steer` without interrupting running tools or approvals (`· N steer pending` badge); injects into the same turn right after current tool results commit |
+| Busy | `Esc` | **Hard stop**: Immediately cancels active streaming or running tools |
+| Interrupted & recoverable (empty) | `Enter` | **Resume same turn**: When the header shows `· Enter: resume`, pressing `Enter` on an empty draft resumes on the original `turn` ID, reusing committed tool results without adding a "continue" message or persisting uncommitted partial drafts |
+
+- **Zero dropped messages**: If `Ctrl+Enter` races with turn finalization, it defers cleanly to run right after `RunFinished`. If the turn ends early before queued steers are injected, unconsumed steers return to the front of the queue.
+- **Non-Kitty terminal fallback**: Queue with `Enter`, then press `Alt+Enter` on an empty draft to steer with the queue head.
+- **Side-effect safety**: Recovery (after network errors, `Esc` pause, or `--resume` after a crash) clears stale UI drafts and attaches a non-persisted first-step reminder instructing the model to verify external state before retrying mutating actions. Normal idle empty `Enter` remains a no-op.
+
+## Input Ergonomics & Local Bash
+
+- **`@` file mentions**: Type `@` for live `.gitignore`-aware fuzzy completion; referenced files are attached before the next model step.
+- **Paste images & long text**: `Ctrl+V` pastes text, paths, or clipboard images; large pastes collapse into pills you can expand inline with `Ctrl+E`.
+- **Multiline & queue management**: Insert newlines with `Shift+Enter`, `Alt+Enter`, or `Ctrl+J`. On an empty draft, press `↑` to manage queued messages (`Enter` edit, `Ctrl+Enter` steer, `Delete` / `Ctrl+X` discard) or `Alt+↑` to recall the tail item.
+- **Local Bash prefixes**:
+  - `! <command>`: Runs locally and feeds stdout/stderr into the next model turn.
+  - `!! <command>`: Runs locally and renders output at zero token cost (excluded from model context).
+
+## Background Jobs
+
+While background tasks are running, a counter appears above the composer. Click it or run `/jobs` to inspect running and finished jobs:
+
+- Use arrow keys and press `Enter` to view the latest 64 KiB of redacted live logs.
+- Scroll up to pause auto-follow, drag to copy, press `F` or `End` to resume following, and `Esc` to go back.
+- Press `K` then `Y` to stop a running job; closing the panel leaves jobs running.
 
 ## Global Keybindings
 
+### Submission & Runtime Control
+
 | Key | Action | Notes |
 | :--- | :--- | :--- |
-| `Enter` | Submit input (or queue while streaming) | `/` prefix invokes built-in commands or skills |
-| `Ctrl+Enter` | Immediate priority / steer submission | Interrupts active turn and sends immediately |
-| `Shift+Enter` / `Alt+Enter` / `Ctrl+J` | Insert newline | `Alt+Enter` on an empty draft with queued items steers the queue head (Kitty fallback) |
-| `Tab` | Cycle `reasoningEffort` (`off..max`) | Constrained by active model capabilities |
-| `Ctrl+C` | Copy selection / close modal / clear draft / cancel / double-press quit | Ordered by active UI context |
-| `Ctrl+D` | Exit workbench when composer is empty & idle | Equivalent to `/exit` |
-| `Ctrl+T` | Toggle `/trace` 3-lane trajectory profiler | Equivalent to `/trace` |
-| `Ctrl+O` | Expand/collapse thinking blocks only | Equivalent to `/thinking`; tool details live in `/settings` |
-| `Ctrl+B` | Toggle right split side panel | Equivalent to `/panel` (`>= 96` cols) |
-| `Ctrl+L` | Open model & provider picker | Equivalent to `/model` |
-| `F2` | Toggle mouse capture for native text copy | Equivalent to `/mouse` |
-| `F3` / `F4` | Toggle source/preview or copy source of last visible Mermaid block | Header buttons are also clickable |
-| `Ctrl+W` / `Ctrl+K` | Delete word backward / kill to end of line | — |
-| `Ctrl+Z` / `Ctrl+Y` | Word-level undo / KillRing yank | — |
-| `Ctrl+R` / `Ctrl+E` / `Ctrl+G` | Fuzzy history search / expand collapsed pastes / `$EDITOR` | Honors `VISUAL` / `EDITOR` |
-| `Ctrl+V` | Paste clipboard text, paths, or images | Converts images to vision blocks |
+| `Enter` | Send / queue if busy / resume interrupted turn on empty draft | `/` invokes built-in commands or skills |
+| `Ctrl+Enter` | In-turn steer while busy (does not interrupt tools) | Fallback: `Alt+Enter` on empty draft with queued items |
+| `Shift+Enter` / `Alt+Enter` / `Ctrl+J` | Insert newline | — |
+| `Esc` | Clear selection / close modal / hard-stop run / clear draft | Ordered by active context |
+| `Tab` | Cycle `reasoningEffort` | Constrained by model capabilities |
+| `Ctrl+C` | Copy selection / close modal / clear / cancel / twice to quit | — |
+| `Ctrl+D` | Exit workbench when idle with empty draft | Equivalent to `/exit` |
+
+### Views & Navigation
+
+| Key | Action | Notes |
+| :--- | :--- | :--- |
+| `Ctrl+L` | Open provider & model picker | Equivalent to `/model` |
+| `Ctrl+B` | Toggle right side panel | Requires `>= 96` columns; equivalent to `/panel` |
+| `Ctrl+O` | Toggle model thinking blocks | Equivalent to `/thinking` |
+| `Ctrl+T` | Toggle 3-lane trajectory viewer | Equivalent to `/trace` |
+| `F2` | Toggle mouse capture for native selection | Equivalent to `/mouse` |
+| `F3` / `F4` | Toggle / copy last visible Mermaid block | Header buttons are also clickable |
+| `PageUp` / `PageDown` / `Ctrl+U` / `Ctrl+Home` / `Ctrl+End` | Scroll transcript or jump to top/bottom | — |
+| `?` (empty draft) | Open categorized shortcut reference | Equivalent to `/help` |
+
+### Editing & Queue
+
+| Key | Action | Notes |
+| :--- | :--- | :--- |
+| `Ctrl+V` | Paste text, paths, or clipboard images | — |
+| `Ctrl+R` / `Ctrl+E` / `Ctrl+G` | Search history / expand paste pill / edit in `$EDITOR` | Honors `VISUAL` / `EDITOR` |
+| `Ctrl+W` / `Ctrl+K` / `Ctrl+Z` / `Ctrl+Y` | Delete word / kill to EOL / word undo / yank | — |
 | `Alt+←/→` / `Ctrl+←/→` | Move cursor by word | — |
-| `Alt+↑` / `↑` (empty draft) | Pull tail queued prompt / open queue selector | Supports `Enter`, `Ctrl+Enter`, `Delete`/`Ctrl+X` |
-| `PageUp` / `PageDown` / `Ctrl+U` / `Ctrl+Home` / `Ctrl+End` | Page transcript / scroll up / jump to top or bottom | `Esc` clears selection, closes modals, cancels, or clears input |
-| `?` (empty input) | Open the quick reference | Also available via `/help`. Click a tab or press `←` `→` to switch tabs, `↑` `↓` to scroll, and `Esc` to close |
+| `↑` (empty draft) / `Alt+↑` | Open queue selector / recall last queued message | — |
 
-## Built-in Slash Commands (All 24)
+## Built-in Slash Commands (24)
 
-Typing `/` opens interactive completion. Alongside these **24 built-in commands**, any loaded skill can be triggered via `/<skill-name>`:
+Typing `/` opens interactive completion. Any loaded skill is also invocable via `/<skill-name>`:
 
 | Command | Aliases | Args | Description |
 | :--- | :--- | :--- | :--- |
-| `/help` | `/h` | — | Open keybindings & slash command reference modal |
-| `/resume` | — | `[id]` | Resume a previous session (interactive picker if `id` is omitted) |
-| `/rename` | — | `[title]` | Rename current session, or regenerate title via LLM when empty |
-| `/settings` | `/config` | — | Open live settings modal (`settings.json` + Cordis module toggles) |
-| `/model` | — | `[spec]` | Open interactive model/provider selector (`Ctrl+L`) or switch directly |
-| `/effort` | — | `[level]` | Set reasoning effort (`off` / `low` / `medium` / `high` / `xhigh` / `max`) |
-| `/compact` | — | `[focus]` | Manually trigger a context handoff (via `mizar-handoff`) with optional focus instructions |
-| `/jobs` | — | — | View background jobs, inspect logs or stop a job |
-| `/session` | — | — | Inspect session ID, JSONL path, effective context window, event breakdown, and handoff boundary |
-| `/theme` | — | `[name]` | Switch theme (`auto` / `mist-dark` / `mist-light` / `sakura-dark` / `system` / `ansi16`) |
-| `/trace` | — | — | Open full-screen 3-lane trajectory profiler (`Ctrl+T`) |
-| `/panel` | — | — | Toggle right split panel (`Ctrl+B`) |
-| `/approval` | — | `[auto\|ask]` | Switch mutating tool approval gate at runtime |
-| `/thinking` | — | — | Toggle thinking block rendering (`Ctrl+O`) |
-| `/tools` | — | — | Inspect registered tools and active `ToolExposure` tiers |
-| `/mcp` | — | — | Inspect `mcp.json` server connection status and exposed tools |
-| `/skills` | — | — | Open interactive skill browser / picker |
-| `/instructions` | — | — | Inspect startup-loaded `AGENTS.md` / `CLAUDE.md` files and byte budget |
-| `/tree` | — | — | Browse timeline and fork a new session branch from any past `seq` |
-| `/mouse` | — | — | Toggle mouse capture (`F2`) |
-| `/stats` | — | — | Show token counts, throughput (TPS), and turn latency summary |
+| `/help` | `/h` | — | Open categorized shortcuts & commands modal |
+| `/settings` | `/config` | — | Edit settings and module toggles live (saved to `settings.json`) |
+| `/model` | — | `[spec]` | Open provider/model picker or switch directly |
+| `/effort` | — | `[level]` | Set reasoning effort: `off` / `low` / `medium` / `high` / `xhigh` / `max` |
+| `/resume` | — | `[id]` | Resume a previous session (opens picker if omitted) |
+| `/rename` | — | `[title]` | Rename current session; leave blank to auto-regenerate |
+| `/tree` | — | — | Browse timeline and fork a new session at any point |
+| `/compact` | — | `[focus]` | Trigger manual segment handoff with optional focus hint |
+| `/session` | — | — | Inspect session ID, JSONL path, context window, and events |
+| `/jobs` | — | — | Inspect background jobs, live logs, or stop tasks |
+| `/trace` | — | — | Open fullscreen 3-lane trajectory profiler |
+| `/panel` | — | — | Toggle right diagnostic side panel |
+| `/stats` | — | — | View token usage, throughput, and latency stats |
 | `/export` | — | `[path]` | Export session trajectory as JSONL |
+| `/theme` | — | `[name]` | Switch theme (`auto` / `mist-dark` / `mist-light` / `sakura-dark` / `system` / `ansi16`) |
+| `/approval` | — | `[auto\|ask]` | Switch mutating-tool approval policy at runtime |
+| `/thinking` | — | — | Expand or collapse model reasoning blocks |
+| `/mouse` | — | — | Toggle mouse capture vs native selection |
+| `/tools` | — | — | Inspect registered tools and exposure tiers |
+| `/mcp` | — | — | Inspect MCP server connection and tool status |
+| `/skills` | — | — | Open skill catalog and picker |
+| `/instructions` | — | — | View loaded `AGENTS.md` / `CLAUDE.md` files and byte budget |
 | `/clear` | `/new` | — | Start a fresh empty session |
-| `/exit` | `/quit`, `/q` | — | Exit TUI and print `mizar -s <id>` with the original permission flags |
+| `/exit` | `/quit`, `/q` | — | Exit and print a resume command preserving launch flags (`mizar -s <id>`) |
 
-## Themes & `pi-emphasis` Visual Grammar
+## Themes & Visual Customization
 
-- **6 Built-in Themes**: `auto` (adapts to terminal `COLORFGBG` dark/light detection), `mist-dark`, `mist-light`, `sakura-dark`, `system`, and `ansi16`. Ensure `COLORTERM=truecolor` in non-TTY test harnesses to enable 24-bit color.
-- **`pi-emphasis` Grammar**: Interactive TUI renders markers like `[[Done]]`, `[[Failed]]`, and `[[Needs you]]` as semantic status pills while preserving clean raw Markdown in JSONL storage, clipboard copy, and `/export`. Disable individual layers via environment variables:
+- **6 built-in themes**: `auto` (adapts between `mist-dark` and `mist-light`), `mist-dark`, `mist-light`, `sakura-dark`, `system`, and `ansi16`. Set `COLORTERM=truecolor` to force 24-bit rendering in non-TTY environments.
+- **Visual emphasis pills (`pi-emphasis`)**: Status tags like `[[Done]]`, `[[Failed]]`, and `[[Needs you]]` render as styled pills while disk logs, clipboard copy, and `/export` stay pure Markdown. Disable selectively via env vars:
   - `MIZAR_TUI_EMPHASIS=0`: Disable emphasis rendering globally
-  - `MIZAR_TUI_ROUND_CAPS=0`: Disable rounded pill borders
+  - `MIZAR_TUI_ROUND_CAPS=0`: Disable rounded pill caps
   - `MIZAR_TUI_PILL_ICONS=0`: Hide Nerd Font pill icons
-  - `MIZAR_TUI_EMPHASIS_GUIDANCE=0`: Do not append emphasis reply guidance to system prompt
+  - `MIZAR_TUI_EMPHASIS_GUIDANCE=0`: Omit emphasis syntax guidance from system prompt
   - `MIZAR_TUI_PROGRAM_STATUS=0`: Disable terminal title/progress reporting

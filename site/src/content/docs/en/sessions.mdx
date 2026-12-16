@@ -1,48 +1,78 @@
 ---
-title: Sessions, Handoff & Trajectory Tracing
-description: Tolerant JSONL single-session persistence, SHA-256 image blobs, /tree forking, mizar-handoff segment handoffs & 0-LLM idle sealing, /trace, and --trace-out.
+title: Sessions & Tracing
+description: Tolerant JSONL session persistence, SHA-256 image blobs, /tree forking, mizar-handoff segment handoffs and 0-LLM idle sealing, /trace profiling, and --trace-out export.
 group: core-concepts
 order: 4
 ---
 
-Mizar logs every prompt, model message, and tool call/result as an append-only event stream (`SessionEvent`), powering tolerant JSONL persistence, crash recovery, `/tree` branching, hot-cache-aware segment handoffs, and trajectory profiling.
+Mizar records every user prompt, model response, tool call, and tool result as an append-only event stream. On top of that stream, it provides tolerant JSONL persistence, lossless tree forking, cache-aware segment handoffs, and a three-lane performance profiler.
 
 <DiagramEmbed
   id="session-trace"
-  caption="FIG 03: Tolerant JSONL persistence and /tree forking (left) alongside Ctrl+T /trace and --trace-out profiling (right)."
+  caption="Tolerant JSONL persistence and lossless /tree forking (left), paired with /trace and --trace-out structured trajectory inspection (right)."
 />
 
-## Tolerant JSONL Persistence & Content-Addressed Blobs
+## Tolerant JSONL Persistence & Recovery
 
-- **`cwd`-Bucketed Lazy Persistence (`mizar-session-jsonl`)**: Persists by default under `~/.mizar/sessions` (override via `MIZAR_SESSIONS_DIR` or `settings.json` `sessionsDir`; disable via `none` / `off` / `memory` or `--no-persist`). Sessions bucket by **canonicalized `cwd`** into `<sessions_dir>/<encoded-cwd>/<YYYYMMDDTHHMMSSZ>_<session_id>.jsonl` (empty/missing `cwd` maps to `_global`; symlinks resolving to the same canonical path share one bucket). **Lazy creation**: empty sessions never create empty `.jsonl` files until the first non-empty append or `fork`, and empty TUI exits omit invalid `-s ID` hints.
-- **Tolerant Append-Only Format & Zero Version-Number Rejection**: Uses `"session"`, `"entry"`, and `"header-patch"` records. The reader scans byte-wise lines, strips BOM/blank lines, safely skips truncated crash tails, unknown `record` kinds, or unknown `event` variants (still tracking `max_persisted_seq` so new `seq` numbers stay strictly greater, and inserting a leading `\n` before appending if needed), and **never rejects by `formatVersion`** (both `0` and higher integers like `999` open cleanly).
-- **Content-Addressed Image Blobs (`blobs/<sha256>`)**: Inline base64 images are hashed with pure-Rust RFC 6234 SHA-256 and atomically written to sibling `blobs/<sha256>` (`"blob:sha256:<hex>"` in JSONL). Missing blobs during resume only drop the missing attachment with a warning log without crashing.
-- **OS `flock` Single-Writer Leases & Non-Silent Errors**: Runs a startup directory write probe; a dedicated `mizar-jsonl-writer` thread handles `mpsc` appends + `flush` / `flush_async` barriers and holds a non-blocking OS-kernel exclusive lock (`flock` / `LockFileEx`) on each active `.jsonl` file—cross-process writers immediately receive `persistence.session_busy` instead of corrupting logs (idle sessions can be flushed and unlocked via `session.unload`). Init, runtime write, or exit flush failures surface visibly in TUI (`NoticeLevel::Error`, flash banner, explicit exit error) and cause `mizar exec` to fail with `reason="storage"` and exit code `1`.
-- **Structured `User.metadata` & Cold History Reads**: User turns can persist host-defined `metadata` (excluded from LLM payloads), and `mizar bridge` `session.history` supports reverse pagination (`beforeSeq`/`limit`), `ifVersion` negotiation, and read-only cold reads of unloaded sessions.
-- **Resume & Orphan Healing**: Use `-c` / `--continue` to resume the latest workspace session or `-s ID` / `--session ID` for a specific session. `-r` / `--resume` opens the TUI picker only. Unpaired `tool_call` entries from past crashes are automatically healed during replay and `/tree` forking.
+Sessions are stored by `mizar-session-jsonl` in workspace-bucketed files under `~/.mizar/sessions/<encoded-cwd>/<YYYYMMDDTHHMMSSZ>_<id>.jsonl` (or `_global` when no workspace is set). Override the root via `MIZAR_SESSIONS_DIR` or `sessionsDir` in `settings.json`; set it to `none` / `off` / `memory` or pass `--no-persist` to keep sessions in memory only.
 
-## `/tree` Forking & Auto Titles
+<div data-table-nowrap="first-column">
 
-- **`/tree` Branching**: `fork(id, up_to_seq)` copies prefix events into a new child session linked via `parent_id` and `fork_seq`. Both `SessionStore::fork` and JSONL `exec_fork` reject duplicate session IDs and refuse overwriting existing `.jsonl` files, keeping mainline and sibling branches intact.
-- **Async Session Titles (`mizar-session-title`)**: Summarizes turns in `MMDD｜TYPE｜Topic` format (`FIX`, `FEA`, `DOC`, etc.) on Turn 1 and every `20` turns. Manual `/rename <title>` sets `TitleSource::Manual` and locks against auto-overwrites; `/rename` with no args triggers immediate LLM regeneration.
+| Mechanism | Behavior |
+| :--- | :--- |
+| **Lazy creation** | Empty sessions never write empty files to disk until the first event or fork occurs, and exiting an empty TUI session omits invalid `-s ID` hints |
+| **Tolerant reader** | Scans line by line, stripping BOMs and blank lines, skipping truncated crash tails or unknown event types, accepting any integer format version, and restoring strict sequence ordering on append |
+| **SHA-256 image blobs** | Base64 images in prompts and tool results are deduplicated into sibling `blobs/<sha256>` files and referenced by digest; missing blobs drop only the affected attachment with a warning |
+| **Single-writer OS lock** | Active `.jsonl` files hold a non-blocking exclusive OS lock (`flock` / `LockFileEx`), rejecting concurrent cross-process writes with `persistence.session_busy`; Bridge hosts can flush and release idle locks via `session.unload` |
+| **Non-silent storage errors** | Startup, runtime, or shutdown flush failures surface immediately in the TUI and cause `mizar exec` to exit with code `1` (`reason="storage"`) rather than dropping data silently |
+| **Crash repair & resume** | Resuming or forking automatically synthesizes placeholder results for orphaned trailing `tool_call` entries; interrupted or `Esc`-cancelled turns can be resumed on the original turn ID by pressing `Enter` on an empty prompt |
 
-## Context Segment Handoff (`mizar-handoff`) & Hot-Cache Pruning
+</div>
 
-Mizar replaces sidecar summarization compaction completely with a **native `handoff` tool** that preserves Prompt Cache and keeps history addressable:
+Common resume flags:
 
-1. **Hot-Cache-Aware Tail Pruning (`mizar-handoff/src/pruning.rs`)**:
-   - **`handoff.supersedeReads` (default `true`)**: Prunes older `read` outputs superseded by a full re-read of the same path (including superseded image attachments and their context budget).
-   - **`handoff.dropUseless` (default `true`)**: Prunes zero-hit or superseded noise (`SKILL.md` and `session://` reads are always protected).
-   - **Hot-Cache & 8k Warm-Suffix Protection**: Sessions on cache-enabled OpenAI Responses, reasoning-capable Anthropic Messages, or containing Responses replay / signed `thinking` blocks keep their warm prefix untouched; unprotected sessions still preserve the newest **`8,000` tokens** (flushing only after `90` min idle). Prunes append `SessionEvent::ToolResultPrune` markers without mutating historical entries.
-2. **Segment Handoff & Reversible Lookup (`mizar-handoff`)**:
-   - **Window Precedence**: `--context-window` > `MIZAR_CONTEXT_WINDOW` > model catalog `contextWindow` > `handoff.defaultContextWindow` > `128,000` (optionally capped by `handoff.maxContextTokens`).
-   - **Unified Handoff Flow**: ① The main model can call the always-declared `handoff` tool (`title`, `tags`, `summary`, `next_step`) when finishing a phase; ② It receives a soft reminder at **75%** and is guided via `ToolChoice::Named("handoff")` (with thinking temporarily disabled) at **90%** while reusing the hot Prompt Cache prefix (`/compact [focus]` runs the exact same hot-cache `handoff` flow); ③ **0-LLM Idle Sealing (`IdleSeal`)**: before a new turn (`agent/prepare-turn`), if the session has been idle for at least `handoff.idleSealMinutes` (default `60`, `0` disables) with at least `handoff.idleSealMinTokens` (default `20,000`) of unsealed history, older turns are sealed locally with zero LLM calls to avoid cold-cache prefix recomputation; ④ Hard HTTP 400 overflows fall back immediately to a 0-LLM deterministic `Emergency` handoff.
-   - **`session://current` Recall & Write Guard**: Raw append-only JSONL history is never deleted. The fresh context starts with `<mizar-segments>`, deterministic `<mizar-digest>`, and `<mizar-handoff-note>`; models recall exact earlier details via `read("session://current#index")` or `read("session://current#seg-001?detail=tools|full")`. **`FileGuardTracker`** ignores `session://` URIs while continuing to block stale whole-file `write` overwrites.
+- `mizar -c` / `--continue`: resume the most recent session in the current workspace.
+- `mizar -s <ID>` / `--session <ID>`: resume a specific session by ID.
+- `mizar -r` / `--resume`: open the interactive TUI session picker.
 
-## `/trace` Profiler & `--trace-out` Export
+## Tree Forking & Automatic Titles
 
-- **Interactive 3-Lane Profiler (`Ctrl+T` / `/trace`)**:
-  - **WaveBand** overview bar (click any pulse to jump).
-  - **Timeline** with 3 parallel lanes: **L0 Input/Alerts** (`USER`, `CTX`, `RepeatToolGuard`), **L1 LLM Turns** (`TTFT` + `Decode`), and **L2 Tool Execution** (including nested `codemode` spans and individual tool latencies), switchable across `Duration`, `Seq`, and `Actual` axes.
-  - **Hotspots** & **Inspector** for tool latency breakdowns, token usage, and full arguments/results.
-- **Headless Structured Export (`--trace-out <path>` / `MIZAR_TRACE_OUT`)**: On completion, timeout, or error, `mizar exec` atomically writes a structured `TrajectoryExport` JSON file (CLI flag takes precedence over env var; in parallel batches `tool_result.duration_ms` and `result.tool_ms` record per-tool individual execution times). Interactively, `/export [path]` writes JSONL trajectory logs.
+- **Lossless `/tree` forking**: fork from any historical sequence number to create a child session linked via `parent_id` and `fork_seq` without modifying the original branch.
+- **Background title generation**: summarizes sessions into `MMDD｜TYPE｜Topic` (such as `FIX`, `FEA`, `DOC`) after turn 1 and every `20` turns thereafter. Manual titles set with `/rename <title>` are preserved; running `/rename` with no arguments regenerates the title immediately.
+
+## Segment Handoffs & Cache-Aware Pruning
+
+Instead of destructive side-channel summarization, `mizar-handoff` combines **cache-aware pruning** with **reversible segment handoffs**:
+
+### Cache-Aware Tail Pruning
+
+Pruning appends lightweight markers without mutating historical records in place:
+
+- **Superseded reads (`handoff.supersedeReads`, default `true`)**: prunes earlier `read` outputs and image attachments once the same file is read again in full.
+- **Noisy lookups (`handoff.dropUseless`, default `true`)**: trims zero-hit search noise superseded by later actions while always preserving `SKILL.md` and `session://` reads.
+- **Warm-cache & 8k hot-tail protection**: sessions with active prompt caching, signed `thinking` blocks, or Responses replay items stay untouched while cache is warm; other sessions preserve the most recent `8,000` tokens untouched until idle beyond `90` minutes.
+
+### Four Handoff Triggers
+
+Context window size resolves in order: `--context-window` → `MIZAR_CONTEXT_WINDOW` → model catalog `contextWindow` → `handoff.defaultContextWindow` → `128,000`. All triggers emit a unified `Handoff` boundary:
+
+<div data-table-nowrap="first-column">
+
+| Trigger | Behavior |
+| :--- | :--- |
+| **Model-initiated handoff** | The model calls the resident `handoff` tool at milestone boundaries with title, tags, summary, and next step |
+| **Watermark guidance & forced seal** | Injects a soft reminder at `75%` usage and forces a single-step `handoff` call at `90%` (disabling thinking for that step to stay 100% on the warm prefix). `/compact [focus]` uses the same warm-prefix path |
+| **0-LLM idle sealing (`IdleSeal`)** | After `handoff.idleSealMinutes` idle time (default `60`, `0` to disable) with at least `handoff.idleSealMinTokens` unsealed tokens (default `20,000`), seals old history before the next turn with zero LLM calls |
+| **Overflow emergency (`Emergency`)** | On HTTP 400 context overflow or endpoints ignoring forced tool choice, generates a deterministic local handoff immediately with zero LLM calls |
+
+</div>
+
+No raw history is deleted: the new context opens with a segment index and structured digest, and the model can read back any sealed segment on demand via `read("session://current#index")` or `read("session://current#seg-001?detail=tools|full")`. A pre-write guard continues blocking blind full-file `write` overwrites on sealed large files.
+
+## Trajectory Profiling & Export
+
+- **Interactive three-lane profiler (`Ctrl+T` / `/trace`)**:
+  - **WaveBand**: full-session activity bar with click-to-jump navigation across turns.
+  - **Timeline**: three parallel lanes — **L0 Inputs & Guards** (prompts, context changes, repeat-tool warnings), **L1 Model** (TTFT wait and streaming decode), and **L2 Tools** (including nested `codemode` sub-calls and per-tool durations), switchable across `Duration`, `Seq`, and `Actual` axes.
+  - **Hotspots & Inspector**: ranked tool latencies, per-step token breakdowns, and full arguments/results.
+- **Structured export (`--trace-out` / `/export`)**: `mizar exec --trace-out <path>` (or `MIZAR_TRACE_OUT`) atomically writes a complete `TrajectoryExport` JSON regardless of success, timeout, or failure; `/export [path]` exports raw JSONL from the TUI.

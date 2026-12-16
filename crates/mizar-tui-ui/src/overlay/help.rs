@@ -44,8 +44,8 @@ static GUIDE: LazyLock<[Tab; 5]> = LazyLock::new(|| {
                 ),
                 Adaptive(
                     "Ctrl+Enter",
-                    ui_text("打断当前回合并发送", "Interrupt and send"),
-                    ui_text("打断并发送", "Stop and send"),
+                    ui_text("步间插话（不中断当前步骤）", "Steer after current step"),
+                    ui_text("步间插话", "Steer step"),
                 ),
                 Adaptive(
                     "Shift+Enter / Ctrl+J",
@@ -57,7 +57,10 @@ static GUIDE: LazyLock<[Tab; 5]> = LazyLock::new(|| {
                 Action("↑", ui_text("空草稿时打开队列", "Open with empty draft")),
                 Action("Alt+↑", ui_text("撤回队尾消息", "Recall last message")),
                 Action("Enter", ui_text("撤回并编辑选中消息", "Edit selection")),
-                Action("Ctrl+Enter", ui_text("立即发送选中项", "Send now")),
+                Action(
+                    "Ctrl+Enter",
+                    ui_text("以步间插话注入选中项", "Steer with selection"),
+                ),
                 Action("Del", ui_text("丢弃选中消息", "Discard selection")),
                 Section(ui_text("控制", "Controls")),
                 Adaptive(

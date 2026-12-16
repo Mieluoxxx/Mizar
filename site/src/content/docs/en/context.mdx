@@ -1,58 +1,70 @@
 ---
-title: KV Cache Stability, Static Prompts & Instructions
-description: Lean static English system prompt, Turn-0 ordering, startup-static AGENTS.md, on-demand tool declarations, and wire cache breakpoints.
+title: Context & Caching
+description: Static system prompt ordering, mizar-model-prompts per-model instructions, startup-static AGENTS.md discovery, stable tool declarations, and wire-level prompt cache alignment.
 group: core-concepts
 order: 5
 ---
 
-Most input token cost in multi-step coding agents comes from re-reading prefix context. Any per-second timestamp inside system instructions, unintended tool schema churn, or dynamic per-step disk scans invalidates server-side KV / Prompt Cache prefixes. Mizar enforces prefix stability across prompts, tool lists, workspace instructions, and wire adapters.
+Most token cost in multi-step coding loops comes from re-reading prompt prefixes. Injecting live timestamps, mutating tool schemas mid-session, or re-scanning workspace instructions every step invalidates server-side Prompt / KV Cache. Mizar keeps prefixes stable end to end across system prompts, model instructions, workspace rules, tool schemas, and wire protocols.
 
-## Lean Static English System Prompt (`mizar-system-prompt`)
+## Static System Prompt Ordering
 
-Sections assemble by numeric `order` using a lean static English template (no built-in philosophy or default personality block; only explicit non-empty `personality` in `settings.json` is inserted):
+`mizar-system-prompt` builds a lean English skeleton in deterministic `order`:
 
-| `order` | Section ID | Responsibility |
+<div data-table-nowrap="first-column">
+
+| `order` | Section ID | Purpose & Activation |
 | :--- | :--- | :--- |
-| `0` | `identity` | `DEFAULT_IDENTITY` (`You are a coding assistant running inside Mizar...` and language-matching rule) |
-| `20` | `personality` (optional) | Inserted only when `settings.json` sets a non-empty `personality` (omitted/blank = `0` bytes) |
-| `30` | `tools_guide` | `<tools>` and deduplicated `<rules>` assembled by `mizar-tools-coding::build_tools_guide` from declared session tools |
-| `40` | `runtime_protocol` | `DEFAULT_RUNTIME_PROTOCOL` describing `<environment_context>`, `<project_instructions>`, `<system-reminder>`, `<skill_content>`, and `<mizar-handoff>` (`handoff` tool & `session://current` recall) |
-| tail | `emphasis` (optional) | Interactive TUI only (unless `MIZAR_TUI_EMPHASIS_GUIDANCE=0`); omitted in headless `exec` |
+| `0` | `identity` | Core coding-assistant identity and user-language reply rule |
+| `10` | `model_prompts` | Optional; high-priority `<model_instructions>` injected by `mizar-model-prompts` for the target model ID |
+| `20` | `personality` | Optional; included only when a non-empty `SOUL.md` or `settings.json` `personality` is configured (0 bytes when blank) |
+| `30` | `coding_tools` | `<tools>` and deduplicated `<rules>` assembled from the session's declared tools |
+| `40` | `runtime_protocol` | Explains runtime XML context tags, `handoff`, and `session://current` read-back |
+| `80` | `project_instructions` | Optional; `AGENTS.md` / `CLAUDE.md` rules loaded once at startup |
+| End | `emphasis` | Interactive TUI only (unless `MIZAR_TUI_EMPHASIS_GUIDANCE=0`); never injected in headless `exec` |
 
-<Callout type="info" title="Turn-0 Ordering, Skill Catalog & Handoff Refresh">
-  Before Turn 0, <code>mizar-agent-loop</code> fires <code>EVENT_AGENT_PREPARE_TURN</code> to keep system instructions, idle handoff sealing, workspace rules, and history deterministic. Whenever <code>read</code> or <code>bash</code> is declared, <code>mizar-skills</code> injects <code>&lt;available_skills&gt;</code> with <code>&lt;location&gt;</code> pointers or expands <code>/&lt;name&gt;</code> <code>&lt;skill_content&gt;</code>. After segment handoff or overflow recovery, both <code>system_prompt.build_for_session(Some(&amp;session.id))</code> and <code>tools.list_declared(Some(&amp;session.id))</code> refresh together.
+</div>
+
+<Callout type="info" title="Turn-0 Ordering & Handoff Refresh">
+  Before Turn 0, the agent loop runs <code>mizar-handoff</code> idle-seal checks first and lets <code>mizar-skills</code> attach the skill catalog or expand <code>/&lt;name&gt;</code> next. System prompts and declared tools are re-rendered only after a segment handoff or overflow recovery changes visible history.
 </Callout>
+
+## Model-Specific Prompts (`mizar-model-prompts`)
+
+Model families differ in tool orchestration, counting reliability, and reasoning discipline. `mizar-model-prompts` is an independent optional plugin using an **embedded default + user override/suppress** model:
+
+- **Built-in defaults & overrides**: official tuned templates are embedded in the binary (currently `deepseek.md`, updated automatically with `mizar update`). Place a non-empty Markdown file at `~/.mizar/prompt/<id>.md` (honoring `MIZAR_HOME`, `64 KiB` limit) to override it, or an **empty file** with the same name to suppress the built-in template. `--isolated` skips user files while retaining built-in defaults.
+- **Longest boundary-prefix match**: route prefixes are stripped before matching (`gateway/deepseek-flash` → `deepseek-flash`), matching lowercase IDs either exactly or at delimiter boundaries (`-`, `_`, `.`, `:`, `@`). When multiple templates match, only the **longest match** wins (no stacking) — e.g. `deepseek-flash.md` overrides `deepseek.md` for `deepseek-flash` while `deepseek-pro` still uses `deepseek.md`.
+- **High priority & cache stability**: injected at `order = 10` (right after `identity`, ahead of `personality` and project instructions) and loaded once at startup with **no hot reload** to preserve multi-step KV Cache. Disable via `disabledPlugins: ["model-prompts"]` or `/settings`.
 
 ## Startup-Static Workspace Instructions (`mizar-instructions`)
 
-`AGENTS.md` / `CLAUDE.md` discovery runs **once at startup** and injects a static read-only section into `SystemPrompt` via `ctx.effect` (`inject: ["systemPrompt"]`), replacing per-step subdirectory `stat` polling:
+`AGENTS.md` and `CLAUDE.md` are discovered once at startup and injected statically, eliminating per-step filesystem `stat` overhead:
 
-- **Discovery Roots & Candidates**:
-  1. Global: `~/.mizar/` (`MIZAR_HOME`) and `~/.agents/` (`MIZAR_AGENTS_HOME`).
-  2. Workspace lineage: walks upward from current working directory to `projectRootMarkers` (`[".git"]`), loading `candidates` (`["AGENTS.md", "CLAUDE.md"]`) and local overrides `localCandidates` (`["AGENTS.local.md", "CLAUDE.local.md"]`).
-- **Deduplication & Budget Eviction**:
-  - Whitespace-normalized SHA-256 deduplicates identical files per group while keeping distinct files.
-  - Per-file cap `instructions.maxSourceBytes` (`1,048,576 B` = 1 MiB) and total budget `instructions.maxBytes` (`65,536 B`). When over budget, **broadest/furthest ancestors are evicted first** to preserve instructions closest to the active directory, with UTF-8 safe truncation.
-- **Zero Per-Step Disk I/O**: Prefix bytes never shift mid-session due to background file edits. Pass `--no-instructions` or set `instructions.enabled: false` to disable.
+1. **Discovery chain**: reads global directories (`~/.mizar/` and `~/.agents/`), then walks ancestors from the workspace up to the project root marker (default `[".git"]`), loading `AGENTS.md`, `CLAUDE.md`, and local overrides `AGENTS.local.md` / `CLAUDE.local.md` top-down.
+2. **Deduplication & budget eviction**: deduplicates normalized contents by SHA-256; enforces per-file `instructions.maxSourceBytes` (default `1 MiB`) and total `instructions.maxBytes` (default `64 KiB`). When over budget, **evicts the most distant ancestor files first** to preserve instructions closest to the active directory.
+3. **Disabling**: pass `--no-instructions` or set `instructions.enabled: false`.
 
-## Lean On-Demand Tool Declarations
+## Stable On-Demand Tool Declarations
 
-To avoid unnecessary prefix bloat and schema churn:
+Because tool schemas sit directly in the cached prefix, Mizar avoids mutating declarations mid-turn:
 
-- **`MinimalCoding` lean default**: Declares `read`, `bash`, `edit`, and `write` by default (plus stably declared `job` in writable mode and always-on `handoff`; starting or stopping background jobs never mutates the tool schema list).
-- **On-demand `codemode`**: Dormant unless enabled via MCP `codemode` config, `--tools codemode`, or `codemode.enabled`/`onlyMode`; in mixed mode, `codemode` declarations and `<mcp_servers>` summaries stay byte-identical before and after MCP handshake.
-- **Zero-dependency omission**: `tool_search` is skipped at 0 MCP tools; the standalone `skill` tool has been removed in favor of `<available_skills>` `<location>` pointers.
+- **Minimal defaults (`MinimalCoding`)**: declares only `read`, `bash`, `edit`, `write`, `job`, and resident `handoff`; starting or stopping background jobs never mutates the tool schema.
+- **Turn-0 stable `codemode`**: dormant by default; when enabled, declared from Turn 0 with byte-identical `<mcp_servers>` summaries before and after background MCP handshakes.
+- **Zero-waste omission**: `tool_search` is omitted when no MCP servers are configured, and skills use `<available_skills>` path pointers instead of a dedicated tool slot.
 
-## Wire-Level Prefix, Breakpoints & Vision Alignment
+## Wire-Level Cache Breakpoints & Vision Fallback
 
-Each protocol adapter aligns wire formatting to upstream caching and multimodal semantics (see [Models & Compat Reference](/en/reference/models/)):
+Each protocol adapter aligns wire serialization with provider prompt caching and multimodal conventions (see [Models & Compat](/en/reference/models/) for all compat flags):
 
-- **Anthropic Messages (`mizar-llm-messages`)**:
-  - Computes `prefixDigest` **before** inserting `cache_control` breakpoints (`system`, last `tools` entry gated by `supportsCacheControlOnTools`, and last `user` block; `ttl: "1h"` for `Long` retention) so cache strategy switches never invalidate signed `thinking` / `redacted_thinking` replay.
-  - Encodes tool images as a `tool_result.content` array of text + base64 image blocks (plain string when text-only).
-- **OpenAI Responses (`mizar-llm-responses`)**:
-  - Defaults to `supportsDeveloperRole: true` and `useTopLevelInstructions: false` (inlining `input[0]` as `"developer"`, or falling back to `"system"` when `supportsDeveloperRole: false`); `supportsStore`, `supportsTemperature`, `supportsReasoningEffort`, and `supportsPromptCacheKey` omit disabled fields completely.
-  - Replays ordered `outputItems` to prevent `IN_DROP` and sends tool images as `function_call_output.output` arrays of `input_text` + `input_image`.
-- **OpenAI Completions & DeepSeek (`mizar-llm-completions`)**:
-  - Sends session affinity headers and `prompt_cache_key`; when a parallel tool batch returns images, emits all `role: "tool"` messages first (appending `(see attached image)`), followed by one synthetic `role: "user"` message carrying all images in order.
-- **Text-Only Model Degradation (`supportsImages`)**: When a catalog model declares `supportsImages: false` (unknown models allow images), all three adapters replace images pre-serialization via `message_for_model` with `[image omitted: current model does not support image input]`.
+<div data-table-nowrap="first-column">
+
+| Protocol Adapter | Prompt Cache Strategy | Tool Image Serialization |
+| :--- | :--- | :--- |
+| **Anthropic Messages** | Computes `prefixDigest` first, then places `cache_control` on `system`, the final `tools` entry (gated by `supportsCacheControlOnTools`), and the last `user` block (`ttl: "1h"` for long retention) without breaking signed `thinking` replay | `tool_result.content` array of text + base64 image blocks (plain string when text-only) |
+| **OpenAI Responses** | Inlines system prompt as the leading `developer` item in `input` by default (falls back to `system` when `supportsDeveloperRole: false`), attaches `prompt_cache_key`, and replays `outputItems` in order | `function_call_output.output` array of `input_text` + `input_image` |
+| **OpenAI Completions** | Keeps a fixed prefix paired with session affinity headers and `prompt_cache_key` | Emits all `role: "tool"` results in the batch first, followed by one synthetic `role: "user"` message carrying images in order |
+
+</div>
+
+When a model's catalog entry declares text-only input (`supportsImages: false`), all three adapters replace user and tool images with `[image omitted: current model does not support image input]` before serialization. Unlisted models allow images by default.

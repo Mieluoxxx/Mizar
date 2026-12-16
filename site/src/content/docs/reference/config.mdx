@@ -1,8 +1,8 @@
 ---
-title: settings.json、模块控制与 mcp.json
-description: 配置层级合并优先级、settings.json 全量字段、disabledPlugins 与 10 个宿主扩展 ID，以及 mcp.json Schema。
-group: reference
-order: 8
+title: 配置
+description: 配置目录全景、settings.json 全量字段、SOUL.md 独立身份、~/.mizar/prompt 模型提示词定制、disabledPlugins 与 mcp.json Schema。
+group: getting-started
+order: 2
 ---
 
 Mizar 采用严格 JSON（`serde_json`）读取配置文件：会自动剥离 UTF-8 BOM，但**禁止 JSONC 注释与尾随逗号**。发现语法错误时会在启动顶部通告栏报告具体文件路径与行号。
@@ -11,6 +11,95 @@ Mizar 采用严格 JSON（`serde_json`）读取配置文件：会自动剥离 UT
   id="config-precedence"
   caption="图 05：四级配置优先级叠加规则——标量字段后者覆写，集合类字段去重追加合并。"
 />
+
+## 供应商与模型配置（`models.json`）
+
+安装完成后第一步通常是配置模型提供方。如果只使用官方 API，导出对应环境变量即可零配置直连四大内置提供方（`OPENAI_API_KEY` → `openai`/`openai-responses`、`ANTHROPIC_API_KEY` → `anthropic`、`DEEPSEEK_API_KEY` → `deepseek`）。
+
+如需接入多供应商、自定义兼容网关、本地模型，或细粒度控制上下文窗口与思考档位，在 `~/.mizar/models.json`（或项目级 `<workspace>/.mizar/models.json`）中声明 `providers` 映射：
+
+```json title="~/.mizar/models.json（多供应商与兼容网关示例）" kind="file"
+{
+  "providers": {
+    "deepseek": {
+      "api": "openai-completions",
+      "name": "DeepSeek",
+      "baseUrl": "https://api.deepseek.com/v1",
+      "apiKey": "$DEEPSEEK_API_KEY",
+      "model": "deepseek-flash",
+      "compat": {
+        "thinkingFormat": "deepseek"
+      },
+      "models": [
+        {
+          "id": "deepseek-flash",
+          "name": "DeepSeek Flash",
+          "reasoning": true,
+          "reasoningEfforts": ["low", "high", "max"],
+          "contextWindow": 131072,
+          "maxTokens": 16384,
+          "input": ["text"]
+        }
+      ]
+    },
+    "openai-responses": {
+      "api": "openai-responses",
+      "name": "OpenAI Responses",
+      "baseUrl": "https://api.openai.com/v1",
+      "apiKey": "$OPENAI_API_KEY",
+      "models": [
+        {
+          "id": "gpt-6.3-astra",
+          "name": "GPT-6.3 Astra",
+          "reasoning": true,
+          "reasoningEfforts": ["low", "medium", "high", "xhigh", "max"],
+          "contextWindow": 272000,
+          "maxTokens": 32768,
+          "input": ["text", "image"]
+        }
+      ]
+    },
+    "anthropic-proxy": {
+      "api": "anthropic-messages",
+      "name": "Anthropic Gateway",
+      "baseUrl": "https://gateway.example.com",
+      "apiKey": "$ANTHROPIC_API_KEY",
+      "models": [
+        {
+          "id": "claude-opus-5-5",
+          "name": "Claude Opus 5.5",
+          "reasoning": true,
+          "reasoningEfforts": ["low", "medium", "high", "xhigh", "max"],
+          "contextWindow": 200000,
+          "maxTokens": 16384,
+          "input": ["text", "image"]
+        }
+      ]
+    }
+  }
+}
+```
+
+核心配置要点：
+
+- **协议适配器（`api`）**：支持 `openai-completions`、`openai-responses` 与 `anthropic-messages`。
+- **密钥语法（`apiKey`）**：支持环境变量引用（`$VAR` / `${VAR}`）、启动期命令读取系统钥匙串（`!shell command`）或字面量（也可改用 `apiKeyEnv` 指定环境变量名）。
+- **默认选中与切换**：在 `settings.json` 中通过 `defaultProvider` / `defaultModel` 固定默认路由，或在 TUI 内随时按 `Ctrl+L` / `/model` 切换已声明的供应商与模型。
+- **深度兼容微调**：若第三方代理存在字段差异，可在提供方或单模型上设置 `compat` 与 `modelOverrides`；全部字段与 18 项 `CompatConfig` 开关见 [模型与兼容参数](/reference/models/)。
+
+## `~/.mizar/` 与 `.mizar/` 可自定义目录全景
+
+Mizar 支持在个人全局目录（默认 `~/.mizar`，可通过 `MIZAR_HOME` 重定向）与项目工作区目录（`<workspace>/.mizar/`）按需定制以下全部文件（`--isolated` 时跳过个人全局目录，仅加载项目目录并保留内置默认）：
+
+| 路径 | 作用域 | 用途 |
+| :--- | :--- | :--- |
+| `settings.json` | 全局 + 项目 | 默认模型、思考强度、工具集、Handoff、Codemode、UI 与 `disabledPlugins` |
+| `models.json` | 全局 + 项目 | 自定义模型路由、第三方兼容网关与 18 项 `compat` 协议开关 |
+| `mcp.json` | 全局 + 项目 | Stdio / Streamable HTTP MCP 服务与按工具粒度的 `toolExposure` 暴露策略 |
+| `SOUL.md` | 全局 / 项目覆写 | 独立身份与人格指令文件（不受超大项目 `AGENTS.md` 挤占） |
+| `prompt/<id>.md` | 全局（叠加内置） | 按模型 ID 边界前缀最长匹配注入的高权重特化提示词（如 `deepseek.md`、`deepseek-flash.md`） |
+| `AGENTS.md` / `CLAUDE.md` | 全局 + 祖先 + 项目 | 静态项目规范与工程纪律（支持 `AGENTS.local.md` 本地覆写） |
+| `skills/<name>/SKILL.md` | 全局 + 项目 + 自定义 | 渐进式技能目录与 `/<name>` 触发入口 |
 
 ## 配置文件位置与合并规则
 
@@ -51,7 +140,7 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `codemode.enabled` | `boolean` | `null`（按需） | 显式开启（`true`）或关闭（`false`）；省略时由 `onlyMode` 与 MCP 静态配置按需决定 |
-| `codemode.onlyMode` | `boolean` | `false` | 为 `true` 时隐藏 `Direct` 编码工具声明，强制模型全部经由 `codemode` JS 调用工具 |
+| `codemode.onlyMode` | `boolean` | `false` | 隐藏 `tool_search` 和沙箱可调用工具的顶层声明，包括已激活的 MCP 工具 |
 | `codemode.maxWorkers` | `number` | `2` | 全进程共享 QuickJS 并发上限，环境变量 `MIZAR_CODEMODE_MAX_WORKERS` 优先。 |
 | `codemode.timeoutMs` | `number` | `120000` | 单段 QuickJS 沙箱脚本的执行超时毫秒数 |
 
@@ -66,7 +155,7 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `skills.enabled` | `boolean` | `true` | 是否扫描 `SKILL.md` 并在声明 `read`/`bash` 时注入 `<available_skills>` 目录及展开 `/<name>` |
+| `skills.enabled` | `boolean` | `true` | 是否扫描 `SKILL.md` 并在可直接或通过 `codemode` 调用 `read`/`bash` 时注入 `<available_skills>` 目录及展开 `/<name>` |
 | `skills.customDirs` | `string[]` | `[]` | 额外自定义技能扫描目录列表（跨层并集去重） |
 | `skills.bundledDir` | `string` | `null` | 显式覆盖内置技能包根目录 |
 | `skills.catalogDescriptionMaxLength` | `number` | `500` | 合成技能目录中每项描述截断上限 |
@@ -113,7 +202,7 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 | `sessionTitle.thinkingLevel` | `string` | `"low"` | 标题摘要思考强度。缺省或无法识别时使用 `"low"`，`"default"` 表示由模型决定 |
 | `ui.theme` | `string` | `"auto"` | 默认 TUI 主题 |
 | `ui.interactionMode` | `string` | `"copy-friendly"` | `"copy-friendly"` 显示无行首装饰的源码，`"normal"` 恢复常规模式的竖线 |
-| `ui.showDiagnostics` | `boolean` | `false` | 在对话流中显示工具耗时、模型响应耗时、首 token 延迟告警和内部错误日志。关闭时仍可在统计侧栏和 `/trace` 查看耗时告警。 |
+| `ui.showDiagnostics` | `boolean` | `false` | 在对话流中显示所有轨迹告警和内部错误诊断日志。关闭时仍可在统计侧栏和 `/trace` 查看告警，工具错误仍显示在工具结果中。 |
 | `ui.showThinking` | `boolean` | `true` | 默认是否展开模型思考块（快捷键 `Ctrl+O`） |
 | `ui.verboseExpanded` | `boolean` | `false` | 在对话流中按类型分级展开工具参数、输出摘要与 diff 预览（通过 `/settings` 切换） |
 | `ui.sidePanelOpen` | `boolean` | `false` | 终端够宽时是否默认展开右侧分栏面板 |
@@ -123,7 +212,7 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 ```json title="~/.mizar/settings.json（典型开发者配置示例）" kind="file"
 {
   "defaultProvider": "deepseek",
-  "defaultModel": "deepseek-chat",
+  "defaultModel": "deepseek-flash",
   "restrictToWorkspace": true,
   "codemode": {
     "timeoutMs": 120000
@@ -145,13 +234,49 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 }
 ```
 
+> 提示：如需快速查看或修改常用项，在 TUI 内输入 `/settings` 即可交互编辑并自动写回当前生效的配置文件。
+
+## 独立身份文件 `SOUL.md`
+
+除了在 `settings.json` 填写简短的 `personality` 字段外，Mizar 支持使用独立 Markdown 文件定义长篇身份、语气与工程纪律，直接装配在系统提示词靠前的 `personality` 位置（`identity` 与 `model-prompts` 之后、`coding_tools` 与 `<project_instructions>` 之前），**不会被接近 64 KiB 的项目 `AGENTS.md` 淘汰**：
+
+- **查找与覆盖顺序**：`<workspace>/.mizar/SOUL.md` > `~/.mizar/SOUL.md`（项目级存在即完全覆盖全局级）。
+- **显式关闭**：在 `settings.json` 中显式设置 `"personality": ""` 可彻底关闭 `SOUL.md` 注入。
+- **隔离与体积上限**：`--isolated` 跳过全局 `~/.mizar/SOUL.md`，仅读取项目 `.mizar/SOUL.md`；单文件超过 64 KiB 时会给出明确配置报错。
+- **附加顺序**：CLI `--append-system-prompt` 总是追加在 `SOUL.md` 之后。
+
+## 模型特化提示词 `prompt/<id>.md`
+
+`mizar-model-prompts`（模块 ID：`model-prompts`）负责按当前激活的模型 ID 在极高权重位置（`order = 10`，紧随 `identity` 之后、`SOUL.md` 之前）注入模型特化约束（包裹在 `<model_instructions id="...">` 中）：
+
+- **内置默认与自动更新**：内置官方默认规则（如 `deepseek.md`，随 `mizar update` 同步更新），零配置开箱生效。
+- **用户覆盖与屏蔽**：在 `~/.mizar/prompt/`（或 `$MIZAR_HOME/prompt/`）放入 `<id>.md`：
+  - 同名**非空**文件：完全覆写内置默认（如 `~/.mizar/prompt/deepseek.md` 覆写内置 `deepseek.md`）。
+  - 同名**空**文件（或纯空白）：显式屏蔽内置默认，不再注入该规则。
+  - 更细粒度文件（如 `~/.mizar/prompt/deepseek-flash.md`）：按 **边界前缀最长匹配覆盖（不叠加）**——`mayoru-responses/deepseek-flash` 仅命中 `deepseek-flash.md`，而 `deepseek-pro` 仍命中 `deepseek.md`（自动剥离提供方前缀，按 `-` / `_` / `.` / `/` 边界匹配）。
+- **静态加载保缓存**：仅在启动时加载一次，**不做运行期热刷新**，确保会话内 Prompt KV Cache 前缀稳定；修改后重启进程生效。
+- **隔离与禁用**：`--isolated` 跳过用户目录但保留内置默认；在 `disabledPlugins` 加入 `"model-prompts"` 可彻底关闭。
+
+```sh title="模型提示词自定义示例"
+# 1. 为 deepseek-flash 单独定制规则（最长匹配优先于 deepseek.md）
+mkdir -p ~/.mizar/prompt
+cat <<'EOF' > ~/.mizar/prompt/deepseek-flash.md
+Keep final reasoning concise and batch independent read-only checks in parallel.
+EOF
+
+# 2. 如需关闭内置 deepseek.md，放置空文件即可屏蔽
+: > ~/.mizar/prompt/deepseek.md
+```
+
 ## `disabledPlugins` 全量模块 ID
 
-### 1. 内置可选 Cordis 模块（11 个）
+### 1. 内置可选 Cordis 模块（12 个）
 
 加入 `disabledPlugins` 后会在装配或运行期停止对应 Fiber（可在 TUI `/settings` 实时热启停）：
 
-`handoff`、`jobs`、`tools-coding`、`tool-search`、`codemode`、`mcp`、`skills`、`instructions`、`session-title`、`trajectory`、`repeat-guard`
+`model-prompts`、`handoff`、`jobs`、`tools-coding`、`tool-search`、`codemode`、`mcp`、`skills`、`instructions`、`session-title`、`trajectory`、`repeat-guard`
+
+> 提示：`mizar-model-prompts` 内置官方默认模型提示词（如 `deepseek.md`，随 `mizar update` 更新），并叠加读取 `$MIZAR_HOME/prompt/<id>.md`（同名非空文件覆写内置、空文件屏蔽内置；启动期静态加载不热刷新，按边界前缀最长匹配覆盖注入到 `order = 10`）；详见 [静态提示词与指令发现](/context/)。
 
 ### 2. 官方宿主 / TUI 扩展 ID（10 个 `KNOWN_HOST_EXTENSION_IDS`）
 

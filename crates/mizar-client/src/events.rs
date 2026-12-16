@@ -5,15 +5,16 @@ use std::time::Duration;
 
 use cordis::{Context, CordisError, DisposableHandle, LogLevel, LogRecord};
 use mizar_agent_loop::{
-    AgentReasoningDeltaEvent, AgentRetryEvent, AgentStatus, AgentStatusEvent, AgentStepEndEvent,
-    AgentStepFirstTokenEvent, AgentStepStartEvent, AgentTextDeltaEvent, AgentToolCallDraftEvent,
-    AgentToolCallDraftIdEvent, AgentToolCallEvent, AgentToolResultEvent, AgentToolUpdateEvent,
-    AgentTurnEndEvent, AgentTurnStartEvent, AgentUsageEvent, EVENT_AGENT_REASONING_DELTA,
-    EVENT_AGENT_RETRY, EVENT_AGENT_STATUS, EVENT_AGENT_STEP_END, EVENT_AGENT_STEP_FIRST_TOKEN,
-    EVENT_AGENT_STEP_START, EVENT_AGENT_TEXT_DELTA, EVENT_AGENT_TOOL_CALL,
-    EVENT_AGENT_TOOL_CALL_DRAFT, EVENT_AGENT_TOOL_CALL_DRAFT_ID, EVENT_AGENT_TOOL_RESULT,
-    EVENT_AGENT_TOOL_UPDATE, EVENT_AGENT_TURN_END, EVENT_AGENT_TURN_START, EVENT_AGENT_USAGE,
-    StepOutcome, TurnEndReason,
+    AgentReasoningDeltaEvent, AgentRetryEvent, AgentStatus, AgentStatusEvent,
+    AgentSteerReturnedEvent, AgentStepEndEvent, AgentStepFirstTokenEvent, AgentStepStartEvent,
+    AgentTextDeltaEvent, AgentToolCallDraftEvent, AgentToolCallDraftIdEvent, AgentToolCallEvent,
+    AgentToolResultEvent, AgentToolUpdateEvent, AgentTurnEndEvent, AgentTurnInputEvent,
+    AgentTurnStartEvent, AgentUsageEvent, EVENT_AGENT_REASONING_DELTA, EVENT_AGENT_RETRY,
+    EVENT_AGENT_STATUS, EVENT_AGENT_STEER_RETURNED, EVENT_AGENT_STEP_END,
+    EVENT_AGENT_STEP_FIRST_TOKEN, EVENT_AGENT_STEP_START, EVENT_AGENT_TEXT_DELTA,
+    EVENT_AGENT_TOOL_CALL, EVENT_AGENT_TOOL_CALL_DRAFT, EVENT_AGENT_TOOL_CALL_DRAFT_ID,
+    EVENT_AGENT_TOOL_RESULT, EVENT_AGENT_TOOL_UPDATE, EVENT_AGENT_TURN_END, EVENT_AGENT_TURN_INPUT,
+    EVENT_AGENT_TURN_START, EVENT_AGENT_USAGE, StepOutcome, TurnEndReason,
 };
 use mizar_agent_spine::{
     EVENT_HANDOFF_END, EVENT_HANDOFF_PROGRESS, EVENT_HANDOFF_START, HandoffEndEvent,
@@ -132,7 +133,8 @@ pub struct ActiveTask {
     pub session_id: String,
     pub kind: ActiveTaskKind,
     pub cancel: CancellationToken,
-    pub pending_steer: Option<PendingPrompt>,
+    /// 回合恰好收尾关闭 steer 窗口时顺延至 `RunFinished` 后立刻发出的输入（不取消当前回合）。
+    pub deferred_prompt: Option<PendingPrompt>,
     pub user_cancelled: bool,
 }
 
@@ -158,18 +160,24 @@ impl RunController {
             session_id,
             kind,
             cancel: cancel.clone(),
-            pending_steer: None,
+            deferred_prompt: None,
             user_cancelled: false,
         });
         (run_id, cancel)
     }
 
-    pub fn cancel_active(&mut self, steer: Option<PendingPrompt>) {
+    pub fn cancel_active(&mut self) {
         if let Some(task) = self.active.as_mut() {
-            task.user_cancelled = steer.is_none();
-            task.pending_steer = steer;
+            task.user_cancelled = true;
             task.cancel.cancel();
         }
+    }
+
+    /// 当步间 steer 撞上回合收尾窗口时，不打断当前任务，而是顺延到本次 `RunFinished` 后立即发出。
+    /// 若已有顺延消息，返回被挤出的旧消息交由前端保留，绝不静默丢弃。
+    pub fn defer_prompt_after_finish(&mut self, prompt: PendingPrompt) -> Option<PendingPrompt> {
+        let task = self.active.as_mut()?;
+        task.deferred_prompt.replace(prompt)
     }
 
     pub fn abort_for_session_switch(&mut self) {
@@ -207,7 +215,7 @@ impl RunController {
                 session_id: current_session_id.to_string(),
                 kind: expected_kind,
                 cancel: CancellationToken::new(),
-                pending_steer: None,
+                deferred_prompt: None,
                 user_cancelled: false,
             });
         };
@@ -255,6 +263,24 @@ impl<F: Fn(ClientEvent) + Clone + Send + Sync + 'static> SessionForwarder<'_, F>
         })?);
         Ok(())
     }
+
+    fn on_some<E: 'static>(
+        &mut self,
+        event: &str,
+        session_id: fn(&E) -> &str,
+        map: impl Fn(&E) -> Option<ClientEvent> + Send + Sync + 'static,
+    ) -> Result<(), CordisError> {
+        let active = Arc::clone(&self.active_session);
+        let send = self.send.clone();
+        self.handles.push(self.ctx.on(event, move |ev: &E| {
+            if *active.read().unwrap() == session_id(ev)
+                && let Some(mapped) = map(ev)
+            {
+                send(mapped);
+            }
+        })?);
+        Ok(())
+    }
 }
 
 /// 订阅当前会话相关的 Agent、压缩、轨迹与标题事件，并通过自定义闭包投递。
@@ -282,6 +308,26 @@ where
         EVENT_AGENT_TURN_START,
         |ev: &AgentTurnStartEvent| &ev.session.id,
         |ev| ClientEvent::TurnStart { turn: ev.turn },
+    )?;
+    sub.on_some(
+        EVENT_AGENT_TURN_INPUT,
+        |ev: &AgentTurnInputEvent| &ev.session.id,
+        |ev| {
+            ev.is_steer.then(|| ClientEvent::SteerApplied {
+                text: ev.text.clone(),
+            })
+        },
+    )?;
+    sub.on(
+        EVENT_AGENT_STEER_RETURNED,
+        |ev: &AgentSteerReturnedEvent| &ev.session.id,
+        |ev| ClientEvent::SteerReturned {
+            items: ev
+                .steers
+                .iter()
+                .map(|s| (s.input.clone(), s.images.clone()))
+                .collect(),
+        },
     )?;
     sub.on(
         EVENT_AGENT_TURN_END,

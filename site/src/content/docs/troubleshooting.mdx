@@ -1,47 +1,65 @@
 ---
-title: 常见故障排查与运行诊断
-description: 快速定位路由失败、企业代理证书报错、网关 compat 400、JSONL 持久化错误、rg/fd 安装、MCP 断连、Codemode 超时与终端异常。
+title: 排障指南
+description: 快速定位路由与 TLS 报错、兼容网关 400、会话锁与落盘异常、MCP 与 codemode 问题、提示词未生效及终端显示异常。
 group: ops-internals
 order: 10
 ---
 
-遇到异常时可先执行 `CORDIS_LOG=debug mizar exec "ping"` 查看结构化运行日志，或按下方症状表直接定位并修复。
+定位异常前，可先运行 `CORDIS_LOG=debug mizar exec "ping"` 查看完整诊断日志（所有报错均附带脱敏后的 `traceId`），再按下方症状表排查。
 
-## 1. 路由、凭据与 TLS 网络
+## 1. 路由、凭据与网络
+
+<div data-table-nowrap="first-column">
 
 | 症状 / 报错 | 常见原因 | 解决方案 |
 | :--- | :--- | :--- |
-| `no LLM provider or route configured` | 既无环境变量密钥，也无 `models.json` 且未指定 `--mock` | 导出 `API_KEY` + `BASE_URL` + `MODEL`，或用 `mizar --mock --read-only` |
-| `unknown provider "<name>"` | `--provider` 名称既不是四大内置提供方，也不在 `models.json` 中 | 检查 `models.json` 键名拼写，或配合 `--protocol` 与 `--base-url` 临时指定路由 |
-| 企业内网 / HTTPS 代理报 TLS 证书验证失败 | 自签名根证书未注入 Rust `reqwest` 客户端信任链 | 导出 `SSL_CERT_FILE`、`CURL_CA_BUNDLE`、`REQUESTS_CA_BUNDLE` 或 `NODE_EXTRA_CA_CERTS` 指向企业 `.pem` 根证书 |
-| 内网无外网时启动停顿等待检查更新 | 启动后台检查 GitHub Releases 超时（6s） | 设置 `export MIZAR_OFFLINE=1` 或 `export MIZAR_SKIP_VERSION_CHECK=1` |
+| `no LLM provider or route configured` | 未配置 `models.json`、未导出 API Key 且未传 `--mock` | 配置 `~/.mizar/models.json`，或导出 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `DEEPSEEK_API_KEY`；离线试用用 `mizar --mock --read-only` |
+| `unknown provider "<name>"` | `--provider` 既不是内置提供方，也不在 `models.json` 中 | 检查 `models.json` 中 `providers` 键名，或配合 `--protocol` 与 `--base-url` 指定临时路由 |
+| 企业代理报 TLS 证书验证失败 | 自签名根证书未加入 HTTP 客户端信任链 | 导出 `SSL_CERT_FILE`、`CURL_CA_BUNDLE`、`REQUESTS_CA_BUNDLE` 或 `NODE_EXTRA_CA_CERTS` 指向 `.pem` 证书 |
+| 内网启动卡顿几秒 | 后台检查 GitHub Releases 超时（6s） | 设置 `export MIZAR_OFFLINE=1` 或 `export MIZAR_SKIP_VERSION_CHECK=1` |
 
-## 2. 兼容网关 400 报错与截断异常
+</div>
 
-当通过 OneAPI、LiteLLM、vLLM、Ollama 等中转或私有端点调用时：
+## 2. 兼容网关 400、截断与异常循环
 
-- **报错不支持 `developer` role**：在对应提供方 `compat` 中设 `"supportsDeveloperRole": false`。
-- **报错 `stream_options` / `include_usage` 非法**：设 `"supportsUsageInStreaming": false`。
-- **报错 `max_completion_tokens` 未识别**：设 `"maxTokensField": "max_tokens"`，若网关不识别 `max_output_tokens` 再设 `"supportsMaxOutputTokens": false`。
-- **报错推理模型不支持 `temperature` / `reasoning_effort`**：按需将 `"supportsTemperature": false` 或 `"supportsReasoningEffort": false`。
-- **`exec` 返回 `code=max_tokens`（退出码 `3`）**：单步回复撞到输出上限被硬截断；可通过 `--max-tokens` 或提高 `models.json` 中的 `maxTokens` 后重试。
-- **频繁触发 `repeat-tool-guard`**：说明模型陷入同一参数的死循环，打开 `Ctrl+T` 切换到 Hotspots / Inspector 检查是校验错误还是文件未找到；也可核对网关是否正确回传工具调用结果。
+对接 OneAPI、LiteLLM、vLLM、Ollama 等中转或私有端点时，优先在对应 `provider.compat` 或 `model.compat` 调整开关（全表见 [模型与兼容参数](/reference/models/)）：
 
-## 3. JSONL 持久化、Blob 与搜索工具安装
+<div data-table-nowrap="first-column">
 
-- **启动或退出报持久化错误（`code=storage` / TUI 红字告警）**：检查 `~/.mizar/sessions` 目录权限或磁盘空间；可用 `MIZAR_SESSIONS_DIR=/tmp/mizar-sessions` 或 `settings.json` `sessionsDir` 切换可写目录，或在只读评测环境传入 `--no-persist` / `MIZAR_SESSIONS_DIR=memory`。
-- **老会话恢复时提示部分图片 Blob 缺失**：`blobs/<sha256>` 文件被清理或损坏时，JSONL 读取器会自动剔除丢失的图片附件并记告警日志，文本历史与完好附件仍正常恢复。
-- **老会话崩溃遗留未配对 `tool_call` 导致网关拒绝重放**：运行 `/tree` 分叉或 `-s <id>` 恢复时会自动执行孤儿调用自愈补全，重新恢复即可正常继续。
-- **提示找不到 `rg` 或下载超时**：交互式 TUI 会自动下载并校验 `rg` / `fd`，也可运行 `mizar install-tools --force` 预装；无头 `exec` 模式仅查找本地已安装的 `rg` / `fd`。如直连 GitHub 较慢，默认会自动回退 `https://ghfast.top` 镜像，离线环境请设 `MIZAR_OFFLINE=1`。
+| 症状 / 报错 | 处理方式 |
+| :--- | :--- |
+| 报错不支持 `developer` 角色 | 设置 `"supportsDeveloperRole": false`（退回 `system` 角色） |
+| 报错 `stream_options` / `include_usage` 非法 | 设置 `"supportsUsageInStreaming": false` |
+| 报错 `max_completion_tokens` 或 `max_output_tokens` 未识别 | 设置 `"maxTokensField": "max_tokens"` 及 `"supportsMaxOutputTokens": false` |
+| 推理模型拒绝 `temperature` 或 `reasoning_effort` | 按需设置 `"supportsTemperature": false` 或 `"supportsReasoningEffort": false` |
+| `exec` 返回 `code=max_tokens`（退出码 `3`） | 单步输出撞到上限被截断，调大 `--max-tokens` 或 `models.json` 中的 `maxTokens` |
+| 网络闪断或误按 `Esc` 中断回合 | 在 TUI 空输入框直接按 `Enter`（或 Bridge 调用 `turn.resume`）即可沿原回合继续，复用已提交的工具结果 |
+| 频繁触发重复调用守卫（`repeat-tool-guard`） | 按 `Ctrl+T` 打开 Hotspots / Inspector 检查是参数校验错误、路径缺失还是网关未正确回传工具结果 |
 
-## 4. MCP、`codemode` 与指令发现
+</div>
 
-- **默认只看到精简工具，或者 MCP 工具没直接出现在首轮声明中**：`MinimalCoding` 默认声明 `read` / `bash` / `edit` / `write`（可写模式下附带 `job` 后台任务管理，以及常驻 `handoff`）；外部 MCP 默认处于 `Codemode` 暴露等级（启用 `codemode` exposure 的 MCP 服务会在初始化时按需激活 `codemode` 沙箱，其余场景下 `codemode` 默认休眠）。可通过 `--tools codemode`、`toolsPreset: "all"` 或在 `mcp.json` 对高频工具设 `"exposure": "direct"` 调整，并用 `/mcp` 与 `/tools` 查看实时状态。
-- **`codemode` 沙箱 120s 超时**：脚本内嵌套跑了耗时超过 2 分钟的测试或构建命令。长耗时任务应改调独立 `bash`（前台上限 `600s`，或传 `background: true` / `yieldMs` 转后台后用 `job` 分页读取与等待），或调大 `settings.json` 中 `codemode.timeoutMs`。如需彻底停用 `codemode`，将其写入 `disabledPlugins: ["codemode"]`。
-- **修改了子目录 `AGENTS.md` 没立刻生效**：`mizar-instructions` 采用启动期静态发现与一次性注入以稳住 KV Cache，修改后开启新进程即可加载；用 `/instructions` 可确认实际注入的文件列表及是否触发 `maxBytes` 祖先淘汰。
+## 3. 会话持久化、文件锁与搜索工具
 
-## 5. 终端显示、剪贴板与划词复制
+<div data-table-nowrap="first-column">
 
-- **色彩失真或退化**：确认终端导出 `COLORTERM=truecolor`，或运行 `/theme ansi16` 切换 16 色主题；`[[Done]]` 胶囊缺图标时设 `MIZAR_TUI_PILL_ICONS=0`。
-- **希望临时使用终端原生划词复制**：TUI 默认启用应用级鼠标选区（支持拖至视口边缘双向自动滚动与 `Shift+Click` 跨屏延伸）；如需改用终端自带划词，按 **`F2`**（或 `/mouse`）暂停鼠标捕捉即可。
-- **JSON 解析启动红条警告**：Mizar 使用严格 JSON，删除 `settings.json` / `models.json` / `mcp.json` 中的 `//` 注释与多余尾逗号。
+| 症状 | 处理方式 |
+| :--- | :--- |
+| 启动或退出报持久化错误（`code=storage` / 红字告警） | 检查 `~/.mizar/sessions` 目录权限与磁盘空间；可用 `MIZAR_SESSIONS_DIR` 换目录，或传 `--no-persist` 切纯内存模式 |
+| 报 `persistence.session_busy` 写锁冲突 | 另一个进程正持有该会话的 OS `flock` 排他锁；先关闭占用进程，或由 Bridge 调用 `session.unload` 释放锁 |
+| 老会话恢复提示个别图片 Blob 缺失 | 读取器会自动剔除丢失的图片附件并告警，文本记录与完好附件不受影响 |
+| 进程崩溃遗留未配对 `tool_call` | 用 `-s <ID>` 恢复或 `/tree` 分叉时会自动补齐孤儿占位回执，重新打开即可继续 |
+| 找不到 `rg` / `fd` 或下载超时 | 运行 `mizar install-tools --force` 预装；直连 GitHub 较慢时会自动回退 `https://ghfast.top` 镜像，离线环境设 `MIZAR_OFFLINE=1` |
+
+</div>
+
+## 4. MCP、`codemode`、指令与模型提示词
+
+- **MCP 工具未出现在首轮工具列表**：默认预设为 `MinimalCoding`，外部 MCP 工具默认走 `Codemode` 懒加载。可用 `/mcp` 与 `/tools` 确认实时状态，或在 `mcp.json` 将高频工具设为 `"exposure": "direct"`。
+- **`codemode` 沙箱 120s 超时**：脚本内嵌套运行了过长的构建或测试命令。耗时任务请改用独立 `bash`（前台上限 `600s`，或转后台配合 `job` 分页查看），也可调大 `codemode.timeoutMs` 或在 `disabledPlugins` 中禁用 `"codemode"`。
+- **修改 `AGENTS.md` 或 `~/.mizar/prompt/<id>.md` 未立即生效**：为保住 KV Cache 前缀稳定，`mizar-instructions` 与 `mizar-model-prompts` 均仅在启动期加载一次、不做热刷新；重启会话即可生效，可用 `/instructions` 查看已注入的指令文件列表。
+
+## 5. 终端显示、划词复制与配置文件
+
+- **色彩失真或胶囊图标乱码**：确保终端导出 `COLORTERM=truecolor`，或运行 `/theme ansi16` 切换 16 色主题；字体缺少图标时设 `MIZAR_TUI_PILL_ICONS=0`。
+- **想临时使用终端原生划词复制**：TUI 默认接管鼠标选区（支持拖至边缘自动滚屏与 `Shift+Click` 扩选）；按 **`F2`** 或输入 `/mouse` 即可临时释放鼠标给终端。
+- **启动顶部出现 JSON 解析告警**：Mizar 使用严格 JSON 解析，删去 `settings.json`、`models.json`、`mcp.json` 中的 `//` 注释与尾逗号即可。

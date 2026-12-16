@@ -216,11 +216,23 @@ pub(super) fn render_input_box(
                         Style::default().fg(theme.info),
                     ));
                 }
+                if app.pending_steers > 0 {
+                    left_spans.push(Span::styled(
+                        ui_format!(
+                            " · {} 条插话待注入",
+                            " · {} steer pending",
+                            app.pending_steers
+                        ),
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
                 if area.width >= 104 {
                     left_spans.push(Span::styled(
                         ui_text(
-                            " (Enter 排队 · Ctrl+Enter 插队 · Esc 暂停) ",
-                            " (Enter: queue, Ctrl+Enter: send now, Esc: stop) ",
+                            " (Enter 排队 · Ctrl+Enter 步间插话 · Esc 暂停) ",
+                            " (Enter: queue, Ctrl+Enter: steer, Esc: stop) ",
                         ),
                         Style::default().fg(theme.text_dim),
                     ));
@@ -230,6 +242,9 @@ pub(super) fn render_input_box(
             }
             _ => {
                 let (status_text, status_color) = match &app.last_turn_end_reason {
+                    None if app.can_resume_interrupted_turn => {
+                        (ui_text("⚠ 回合中断", "Turn interrupted"), theme.warning)
+                    }
                     None | Some(UiTurnEndReason::Completed) => {
                         (ui_text("● 就绪", "Ready"), theme.success)
                     }
@@ -255,6 +270,17 @@ pub(super) fn render_input_box(
                         .fg(status_color)
                         .add_modifier(Modifier::BOLD),
                 ));
+                if app.can_resume_interrupted_turn
+                    && app.input.text().trim().is_empty()
+                    && !app.input.has_images()
+                {
+                    left_spans.push(Span::styled(
+                        ui_text(" · Enter 恢复", " · Enter: resume"),
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
                 let images = app.input.image_count();
                 if images > 0 {
                     left_spans.push(Span::styled(
@@ -371,6 +397,7 @@ pub(super) fn render_input_box(
 
     let is_overlay_modal = app.overlay.is_modal();
     let is_empty = app.input.is_empty();
+    let show_resume_placeholder = app.can_resume_interrupted_turn && !app.is_running_activity();
     let theme = &app.theme;
     let selection_geom = &mut app.frame.selection_geom;
     let layout = app.input.layout_cached(inner_w);
@@ -380,13 +407,18 @@ pub(super) fn render_input_box(
     let buf = frame.buffer_mut();
 
     if is_empty {
-        let placeholder = truncate_display(
+        let placeholder_raw = if show_resume_placeholder {
+            ui_text(
+                "按 Enter 恢复中断回合，或输入新消息…",
+                "Press Enter to resume, or type a message...",
+            )
+        } else {
             ui_text(
                 "输入消息、/ 命令或 @ 文件引用…",
                 "Message, / command or @ file...",
-            ),
-            text_rect.width as usize,
-        );
+            )
+        };
+        let placeholder = truncate_display(placeholder_raw, text_rect.width as usize);
         buf.set_stringn(
             text_rect.x,
             text_rect.y,

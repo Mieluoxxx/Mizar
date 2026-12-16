@@ -4,11 +4,10 @@ use std::sync::{Arc, Mutex};
 
 use cordis::{BoxError, BoxFuture, Cleanup, Context, Inject, Plugin};
 use mizar_agent_loop::{
-    AgentPreStepEvent, AgentPrepareTurnEvent, AgentToolResultEvent, EVENT_AGENT_PRE_STEP,
-    EVENT_AGENT_PREPARE_TURN, EVENT_AGENT_TOOL_RESULT,
+    AgentPreStepEvent, AgentPrepareTurnEvent, EVENT_AGENT_PRE_STEP, EVENT_AGENT_PREPARE_TURN,
 };
 use mizar_session::SessionEvent;
-use mizar_tools::ToolsContextExt;
+use mizar_tools::{EVENT_TOOLS_RESULT, ToolResultEvent, ToolsContextExt};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -54,6 +53,8 @@ impl SkillsConfig {
 enum FileReadMode {
     Read,
     Bash,
+    CodemodeRead,
+    CodemodeBash,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,6 +184,12 @@ fn read_instruction(mode: FileReadMode) -> &'static str {
         FileReadMode::Bash => {
             "Use bash to load a skill's file when the task matches its description."
         }
+        FileReadMode::CodemodeRead => {
+            "When the task matches a skill's description, use await tools.read({ path }) inside codemode to load its file."
+        }
+        FileReadMode::CodemodeBash => {
+            "When the task matches a skill's description, use await tools.bash({ command }) inside codemode to load its file."
+        }
     }
 }
 
@@ -255,7 +262,7 @@ pub fn extract_skill_gestures(text: &str) -> Vec<String> {
     out
 }
 
-/// 为当前步生成待注入的 `<available_skills>` 目录消息（若目录无变化或未声明 `read`/`bash` 则返回 `None`）。
+/// 为当前步生成待注入的 `<available_skills>` 目录消息（若目录无变化或没有可用的文件读取工具则返回 `None`）。
 async fn collect_catalog_notice(
     ctx: &Context,
     reg: &SkillRegistry,
@@ -265,13 +272,20 @@ async fn collect_catalog_notice(
     published_map: &Mutex<PublishedCatalogs>,
 ) -> Option<String> {
     let read_mode = ctx.tools().ok().and_then(|rt| {
-        let declared = rt.declared_infos(Some(&session.id));
-        if declared.iter().any(|t| t.name == "read") {
+        let sid = Some(session.id.as_str());
+        let declared = rt.declared_infos(sid);
+        let has = |name: &str| declared.iter().any(|t| t.name == name);
+        if has("read") {
             Some(FileReadMode::Read)
-        } else if declared.iter().any(|t| t.name == "bash") {
+        } else if has("bash") {
             Some(FileReadMode::Bash)
-        } else {
+        } else if !has("codemode") {
             None
+        } else if rt.can_call_nested(sid, "read") {
+            Some(FileReadMode::CodemodeRead)
+        } else {
+            rt.can_call_nested(sid, "bash")
+                .then_some(FileReadMode::CodemodeBash)
         }
     })?;
 
@@ -505,26 +519,23 @@ impl Plugin for SkillsPlugin {
                 Ok::<_, cordis::CordisError>(Some(reg_cleanup))
             })?;
 
-            // 监听 write / edit 工具写入完成，若命中任何技能目录则同步刷新缓存
+            // 按单次写入结果刷新缓存，即使外层 codemode 脚本随后失败也不漏掉已完成的写入。
             {
                 let reg_for_mut = Arc::clone(&registry);
                 let fs_for_mut = Arc::clone(&fs_provider);
                 let ws_for_mut = config.workspace.clone();
-                ctx.on(EVENT_AGENT_TOOL_RESULT, move |ev: &AgentToolResultEvent| {
-                    if ev.is_error || !matches!(ev.name.as_str(), "write" | "edit") {
+                ctx.on(EVENT_TOOLS_RESULT, move |ev: &ToolResultEvent| {
+                    if ev.result.is_error || !matches!(ev.exec.name.as_str(), "write" | "edit") {
                         return;
                     }
                     let path_opt = ev
+                        .result
                         .details
                         .as_ref()
-                        .and_then(|d| d.get("path"))
+                        .and_then(|d| d.get("abs_path").or_else(|| d.get("path")))
                         .and_then(Value::as_str);
                     if let Some(raw_path) = path_opt {
-                        let target = if PathBuf::from(raw_path).is_absolute() {
-                            PathBuf::from(raw_path)
-                        } else {
-                            ws_for_mut.join(raw_path)
-                        };
+                        let target = ws_for_mut.join(raw_path);
                         if fs_for_mut.matches_mutation_path(&target, Some(&ws_for_mut)) {
                             reg_for_mut.invalidate_cache();
                         }
@@ -638,7 +649,7 @@ impl Plugin for SkillsPlugin {
                             cancel: cancel.clone(),
                         };
 
-                        // 1. 若当前会话声明了 `read` 或 `bash` 工具，按需注入或更新 <available_skills> 目录
+                        // 1. 按当前会话可用的读取方式注入或更新 <available_skills> 目录
                         publish_catalog_if_needed(
                             &ctx_inner,
                             &reg,

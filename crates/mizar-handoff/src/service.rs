@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 use cordis::{BoxFuture, Cleanup, Context, CordisError, Inject, Next, Service};
 use mizar_agent_loop::{
     AgentContextOverflowEvent, AgentPostToolsEvent, AgentPreStepEvent, AgentPrepareTurnEvent,
-    AgentStepEndEvent, EVENT_AGENT_CONTEXT_OVERFLOW, EVENT_AGENT_POST_TOOLS, EVENT_AGENT_PRE_STEP,
-    EVENT_AGENT_PREPARE_TURN, EVENT_AGENT_STEP_END, StepOutcome,
+    AgentStepEndEvent, AgentUsageEvent, EVENT_AGENT_CONTEXT_OVERFLOW, EVENT_AGENT_POST_TOOLS,
+    EVENT_AGENT_PRE_STEP, EVENT_AGENT_PREPARE_TURN, EVENT_AGENT_STEP_END, EVENT_AGENT_USAGE,
+    StepOutcome,
 };
 use mizar_llm::{
     BlockAssembler, CacheRetention, GenerateOptions, LlmContextExt, LlmError, LlmErrorCode,
@@ -511,6 +512,16 @@ impl HandoffRuntime {
 
         let parsed_input = match attempt {
             Ok(()) => {
+                if let Some(mut usage) = assembler.usage() {
+                    session.measure_cache(&mut usage, None);
+                    self.ctx.emit(
+                        EVENT_AGENT_USAGE,
+                        AgentUsageEvent {
+                            session: Arc::clone(&session),
+                            usage,
+                        },
+                    );
+                }
                 let (blocks, _) = assembler.into_parts();
                 extract_handoff_from_blocks(&blocks, session.header().title.as_deref())
             }

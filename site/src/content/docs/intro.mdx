@@ -1,21 +1,19 @@
 ---
-title: 简介与快速开始
+title: 简介与安装
 description: 安装 Mizar、配置模型凭据或离线演示，完成终端工作台与无头模式的首次调用。
 group: getting-started
 order: 1
 ---
 
-Mizar 是基于自研 **Cordis 微内核（34 个 Cargo Crate，含 29 个运行时/插件 + 5 个纯核心）** 构建的 Rust 终端 AI 编程 Agent，唯一可执行入口为 `mizar`。系统围绕「流式推理 → 并行/串行工具执行 → 只追加 JSONL 会话持久化 → KV Cache 前缀稳定」主循环设计，同时提供交互式全屏 TUI 工作台、确定性无头 `exec` 模式、长驻 stdio JSON-RPC 2.0 桥接模式 `mizar bridge` 以及原生 ACP v2 宿主模式 `mizar acp`。
+Mizar 是基于自研 **Cordis 微内核（35 个 Cargo Crate，含 30 个运行时/插件 + 5 个纯核心）** 构建的 Rust 终端 AI 编程 Agent，唯一可执行入口为 `mizar`。
 
-<Callout type="info" title="架构对齐说明">
-  本手册对应当前 **34-Crate Cordis 微内核架构（v0.3.6）**：对齐 Cordis 论文不变量（<code>arXiv:2608.25512</code>）、<code>MinimalCoding</code> 核心工具与可写模式下的 <code>job</code> 后台任务管理、按需激活 QuickJS <code>codemode</code>（<code>print()</code>、事务 <code>store()</code> 与失败回执归档）、<code>&lt;available_skills&gt;</code> <code>&lt;location&gt;</code> 技能指针、<code>mizar-handoff</code> 分段交接（75%/90% 水位、60 分钟闲置 0-LLM 封段 <code>IdleSeal</code>、热缓存感知清理与 <code>session://current</code> 回读）、宽容单会话 JSONL + SHA-256 Blob + OS 内核 <code>flock</code> 写租约、成对 OSC 8 超链接与 Mermaid 流程图预览、全链路 <code>traceId</code> 错误诊断，以及多会话 <code>mizar bridge</code>（JSON-RPC 2.0 v1.0 / 29 RPC / 19 事件）与原生 <code>mizar acp</code>（ACP v2）宿主。
-</Callout>
+系统围绕「流式推理 → 并行/串行工具执行 → 只追加 JSONL 会话持久化 → KV Cache 前缀稳定」主循环设计，同时提供交互式全屏 TUI 工作台、确定性无头 `exec` 模式、长驻 stdio JSON-RPC 2.0 桥接模式 `mizar bridge` 以及原生 ACP v2 宿主模式 `mizar acp`。
 
 ## 安装
 
-预编译包支持 Apple Silicon Mac 和 Linux（x86_64、ARM64）。Intel Mac 的最后一个预编译版本为 [v0.3.4](https://github.com/Mieluoxxx/Mizar/releases/tag/v0.3.4)。
+{/* Intel Mac 的最后一个预编译版本为 v0.3.4（https://github.com/Mieluoxxx/Mizar/releases/tag/v0.3.4）。 */}
 
-Mizar 固定基于 Rust `1.98.0`（Edition 2024）构建，可通过官方安装脚本获取预编译单二进制，或从源码构建与升级：
+Mizar 固定基于 Rust `1.98.0`（Edition 2024）构建，预编译包支持 Apple Silicon Mac 和 Linux（x86_64、ARM64），可通过官方安装脚本获取预编译单二进制，或从源码构建与升级：
 
 <CodeTabs
   tabs={[
@@ -37,7 +35,7 @@ cargo install --locked --path crates/mizar-tui`,
       lang: 'sh',
       code: `mizar update --check      # 仅检查最新版本
 mizar update              # 升级至最新正式版
-mizar update -v 0.3.6 -f  # 强制切换到指定版本
+mizar update -v 0.3.7 -f  # 强制切换到指定版本
 mizar install-tools       # 预装或校验托管 rg 与 fd`,
     },
   ]}
@@ -90,8 +88,8 @@ mizar exec "解释 Cargo.toml 中的工作区结构"`,
 | :--- | :--- | :--- | :--- |
 | `mizar [OPTIONS]` | 日常研发、多轮重构、代码审查 | 全屏 TUI、Mermaid 预览、跨屏鼠标拖选、OSC 8 超链接、`!` / `!!` 本地命令、`--approve` 审批弹窗 | 默认按 `cwd` 分桶惰性写入 `~/.mizar/sessions/`（受 OS `flock` 单写者保护，`--no-persist` 关闭） |
 | `mizar exec [OPTIONS] [<prompt>]` | CI 流水线、自动化评测、脚本批处理 | 无交互，支持纯文本、单对象 JSON（`--output-format json`）或实时刷新的 NDJSON 事件流（`--json`） | 支持 `--isolated`、`--timeout`、`--context-window`、`--trace-out` 与标准退出码 |
-| `mizar bridge [OPTIONS]` | 桌面端、自定义多会话宿主（配套 `@mizar/sdk`） | 严格 `\n` 切分 NDJSON JSON-RPC 2.0（v1.0）：29 正向 RPC、19 推送事件、反向 `tool.invoke` / `yieldTurn` 与 `turn.steer` | 支持 `--tools-mode`、每会话隔离 `cwd`/`env`、内核 `secretEnv` 脱敏、差量工具策略与空闲 `session.unload` |
-| `mizar acp [OPTIONS]` | 支持 ACP v2 的 IDE 与编辑器客户端 | 原生 Agent Client Protocol v2 stdio JSON-RPC 2.0：`configOptions`（`mode`/`model`/`thought_level`）、权限审批、流式只读终端与会话级 MCP | 复用 JSONL 持久化与 `ReplayGate` 历史回放，支持 `--tools-preset` 与 `--approval-mode` |
+| `mizar bridge [OPTIONS]` | 桌面端、自定义多会话宿主（配套 `@mizar/sdk`） | 严格 `\n` 切分 NDJSON JSON-RPC 2.0（v1.0）：30 正向 RPC、21 推送事件、反向 `tool.invoke` / `yieldTurn`、`turn.resume` 与 `turn.steer`（详见 [Bridge、SDK 与 ACP](/integrations/)） | 支持 `--tools-mode`、每会话隔离 `cwd`/`env`、内核 `secretEnv` 脱敏、差量工具策略与空闲 `session.unload` |
+| `mizar acp [OPTIONS]` | 支持 ACP v2 的 IDE 与编辑器客户端 | 原生 Agent Client Protocol v2 stdio JSON-RPC 2.0：`configOptions`（`mode`/`model`/`thought_level`）、权限审批、步间 Steer、流式只读终端与会话级 MCP（详见 [Bridge、SDK 与 ACP](/integrations/)） | 复用 JSONL 持久化与 `ReplayGate` 历史回放，支持 `--tools-preset` 与 `--approval-mode` |
 
 <Callout type="tip" title="无显式路由时的行为">
   未配置模型路由时启动报错。离线演示请用 <code>mizar --mock</code>、<code>mizar exec --mock</code>、<code>mizar bridge --mock</code> 或 <code>mizar acp --mock</code>。
@@ -116,8 +114,13 @@ mizar exec "解释 Cargo.toml 中的工作区结构"`,
     slug="reference/cli"
   />
   <DocCard
-    title="配置与模型兼容开关"
-    description="查阅 settings.json、mcp.json、models.json Schema 以及全部 18 项 CompatConfig 参数。"
+    title="配置"
+    description="查阅 ~/.mizar/ 目录全景、settings.json、SOUL.md、prompt/<id>.md、mcp.json 与 18 项 CompatConfig 参数。"
     slug="reference/config"
+  />
+  <DocCard
+    title="Bridge、SDK 与 ACP 集成"
+    description="通过 mizar bridge（30 RPC / 21 事件）、零依赖 @mizar/sdk 或原生 ACP v2 将 Mizar 嵌入桌面端、IDE 与自动化系统。"
+    slug="integrations"
   />
 </CardGroup>

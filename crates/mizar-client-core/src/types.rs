@@ -202,6 +202,8 @@ pub enum SessionReplayItem {
     },
     ToolResult {
         tool_call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<Value>,
         content: String,
         is_error: bool,
     },
@@ -227,6 +229,9 @@ pub struct SessionViewData {
     pub total_usage: TokenUsage,
     /// 该会话最近一次实测（或压缩后）上下文 token 数，供跨 resume 恢复占用估算。
     pub last_prompt_tokens: Option<u64>,
+    /// 该会话末尾是否处于「意外中断且可恢复」状态（供 `--resume` / `/resume` 重放后立即展示 Enter 恢复提示）。
+    #[serde(default)]
+    pub can_resume_interrupted_turn: bool,
 }
 
 /// 会话内记录的模型与推理强度选择（客户端侧的纯数据形态）。
@@ -506,6 +511,14 @@ pub enum ClientEvent {
     Status(UiAgentStatus),
     TurnStart {
         turn: u64,
+    },
+    /// 步间插话已被 Agent Loop 正式写入当前回合上下文。
+    SteerApplied {
+        text: String,
+    },
+    /// 回合提前结束时退回尚未注入的步间插话，交由前端放回队首以防丢失。
+    SteerReturned {
+        items: Vec<(String, Vec<ImageAttachment>)>,
     },
     TurnEnd {
         reason: UiTurnEndReason,

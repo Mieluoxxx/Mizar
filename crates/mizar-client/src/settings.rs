@@ -234,10 +234,13 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
         toggle_entry(
             "ui.showDiagnostics",
             ui_text("界面", "UI"),
-            ui_text("显示内部诊断日志", "Show diagnostics"),
             ui_text(
-                "在对话流中显示耗时告警、工具和回合错误的诊断日志",
-                "Show latency warnings and tool and agent loop diagnostics in chat",
+                "显示轨迹告警和诊断日志",
+                "Show trace alerts and diagnostics",
+            ),
+            ui_text(
+                "在对话流中显示所有轨迹告警，以及工具和回合错误的诊断日志",
+                "Show all trace alerts and diagnostics for tool and agent loop errors in chat",
             ),
             snap.show_diagnostics,
         ),

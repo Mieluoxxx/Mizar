@@ -1,8 +1,8 @@
 ---
-title: settings.json, Plugin Toggles & mcp.json
-description: Config merge precedence, complete settings.json schema, disabledPlugins with 10 host extension IDs, and mcp.json schema.
-group: reference
-order: 8
+title: Configuration
+description: Customization directory map, complete settings.json schema, SOUL.md persona files, ~/.mizar/prompt overrides, disabledPlugins, and mcp.json schema.
+group: getting-started
+order: 2
 ---
 
 Mizar parses config files with strict JSON (`serde_json`): UTF-8 BOM is stripped automatically, but **JSONC comments and trailing commas are rejected**. Syntax errors pinpoint file path and line number in the startup banner.
@@ -11,6 +11,95 @@ Mizar parses config files with strict JSON (`serde_json`): UTF-8 BOM is stripped
   id="config-precedence"
   caption="FIG 05: Four-tier config precedence — scalar fields use last-write-wins while list exclusions union-append cleanly."
 />
+
+## Providers & Models (`models.json`)
+
+The first step after installation is configuring a model provider. For official APIs, exporting an environment variable works out of the box across four built-in providers (`OPENAI_API_KEY` → `openai`/`openai-responses`, `ANTHROPIC_API_KEY` → `anthropic`, `DEEPSEEK_API_KEY` → `deepseek`).
+
+To connect multiple providers, custom compatible gateways, or local models—or to declare context windows and reasoning efforts—create `~/.mizar/models.json` (or workspace `<workspace>/.mizar/models.json`) with a `providers` map:
+
+```json title="~/.mizar/models.json (Multi-Provider & Gateway Example)" kind="file"
+{
+  "providers": {
+    "deepseek": {
+      "api": "openai-completions",
+      "name": "DeepSeek",
+      "baseUrl": "https://api.deepseek.com/v1",
+      "apiKey": "$DEEPSEEK_API_KEY",
+      "model": "deepseek-flash",
+      "compat": {
+        "thinkingFormat": "deepseek"
+      },
+      "models": [
+        {
+          "id": "deepseek-flash",
+          "name": "DeepSeek Flash",
+          "reasoning": true,
+          "reasoningEfforts": ["low", "high", "max"],
+          "contextWindow": 131072,
+          "maxTokens": 16384,
+          "input": ["text"]
+        }
+      ]
+    },
+    "openai-responses": {
+      "api": "openai-responses",
+      "name": "OpenAI Responses",
+      "baseUrl": "https://api.openai.com/v1",
+      "apiKey": "$OPENAI_API_KEY",
+      "models": [
+        {
+          "id": "gpt-6.3-astra",
+          "name": "GPT-6.3 Astra",
+          "reasoning": true,
+          "reasoningEfforts": ["low", "medium", "high", "xhigh", "max"],
+          "contextWindow": 272000,
+          "maxTokens": 32768,
+          "input": ["text", "image"]
+        }
+      ]
+    },
+    "anthropic-proxy": {
+      "api": "anthropic-messages",
+      "name": "Anthropic Gateway",
+      "baseUrl": "https://gateway.example.com",
+      "apiKey": "$ANTHROPIC_API_KEY",
+      "models": [
+        {
+          "id": "claude-opus-5-5",
+          "name": "Claude Opus 5.5",
+          "reasoning": true,
+          "reasoningEfforts": ["low", "medium", "high", "xhigh", "max"],
+          "contextWindow": 200000,
+          "maxTokens": 16384,
+          "input": ["text", "image"]
+        }
+      ]
+    }
+  }
+}
+```
+
+Key concepts:
+
+- **Wire protocol (`api`)**: Supports `openai-completions`, `openai-responses`, and `anthropic-messages`.
+- **Credential resolution (`apiKey`)**: Accepts `$VAR` / `${VAR}` env expansion, `!shell command` keychain lookup at startup, or a literal token (or use `apiKeyEnv` to name an env var).
+- **Default selection & switching**: Pin defaults via `defaultProvider` / `defaultModel` in `settings.json`, or switch live in the TUI with `Ctrl+L` / `/model`.
+- **Gateway compatibility**: Fine-tune third-party proxy quirks per provider or per model via `compat` and `modelOverrides`; see [Models & Compat](/en/reference/models/) for all 18 `CompatConfig` flags.
+
+## Customization Directory Map (`~/.mizar/` & `.mizar/`)
+
+Mizar discovers customization files from your global home (`~/.mizar`, overridable via `MIZAR_HOME`) and workspace (`.mizar/`). Under `--isolated`, personal global files are skipped while project files and embedded defaults stay active:
+
+| Path | Scope | Purpose |
+| :--- | :--- | :--- |
+| `settings.json` | Global + Project | Default route, effort, tools, handoff, codemode, UI, and `disabledPlugins` |
+| `models.json` | Global + Project | Custom provider routes, compatible gateways, and all 18 `compat` flags |
+| `mcp.json` | Global + Project | Stdio / Streamable HTTP MCP servers and per-tool `toolExposure` overrides |
+| `SOUL.md` | Global / Project override | Dedicated identity & persona file protected from large `AGENTS.md` truncation |
+| `prompt/<id>.md` | Global (overlays built-ins) | High-priority model-specific prompts matched by longest boundary prefix (e.g. `deepseek.md`, `deepseek-flash.md`) |
+| `AGENTS.md` / `CLAUDE.md` | Global + Ancestors + Project | Static engineering instructions (with `AGENTS.local.md` local overrides) |
+| `skills/<name>/SKILL.md` | Global + Project + Custom | Progressive skill catalog and `/<name>` slash invocations |
 
 ## Locations & Merge Semantics
 
@@ -51,7 +140,7 @@ All JSON keys use **camelCase**:
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `codemode.enabled` | `boolean` | `null` (on-demand) | Explicit opt-in (`true`) or opt-out (`false`); defaults to `onlyMode` or static MCP config |
-| `codemode.onlyMode` | `boolean` | `false` | Hide `Direct` coding schemas from model so all tool calls go through `codemode` JS |
+| `codemode.onlyMode` | `boolean` | `false` | Hide `tool_search` and all sandbox-callable tools from top-level declarations, including activated MCP tools |
 | `codemode.maxWorkers` | `number` | `2` | Process-wide QuickJS concurrency cap; `MIZAR_CODEMODE_MAX_WORKERS` takes precedence. |
 | `codemode.timeoutMs` | `number` | `120000` | QuickJS execution timeout in milliseconds |
 
@@ -66,7 +155,7 @@ All JSON keys use **camelCase**:
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `skills.enabled` | `boolean` | `true` | Enable `SKILL.md` scanning, `<available_skills>` injection (when `read`/`bash` declared), and `/<name>` expansion |
+| `skills.enabled` | `boolean` | `true` | Enable `SKILL.md` scanning, `<available_skills>` injection (when `read` or `bash` is available directly or through `codemode`), and `/<name>` expansion |
 | `skills.customDirs` | `string[]` | `[]` | Additional skill root directories (union-merged) |
 | `skills.bundledDir` | `string` | `null` | Override bundled skills directory path |
 | `skills.catalogDescriptionMaxLength` | `number` | `500` | Max chars per skill description in catalog |
@@ -113,7 +202,7 @@ All JSON keys use **camelCase**:
 | `sessionTitle.thinkingLevel` | `string` | `"low"` | Title generation effort. Missing or unrecognized values use `"low"`. Use `"default"` for the model default. |
 | `ui.theme` | `string` | `"auto"` | Active TUI theme |
 | `ui.interactionMode` | `string` | `"copy-friendly"` | `"copy-friendly"` shows code without line prefixes. `"normal"` restores the vertical border. |
-| `ui.showDiagnostics` | `boolean` | `false` | Show tool, model and first-token latency warnings and internal error traces in chat. Latency findings remain available in Stats and `/trace`. |
+| `ui.showDiagnostics` | `boolean` | `false` | Show all trace alerts and internal error diagnostics in chat. When off, alerts remain available in Stats and `/trace`, and tool results still show errors. |
 | `ui.showThinking` | `boolean` | `true` | Expand reasoning blocks by default (`Ctrl+O`) |
 | `ui.verboseExpanded` | `boolean` | `false` | Render tiered tool arguments, outputs, and diff previews in transcript (toggled via `/settings`) |
 | `ui.sidePanelOpen` | `boolean` | `false` | Open split side panel on startup when terminal is wide enough |
@@ -123,7 +212,7 @@ All JSON keys use **camelCase**:
 ```json title="~/.mizar/settings.json (Recommended Developer Baseline)" kind="file"
 {
   "defaultProvider": "deepseek",
-  "defaultModel": "deepseek-chat",
+  "defaultModel": "deepseek-flash",
   "restrictToWorkspace": true,
   "codemode": {
     "timeoutMs": 120000
@@ -145,13 +234,47 @@ All JSON keys use **camelCase**:
 }
 ```
 
+## Dedicated Persona File (`SOUL.md`)
+
+In addition to inline `personality` in `settings.json`, Mizar supports standalone `SOUL.md` files injected early in the system prompt (right after `identity` and `model-prompts`, before `coding_tools` and `<project_instructions>`), so large project `AGENTS.md` files never crowd it out:
+
+- **Precedence**: `<workspace>/.mizar/SOUL.md` completely overrides `~/.mizar/SOUL.md`.
+- **Disable explicitly**: Set `"personality": ""` in `settings.json` to suppress `SOUL.md`.
+- **Isolation & limits**: `--isolated` skips global `~/.mizar/SOUL.md` while keeping project `.mizar/SOUL.md`; files exceeding 64 KiB fail fast with a clear configuration error.
+- **Ordering**: CLI `--append-system-prompt` always appends after `SOUL.md`.
+
+## Model-Specific Prompts (`prompt/<id>.md`)
+
+`mizar-model-prompts` (module ID: `model-prompts`) injects high-priority model-tailored instructions at `order = 10` (immediately after `identity`, wrapped in `<model_instructions id="...">`):
+
+- **Embedded defaults**: Ships official defaults (such as `deepseek.md`, updated with `mizar update`) active out of the box.
+- **User overrides & masking**: Place `<id>.md` inside `~/.mizar/prompt/` (or `$MIZAR_HOME/prompt/`):
+  - Non-empty file with the same name overrides the embedded default.
+  - Empty (or whitespace-only) file masks the embedded default completely.
+  - More specific files (e.g. `deepseek-flash.md`) win via **longest boundary-prefix match** without stacking: `mayoru-responses/deepseek-flash` receives only `deepseek-flash.md` while `deepseek-pro` still matches `deepseek.md` (provider prefixes are stripped automatically).
+- **Static startup load**: Loaded once at process startup (no hot reload) to preserve prompt KV-cache prefix stability; restart to apply edits.
+- **Isolation & toggle**: `--isolated` skips user files while retaining embedded defaults; add `"model-prompts"` to `disabledPlugins` to disable entirely.
+
+```sh title="Customizing model-specific prompts"
+# 1. Target deepseek-flash specifically (longest match wins over deepseek.md)
+mkdir -p ~/.mizar/prompt
+cat <<'EOF' > ~/.mizar/prompt/deepseek-flash.md
+Keep final reasoning concise and batch independent read-only checks in parallel.
+EOF
+
+# 2. Mask the embedded deepseek.md with an empty file
+: > ~/.mizar/prompt/deepseek.md
+```
+
 ## Complete `disabledPlugins` IDs
 
-### 1. Optional Built-In Cordis Modules (11 IDs)
+### 1. Optional Built-In Cordis Modules (12 IDs)
 
 Can be toggled at startup via `settings.json` or live in `/settings`:
 
-`handoff`, `jobs`, `tools-coding`, `tool-search`, `codemode`, `mcp`, `skills`, `instructions`, `session-title`, `trajectory`, `repeat-guard`
+`model-prompts`, `handoff`, `jobs`, `tools-coding`, `tool-search`, `codemode`, `mcp`, `skills`, `instructions`, `session-title`, `trajectory`, `repeat-guard`
+
+> Note: `mizar-model-prompts` bundles official defaults (e.g. `deepseek.md`, updated via `mizar update`) and overlays `$MIZAR_HOME/prompt/<id>.md` (non-empty same-name files override built-ins; empty files mask them; loaded once at startup with no hot reload, injected at `order = 10` via boundary-prefix longest-match override). See [Static Prompts & Instructions](/en/context/).
 
 ### 2. Official Host & TUI Extension IDs (10 `KNOWN_HOST_EXTENSION_IDS`)
 

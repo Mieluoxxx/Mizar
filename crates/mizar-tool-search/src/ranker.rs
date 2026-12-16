@@ -180,6 +180,12 @@ fn local_tool_name(name: &str) -> &str {
     name
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SearchMode {
+    Discover,
+    Activate,
+}
+
 impl Bm25Index {
     pub fn new(documents: impl IntoIterator<Item = ToolSearchDocument>) -> Self {
         let mut index = Self::default();
@@ -218,7 +224,25 @@ impl Bm25Index {
         candidates: impl IntoIterator<Item = usize>,
         limit: usize,
     ) -> Vec<(usize, f64)> {
-        let terms: BTreeSet<_> = tokenize(query).into_iter().collect();
+        self.rank_candidates(ranker, query, candidates, limit, SearchMode::Discover)
+    }
+
+    pub(crate) fn rank_candidates(
+        &self,
+        ranker: &Bm25Ranker,
+        query: &str,
+        candidates: impl IntoIterator<Item = usize>,
+        limit: usize,
+        mode: SearchMode,
+    ) -> Vec<(usize, f64)> {
+        let mut terms: BTreeSet<_> = tokenize(query).into_iter().collect();
+        // 只有顶层检索会改变后续声明。忽略 MCP 公共前缀，要求命中过半有效词。
+        let min_coverage = if mode == SearchMode::Activate {
+            terms.remove("mcp");
+            terms.len() / 2 + 1
+        } else {
+            1
+        };
         if limit == 0 || terms.is_empty() {
             return Vec::new();
         }
@@ -259,7 +283,7 @@ impl Bm25Index {
         let exact = normalize_name(query);
         let mut best = BinaryHeap::new();
         for (id, (covered, mut score)) in scores {
-            if score == 0.0 {
+            if covered < min_coverage || score == 0.0 {
                 continue;
             }
             let doc = &self.docs[id];
@@ -277,8 +301,13 @@ impl Bm25Index {
                 best.pop();
             }
         }
-        best.into_sorted_vec()
+        let ranked = best.into_sorted_vec();
+        // 已点名的工具只激活精确匹配项，避免顺带加载说明中提到它的其他工具。
+        let exact_only =
+            mode == SearchMode::Activate && ranked.first().is_some_and(|Reverse(h)| h.exact);
+        ranked
             .into_iter()
+            .take_while(|Reverse(h)| !exact_only || h.exact)
             .map(|Reverse(h)| (h.id, h.score))
             .collect()
     }

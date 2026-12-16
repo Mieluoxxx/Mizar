@@ -2,7 +2,7 @@
 
 > **论文出处**：Yifan Shi（北京大学 / DeepSeek-AI）, Wei Zhang（北京大学）, Tianyi Cui（DeepSeek-AI），***A Programming Paradigm for Spatiotemporal Composability***，[arXiv:2608.25512](https://arxiv.org/abs/2608.25512)。
 >
-> 本文档提炼原论文的核心思想、形式化不变量与工程推论，并将其映射到 Mizar 的 `crates/cordis` 及 34-Crate 插件主线，作为人类与 AI 维护者理解与演进架构的权威依据。
+> 本文档提炼原论文的核心思想、形式化不变量与工程推论，并将其映射到 Mizar 的 `crates/cordis` 及 35-Crate 插件主线，作为人类与 AI 维护者理解与演进架构的权威依据。
 
 ---
 
@@ -102,7 +102,7 @@
 
 ## 四、论文概念 ↔ Mizar 源码映射与维护红线
 
-Mizar 曾在 `v0.2.2`（`5d4faf3` / `00f1dc5`）尝试过“10-Crate 拍扁 + 静态 `MizarRuntime` 退出 `cordis`”，随后在 `v0.2.3`（`6b6e39e`, PR #51）明确回归 Cordis 主线并演进至当前 34-Crate 拓扑。**今后演进必须忠于 Cordis 范式，把力气花在补齐论文不变量与 Rust 类型化表达上，而非拆除 Cordis。**
+Mizar 曾在 `v0.2.2`（`5d4faf3` / `00f1dc5`）尝试过“10-Crate 拍扁 + 静态 `MizarRuntime` 退出 `cordis`”，随后在 `v0.2.3`（`6b6e39e`, PR #51）明确回归 Cordis 主线并演进至当前 35-Crate 拓扑。**今后演进必须忠于 Cordis 范式，把力气花在补齐论文不变量与 Rust 类型化表达上，而非拆除 Cordis。**
 
 | 论文概念（章节） | Mizar 现有映射 | 当前成熟度与演进方向 |
 | :--- | :--- | :--- |

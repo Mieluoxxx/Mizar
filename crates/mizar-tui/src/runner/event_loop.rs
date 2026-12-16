@@ -326,10 +326,10 @@ pub(super) async fn run_event_loop(
                     drain_term_events(app, maybe_term, &session)
                 }
                 maybe_loop = loop_rx.recv() => {
-                    drain_ui_channel(app, task_state, maybe_loop, loop_rx, |m| m)
+                    drain_ui_channel(app, active_session, task_state, maybe_loop, loop_rx, |m| m)
                 }
                 maybe_ui = ui_rx.recv() => {
-                    drain_ui_channel(app, task_state, maybe_ui, ui_rx, LoopClientMsg::Bus)
+                    drain_ui_channel(app, active_session, task_state, maybe_ui, ui_rx, LoopClientMsg::Bus)
                 }
                 _ = drag_scroll_tick.tick(), if !terminal_suspended && app.selection_needs_autoscroll() => {
                     (AppAction::None, app.tick_selection_autoscroll())

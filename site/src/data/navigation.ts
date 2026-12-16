@@ -49,15 +49,31 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
         fileSlug: 'intro',
         label: {
           zh: '简介与安装',
-          en: 'Quick Start',
+          en: 'Introduction & Installation',
         },
         title: {
-          zh: '简介与快速开始',
-          en: 'Introduction & Quick Start',
+          zh: '简介与安装',
+          en: 'Introduction & Installation',
         },
         description: {
           zh: '安装 Mizar、配置模型凭据或离线演示，完成终端与无头模式的首次调用。',
           en: 'Install Mizar, configure model credentials or keyless mock mode, and run your first interactive or headless session.',
+        },
+      },
+      {
+        slug: 'reference/config',
+        fileSlug: 'reference/config',
+        label: {
+          zh: '配置',
+          en: 'Configuration',
+        },
+        title: {
+          zh: '配置',
+          en: 'Configuration',
+        },
+        description: {
+          zh: '~/.mizar/ 目录全景、settings.json 全字段、SOUL.md 独立身份、prompt/<id>.md 模型提示词、disabledPlugins 与 mcp.json Schema。',
+          en: 'Customization directory map, full settings.json schema, SOUL.md, prompt/<id>.md overrides, disabledPlugins, and mcp.json schema.',
         },
       },
       {
@@ -68,12 +84,12 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'Workbench',
         },
         title: {
-          zh: '终端工作台、快捷键与斜杠命令',
-          en: 'Workbench, Keybindings & Slash Commands',
+          zh: '终端工作台',
+          en: 'Workbench',
         },
         description: {
-          zh: '全屏 TUI、右侧分栏、!/!! 本地 Bash、快捷键与全部 23 个斜杠命令。',
-          en: 'Fullscreen TUI, split side panel, !/!! local Bash, keybindings, and all 23 slash commands.',
+          zh: '全屏 TUI、Mermaid 6 类图表预览、中断恢复与步间 Steer、!/!! 本地 Bash、快捷键与全部 24 个斜杠命令。',
+          en: 'Fullscreen TUI, 6 Mermaid diagram previews, interrupted-turn resume & in-turn steer, !/!! local Bash, keybindings, and all 24 slash commands.',
         },
       },
     ],
@@ -93,8 +109,8 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'Tools & Extensions',
         },
         title: {
-          zh: '工具体系、按需 Codemode、MCP 与技能',
-          en: 'Tools, On-Demand Codemode, MCP & Skills',
+          zh: '工具与扩展',
+          en: 'Tools & Extensions',
         },
         description: {
           zh: '五级 ToolExposure 模型、MinimalCoding 默认工具与后台任务 job、按需 QuickJS codemode、tool_search、MCP 与 SKILL.md 目录注入。',
@@ -109,8 +125,8 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'Sessions & Tracing',
         },
         title: {
-          zh: '会话持久化、分段交接与轨迹分析',
-          en: 'Sessions, Handoff & Trajectory Tracing',
+          zh: '会话与轨迹',
+          en: 'Sessions & Tracing',
         },
         description: {
           zh: '宽容 JSONL 单会话存储与 SHA-256 Blob 外置、/tree 分叉、mizar-handoff 分段交接与 0-LLM 闲置封段、/trace 与 --trace-out。',
@@ -125,8 +141,8 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'Context & Caching',
         },
         title: {
-          zh: 'KV Cache 前缀稳定、静态提示词与指令发现',
-          en: 'KV Cache Stability, Static Prompts & Instructions',
+          zh: '上下文与缓存',
+          en: 'Context & Caching',
         },
         description: {
           zh: '精简静态英文系统提示词、Turn-0 严格顺序、启动期静态 AGENTS.md 加载、按需工具表与协议层缓存断点保持。',
@@ -141,8 +157,8 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'Security & Approvals',
         },
         title: {
-          zh: '安全边界、路径沙箱与交互审批',
-          en: 'Security Boundaries, Path Scope & Approval Gate',
+          zh: '安全与审批',
+          en: 'Security & Approvals',
         },
         description: {
           zh: 'restrictToWorkspace 符号链接逃逸防护、bash 非沙箱说明、--approve 审批闸门与纵深防御组合。',
@@ -166,28 +182,12 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'CLI & Env Vars',
         },
         title: {
-          zh: 'CLI 参数、Exec / Bridge / ACP 契约及环境变量',
-          en: 'CLI Flags, Exec / Bridge / ACP Contracts & Env Vars',
+          zh: 'CLI 与环境变量',
+          en: 'CLI & Env Vars',
         },
         description: {
           zh: 'mizar / exec / bridge / acp / update / install-tools 全量命令行参数、JSON 输出 Schema、退出码与全部环境变量。',
           en: 'Complete CLI flags for mizar, exec, bridge, acp, update, and install-tools, JSON schemas, exit codes, and environment variables.',
-        },
-      },
-      {
-        slug: 'reference/config',
-        fileSlug: 'reference/config',
-        label: {
-          zh: '配置参考',
-          en: 'Config Reference',
-        },
-        title: {
-          zh: 'settings.json、模块控制与 mcp.json',
-          en: 'settings.json, Plugin Toggles & mcp.json',
-        },
-        description: {
-          zh: '配置层级合并规则、settings.json 全字段、disabledPlugins 与 10 个宿主扩展 ID、以及 mcp.json Schema。',
-          en: 'Config merge precedence, full settings.json schema, disabledPlugins, 10 host extension IDs, and mcp.json schema.',
         },
       },
       {
@@ -198,12 +198,28 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'Models & Compat',
         },
         title: {
-          zh: 'models.json 路由协议与 18 项 compat 开关',
-          en: 'models.json Routing & 18 Compat Flags',
+          zh: '模型与兼容参数',
+          en: 'Models & Compat',
         },
         description: {
           zh: '内置提供方解析顺序、models.json Schema、三协议适配器、全部 18 项 CompatConfig 参数与凭据模板。',
           en: 'Built-in provider resolution, models.json schema, protocol adapters, all 18 CompatConfig flags, and provider recipes.',
+        },
+      },
+      {
+        slug: 'integrations',
+        fileSlug: 'integrations',
+        label: {
+          zh: 'Bridge、SDK 与 ACP',
+          en: 'Bridge, SDK & ACP',
+        },
+        title: {
+          zh: 'Bridge、SDK 与 ACP',
+          en: 'Bridge, SDK & ACP',
+        },
+        description: {
+          zh: 'mizar bridge（30 RPC / 21 事件）、零依赖 @mizar/sdk 与原生 ACP v2（mizar acp）完整集成指南。',
+          en: 'Complete integration guide for mizar bridge (30 RPCs / 21 events), zero-dependency @mizar/sdk, and native ACP v2 (mizar acp).',
         },
       },
     ],
@@ -223,8 +239,8 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'Troubleshooting',
         },
         title: {
-          zh: '常见故障排查与运行诊断',
-          en: 'Troubleshooting & Runtime Diagnostics',
+          zh: '排障指南',
+          en: 'Troubleshooting',
         },
         description: {
           zh: '路由失败、代理证书、兼容网关报错、JSONL 持久化错误、MCP 断连、Codemode 超时与终端渲染问题定位。',
@@ -239,12 +255,12 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'Architecture & Dev',
         },
         title: {
-          zh: '34-Crate Cordis 微内核架构与开发指南',
-          en: '34-Crate Cordis Architecture & Development',
+          zh: '架构与开发',
+          en: 'Architecture & Dev',
         },
         description: {
-          zh: 'Cordis 微内核、34 个 Crate 分层（29 运行时 + 5 纯核心）、三段工具管线、feature 门控与静态/用户故事验收。',
-          en: 'Cordis microkernel, 34-crate layered topology (29 runtime + 5 pure core), tool waterfall, Cargo features, and static/story gates.',
+          zh: 'Cordis 微内核、35 个 Crate 分层（30 运行时 + 5 纯核心）、三段工具管线、feature 门控与静态/用户故事验收。',
+          en: 'Cordis microkernel, 35-crate layered topology (30 runtime + 5 pure core), tool waterfall, Cargo features, and static/story gates.',
         },
       },
     ],

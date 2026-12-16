@@ -104,7 +104,7 @@ cargo run -p mizar-tui --bin mizar -- --mock --read-only
 
 ### Lean Tools, Background Jobs, MCP & QuickJS `codemode`
 - `MinimalCoding` exposes `read`, `bash`, `edit`, and `write` by default (keeping `grep` and `find` dormant until requested or in `--read-only`).
-- **Session-scoped background jobs (`mizar-jobs`)**: `bash` supports `allowFailure`, `background: true`, and `yieldMs`, paired with the `job` tool (`list` / `status` / `read` / `wait` with literal `match` & steer interruption / `kill`). See [`docs/background-jobs.md`](docs/background-jobs.md).
+- **Session-scoped background jobs (`mizar-jobs`)**: `bash` and `job.wait` take `timeoutMs` in milliseconds. `bash` supports `allowFailure`, `background: true`, and `yieldMs`, paired with the `job` tool (`list` / `status` / `read` / `wait` with literal `match` & steer interruption / `kill`). See [`docs/background-jobs.md`](docs/background-jobs.md).
 - **MCP & on-demand `codemode`**: Connect stdio and Streamable HTTP/SSE MCP servers (including resources) via `mcp.json`, discover lazily via BM25 `tool_search`, or chain/filter tools inside an isolated `rquickjs` sandbox (`api()`, `print()`, `console.log()`, transactional `store()`/`load()`, and structured failure receipts with archived logs).
 
 ### Terminal-Native Workbench & Built-In Profiler

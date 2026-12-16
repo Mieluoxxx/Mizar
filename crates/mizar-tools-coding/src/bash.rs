@@ -70,7 +70,7 @@ pub(crate) fn append_path_if_missing(current_path: Option<&OsStr>, extra: &Path)
 pub(crate) fn clamp_tool_timeout(timeout_secs: Option<f64>) -> Result<f64, String> {
     match timeout_secs {
         Some(secs) if !secs.is_finite() || secs <= 0.0 => {
-            Err("timeout must be a positive number".into())
+            Err("timeoutMs must be a positive number".into())
         }
         Some(secs) => Ok(secs.min(MAX_BASH_TIMEOUT_SECS)),
         None => Ok(DEFAULT_BASH_TIMEOUT_SECS),
@@ -1002,7 +1002,8 @@ async fn run_bash_background<F: FnMut(&str, &[u8]) + Send + 'static>(
     cancel: CancellationToken,
     preview: Option<F>,
 ) -> Result<BackgroundStart, String> {
-    let timeout = checked_timeout(req.timeout_secs)?;
+    let timeout = checked_timeout(req.timeout_secs)
+        .map_err(|_| "timeoutMs must be a positive representable duration")?;
     let (id, stop) = req.registry.register(&req.owner, "bash", &req.label)?;
     if stop.is_cancelled() || cancel.is_cancelled() {
         req.registry.release_reservation(&id);
@@ -1057,9 +1058,7 @@ pub(crate) fn create_bash_with_jobs(
     ToolDefinition::async_rich_tool(
         "bash",
         format!(
-            "Execute a bash command in the current working directory. Returns stdout and stderr. Default timeout is {}s (max {}s). Output is capped at {} lines / {}KB (head + tail with middle omitted) and {}B per line; full output is saved to a temp file when truncated. Pass background: true (or yieldMs: 0..30000) to keep a long command running and manage it with the job tool.",
-            DEFAULT_BASH_TIMEOUT_SECS as u64,
-            MAX_BASH_TIMEOUT_SECS as u64,
+            "Execute a bash command in the current working directory. Returns stdout and stderr. Output is capped at {} lines / {}KB (head + tail with middle omitted) and {}B per line; full output is saved to a temp file when truncated. Pass background: true (or yieldMs: 0..30000) to keep a long command running and manage it with the job tool.",
             BASH_MAX_LINES,
             BASH_MAX_BYTES / 1024,
             BASH_MAX_LINE_BYTES
@@ -1068,7 +1067,14 @@ pub(crate) fn create_bash_with_jobs(
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "Bash command to execute" },
-                "timeout": { "type": "number", "description": "Optional timeout in seconds (default: 120, max: 600; background mode has no default deadline and accepts positive representable durations)" },
+                "timeoutMs": {
+                    "type": "number", "exclusiveMinimum": 0,
+                    "description": format!(
+                        "Execution timeout in milliseconds (foreground default {}, max {}). With background: true or yieldMs, no default deadline or foreground cap applies.",
+                        DEFAULT_BASH_TIMEOUT_SECS * 1000.0,
+                        MAX_BASH_TIMEOUT_SECS * 1000.0
+                    )
+                },
                 "allowFailure": { "type": "boolean", "description": "Return the original exit_code and output when the shell exits normally with a nonzero status (default: false)" },
                 "background": { "type": "boolean", "description": "Start the command as a background job and return its job ID immediately (default: false)" },
                 "yieldMs": { "type": "integer", "minimum": 0, "maximum": 30000, "description": "For background-capable calls, wait up to this many milliseconds; if still running, return a job ID (0 returns immediately)" }
@@ -1128,10 +1134,14 @@ async fn execute_bash_tool(
         .get("yieldMs")
         .map(|v| v.as_u64().ok_or("yieldMs must be a non-negative integer"))
         .transpose()?;
-    let raw_timeout = args
-        .get("timeout")
-        .map(|v| v.as_f64().ok_or("timeout must be a number"))
-        .transpose()?;
+    if args.get("timeout").is_some() {
+        return Err("Unknown bash parameter 'timeout'. Use timeoutMs (milliseconds).".into());
+    }
+    let timeout_secs = args
+        .get("timeoutMs")
+        .map(|v| v.as_f64().ok_or("timeoutMs must be a number"))
+        .transpose()?
+        .map(|ms| ms / 1000.0);
     if background && yield_ms.is_some_and(|ms| ms > 0) {
         return Err("background: true cannot be combined with a positive yieldMs".into());
     }
@@ -1193,7 +1203,7 @@ async fn execute_bash_tool(
             .ok_or("job.not_found")?;
         let req = BackgroundRequest {
             yield_ms: yield_ms.unwrap_or(0),
-            timeout_secs: raw_timeout,
+            timeout_secs,
             registry,
             owner: producer.owner_for(&session)?,
             label: redact_label(&command, &redaction_pairs),
@@ -1253,7 +1263,7 @@ async fn execute_bash_tool(
     }
 
     let effective_timeout =
-        clamp_tool_timeout(raw_timeout).map_err(|e| -> cordis::BoxError { e.into() })?;
+        clamp_tool_timeout(timeout_secs).map_err(|e| -> cordis::BoxError { e.into() })?;
     let res = run_bash(
         &command,
         &eff_cwd,

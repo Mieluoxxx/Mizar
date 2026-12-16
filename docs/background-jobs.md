@@ -8,14 +8,14 @@ Agent 可以在编译期间继续读代码，随后从上次读到的位置提�
 
 接口采用 FX 的独立等待期限和执行期限。任务归属和通知参考 DeepSeek Harness。日志位置借鉴 Pi P4 的绝对字节游标，并让调用者显式保存位置，适配 QuickJS 的 `store` 提交规则。
 
-**`yieldMs` 决定本次调用等多久，`timeout` 决定命令能跑多久。** 等待到期时 Bash 直接交还控制权。无需询问用户，也不会自动发起一次模型请求。Codemode 中的 `await` 在此处返回，下一行 JavaScript 随即执行。模型直调时，Agent Loop 仍会等同批工具全部返回再进入下一步。
+**`yieldMs` 决定本次调用等多久，`timeoutMs` 决定命令能跑多久，两者都用毫秒。** 等待到期时 Bash 直接交还控制权。无需询问用户，也不会自动发起一次模型请求。Codemode 中的 `await` 在此处返回，下一行 JavaScript 随即执行。模型直调时，Agent Loop 仍会等同批工具全部返回再进入下一步。
 
 ```mermaid
 sequenceDiagram
     participant C as 调用者
     participant B as Bash
     participant J as 会话任务管理器
-    C->>B: cargo build，yieldMs=5000，timeout=1800
+    C->>B: cargo build，yieldMs=5000，timeoutMs=1800000
     B->>J: 预留任务名额，启动一次，持续收集输出
     alt 5 秒内完成
         J-->>B: 退出结果与输出
@@ -33,11 +33,11 @@ sequenceDiagram
 
 | Bash 参数 | 本次调用何时返回 | 命令期限 |
 | --- | --- | --- |
-| 只传 `command`，可选 `timeout` | 退出、超时或取消 | 沿用前台默认 120 秒、上限 600 秒 |
-| `background: true` 或 `yieldMs: 0` | Shell 启动成功并登记后立即返回任务 ID | 默认无期限，可传正数 `timeout`，单位为秒 |
-| `yieldMs: 5000` | 最多等 5 秒，提前完成则直接返回普通结果 | 按后台模式处理，可传 `timeout: 1800` 限制总时长 |
+| 只传 `command`，可选 `timeoutMs` | 退出、超时或取消 | 前台默认 120000 毫秒、上限 600000 毫秒 |
+| `background: true` 或 `yieldMs: 0` | Shell 启动成功并登记后立即返回任务 ID | 默认无期限，可传正数 `timeoutMs` |
+| `yieldMs: 5000` | 最多等 5 秒，提前完成则直接返回普通结果 | 按后台模式处理，可传 `timeoutMs: 1800000` 将总时长限制为 30 分钟 |
 
-首版不为普通调用设置隐式 `yieldMs`。`yieldMs` 为 0 到 30,000 的整数。`background: true` 与正数 `yieldMs` 互斥。请求后台能力时，显式 `timeout` 必须为有限、可表示的正数，允许超过 600 秒。两种计时都从成功启动时开始，审批耗时单独计算，转后台不会重置期限。宿主退出、会话卸载仍会终止任务。
+首版不为普通调用设置隐式 `yieldMs`。`yieldMs` 为 0 到 30,000 的整数。`background: true` 与正数 `yieldMs` 互斥。请求后台能力时，显式 `timeoutMs` 必须为有限、可表示的正数，允许超过 600000 毫秒。两种计时都从成功启动时开始，审批耗时单独计算，转后台不会重置期限。宿主退出、会话卸载仍会终止任务。
 
 `yieldMs` 只影响本次 Bash 调用。保持 `ToolOutput.yield_turn = false`，[现有 Agent Loop](../crates/mizar-agent-loop/src/lib.rs) 会在该标志为真时结束整个回合。调用者无需等待的情况下直接使用 `background: true`，启动后通过 `job` 控制进程，不在命令尾部追加 `&`。
 
@@ -59,7 +59,9 @@ sequenceDiagram
 
 ### `bash`
 
-保留现有 `command`、`timeout`，增加 `allowFailure`、`background`、`yieldMs`。保持现有前台对象的字段和语义，新增带 `id` 的任务分支。`api("bash")` 展示联合返回类型，脚本用 `"id" in result` 判断下一步。
+`bash` 与 `job.wait` 仅接受毫秒参数 `timeoutMs`。传入旧的 `timeout` 会在执行前报错，迁移时将秒数乘以 1000。CLI 的 `mizar exec --timeout` 仍以秒为单位。
+
+`api("bash")` 展示联合返回类型，脚本用 `"id" in result` 判断下一步。
 
 ```json
 {
@@ -89,12 +91,12 @@ sequenceDiagram
 | `list` | 无 | 当前会话可见的运行及保留中的终态任务摘要，按启动时间从新到旧排列，省略日志 |
 | `status` | `id` | 最新任务快照，无等待、无日志 |
 | `read` | `id, offset?, limit?` | 快照和一页输出，立即返回，不移动共享游标 |
-| `wait` | `id, timeout?, offset?, limit?, match?` | 等到终态、匹配、等待时间用尽或被新输入打断，附一页输出和 `reason` |
+| `wait` | `id, timeoutMs?, offset?, limit?, match?` | 等到终态、匹配、等待时间用尽或被新输入打断，附一页输出和 `reason` |
 | `kill` | `id` | 请求停止，返回当前快照和 `requested`。已停止或已在停止时重复调用返回 `false` |
 
 任务快照包含 `id`、`kind`、`label`、`status`、`started_at`、`finished_at`、`duration_ms`、`quiet_ms`、`exit_code`、`signal`、`output_bytes`、`earliest_offset`、`output_incomplete`。首版 `kind` 仅有 `bash`。时间戳用 Unix 毫秒，时长使用单调时钟。尚未取得的退出码、信号和结束时间为 `null`。`quiet_ms` 从最近一次收到输出算起，无输出时从启动算起。终态时冻结时长。
 
-`wait.timeout` 单位为秒，默认 30、最大 60，0 表示只检查一次。`reason` 为 `exit`、`match`、`timeout` 或 `interrupted`。只有执行期限会导致 `status: "timed_out"`。取消工具调用走现有取消路径，仅注销等待者。等待采用变更通知和一次性定时器，先订阅再检查，避免错过最后一次输出。外层 [QuickJS 默认预算](../crates/mizar-codemode/src/sandbox.rs) 为 120 秒，多个 `wait` 共用这份预算。
+`job.wait` 的 `timeoutMs` 单位为毫秒，默认 30000、最大 60000，0 表示只检查一次。等待超时不会终止命令。`reason` 为 `exit`、`match`、`timeout` 或 `interrupted`。只有执行期限会导致 `status: "timed_out"`。取消工具调用走现有取消路径，仅注销等待者。等待采用变更通知和一次性定时器，先订阅再检查，避免错过最后一次输出。外层 [QuickJS 默认预算](../crates/mizar-codemode/src/sandbox.rs) 为 120 秒，多个 `wait` 共用这份预算。
 
 `match` 使用最多 1024 字节的非空 UTF-8 字面文本，匹配从 `offset` 起已保留及随后到达的输出，允许跨块，返回匹配的起止字节位置。匹配不推进日志游标。已退出时优先报告 `exit`，仍返回最终快照。若尚未检查的数据已被淘汰，显式报告 `job.output_gap`。服务打印启动提示仅表明看到了该日志，应用健康检查独立处理。
 
@@ -122,7 +124,7 @@ return { id: task.id, manifest }
 
 ```js
 const build = load("build")
-const page = await tools.job({ action: "wait", ...build, timeout: 10 })
+const page = await tools.job({ action: "wait", ...build, timeoutMs: 10000 })
 store("build", { id: build.id, offset: page.next_offset })
 return { status: page.status, exit: page.exit_code, output: page.output,
          more: page.has_more, eof: page.eof, dropped: page.dropped_bytes }

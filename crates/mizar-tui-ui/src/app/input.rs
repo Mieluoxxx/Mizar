@@ -426,8 +426,8 @@ impl AppState {
                     item,
                     true,
                     Some(ui_text(
-                        "⚡ 已撤回队列项并立即发送…",
-                        "Sending queued message now...",
+                        "⚡ 已将选中队列项提交为步间插话…",
+                        "Steering with selected queued message...",
                     )),
                 ))
             }

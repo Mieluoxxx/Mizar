@@ -4,6 +4,7 @@
 //! - `settings.json`：默认模型、推理强度、工具预设/过滤、codemode 与 tool_search 选项
 //! - `models.json`：多提供方路由（复用 `mizar_llm_router::RouterConfig` 格式）
 //! - `mcp.json`：MCP Server 配置（由 `mizar-mcp` 从同一目录加载）
+//! - `SOUL.md`：独立人格/身份设定，自动注入 `SystemPrompt` 的 `personality` 段落（`order = 20`）
 
 pub mod route;
 pub mod settings;
@@ -26,6 +27,9 @@ use crate::AgentToolsMode;
 #[cfg(feature = "router")]
 use mizar_tools::config::expand_env_vars;
 pub use mizar_tools::config::{CONFIG_DIR_NAME, resolve_global_config_dir};
+
+pub const SOUL_FILE_NAME: &str = "SOUL.md";
+pub const DEFAULT_MAX_SOUL_BYTES: usize = 65_536;
 
 pub fn resolve_project_config_dir(workspace: &Path) -> PathBuf {
     workspace.join(CONFIG_DIR_NAME)
@@ -57,11 +61,47 @@ pub struct LoadedMizarConfig {
     pub settings: SettingsConfig,
     /// 设置写回到启动时选定的层，避免打开弹窗和保存之间切换路径。
     pub settings_path: Option<PathBuf>,
+    /// 从 `~/.mizar/SOUL.md` 或 `<workspace>/.mizar/SOUL.md` 加载的人格设定（项目级覆盖全局级）。
+    pub soul: Option<String>,
+    pub soul_path: Option<PathBuf>,
     pub inherited_disabled_plugins: Vec<String>,
     #[cfg(feature = "router")]
     pub router: RouterConfig,
     pub loaded_files: Vec<PathBuf>,
     pub errors: Vec<String>,
+}
+
+fn read_soul_file(path: &Path) -> Result<Option<String>, String> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("{}: {err}", path.display())),
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    if meta.len() > DEFAULT_MAX_SOUL_BYTES as u64 {
+        return Err(format!(
+            "{}: 文件体积 {} 字节超过上限 {} 字节",
+            path.display(),
+            meta.len(),
+            DEFAULT_MAX_SOUL_BYTES
+        ));
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if raw.len() > DEFAULT_MAX_SOUL_BYTES {
+        return Err(format!(
+            "{}: 文件体积 {} 字节超过上限 {} 字节",
+            path.display(),
+            raw.len(),
+            DEFAULT_MAX_SOUL_BYTES
+        ));
+    }
+    let trimmed = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw).trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 fn read_json_file<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, String> {
@@ -129,6 +169,17 @@ pub fn load_mizar_config_with_global(
             Err(err) => out.errors.push(err),
         }
 
+        let soul_path = dir.join(SOUL_FILE_NAME);
+        match read_soul_file(&soul_path) {
+            Ok(Some(content)) => {
+                out.soul = Some(content);
+                out.soul_path = Some(soul_path.clone());
+                out.loaded_files.push(soul_path);
+            }
+            Ok(None) => {}
+            Err(err) => out.errors.push(err),
+        }
+
         #[cfg(feature = "router")]
         {
             let models_path = dir.join("models.json");
@@ -181,6 +232,7 @@ impl LoadedMizarConfig {
     }
 
     pub fn apply_to_spine(&self, spine: &mut AgentSpineConfig) {
+        apply_opt_clone(&mut spine.personality, &self.soul);
         apply_opt_clone(&mut spine.personality, &self.settings.personality);
         apply_opt_clone(&mut spine.agent.provider, &self.settings.default_provider);
         apply_opt_clone(&mut spine.agent.model, &self.settings.default_model);
@@ -205,6 +257,12 @@ impl LoadedMizarConfig {
 
         #[cfg(feature = "coding")]
         self.apply_jobs(spine);
+
+        #[cfg(feature = "model-prompts")]
+        if let Some(dst) = spine.model_prompts.as_mut() {
+            dst.mizar_home = self.global_dir.clone();
+            dst.include_default_global = !self.isolated;
+        }
 
         #[cfg(feature = "handoff")]
         if let Some(hf) = &self.settings.handoff

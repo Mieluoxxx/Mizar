@@ -116,7 +116,7 @@ impl AppState {
         Self::prompt_action(item.text, images, steer)
     }
 
-    /// 立即发送队首：打断当前回合，在 `RunFinished` 后直接发出。
+    /// 步间插话队首：不打断当前步骤，投递到当前回合的步间 steer 通道。
     pub(super) fn steer_queue_head(&mut self) -> AppAction {
         let Some(item) = self.dequeue_next() else {
             return AppAction::None;
@@ -125,8 +125,8 @@ impl AppState {
             item,
             true,
             Some(ui_text(
-                "⚡ 正在中断当前回合并立即发送队列消息…",
-                "Interrupting to send queued message...",
+                "⚡ 已将队首消息提交为步间插话，本步完成后注入…",
+                "Steering with queued message after current step...",
             )),
         )
     }

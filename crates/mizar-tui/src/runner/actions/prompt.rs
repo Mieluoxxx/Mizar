@@ -3,7 +3,7 @@
 use mizar_client_core::{ui_format, ui_text};
 use std::sync::Arc;
 
-use mizar_agent_loop::{AgentLoopContextExt, RunOptions};
+use mizar_agent_loop::{AgentLoop, AgentLoopContextExt, RunOptions, SteerInput};
 use mizar_client::events::{ActiveTaskKind, LoopClientMsg, PendingPrompt};
 use mizar_client::local_bash::{execute_local_bash_for_session, next_local_bash_call_id};
 use mizar_client::mentions;
@@ -27,6 +27,7 @@ impl ActionCtx<'_> {
         let (run_id, cancel) = self
             .task_state
             .start(self.active_session.id.clone(), ActiveTaskKind::AgentRun);
+        self.app.can_resume_interrupted_turn = false;
         self.app.set_busy_state(true);
 
         // 每次真正发请求前快照当前选择：`/model`、Ctrl+L 选择器、`/effort`、Tab、`/settings`
@@ -144,16 +145,53 @@ impl ActionCtx<'_> {
     }
 
     fn dispatch_prompt(&mut self, text: String, images: Vec<ImageAttachment>, steer: bool) {
-        if steer && self.task_state.cancel_token().is_some() {
-            self.app
-                .overlay
-                .resolve_all_approvals(ApprovalDecision::Deny);
+        if steer
+            && self
+                .task_state
+                .active_task()
+                .is_some_and(|t| t.kind == ActiveTaskKind::AgentRun)
+        {
+            if let Ok(agent_loop) = self.ctx.agent_loop()
+                && agent_loop.steer(
+                    &self.active_session.id,
+                    SteerInput {
+                        input: text.clone(),
+                        images: images.clone(),
+                        metadata: None,
+                    },
+                )
+            {
+                self.app.pending_steers += 1;
+                return;
+            }
+            // 回合刚好收尾关闭 steer 窗口时，不中断当前收尾，顺延到 RunFinished 后立即发出。
             let pending = if images.is_empty() {
                 PendingPrompt::text(text)
             } else {
                 PendingPrompt::with_images(text, images)
             };
-            self.task_state.cancel_active(Some(pending));
+            if let Some(prev) = self.task_state.defer_prompt_after_finish(pending) {
+                let labeled = prev
+                    .images
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, img)| (format!("[image #{}]", idx + 1), img))
+                    .collect();
+                self.app.queue.enqueue_front(prev.text, labeled);
+            }
+            return;
+        }
+        if self.app.is_bash_running() || self.app.is_handing_off() {
+            let labeled = images
+                .into_iter()
+                .enumerate()
+                .map(|(idx, img)| (format!("[image #{}]", idx + 1), img))
+                .collect();
+            self.app.queue.enqueue(text, labeled);
+            self.app.set_flash(ui_text(
+                "当前操作进行中，消息已加入待发队列",
+                "Operation in progress; message queued",
+            ));
             return;
         }
         if steer {
@@ -201,11 +239,69 @@ impl ActionCtx<'_> {
         }
     }
 
+    pub(super) fn resume_interrupted_turn(&mut self) {
+        if self.task_state.cancel_token().is_some()
+            || self.app.is_running_activity()
+            || self.app.is_bash_running()
+            || self.app.is_handing_off()
+        {
+            return;
+        }
+        if AgentLoop::inspect_recoverable_turn(self.active_session).is_none() {
+            self.app.can_resume_interrupted_turn = false;
+            return;
+        }
+        let Ok(agent_loop) = self.ctx.agent_loop() else {
+            self.app.push_notice(
+                NoticeLevel::Error,
+                ui_text("agentLoop 服务未就绪", "Agent loop not ready"),
+            );
+            return;
+        };
+        let (run_id, cancel) = self
+            .task_state
+            .start(self.active_session.id.clone(), ActiveTaskKind::AgentRun);
+        self.app.begin_resume_turn();
+
+        self.active_session.record_selection(
+            self.app.provider.clone(),
+            self.app.model.clone(),
+            self.app.reasoning_effort,
+        );
+
+        let session = Arc::clone(self.active_session);
+        let task_session_id = session.id.clone();
+        let run_opts = RunOptions {
+            prepare_input: None,
+            provider: self.app.provider.clone(),
+            model: self.app.model.clone(),
+            max_steps: self.config.max_steps,
+            max_tokens: None,
+            temperature: None,
+            reasoning_effort: self.app.reasoning_effort,
+            images: Vec::new(),
+            metadata: None,
+        };
+        let tx = self.loop_tx.clone();
+        self.jobs.spawn(async move {
+            let res = agent_loop
+                .resume_turn_with_options(Arc::clone(&session), cancel, run_opts)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = session.flush_async().await;
+            let _ = tx.send(LoopClientMsg::Task {
+                run_id,
+                session_id: task_session_id,
+                event: UiEvent::RunFinished(res),
+            });
+        });
+    }
+
     pub(super) fn cancel_run(&mut self) {
         self.app
             .overlay
             .resolve_all_approvals(ApprovalDecision::Deny);
-        self.task_state.cancel_active(None);
+        self.task_state.cancel_active();
     }
 
     pub(super) async fn open_external_editor(&mut self) {

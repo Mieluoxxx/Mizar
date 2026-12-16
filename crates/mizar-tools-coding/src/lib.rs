@@ -252,11 +252,11 @@ impl Plugin for CodingToolsPlugin {
                         let sp = c.service::<SystemPrompt>("systemPrompt")?;
                         c.effect("tools-coding.system-prompt", move || {
                             Ok::<_, cordis::CordisError>(Some(sp.section(
-                                PromptSection::new_for_session(
+                                PromptSection::new_contextual(
                                     "coding_tools",
                                     30,
-                                    move |session_id| {
-                                        let declared = tools.declared_infos(session_id);
+                                    move |render_ctx| {
+                                        let declared = tools.declared_infos(render_ctx.session_id);
                                         Some(build_tools_guide(&declared))
                                     },
                                 ),

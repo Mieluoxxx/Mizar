@@ -390,6 +390,7 @@ pub fn repair_dangling_tool_calls(loaded: &mut LoadedSession) -> Vec<SessionEntr
             seq: base_seq + offset as u64,
             event: SessionEvent::ToolResult {
                 tool_call_id,
+                nested_calls: Vec::new(),
                 name,
                 content: "[会话恢复：上次运行意外中断，工具结果未知 (TOOL_OUTCOME_UNKNOWN)]"
                     .to_string(),

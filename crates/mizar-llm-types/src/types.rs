@@ -11,6 +11,27 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+/// 嵌套工具的执行摘要，ID 在父调用内唯一。参数和返回正文仅留在原工具通道。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NestedToolCall {
+    pub id: String,
+    pub name: String,
+    /// 未确认的调用没有终态，不能按成功或失败计数。
+    pub status: NestedToolStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocked: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum NestedToolStatus {
+    Unconfirmed,
+    Failed,
+    Succeeded,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "kebab-case")]
 pub enum ContentBlockKind {

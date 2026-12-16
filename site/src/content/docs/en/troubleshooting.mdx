@@ -1,47 +1,65 @@
 ---
-title: Troubleshooting & Runtime Diagnostics
-description: Diagnose routing errors, TLS roots, gateway compat 400s, JSONL persistence errors, rg/fd install, MCP disconnects, codemode timeouts, and terminal glitches.
+title: Troubleshooting
+description: Diagnose routing and TLS errors, gateway compat 400s, session locks and JSONL errors, MCP and codemode issues, prompt reload behavior, and terminal display glitches.
 group: ops-internals
 order: 10
 ---
 
-When investigating failures, start with `CORDIS_LOG=debug mizar exec "ping"` to inspect runtime traces, or match your symptom below.
+Start with `CORDIS_LOG=debug mizar exec "ping"` to inspect structured runtime logs (all errors include a sanitized `traceId`), then match your symptom below.
 
-## 1. Routing, Credentials & TLS Networks
+## 1. Routing, Credentials & Network
 
-| Symptom | Cause | Fix |
+<div data-table-nowrap="first-column">
+
+| Symptom / Error | Common Cause | Resolution |
 | :--- | :--- | :--- |
-| `no LLM provider or route configured` | No env credentials, no `models.json`, and no `--mock` | Export `API_KEY` + `BASE_URL` + `MODEL`, or run `mizar --mock --read-only` |
-| `unknown provider "<name>"` | `--provider` matches neither built-ins nor `models.json` keys | Verify `models.json` provider key, or add `--protocol` and `--base-url` |
-| Corporate HTTPS proxy TLS verification error | Private CA root missing from Rust `reqwest` client trust store | Export `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, or `NODE_EXTRA_CA_CERTS` pointing to your `.pem` bundle |
-| Slow startup in air-gapped networks | Background GitHub release check timing out (6s) | Set `export MIZAR_OFFLINE=1` or `export MIZAR_SKIP_VERSION_CHECK=1` |
+| `no LLM provider or route configured` | No `models.json`, no exported API key, and `--mock` not set | Configure `~/.mizar/models.json`, export `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `DEEPSEEK_API_KEY`, or try `mizar --mock --read-only` |
+| `unknown provider "<name>"` | `--provider` matches neither a built-in provider nor a key in `models.json` | Check the provider key spelling in `models.json`, or pass `--protocol` and `--base-url` |
+| TLS certificate error behind corporate proxy | Self-signed CA root not in the HTTP client trust store | Export `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, or `NODE_EXTRA_CA_CERTS` pointing to your `.pem` CA bundle |
+| Multi-second pause on startup in air-gapped networks | Background GitHub Releases update check timing out (6s) | Set `export MIZAR_OFFLINE=1` or `export MIZAR_SKIP_VERSION_CHECK=1` |
 
-## 2. Gateway 400s, Truncation & Loops
+</div>
 
-When routing through OneAPI, LiteLLM, vLLM, Ollama, or custom OpenAI-compatible proxies:
+## 2. Gateway Compat 400s, Truncation & Loops
 
-- **Gateway rejects `developer` role**: Set `"supportsDeveloperRole": false` inside `compat`.
-- **Gateway rejects `stream_options` / `include_usage`**: Set `"supportsUsageInStreaming": false`.
-- **Gateway rejects `max_completion_tokens` or `max_output_tokens`**: Set `"maxTokensField": "max_tokens"` and `"supportsMaxOutputTokens": false`.
-- **Reasoning endpoint rejects `temperature` / `reasoning_effort`**: Disable via `"supportsTemperature": false` or `"supportsReasoningEffort": false`.
-- **`exec` exits `3` with `code=max_tokens`**: Response hit output token ceiling; raise `--max-tokens` or `models[].maxTokens`.
-- **`repeat-tool-guard` alerts fire repeatedly**: Press `Ctrl+T` to inspect `/trace` Hotspots & Inspector for repeated validation errors or missing paths.
+When using gateways or local servers (OneAPI, LiteLLM, vLLM, Ollama), tune `provider.compat` or `model.compat` (full table in [Models & Compat](/en/reference/models/)):
 
-## 3. JSONL Persistence, Blobs & Tool Installation
+<div data-table-nowrap="first-column">
 
-- **Startup or exit persistence errors (`code=storage` / TUI error banner)**: Check permissions on `~/.mizar/sessions`, redirect via `MIZAR_SESSIONS_DIR` or `settings.json` `sessionsDir`, or run with `--no-persist` / `MIZAR_SESSIONS_DIR=memory` in ephemeral environments.
-- **Missing image blob warning on session resume (`-s <id>` / `-r`)**: If a file under `blobs/<sha256>` was deleted, the tolerant JSONL loader warns and strips only the missing attachment while recovering the rest of the session cleanly.
-- **Unpaired `tool_call` from a past crash**: `/tree` forking and `-s <id>` resume automatically synthesize healing results on replay.
-- **Missing `rg` or slow GitHub download**: Interactive TUI auto-installs `rg`/`fd` on demand (or run `mizar install-tools --force`); headless `exec` uses only locally available binaries. Slow/stalled downloads fall back to `https://ghfast.top` by default; set `MIZAR_OFFLINE=1` in air-gapped networks.
+| Symptom / Error | Fix |
+| :--- | :--- |
+| Gateway rejects `developer` role | Set `"supportsDeveloperRole": false` to fall back to `system` |
+| Gateway rejects `stream_options` / `include_usage` | Set `"supportsUsageInStreaming": false` |
+| Unrecognized `max_completion_tokens` or `max_output_tokens` | Set `"maxTokensField": "max_tokens"` and `"supportsMaxOutputTokens": false` |
+| Reasoning model rejects `temperature` or `reasoning_effort` | Set `"supportsTemperature": false` or `"supportsReasoningEffort": false` as needed |
+| `exec` exits with `code=max_tokens` (exit code `3`) | Output hit the per-step cap; raise `--max-tokens` or `maxTokens` in `models.json` |
+| Turn interrupted by network drop or accidental `Esc` | Press `Enter` on an empty TUI prompt (or call `turn.resume` in Bridge) to continue on the original turn ID, reusing committed tool results |
+| Repeated `repeat-tool-guard` warnings | Open `Ctrl+T` → Hotspots / Inspector to check for validation errors, missing paths, or malformed gateway tool responses |
 
-## 4. MCP, `codemode` & Instructions
+</div>
 
-- **Only a minimal toolset appears by default, or MCP tools are hidden from top-level schemas**: `MinimalCoding` exposes `read`, `bash`, `edit`, and `write` by default (plus `job` in writable mode and always-available `handoff`), while `codemode` stays dormant unless activated via `--tools codemode`, `codemode.enabled`, or MCP `codemode` servers (`autoEnableCodemode: true`). Inspect live tool tiers with `/tools` and server states with `/mcp`, or set `"exposure": "direct"` selectively in `mcp.json`.
-- **`codemode` 120s timeout**: Long builds/test suites inside a JS script should invoke standalone `bash` (up to `600s` in foreground, or `background: true` / `yieldMs` paired with `job` for incremental log reading and bounded waiting) or raise `codemode.timeoutMs` in `settings.json`. To turn off `codemode`, add `"codemode"` to `disabledPlugins`.
-- **Subdirectory `AGENTS.md` edit not visible mid-session**: `mizar-instructions` loads statically at startup for KV-cache stability. Restart the session and run `/instructions` to verify loaded files and `maxBytes` eviction order.
+## 3. Persistence, Session Locks & Search Tools
 
-## 5. Terminal Colors, Clipboard & Selection
+<div data-table-nowrap="first-column">
 
-- **Degraded colors in terminal/CI**: Ensure `COLORTERM=truecolor` is exported or switch via `/theme ansi16`; hide Nerd Font icons with `MIZAR_TUI_PILL_ICONS=0`.
-- **Prefer native terminal selection over in-app mouse selection**: The TUI enables pane-scoped mouse selection (with bidirectional edge auto-scroll and `Shift+Click` cross-screen extension) by default; press **`F2`** (`/mouse`) to pause mouse capture for native terminal selection.
-- **Red JSON config banner on startup**: Mizar requires strict JSON — strip `//` comments and trailing commas from `settings.json`, `models.json`, and `mcp.json`.
+| Symptom | Fix |
+| :--- | :--- |
+| Storage error on startup or exit (`code=storage` / TUI error banner) | Verify permissions and disk space in `~/.mizar/sessions`, redirect via `MIZAR_SESSIONS_DIR`, or pass `--no-persist` for memory-only mode |
+| `persistence.session_busy` write lock error | Another process holds the OS `flock` lease on that `.jsonl` file; close the other process or call `session.unload` in Bridge |
+| Missing image blob warnings when loading old sessions | The tolerant reader drops only the missing attachment with a warning; conversation text and intact blobs still load cleanly |
+| Crash left an unpaired `tool_call` | Resuming with `-s <ID>` or forking via `/tree` automatically repairs orphaned calls with placeholder results |
+| Missing `rg` / `fd` or slow download | Run `mizar install-tools --force`; slow GitHub connections fall back to `https://ghfast.top` automatically (use `MIZAR_OFFLINE=1` when offline) |
+
+</div>
+
+## 4. MCP, `codemode`, Instructions & Model Prompts
+
+- **MCP tools missing from Turn-0 declarations**: `MinimalCoding` is the default preset and MCP tools default to `Codemode` lazy exposure. Check `/mcp` and `/tools`, or mark frequent tools `"exposure": "direct"` in `mcp.json`.
+- **`codemode` 120s timeout**: long builds or test suites ran inside a script. Run long-running commands via `bash` (up to `600s` foreground, or backgrounded and monitored via `job`), increase `codemode.timeoutMs`, or disable `"codemode"` in `disabledPlugins`.
+- **Edits to `AGENTS.md` or `~/.mizar/prompt/<id>.md` not taking effect live**: both `mizar-instructions` and `mizar-model-prompts` load once at startup with no hot reload to preserve KV Cache stability. Start a new session and run `/instructions` to verify loaded files.
+
+## 5. Terminal Display, Selection & Config JSON
+
+- **Broken colors or missing pill icons**: export `COLORTERM=truecolor` or switch via `/theme ansi16`; disable pill icons with `MIZAR_TUI_PILL_ICONS=0`.
+- **Need native terminal text selection**: TUI captures mouse selection by default (with edge auto-scroll and `Shift+Click` extend). Press **`F2`** or run `/mouse` to pause mouse capture temporarily.
+- **Startup JSON parse warning banner**: Mizar uses strict JSON; remove `//` comments and trailing commas from `settings.json`, `models.json`, and `mcp.json`.

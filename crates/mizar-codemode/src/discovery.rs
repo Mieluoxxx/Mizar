@@ -121,7 +121,7 @@ pub(super) fn api(
     name: &str,
     page: usize,
     full: bool,
-) -> String {
+) -> Result<String, String> {
     let (catalog, view) = callable_catalog(rt, session);
     let tools = catalog.tools();
     let name = clean(name);
@@ -146,7 +146,7 @@ pub(super) fn api(
                 _ => (),
             }
         }
-        return index.into_iter().collect::<Vec<_>>().join("\n");
+        return Ok(index.into_iter().collect::<Vec<_>>().join("\n"));
     }
     let key = loose(name);
     let mut namespaces = view.namespaces.iter().filter(|(n, _)| loose(n) == key);
@@ -172,15 +172,17 @@ pub(super) fn api(
                 .join("\n");
         }
         let ns = tools[ids[0]].namespace.as_ref().unwrap();
-        return format!(
+        return Ok(format!(
             "{} ({page}/{pages}; api(\"{name}\", {{page: N}}))\n{}\n{}\n{body}",
             ns.name,
             ns.description.as_deref().unwrap_or_default(),
             ns.instructions.as_deref().unwrap_or_default()
-        );
+        ));
     }
     if let Some(id) = view.resolve(name) {
-        return signatures(tools, &[id], true, full);
+        return Ok(signatures(tools, &[id], true, full));
     }
-    format!("Unknown or ambiguous tool or namespace {name:?}; see api()")
+    Err(format!(
+        "Unknown or ambiguous tool or namespace {name:?}; see api()"
+    ))
 }

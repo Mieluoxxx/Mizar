@@ -27,7 +27,7 @@ pub fn create_job_tool(registry: Arc<JobRegistry>) -> ToolDefinition {
                 "id": { "type": "string", "description": "Job ID returned by bash in background mode" },
                 "offset": { "type": "integer", "minimum": 0, "description": "Absolute byte offset in redacted UTF-8 log (default 0)" },
                 "limit": { "type": "integer", "minimum": 4, "maximum": 262144, "description": "Page size in bytes (default 16 KiB, 4 B to 256 KiB)" },
-                "timeout": { "type": "number", "minimum": 0, "maximum": 60, "description": "Wait timeout in seconds (default 30, max 60; 0 checks once)" },
+                "timeoutMs": { "type": "number", "minimum": 0, "maximum": 60000, "default": 30000, "description": "Wait in milliseconds (0 checks once). Expiry leaves the job running." },
                 "match": { "type": "string", "minLength": 1, "maxLength": 1024, "description": "Literal UTF-8 text to match from offset, up to 1024 bytes" }
             },
             "required": ["action"]
@@ -279,7 +279,7 @@ pub(crate) static JOB_ACTIONS: LazyLock<ToolOverloads> = LazyLock::new(|| {
             ),
             variant(
                 "wait",
-                &["offset", "limit", "timeout", "match"],
+                &["offset", "limit", "timeoutMs", "match"],
                 json!({"allOf":[snapshot, page, wait]}),
             ),
             variant(

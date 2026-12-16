@@ -51,6 +51,7 @@ pub const EVENT_AGENT_STEP_START: &str = "agent/step-start";
 pub const EVENT_AGENT_STEP_FIRST_TOKEN: &str = "agent/step-first-token";
 pub const EVENT_AGENT_STEP_END: &str = "agent/step-end";
 pub const EVENT_AGENT_STEER: &str = "agent/steer";
+pub const EVENT_AGENT_STEER_RETURNED: &str = "agent/steer-returned";
 
 fn ensure_environment_context(session: &Arc<Session>) {
     if session.has_visible_context_notice(ENVIRONMENT_CONTEXT_SOURCE) {
@@ -165,7 +166,20 @@ pub struct AgentPreStepEvent {
     pub cancel: CancellationToken,
 }
 
-/// 当单步所有工具批次执行完毕、结果全部落盘后派发（供 `handoff` 在无悬挂工具调用的安全边界封存段）。
+/// 单步内一次工具调用的执行观测摘要，随 `EVENT_AGENT_POST_TOOLS` 广播给步级后处理插件。
+#[derive(Debug, Clone)]
+pub struct StepToolOutcome {
+    pub call_id: String,
+    pub name: String,
+    pub arguments: String,
+    pub is_error: bool,
+    pub blocked: bool,
+    pub skip_repeat_count: bool,
+    /// 仅在 `is_error == true` 时保留截断后的错误正文摘要，供空转守卫做错误族归一化。
+    pub error_summary: Option<String>,
+}
+
+/// 当单步所有工具批次执行完毕、结果全部落盘后派发（供 `handoff` 原子封存与步级空转守卫观测）。
 #[derive(Clone)]
 pub struct AgentPostToolsEvent {
     pub session: Arc<Session>,
@@ -173,6 +187,7 @@ pub struct AgentPostToolsEvent {
     pub step: usize,
     pub provider: Option<String>,
     pub model: Option<String>,
+    pub outcomes: Vec<StepToolOutcome>,
 }
 
 /// 当模型调用遭遇上下文窗口溢出或隐性连续截断时发出（`serial` 派发，返回 `Some(true)` 表示已释放空间并允许当前步重试）。
@@ -247,6 +262,13 @@ pub struct AgentSteerEvent {
     pub session_id: String,
 }
 
+/// 回合提前结束（报错、取消、让出或达到步数上限）时退回尚未注入的步间插话，防止用户输入静默丢失。
+#[derive(Clone)]
+pub struct AgentSteerReturnedEvent {
+    pub session: Arc<Session>,
+    pub steers: Vec<SteerInput>,
+}
+
 #[derive(Clone)]
 pub struct AgentToolResultEvent {
     pub session: Arc<Session>,
@@ -290,6 +312,8 @@ pub struct AgentTurnInputEvent {
     pub session: Arc<Session>,
     pub turn: u64,
     pub seq: u64,
+    pub text: String,
+    pub is_steer: bool,
     pub metadata: Option<Value>,
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -398,6 +422,16 @@ pub struct TurnRunReport {
     pub steps: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoverableTurn {
+    /// 可恢复的原回合号（运行时控制恢复时沿用，不创建新 Turn）。
+    pub turn: u64,
+    /// 该回合已执行到的最大步数（恢复后步骤号从此续接）。
+    pub last_step: usize,
+    /// 中断前已写入会话但尚未落盘 `ToolResult` 的悬空工具调用。
+    pub unconfirmed_tool_calls: Vec<ToolCall>,
+}
+
 #[derive(Debug, Error)]
 pub enum AgentError {
     #[error("{source}")]
@@ -410,6 +444,11 @@ pub enum AgentError {
     Llm(#[from] LlmError),
     #[error("session \"{session_id}\" is already running")]
     SessionBusy {
+        session_id: String,
+        trace_id: String,
+    },
+    #[error("session \"{session_id}\" has no recoverable interrupted turn")]
+    NotRecoverable {
         session_id: String,
         trace_id: String,
     },
@@ -447,6 +486,13 @@ impl AgentError {
         }
     }
 
+    pub fn not_recoverable(session_id: impl Into<String>) -> Self {
+        Self::NotRecoverable {
+            session_id: session_id.into(),
+            trace_id: next_error_trace_id(),
+        }
+    }
+
     pub fn is_cancelled(&self) -> bool {
         matches!(self, Self::Llm(err) if err.code == LlmErrorCode::Cancelled)
     }
@@ -468,6 +514,16 @@ impl ToDiagnostic for AgentError {
                 .with_ctx("sessionId", session_id.clone())
                 .with_hint(
                     "Wait for the active turn on this session to complete or cancel it first.",
+                ),
+            Self::NotRecoverable {
+                session_id,
+                trace_id,
+            } => ErrorDiagnostic::new("agent.not_recoverable", self.to_string())
+                .with_trace_id(trace_id.clone())
+                .with_retryable(false)
+                .with_ctx("sessionId", session_id.clone())
+                .with_hint(
+                    "Only an unexpectedly interrupted turn with pending context can be resumed.",
                 ),
             Self::Persistence { source, trace_id } => {
                 source.to_diagnostic().with_trace_id(trace_id.clone())
@@ -516,6 +572,15 @@ impl SessionLockGuard {
         {
             st.accepting_steer = false;
         }
+    }
+
+    fn stop_accepting_and_drain_steers(&self) -> Vec<SteerInput> {
+        let mut active = self.active_sessions.lock().unwrap();
+        let Some(st) = active.get_mut(&self.session_id) else {
+            return Vec::new();
+        };
+        st.accepting_steer = false;
+        st.steers.drain(..).collect()
     }
 }
 
@@ -904,6 +969,13 @@ fn tool_call_diagnostic(
         .with_ctx("callId", call.id.clone())
 }
 
+enum TurnMode {
+    New(String),
+    Resume,
+}
+
+const RESUME_INTERRUPTED_REMINDER: &str = "<system-reminder>当前回合因意外中断已由运行时恢复，沿用原 turn 与已提交的工具结果；中断时尚未完成的内容未写入上下文。请直接从现有进度继续完成原任务，避免重复执行有副作用的操作（如写入/修改文件、变更命令、外部请求等）；若无法确认某项操作在中断前是否已生效，请先通过只读方式核实当前状态，再决定是否重试。</system-reminder>";
+
 pub struct AgentLoop {
     ctx: Context,
     config: AgentLoopConfig,
@@ -970,6 +1042,106 @@ impl AgentLoop {
         true
     }
 
+    /// 检查会话末尾是否处于「意外中断且可恢复」状态。
+    ///
+    /// 仅当最后一轮以 `error` 结束或进程异常退出留下未闭合 `TurnStart`，且可见历史仍保留
+    /// 待推进上下文（用户输入、已提交工具结果或待核实的悬空工具调用）时返回 `Some`。
+    pub fn inspect_recoverable_turn(session: &Session) -> Option<RecoverableTurn> {
+        session.with_visible_projection(|log, visible_indices, _, _| {
+            let mut last_turn_start: Option<(usize, u64)> = None;
+            for (idx, entry) in log.iter().enumerate() {
+                if let SessionEvent::Trace {
+                    detail: SessionTraceEvent::TurnStart { turn },
+                } = &entry.event
+                {
+                    last_turn_start = Some((idx, *turn));
+                }
+            }
+            let (start_idx, turn) = last_turn_start?;
+
+            let mut last_turn_end_reason: Option<&str> = None;
+            let mut last_step = 0usize;
+            let mut has_turn_user_input = false;
+            for entry in &log[start_idx + 1..] {
+                match &entry.event {
+                    SessionEvent::User { .. } => {
+                        has_turn_user_input = true;
+                    }
+                    SessionEvent::Trace {
+                        detail: SessionTraceEvent::TurnEnd { turn: t, reason },
+                    } if *t == turn => {
+                        last_turn_end_reason = Some(reason.as_str());
+                    }
+                    SessionEvent::Trace {
+                        detail: SessionTraceEvent::StepStart { turn: t, step, .. },
+                    } if *t == turn => {
+                        last_step = last_step.max(*step);
+                    }
+                    _ => {}
+                }
+            }
+
+            if !has_turn_user_input {
+                return None;
+            }
+            if let Some(reason) = last_turn_end_reason
+                && !matches!(reason, "error" | "cancelled")
+            {
+                return None;
+            }
+
+            let mut unconfirmed_tool_calls: Vec<ToolCall> = Vec::new();
+            let mut last_dialog_is_plain_assistant = false;
+            let mut saw_dialog_entry = false;
+            for &idx in visible_indices {
+                match &log[idx].event {
+                    SessionEvent::User { .. }
+                    | SessionEvent::ContextNotice { .. }
+                    | SessionEvent::Handoff { .. } => {
+                        saw_dialog_entry = true;
+                        last_dialog_is_plain_assistant = false;
+                    }
+                    SessionEvent::BashExecution {
+                        exclude_from_context,
+                        ..
+                    } if !exclude_from_context => {
+                        saw_dialog_entry = true;
+                        last_dialog_is_plain_assistant = false;
+                    }
+                    SessionEvent::Assistant { blocks, .. } => {
+                        saw_dialog_entry = true;
+                        let mut has_tools = false;
+                        for block in blocks {
+                            if let Some(call) = block.to_tool_call() {
+                                has_tools = true;
+                                unconfirmed_tool_calls.push(call);
+                            }
+                        }
+                        last_dialog_is_plain_assistant = !has_tools;
+                    }
+                    SessionEvent::ToolResult { tool_call_id, .. } => {
+                        saw_dialog_entry = true;
+                        unconfirmed_tool_calls.retain(|c| c.id != *tool_call_id);
+                        last_dialog_is_plain_assistant = false;
+                    }
+                    _ => {}
+                }
+            }
+
+            if !saw_dialog_entry
+                || (unconfirmed_tool_calls.is_empty() && last_dialog_is_plain_assistant)
+            {
+                return None;
+            }
+
+            Some(RecoverableTurn {
+                turn,
+                last_step,
+                unconfirmed_tool_calls,
+            })
+        })
+    }
+
     /// 跑一次：用户输入 → [调模型 → 有工具调用就执行 → 结果写回会话 → 再调模型] → 最终回答。
     /// 过程中发出 `agent/*` 事件，网页端、TUI 和轨迹检测插件靠它们拿到实时流和生命周期边界。
     pub async fn run(
@@ -1003,11 +1175,54 @@ impl AgentLoop {
         cancel: CancellationToken,
         options: RunOptions,
     ) -> Result<TurnRunReport, AgentError> {
+        self.execute_turn(session, TurnMode::New(input.into()), cancel, options)
+            .await
+    }
+
+    /// 运行时恢复控制：沿用意外中断的原 `turn` 与既有上下文继续推进，不插入用户消息也不创建新 Turn。
+    pub async fn resume_turn_with_options(
+        &self,
+        session: Arc<Session>,
+        cancel: CancellationToken,
+        options: RunOptions,
+    ) -> Result<String, AgentError> {
+        self.resume_turn_with_report(session, cancel, options)
+            .await
+            .map(|report| report.text)
+    }
+
+    /// 运行时恢复控制并返回完整收尾报告。
+    pub async fn resume_turn_with_report(
+        &self,
+        session: Arc<Session>,
+        cancel: CancellationToken,
+        options: RunOptions,
+    ) -> Result<TurnRunReport, AgentError> {
+        self.execute_turn(session, TurnMode::Resume, cancel, options)
+            .await
+    }
+
+    async fn execute_turn(
+        &self,
+        session: Arc<Session>,
+        mode: TurnMode,
+        cancel: CancellationToken,
+        options: RunOptions,
+    ) -> Result<TurnRunReport, AgentError> {
         let session_lock = self.lock_session(&session.id)?;
         let res = self
-            .run_turn_locked(Arc::clone(&session), input, cancel, options, &session_lock)
+            .run_turn_locked(Arc::clone(&session), mode, cancel, options, &session_lock)
             .await;
-        session_lock.stop_accepting_steer();
+        let returned_steers = session_lock.stop_accepting_and_drain_steers();
+        if !returned_steers.is_empty() {
+            self.ctx.emit(
+                EVENT_AGENT_STEER_RETURNED,
+                AgentSteerReturnedEvent {
+                    session: Arc::clone(&session),
+                    steers: returned_steers,
+                },
+            );
+        }
         let flush_res = session.flush_async().await;
         let final_res = match (res, flush_res) {
             (Ok(report), Ok(())) => Ok(report),
@@ -1031,7 +1246,7 @@ impl AgentLoop {
     async fn run_turn_locked(
         &self,
         session: Arc<Session>,
-        input: impl Into<String>,
+        mode: TurnMode,
         cancel: CancellationToken,
         options: RunOptions,
         session_lock: &SessionLockGuard,
@@ -1050,50 +1265,93 @@ impl AgentLoop {
         let temperature = options.temperature.or(self.config.temperature);
         let reasoning_effort = options.reasoning_effort.or(self.config.reasoning_effort);
 
-        let turn = session.next_turn();
-        session.append_trace(SessionTraceEvent::TurnStart { turn });
-        self.ctx.emit(
-            EVENT_AGENT_TURN_START,
-            AgentTurnStartEvent {
-                session: Arc::clone(&session),
-                turn,
-                ts_ms: now_millis(),
-            },
-        );
-        let mut turn_guard = TurnGuard {
-            ctx: self.ctx.clone(),
-            session: Arc::clone(&session),
-            turn,
-            reason: TurnEndReason::Cancelled,
-        };
-        let input_text = input.into();
-        ensure_environment_context(&session);
-        let _ = self
-            .ctx
-            .serial::<AgentPrepareTurnEvent, ()>(
-                EVENT_AGENT_PREPARE_TURN,
-                AgentPrepareTurnEvent {
+        let (turn, base_step, is_resume, mut turn_guard) = match mode {
+            TurnMode::New(input_text) => {
+                let turn = session.next_turn();
+                session.append_trace(SessionTraceEvent::TurnStart { turn });
+                self.ctx.emit(
+                    EVENT_AGENT_TURN_START,
+                    AgentTurnStartEvent {
+                        session: Arc::clone(&session),
+                        turn,
+                        ts_ms: now_millis(),
+                    },
+                );
+                let turn_guard = TurnGuard {
+                    ctx: self.ctx.clone(),
                     session: Arc::clone(&session),
                     turn,
-                    input: options.prepare_input.unwrap_or_else(|| input_text.clone()),
-                    cancel: cancel.clone(),
-                },
-            )
-            .await;
-        if cancel.is_cancelled() {
-            return Err(AgentError::Llm(LlmError::cancelled()));
-        }
-        self.record_turn_input(
-            &session,
-            turn,
-            &provider,
-            &model,
-            SteerInput {
-                input: input_text,
-                images: options.images,
-                metadata: options.metadata,
-            },
-        );
+                    reason: TurnEndReason::Cancelled,
+                };
+                ensure_environment_context(&session);
+                let _ = self
+                    .ctx
+                    .serial::<AgentPrepareTurnEvent, ()>(
+                        EVENT_AGENT_PREPARE_TURN,
+                        AgentPrepareTurnEvent {
+                            session: Arc::clone(&session),
+                            turn,
+                            input: options.prepare_input.unwrap_or_else(|| input_text.clone()),
+                            cancel: cancel.clone(),
+                        },
+                    )
+                    .await;
+                if cancel.is_cancelled() {
+                    return Err(AgentError::Llm(LlmError::cancelled()));
+                }
+                self.record_turn_input(
+                    &session,
+                    turn,
+                    &provider,
+                    &model,
+                    SteerInput {
+                        input: input_text,
+                        images: options.images,
+                        metadata: options.metadata,
+                    },
+                    false,
+                );
+                (turn, 0usize, false, turn_guard)
+            }
+            TurnMode::Resume => {
+                let recovery = Self::inspect_recoverable_turn(&session)
+                    .ok_or_else(|| AgentError::not_recoverable(&session.id))?;
+                let turn = recovery.turn;
+                let turn_guard = TurnGuard {
+                    ctx: self.ctx.clone(),
+                    session: Arc::clone(&session),
+                    turn,
+                    reason: TurnEndReason::Cancelled,
+                };
+                if cancel.is_cancelled() {
+                    return Err(AgentError::Llm(LlmError::cancelled()));
+                }
+                ensure_environment_context(&session);
+                // 若上次进程/循环在工具执行中途崩溃，绝不自动重放未确认的工具调用；
+                // 为悬空调用写入明确诊断结果，交由模型先核实当前状态再决定是否重试。
+                for pending in &recovery.unconfirmed_tool_calls {
+                    let diag = tool_call_diagnostic(
+                        "tool.interrupted_unconfirmed",
+                        format!(
+                            "Tool '{}' was interrupted before a result was committed; its side effects are unconfirmed",
+                            pending.name
+                        ),
+                        &session.id,
+                        pending,
+                    )
+                    .with_hint(
+                        "Do not blindly repeat side-effecting operations. Verify current state with read-only inspection first before deciding whether to retry.",
+                    );
+                    self.record_tool_result(
+                        &session,
+                        pending,
+                        ToolResult::from_diagnostic(diag),
+                        None,
+                    );
+                }
+                (turn, recovery.last_step, true, turn_guard)
+            }
+        };
         self.ctx.emit(
             EVENT_AGENT_STATUS,
             AgentStatusEvent {
@@ -1132,7 +1390,7 @@ impl AgentLoop {
             .copied()
             .unwrap_or(0);
         let final_text = loop {
-            let step = steps_executed + 1;
+            let step = base_step + steps_executed + 1;
             if cancel.is_cancelled() {
                 turn_guard.set_reason(TurnEndReason::Cancelled);
                 return Err(AgentError::Llm(LlmError::cancelled()));
@@ -1230,6 +1488,9 @@ impl AgentLoop {
                 );
                 messages.extend_from_slice(history.messages());
                 // 仅追加到请求副本，既不污染历史，也不改动工具声明和前缀。
+                if is_resume && steps_executed == 1 {
+                    messages.push(Message::user(RESUME_INTERRUPTED_REMINDER).into());
+                }
                 if landing {
                     messages.push(Message::user("<system-reminder>预算已到，停止工具调用。请输出可续跑的阶段性交接总结：已完成、当前停点、未尽事项及下一步。</system-reminder>").into());
                 } else if max_steps.is_some_and(|limit| limit >= 3 && requests == limit - 1) {
@@ -1383,9 +1644,7 @@ impl AgentLoop {
                 }
                 if let Some(err) = error {
                     if err.code == LlmErrorCode::Cancelled {
-                        if cancel.is_cancelled() {
-                            flush_interrupted_assistant(&session, blocks, usage);
-                        }
+                        // 中断时尚未生成完整的内容不写入会话上下文，保证空 Enter 恢复时上下文干净一致。
                         step_guard.finish(StepOutcome::Cancelled, usage);
                         turn_guard.set_reason(TurnEndReason::Cancelled);
                     } else {
@@ -1447,7 +1706,7 @@ impl AgentLoop {
             if calls.is_empty() {
                 if let Some(steers) = session_lock.try_finish_or_drain() {
                     for steer in steers {
-                        self.record_turn_input(&session, turn, &provider, &model, steer);
+                        self.record_turn_input(&session, turn, &provider, &model, steer, true);
                     }
                     let _ = self
                         .ctx
@@ -1459,6 +1718,7 @@ impl AgentLoop {
                                 step,
                                 provider: provider.clone(),
                                 model: model.clone(),
+                                outcomes: Vec::new(),
                             },
                         )
                         .await;
@@ -1484,6 +1744,7 @@ impl AgentLoop {
             }
 
             let mut yielded = false;
+            let mut step_outcomes = Vec::with_capacity(calls.len());
             let batches = partition_tool_batches(&tools, calls);
             for (batch_idx, batch) in batches.iter().enumerate() {
                 if cancel.is_cancelled() {
@@ -1491,7 +1752,7 @@ impl AgentLoop {
                     turn_guard.set_reason(TurnEndReason::Cancelled);
                     return Err(AgentError::Llm(LlmError::cancelled()));
                 }
-                yielded |= self
+                let (batch_yielded, batch_outcomes) = self
                     .execute_tool_batch(
                         &session,
                         &tools,
@@ -1502,6 +1763,8 @@ impl AgentLoop {
                         &cancel,
                     )
                     .await;
+                yielded |= batch_yielded;
+                step_outcomes.extend(batch_outcomes);
             }
 
             let _ = self
@@ -1514,6 +1777,7 @@ impl AgentLoop {
                         step,
                         provider: provider.clone(),
                         model: model.clone(),
+                        outcomes: step_outcomes,
                     },
                 )
                 .await;
@@ -1534,7 +1798,7 @@ impl AgentLoop {
             }
 
             for steer in session_lock.drain_steers() {
-                self.record_turn_input(&session, turn, &provider, &model, steer);
+                self.record_turn_input(&session, turn, &provider, &model, steer, true);
             }
         };
 
@@ -1574,8 +1838,10 @@ impl AgentLoop {
         provider: &Option<String>,
         model: &Option<String>,
         input: SteerInput,
+        is_steer: bool,
     ) {
         let metadata = input.metadata.clone();
+        let text = input.input.clone();
         let seq = session.append_returning_seq(SessionEvent::user_with_metadata(
             input.input,
             input.images,
@@ -1587,6 +1853,8 @@ impl AgentLoop {
                 session: Arc::clone(session),
                 turn,
                 seq,
+                text,
+                is_steer,
                 metadata,
                 provider: provider.clone(),
                 model: model.clone(),
@@ -1624,6 +1892,7 @@ impl AgentLoop {
         }
         session.append(SessionEvent::ToolResult {
             tool_call_id: call.id.clone(),
+            nested_calls: result.nested_calls,
             name: call.name.clone(),
             content: result.content,
             images: result.images,
@@ -1656,7 +1925,7 @@ impl AgentLoop {
         turn: u64,
         step: usize,
         cancel: &CancellationToken,
-    ) -> bool {
+    ) -> (bool, Vec<StepToolOutcome>) {
         let mut results: Vec<Option<(ToolResult, u64)>> = vec![None; batch.len()];
         let mut futs = Vec::new();
         let mut fut_indices = Vec::new();
@@ -1684,9 +1953,13 @@ impl AgentLoop {
                     &session.id,
                     call,
                 )
-                .with_hint(
-                    "Call `tool_search` to activate deferred tools, or choose a tool from the active tool list.",
-                ))
+                .with_hint(if declared_names.contains("tool_search") {
+                    "Call `tool_search` to activate deferred tools, or choose a tool from the active tool list."
+                } else if declared_names.contains("codemode") {
+                    "Use await api() inside codemode to discover callable tools."
+                } else {
+                    "Choose a tool from the active tool list."
+                }))
             } else {
                 parse_tool_arguments(&call.name, &call.arguments).map_err(|msg| {
                     // 畸形工具参数不再吞成 `{}`，直接返回校验错误供模型自我修正重试。
@@ -1763,12 +2036,24 @@ impl AgentLoop {
         }
 
         let mut yielded = false;
+        let mut outcomes = Vec::with_capacity(batch.len());
         for (call, slot) in batch.iter().zip(results) {
             let (result, duration_ms) = slot.expect("tool result populated");
             yielded |= result.yield_turn;
+            outcomes.push(StepToolOutcome {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+                is_error: result.is_error,
+                blocked: result.blocked,
+                skip_repeat_count: result.skip_repeat_count,
+                error_summary: result
+                    .is_error
+                    .then(|| result.content.chars().take(256).collect()),
+            });
             self.record_tool_result(session, call, result, Some(duration_ms));
         }
-        yielded
+        (yielded, outcomes)
     }
 }
 

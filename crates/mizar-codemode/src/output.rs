@@ -6,12 +6,12 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
 
 use mizar_tools::truncate::{
-    DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, create_temp_output_file_sync, format_size,
-    slice_utf8_head, slice_utf8_tail, truncate_head,
+    DEFAULT_MAX_LINES, create_temp_output_file_sync, slice_utf8_head, slice_utf8_tail,
 };
 
+const MAX_INLINE_BYTES: usize = 8 * 1024;
 // An extra scalar distinguishes an exact fit from a line crossing the byte boundary.
-const PREFIX_BYTES: usize = DEFAULT_MAX_BYTES + 4;
+const PREFIX_BYTES: usize = MAX_INLINE_BYTES + 4;
 
 struct ScratchPath(PathBuf);
 impl Drop for ScratchPath {
@@ -78,10 +78,10 @@ impl ScriptLogs {
             if self.has_lines {
                 self.tail.push_back(b'\n');
             }
-            let keep = DEFAULT_MAX_BYTES.saturating_sub(line.len());
+            let keep = MAX_INLINE_BYTES.saturating_sub(line.len());
             self.tail.drain(..self.tail.len().saturating_sub(keep));
             self.tail
-                .extend(&line.as_bytes()[line.len().saturating_sub(DEFAULT_MAX_BYTES)..]);
+                .extend(&line.as_bytes()[line.len().saturating_sub(MAX_INLINE_BYTES)..]);
             let _ = spill.sender.send(line);
         }
         self.has_lines = true;
@@ -110,11 +110,10 @@ impl ScriptLogs {
         }
         // The tool runtime prepends a one-line diagnostic to failed results.
         let max_lines = DEFAULT_MAX_LINES - usize::from(failed);
-        let max_bytes = DEFAULT_MAX_BYTES - if failed { 96 } else { 0 };
-        let trunc = truncate_head(&head, max_lines, max_bytes);
-        if !trunc.truncated {
+        let max_bytes = MAX_INLINE_BYTES - if failed { 96 } else { 0 };
+        if head.len() <= max_bytes && head.matches('\n').count() < max_lines {
             return ScriptOutput {
-                content: trunc.content,
+                content: head,
                 truncated: false,
                 log_lines: if failed {
                     self.prefix.lines().count()
@@ -133,25 +132,25 @@ impl ScriptLogs {
         let saved = path
             .map(|p| format!(" Full output saved to: {}", p.display()))
             .unwrap_or_default();
+        let footer = format!("\n\n[Truncated.{saved}]");
+        let lines = max_lines - footer.matches('\n').count();
         if !failed {
+            // Keep a useful preview even when the return value is one long line.
+            let preview = slice_utf8_head(&head, max_bytes.saturating_sub(footer.len()));
+            let preview = preview
+                .match_indices('\n')
+                .nth(lines - 1)
+                .map_or(preview, |(end, _)| &preview[..end]);
             return ScriptOutput {
-                content: format!(
-                    "{}\n\n[Truncated to {} lines / {}.{}]",
-                    trunc.content,
-                    trunc.output_lines,
-                    format_size(DEFAULT_MAX_BYTES),
-                    saved
-                ),
+                content: format!("{preview}{footer}"),
                 truncated: true,
                 log_lines: 0,
             };
         }
 
         // A full, unbounded exception (after) belongs only in the archive on overflow.
-        let footer = format!("\n\n[Truncated.{saved}]");
         let bytes = max_bytes.saturating_sub(before.len() + footer.len());
-        let lines =
-            max_lines.saturating_sub(before.matches('\n').count() + footer.matches('\n').count());
+        let lines = lines.saturating_sub(before.matches('\n').count());
         let logs = if self.has_lines {
             self.failure_logs(bytes, lines)
         } else {

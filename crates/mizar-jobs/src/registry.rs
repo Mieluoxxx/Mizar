@@ -941,6 +941,9 @@ pub fn parse_job_args(args: &Value) -> Result<JobAction, String> {
         .iter()
         .find(|v| v.value == action)
         .ok_or_else(|| format!("Unknown job action: {action}"))?;
+    if action == "wait" && obj.contains_key("timeout") {
+        return Err("Unknown job.wait parameter 'timeout'. Use timeoutMs (milliseconds).".into());
+    }
     for key in obj.keys() {
         if key != actions.discriminator
             && !variant.required.contains(&key.as_str())
@@ -961,14 +964,12 @@ pub fn parse_job_args(args: &Value) -> Result<JobAction, String> {
             limit: parse_limit(obj.get("limit"))?,
         }),
         "wait" => {
-            let timeout = match obj.get("timeout") {
-                None => 30.0,
-                Some(v) => v
-                    .as_f64()
-                    .ok_or_else(|| "timeout must be a number".to_string())?,
+            let timeout_ms = match obj.get("timeoutMs") {
+                None => 30_000.0,
+                Some(v) => v.as_f64().ok_or("timeoutMs must be a number")?,
             };
-            if !timeout.is_finite() || timeout < 0.0 || timeout > 60.0 {
-                return Err("timeout must be between 0 and 60 seconds".into());
+            if !(0.0..=60_000.0).contains(&timeout_ms) {
+                return Err("timeoutMs must be between 0 and 60000 milliseconds".into());
             }
             let matcher = match obj.get("match") {
                 None => None,
@@ -984,7 +985,7 @@ pub fn parse_job_args(args: &Value) -> Result<JobAction, String> {
             };
             Ok(JobAction::Wait {
                 id: id.ok_or_else(|| "Missing required parameter: id".to_string())?,
-                timeout,
+                timeout: timeout_ms / 1000.0,
                 offset: parse_offset(obj.get("offset"))?,
                 limit: parse_limit(obj.get("limit"))?,
                 matcher,

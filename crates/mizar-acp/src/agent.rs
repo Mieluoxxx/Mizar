@@ -253,10 +253,12 @@ impl AcpAgent {
             .get::<SystemPrompt>("systemPrompt")
             .ok_or_else(|| Error::internal_error().data("systemPrompt service unavailable"))?;
         let target_sid = session_id.to_owned();
-        let section = PromptSection::new_for_session(
+        let section = PromptSection::new_contextual(
             format!("acp-client-system-prompt-{session_id}"),
             90,
-            move |sid| (sid == Some(target_sid.as_str())).then(|| joined.clone()),
+            move |render_ctx| {
+                (render_ctx.session_id == Some(target_sid.as_str())).then(|| joined.clone())
+            },
         );
         Ok(Some(sys_prompt.section(section)))
     }

@@ -257,6 +257,10 @@ impl FilesystemSkillProvider {
 
     pub fn matches_mutation_path(&self, target: &Path, cwd: Option<&Path>) -> bool {
         let abs_target = canonical_or_raw(target);
+        // 技能目录可通过符号链接指向根目录外，目录中的 location 已是规范路径。
+        if self.headers.lock().unwrap().contains_key(&abs_target) {
+            return true;
+        }
         self.resolve_roots(cwd)
             .into_iter()
             .any(|root| is_potential_skill_path(&canonical_or_raw(&root.path), &abs_target))
