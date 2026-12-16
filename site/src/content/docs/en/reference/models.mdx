@@ -1,151 +1,196 @@
 ---
-title: models.json Routing & 18 Compat Flags
-description: Built-in provider resolution order, models.json schema, protocol adapters, all 18 CompatConfig flags, and provider recipes.
+title: Models & Compat
+description: Built-in provider resolution, models.json schema, protocol adapters, all 18 CompatConfig flags, and provider templates.
 group: reference
 order: 9
 ---
 
-`mizar-llm-router` maps `~/.mizar/models.json`, `<workspace>/.mizar/models.json`, environment variables, and CLI overrides onto four protocol adapters: `openai-completions`, `openai-responses`, `anthropic-messages`, and offline `mock`.
+`mizar-llm-router` maps `~/.mizar/models.json` (plus project `.mizar/models.json`), environment variables, and CLI flags onto three protocol adapters: `openai-completions`, `openai-responses`, and `anthropic-messages` (use `--mock` explicitly for offline demos). For quick setup, see [Configuration](/en/reference/config/); this page documents the full schema and all 18 compatibility flags.
 
-## Built-In Providers & Credential Precedence
+## Built-In Providers & Route Resolution
 
-Without any `models.json`, exporting a credential env var or passing CLI overrides immediately enables the four built-in providers:
+Without `models.json`, exporting the matching key enables four built-in providers directly:
 
-| Built-In `--provider` | Default Protocol | Default `baseUrl` | Default Model | Credential Resolution Order |
-| :--- | :--- | :--- | :--- | :--- |
-| `openai` | `openai-completions` | `https://api.openai.com/v1` | `gpt-4o` | `API_KEY` → `OPENAI_API_KEY` |
-| `openai-responses` | `openai-responses` | `https://api.openai.com/v1` | `gpt-5` | `API_KEY` → `OPENAI_API_KEY` |
-| `anthropic` | `anthropic-messages` | `https://api.anthropic.com` | `claude-sonnet-4-5` | `API_KEY` → `ANTHROPIC_API_KEY` |
-| `deepseek` | `openai-completions` | `https://api.deepseek.com/v1` | `deepseek-chat` | `API_KEY` → `DEEPSEEK_API_KEY` |
+<div data-table-nowrap="first-column">
 
-When `--provider` is omitted, resolution checks: active `models.json` default provider → ad-hoc route from `--protocol` / `--base-url` / `API_KEY` → env sniffing (`OPENAI_API_KEY` → `ANTHROPIC_API_KEY` → `DEEPSEEK_API_KEY`); if nothing matches, Mizar returns `LlmRouteError::NoRouteConfigured`.
+| Built-in `--provider` | Default Protocol | Default `baseUrl` | Credential Env Order |
+| :--- | :--- | :--- | :--- |
+| `openai` | `openai-completions` | `https://api.openai.com/v1` | `API_KEY` → `OPENAI_API_KEY` |
+| `openai-responses` | `openai-responses` | `https://api.openai.com/v1` | `API_KEY` → `OPENAI_API_KEY` |
+| `anthropic` | `anthropic-messages` | `https://api.anthropic.com` | `API_KEY` → `ANTHROPIC_API_KEY` |
+| `deepseek` | `openai-completions` | `https://api.deepseek.com/v1` | `API_KEY` → `DEEPSEEK_API_KEY` |
 
-## `models.json` Schema & Credential Syntax
+</div>
 
-Root keys live under `providers` using **camelCase**:
+When `--provider` is omitted, resolution checks: default provider in `models.json` → ad-hoc route from `--protocol` / `--base-url` / `API_KEY` → environment sniffing (`OPENAI_API_KEY` → `ANTHROPIC_API_KEY` → `DEEPSEEK_API_KEY`). Missing all returns `NoRouteConfigured`.
 
-- **Dynamic `apiKey` values**:
-  1. `$VAR_NAME` or `${VAR_NAME}`: Reads from environment
-  2. `!shell command`: Executes command at startup (ideal for macOS Keychain `security find-generic-password`)
-  3. Literal string: Static key (or pair with `apiKeyEnv: "VAR_NAME"`)
+## `models.json` Schema
+
+The root object holds a `providers` map using **camelCase** fields. `apiKey` supports three forms: `$VAR` / `${VAR}` (environment variable), `!shell command` (command output at startup), or a literal string (optionally paired with `apiKeyEnv`).
 
 ### Provider-Level Fields
 
-| Key | Type | Description |
+<div data-table-nowrap="first-column">
+
+| Field | Type | Description |
 | :--- | :--- | :--- |
-| `api` | `string` | `openai-completions`, `openai-responses`, `anthropic-messages`, `mock` |
-| `name` | `string` | Display label in `/model` picker |
+| `api` | `string` | Protocol adapter: `openai-completions`, `openai-responses`, `anthropic-messages` |
+| `name` | `string` | Display label in `/model` |
 | `baseUrl` | `string` | API base URL |
-| `apiKey` / `apiKeyEnv` | `string` | Literal key, `$VAR`, `!cmd`, or env var name |
-| `model` | `string` | Default model ID for this provider (falls back to `models[0].id`) |
+| `apiKey` / `apiKeyEnv` | `string` | Key expression (`$VAR`, `!cmd`, literal) or env var name |
+| `model` | `string` | Default model ID (defaults to `models[0].id`) |
 | `maxTokens` | `number` | Default max output tokens |
-| `anthropicVersion` | `string` | Override `anthropic-version` header |
-| `authHeader` | `boolean` | Force `Authorization: Bearer` header when true |
-| `thinkingBudgetTokens` | `number` | Anthropic extended thinking budget |
-| `headers` | `Record<string, string>` | Additional HTTP request headers |
-| `compat` | `CompatConfig` | Provider-wide compatibility flags (all 18 below) |
-| `models` | `RouterModelConfig[]` | Declared model catalog |
-| `modelOverrides` | `Record<string, ModelOverride>` | Per-model partial overrides merged atop `models` |
+| `anthropicVersion` | `string` | Override Anthropic `anthropic-version` header |
+| `authHeader` | `boolean` | Force `Authorization: Bearer` authentication header when `true` |
+| `thinkingBudgetTokens` | `number` | Anthropic thinking token budget |
+| `headers` | `Record<string, string>` | Extra custom HTTP headers |
+| `compat` | `CompatConfig` | Provider-level compat switches (all 18 below) |
+| `models` | `RouterModelConfig[]` | Model catalog entries |
+| `modelOverrides` | `Record<string, ModelOverride>` | Per-model incremental overrides for catalog fields and `compat` |
+
+</div>
 
 ### Model-Level Fields (`models[]` & `modelOverrides`)
 
-| Key | Type | Description |
+<div data-table-nowrap="first-column">
+
+| Field | Type | Description |
 | :--- | :--- | :--- |
-| `id` | `string` | Wire model identifier |
-| `name` | `string` | Display name |
+| `id` / `name` | `string` | Wire model ID and UI display name |
 | `api` / `baseUrl` | `string` | Per-model protocol or endpoint override |
-| `reasoning` | `boolean` | Enable reasoning effort cycling |
-| `reasoningEfforts` | `string[]` | Supported effort whitelist (e.g. `["low","medium","high"]`) |
-| `thinkingLevelMap` | `Record<string, string\|null>` | Remap or disable `off..max` levels per model |
-| `input` | `string[]` | Input modalities, e.g. `["text", "image"]`; if catalog declares `["text"]` only (`supportsImages: false`), all protocols replace images pre-serialization with `[image omitted: current model does not support image input]` (unknown models allow images) |
-| `contextWindow` | `number` | Context window size used by `mizar-handoff` for 75%/90% watermarks |
-| `maxTokens` | `number` | Per-turn output token cap |
-| `cost` | `object` | Pricing (`input`, `output`, `cacheRead`, `cacheWrite`, `tiers`) |
-| `promptCache` | `{ short?: number, long?: number }` | Cache retention policy metadata |
-| `samplingParams` / `samplingParamsByThinkingLevel` | `object` | Fixed or effort-keyed sampling params (`temperature`, `top_p`, etc.) |
-| `headers` / `compat` | `object` | Per-model headers or overrides for the 18 compat flags |
+| `reasoning` | `boolean` | Whether reasoning effort switching is supported |
+| `reasoningEfforts` | `string[]` | Supported effort levels (DeepSeek uses `["low", "high", "max"]`; other models support `["low", "medium", "high", "xhigh", "max"]`) |
+| `thinkingLevelMap` | `Record<string, string \| null>` | Remap or omit (`null`) unified `off..max` levels; Responses defaults `off` to `none` |
+| `input` | `string[]` | Supported modalities such as `["text", "image"]`; text-only entries degrade images automatically (unlisted models allow images) |
+| `contextWindow` / `maxTokens` | `number` | Context window size (used by `mizar-handoff` `75%`/`90%` thresholds) and output limit |
+| `cost` | `object` | Pricing rates (`input`, `output`, `cacheRead`, `cacheWrite`, and `tiers`) |
+| `promptCache` | `{ short?: number, long?: number }` | Cache retention policy hints |
+| `samplingParams` / `samplingParamsByThinkingLevel` | `object` | Static or per-effort sampling parameters (`temperature`, `top_p`, etc.) |
+| `headers` / `compat` | `object` | Per-model header or compat overrides |
 
-For Responses models, `off` sends `reasoning.effort` as `none` by default. Set `thinkingLevelMap.off` to `null` to omit the parameter or to a supported level such as `low` to send that level. Mizar applies `modelOverrides` before resolving this mapping.
+</div>
 
-## All 18 `CompatConfig` Flags
+## All 18 `compat` Flags
 
-Third-party gateways and local inference servers (vLLM, Ollama, LiteLLM, Azure, OneAPI, DeepSeek) vary in wire expectations. All **18 `CompatConfig` fields** can be tuned at either provider or model level:
+Tune protocol differences across gateways and local inference servers (OneAPI, LiteLLM, vLLM, Ollama, Azure) in `provider.compat` or `model.compat`:
 
-| # | Field (& Alias) | Type | Default / Protocol Behavior |
+### General & Prompt Cache (7)
+
+<div data-table-nowrap="first-column">
+
+| # | Field | Type | Behavior |
 | :--- | :--- | :--- | :--- |
-| 1 | `thinkingFormat` | `string` | Completions: reasoning wire format (`"none"` \| `"deepseek"` \| `"openai"` \| `"openrouter"` \| `"qwen"`) |
-| 2 | `maxTokensField` | `string` | Completions: send `"max_tokens"` vs `"max_completion_tokens"` |
-| 3 | `supportsUsageInStreaming` | `boolean` | Completions: attach `stream_options: { include_usage: true }` |
-| 4 | `supportsMaxOutputTokens` | `boolean` | Emit `max_output_tokens` on payload |
-| 5 | `forceAdaptiveThinking` | `boolean` | Anthropic: force adaptive thinking parameter mode |
-| 6 | `sendSessionAffinityHeaders` | `boolean` | Send session affinity headers to pin upstream cache routing |
-| 7 | `sessionAffinityFormat` | `string` | Affinity header style: `"none"` \| `"openai"` \| `"openrouter"` |
-| 8 | `supportsLongCacheRetention` | `boolean` | Allow extended prompt-cache retention (`ttl: "1h"` on Anthropic / `prompt_cache_retention: "24h"` on Responses) |
-| 9 | `supportsPromptCacheKey` | `boolean` | Allow sending `prompt_cache_key` (omitted completely when `false`) |
-| 10 | `supportsTemperature` | `boolean` | Set `false` for reasoning endpoints that reject `temperature` (omitted completely when `false`) |
-| 11 | `supportsCacheControlOnTools` | `boolean` | Anthropic Messages: attach `cache_control` breakpoint on last tool (injected after `prefixDigest` so signed `thinking` replay remains intact) |
-| 12 | `supportsStore` | `boolean` | OpenAI Responses: control explicit `store: false` emission (omitted when `false`) |
-| 13 | `supportsDeveloperRole` | `boolean` | OpenAI Responses: defaults to **`true`** (inlines system prompt as `"developer"`; setting **`false`** cleanly falls back to `"system"`) |
-| 14 | `supportsReasoningEffort` | `boolean` | Emit `reasoning` / `reasoning_effort` (and Anthropic `thinking`) fields (omitted when `false`) |
-| 15 | `supportsStrictMode` | `boolean` | Tools / Responses: defaults to **`false`**; controls `strict: true` on tool JSON schemas |
-| 16 | `useTopLevelInstructions` | `boolean` | OpenAI Responses: defaults to **`false`** (keeps `developer` prefix in `input`); set `true` only if gateway requires top-level `instructions` |
-| 17 | `supportsConfigurationUpdate` | `boolean` | Responses only, off by default. Keep the initial reasoning effort and append `configuration_update` when it changes. |
-| 18 | `supportsAdditionalTools` | `boolean` | Responses only, off by default. Declare tools in `additional_tools` input items. Enable only on supporting gateways. |
+| 1 | `supportsMaxOutputTokens` | `boolean` | Whether to include `max_output_tokens` in requests |
+| 2 | `supportsTemperature` | `boolean` | Whether to send `temperature` (set `false` to omit for reasoning models that reject it) |
+| 3 | `supportsReasoningEffort` | `boolean` | Whether to send `reasoning` / `reasoning_effort` / `thinking` (set `false` to omit) |
+| 4 | `supportsPromptCacheKey` | `boolean` | Whether the gateway accepts `prompt_cache_key` (set `false` to omit) |
+| 5 | `supportsLongCacheRetention` | `boolean` | Allow long cache retention (`ttl: "1h"` on Anthropic / `prompt_cache_retention: "24h"` on Responses) |
+| 6 | `sendSessionAffinityHeaders` | `boolean` | Send session affinity headers to improve upstream cache routing |
+| 7 | `sessionAffinityFormat` | `string` | Affinity header format: `"none"` \| `"openai"` \| `"openrouter"` |
 
-## Provider Configuration Recipes
+</div>
+
+### OpenAI Completions Only (3)
+
+<div data-table-nowrap="first-column">
+
+| # | Field | Type | Behavior |
+| :--- | :--- | :--- | :--- |
+| 8 | `thinkingFormat` | `string` | Thinking field dialect: `"none"` \| `"deepseek"` \| `"openai"` \| `"openrouter"` \| `"qwen"` |
+| 9 | `maxTokensField` | `string` | Output cap field name: `"max_tokens"` or `"max_completion_tokens"` |
+| 10 | `supportsUsageInStreaming` | `boolean` | Whether streaming requests include `stream_options: { include_usage: true }` |
+
+</div>
+
+### OpenAI Responses & Anthropic Messages (8)
+
+<div data-table-nowrap="first-column">
+
+| # | Field | Type | Protocol & Behavior |
+| :--- | :--- | :--- | :--- |
+| 11 | `supportsDeveloperRole` | `boolean` | Responses (default `true`): inlines system prompt as `developer` in `input[0]`; falls back to `system` when `false` |
+| 12 | `useTopLevelInstructions` | `boolean` | Responses (default `false`): set `true` only for gateways requiring top-level `instructions` |
+| 13 | `supportsStore` | `boolean` | Responses: whether to emit `store: false` (omit when `false`) |
+| 14 | `supportsStrictMode` | `boolean` | Responses / Tools (default `false`): emit `strict: true` on tool schemas |
+| 15 | `supportsConfigurationUpdate` | `boolean` | Responses (default `false`): pin initial effort and append `configuration_update` on changes |
+| 16 | `supportsAdditionalTools` | `boolean` | Responses (default `false`): append incremental `additional_tools` items (enable only if supported) |
+| 17 | `forceAdaptiveThinking` | `boolean` | Anthropic: force adaptive thinking request parameters |
+| 18 | `supportsCacheControlOnTools` | `boolean` | Anthropic: place a `cache_control` breakpoint on the final declared tool |
+
+</div>
+
+## Common Templates
 
 <CodeTabs
   tabs={[
     {
-      label: 'OpenAI Responses + DeepSeek',
+      label: 'Multi-Provider Setup',
       lang: 'json',
       code: `{
   "providers": {
-    "openai-responses": {
-      "api": "openai-responses",
-      "baseUrl": "https://api.openai.com/v1",
-      "apiKey": "$OPENAI_API_KEY",
-      "model": "gpt-5",
-      "compat": {
-        "supportsDeveloperRole": true,
-        "useTopLevelInstructions": false,
-        "supportsStrictMode": false
-      }
-    },
     "deepseek": {
       "api": "openai-completions",
       "baseUrl": "https://api.deepseek.com/v1",
       "apiKey": "$DEEPSEEK_API_KEY",
-      "model": "deepseek-chat",
-      "compat": {
-        "thinkingFormat": "deepseek"
-      }
+      "model": "deepseek-flash",
+      "compat": { "thinkingFormat": "deepseek" },
+      "models": [
+        {
+          "id": "deepseek-flash",
+          "contextWindow": 131072,
+          "reasoning": true,
+          "reasoningEfforts": ["low", "high", "max"]
+        }
+      ]
+    },
+    "openai-responses": {
+      "api": "openai-responses",
+      "baseUrl": "https://api.openai.com/v1",
+      "apiKey": "$OPENAI_API_KEY",
+      "model": "gpt-6.3-astra",
+      "models": [
+        {
+          "id": "gpt-6.3-astra",
+          "contextWindow": 200000,
+          "reasoning": true,
+          "reasoningEfforts": ["low", "medium", "high", "xhigh", "max"],
+          "input": ["text", "image"]
+        }
+      ]
+    },
+    "anthropic": {
+      "api": "anthropic-messages",
+      "baseUrl": "https://api.anthropic.com",
+      "apiKey": "$ANTHROPIC_API_KEY",
+      "model": "claude-opus-5-5",
+      "models": [
+        {
+          "id": "claude-opus-5-5",
+          "contextWindow": 200000,
+          "reasoning": true,
+          "reasoningEfforts": ["low", "medium", "high", "xhigh", "max"],
+          "input": ["text", "image"]
+        }
+      ]
     }
   }
 }`,
     },
     {
-      label: 'macOS Keychain + Local vLLM',
+      label: 'Gateway / Local vLLM Compat',
       lang: 'json',
       code: `{
   "providers": {
-    "anthropic": {
-      "api": "anthropic-messages",
-      "baseUrl": "https://api.anthropic.com",
-      "apiKey": "!security find-generic-password -a $USER -s mizar-anthropic -w",
-      "models": [
-        { "id": "claude-sonnet-4-5", "contextWindow": 200000, "reasoning": true }
-      ]
-    },
     "local-vllm": {
       "api": "openai-completions",
       "baseUrl": "http://127.0.0.1:8000/v1",
-      "apiKey": "dummy",
+      "apiKey": "$VLLM_API_KEY",
       "model": "qwen2.5-coder-32b",
       "compat": {
         "thinkingFormat": "qwen",
+        "maxTokensField": "max_tokens",
         "supportsUsageInStreaming": false,
-        "maxTokensField": "max_tokens"
+        "supportsPromptCacheKey": false
       }
     }
   }

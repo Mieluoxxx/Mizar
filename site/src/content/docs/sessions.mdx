@@ -1,48 +1,78 @@
 ---
-title: 会话持久化、分段交接与轨迹观测
-description: 宽容 JSONL 单会话存储、SHA-256 Blob 图片外置、/tree 分叉、mizar-handoff 分段交接与 0-LLM 闲置封段、/trace 与 --trace-out。
+title: 会话与轨迹
+description: 宽容 JSONL 单会话存储、SHA-256 Blob 图片外置、/tree 树形分叉、mizar-handoff 分段交接与 0-LLM 闲置封段、/trace 三泳道剖析与 --trace-out 导出。
 group: core-concepts
 order: 4
 ---
 
-Mizar 将每轮用户提示、模型输出、工具参数与返回结果都记录为只追加事件流（`SessionEvent`），并在此之上构建了宽容 JSONL 持久化、断点恢复、树形分叉、热缓存感知分段交接与三泳道性能剖析五套能力。
+Mizar 将每轮用户输入、模型推理、工具调用与回执记录为只追加事件流，并在此之上提供宽容 JSONL 持久化、树形分叉、热缓存感知分段交接以及三泳道性能剖析。
 
 <DiagramEmbed
   id="session-trace"
-  caption="图 03：宽容 JSONL 会话持久化和 /tree 无损分叉（左）与 Ctrl+T /trace 及 --trace-out 结构化轨迹观测（右）。"
+  caption="宽容 JSONL 会话持久化与 /tree 无损分叉（左），以及 /trace 与 --trace-out 结构化轨迹观测（右）。"
 />
 
-## 宽容 JSONL 持久化与 Blob 外置
+## 宽容 JSONL 持久化与恢复
 
-- **按 `cwd` 分桶与惰性落盘（`mizar-session-jsonl`）**：默认落盘于 `~/.mizar/sessions`（可通过 `MIZAR_SESSIONS_DIR` 或 `settings.json` 中的 `sessionsDir` 覆写；设为 `none` / `off` / `memory` 或 CLI `--no-persist` 则退化为纯内存会话）。按规范化（`canonicalize`）后的 `cwd` 归入 `<sessions_dir>/<encoded-cwd>/<YYYYMMDDTHHMMSSZ>_<session_id>.jsonl`（无 `cwd` 归入 `_global`，symlink 指向同一真实路径归入同一桶）。采用**惰性落盘**：空会话不会在磁盘生成空 `.jsonl` 文件，直到首次追加非空事件或执行 `fork` 才原子建文件，TUI 空会话退出也不输出无效的 `-s ID` 命令。
-- **宽容格式与零版本号拒绝**：记录类型含 `session`、`entry` 与 `header-patch`。读取器按字节逐行扫描，自动剥离 BOM 与空行、安全跳过崩溃导致的半截尾行或未知 `record` / 未知 `event`（同时追踪 `max_persisted_seq`，确保续写 `seq` 严格递增且续写前自动补齐 `\n`），且**不以版本号拒开（容忍 `0` 与更高整数 `formatVersion`）**。
-- **内容寻址图片外置（`blobs/<sha256>`）**：用户、上下文与工具结果中的 base64 图片在落盘前经纯 Rust RFC 6234 SHA-256 计算摘要，原子写入同级 `blobs/<sha256>` 并改以 `"blob:sha256:<hex>"` 引用；恢复时若个别 blob 缺失，仅剔除对应丢失附件并记告警日志，不中断会话载入。
-- **单写者 OS `flock` 写租约与非静默错误上报**：启动期执行目录可写探针；独立 `mizar-jsonl-writer` 后台线程通过 `mpsc` 顺序追加与 `flush` / `flush_async` 同步屏障保障有序落盘，并对每个活跃 `.jsonl` 文件持有 OS 内核非阻塞排他写锁（`flock` / `LockFileEx`），跨进程写同一会话立即以 `persistence.session_busy` 拒绝而不互相踩坏（宿主可在空闲时调用 `session.unload` 刷盘并主动释放锁）。初始化、运行期或退出 `flush` 失败时，TUI 立即显式弹出 `NoticeLevel::Error` / 闪烁提示并在退出报错，`mizar exec` 则以 `reason="storage"`、退出码 `1` 失败退出（绝不静默丢数据）。
-- **结构化 `User.metadata` 与只读冷读**：用户事件支持持久化外部宿主自定义 `metadata`（不混入模型请求体），且 `mizar bridge` 的 `session.history` 支持倒序分页、`ifVersion` 变更协商与未水合会话的只读冷读。
-- **恢复与防丢挂起修复**：使用 `-c` / `--continue` 自动续接当前工作区最近会话，或 `-s ID` / `--session ID` 指定历史会话。`-r` / `--resume` 只打开 TUI 选择器。若上次进程异常崩溃导致最后一条 `tool_call` 缺少对应的 `tool_result`，恢复重放与 `/tree` 分叉都会自动补齐自愈占位记录，防止严格校验协议报错。
+会话默认由 `mizar-session-jsonl` 按规范化工作区路径分桶存储在 `~/.mizar/sessions/<encoded-cwd>/<YYYYMMDDTHHMMSSZ>_<id>.jsonl`（无工作区时归入 `_global`）。可通过 `MIZAR_SESSIONS_DIR` 或 `settings.json` 中的 `sessionsDir` 修改目录；设为 `none` / `off` / `memory` 或传入 `--no-persist` 则仅保留在内存中。
 
-## `/tree` 树形分叉与自动标题
+<div data-table-nowrap="first-column">
 
-- **`/tree` 分叉**：在任意历史序列点 `seq` 执行 `fork(id, up_to_seq)`，会按前缀事件新建关联 `parent_id` 与 `fork_seq` 的子会话。`SessionStore::fork` 与 JSONL `exec_fork` 均拒绝与已有会话 ID 冲突或覆盖磁盘既有文件，保证原始主线与已有分支丝毫无损。
-- **后台标题生成（`mizar-session-title`）**：首轮用户输入及每间隔 `20` 轮会异步总结 `MMDD｜TYPE｜Topic` 格式标题（如 `FIX`、`FEA`、`DOC`）；一旦通过 `/rename <title>` 手动命名（标记 `TitleSource::Manual`），后台自动更新会尊重人工标题不再覆盖；无参执行 `/rename` 则立即触发模型重生成。
+| 机制 | 行为说明 |
+| :--- | :--- |
+| **惰性落盘** | 空会话不会在磁盘留下空文件，直到首次写入有效事件或执行分叉才原子创建；空会话退出也不打印无效的 `-s ID` 恢复命令 |
+| **宽容读取** | 逐行容错解析，自动跳过 BOM、空行、崩溃截断的残缺尾行与未知事件类型，不因版本整数差异拒绝打开，续写前自动补齐换行并保持序号递增 |
+| **图片 Blob 外置** | 用户与工具回执中的图片按 SHA-256 去重落盘到同级 `blobs/<sha256>`，JSONL 中仅保存引用；个别 Blob 缺失时仅剔除该附件并告警，不阻断恢复 |
+| **单写者内核锁** | 每个活跃 `.jsonl` 持有非阻塞 OS 排他锁（`flock` / `LockFileEx`），跨进程同写会立即拒绝并返回 `persistence.session_busy`，防止互相覆盖；Bridge 空闲时可用 `session.unload` 刷盘并释放锁 |
+| **非静默落盘报错** | 初始化、运行期或退出刷盘失败时，TUI 立即弹出错误提示，`mizar exec` 以 `reason="storage"`、退出码 `1` 失败退出，绝不静默丢数据 |
+| **崩溃自愈与断点续传** | 恢复历史或分叉时，若末尾存在缺少回执的孤儿 `tool_call`，自动补齐占位结果；因网络错误或 `Esc` 取消中断的回合，空输入框按 `Enter` 即可沿原回合继续 |
 
-## 上下文分段交接（`mizar-handoff`）与热缓存感知清理
+</div>
 
-Mizar 已用**主模型原生 `handoff` 工具**彻底取代旁路摘要压缩，保住准确率与 Prompt / KV Cache 命中率：
+常用恢复入口：
 
-1. **热缓存感知尾部清理（`mizar-handoff/src/pruning.rs`）**：
-   - **`handoff.supersedeReads`（默认 `true`）**：当同一文件路径随后已被完整重新 `read` 覆盖时，裁掉早先的旧 `read` 返回文本（及重读图片附件，同步缩减上下文预算估算）。
-   - **`handoff.dropUseless`（默认 `true`）**：清理已被后续操作覆盖或确认无效的零命中检索噪声输出（始终保护 `SKILL.md` 与 `session://` 读取结果不被裁）。
-   - **热缓存与 8k 热尾保护**：对于启用缓存的 OpenAI Responses、具备推理能力的 Anthropic Messages，或历史中仍包含 Responses 回放 / 签名 `thinking` 块的会话，常规步前处于**热缓存保护期**，不改写旧回执；其余会话也会保留最近 **`8,000` Token 热尾**不动（仅闲置超过 `90` 分钟冷缓存后清仓）。通过向事件流追加轻量 `SessionEvent::ToolResultPrune` 标记实现，既有历史永不原地修改。
-2. **分段交接与可逆回读（`mizar-handoff`）**：
-   - **窗口计算优先级**：`--context-window` > `MIZAR_CONTEXT_WINDOW` > 模型目录 `contextWindow` > `handoff.defaultContextWindow` > `128,000`；可由 `handoff.maxContextTokens` 设软上限。
-   - **四类触发全走统一 `Handoff` 节点**：① 主模型完成阶段任务时主动调用常驻 `handoff` 工具（带 `title` / `tags` / `summary` / `next_step`）；② 水位达到 `75%` 注入一次软提醒，达到 `90%` 通过 `ToolChoice::Named("handoff")` 强制当步交接并自动关闭当步 thinking（100% 吃热缓存前缀），`/compact [focus]` 底层同样复刻热缓存前缀单步调用 `handoff`；③ **0-LLM 闲置自动封段（`IdleSeal`）**：当会话闲置超过 `handoff.idleSealMinutes`（默认 `60` 分钟，`0` 关闭）且未封存旧历史估算达到 `handoff.idleSealMinTokens`（默认 `20,000` tokens）时，新一轮用户输入前（`agent/prepare-turn`）自动 0-LLM 原地封存旧段，省去冷缓存前缀重算；④ 物理撞穿 HTTP 400 溢出或弱端点连续无视强制工具时，纯本地 0-LLM 生成确定性 `Emergency` 交接单瞬间解卡。
-   - **`session://current` 回读与写前护栏**：原始日志一字不删，新上下文顶部渲染 `<mizar-segments>` 章节目录 + `<mizar-digest>` 代码提取硬事实 + `<mizar-handoff-note>`；模型可用 `read("session://current#index")` 或 `read("session://current#seg-001?detail=tools|full")` 按需回读历史。挂载在 `tools/pre-execute` 的 **`FileGuardTracker`** 会忽略 `session://` 并继续拦截对已封存大文件的盲目整文件 `write` 覆写。
+- `mizar -c` / `--continue`：续接当前工作区最近一次会话。
+- `mizar -s <ID>` / `--session <ID>`：精确打开指定会话。
+- `mizar -r` / `--resume`：打开 TUI 历史会话选择器。
 
-## `/trace` 剖析器与 `--trace-out` 结构化导出
+## 树形分叉与自动标题
+
+- **`/tree` 无损分叉**：在任意历史节点执行分叉，会复制该节点之前的事件前缀生成新子会话（记录父会话 ID 与分叉序号），绝不覆写既有会话，方便同一上下文下并行探索不同方案。
+- **后台自动标题**：首轮提问及此后每 `20` 轮会自动异步生成 `MMDD｜TYPE｜Topic` 格式标题（如 `FIX`、`FEA`、`DOC`）。使用 `/rename <新标题>` 手动命名后，后台总结不会再覆盖；无参执行 `/rename` 可立即重新生成。
+
+## 上下文分段交接与缓存感知清理
+
+Mizar 不做破坏上下文保真度的旁路摘要压缩，而是由 `mizar-handoff` 结合**缓存感知尾部清理**与**分段交接（Handoff）**控制长对话体积：
+
+### 热缓存感知尾部清理
+
+清理通过追加轻量剪枝标记实现，原始事件永不原地篡改：
+
+- **覆盖重读清理（`handoff.supersedeReads`，默认 `true`）**：同一文件被完整重新 `read` 后，裁掉早先的旧 `read` 文本与图片附件。
+- **无效噪声清理（`handoff.dropUseless`，默认 `true`）**：清理已被后续操作替代或零命中的检索噪声，始终保留 `SKILL.md` 与 `session://` 回读内容。
+- **热缓存与 8k 热尾保护**：对于启用 Prompt Cache 的会话以及包含签名 `thinking` 块或 Responses 回放的历史，处于热缓存保护期内不改写旧回执；其余会话也会完整保留最近 `8,000` Token 热尾不动，仅在闲置超过 `90` 分钟冷缓存后清仓。
+
+### 四类分段交接触发时机
+
+上下文窗口按 `--context-window` → `MIZAR_CONTEXT_WINDOW` → 模型目录 `contextWindow` → `handoff.defaultContextWindow` → `128,000` 优先级确定，所有交接统一落为 `Handoff` 节点：
+
+<div data-table-nowrap="first-column">
+
+| 触发方式 | 时机与机制 |
+| :--- | :--- |
+| **主模型主动交接** | 完成阶段目标时主动调用常驻 `handoff` 工具，记录阶段标题、标签、摘要与下一步计划 |
+| **水位引导与强制交接** | 上下文占用达 `75%` 时注入一次软提醒；达 `90%` 时单步强制调用 `handoff`（自动关闭当步思考并完整复用热缓存前缀）。`/compact [focus]` 走同一路径 |
+| **闲置 0-LLM 封段（`IdleSeal`）** | 会话闲置超过 `handoff.idleSealMinutes`（默认 `60` 分钟，`0` 关闭）且未封存旧历史达 `handoff.idleSealMinTokens`（默认 `20,000` Token）时，下轮提问前零 LLM 调用自动封段，避免冷缓存整段重算 |
+| **溢出紧急交接（`Emergency`）** | 撞到 HTTP 400 上下文溢出或弱端点忽略强制工具时，纯本地 0-LLM 生成确定性交接单立即解卡 |
+
+</div>
+
+交接后原始日志一字不删：新上下文顶部呈现分段目录与硬事实摘要，模型随时可用 `read("session://current#index")` 或 `read("session://current#seg-001?detail=tools|full")` 按需回读历史；同时写前护栏会继续拦截对已封存大文件的盲目整文件 `write` 覆写。
+
+## 轨迹剖析与导出
 
 - **交互三泳道剖析器（`Ctrl+T` / `/trace`）**：
-  - 顶部 **WaveBand** 全会话脉冲带支持点击跳转到任意轮次。
-  - **Timeline** 页签分三道并行展示：**L0 输入与告警**（用户输入、`CTX`、`RepeatToolGuard` 连续重复调用告警）、**L1 模型响应**（TTFT 等待 + 流式 Decode 段）、**L2 工具执行**（包括 `codemode` 内部的嵌套子工具跨度与单工具实际耗时）。支持在 `Duration` / `Seq` / `Actual` 三种时间轴间切换。
-  - **Hotspots** 与 **Inspector** 展示各工具耗时排行、单步 Token 详情及完整入参/返回。
-- **无头结构化导出（`--trace-out <path>` / `MIZAR_TRACE_OUT`）**：`mizar exec` 运行结束时无论成功、超时或异常退出，都会按命令行优先于环境变量的规则将完整的 `TrajectoryExport` JSON 原子写入目标路径（并行工具批次中 `tool_result.duration_ms` 与 `result.tool_ms` 精确统计单工具各自真实执行耗时）；交互模式也可用 `/export [path]` 导出原始 JSONL 轨迹。
+  - 顶部 **WaveBand** 展示全会话脉冲带，支持点击直达任意轮次。
+  - **Timeline** 并行呈现三条泳道：**L0 输入与告警**（用户消息、上下文变更、重复调用守卫告警）、**L1 模型响应**（TTFT 等待与流式生成）、**L2 工具执行**（含 `codemode` 嵌套子工具与各工具真实耗时），支持在 `Duration`、`Seq`、`Actual` 三种时间轴间切换。
+  - **Hotspots** 与 **Inspector** 提供耗时排行、单步 Token 统计以及完整入参和返回详情。
+- **结构化导出（`--trace-out` / `/export`）**：无头模式 `mizar exec --trace-out <path>`（或环境变量 `MIZAR_TRACE_OUT`）无论成功、超时还是异常退出，都会原子写出完整的 `TrajectoryExport` JSON；交互工作台可用 `/export [path]` 导出原始 JSONL 轨迹。

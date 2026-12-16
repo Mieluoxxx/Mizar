@@ -1,91 +1,110 @@
 ---
-title: 工具体系、按需 Codemode、MCP 与技能
-description: MinimalCoding 默认工具与后台任务 job、外部 MCP 与 Bridge 动态工具、ToolExposure 五级按需调度、QuickJS codemode、三段执行管线与 SKILL.md 渐进式加载。
+title: 工具与扩展
+description: 内置工具预设与后台任务、MCP 与 Bridge 动态工具、五级按需暴露、QuickJS codemode 沙箱编排与 SKILL.md 技能系统。
 group: core-concepts
 order: 3
 ---
 
-Mizar 默认只向模型暴露精简核心工具以节省上下文；外部 MCP 与 `mizar bridge` 工具通过分级暴露按需懒加载与编排，所有调用统一经过三段 Cordis 管线执行。`mizar-skills` 不注册工具，而是配合 `read` / `bash` 按需注入技能目录或正文。
+Mizar 默认只向模型暴露最精简的核心工具，以降低上下文占用并保持 Prompt 缓存稳定。外部 MCP 服务与自定义宿主工具通过分级暴露按需加载或进入 QuickJS 沙箱编排；技能文件（`SKILL.md`）则直接以轻量化目录或斜杠手势按需展开，不额外占用工具槽位。
 
-## 一、内置编码与运行时工具（`mizar-tools-coding` / `mizar-jobs` / `mizar-handoff`）
+## 内置工具与预设
 
-日常开发默认采用 **`MinimalCoding` 预设**（激活 `read`、`bash`、`edit`、`write`，可写模式下随附后台任务管理工具 `job`，以及常驻只读的 `handoff`），常规找文件、搜代码直接由 `bash` 调用 `rg`、`fd` 或 `ls` 完成。`grep` 与 `find` 默认休眠不占上下文，仅在 `toolsPreset: "all"`、`--tools` 或 **`--read-only`**（只读审计、只读 `mizar exec` 子代理、`--approve` 免审批与 `restrictToWorkspace` 沙箱检索，不装配 `bash`/`edit`/`write`/`job`）时启用：
+可通过 `settings.json` 的 `toolsPreset` 或启动参数控制默认挂载的工具集合：
+
+- **`minimal`（默认）**：仅启用 `read`、`bash`、`edit`、`write`、后台任务 `job` 与分段交接 `handoff`；常规代码搜索直接由 `bash` 调用 `rg` / `fd` 完成。
+- **`all`**：额外直接暴露独立的 `grep` 与 `find` 工具。
+- **`read-only`（`--read-only`）**：仅暴露只读工具（`read`、`grep`、`find`、`handoff`），不装配 `bash`、`edit`、`write` 与 `job`，适合只读审计或免审批检索。
 
 <div data-table-nowrap="first-column">
 
-| 工具 | 并发策略 | 核心能力与输出上限 |
+| 工具 | 并发方式 | 能力与边界 |
 | :--- | :--- | :--- |
-| `read` | 完全并行 | 分页读文本（`2000` 行 / `50 KB` / 单行 `2000` 字符）、读图（`32 MiB` 上限）及回读 `session://current` 封存章节 |
-| `edit` | 按路径串行 | 支持批量 `edits[]` 原子替换与 `replaceAll`（精确/模糊匹配），保留 BOM 与 CRLF/LF |
-| `write` | 按路径串行 | 创建或覆写文件并自动建父目录（未读或交接封段后覆写大文件须先重读或改用 `edit`） |
-| `bash` | 完全并行 | `timeoutMs` 以毫秒计，前台默认 `120000`、上限 `600000`（摘要 `400` 行 / `20 KB`，完整输出落盘临时文件，信号退出记 `128 + sig`）；支持 `allowFailure`、`background: true` 与 `yieldMs`（`0..=30000`）转会话级后台任务 |
-| `job` | 串行 | 会话级后台任务管理（`mizar-jobs`）：`list` / `status` / `read`（脱敏日志环分页） / `wait`（`timeoutMs` 为 `0..=60000` 毫秒，默认 `30000`，`0` 只检查一次，支持字面 `match` 与插话打断） / `kill`；可写编码模式随 `bash` 声明，`--read-only` 不装配 |
-| `handoff` | 串行 | 常驻只读分段交接工具（`mizar-handoff`），用 `title` / `tags` / `summary` / `next_step` 封存阶段工作段并保留 `session://current` 回读索引 |
-| `grep` | 完全并行（默认休眠） | 优先使用 `$MIZAR_HOME/bin/rg`（TUI 自动安装），遵守 `.gitignore`，上限 `100` 匹配 / `50 KB` |
-| `find` | 完全并行（默认休眠） | 优先调用 `PATH` 中的 `fd`，缺失时回退 Rust `ignore` + `globset` 遍历，上限 `1000` 条 / `50 KB` |
+| `read` | 可并发 | 分页读取文本（单次上限 `2000` 行 / `50 KB`）、读取图片（`32 MiB` 上限）及回读 `session://current` 封存章节 |
+| `edit` | 同路径串行 | 原子替换单个或多个片段（支持 `edits[]` 与 `replaceAll`），保留原文件 BOM 与换行符 |
+| `write` | 同路径串行 | 新建或覆写文件并自动创建父目录（覆写未读或交接前的既有大文件会触发先读校验） |
+| `bash` | 可并发 | 执行 Shell 命令，超时参数为 `timeoutMs`（默认 `120000` ms，上限 `600000` ms）；内联返回上限 `400` 行 / `20 KB`（完整日志落盘）；支持 `allowFailure`、`background: true` 或 `yieldMs`（`0..=30000`）转为后台任务 |
+| `job` | 串行 | 管理本会话后台任务：`list` / `status` / `read`（脱敏日志分页） / `wait`（`timeoutMs` 范围 `0..=60000`，默认 `30000`，支持 `match` 关键词与步间插话唤醒） / `kill` |
+| `handoff` | 串行 | 主动封存阶段工作段（记录 `title`、`tags`、`summary` 与 `next_step`），并保留 `session://current` 供后续回读 |
+| `grep` | 可并发（默认休眠） | 基于 `rg` 的正则代码搜索（遵守 `.gitignore`，上限 `100` 条 / `50 KB`），在 `all` / `--read-only` 下启用 |
+| `find` | 可并发（默认休眠） | 基于 `fd` / 内置遍历的文件查找（上限 `1000` 条 / `50 KB`），在 `all` / `--read-only` 下启用 |
 
 </div>
 
-## 二、外部扩展：MCP 与 Bridge 动态工具
+## 外部工具扩展
 
-- **MCP 客户端（`mizar-mcp`）**：合并全局 `~/.mizar/mcp.json` 与项目 `.mizar/mcp.json`（支持 **stdio** 与 **Streamable HTTP / SSE**）。远端工具命名为 `mcp__<server>__<tool>`，默认 `Codemode` 暴露；当服务声明支持 resources 时自动以 `Direct` 注册 `list_mcp_resources`、`list_mcp_resource_templates` 与 `read_mcp_resource`。图片回执复用 `mizar-image` 管线（单次最多 `20` 张）。
-- **Bridge 动态工具（`mizar-bridge`）**：在 `mizar bridge` 模式下，外部宿主可通过 JSON-RPC `tools.register` / `tools.unregister` 注册自定义回调工具（支持 camelCase `annotations` 缺省字段；经 `tool.invoke` 执行并可返回 `yieldTurn: true` 让出本回合），并通过 `session.set_tool_policy`（差量启用/禁用，不影响热注册新工具）或 `tools.set_session_active` 按会话控制活跃工具集。
-- **原生 Cordis Rust 插件**：需要拦截工具管线、注入动态提示词、扩展共享服务或替换内置模块（如上下文分段交接策略）时，可参阅 [Cordis 原生插件开发指南（`docs/plugin-development.md`）](https://github.com/Mieluoxxx/Mizar/blob/main/docs/plugin-development.md)。
+- **MCP 服务**：在 `~/.mizar/mcp.json` 或 `<workspace>/.mizar/mcp.json` 中配置 Stdio / Streamable HTTP / SSE 服务（字段参考见 [配置](/reference/config/)）。远端工具统一命名为 `mcp__<server>__<tool>`，默认走 `Codemode` 懒加载；支持资源的 MCP 服务还会自动注册 `list_mcp_resources`、`list_mcp_resource_templates` 与 `read_mcp_resource`（单次回执最多携带 `20` 张图片）。
+- **Bridge 动态工具**：在 `mizar bridge` 模式下，外部宿主可通过 `tools.register` 动态注册回调工具，经反向 `tool.invoke` 执行，并可返回 `yieldTurn: true` 将当前回合交还前端；详见 [Bridge、SDK 与 ACP](/integrations/)。
+- **原生 Cordis 插件**：如需定制管线钩子或替换内置服务，可参阅仓库内的 [插件开发指南](https://github.com/Mieluoxxx/Mizar/blob/main/docs/plugin-development.md)。
 
-接入多个 MCP Server 后远端工具动辄数十上百个，全部放入首轮声明会撑爆上下文并打乱前缀缓存——下面这套按需暴露与沙箱编排机制正是为此而设。
+## 按需暴露与沙箱编排
 
-## 三、按需暴露与编排：`ToolExposure`、`tool_search` 与 `codemode`
+接入多个 MCP 服务后，工具数量往往达到数十甚至上百个。全部放入首轮声明不仅消耗大量 Token，还会破坏前缀缓存。Mizar 通过 **五级可见性**、**BM25 按需检索** 与 **QuickJS 沙箱编排** 解决这一问题。
 
 <DiagramEmbed
   id="tool-exposure"
   caption="图 02：ToolExposure 五级可见性矩阵、按需 QuickJS codemode 沙箱调度与按需触发的 MCP BM25 检索闭环。"
 />
 
-### `ToolExposure` 五级暴露模型
+### 五级可见性（`ToolExposure`）
 
 <div data-table-nowrap="first-column">
 
-| 等级 | 直接声明给模型 | 可在 `codemode` 内调用 | 典型适用工具与说明 |
+| 等级 | 直接声明给模型 | 可在 `codemode` 中调用 | 典型用途 |
 | :--- | :--- | :--- | :--- |
-| `Direct` | ✓ 是 | ✓ 是 | `MinimalCoding` 4 工具、可写模式 `job`、常驻 `handoff`、启用的 `grep`/`find`、MCP 资源工具 |
-| `ModelOnly` | ✓ 是 | ✗ 禁止嵌套 | `codemode`、`tool_search`（禁止在 JS 沙箱递归套娃） |
-| `Codemode` | ✗ 懒加载 | ✓ 是（沙箱内发现） | 外部 MCP 工具默认等级，在沙箱内通过 `api()` / `searchTools()` 发现 |
-| `Deferred` | ✗ 懒加载 | ✓ 是（隐藏目录） | 大规模 MCP 可选项，仅靠 `tool_search` / `searchTools()` 检索激活 |
-| `Hidden` | ✗ 否 | ✗ 否 | 命中 `excludeTools` 的工具，对模型与沙箱均不可见 |
+| `Direct` | ✓ | ✓ | 核心内置工具（`read`/`bash`/`edit`/`write`/`job`/`handoff`）及显式提升的常用工具 |
+| `ModelOnly` | ✓ | ✗ | `codemode`、`tool_search` 等元工具（防止在沙箱内递归套娃） |
+| `Codemode` | ✗ | ✓ | 外部 MCP 工具默认等级，在沙箱内按需发现与批量调用 |
+| `Deferred` | ✗ | ✓ | 大规模工具池可选项，仅在被 `tool_search` 检索命中后按需激活 |
+| `Hidden` | ✗ | ✗ | 命中 `excludeTools` 的屏蔽工具，对模型与沙箱均不可见 |
 
 </div>
 
-激活优先级（`is_default_active`）：**`global_active_overrides` > `includeTools`（`--tools` / `tools`） > `auto_default_active` > 工具默认属性**；`Hidden` 与 `excludeTools` 在任何情况下均禁激活。
+### 按需检索（`tool_search`）
 
-### 按需激活的 `tool_search`
+当存在可检索的 `Codemode` / `Deferred` 工具且未关闭 `toolSearch.autoEnable` 时，`tool_search` 会自动启用。模型传入关键词后，通过 BM25 匹配候选工具（精确工具名命中时只加载该工具），并在下一轮请求中按需追加对应声明（默认单次最多 `8` 项，可在 `settings.json` 中调整 `toolSearch.defaultLimit`）。
 
-混合模式下，存在可搜索的 `Codemode` / `Deferred` MCP 工具且未关闭 `toolSearch.autoEnable` 时，`tool_search` 自动启用。BM25 搜索忽略公共词 `mcp`，要求命中过半去重有效词，精确名称命中时仅加载同名工具。下一轮请求默认最多新增 8 项声明。
+### QuickJS 沙箱编排（`codemode`）
 
-### 按需激活的 `codemode`（QuickJS 沙箱）
+`codemode` **默认休眠**，仅在启用了 `codemode` 暴露的 MCP 服务、配置 `codemode.enabled: true` / `onlyMode: true`，或显式传入 `--tools codemode` 时激活；设置 `codemode.enabled: false` 或加入 `disabledPlugins: ["codemode"]` 可彻底关闭。
 
-`codemode`（`mizar-codemode`）**默认休眠**，仅在传入 `--tools codemode`、配置 `codemode.enabled: true` / `onlyMode: true`，或存在 `codemode` 暴露的 MCP 服务（`autoEnableCodemode: true`）时激活；配置 `codemode.enabled: false`、`disabledPlugins` 或 `excludeTools` 可显式禁用。
+在 `codemode` 中，模型可以用一段短脚本并发调用多个工具、在内存中过滤大体积输出，再把精简结果返回给上下文：
 
-用 `return` 返回结果。`print(value)` 和 `console.log(...)` 将日志写入工具回执，两者都返回 `undefined`。旧脚本中的 `text(value)` 调用需改为 `print(value)`。
+```js title="codemode 脚本示例：并发调用与按需发现"
+// @options: {"timeoutMs": 60000}
+const catalog = await api("github", { page: 1 });
+const [readme, status] = await Promise.allSettled([
+  tools.read({ path: "README.md", offset: 1, limit: 40 }),
+  tools.bash({ command: "git status --short" }),
+]);
+print("catalog loaded:", catalog.length);
+store("lastStatus", status);
+return { readme, status };
+```
 
-- **并发编排与输出上限**：通过 `tools.<name>(args)`（如 `Promise.allSettled`）串联多工具并在堆内过滤大数据，只向模型返回精炼结果（上限 **`2000` 行 / `8 KiB`**，超限时完整输出保存到 `mizar-codemode-*`）；图片附件由宿主随外层回执传给视觉模型。混合模式下，后台 MCP 握手前后 `codemode` 声明与 `<mcp_servers>` 字节保持稳定。
-- **内建接口与隔离边界**：内嵌 `rquickjs` 限定 **`256 MiB` 内存、`1 MiB` 栈深、`workers = 2`、默认超时 `120_000 ms`**（可用首行 `// @options: {"timeoutMs": ...}` 覆盖），**无 Node、本地 FS、网络、定时器及 `URL` / `fetch` 等 Web API**。脚本内建 `api()`、`searchTools()`、`describeTool()`、`describeNamespace()`、`ALL_TOOLS`（直接返回可能超输出上限，优先用 `api()`）与事务性 `store()`/`load()`（单会话限 `256` 键 / `4 MiB`，仅在正常 `return` 或 `exit()` 时提交，抛错/超时/中止丢弃暂存写入）；`codemode.onlyMode: true` 隐藏 `tool_search` 和所有沙箱可调用工具的顶层声明，已激活的 MCP 工具也留在沙箱内。
-- **按需发现**：先用 `await api()` 查看可用工具和命名空间。`api()` 成功时返回字符串，名称未知、有歧义或目标连接失败时可捕获 `Error`。`await api("github", {page: 1})` 只等指定服务。先用 `await api("tools.github.get_me")` 看签名，再调用 `tools.mcp.github.get_me({})` 或 `tools.mcp__github.get_me({})`。仅唯一匹配时忽略大小写和标点。MCP 结果包含 `content` 以及可选的 `structuredContent`、`isError`，图片另附。属性名不满足 `[a-zA-Z0-9_.-]{1,64}` 时不得直接声明，仍可从沙箱访问。
-- 用 `await api("tools.job")` 查看每个 action 的必填参数、可选参数和返回类型。`await api("tools.job", {full:true})` 展开说明和约束，`await describeTool("job")` 返回原始 Schema。
-- **失败恢复摘要**：异常、超时或中止立即退出不阻塞收尾，并在回执置顶展示 `Session store` 保留/丢弃状态、`Nested calls` 摘要（优先展示 `unconfirmed` / `returned error`，最多 8 条）与限长 `Script error`，脚本日志后置以防关键死因被截断。
+- **发现接口**：`await api()` 查看可用命名空间与工具，`await api("tools.job")` 查看参数与返回签名，`await describeTool("job")` 获取完整 JSON Schema。
+- **结果与日志**：`return` 的值作为主结果，`print(...)` / `console.log(...)` 写入附带日志；单次内联上限为 `2000` 行 / `8 KiB`（超限时自动归档到临时文件），图片附件自动透传给支持视觉的模型。
+- **跨步暂存**：`store(key, value)` / `load(key)` 提供会话级事务存储（单会话上限 `256` 键 / `4 MiB`），仅在脚本正常结束时提交；报错、超时或中止会自动回滚未提交写入，并在顶部置顶呈现关键错误与未确认嵌套调用摘要。
+- **隔离边界**：内嵌 QuickJS 沙箱限定 `256 MiB` 内存、`1 MiB` 栈深、默认并发 `2` Worker、默认超时 `120000 ms`（可由 `codemode.timeoutMs` 或脚本首行 `// @options` 调整），**不暴露 Node、本地文件系统或网络 API**；设置 `codemode.onlyMode: true` 可隐藏所有可沙箱化工具的顶层声明，让模型统一通过 `codemode` 编排。
 
-## 四、统一执行管线与并发安全
+## 统一执行与安全护栏
 
-每次工具调用按以下顺序经过校验与三段 Cordis Waterfall 管线：
+无论工具由模型直接调用还是在 `codemode` 内嵌套调用，都会经过统一的四段执行管线：
 
-1. **参数与白名单校验**：`parse_tool_arguments` 不再把非法 JSON 或非对象参数静默吞成 `{}`，而是直接将格式错误回传模型实现同轮自纠；模型直调同时强制校验当步公布的 `request.tools` 白名单（不限制 `codemode` 嵌套调用）。
-2. **`tools/pre-execute`**：挂载 `ApprovalGatePlugin`（`--approve` 下拦截非只读工具，含 `codemode` 嵌套写调用与 `job.kill`）与 `FileGuardTracker`（交接封段后写前须重读，详见 [安全边界与审批](/security/)）。
-3. **`tools/execute`**：按 `Parallel` / `Sequential` 调度；同路径 `write` / `edit` 进入 `with_file_mutation_queue` 串行排队，跨文件与只读工具可并发。
-4. **`tools/post-execute`**：挂载 `RepeatToolGuardPlugin` 拦截连续重复失败调用，并记录单工具真实耗时（`duration_ms`）。
+1. **参数与白名单校验**：非法 JSON 或非对象参数会直接返回结构化校验错误供模型同轮修正；直调工具必须处于当步已公布白名单内。
+2. **前置拦截**：开启 `--approve` 或 `ui.approvalMode: "ask"` 时拦截所有非只读调用（含沙箱内写操作与 `job.kill`）；交接封段后的大文件覆写会要求先重读确认（详见 [安全与审批](/security/)）。
+3. **受控并发执行**：只读与跨文件调用可并行，同一文件路径的 `write` / `edit` 自动串行排队避免竞争覆盖。
+4. **后置守卫与统计**：自动记录工具真实耗时，并由空转守卫监测连续重复失败调用以防死循环。
 
-## 五、渐进式技能系统（`mizar-skills`，无独立工具）
+## 渐进式技能（`SKILL.md`）
 
-Mizar 已移除独立 `skill` 工具，改由 `SkillRegistry` 与 `SkillsPlugin` 在会话前按需注入技能目录或正文：
+技能以标准 `SKILL.md` 文件组织，**不注册额外工具**，支持按以下优先级自动发现与同名覆写（`--isolated` 时跳过用户全局目录）：
 
-- **分层扫描与热失效**：按 **`项目 .agents/skills (rank 200)` > `运行时注册 (250)` > `customDirs (300)` > `用户 ~/.agents/skills (500)` > `内置包 (600)`** 扫描并仲裁同名 `SKILL.md`（或根目录 `<name>.md`），`--isolated` 跳过用户目录。快照缓存用文件大小与 `mtime` 哈希校验，直调或在 `codemode` 内用 `write`/`edit` 成功修改技能文件后，缓存立即失效。
-- **目录注入（`<available_skills>`）**：仅当会话可直接或通过 `codemode` 调用 `read` 或 `bash` 且存在可由模型调用的技能时，在 `<system-reminder>` 中注入含 `<name>`、`<description>`（默认截断 `500` 字符）与 `SKILL.md` 绝对路径 `<location>` 的目录，按 `(seq, state)` 去重保住前缀，仅在热更新或交接清理旧目录后重注。
-- **手势直展（`/<skill-name>`）**：用户输入空白分隔的 `/<name>` 时，直接将 `SKILL.md` 正文与资源目录渲染为 `<skill_content>` 注入对话，模型无需再调 `read` 即可执行（TUI 中 `/skills` 亦由此选取）。
+1. 项目目录：`<workspace>/.agents/skills/`
+2. 自定义目录：`settings.json` 中的 `skills.customDirs`
+3. 用户全局目录：`~/.agents/skills/`（可通过 `MIZAR_AGENTS_HOME` 重定向）
+4. 内置技能包（可通过 `skills.bundledDir` 或 `MIZAR_BUNDLED_SKILL_DIR` 覆盖）
+
+两种使用方式：
+
+- **按需目录发现**：当会话可使用 `read` 或 `bash` 时，Mizar 在提示词中注入精简的 `<available_skills>` 目录（名称、简短描述与 `SKILL.md` 绝对路径），模型仅在任务匹配时读取正文；通过 `write`/`edit` 修改技能文件后缓存会自动刷新。
+- **显式手势触发**：在输入框输入 `/<skill-name>`（或在 TUI 使用 `/skills` 选择），Mizar 会直接将对应 `SKILL.md` 正文展开进当前回合，无需模型额外读取。

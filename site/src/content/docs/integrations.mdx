@@ -1,0 +1,141 @@
+---
+title: Bridge、SDK 与 ACP
+description: 使用 mizar bridge（JSON-RPC 2.0 v1.0 / 30 RPC / 21 事件）、零依赖 @mizar/sdk 与原生 mizar acp（ACP v2）将 Mizar 嵌入桌面端、IDE 或自动化系统。
+group: reference
+order: 10
+---
+
+除全屏 TUI 与单次 `mizar exec` 外，Mizar 提供两条零终端 UI 依赖的长驻协议入口：面向自定义桌面端与编排系统的 **`mizar bridge` + `@mizar/sdk`**，以及面向支持 Agent Client Protocol 编辑器的 **`mizar acp`**。
+
+## 集成方式选型
+
+<div data-table-nowrap="first-column">
+
+| 方式 | 传输协议 | 适用场景 | 核心能力 |
+| :--- | :--- | :--- | :--- |
+| **`mizar bridge` + `@mizar/sdk`** | Stdio NDJSON · JSON-RPC 2.0（`v1.0`） | 桌面端（如 Merak Desktop）、Web 后端、多会话编排 | 30 个正向 RPC、21 个推送事件、反向 `tool.invoke`、每会话目录与 `secretEnv` 隔离、动态路由热重载 |
+| **`mizar acp`** | Stdio JSON-RPC 2.0 · 原生 **ACP v2** | Zed、Neovim 等支持 ACP 的 IDE 与编辑器 | 标准会话生命周期、实时 `configOptions`、交互审批、`git_patch` diff、只读终端流、会话级 MCP 隔离 |
+| **`mizar exec`** | 单次进程 CLI（`text` / `json` / `ndjson`） | CI/CD 流水线、批处理脚本 | 分层退出码（`0`/`1`/`2`/`3`/`124`/`130`）与 `--trace-out` 轨迹导出 |
+
+</div>
+
+## `mizar bridge` 长驻桥接（v1.0）
+
+`mizar bridge` 通过 `stdout` 严格按 `\n` 输出 NDJSON 帧，内部日志全部进入 `stderr`。就绪后自动推送 `bridge.ready` 握手事件（包含 `protocolVersion: "1.0"`、`bridgeVersion`、`workspace`、`toolsMode`、`activeProvider` 与 `activeModel`）。
+
+```sh title="以 coding 模式启动长驻 Bridge"
+mizar bridge --tools-mode coding -C /path/to/workspace
+```
+
+- `--tools-mode none`（默认）：不挂载内置编码工具与 `job`，适合宿主通过 `tools.register` 完全接管工具执行。
+- `--tools-mode coding`：额外挂载内置 `read`、`bash`、`edit`、`write`、`grep`、`find` 与后台任务 `job`。
+- 收到 `runtime.shutdown`、关闭 `stdin`（EOF）或收到 `SIGINT`/`SIGTERM` 时自动取消在途回合、关闭 MCP 子进程并退出（码 `0`）。
+
+### 30 个正向 RPC
+
+<div data-table-nowrap="first-column">
+
+| 分组 | RPC 方法 | 能力说明 |
+| :--- | :--- | :--- |
+| **运行时与路由** | `runtime.info`、`runtime.shutdown`、`router.reload`、`llm.complete` | 查询运行态、优雅关闭、热更新模型路由表、无会话单次文本补全 |
+| **会话管理** | `session.create`、`session.configure`、`session.append_notice`、`session.list`、`session.history`、`session.fork`、`session.unload` | 创建/列举/分叉会话；配置每会话 `cwd`、`restrictToWorkspace`、`extraDirs`、`env` 与自动脱敏 `secretEnv`；倒序分页冷读历史；空闲刷盘并释放 OS `flock` 锁 |
+| **上下文与交接** | `session.compact`、`session.context_pressure`、`session.list_segments`、`session.read_segment`、`handoff.set_config` | 手动交接、查询水位、列举与冷读分段（不解码图片 Blob）、调整进程内交接参数（Bridge 不隐式继承 `settings.json` 中的 `handoff` 配置） |
+| **提示词与策略** | `prompt.set_section`、`prompt.remove_section`、`session.set_tool_policy` | 动态增删系统提示词段落，以及按会话差量开关工具 |
+| **动态工具与 MCP** | `tools.register`、`tools.unregister`、`tools.list`、`tools.set_session_active`、`tool.emit_update`、`mcp.reload`、`mcp.status` | 注册宿主侧反向工具、推送中间进度、热重载与查询 MCP 状态 |
+| **回合控制** | `turn.run`、`turn.resume`、`turn.steer`、`turn.cancel` | 启动新回合（支持持久化 `metadata`）；沿原回合恢复意外中断或取消的回合（不追加用户消息）；步间原子插话（空闲返回 `accepted: false`）；取消运行中回合 |
+
+</div>
+
+### 21 个推送事件与反向 `tool.invoke`
+
+- **握手与终态（2）**：`bridge.ready`、`turn.completed`（含 `ok`、`reason`、`usage`、`errorDetail.traceId` 以及是否可直接调用 `turn.resume` 的 **`canResume`** 标志）。
+- **Agent 流式与控制（14）**：`agent.turn_start`、`agent.turn_end`、`agent.turn_notice`、`agent.steer_applied`（步间插话注入上下文时触发）、`agent.steer_returned`（回合提前结束退回未消费插话）、`agent.step_start`、`agent.step_end`、`agent.text_delta`、`agent.reasoning_delta`、`agent.tool_call`、`agent.tool_update`、`agent.tool_result`、`agent.retry`、`agent.usage`。
+- **后台任务与交接（5）**：`job.started`、`job.finished`、`handoff.start`、`handoff.progress`、`handoff.end`。
+- **反向 `tool.invoke` RPC**：模型调用通过 `tools.register` 注册的宿主工具时，Bridge 反向请求宿主执行；返回 `{ yieldTurn: true }` 可平滑让出当前回合（返回 `reason: "yielded"`），便于前端接管表单或审批。
+
+## 官方 TypeScript SDK（`@mizar/sdk`）
+
+`@mizar/sdk` 位于 `sdk/ts/`，零外部运行时依赖，随每次 Release 发布 `mizar-sdk-v<version>.tgz`，完整封装全部 30 个 RPC、21 个强类型事件（`BridgeEventMap`）、崩溃监听 `onUnexpectedExit` 与带 SHA-256 校验的二进制下载器。
+
+```sh title="安装 @mizar/sdk 并预下载匹配版本的 mizar"
+pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.3.7/mizar-sdk-v0.3.7.tgz
+pnpm exec mizar-sdk install
+```
+
+开发调试时可通过环境变量 `MIZAR_BIN=/path/to/mizar` 或 `new MizarClient({ binaryPath })` 指向本地构建产物。
+
+```ts title="MizarClient 端到端示例：流式输出、Steer、中断恢复与宿主工具"
+import { MizarClient, ensureMizarBinary } from "@mizar/sdk";
+
+await ensureMizarBinary();
+
+const client = new MizarClient({
+  workspace: process.cwd(),
+  toolsMode: "coding",
+  onUnexpectedExit: ({ code, signal }) => {
+    console.error(`mizar bridge exited: code=${code} signal=${signal}`);
+  },
+});
+
+// 1. 注册宿主侧反向工具处理函数
+client.setToolHandler(async (req) => {
+  if (req.name === "ask_user") {
+    return { text: "waiting for UI confirmation", yieldTurn: true };
+  }
+  return { text: `handled ${req.name}` };
+});
+
+await client.start();
+
+// 2. 创建并隔离单会话工作区与机密环境变量（自动脱敏为 [secret:<KEY>]）
+const { sessionId } = await client.createSession({ title: "sdk-demo" });
+await client.configureSession({
+  sessionId,
+  cwd: process.cwd(),
+  restrictToWorkspace: true,
+  secretEnv: { DEPLOY_TOKEN: process.env.DEPLOY_TOKEN ?? "" },
+});
+
+// 3. 订阅流式文本与步间 Steer 事件
+const offText = client.on("agent.text_delta", (ev) => process.stdout.write(ev.text));
+const offSteer = client.on("agent.steer_applied", (ev) => {
+  console.log(`\n[steer injected into turn #${ev.turn}] ${ev.text}`);
+});
+const offReturned = client.on("agent.steer_returned", (ev) => {
+  console.warn(`returned ${ev.items.length} unconsumed steer(s)`);
+});
+
+// 4. 启动回合（运行中途可随时调用 client.steerTurn({ sessionId, input }) 步间插话）
+const result = await client.runTurnAndWait({ sessionId, input: "运行检查并修复问题" });
+
+// 5. 若因错误或取消中断且可恢复，直接沿原回合继续（不插入新用户消息）
+if (!result.ok && result.canResume) {
+  const resumed = await client.resumeTurnAndWait({ sessionId });
+  console.log("\nresumed:", resumed.ok, resumed.reason);
+}
+
+offText();
+offSteer();
+offReturned();
+await client.stop();
+```
+
+## `mizar acp` 原生 ACP v2 宿主
+
+`mizar acp` 基于官方 `agent-client-protocol` Rust SDK 实现原生 **ACP v2**（`protocolVersion: 2`），可直接接入 Zed 等编辑器：
+
+```json title="ACP 编辑器配置示例（stdio）"
+{
+  "agent_servers": {
+    "Mizar": {
+      "command": "mizar",
+      "args": ["acp", "--approval-mode", "ask"]
+    }
+  }
+}
+```
+
+- **协议能力**：支持 `session/new`、`list`、`resume`（`ReplayGate` 保序回放历史）、`close`、`delete`、`set_title`、`prompt`、`set_config_option`、`auth/status`、`tool_call/cancel` 与 `terminal/cancel`。
+- **忙碌期步间 Steer 与幂等**：运行期间收到新的 `session/prompt` 优先以步间 `steer` 注入当前回合，若当前回合已关闭插话窗口则自动排入下一轮，并依托 `MessageId` 幂等防重放。
+- **实时 `configOptions`**：支持在编辑器内动态切换 `mode`（`auto` / `ask` / `read_only`）、`model` 与 `thought_level`（`off` / `low` / `medium` / `high` / `xhigh` / `max`）。
+- **结构化输出与会话级 MCP**：文件修改以结构化 `git_patch` diff 呈现，命令以只读终端流输出，工作区技能与 `/compact` 自动暴露为 `availableCommands`；单会话传入的 `mcpServers` 经 Cordis `isolate("mcp", ...)` 独立隔离，关闭会话即自动回收。

@@ -1,60 +1,71 @@
 ---
-title: 安全边界、路径沙箱与交互审批
-description: 默认开箱姿态、restrictToWorkspace 符号链接 40 跳防逃逸、bash 非沙箱限制、--approve 审批闸门与纵深防御组合。
+title: 安全与审批
+description: 默认权限姿态、restrictToWorkspace 工作区路径锁与符号链接防护、--approve 交互审批闸门、多会话密钥脱敏以及纵深防御组合。
 group: core-concepts
 order: 6
 ---
 
-Mizar 的权限控制由两条独立的防线构成：**路径作用范围限制（`restrictToWorkspace`）** 与 **非只读工具执行前的人工审批闸门（`--approve` / `/approval ask`）**。
+Mizar 通过三条独立防线管理执行边界：**工作区路径锁（`restrictToWorkspace`）**、**非只读工具审批闸门（`--approve` / `/approval ask`）**，以及**多会话隔离与内核级密钥脱敏**。
 
-<Callout type="warning" title="开箱默认全放行（本地效率优先）">
-  为顺畅进行本地仓库开发，Mizar 默认设置为 <code>restrictToWorkspace: false</code> 且 <code>ApprovalMode::Auto</code>——即模型可以直接读写跨目录路径并免弹窗执行 <code>bash</code>。处理陌生仓库、运行不可信脚本或执行批量危险操作前，请务必至少开启一条防线。
+<Callout type="warning" title="开箱默认本地效率优先">
+  默认配置为 <code>restrictToWorkspace: false</code> 且审批模式为 <code>auto</code>——模型可直接读写跨目录路径并免确认执行 <code>bash</code>。审计陌生仓库或运行不可信任务前，请至少开启路径锁或审批闸门之一。
 </Callout>
 
 <DiagramEmbed
   id="security-matrix"
-  caption="图 04：安全边界 2×2 正交矩阵——横轴控制文件工具路径范围，纵轴控制非只读工具执行前是否弹窗审批。"
+  caption="安全边界 2×2 正交矩阵：横轴控制内置文件工具的路径范围，纵轴控制非只读工具执行前是否需要人工确认。"
 />
 
-## 轴一：工作区路径锁（`restrictToWorkspace`）
+## 工作区路径锁（`restrictToWorkspace`）
 
-在 `settings.json` 中设置 `"restrictToWorkspace": true` 后，全部内置文件工具（`mizar-tools-coding` 的 `read`、`write`、`edit`、`grep`、`find`）的解析函数都会将目标路径严格钉死在当前工作区根目录之内：
+在 `settings.json` 设置 `"restrictToWorkspace": true` 后，所有内置文件工具（`read`、`write`、`edit`、`grep`、`find`）都会被锁定在当前工作区根目录内：
 
-- **符号链接防逃逸保护（`resolve_canonical_target`）**：不仅检查字面路径前缀，还会自顶向下逐段解析真实符号链接目标，即便针对尚不存在的新建文件路径，也会沿着最近的已有祖先目录完成规范化（`canonicalize`）再拼接剩余子路径验证是否在工作区边界内。同时内置 **40 跳符号链接循环深度防护**，防止恶意软链形成死循环或绕出仓库目录。
-- **Shell 工具盲区警示**：`restrictToWorkspace` **仅对文件类内置工具生效，不会对 `bash` 启动的 OS 子进程注入 seccomp / sandbox-exec / chroot 隔离**。也就是说，如果同时允许模型调用 `bash`，模型仍可通过 `cat /etc/passwd` 或 `rm ../other-repo` 等命令越过工作区边界。
+- **符号链接防逃逸**：解析目标路径时会逐段展开真实符号链接；即便目标文件尚未创建，也会规范化最近的已有祖先目录再校验是否越界，并内置 **40 跳软链循环上限** 防止恶意软链绕过。
+- **配置不可降级**：工作区项目级 `.mizar/settings.json` 不能解除全局已开启的 `restrictToWorkspace`、`ask` 审批模式或工具白名单。
+- **`bash` 不受路径锁隔离**：`restrictToWorkspace` 仅约束内置文件工具，不会对 `bash` 子进程施加 OS 级沙箱（seccomp / sandbox-exec / chroot）。若模型可调用 `bash`，仍可通过 Shell 命令访问工作区之外的路径——需要严格锁区时应配合审批闸门或禁用 `bash`。
 
-## 轴二：交互式审批闸门（`--approve` / `/approval ask`）
+## 交互审批闸门（`--approve` / `/approval ask`）
 
-在终端宿主层中由 `mizar-client` 的 `ApprovalGatePlugin` 挂载在 `tools/pre-execute` 管线上：
+通过启动参数 `--approve`、`settings.json` 的 `ui.approvalMode: "ask"`，或在工作台运行 `/approval ask` 即可开启（`/approval auto` 切回自动放行）。CLI 传入的 `--approve` / `--no-approve` 仅作用于本次进程，不写回配置文件。
 
-项目配置不能解除全局 ask、工具白名单或工作区限制。无头 ask 可正常启动，执行非只读工具时拒绝；可信任务可单次传 `--no-approve`。两种审批开关都不写盘。只读模式关闭 MCP 与 codemode，显式 `--only-mcp` 会额外开放选定服务，可能包含写工具。
+<div data-table-nowrap="first-column">
 
-- **触发方式**：启动传入 `--approve`、配置 `ui.approvalMode: "ask"`，或在工作台内随时运行 `/approval ask` 开启（`/approval auto` 切回免审）。
-- **拦截对象**：放行只读工具（`read`、`grep`、`find`、`handoff`、`tool_search` 以及 `job` 的 `list`/`status`/`read`/`wait` 动作），拦截所有产生副作用或可变执行的非只读工具——包含 **`write`、`edit`、`bash`（含后台模式，审批提示展示后台意图与执行期限）、`job.kill`、`codemode` 以及外部非只读 MCP 工具**（注意：`codemode` 沙箱内部触发的嵌套写工具同样会过审批）。
-- **四选交互决策**：
-  1. **单次放行**：仅批准当前这次调用。
-  2. **本工具始终放行**：将当前工具名加入本次会话免审白名单。
-  3. **拒绝**：中断本次执行并返回拒绝错误。
-  4. **附带理由拒绝**：中断本次执行并将你填写的约束文本直接回馈给模型，引导模型改写方案后再试。
+| 分类 | 工具清单 | 审批行为 |
+| :--- | :--- | :--- |
+| **只读放行** | `read`、`grep`、`find`、`handoff`、`tool_search`、以及 `job` 的 `list`/`status`/`read`/`wait` | 直接执行，不弹窗 |
+| **高危拦截** | `write`、`edit`、`bash`（含后台模式，提示中标明后台意图与限时）、`job.kill`、`codemode`（及其内部嵌套写调用）、非只读外部 MCP 工具 | TUI 弹出确认框；无头 `mizar exec` 直接拒绝 |
 
-<Callout type="note" title="用户手输入的 ! / !! 本地命令不经审批闸门">
-  在工作台输入框以 <code>!</code> 或 <code>!!</code> 开头的本地 Bash 命令属于用户本人显式输入执行，直接绕过 <code>ApprovalGatePlugin</code>，也不受模型工具白名单制约。
+</div>
+
+交互审批提供四种决策：
+
+1. **单次放行**：仅批准当前这次调用。
+2. **本工具始终放行**：将该工具加入本次会话免审白名单。
+3. **拒绝**：中止调用并返回拒绝错误。
+4. **附带理由拒绝**：中止调用并将你的约束说明直接反馈给模型，引导其调整方案。
+
+<Callout type="note" title="用户本地命令与只读模式例外">
+  工作台输入框中以 <code>!</code> / <code>!!</code> 开头的本地 Bash 属于用户本人显式执行，不经过审批闸门。<code>--read-only</code> 会默认关闭 <code>codemode</code> 与全部 MCP，但若同时显式传入 <code>--only-mcp &lt;server&gt;</code>，选定服务中的工具仍会被加载。
 </Callout>
 
-## 轴三：多会话隔离、内核密钥脱敏与全链路诊断
+## 多会话隔离与内核级脱敏
 
-在 `mizar bridge` 与无头/交互全链路中，内核层额外提供数据面防泄露保护：
+面向 `mizar bridge`、无头执行与交互终端的数据面防护：
 
-- **每会话工作区与环境隔离（`session.configure`）**：同一长驻 `mizar bridge` 进程内的不同会话可独立绑定 `cwd`、`restrictToWorkspace`、`extraDirs` 与 `env`，内置编码工具动态按当前会话工作区与路径白名单校验，互不串联。
-- **内核级 `secretEnv` 脱敏**：通过 `session.configure` 注入的 `secretEnv` 仅透传给目标会话子进程，**绝不写入 JSONL 落盘**且 `session.configure` 仅回显键名 `secretEnvKeys`；`ToolRuntime` 与 `mizar-jobs` 在内核层对全部工具返回值、流式 `ToolUpdate` 预览、后台任务日志环与 `ErrorDiagnostic` 统一将敏感值（含跨分片）替换为 `[secret:<KEY>]` 占位符。
-- **全链路 `traceId` 错误诊断与凭据清洗**：`mizar-llm-types::ErrorDiagnostic` 为每条错误分配唯一 `traceId`，所有 `stderr` 告警、NDJSON `result` 与 Bridge JSON-RPC `error.data` 均附带可关联 `traceId` 并经过 `sanitize_diagnostic_text` 自动脱敏已加载密钥。
+- **单会话目录与环境隔离**：同一长驻 `mizar bridge` 进程下，不同会话可通过 `session.configure` 独立配置 `cwd`、`restrictToWorkspace`、`extraDirs` 与 `env`，互不串联。
+- **`secretEnv` 自动脱敏**：经 `session.configure` 注入的机密环境变量仅透传给目标会话子进程，**绝不落盘到 JSONL**，回显仅返回键名列表 `secretEnvKeys`。工具返回正文、流式进度、后台任务日志与错误诊断都会在内核层自动将机密值（含跨分片匹配）替换为 `[secret:<KEY>]`。
+- **全链路 `traceId` 与凭据清洗**：所有 `stderr` 报错、`exec` NDJSON 结果与 Bridge JSON-RPC 错误均携带统一 `traceId`，并自动清洗已加载的 API Key 与机密凭据。
 
-## 推荐的纵深防御配置组合
+## 推荐防御组合
+
+<div data-table-nowrap="first-column">
 
 | 使用场景 | 推荐命令 / 配置 | 防御效果 |
 | :--- | :--- | :--- |
-| **未知开源仓库人工审计** | `mizar --approve -C /path/to/untrusted` + `restrictToWorkspace: true` | 软链/文件锁在仓库内，且一切 `bash` / `write` / `edit` / `codemode` 必须人工点头确认 |
-| **零写入只读 Code Review** | `mizar --read-only -C /path/to/repo` | 工具集直接裁剪为 `read` / `grep` / `find` / `handoff`，不装配 `bash`、`write`、`edit`、`job`、`codemode` 与默认 MCP |
-| **禁用 Shell 但允许改代码** | `"restrictToWorkspace": true, "excludeTools": ["bash"]` | 保留文件与沙箱读写并由 40 跳软链护栏锁区，彻底消除 Shell 越界通道 |
-| **高危 MCP 工具定向物理屏蔽** | `"excludeTools": ["mcp__prod__*", "*_drop_*"]` | 通配匹配即升为 `Hidden`，在声明列表与 `codemode` 沙箱中双端永久禁绝 |
-| **干净的一次性沙盒试验** | `mizar --isolated --no-persist -C /tmp/sandbox` | 忽略 `~/.mizar`，保留项目配置且不向 `~/.mizar/sessions` 写入 JSONL 痕迹 |
+| **陌生开源仓库审计** | `mizar --approve -C /path/to/repo` + `restrictToWorkspace: true` | 文件工具锁死在仓库内，所有修改、`bash` 与 `codemode` 均需逐次确认 |
+| **零写入 Code Review** | `mizar --read-only -C /path/to/repo` | 仅保留 `read` / `grep` / `find` / `handoff`，不装配任何写入、Shell 与默认 MCP |
+| **允许改代码但禁用 Shell** | `"restrictToWorkspace": true, "excludeTools": ["bash"]` | 保留文件编辑与 40 跳软链防护，彻底消除 Shell 越界通道 |
+| **屏蔽高危 MCP 工具** | `"excludeTools": ["mcp__prod__*", "*_drop_*"]` | 命中通配符即降为 `Hidden`，在工具声明与 `codemode` 沙箱两端彻底不可见 |
+| **一次性干净沙盒** | `mizar --isolated --no-persist -C /tmp/sandbox` | 跳过 `~/.mizar` 全局配置与工具，且不在磁盘留下任何会话历史 |
+
+</div>

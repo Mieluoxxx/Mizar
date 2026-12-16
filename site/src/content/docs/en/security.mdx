@@ -1,60 +1,71 @@
 ---
-title: Security Boundaries, Path Scope & Approval Gate
-description: Default open posture, restrictToWorkspace 40-hop symlink escape protection, bash shell caveats, --approve gate, and defense-in-depth recipes.
+title: Security & Approvals
+description: Default posture, restrictToWorkspace path locking with symlink loop protection, --approve confirmation gate, per-session secret scrubbing, and defense-in-depth recipes.
 group: core-concepts
 order: 6
 ---
 
-Mizar enforces runtime safety across two orthogonal axes: **workspace path scoping (`restrictToWorkspace`)** and an **interactive approval gate before non-read-only tools run (`--approve` / `/approval ask`)**.
+Mizar enforces execution boundaries along three independent lines: **workspace path locking (`restrictToWorkspace`)**, an **approval gate for mutating tools (`--approve` / `/approval ask`)**, and **per-session isolation with kernel-level secret scrubbing**.
 
-<Callout type="warning" title="Default Posture Is Open for Local Speed">
-  Out of the box, Mizar sets <code>restrictToWorkspace: false</code> and <code>ApprovalMode::Auto</code> so local workflows run without friction. Always enable at least one guard when exploring untrusted repositories or running risky batches.
+<Callout type="warning" title="Local-First Defaults">
+  Out of the box, Mizar runs with <code>restrictToWorkspace: false</code> and approval mode <code>auto</code>, allowing cross-directory file access and unprompted <code>bash</code> execution. Enable at least one safeguard before inspecting untrusted repositories or running risky automation.
 </Callout>
 
 <DiagramEmbed
   id="security-matrix"
-  caption="FIG 04: Security 2×2 matrix — horizontal axis scopes built-in file tools (not bash), vertical axis gates mutating tools via interactive approval."
+  caption="2×2 security matrix: the horizontal axis scopes built-in file tools to the workspace, while the vertical axis gates mutating tools behind human approval."
 />
 
-## Axis 1: Workspace Path Scope (`restrictToWorkspace`)
+## Workspace Path Lock (`restrictToWorkspace`)
 
-Enabling `"restrictToWorkspace": true` in `settings.json` confines all built-in file tools (`read`, `write`, `edit`, `grep`, `find` in `mizar-tools-coding`) to the workspace root:
+Setting `"restrictToWorkspace": true` in `settings.json` confines all built-in file tools (`read`, `write`, `edit`, `grep`, `find`) strictly inside the active workspace root:
 
-- **Symlink Escape Defense (`resolve_canonical_target`)**: Canonicalizes paths down the tree — even for not-yet-created target files, by canonicalizing the nearest existing ancestor and validating remaining segments stay inside the canonical workspace root — backed by a **40-hop symlink loop guard**.
-- **Shell Tool Caveat**: `restrictToWorkspace` **constrains file tools ONLY and does NOT sandbox `bash` subprocesses**. If `bash` remains enabled, commands can still touch paths outside the workspace via absolute paths or `../`.
+- **Symlink escape protection**: resolves symlink targets component by component, canonicalizes the nearest existing ancestor for not-yet-created paths, and enforces a **40-hop symlink depth limit** against cyclic links.
+- **No project-level downgrade**: workspace `.mizar/settings.json` cannot weaken global `restrictToWorkspace`, `ask` approval mode, or tool allowlists.
+- **`bash` is not sandboxed**: `restrictToWorkspace` applies only to built-in file tools and does **not** wrap `bash` subprocesses in OS sandboxes (`seccomp` / `sandbox-exec` / `chroot`). Pair it with `--approve` or exclude `bash` when hard containment is required.
 
-## Axis 2: Interactive Approval Gate (`--approve` / `/approval ask`)
+## Interactive Approval Gate (`--approve` / `/approval ask`)
 
-Implemented by `ApprovalGatePlugin` (`mizar-client`) on the `tools/pre-execute` waterfall:
+Enable approval via `--approve`, `ui.approvalMode: "ask"` in `settings.json`, or `/approval ask` inside the TUI (`/approval auto` switches back). CLI `--approve` / `--no-approve` flags apply only to the current process and are never persisted to disk.
 
-Project settings cannot relax global `ask`, tool allowlists or workspace restrictions. Under `ask`, exec starts normally but denies non-read-only calls at execution time. Use `--no-approve` for a trusted run only. Neither approval flag changes the settings file. Read-only mode disables MCP and codemode; `--only-mcp` explicitly adds selected servers, which may expose mutating tools.
+<div data-table-nowrap="first-column">
 
-- **Activation**: Pass `--approve` on launch, set `ui.approvalMode: "ask"`, or toggle interactively via `/approval ask` (`/approval auto` restores auto-run).
-- **Gated Tools**: Read-only tools (`read`, `grep`, `find`, `handoff`, `tool_search`, and `job` with `list`/`status`/`read`/`wait`) run without prompts. Every mutating or execution tool — **`write`, `edit`, `bash` (including background mode, displaying background intent and deadline), `job.kill`, `codemode`, and mutating MCP tools** — requires approval (including nested mutating tool calls triggered inside `codemode`).
-- **Four Approval Actions**:
-  1. **Allow once**: Approve this single invocation.
-  2. **Always allow tool**: Whitelist this tool name for the current session.
-  3. **Deny**: Reject execution with a permission error.
-  4. **Deny with reason**: Reject and feed your custom constraint message back to the model so it can revise its plan.
+| Category | Covered Tools | Behavior |
+| :--- | :--- | :--- |
+| **Auto-allowed (read-only)** | `read`, `grep`, `find`, `handoff`, `tool_search`, and `job` actions `list`/`status`/`read`/`wait` | Runs immediately without prompting |
+| **Gated (mutating / shell)** | `write`, `edit`, `bash` (including background mode, displaying background intent & deadline), `job.kill`, `codemode` (plus nested mutating calls inside scripts), and non-read-only external MCP tools | Prompts in TUI; automatically denied in headless `mizar exec` |
 
-<Callout type="note" title="! / !! User Shell Commands Bypass the Gate">
-  Commands typed directly by you using <code>!</code> or <code>!!</code> in the composer bypass <code>ApprovalGatePlugin</code> and tool allowlists.
+</div>
+
+Interactive prompts offer four choices:
+
+1. **Allow once**: approve only the current call.
+2. **Always allow this tool**: allowlist the tool name for the remainder of the session.
+3. **Deny**: abort execution and return a denial error.
+4. **Deny with reason**: abort execution and feed your constraint text directly back to the model so it can adjust its plan.
+
+<Callout type="note" title="Local ! / !! Commands & Read-Only Exceptions">
+  Commands prefixed with <code>!</code> or <code>!!</code> in the TUI input are executed explicitly by the user and bypass the approval gate. <code>--read-only</code> disables <code>codemode</code> and default MCP servers, though passing an explicit <code>--only-mcp &lt;server&gt;</code> still loads tools from the selected server.
 </Callout>
 
-## Axis 3: Multi-Session Isolation, Kernel Secret Redaction & Traceable Diagnostics
+## Multi-Session Isolation & Secret Scrubbing
 
-Across `mizar bridge`, headless `exec`, and interactive sessions, the core runtime adds data-plane leak protection:
+Data-plane protections across `mizar bridge`, headless `exec`, and interactive TUI:
 
-- **Per-Session Workspace & Env Isolation (`session.configure`)**: Independent sessions inside one `mizar bridge` process can each bind distinct `cwd`, `restrictToWorkspace`, `extraDirs`, and `env`; built-in coding tools resolve paths and workspace boundaries dynamically per session.
-- **Kernel-Level `secretEnv` Redaction**: Secrets injected via `session.configure` (`secretEnv`) are forwarded only to that session's subprocesses, **never persisted to JSONL**, and echoed back as key names only (`secretEnvKeys`). `ToolRuntime` and `mizar-jobs` centrally scrub every tool output, streaming `ToolUpdate` preview, background job ring buffer (across chunk boundaries), and `ErrorDiagnostic` into `[secret:<KEY>]`.
-- **End-to-End `traceId` Diagnostics & Credential Scrubbing**: `mizar-llm-types::ErrorDiagnostic` assigns a unique `traceId` to every error, propagated consistently across `stderr` logs, `exec --json` results, and `bridge` JSON-RPC `error.data`, always scrubbed via `sanitize_diagnostic_text`.
+- **Per-session workspace & env isolation**: sessions sharing one `mizar bridge` process can each bind an independent `cwd`, `restrictToWorkspace`, `extraDirs`, and `env` via `session.configure`.
+- **Kernel-level `secretEnv` scrubbing**: secrets injected through `session.configure` are passed only to that session's subprocesses, **never persisted to JSONL**, and echoed back solely as key names (`secretEnvKeys`). Tool outputs, streaming updates, background job logs, and error diagnostics automatically replace secret values (including cross-chunk matches) with `[secret:<KEY>]`.
+- **`traceId` diagnostics & credential redaction**: `stderr` warnings, `exec` NDJSON results, and Bridge JSON-RPC errors carry a unified `traceId` and strip loaded API keys before output.
 
 ## Defense-in-Depth Recipes
 
-| Scenario | Recommended Flags / Config | Effective Guarantee |
+<div data-table-nowrap="first-column">
+
+| Scenario | Recommended Command / Config | Protection |
 | :--- | :--- | :--- |
-| **Untrusted repo audit & edits** | `mizar --approve -C /path/to/repo` + `restrictToWorkspace: true` | File tools locked inside repo (symlink-safe); every `bash`/`write`/`edit`/`codemode` requires consent |
-| **Read-only code review** | `mizar --read-only -C /path/to/repo` | Reduces active tools to `read` / `grep` / `find` / `handoff` (no `bash`, `write`, `edit`, `job`, `codemode`, or default MCP) |
-| **Code edits without shell access** | `"restrictToWorkspace": true, "excludeTools": ["bash"]` | Symlink-guarded file access with no OS command execution channel |
-| **Block dangerous MCP subsets** | `"excludeTools": ["mcp__prod__*", "*_drop_*"]` | Matched tools become `Hidden` in both LLM schemas and `codemode` |
-| **Ephemeral zero-trace run** | `mizar --isolated --no-persist -C /tmp/sandbox` | Ignores disk configs under `~/.mizar` and skips JSONL persistence under `~/.mizar/sessions` |
+| **Auditing an untrusted repo** | `mizar --approve -C /path/to/repo` + `restrictToWorkspace: true` | Locks file tools to the repo and requires confirmation for every edit, `bash`, and `codemode` call |
+| **Zero-write code review** | `mizar --read-only -C /path/to/repo` | Exposes only `read`, `grep`, `find`, and `handoff`; omits shell, write tools, and default MCP |
+| **Code edits without Shell** | `"restrictToWorkspace": true, "excludeTools": ["bash"]` | Keeps scoped file editing with 40-hop symlink protection while eliminating shell escape paths |
+| **Blocking risky MCP tools** | `"excludeTools": ["mcp__prod__*", "*_drop_*"]` | Marks matching tools `Hidden` in both top-level declarations and the `codemode` sandbox |
+| **Clean throwaway sandbox** | `mizar --isolated --no-persist -C /tmp/sandbox` | Skips `~/.mizar` globals and writes no JSONL history to disk |
+
+</div>

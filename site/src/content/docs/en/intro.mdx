@@ -1,21 +1,19 @@
 ---
-title: Introduction & Quick Start
+title: Introduction & Installation
 description: Install Mizar, configure model credentials or keyless mock mode, and run your first interactive or headless session.
 group: getting-started
 order: 1
 ---
 
-Mizar is a Rust terminal AI coding agent built on the **35-crate Cordis microkernel** (`30` runtime/plugin + `5` pure core crates, `mizar` binary). It pairs a streaming inference loop (`stream → tools → append-only JSONL session persistence`) with strict KV-cache prefix stability, offering an interactive fullscreen TUI workbench, a deterministic headless `exec` runner, a long-lived stdio JSON-RPC 2.0 `mizar bridge` host, and a native ACP v2 host (`mizar acp`).
+Mizar is a Rust terminal AI coding agent built on the **35-crate Cordis microkernel** (`30` runtime/plugin + `5` pure core crates, `mizar` binary).
 
-<Callout type="info" title="Architecture Alignment">
-  This handbook matches the **35-crate Cordis architecture (v0.3.6)**: aligned with Cordis formal invariants (<code>arXiv:2608.25512</code>), <code>MinimalCoding</code> core tools plus <code>job</code> background task management in writable sessions, on-demand QuickJS <code>codemode</code> (<code>print()</code>, transactional <code>store()</code>, and archived failure receipts), <code>&lt;available_skills&gt;</code> <code>&lt;location&gt;</code> pointers, <code>mizar-model-prompts</code> high-priority model-specific prompts (<code>~/.mizar/prompt/&lt;id&gt;.md</code> longest-match override), <code>mizar-handoff</code> segment handoffs (75%/90% watermarks, 60-minute 0-LLM <code>IdleSeal</code>, hot-cache-aware pruning, and <code>session://current</code> recall), tolerant single-session JSONL + SHA-256 blobs + OS <code>flock</code> write leases, paired OSC 8 hyperlinks and native Mermaid diagram previews, end-to-end <code>traceId</code> diagnostics, multi-session <code>mizar bridge</code> (JSON-RPC 2.0 v1.0 / 29 RPCs / 19 events), and native <code>mizar acp</code> (ACP v2).
-</Callout>
+It pairs a streaming inference loop (`stream → tools → append-only JSONL session persistence`) with strict KV-cache prefix stability, offering an interactive fullscreen TUI workbench, a deterministic headless `exec` runner, a long-lived stdio JSON-RPC 2.0 `mizar bridge` host, and a native ACP v2 host (`mizar acp`).
 
 ## Installation
 
-Prebuilt binaries support Apple Silicon Macs and Linux (x86_64 and ARM64). [v0.3.4](https://github.com/Mieluoxxx/Mizar/releases/tag/v0.3.4) was the last prebuilt release for Intel Macs.
+{/* v0.3.4 (https://github.com/Mieluoxxx/Mizar/releases/tag/v0.3.4) was the last prebuilt release for Intel Macs. */}
 
-Mizar builds on pinned Rust `1.98.0` (Edition 2024). Install the prebuilt single binary, build from source, or self-update cleanly:
+Mizar builds on pinned Rust `1.98.0` (Edition 2024), with prebuilt binaries for Apple Silicon Macs and Linux (x86_64 and ARM64). Install the prebuilt single binary, build from source, or self-update cleanly:
 
 <CodeTabs
   tabs={[
@@ -37,7 +35,7 @@ cargo install --locked --path crates/mizar-tui`,
       lang: 'sh',
       code: `mizar update --check      # Check latest release only
 mizar update              # Upgrade to latest stable release
-mizar update -v 0.3.6 -f  # Force-install a specific tag
+mizar update -v 0.3.7 -f  # Force-install a specific tag
 mizar install-tools       # Install/verify managed rg & fd`,
     },
   ]}
@@ -90,8 +88,8 @@ mizar exec "Explain workspace layout in Cargo.toml"`,
 | :--- | :--- | :--- | :--- |
 | `mizar [OPTIONS]` | Daily coding, multi-turn refactors, reviews | Fullscreen TUI, Mermaid previews, auto-scrolling mouse selection, OSC 8 links, `!` / `!!` local Bash, `--approve` prompts | Lazily persists per-`cwd` JSONL logs under `~/.mizar/sessions/` (OS `flock` single-writer lease; `--no-persist` disables) |
 | `mizar exec [OPTIONS] [<prompt>]` | CI pipelines, eval harnesses, batch scripts | Headless single-turn run; outputs text, single-object JSON (`--output-format json`) or live-flushed NDJSON (`--json`) to `stdout` | Supports `--isolated`, `--timeout`, `--context-window`, `--trace-out`, and explicit exit codes |
-| `mizar bridge [OPTIONS]` | Desktop apps & custom multi-session hosts (`@mizar/sdk`) | Strictly `\n`-delimited NDJSON JSON-RPC 2.0 (v1.0): 29 RPCs, 19 events, reverse `tool.invoke` / `yieldTurn`, and `turn.steer` | Supports `--tools-mode`, per-session `cwd`/`env` isolation, kernel `secretEnv` redaction, delta tool policies, and idle `session.unload` |
-| `mizar acp [OPTIONS]` | ACP v2 IDE & editor clients | Native Agent Client Protocol v2 over stdio JSON-RPC 2.0: `configOptions` (`mode`/`model`/`thought_level`), permission prompts, streamed read-only terminal, and per-session MCP | Reuses JSONL persistence with `ReplayGate` history replay, `--tools-preset`, and `--approval-mode` |
+| `mizar bridge [OPTIONS]` | Desktop apps & custom multi-session hosts (`@mizar/sdk`) | Strictly `\n`-delimited NDJSON JSON-RPC 2.0 (v1.0): 30 RPCs, 21 events, reverse `tool.invoke` / `yieldTurn`, `turn.resume`, and `turn.steer` (see [Bridge, SDK & ACP](/en/integrations/)) | Supports `--tools-mode`, per-session `cwd`/`env` isolation, kernel `secretEnv` redaction, delta tool policies, and idle `session.unload` |
+| `mizar acp [OPTIONS]` | ACP v2 IDE & editor clients | Native Agent Client Protocol v2 over stdio JSON-RPC 2.0: `configOptions` (`mode`/`model`/`thought_level`), permission prompts, in-turn steer, streamed read-only terminal, and per-session MCP (see [Bridge, SDK & ACP](/en/integrations/)) | Reuses JSONL persistence with `ReplayGate` history replay, `--tools-preset`, and `--approval-mode` |
 
 <Callout type="tip" title="Behavior When No Route Is Configured">
   Without a configured route, startup fails. Use <code>mizar --mock</code>, <code>mizar exec --mock</code>, <code>mizar bridge --mock</code>, or <code>mizar acp --mock</code> for an offline demo.
@@ -116,8 +114,13 @@ mizar exec "Explain workspace layout in Cargo.toml"`,
     slug="reference/cli"
   />
   <DocCard
-    title="Config & Compat Reference"
-    description="Complete settings.json, mcp.json, models.json schemas, and all 18 CompatConfig switches."
+    title="Configuration"
+    description="Explore ~/.mizar/ layout, settings.json, SOUL.md, prompt/<id>.md, mcp.json, and all 18 CompatConfig switches."
     slug="reference/config"
+  />
+  <DocCard
+    title="Bridge, SDK & ACP Integrations"
+    description="Embed Mizar into desktop apps, IDEs, or orchestrators via mizar bridge (30 RPCs / 21 events), @mizar/sdk, or native ACP v2."
+    slug="integrations"
   />
 </CardGroup>

@@ -1,91 +1,110 @@
 ---
-title: Tools, On-Demand Codemode, MCP & Skills
-description: MinimalCoding defaults + background jobs, external MCP & Bridge dynamic tools, five-tier ToolExposure orchestration, QuickJS codemode, three-stage execution pipeline, and progressive SKILL.md loading.
+title: Tools & Extensions
+description: Built-in tool presets and background jobs, MCP and Bridge dynamic tools, five-tier on-demand exposure, QuickJS codemode orchestration, and SKILL.md skills.
 group: core-concepts
 order: 3
 ---
 
-Mizar keeps default tool declarations lean to protect context budgets; external MCP and `mizar bridge` tools load lazily via `ToolExposure`, `tool_search`, and QuickJS `codemode`, and all invocations flow through a three-stage Cordis pipeline. Separately, `mizar-skills` injects skill catalogs or instructions alongside `read` / `bash` without registering a standalone tool.
+Mizar exposes a minimal core toolset by default to keep context lean and prompt caches warm. External MCP servers and dynamic host tools load on demand via tiered exposure or QuickJS sandboxing, while `SKILL.md` skills load progressively without consuming extra tool slots.
 
-## 1. Built-in Coding & Runtime Tools (`mizar-tools-coding` / `mizar-jobs` / `mizar-handoff`)
+## Built-in Tools & Presets
 
-By default, Mizar uses the **`MinimalCoding` preset** (`read`, `bash`, `edit`, `write`, plus `job` for background tasks in writable sessions and always-available read-only `handoff`), where everyday file discovery and search run via `rg`, `fd`, or `ls` inside `bash`. `grep` and `find` stay dormant at zero token cost and activate under `toolsPreset: "all"`, `--tools`, or **`--read-only`** (read-only audits, read-only `mizar exec` subagents, `--approve` prompt-free search, and `restrictToWorkspace` sandboxing — without `bash`/`edit`/`write`/`job`):
+Select the built-in toolset via `toolsPreset` in `settings.json` or CLI flags:
+
+- **`minimal` (default)**: Activates `read`, `bash`, `edit`, `write`, background `job`, and `handoff`. Routine search runs through `rg` / `fd` via `bash`.
+- **`all`**: Additionally exposes standalone `grep` and `find` tools.
+- **`read-only` (`--read-only`)**: Exposes read-only tools only (`read`, `grep`, `find`, `handoff`) and omits `bash`, `edit`, `write`, and `job` — ideal for audits or zero-approval exploration.
 
 <div data-table-nowrap="first-column">
 
-| Tool | Concurrency | Capabilities & Output Caps |
+| Tool | Concurrency | Capabilities & Limits |
 | :--- | :--- | :--- |
-| `read` | Parallel | Paginated text (`2000` lines / `50 KB` / `2000` chars per line), image reading (`32 MiB` cap), and `session://current` segment recall |
-| `edit` | Serialized per path | Atomic `edits[]` & `replaceAll` (exact/fuzzy match), preserving BOM and CRLF/LF |
-| `write` | Serialized per path | Creates or overwrites files and parent dirs (re-read or `edit` required for unread/post-handoff large files) |
-| `bash` | Parallel | `timeoutMs` in milliseconds, foreground default `120000`, max `600000` (`400`-line / `20 KB` summary, raw bytes spilled to temp file, `128 + sig` on signals); supports `allowFailure`, `background: true`, and `yieldMs` (`0..=30000`) for session background jobs |
-| `job` | Serial | Session-scoped background job control (`mizar-jobs`): `list` / `status` / `read` (redacted ring buffer paging) / `wait` (`timeoutMs` in milliseconds, `0..=60000`, default `30000`, `0` checks once, literal `match`, steer-interruptible) / `kill`; declared alongside `bash` in writable mode, omitted in `--read-only` |
-| `handoff` | Serial | Always-declared read-only segment handoff tool (`mizar-handoff`) sealing a phase with `title`, `tags`, `summary`, and `next_step` while keeping `session://current` addressable |
-| `grep` | Parallel (dormant) | Prefers `$MIZAR_HOME/bin/rg` (auto-installed in TUI); `.gitignore`-aware, capped at `100` matches / `50 KB` |
-| `find` | Parallel (dormant) | Prefers `fd` on `PATH` with Rust `ignore` + `globset` fallback; capped at `1000` entries / `50 KB` |
+| `read` | Parallel | Paginated text reads (`2000` lines / `50 KB`), image reads (`32 MiB` cap), and `session://current` sealed chapter recall |
+| `edit` | Serial per path | Atomic single or batched (`edits[]`, `replaceAll`) text replacement preserving BOM and line endings |
+| `write` | Serial per path | Create or overwrite files with automatic parent directory creation (guards unread or pre-handoff overwrites) |
+| `bash` | Parallel | Shell execution with `timeoutMs` (default `120000` ms, max `600000` ms); inline summary up to `400` lines / `20 KB` with full log archived; supports `allowFailure`, `background: true`, and `yieldMs` (`0..=30000`) |
+| `job` | Serial | Session-scoped background job control: `list`, `status`, `read` (redacted log pagination), `wait` (`timeoutMs` `0..=60000`, default `30000`, literal `match` and steer wakeups), `kill` |
+| `handoff` | Serial | Seal a completed work segment (`title`, `tags`, `summary`, `next_step`) while keeping `session://current` readable |
+| `grep` | Parallel (dormant by default) | Regex search backed by `rg` (`.gitignore`-aware, up to `100` matches / `50 KB`); enabled under `all` or `--read-only` |
+| `find` | Parallel (dormant by default) | File discovery backed by `fd` / built-in walker (up to `1000` entries / `50 KB`); enabled under `all` or `--read-only` |
 
 </div>
 
-## 2. External Extensions: MCP & Bridge Dynamic Tools
+## External Tool Extensions
 
-- **MCP Client (`mizar-mcp`)**: Merges `~/.mizar/mcp.json` and `<workspace>/.mizar/mcp.json` over **stdio** or **Streamable HTTP / SSE**. Tools register as `mcp__<server>__<tool>` (default `Codemode`); when any server advertises resources, `list_mcp_resources`, `list_mcp_resource_templates`, and `read_mcp_resource` are registered as `Direct`. Returned images flow through `mizar-image` (max `20` per result).
-- **Bridge Dynamic Tools (`mizar-bridge`)**: Under `mizar bridge`, hosts dynamically register/unregister callback tools via JSON-RPC `tools.register` / `tools.unregister` (accepting partial camelCase `annotations`; dispatched via `tool.invoke` with optional `yieldTurn: true`) and control per-session availability via `session.set_tool_policy` (delta enable/disable preserving hot-registered tools) or `tools.set_session_active`.
-- **Native Cordis Rust Plugins**: To intercept tool pipelines, inject dynamic prompt sections, provide new in-process services, or swap built-in modules (such as replacing context handoff), see the [Cordis Native Plugin Development Guide (`docs/plugin-development.md`)](https://github.com/Mieluoxxx/Mizar/blob/main/docs/plugin-development.md).
+- **MCP servers**: Configure Stdio or Streamable HTTP / SSE servers in `~/.mizar/mcp.json` or `<workspace>/.mizar/mcp.json` (see [Configuration](/en/reference/config/)). Remote tools are named `mcp__<server>__<tool>` and default to `Codemode` exposure; resource-capable servers automatically register `list_mcp_resources`, `list_mcp_resource_templates`, and `read_mcp_resource` (up to `20` images per result).
+- **Bridge dynamic tools**: Under `mizar bridge`, hosts register callback tools via `tools.register`, execute them over reverse `tool.invoke`, and may return `yieldTurn: true` to hand control back to the UI. See [Bridge, SDK & ACP](/en/integrations/).
+- **Native Cordis plugins**: For custom pipeline hooks or replacing built-in services, see the [Cordis Plugin Development Guide](https://github.com/Mieluoxxx/Mizar/blob/main/docs/plugin-development.md).
 
-Because external MCP servers can expose dozens or hundreds of tools, pushing all schemas into Turn 0 bloats context and destabilizes prompt prefixes — handled next by tiered exposure and on-demand orchestration.
+## On-Demand Exposure & Sandboxed Orchestration
 
-## 3. On-Demand Visibility & Orchestration: `ToolExposure`, `tool_search`, and `codemode`
+Connecting multiple MCP servers can easily introduce dozens or hundreds of tools. Declaring every schema up front bloats context and invalidates prompt caches. Mizar combines **five-tier exposure**, **BM25 lazy search**, and **QuickJS orchestration** to keep declarations compact.
 
 <DiagramEmbed
   id="tool-exposure"
-  caption="FIG 02: Five-tier ToolExposure matrix, on-demand QuickJS codemode orchestration, and MCP-only BM25 tool_search."
+  caption="FIG 02: Five-tier ToolExposure matrix, on-demand QuickJS codemode sandbox, and lazy BM25 MCP tool search."
 />
 
-### Five-Tier `ToolExposure` Model
+### Five-Tier Exposure (`ToolExposure`)
 
 <div data-table-nowrap="first-column">
 
-| Tier | LLM Schema | Callable via `codemode` | Typical Tools & Behavior |
+| Tier | Declared to Model | Callable in `codemode` | Typical Use |
 | :--- | :--- | :--- | :--- |
-| `Direct` | ✓ Yes | ✓ Yes | Core `MinimalCoding` tools, writable `job`, always-on `handoff`, enabled `grep`/`find`, MCP resource tools |
-| `ModelOnly` | ✓ Yes | ✗ Disallowed | `codemode`, `tool_search` (no recursive nesting inside JS) |
-| `Codemode` | ✗ Lazy | ✓ Yes (in sandbox) | Default for external MCP tools; discovered via `api()` / `searchTools()` |
-| `Deferred` | ✗ Lazy | ✓ Yes (hidden list) | Opt-in large MCP tools; activated per session via `tool_search` / `searchTools()` |
-| `Hidden` | ✗ No | ✗ No | Matched by `excludeTools`; invisible to both LLM and sandbox |
+| `Direct` | ✓ | ✓ | Core built-ins (`read`, `bash`, `edit`, `write`, `job`, `handoff`) and promoted tools |
+| `ModelOnly` | ✓ | ✗ | Meta tools (`codemode`, `tool_search`) — cannot recurse inside the sandbox |
+| `Codemode` | ✗ | ✓ | Default tier for external MCP tools; discovered and batched inside `codemode` |
+| `Deferred` | ✗ | ✓ | Large optional tool pools activated on demand when matched by `tool_search` |
+| `Hidden` | ✗ | ✗ | Tools matched by `excludeTools`; invisible to both the model and the sandbox |
 
 </div>
 
-Activation precedence (`is_default_active`): **`global_active_overrides` > `includeTools` (`--tools` / `tools`) > `auto_default_active` > tool default**; `Hidden` and `excludeTools` always block activation.
+### Lazy Search (`tool_search`)
 
-### On-Demand `tool_search` (MCP-Only)
+When searchable `Codemode` / `Deferred` tools exist and `toolSearch.autoEnable` is enabled, `tool_search` activates automatically. Models query by keyword using BM25 (exact tool names load only that tool) and receive newly activated schemas on the next step (default cap `8`, configurable via `toolSearch.defaultLimit`).
 
-In mixed mode, `tool_search` activates automatically for searchable `Codemode` and `Deferred` MCP tools unless `toolSearch.autoEnable` is `false`. BM25 search ignores the shared `mcp` token and requires a match on more than half of the distinct meaningful terms. Exact names take priority and exclude partial matches. The next request adds up to eight matching schemas by default.
+### QuickJS Sandbox (`codemode`)
 
-### On-Demand `codemode` (QuickJS Sandbox)
+`codemode` stays **dormant by default** and activates only when an enabled MCP server uses `codemode` exposure, when `codemode.enabled: true` / `onlyMode: true` is set, or when `--tools codemode` is passed. Set `codemode.enabled: false` or add `"codemode"` to `disabledPlugins` to disable it completely.
 
-`codemode` (`mizar-codemode`) stays **dormant by default**, activating only on `--tools codemode`, `codemode.enabled: true`, `onlyMode: true`, or when an enabled MCP server uses `codemode` exposure (`autoEnableCodemode: true`); `codemode.enabled: false`, `disabledPlugins`, or `excludeTools` opt out explicitly.
+Inside `codemode`, the model can batch multiple tool calls in parallel, filter large payloads in memory, and return only concise results:
 
-Use `return` for results. `print(value)` and `console.log(...)` write to the script output and return `undefined`. In existing scripts, replace calls to `text(value)` with `print(value)`.
+```js title="codemode script: parallel batching & on-demand discovery"
+// @options: {"timeoutMs": 60000}
+const catalog = await api("github", { page: 1 });
+const [readme, status] = await Promise.allSettled([
+  tools.read({ path: "README.md", offset: 1, limit: 40 }),
+  tools.bash({ command: "git status --short" }),
+]);
+print("catalog loaded:", catalog.length);
+store("lastStatus", status);
+return { readme, status };
+```
 
-- **Batching & Output Cap**: Scripts call `tools.<name>(args)` (e.g. `Promise.allSettled`), filter large data in QuickJS heap, and return summaries capped at **`2000` lines / `8 KiB`** (saving the complete output to `mizar-codemode-*` temp files), while image attachments pass through the outer reply. In mixed mode, `codemode` schemas and `<mcp_servers>` stay byte-identical before and after background MCP handshakes.
-- **Globals & Sandbox Limits**: Embedded `rquickjs` enforces **`256 MiB` heap, `1 MiB` stack, `workers = 2`, and `120,000 ms` default timeout** (overridable via `// @options: {"timeoutMs": ...}`), with **no Node, filesystem, network, timers, or Web APIs (`URL`, `fetch`, etc.)**. Built-ins include `api()`, `searchTools()`, `describeTool()`, `describeNamespace()`, `ALL_TOOLS` (returning `ALL_TOOLS` directly may exceed the output budget; prefer `api()`), and transactional `store()`/`load()` (`256` keys / `4 MiB` per session, committed only on normal `return` or `exit()`, discarded on errors/timeouts/aborts); `onlyMode: true` hides `tool_search` and all sandbox-callable tools from top-level declarations, including activated MCP tools.
-- **Discovery**: Start with `await api()` to list tools and connecting namespaces. It resolves to a string and rejects with an `Error` for unknown or ambiguous names and connection failures. `await api("github", {page: 1})` waits only for that namespace. Inspect `await api("tools.github.get_me")` before calling `tools.mcp.github.get_me({})` or `tools.mcp__github.get_me({})`. Unique matches ignore case and punctuation. MCP calls return `content`, optional `structuredContent` and `isError`; image bytes travel separately. A property outside `[a-zA-Z0-9_.-]{1,64}` prevents direct declaration, not sandbox access.
-- Use `await api("tools.job")` to see the required arguments, optional arguments and return type for each action. Use `await api("tools.job", {full:true})` for detailed descriptions and constraints, or `await describeTool("job")` for the original schemas.
-- **Failure Recovery Summary**: Errors, timeouts, and aborts exit immediately without blocking and put `Session store` status, `Nested calls` summary (top 8 prioritized by `unconfirmed` / `returned error`), and bounded `Script error` at the top with logs moved to the tail so truncation never hides root causes.
+- **Discovery helpers**: Call `await api()` to list namespaces and tools, `await api("tools.job")` for concise parameter/return signatures, or `await describeTool("job")` for the raw JSON Schema.
+- **Output & logs**: `return` supplies the main result while `print(...)` / `console.log(...)` append logs. Inline output is capped at `2000` lines / `8 KiB` (larger outputs archive to a temporary file), and image attachments pass through to vision-capable models.
+- **Transactional state**: `store(key, value)` / `load(key)` provide session-scoped scratch storage (`256` keys / `4 MiB` cap) that commits only on clean completion; errors, timeouts, or cancellations discard uncommitted writes and surface a concise failure summary at the top of the result.
+- **Sandbox limits**: Embedded QuickJS enforces `256 MiB` memory, `1 MiB` stack, `2` workers, and a `120000 ms` default timeout (overridable via `codemode.timeoutMs` or a leading `// @options` comment), with **no Node, filesystem, or network APIs**. Setting `codemode.onlyMode: true` hides top-level declarations for sandbox-callable tools so orchestration stays inside `codemode`.
 
-## 4. Execution Pipeline & Concurrency Safety
+## Execution Pipeline & Guardrails
 
-Every tool call flows sequentially through validation and the three-stage Cordis waterfall:
+Every tool call — whether invoked directly or nested inside `codemode` — passes through four stages:
 
-1. **Argument & Allowlist Checks**: `parse_tool_arguments` rejects malformed or non-object JSON instead of coercing to `{}` so the model retries in-turn; direct calls are also validated against the current step's `request.tools` allowlist (without blocking nested `codemode` calls).
-2. **`tools/pre-execute`**: Runs `ApprovalGatePlugin` (prompting on non-readonly tools under `--approve`, including nested writes in `codemode` and `job.kill`) and `FileGuardTracker` (requiring re-read before overwriting stale files after handoff; see [Security & Approvals](/en/security/)).
-3. **`tools/execute`**: Dispatches `Parallel` vs `Sequential` execution; same-path `write` / `edit` serialize via `with_file_mutation_queue`, while distinct-file and read-only calls run in parallel.
-4. **`tools/post-execute`**: Runs `RepeatToolGuardPlugin` to catch repeated failing calls and records per-tool `duration_ms` into traces.
+1. **Argument & allowlist validation**: Malformed JSON or non-object arguments return structured validation errors for same-turn self-correction; direct calls are checked against the active step allowlist.
+2. **Pre-execution gates**: Under `--approve` or `ui.approvalMode: "ask"`, mutating calls (including nested sandbox writes and `job.kill`) require approval; overwriting unread or pre-handoff files triggers a read-first check (see [Security & Approvals](/en/security/)).
+3. **Controlled concurrency**: Read-only and cross-file calls run in parallel while `write` / `edit` calls targeting the same path serialize automatically.
+4. **Post-execution guards & metrics**: Records tool durations and detects repeated failure loops before they burn context.
 
-## 5. Progressive Skills System (`mizar-skills`, No Standalone Tool)
+## Progressive Skills (`SKILL.md`)
 
-Mizar removed the standalone `skill` tool: `SkillRegistry` and `SkillsPlugin` inject skill catalogs or full instructions into context alongside `read` / `bash`:
+Skills are standard `SKILL.md` files that **register no extra tools** and resolve in ascending override priority (`--isolated` skips user-global directories):
 
-- **Layered Discovery & Hot Invalidation**: Scans **`project .agents/skills (rank 200)` > `runtime (250)` > `customDirs (300)` > `user ~/.agents/skills (500)` > `bundled (600)`** (`--isolated` skips user roots) for `SKILL.md` (or root `<name>.md`), caching snapshots by size + `mtime` hash and invalidating immediately when a direct or nested `write` or `edit` updates a skill file.
-- **Catalog Injection (`<available_skills>`)**: When `read` or `bash` is available directly or through `codemode` and model-invocable skills exist, `<system-reminder>` injects `<name>`, `<description>` (`500`-char cap), and the absolute `<location>` path to `SKILL.md`, deduplicated by `(seq, state)` and re-injected only after hot updates or handoff pruning.
-- **Slash Gesture Expansion (`/<skill-name>`)**: Whitespace-delimited `/<name>` gestures in user input expand the full `SKILL.md` body and resource base directory directly into `<skill_content>` so the model acts immediately without an extra `read` (also selectable via `/skills` in TUI).
+1. Workspace: `<workspace>/.agents/skills/`
+2. Custom directories: `skills.customDirs` in `settings.json`
+3. User global: `~/.agents/skills/` (overridable via `MIZAR_AGENTS_HOME`)
+4. Bundled skills (overridable via `skills.bundledDir` or `MIZAR_BUNDLED_SKILL_DIR`)
+
+Two ways to use them:
+
+- **Progressive catalog**: Whenever `read` or `bash` is available, Mizar injects a compact `<available_skills>` index (name, short description, and absolute path to `SKILL.md`) so the model loads full instructions only when needed. Edits via `write`/`edit` invalidate the cache immediately.
+- **Explicit slash trigger**: Type `/<skill-name>` (or pick via `/skills` in the TUI) to expand the full `SKILL.md` content directly into the current turn.
