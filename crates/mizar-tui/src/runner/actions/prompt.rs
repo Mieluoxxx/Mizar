@@ -30,7 +30,7 @@ impl ActionCtx<'_> {
         self.app.can_resume_interrupted_turn = false;
         self.app.set_busy_state(true);
 
-        // 每次真正发请求前快照当前选择：`/model`、Ctrl+L 选择器、`/effort`、Tab、`/settings`
+        // 每次真正发请求前快照当前选择：`/model`、Ctrl+L 选择器、`/effort`、Shift+Tab、`/settings`
         // 五条路最终都汇到这里，无需在 UI 层（纯前端、无 Session 句柄）重复埋点。
         // `record_selection` 内部去重，与最新一条相同时不写。
         self.active_session.record_selection(

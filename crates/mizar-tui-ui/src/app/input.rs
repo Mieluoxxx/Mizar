@@ -313,7 +313,7 @@ impl AppState {
                 self.scroll_down(self.page_step());
                 return AppAction::None;
             }
-            KeyCode::Tab if !ctrl && !alt => {
+            KeyCode::Tab | KeyCode::BackTab if shift && !ctrl && !alt => {
                 self.cycle_reasoning_effort();
                 return AppAction::None;
             }

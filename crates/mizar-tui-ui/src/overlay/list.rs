@@ -60,8 +60,8 @@ static BUILTIN_SLASH_COMMANDS: std::sync::LazyLock<[(&str, &str, bool); 24]> =
             (
                 "effort",
                 ui_text(
-                    "调整思考强度 (Tab 切换 / off..max)",
-                    "Set reasoning effort (Tab cycles off..max)",
+                    "调整思考强度 (Shift+Tab 切换 / off..max)",
+                    "Set reasoning effort (Shift+Tab cycles off..max)",
                 ),
                 true,
             ),

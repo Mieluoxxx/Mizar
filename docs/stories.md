@@ -55,7 +55,7 @@
 
 | 操作 | 可观测结果 |
 | --- | --- |
-| 查看 CLI 帮助、ACP `thought_level`、TUI `/effort`、Tab 轮换及 `/settings`。再向各入口和 Bridge `turn.run`、`llm.complete` 显式传入 `minimal`。 | 可选档位为 `off`、`low`、`medium`、`high`、`xhigh`、`max`，可按模型能力缩减。`minimal` 被拒绝。`--minimal` 仍可选择精简工具集。 |
+| 查看 CLI 帮助、ACP `thought_level`、TUI `/effort`、Shift+Tab 轮换及 `/settings`。再向各入口和 Bridge `turn.run`、`llm.complete` 显式传入 `minimal`。 | 可选档位为 `off`、`low`、`medium`、`high`、`xhigh`、`max`，可按模型能力缩减。`minimal` 被拒绝。`--minimal` 仍可选择精简工具集。 |
 | 用 `exec --provider second --model B --reasoning-effort off` 完成一轮，再分别用 `exec -s <id>`、`exec -c` 继续，带上 `--ndjson --trace-out <path>`。让 A 缺少凭据后重复恢复。 | 历史消息完整，`session` 事件、导出轨迹和实际请求均指向第二个供应商的 B。请求省略 `reasoning`。A 的凭据不影响恢复。 |
 | 用 `-s` 恢复时仅指定 `--reasoning-effort medium`，再用 `-c` 恢复并显式选 C 和 `off`。分别从 TUI 与 ACP 恢复该会话。 | 首次仍请求 B，发送 `medium`。随后请求 C，界面显示 `off`，实际发送 `low`。换到未声明 `off` 映射的 A 并选择 `off`，实际发送 `none`。 |
 | 让保存的供应商不可用，再次用 `exec -s <id>` 恢复。 | 返回启动错误，默认供应商未收到请求。显式传入可用的 `--provider` 与 `--model` 可以继续。 |

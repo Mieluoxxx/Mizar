@@ -105,7 +105,7 @@ static GUIDE: LazyLock<[Tab; 5]> = LazyLock::new(|| {
             rows: vec![
                 Section(ui_text("工作台", "Workspace")),
                 Action("Ctrl+L", ui_text("选择模型", "Choose model")),
-                Action("Tab", ui_text("切换思考等级", "Cycle effort")),
+                Action("Shift+Tab", ui_text("切换思考等级", "Cycle effort")),
                 Action("Ctrl+B", ui_text("切换侧栏", "Toggle sidebar")),
                 Action("Ctrl+O", ui_text("展开或折叠思考过程", "Toggle reasoning")),
                 Action("Ctrl+T", ui_text("查看轨迹", "View trace")),
