@@ -616,62 +616,66 @@ impl HandoffRuntime {
             sealable_tokens,
             first_unsent_seq,
             kept_tokens,
-        )) = ev.session.with_visible_and_pruned(|log, visible, pruned| {
-            let mut has_assistant = false;
-            let mut sealable_tokens = 0u64;
-            let mut first_unsent_seq: Option<u64> = None;
-            let mut kept_tokens = 0u64;
+            snapshot_next_seq,
+        )) = ev
+            .session
+            .with_visible_projection(|log, visible, pruned, _, next_seq| {
+                let mut has_assistant = false;
+                let mut sealable_tokens = 0u64;
+                let mut first_unsent_seq: Option<u64> = None;
+                let mut kept_tokens = 0u64;
 
-            for &idx in visible {
-                let entry = &log[idx];
-                if matches!(entry.event, SessionEvent::Handoff { .. }) {
-                    continue;
+                for &idx in visible {
+                    let entry = &log[idx];
+                    if matches!(entry.event, SessionEvent::Handoff { .. }) {
+                        continue;
+                    }
+                    let tok = estimate_entry_tokens_with_pruned(entry, pruned);
+                    if entry.seq <= last_activity_seq {
+                        if matches!(entry.event, SessionEvent::Assistant { .. }) {
+                            has_assistant = true;
+                        }
+                        sealable_tokens = sealable_tokens.saturating_add(tok);
+                    } else {
+                        if first_unsent_seq.is_none() {
+                            first_unsent_seq = Some(entry.seq);
+                        }
+                        kept_tokens = kept_tokens.saturating_add(tok);
+                    }
                 }
-                let tok = estimate_entry_tokens_with_pruned(entry, pruned);
-                if entry.seq <= last_activity_seq {
-                    if matches!(entry.event, SessionEvent::Assistant { .. }) {
-                        has_assistant = true;
-                    }
-                    sealable_tokens = sealable_tokens.saturating_add(tok);
-                } else {
-                    if first_unsent_seq.is_none() {
-                        first_unsent_seq = Some(entry.seq);
-                    }
-                    kept_tokens = kept_tokens.saturating_add(tok);
+
+                if !has_assistant || sealable_tokens < cfg.idle_seal_min_tokens {
+                    return None;
                 }
-            }
 
-            if !has_assistant || sealable_tokens < cfg.idle_seal_min_tokens {
-                return None;
-            }
-
-            let mut previous_digest = HandoffDigest::default();
-            let mut sealed = Vec::with_capacity(visible.len());
-            for &idx in visible {
-                let entry = &log[idx];
-                match &entry.event {
-                    SessionEvent::Handoff { digest, .. } => {
-                        previous_digest = digest.clone();
+                let mut previous_digest = HandoffDigest::default();
+                let mut sealed = Vec::with_capacity(visible.len());
+                for &idx in visible {
+                    let entry = &log[idx];
+                    match &entry.event {
+                        SessionEvent::Handoff { digest, .. } => {
+                            previous_digest = digest.clone();
+                        }
+                        _ if entry.seq <= last_activity_seq => {
+                            sealed.push(entry.clone());
+                        }
+                        _ => {}
                     }
-                    _ if entry.seq <= last_activity_seq => {
-                        sealed.push(entry.clone());
-                    }
-                    _ => {}
                 }
-            }
 
-            let seq_start = sealed.first()?.seq;
-            let seq_end = sealed.last()?.seq;
-            Some((
-                previous_digest,
-                sealed,
-                seq_start,
-                seq_end,
-                sealable_tokens,
-                first_unsent_seq,
-                kept_tokens,
-            ))
-        })
+                let seq_start = sealed.first()?.seq;
+                let seq_end = sealed.last()?.seq;
+                Some((
+                    previous_digest,
+                    sealed,
+                    seq_start,
+                    seq_end,
+                    sealable_tokens,
+                    first_unsent_seq,
+                    kept_tokens,
+                    next_seq,
+                ))
+            })
         else {
             return;
         };
@@ -714,8 +718,7 @@ impl HandoffRuntime {
             seq_start,
             seq_end,
         };
-        let first_kept_seq =
-            first_unsent_seq.unwrap_or_else(|| ev.session.last_seq().saturating_add(1));
+        let first_kept_seq = first_unsent_seq.unwrap_or(snapshot_next_seq);
         let mut segments = ev.session.list_segments();
         segments.push(meta.clone());
         let rendered = mizar_session::render_handoff_message(
@@ -980,8 +983,8 @@ impl HandoffRuntime {
         report
     }
 
-    fn collect_seal_scope(session: &Session) -> (HandoffDigest, Vec<SessionEntry>, u64, u64) {
-        let visible = session.visible_log();
+    fn collect_seal_scope(session: &Session) -> (HandoffDigest, Vec<SessionEntry>, u64, u64, u64) {
+        let (visible, first_kept_seq) = session.visible_log_with_next_seq();
         let mut previous_digest = HandoffDigest::default();
         let mut sealed = Vec::with_capacity(visible.len());
         for entry in visible {
@@ -995,8 +998,8 @@ impl HandoffRuntime {
         let seq_start = sealed.first().map_or(1, |e| e.seq);
         let seq_end = sealed
             .last()
-            .map_or_else(|| session.last_seq().max(1), |e| e.seq);
-        (previous_digest, sealed, seq_start, seq_end)
+            .map_or_else(|| first_kept_seq.saturating_sub(1).max(1), |e| e.seq);
+        (previous_digest, sealed, seq_start, seq_end, first_kept_seq)
     }
 
     fn commit_handoff_entry(
@@ -1007,7 +1010,7 @@ impl HandoffRuntime {
         input: StagedHandoffInput,
         tokens_before: u64,
     ) -> HandoffReport {
-        let (previous_digest, sealed_entries, seq_start, seq_end) =
+        let (previous_digest, sealed_entries, seq_start, seq_end, first_kept_seq) =
             Self::collect_seal_scope(session);
         let pinned_inputs =
             collect_active_turn_pinned_inputs(&sealed_entries, &previous_digest.pinned_inputs);
@@ -1021,7 +1024,6 @@ impl HandoffRuntime {
             seq_start,
             seq_end,
         };
-        let first_kept_seq = session.last_seq().saturating_add(1);
         let rendered = mizar_session::render_handoff_message(
             &meta,
             &input.summary,
@@ -1073,7 +1075,7 @@ impl HandoffRuntime {
         tokens_before: u64,
         reason: &str,
     ) -> HandoffReport {
-        let (previous_digest, sealed_entries, seq_start, seq_end) =
+        let (previous_digest, sealed_entries, seq_start, seq_end, first_kept_seq) =
             Self::collect_seal_scope(session);
         if sealed_entries.is_empty() {
             return HandoffReport {
@@ -1103,7 +1105,6 @@ impl HandoffRuntime {
             seq_start,
             seq_end,
         };
-        let first_kept_seq = session.last_seq().saturating_add(1);
         let rendered = mizar_session::render_handoff_message(
             &meta,
             &summary,
