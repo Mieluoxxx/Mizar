@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 use cordis::{BoxFuture as CordisBoxFuture, Cleanup, Context, CordisError, Service};
@@ -28,8 +28,18 @@ pub enum SkillProviderUpdate {
     },
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SkillProviderSettings {
+    pub custom_skill_dirs: Vec<PathBuf>,
+    pub bundled_skill_dir: Option<PathBuf>,
+}
+
 pub trait SkillProvider: Send + Sync + 'static {
     fn name(&self) -> &str;
+
+    fn apply_settings(&self, _settings: &SkillProviderSettings) -> bool {
+        false
+    }
 
     fn fingerprint(&self, _options: &SkillLookupOptions) -> BoxFuture<'_, Option<u64>> {
         Box::pin(async { None })
@@ -218,6 +228,7 @@ pub struct SkillRegistryConfig {
 pub struct SkillRegistry {
     ctx: Context,
     next_id: AtomicU64,
+    catalog_description_max_length: AtomicUsize,
     catalog:
         VersionedCatalog<RegisteredProvider, RuntimeEntry, Option<PathBuf>, Arc<CachedCollect>>,
 }
@@ -329,6 +340,27 @@ impl SkillRegistry {
     pub fn invalidate_cache(&self) {
         self.catalog.invalidate();
         self.ctx.emit(EVENT_SKILLS_CHANGE, ());
+    }
+
+    pub fn set_catalog_description_max_length(&self, value: usize) {
+        self.catalog_description_max_length
+            .store(value.max(3), Ordering::Release);
+    }
+
+    pub fn catalog_description_max_length(&self) -> usize {
+        self.catalog_description_max_length.load(Ordering::Acquire)
+    }
+
+    pub fn apply_provider_settings(&self, settings: &SkillProviderSettings) -> bool {
+        let providers = self.catalog.snapshot_providers();
+        let mut changed = false;
+        for reg in providers {
+            changed |= reg.provider.apply_settings(settings);
+        }
+        if changed {
+            self.invalidate_cache();
+        }
+        changed
     }
 
     async fn collect(&self, options: &SkillLookupOptions) -> (Arc<CachedCollect>, bool) {
@@ -542,6 +574,9 @@ impl Service for SkillRegistry {
         Ok(Arc::new(Self {
             ctx: ctx.clone(),
             next_id: AtomicU64::new(1),
+            catalog_description_max_length: AtomicUsize::new(
+                crate::plugin::DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH,
+            ),
             catalog: VersionedCatalog::new(cache_max),
         }))
     }

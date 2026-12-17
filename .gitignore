@@ -52,3 +52,4 @@ sdk/ts/node_modules/
 sdk/ts/dist/
 sdk/ts/*.tgz
 
+.cursor/

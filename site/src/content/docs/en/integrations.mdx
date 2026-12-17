@@ -13,7 +13,7 @@ Beyond the fullscreen TUI and one-shot `mizar exec`, Mizar ships two long-lived 
 
 | Option | Protocol & Transport | Best For | Highlights |
 | :--- | :--- | :--- | :--- |
-| **`mizar bridge` + `@mizar/sdk`** | Stdio NDJSON · JSON-RPC 2.0 (`v1.0`) | Desktop apps (e.g. Merak Desktop), web backends, multi-session orchestrators | 30 forward RPCs, 21 push events, reverse `tool.invoke`, per-session workspace & `secretEnv` isolation, live router reload |
+| **`mizar bridge` + `@mizar/sdk`** | Stdio NDJSON · JSON-RPC 2.0 (`v1.0`) | External apps & bots (e.g. megrez bot), web backends, multi-session orchestrators | 30 forward RPCs, 21 push events, reverse `tool.invoke`, per-session workspace & `secretEnv` isolation, live router reload |
 | **`mizar acp`** | Stdio JSON-RPC 2.0 · Native **ACP v2** | Zed, Neovim, and ACP-compatible IDEs | Standard session lifecycle, live `configOptions`, interactive approvals, `git_patch` diffs, read-only terminal stream, per-session MCP isolation |
 | **`mizar exec`** | One-shot CLI (`text` / `json` / `ndjson`) | CI/CD pipelines, shell automation | Deterministic exit codes (`0`/`1`/`2`/`3`/`124`/`130`) and `--trace-out` export |
 

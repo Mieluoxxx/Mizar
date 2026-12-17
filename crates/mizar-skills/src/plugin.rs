@@ -499,6 +499,7 @@ impl Plugin for SkillsPlugin {
             }
 
             let registry = ctx.skills()?;
+            registry.set_catalog_description_max_length(config.catalog_description_max_length);
 
             let fs_provider = Arc::new(FilesystemSkillProvider::new(
                 ctx.clone(),
@@ -567,7 +568,6 @@ impl Plugin for SkillsPlugin {
                 let reg = Arc::clone(&registry);
                 let prepare_ctx = ctx.clone();
                 let ws = config.workspace.clone();
-                let max_desc_len = config.catalog_description_max_length.max(3);
                 let published_map = Arc::clone(&published_catalogs);
                 let prepared_map = Arc::clone(&prepared_turns);
                 ctx.on_serial::<AgentPrepareTurnEvent, (), _, _>(
@@ -591,6 +591,7 @@ impl Plugin for SkillsPlugin {
                                 cwd: Some(ws),
                                 cancel: cancel.clone(),
                             };
+                            let max_desc_len = reg.catalog_description_max_length().max(3);
 
                             publish_catalog_if_needed(
                                 &ctx_inner,
@@ -635,7 +636,6 @@ impl Plugin for SkillsPlugin {
                     let session = Arc::clone(&ev.session);
                     let cancel = ev.cancel.clone();
                     let ws = config.workspace.clone();
-                    let max_desc_len = config.catalog_description_max_length.max(3);
                     let published_map = Arc::clone(&published_catalogs);
                     let processed_gestures = Arc::clone(&processed_gesture_seqs);
                     let prepared_map = Arc::clone(&prepared_turns);
@@ -648,6 +648,7 @@ impl Plugin for SkillsPlugin {
                             cwd: Some(ws),
                             cancel: cancel.clone(),
                         };
+                        let max_desc_len = reg.catalog_description_max_length().max(3);
 
                         // 1. 按当前会话可用的读取方式注入或更新 <available_skills> 目录
                         publish_catalog_if_needed(

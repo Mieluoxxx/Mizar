@@ -16,7 +16,7 @@ use mizar_tools::{ToolExposure, ToolRuntime};
 use mizar_trajectory::TrajectoryRuntime;
 use tokio_util::sync::CancellationToken;
 
-/// 工作区与后端服务观测数据的纯数据快照，供各端（TUI / Merak）渲染侧栏或仪表盘。
+/// 工作区与后端服务观测数据的纯数据快照，供各宿主前端渲染侧栏或仪表盘。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspacePanelSnapshot {
     pub instructions: Vec<InstructionSummaryRow>,

@@ -3,7 +3,7 @@
 //! 系统提示词不是写死的字符串，而是由多个插件各自贡献「段落」按 `order` 拼起来的。
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use cordis::{BoxFuture, Cleanup, Context, CordisError, Service};
 
@@ -74,13 +74,18 @@ struct RegisteredSection {
 
 pub struct SystemPrompt {
     identity: Option<String>,
-    personality: Option<String>,
+    personality: RwLock<Option<String>>,
     runtime_protocol: Option<String>,
     next_reg_id: AtomicU64,
     sections: Mutex<Arc<[RegisteredSection]>>,
 }
 
 impl SystemPrompt {
+    pub fn set_personality(&self, personality: Option<String>) {
+        let normalized = personality.filter(|text| !text.trim().is_empty());
+        *self.personality.write().unwrap() = normalized;
+    }
+
     pub fn build_for_model(
         &self,
         session_id: &str,
@@ -184,7 +189,7 @@ impl Service for SystemPrompt {
         let runtime_protocol = config.runtime_protocol.filter(non_empty);
         Ok(Arc::new(Self {
             identity,
-            personality,
+            personality: RwLock::new(personality),
             runtime_protocol,
             next_reg_id: AtomicU64::new(0),
             sections: Mutex::default(),
@@ -196,12 +201,6 @@ impl Service for SystemPrompt {
         Box::pin(async move {
             let builtins = [
                 ("systemPrompt.identity", "identity", 0, &self.identity),
-                (
-                    "systemPrompt.personality",
-                    "personality",
-                    20,
-                    &self.personality,
-                ),
                 (
                     "systemPrompt.runtimeProtocol",
                     "runtime_protocol",
@@ -222,6 +221,18 @@ impl Service for SystemPrompt {
                     ))))
                 })?;
             }
+            let sp = Arc::clone(&self);
+            let weak = Arc::downgrade(&self);
+            ctx.effect("systemPrompt.personality", move || {
+                Ok::<_, CordisError>(Some(sp.section(PromptSection::new(
+                    "personality",
+                    20,
+                    move || {
+                        let svc = weak.upgrade()?;
+                        svc.personality.read().unwrap().clone()
+                    },
+                ))))
+            })?;
             Ok(())
         })
     }

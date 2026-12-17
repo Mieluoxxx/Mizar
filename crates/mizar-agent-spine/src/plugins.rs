@@ -513,6 +513,76 @@ impl SpinePlugins {
         )
     }
 
+    #[cfg(feature = "coding")]
+    pub async fn update_jobs_config(&self, config: JobsConfig) -> Result<bool, SpinePluginError> {
+        let _op = self.op_lock.lock().await;
+        enum Change {
+            Unchanged,
+            Disabled,
+            NotifyOnly,
+            Remount {
+                old_fibers: Vec<Fiber>,
+                spec: ModuleSpec,
+            },
+        }
+
+        let change = {
+            let mut slots = self.slots.lock().unwrap();
+            let Some(slot) = slots.iter_mut().find(|s| s.id() == "jobs") else {
+                return Err(SpinePluginError::UnknownModule("jobs".to_string()));
+            };
+            let ModuleSpec::Jobs(old) = &slot.spec else {
+                return Err(SpinePluginError::UnknownModule("jobs".to_string()));
+            };
+            if *old == config {
+                Change::Unchanged
+            } else {
+                let notify_only = old.enabled == config.enabled
+                    && old.max_active_per_session == config.max_active_per_session;
+                let enabled = !slot.fibers.is_empty();
+                slot.spec = ModuleSpec::Jobs(config.clone());
+                if !enabled {
+                    Change::Disabled
+                } else if notify_only {
+                    Change::NotifyOnly
+                } else {
+                    Change::Remount {
+                        old_fibers: std::mem::take(&mut slot.fibers),
+                        spec: slot.spec.clone(),
+                    }
+                }
+            }
+        };
+
+        match change {
+            Change::Unchanged => Ok(false),
+            Change::Disabled => Ok(false),
+            Change::NotifyOnly => {
+                if let Some(runtime) = self
+                    .ctx
+                    .get::<mizar_jobs::JobsRuntime>(mizar_jobs::SERVICE_JOBS)
+                {
+                    runtime.update_notify(config.notify);
+                }
+                Ok(true)
+            }
+            Change::Remount { old_fibers, spec } => {
+                dispose_fibers(old_fibers).await;
+                let fibers = mount_module_and_wait(&self.ctx, "jobs", &spec).await?;
+                if let Some(slot) = self
+                    .slots
+                    .lock()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|s| s.id() == "jobs")
+                {
+                    slot.fibers = fibers;
+                }
+                Ok(true)
+            }
+        }
+    }
+
     /// 热切换指定可选内置模块的启用状态。
     ///
     /// 返回 `Ok(true)` 表示实际发生了挂载/卸载切换；`Ok(false)` 表示状态未变。

@@ -15,6 +15,7 @@ pub struct TuiFeatures {
     pub selection: bool,
     pub clipboard: bool,
     pub local_bash: bool,
+    pub file_mentions: bool,
 }
 
 impl Default for TuiFeatures {
@@ -27,6 +28,7 @@ impl Default for TuiFeatures {
             selection: true,
             clipboard: true,
             local_bash: true,
+            file_mentions: true,
         }
     }
 }
@@ -41,6 +43,7 @@ impl From<&HostExtensionFlags> for TuiFeatures {
             selection: flags.tui && flags.tui_selection,
             clipboard: flags.tui && flags.tui_clipboard,
             local_bash: flags.local_bash,
+            file_mentions: flags.file_mentions,
         }
     }
 }

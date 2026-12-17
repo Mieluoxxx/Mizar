@@ -8,7 +8,10 @@ use serde_json::{Value, json};
 
 use crate::path_utils::resolve_to_cwd_with_extra;
 
-pub fn create_write_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefinition {
+pub fn create_write_tool(
+    cwd: PathBuf,
+    restrict_to_workspace: crate::RestrictFlag,
+) -> ToolDefinition {
     ToolDefinition::async_rich_tool(
         "write",
         "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories.",
@@ -22,6 +25,7 @@ pub fn create_write_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefin
         }),
         move |mut args, call_ctx| {
             let cwd = cwd.clone();
+            let restrict_to_workspace = restrict_to_workspace.load(crate::restrict_order());
             async move {
                 let raw_path = args
                     .get("path")

@@ -13,10 +13,20 @@ pub mod write;
 use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-use cordis::{BoxError, BoxFuture, Cleanup, Context, Inject, Plugin};
+use cordis::{BoxError, BoxFuture, Cleanup, Context, DisposableHandle, Inject, Plugin};
 use mizar_system_prompt::{PromptSection, SystemPrompt};
-use mizar_tools::{ToolDefinition, ToolRuntimeInfo, ToolsContextExt};
+use mizar_tools::{ToolDefinition, ToolRuntime, ToolRuntimeInfo, ToolsContextExt};
+
+pub const SERVICE_CODING_TOOLS: &str = "toolsCoding";
+
+pub type RestrictFlag = Arc<AtomicBool>;
+
+pub(crate) fn restrict_order() -> Ordering {
+    Ordering::Relaxed
+}
 
 pub use bash::create_bash_tool;
 pub use edit::create_edit_tool;
@@ -76,33 +86,34 @@ impl CodingToolsConfig {
 }
 
 pub fn build_coding_tools(config: &CodingToolsConfig) -> Vec<ToolDefinition> {
-    build_coding_tools_with_sessions(config, None, Default::default())
+    let restrict = Arc::new(AtomicBool::new(config.restrict_to_workspace));
+    build_coding_tools_with_sessions(config, None, Default::default(), restrict)
 }
 
 fn build_coding_tools_with_sessions(
     config: &CodingToolsConfig,
     sessions_slot: Option<read::SessionsSlot>,
     producers: bash::ProducerSlot,
+    restrict: RestrictFlag,
 ) -> Vec<ToolDefinition> {
     let cwd = config.workspace.clone();
-    let restrict = config.restrict_to_workspace;
     let mut tools = vec![read::create_read_tool_with_sessions(
         cwd.clone(),
-        restrict,
+        Arc::clone(&restrict),
         sessions_slot,
     )];
     if config.preset != CodingToolsPreset::ReadOnly {
         tools.extend([
             bash::create_bash_with_jobs(cwd.clone(), config.managed_bins, producers),
-            create_edit_tool(cwd.clone(), restrict),
-            create_write_tool(cwd.clone(), restrict),
+            create_edit_tool(cwd.clone(), Arc::clone(&restrict)),
+            create_write_tool(cwd.clone(), Arc::clone(&restrict)),
         ]);
     }
     let search_active = config.preset != CodingToolsPreset::MinimalCoding;
     tools.push(
         create_grep_tool(
             cwd.clone(),
-            restrict,
+            Arc::clone(&restrict),
             config.ensure_bin.clone(),
             config.managed_bins,
         )
@@ -164,6 +175,89 @@ pub fn build_tools_guide(declared: &[ToolRuntimeInfo]) -> String {
     lines.join("\n")
 }
 
+pub struct CodingToolsRuntime {
+    ctx: Context,
+    tools: Arc<ToolRuntime>,
+    config: Mutex<CodingToolsConfig>,
+    restrict: RestrictFlag,
+    sessions_slot: read::SessionsSlot,
+    producers: bash::ProducerSlot,
+    handles: Mutex<Vec<DisposableHandle>>,
+    update_lock: tokio::sync::Mutex<()>,
+}
+
+impl CodingToolsRuntime {
+    fn build_handles(&self, config: &CodingToolsConfig) -> Result<Vec<DisposableHandle>, String> {
+        let defs = build_coding_tools_with_sessions(
+            config,
+            Some(Arc::clone(&self.sessions_slot)),
+            Arc::clone(&self.producers),
+            Arc::clone(&self.restrict),
+        );
+        let mut handles = Vec::with_capacity(defs.len());
+        for def in defs {
+            let key = format!("tools-coding.{}", def.name);
+            let rt = Arc::clone(&self.tools);
+            match self.ctx.effect(key, move || {
+                Ok::<_, mizar_tools::ToolError>(Some(rt.register(def)?))
+            }) {
+                Ok(handle) => handles.push(handle),
+                Err(err) => {
+                    for handle in handles {
+                        drop(handle.dispose());
+                    }
+                    return Err(err.to_string());
+                }
+            }
+        }
+        Ok(handles)
+    }
+
+    pub async fn update_settings(
+        &self,
+        preset: CodingToolsPreset,
+        restrict_to_workspace: bool,
+    ) -> Result<bool, String> {
+        let _guard = self.update_lock.lock().await;
+        let (previous, next, preset_changed) = {
+            let mut cfg = self.config.lock().unwrap();
+            let preset_changed = cfg.preset != preset;
+            let changed = preset_changed || cfg.restrict_to_workspace != restrict_to_workspace;
+            if !changed {
+                return Ok(false);
+            }
+            let previous = cfg.clone();
+            cfg.preset = preset;
+            cfg.restrict_to_workspace = restrict_to_workspace;
+            (previous, cfg.clone(), preset_changed)
+        };
+        self.restrict
+            .store(restrict_to_workspace, Ordering::Relaxed);
+        if !preset_changed {
+            return Ok(true);
+        }
+        let stale = std::mem::take(&mut *self.handles.lock().unwrap());
+        for handle in stale {
+            handle.dispose().await;
+        }
+        match self.build_handles(&next) {
+            Ok(handles) => {
+                *self.handles.lock().unwrap() = handles;
+                Ok(true)
+            }
+            Err(err) => {
+                *self.config.lock().unwrap() = previous.clone();
+                self.restrict
+                    .store(previous.restrict_to_workspace, Ordering::Relaxed);
+                if let Ok(handles) = self.build_handles(&previous) {
+                    *self.handles.lock().unwrap() = handles;
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct CodingToolsPlugin;
 
@@ -185,15 +279,14 @@ impl Plugin for CodingToolsPlugin {
     ) -> BoxFuture<'static, Result<Option<Cleanup>, BoxError>> {
         Box::pin(async move {
             let tools = ctx.tools()?;
-            let sessions_slot: read::SessionsSlot =
-                std::sync::Arc::new(std::sync::Mutex::new(None));
-            let slot_for_inject = std::sync::Arc::clone(&sessions_slot);
+            let sessions_slot: read::SessionsSlot = Arc::new(Mutex::new(None));
+            let slot_for_inject = Arc::clone(&sessions_slot);
             let sessions_fiber = ctx.try_inject(["sessions"], move |c| {
-                let slot = std::sync::Arc::clone(&slot_for_inject);
+                let slot = Arc::clone(&slot_for_inject);
                 async move {
                     let store = c.service::<mizar_session::SessionStore>("sessions")?;
                     *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(store);
-                    let clear_slot = std::sync::Arc::clone(&slot);
+                    let clear_slot = Arc::clone(&slot);
                     c.effect("tools-coding.sessions", move || {
                         Ok::<_, cordis::CordisError>(Some(Cleanup::sync(move || {
                             *clear_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -206,48 +299,46 @@ impl Plugin for CodingToolsPlugin {
                 sessions_fiber.wait_settled().await?;
             }
             let producers: bash::ProducerSlot = Default::default();
-            if config.preset != CodingToolsPreset::ReadOnly {
-                let slot = std::sync::Arc::clone(&producers);
-                let jobs_fiber = ctx.try_inject([mizar_jobs::SERVICE_JOBS], move |c| {
-                    let slot = std::sync::Arc::clone(&slot);
-                    async move {
-                        let jobs =
-                            c.service::<mizar_jobs::JobsRuntime>(mizar_jobs::SERVICE_JOBS)?;
-                        c.effect("tools-coding.jobs", move || {
-                            let producer = jobs.new_producer();
-                            *slot.lock().unwrap() = Some(producer.clone());
-                            Ok::<_, cordis::CordisError>(Some(Cleanup::async_fn(
-                                move || async move {
-                                    slot.lock().unwrap().take();
-                                    producer.close().await;
-                                },
-                            )))
-                        })?;
-                        Ok::<_, cordis::CordisError>(())
-                    }
-                })?;
-                if ctx
-                    .get::<mizar_jobs::JobsRuntime>(mizar_jobs::SERVICE_JOBS)
-                    .is_some()
-                {
-                    jobs_fiber.wait_settled().await?;
+            let slot = Arc::clone(&producers);
+            let jobs_fiber = ctx.try_inject([mizar_jobs::SERVICE_JOBS], move |c| {
+                let slot = Arc::clone(&slot);
+                async move {
+                    let jobs = c.service::<mizar_jobs::JobsRuntime>(mizar_jobs::SERVICE_JOBS)?;
+                    c.effect("tools-coding.jobs", move || {
+                        let producer = jobs.new_producer();
+                        *slot.lock().unwrap() = Some(producer.clone());
+                        Ok::<_, cordis::CordisError>(Some(Cleanup::async_fn(move || async move {
+                            slot.lock().unwrap().take();
+                            producer.close().await;
+                        })))
+                    })?;
+                    Ok::<_, cordis::CordisError>(())
                 }
+            })?;
+            if ctx
+                .get::<mizar_jobs::JobsRuntime>(mizar_jobs::SERVICE_JOBS)
+                .is_some()
+            {
+                jobs_fiber.wait_settled().await?;
             }
-            let defs = build_coding_tools_with_sessions(&config, Some(sessions_slot), producers);
-            let mut cleanups = Vec::with_capacity(defs.len());
-            for def in defs {
-                let key = format!("tools-coding.{}", def.name);
-                let rt = std::sync::Arc::clone(&tools);
-                let handle = ctx.effect(key, move || {
-                    Ok::<_, mizar_tools::ToolError>(Some(rt.register(def)?))
-                })?;
-                cleanups.push(handle);
-            }
+            let restrict = Arc::new(AtomicBool::new(config.restrict_to_workspace));
+            let runtime = Arc::new(CodingToolsRuntime {
+                ctx: ctx.clone(),
+                tools: Arc::clone(&tools),
+                config: Mutex::new(config.clone()),
+                restrict,
+                sessions_slot,
+                producers,
+                handles: Mutex::new(Vec::new()),
+                update_lock: tokio::sync::Mutex::new(()),
+            });
+            *runtime.handles.lock().unwrap() = runtime.build_handles(&config)?;
+            ctx.provide(SERVICE_CODING_TOOLS, Arc::clone(&runtime))?;
 
             if config.inject_system_prompt {
-                let tools_ref = std::sync::Arc::clone(&tools);
+                let tools_ref = Arc::clone(&tools);
                 let prompt_fiber = ctx.try_inject(["systemPrompt"], move |c| {
-                    let tools = std::sync::Arc::clone(&tools_ref);
+                    let tools = Arc::clone(&tools_ref);
                     async move {
                         let sp = c.service::<SystemPrompt>("systemPrompt")?;
                         c.effect("tools-coding.system-prompt", move || {
@@ -265,18 +356,12 @@ impl Plugin for CodingToolsPlugin {
                         Ok::<_, cordis::CordisError>(())
                     }
                 })?;
-                // 若 systemPrompt 已就绪则等待子 fiber 落稳，保证热启用返回后提示段立即可见；
-                // 若尚未挂载（启动并发或无 SystemPrompt 单测）则不阻塞，待其到达后自动补注。
                 if ctx.get::<SystemPrompt>("systemPrompt").is_some() {
                     prompt_fiber.wait_settled().await?;
                 }
             }
 
-            Ok(Some(Cleanup::async_fn(move || async move {
-                for h in cleanups {
-                    h.dispose().await;
-                }
-            })))
+            Ok(None)
         })
     }
 }

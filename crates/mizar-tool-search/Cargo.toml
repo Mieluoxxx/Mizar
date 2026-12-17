@@ -12,5 +12,6 @@ workspace = true
 cordis = { workspace = true }
 mizar-tools = { workspace = true }
 serde = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
 serde_json = { workspace = true }
 

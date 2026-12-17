@@ -3,7 +3,7 @@ name = "mizar-client"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "前端无关的 Mizar 客户端宿主运行时（供 TUI 与 Merak Desktop 共用，零终端依赖）"
+description = "前端无关的 Mizar 客户端宿主运行时（供 TUI 与外围嵌入式宿主共用，零终端依赖）"
 
 [lints]
 workspace = true

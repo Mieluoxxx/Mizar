@@ -9,8 +9,8 @@ pub mod digest;
 pub mod files;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 use cordis::{BoxFuture, Context, CordisError, Service};
 use mizar_system_prompt::{PromptSection, SystemPrompt};
@@ -31,43 +31,77 @@ pub use files::{
 const SECTION_INTRO: &str = "Project-specific instructions and guidelines:";
 const CLOSE_TAG: &str = "</project_instructions>";
 
-/// 启动期静态加载的指令服务：仅在构造时读取磁盘并向 `SystemPrompt` 注册只读段落。
-pub struct AgentInstructions {
-    config: InstructionsConfig,
-    module_enabled: AtomicBool,
+#[derive(Default)]
+struct InstructionsSnapshot {
     project_root: Option<PathBuf>,
     rendered_section: Option<String>,
     scopes: Vec<InstructionScopeStatus>,
     warnings: Vec<String>,
 }
 
+fn build_snapshot(config: &InstructionsConfig) -> InstructionsSnapshot {
+    if !config.enabled {
+        return InstructionsSnapshot::default();
+    }
+    let disc = discover_instructions(config);
+    let (rendered_section, scopes) =
+        render_instructions_section(&disc.global_files, &disc.project_files, config.max_bytes);
+    InstructionsSnapshot {
+        project_root: Some(disc.project_root),
+        rendered_section,
+        scopes,
+        warnings: disc.warnings,
+    }
+}
+
+/// 运行期可重载的指令服务：向 `SystemPrompt` 注册动态段落，`/reload` 时重新发现磁盘文件。
+pub struct AgentInstructions {
+    config: RwLock<InstructionsConfig>,
+    module_enabled: AtomicBool,
+    snapshot: RwLock<InstructionsSnapshot>,
+}
+
 impl AgentInstructions {
     pub fn is_enabled(&self) -> bool {
-        self.config.enabled && self.module_enabled.load(Ordering::Acquire)
+        self.config.read().unwrap().enabled && self.module_enabled.load(Ordering::Acquire)
     }
 
     pub fn set_enabled(&self, enabled: bool) {
         self.module_enabled.store(enabled, Ordering::Release);
     }
 
-    pub fn config(&self) -> &InstructionsConfig {
-        &self.config
+    pub fn config(&self) -> InstructionsConfig {
+        self.config.read().unwrap().clone()
     }
 
-    pub fn rendered_section(&self) -> Option<&str> {
-        self.rendered_section.as_deref()
+    pub fn rendered_section(&self) -> Option<String> {
+        self.snapshot.read().unwrap().rendered_section.clone()
     }
 
     pub fn report(&self) -> SessionInstructionsReport {
         if !self.is_enabled() {
             return SessionInstructionsReport::default();
         }
+        let snapshot = self.snapshot.read().unwrap();
         SessionInstructionsReport {
             enabled: true,
-            project_root: self.project_root.clone(),
-            scopes: self.scopes.clone(),
-            warnings: self.warnings.clone(),
+            project_root: snapshot.project_root.clone(),
+            scopes: snapshot.scopes.clone(),
+            warnings: snapshot.warnings.clone(),
         }
+    }
+
+    pub fn reload(&self) -> Vec<String> {
+        let config = self.config.read().unwrap().clone();
+        let snapshot = build_snapshot(&config);
+        let warnings = snapshot.warnings.clone();
+        *self.snapshot.write().unwrap() = snapshot;
+        warnings
+    }
+
+    pub fn reload_with_config(&self, config: InstructionsConfig) -> Vec<String> {
+        *self.config.write().unwrap() = config;
+        self.reload()
     }
 }
 
@@ -83,44 +117,23 @@ impl Service for AgentInstructions {
     }
 
     fn create(ctx: &Context, config: Self::Config) -> Result<Arc<Self>, CordisError> {
-        if !config.enabled {
-            return Ok(Arc::new(Self {
-                config,
-                module_enabled: AtomicBool::new(true),
-                project_root: None,
-                rendered_section: None,
-                scopes: Vec::new(),
-                warnings: Vec::new(),
-            }));
-        }
-
-        let disc = discover_instructions(&config);
-        if !disc.warnings.is_empty() {
+        let snapshot = build_snapshot(&config);
+        if !snapshot.warnings.is_empty() {
             let logger = ctx.logger_named("instructions");
-            for warning in &disc.warnings {
+            for warning in &snapshot.warnings {
                 logger.warn(warning.clone());
             }
         }
-        let (rendered_section, scopes) =
-            render_instructions_section(&disc.global_files, &disc.project_files, config.max_bytes);
-
         Ok(Arc::new(Self {
-            config,
+            config: RwLock::new(config),
             module_enabled: AtomicBool::new(true),
-            project_root: Some(disc.project_root),
-            rendered_section,
-            scopes,
-            warnings: disc.warnings,
+            snapshot: RwLock::new(snapshot),
         }))
     }
 
     fn init(self: Arc<Self>, ctx: &Context) -> BoxFuture<'static, Result<(), CordisError>> {
         let ctx_clone = ctx.clone();
         Box::pin(async move {
-            if !self.config.enabled || self.rendered_section.is_none() {
-                return Ok(());
-            }
-
             let weak = Arc::downgrade(&self);
             let prompt_fiber = ctx_clone.try_inject(["systemPrompt"], move |c| {
                 let weak = weak.clone();
@@ -135,7 +148,7 @@ impl Service for AgentInstructions {
                                 if !svc.is_enabled() {
                                     return None;
                                 }
-                                svc.rendered_section.clone()
+                                svc.rendered_section()
                             },
                         ))))
                     })?;

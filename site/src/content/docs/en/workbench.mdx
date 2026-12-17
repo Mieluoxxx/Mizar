@@ -1,6 +1,6 @@
 ---
 title: Workbench
-description: Fullscreen TUI reading and Mermaid previews, queue/steer/resume controls, local Bash, background jobs, keybindings, and all 24 slash commands.
+description: Fullscreen TUI reading and Mermaid previews, queue/steer/resume controls, local Bash, background jobs, keybindings, and all 25 slash commands.
 group: getting-started
 order: 3
 ---
@@ -90,7 +90,7 @@ While background tasks are running, a counter appears above the composer. Click 
 | `Ctrl+Enter` | In-turn steer while busy (does not interrupt tools) | Fallback: `Alt+Enter` on empty draft with queued items |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+J` | Insert newline | — |
 | `Esc` | Clear selection / close modal / hard-stop run / clear draft | Ordered by active context |
-| `Tab` | Cycle `reasoningEffort` | Constrained by model capabilities |
+| `Shift+Tab` | Cycle `reasoningEffort` | Constrained by model capabilities |
 | `Ctrl+C` | Copy selection / close modal / clear / cancel / twice to quit | — |
 | `Ctrl+D` | Exit workbench when idle with empty draft | Equivalent to `/exit` |
 
@@ -117,7 +117,7 @@ While background tasks are running, a counter appears above the composer. Click 
 | `Alt+←/→` / `Ctrl+←/→` | Move cursor by word | — |
 | `↑` (empty draft) / `Alt+↑` | Open queue selector / recall last queued message | — |
 
-## Built-in Slash Commands (24)
+## Built-in Slash Commands (25)
 
 Typing `/` opens interactive completion. Any loaded skill is also invocable via `/<skill-name>`:
 
@@ -125,6 +125,7 @@ Typing `/` opens interactive completion. Any loaded skill is also invocable via 
 | :--- | :--- | :--- | :--- |
 | `/help` | `/h` | — | Open categorized shortcuts & commands modal |
 | `/settings` | `/config` | — | Edit settings and module toggles live (saved to `settings.json`) |
+| `/reload` | — | — | Reload config, model routes, MCP, skills, instructions and prompts (MCP reconnects in background) |
 | `/model` | — | `[spec]` | Open provider/model picker or switch directly |
 | `/effort` | — | `[level]` | Set reasoning effort: `off` / `low` / `medium` / `high` / `xhigh` / `max` |
 | `/resume` | — | `[id]` | Resume a previous session (opens picker if omitted) |

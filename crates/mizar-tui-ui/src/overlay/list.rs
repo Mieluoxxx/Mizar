@@ -12,7 +12,7 @@ pub struct SlashEntry {
     pub takes_arg: bool,
 }
 
-static BUILTIN_SLASH_COMMANDS: std::sync::LazyLock<[(&str, &str, bool); 24]> =
+static BUILTIN_SLASH_COMMANDS: std::sync::LazyLock<[(&str, &str, bool); 25]> =
     std::sync::LazyLock::new(|| {
         [
             (
@@ -50,6 +50,14 @@ static BUILTIN_SLASH_COMMANDS: std::sync::LazyLock<[(&str, &str, bool); 24]> =
                 false,
             ),
             (
+                "reload",
+                ui_text(
+                    "重新加载配置、模型、MCP、技能、指令与提示词",
+                    "Reload config, models, MCP, skills, instructions and prompts",
+                ),
+                false,
+            ),
+            (
                 "model",
                 ui_text(
                     "交互切换模型 / Provider (Ctrl+L)",
@@ -60,8 +68,8 @@ static BUILTIN_SLASH_COMMANDS: std::sync::LazyLock<[(&str, &str, bool); 24]> =
             (
                 "effort",
                 ui_text(
-                    "调整思考强度 (Tab 切换 / off..max)",
-                    "Set reasoning effort (Tab cycles off..max)",
+                    "调整思考强度 (Shift+Tab 切换 / off..max)",
+                    "Set reasoning effort (Shift+Tab cycles off..max)",
                 ),
                 true,
             ),

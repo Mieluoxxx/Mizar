@@ -89,6 +89,8 @@ pub(crate) struct ItemMeta {
 
 pub struct AppState {
     pub workspace: PathBuf,
+    pub restrict_to_workspace: bool,
+    pub max_steps: Option<usize>,
     pub session_id: String,
     pub session_title: Option<String>,
     pub(crate) items: Vec<ChatItem>,
@@ -185,6 +187,8 @@ impl AppState {
         let theme = Theme::from_preset(theme_preset, Some(&probed_colors));
         Self {
             workspace,
+            restrict_to_workspace: false,
+            max_steps: None,
             session_id: session_id.into(),
             session_title: None,
             items: Vec::new(),
@@ -274,6 +278,11 @@ impl AppState {
             self.frame.rail_geo = None;
             self.frame.hovered_rail_row = None;
         }
+        self.item_cache.invalidate_layout();
+        self.revisions.bump_welcome();
+    }
+
+    pub fn refresh_transcript_layout(&mut self) {
         self.item_cache.invalidate_layout();
         self.revisions.bump_welcome();
     }

@@ -29,7 +29,10 @@ struct Replacement {
     replace_all: Option<bool>,
 }
 
-pub fn create_edit_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefinition {
+pub fn create_edit_tool(
+    cwd: PathBuf,
+    restrict_to_workspace: crate::RestrictFlag,
+) -> ToolDefinition {
     ToolDefinition::async_rich_tool(
         "edit",
         "Edit a single file using exact text replacement. Supports multiple disjoint edits in one atomic call via edits[]. Every edits[].oldText is matched against the original file and must be unique unless replaceAll=true.",
@@ -59,6 +62,7 @@ pub fn create_edit_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefini
         }),
         move |args, call_ctx| {
             let cwd = cwd.clone();
+            let restrict_to_workspace = restrict_to_workspace.load(crate::restrict_order());
             async move {
                 if call_ctx.cancel.is_cancelled() {
                     return Err("Operation aborted".into());

@@ -332,13 +332,12 @@ impl Plugin for AgentSpinePlugin {
                 instructions,
             } = config.tools_mode
             {
-                let jobs_cfg = config.jobs.unwrap_or_else(|| mizar_jobs::JobsConfig {
+                let mut jobs_cfg = config.jobs.unwrap_or_else(|| mizar_jobs::JobsConfig {
                     enabled: false,
                     ..Default::default()
                 });
-                if jobs_cfg.enabled && coding.preset != CodingToolsPreset::ReadOnly {
-                    specs.push(ModuleSpec::Jobs(jobs_cfg));
-                }
+                jobs_cfg.enabled &= coding.preset != CodingToolsPreset::ReadOnly;
+                specs.push(ModuleSpec::Jobs(jobs_cfg));
                 specs.extend([
                     ModuleSpec::ToolsCoding(coding),
                     ModuleSpec::ToolSearch(tool_search),

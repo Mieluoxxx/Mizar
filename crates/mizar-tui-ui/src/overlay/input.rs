@@ -296,13 +296,15 @@ fn handle_slash_key(
             move_sel_down(selected, entries.len());
             Some(OverlayAction::None)
         }
-        KeyCode::Tab => entries
-            .get(*selected)
-            .map(|e| OverlayAction::CompleteSlash {
-                token_start,
-                command: e.command.clone(),
-                execute_now: false,
-            }),
+        KeyCode::Tab if key.modifiers == Modifiers::NONE => {
+            entries
+                .get(*selected)
+                .map(|e| OverlayAction::CompleteSlash {
+                    token_start,
+                    command: e.command.clone(),
+                    execute_now: false,
+                })
+        }
         KeyCode::Enter if key.modifiers == Modifiers::NONE && !entries.is_empty() => {
             let chosen = &entries[(*selected).min(entries.len() - 1)];
             Some(OverlayAction::CompleteSlash {

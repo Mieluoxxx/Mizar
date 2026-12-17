@@ -4,7 +4,7 @@ use cli::{Cli, Command, ExecArgs, Launch};
 use cordis::{Context, Service};
 use mizar_agent_spine::{
     AgentSpinePlugin,
-    host::{HostConfig, HostProfile, assemble_host},
+    host::{HostConfig, HostProfile, assemble_host, cli_disabled_plugins},
 };
 use mizar_llm_router::LlmRouter;
 use mizar_tui::{
@@ -16,6 +16,7 @@ use mizar_tui::{
     update::{UpdateOptions, is_version_check_disabled, run_update_cli},
 };
 use std::io::{self, IsTerminal, Write};
+use std::sync::{Arc, RwLock};
 
 fn default_tokio_worker_threads(parallelism: usize) -> usize {
     parallelism.clamp(2, 4)
@@ -168,6 +169,12 @@ async fn tui(
     };
     let mut tui_cfg = TuiConfig::new(workspace);
     tui_cfg.isolated = host.isolated;
+    tui_cfg.global_dir = loaded_cfg.global_dir.clone();
+    tui_cfg.llm_override = host.llm.clone();
+    tui_cfg.mock = host.mock;
+    tui_cfg.host_disabled_plugins = cli_disabled_plugins(&host);
+    tui_cfg.host_options = host.clone();
+    tui_cfg.cli_theme = theme;
     tui_cfg.max_steps = spine_cfg.agent.max_steps;
     tui_cfg.sessions_dir = spine_cfg.sessions_dir.clone();
     // 由 TUI 合并启动配置与会话，避免 AgentLoop 用启动模型覆盖其他供应商的默认值。
@@ -180,7 +187,8 @@ async fn tui(
     tui_cfg.model_from_settings = loaded_cfg.settings.default_model.is_some();
     tui_cfg.disabled_plugins = spine_cfg.disabled_plugins.clone();
     tui_cfg.settings_path = loaded_cfg.settings_path;
-    tui_cfg.inherited_disabled_plugins = loaded_cfg.inherited_disabled_plugins;
+    tui_cfg.inherited_disabled_plugins =
+        Arc::new(RwLock::new(loaded_cfg.inherited_disabled_plugins));
     if let Some(ui) = &loaded_cfg.settings.ui {
         if let Some(ref theme_name) = ui.theme {
             tui_cfg.theme_preset = mizar_tui_ui::theme::ThemePreset::parse(theme_name);

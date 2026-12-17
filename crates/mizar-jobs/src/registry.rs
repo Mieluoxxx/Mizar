@@ -1,6 +1,7 @@
 //! 会话后台任务注册表：任务归属、状态机、容量预算、日志环、等待与回收。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -313,7 +314,7 @@ pub struct JobRegistry {
     change: Notify,
     ctx: cordis::Context,
     capacity: usize,
-    notify: bool,
+    notify: AtomicBool,
 }
 
 impl JobRegistry {
@@ -323,8 +324,17 @@ impl JobRegistry {
             change: Notify::new(),
             ctx,
             capacity: config.max_active_per_session.min(MAX_ACTIVE_PER_SESSION),
-            notify: config.notify == crate::JobNotificationMode::Quiet,
+            notify: AtomicBool::new(config.notify == crate::JobNotificationMode::Quiet),
         }
+    }
+
+    pub fn set_notify_mode(&self, mode: crate::JobNotificationMode) {
+        self.notify
+            .store(mode == crate::JobNotificationMode::Quiet, Ordering::SeqCst);
+    }
+
+    pub fn is_notify_enabled(&self) -> bool {
+        self.notify.load(Ordering::SeqCst)
     }
 
     pub(crate) fn register_session(&self, session: &Arc<Session>) {
@@ -568,7 +578,7 @@ impl JobRegistry {
                 None if j.exit_code == Some(0) => JobStatus::Completed,
                 None => JobStatus::Failed,
             };
-            j.notice_pending = self.notify && j.published && !j.silenced;
+            j.notice_pending = self.is_notify_enabled() && j.published && !j.silenced;
             let event = j.published.then(|| JobEventPayload {
                 session_id: j.owner.session_id.clone(),
                 job: j.snapshot(),

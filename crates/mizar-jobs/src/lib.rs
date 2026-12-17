@@ -7,8 +7,8 @@ pub mod log;
 pub mod registry;
 pub mod tool;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use cordis::{BoxError, BoxFuture, Cleanup, Context, CordisError, Inject, Plugin, Service};
 use mizar_session::SessionStore;
@@ -45,7 +45,7 @@ impl JobNotificationMode {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobsConfig {
     pub enabled: bool,
     pub notify: JobNotificationMode,
@@ -96,7 +96,7 @@ impl JobsProducer {
 /// `"jobs"` Cordis 服务。
 pub struct JobsRuntime {
     registry: Arc<JobRegistry>,
-    config: JobsConfig,
+    config: Mutex<JobsConfig>,
     producer_seq: AtomicU64,
     shutdown: CancellationToken,
 }
@@ -106,8 +106,13 @@ impl JobsRuntime {
         &self.registry
     }
 
-    pub fn config(&self) -> &JobsConfig {
-        &self.config
+    pub fn config(&self) -> JobsConfig {
+        self.config.lock().unwrap().clone()
+    }
+
+    pub fn update_notify(&self, mode: JobNotificationMode) {
+        self.registry.set_notify_mode(mode);
+        self.config.lock().unwrap().notify = mode;
     }
 
     /// 创建一代生产者令牌；`close()` 后该代不再允许创建新任务。
@@ -169,7 +174,7 @@ impl Plugin for JobsPlugin {
             let shutdown = CancellationToken::new();
             let runtime = Arc::new(JobsRuntime {
                 registry: Arc::clone(&registry),
-                config: config.clone(),
+                config: Mutex::new(config.clone()),
                 producer_seq: AtomicU64::new(0),
                 shutdown: shutdown.clone(),
             });
@@ -221,26 +226,27 @@ impl Plugin for JobsPlugin {
             )?;
 
             // 完成通知：下一次正常请求前追加一条简短摘要（quiet 模式）。
-            if config.notify == JobNotificationMode::Quiet {
-                let notify_registry = Arc::clone(&registry);
-                ctx.on_with(
-                    mizar_agent_loop::EVENT_AGENT_REQUEST,
-                    move |ev: &mizar_agent_loop::AgentRequestEvent| {
-                        let text = notify_registry.take_pending_notices(&ev.session);
-                        if !text.is_empty() {
-                            ev.session
-                                .append(mizar_session::SessionEvent::context_notice(
-                                    "background-jobs",
-                                    text,
-                                ));
-                        }
-                    },
-                    cordis::EventOptions {
-                        priority: 40,
-                        ..Default::default()
-                    },
-                )?;
-            }
+            let notify_registry = Arc::clone(&registry);
+            ctx.on_with(
+                mizar_agent_loop::EVENT_AGENT_REQUEST,
+                move |ev: &mizar_agent_loop::AgentRequestEvent| {
+                    if !notify_registry.is_notify_enabled() {
+                        return;
+                    }
+                    let text = notify_registry.take_pending_notices(&ev.session);
+                    if !text.is_empty() {
+                        ev.session
+                            .append(mizar_session::SessionEvent::context_notice(
+                                "background-jobs",
+                                text,
+                            ));
+                    }
+                },
+                cordis::EventOptions {
+                    priority: 40,
+                    ..Default::default()
+                },
+            )?;
 
             let maintenance = Arc::clone(&registry);
             let timer_cancel = shutdown.clone();
@@ -283,7 +289,7 @@ impl Service for JobsRuntime {
     fn create(ctx: &Context, config: Self::Config) -> Result<Arc<Self>, CordisError> {
         Ok(Arc::new(Self {
             registry: Arc::new(JobRegistry::new(ctx.clone(), &config)),
-            config,
+            config: Mutex::new(config),
             producer_seq: AtomicU64::new(0),
             shutdown: CancellationToken::new(),
         }))

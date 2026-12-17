@@ -6,10 +6,12 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use cordis::{
-    BoxError, BoxFuture, Cleanup, Context, CordisError, Inject, LogLevel, LogSink, Plugin,
+    BoxError, BoxFuture, Cleanup, Context, CordisError, DisposableHandle, Fiber, Inject, LogLevel,
+    LogSink, Plugin,
 };
 use mizar_agent_loop::AgentLoop;
-use mizar_agent_spine::{HandoffContextExt, SpinePluginsContextExt};
+use mizar_agent_spine::host::HostOptions;
+use mizar_agent_spine::{CliLlmOverride, HandoffContextExt, SpinePluginsContextExt};
 use mizar_client::approval::{ApprovalSnapshot, register_approval_hook_with};
 use mizar_client::mentions::{FileMentionsConfig, FileMentionsPlugin};
 use mizar_client_core::{HostExtensionFlags, InteractionMode, PLUGIN_TUI_EMPHASIS};
@@ -29,6 +31,7 @@ use mizar_tui_ui::emphasis::{EmphasisConfig, reply_guidance_prompt};
 use mizar_tui_ui::overlay::{ApprovalDecision, SessionPickerItem, SettingEntry};
 use mizar_tui_ui::terminal::{ProgramStatusState, emit_program_status, is_linux_console};
 use mizar_tui_ui::theme::ThemePreset;
+use std::sync::atomic::AtomicBool;
 use tokio::sync::{mpsc, watch};
 
 mod actions;
@@ -153,8 +156,15 @@ pub fn format_resume_command(
 pub struct TuiConfig {
     pub isolated: bool,
     pub workspace: PathBuf,
+    pub global_dir: Option<PathBuf>,
     pub settings_path: Option<PathBuf>,
-    pub inherited_disabled_plugins: Vec<String>,
+    pub inherited_disabled_plugins: Arc<RwLock<Vec<String>>>,
+    pub host_disabled_plugins: Vec<String>,
+    pub host_options: HostOptions,
+    pub cli_theme: Option<ThemePreset>,
+    pub mcp_reload_in_flight: Arc<AtomicBool>,
+    pub llm_override: CliLlmOverride,
+    pub mock: bool,
     pub max_steps: Option<usize>,
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -187,8 +197,15 @@ impl TuiConfig {
         Self {
             workspace: workspace.into(),
             isolated: false,
+            global_dir: None,
             settings_path: None,
-            inherited_disabled_plugins: Vec::new(),
+            inherited_disabled_plugins: Arc::new(RwLock::new(Vec::new())),
+            host_disabled_plugins: Vec::new(),
+            host_options: HostOptions::default(),
+            cli_theme: None,
+            mcp_reload_in_flight: Arc::new(AtomicBool::new(false)),
+            llm_override: CliLlmOverride::default(),
+            mock: false,
             max_steps: None,
             provider: None,
             model: None,
@@ -222,6 +239,131 @@ struct LoggerRestoreGuard {
 impl Drop for LoggerRestoreGuard {
     fn drop(&mut self) {
         self.ctx.logger().set_sink(LogSink::Stdio);
+    }
+}
+
+pub(crate) struct HostExtensionReloadContext<'a> {
+    pub flags: HostExtensionFlags,
+    pub restrict_to_workspace: bool,
+    pub loop_tx: &'a mpsc::UnboundedSender<LoopClientMsg>,
+    pub active_sid: &'a Arc<RwLock<String>>,
+    pub approval_snap: &'a Arc<RwLock<ApprovalSnapshot>>,
+}
+
+pub(crate) struct HostExtensionsRuntime {
+    scope_ctx: Context,
+    workspace: PathBuf,
+    restrict_to_workspace: bool,
+    emphasis: Option<Fiber>,
+    file_mentions: Option<Fiber>,
+    approval_gate: Option<DisposableHandle>,
+}
+
+impl HostExtensionsRuntime {
+    pub(crate) fn new(scope_ctx: Context, workspace: PathBuf, restrict_to_workspace: bool) -> Self {
+        Self {
+            scope_ctx,
+            workspace,
+            restrict_to_workspace,
+            emphasis: None,
+            file_mentions: None,
+            approval_gate: None,
+        }
+    }
+
+    pub(crate) async fn reconcile(
+        &mut self,
+        app: &mut AppState,
+        context: HostExtensionReloadContext<'_>,
+        warnings: &mut Vec<String>,
+    ) -> bool {
+        let HostExtensionReloadContext {
+            flags,
+            restrict_to_workspace,
+            loop_tx,
+            active_sid,
+            approval_snap,
+        } = context;
+        let mut changed = false;
+
+        let emphasis_wanted =
+            flags.tui && flags.tui_emphasis && self.scope_ctx.system_prompt().is_ok();
+        if emphasis_wanted != self.emphasis.is_some() {
+            if let Some(fiber) = self.emphasis.take() {
+                fiber.dispose().await;
+            }
+            if emphasis_wanted {
+                match self.scope_ctx.try_plugin(TuiEmphasisPlugin, app.emphasis) {
+                    Ok(fiber) => {
+                        if let Err(err) = fiber.wait_settled().await {
+                            warnings.push(format!("tui-emphasis: {err}"));
+                            fiber.dispose().await;
+                        } else {
+                            self.emphasis = Some(fiber);
+                        }
+                    }
+                    Err(err) => warnings.push(format!("tui-emphasis: {err}")),
+                }
+            }
+            changed = true;
+        }
+
+        let restrict_changed = self.restrict_to_workspace != restrict_to_workspace;
+        let file_mentions_wanted = flags.file_mentions;
+        if file_mentions_wanted != self.file_mentions.is_some()
+            || (file_mentions_wanted && restrict_changed)
+        {
+            if let Some(fiber) = self.file_mentions.take() {
+                fiber.dispose().await;
+            }
+            if file_mentions_wanted {
+                let mention_tx = loop_tx.clone();
+                let config = FileMentionsConfig::with_callback(
+                    self.workspace.clone(),
+                    restrict_to_workspace,
+                    move |ev| {
+                        let _ = mention_tx.send(LoopClientMsg::Bus(ev));
+                    },
+                );
+                match self.scope_ctx.try_plugin(FileMentionsPlugin, config) {
+                    Ok(fiber) => {
+                        if let Err(err) = fiber.wait_settled().await {
+                            warnings.push(format!("file-mentions: {err}"));
+                            fiber.dispose().await;
+                        } else {
+                            self.file_mentions = Some(fiber);
+                        }
+                    }
+                    Err(err) => warnings.push(format!("file-mentions: {err}")),
+                }
+            }
+            changed = true;
+        }
+        self.restrict_to_workspace = restrict_to_workspace;
+
+        let approvals_wanted = flags.approval_gate;
+        if approvals_wanted != self.approval_gate.is_some() {
+            if let Some(handle) = self.approval_gate.take() {
+                handle.dispose().await;
+            }
+            if approvals_wanted {
+                let approval_tx = loop_tx.clone();
+                match register_approval_hook_with(
+                    &self.scope_ctx,
+                    Arc::clone(active_sid),
+                    Arc::clone(approval_snap),
+                    move |ev| {
+                        let _ = approval_tx.send(LoopClientMsg::Bus(ev));
+                    },
+                ) {
+                    Ok(handle) => self.approval_gate = Some(handle),
+                    Err(err) => warnings.push(format!("approval-gate: {err}")),
+                }
+            }
+            changed = true;
+        }
+
+        changed
     }
 }
 
@@ -589,6 +731,7 @@ struct BootstrappedTui {
     job_changes: mpsc::Receiver<()>,
     skill_changes: watch::Receiver<u64>,
     approval_snap: Arc<RwLock<ApprovalSnapshot>>,
+    host_ext: HostExtensionsRuntime,
     _logger_restore: LoggerRestoreGuard,
 }
 
@@ -750,6 +893,8 @@ async fn bootstrap_tui_session(
     }
 
     app.approval_mode = config.approval_mode;
+    app.restrict_to_workspace = config.restrict_to_workspace;
+    app.max_steps = config.max_steps;
     app.interaction_mode = config.interaction_mode;
     if let Some(v) = config.show_thinking {
         app.show_thinking = v;
@@ -772,40 +917,32 @@ async fn bootstrap_tui_session(
         app.set_theme_preset(preset);
     }
 
-    if ext_flags.tui_emphasis && ctx.system_prompt().is_ok() {
-        let _ = scope_ctx.plugin(TuiEmphasisPlugin, app.emphasis).await?;
-    }
-
     // 共享审批快照（供 tools/pre-execute 异步瀑布流无锁读取当前审批策略）
     let approval_snap = Arc::new(RwLock::new(ApprovalSnapshot {
         mode: app.approval_mode,
         always_allowed: app.always_allowed_tools.clone(),
     }));
-    if ext_flags.approval_gate {
-        let approval_tx = loop_tx.clone();
-        let _ = register_approval_hook_with(
-            scope_ctx,
-            Arc::clone(&active_sid),
-            Arc::clone(&approval_snap),
-            move |ev| {
-                let _ = approval_tx.send(LoopClientMsg::Bus(ev));
+    let mut host_ext = HostExtensionsRuntime::new(
+        scope_ctx.clone(),
+        config.workspace.clone(),
+        config.restrict_to_workspace,
+    );
+    let mut extension_warnings = Vec::new();
+    host_ext
+        .reconcile(
+            &mut app,
+            HostExtensionReloadContext {
+                flags: ext_flags.clone(),
+                restrict_to_workspace: config.restrict_to_workspace,
+                loop_tx: &loop_tx,
+                active_sid: &active_sid,
+                approval_snap: &approval_snap,
             },
-        )?;
-    }
-    if ext_flags.file_mentions {
-        let mention_tx = loop_tx.clone();
-        let _ = scope_ctx
-            .plugin(
-                FileMentionsPlugin,
-                FileMentionsConfig::with_callback(
-                    config.workspace.clone(),
-                    config.restrict_to_workspace,
-                    move |ev| {
-                        let _ = mention_tx.send(LoopClientMsg::Bus(ev));
-                    },
-                ),
-            )
-            .await?;
+            &mut extension_warnings,
+        )
+        .await;
+    for warning in extension_warnings {
+        app.push_notice(NoticeLevel::Warn, warning);
     }
 
     Ok(BootstrappedTui {
@@ -819,6 +956,7 @@ async fn bootstrap_tui_session(
         job_changes,
         skill_changes,
         approval_snap,
+        host_ext,
         _logger_restore: logger_restore,
     })
 }
@@ -902,6 +1040,7 @@ pub async fn run_tui_with_summary(
         job_changes: &mut boot.job_changes,
         skill_changes: &mut boot.skill_changes,
         approval_snap: &boot.approval_snap,
+        host_ext: &mut boot.host_ext,
         task_state: &mut task_state,
     })
     .await;

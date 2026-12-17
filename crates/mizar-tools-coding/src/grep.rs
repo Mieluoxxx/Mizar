@@ -102,7 +102,7 @@ fn format_rel_path(raw: &str, search_path: &Path, is_dir: bool) -> String {
 
 pub fn create_grep_tool(
     cwd: PathBuf,
-    restrict_to_workspace: bool,
+    restrict_to_workspace: crate::RestrictFlag,
     ensure_bin: Option<EnsureBinFn>,
     managed: bool,
 ) -> ToolDefinition {
@@ -130,6 +130,7 @@ pub fn create_grep_tool(
         move |args, call_ctx| {
             let cwd = cwd.clone();
             let ensure_bin = ensure_bin.clone();
+            let restrict_to_workspace = restrict_to_workspace.load(crate::restrict_order());
             async move {
                 let pattern = args
                     .get("pattern")

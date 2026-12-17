@@ -76,6 +76,7 @@ pub(super) struct EventLoopArgs<'a> {
     pub job_changes: &'a mut mpsc::Receiver<()>,
     pub skill_changes: &'a mut watch::Receiver<u64>,
     pub approval_snap: &'a Arc<RwLock<ApprovalSnapshot>>,
+    pub host_ext: &'a mut super::HostExtensionsRuntime,
     pub task_state: &'a mut RunController,
 }
 
@@ -95,6 +96,7 @@ pub(super) async fn run_event_loop(
         job_changes,
         skill_changes,
         approval_snap,
+        host_ext,
         task_state,
     } = args;
 
@@ -112,6 +114,7 @@ pub(super) async fn run_event_loop(
     let mut terminal_suspended = false;
     let mut panel_jobs = tokio::task::JoinSet::new();
     let mut jobs = tokio::task::JoinSet::new();
+    let mut system_jobs = tokio::task::JoinSet::new();
     let mut paste_jobs = PasteJobs::new();
     let mut preview_jobs = tokio::task::JoinSet::new();
     let mut skill_jobs = tokio::task::JoinSet::new();
@@ -284,6 +287,7 @@ pub(super) async fn run_event_loop(
                     continue;
                 }
                 Some(_) = jobs.join_next(), if !jobs.is_empty() => continue,
+                Some(_) = system_jobs.join_next(), if !system_jobs.is_empty() => continue,
                 Some(Ok((rev, ws, sid, data))) = panel_jobs.join_next(), if !panel_jobs.is_empty() => {
                     let current = rev == revision && ws == app.workspace && sid == app.session_id;
                     if current { data.apply(app); }
@@ -366,6 +370,7 @@ pub(super) async fn run_event_loop(
             };
             ActionCtx {
                 jobs: &mut jobs,
+                system_jobs: &mut system_jobs,
                 ctx,
                 config,
                 app,
@@ -376,6 +381,8 @@ pub(super) async fn run_event_loop(
                 paste_jobs: &mut paste_jobs,
                 active_sid,
                 loop_tx,
+                approval_snap,
+                host_ext: &mut *host_ext,
                 task_state,
             }
             .handle(action)
@@ -435,6 +442,7 @@ pub(super) async fn run_event_loop(
     app.overlay
         .resolve_all_approvals(mizar_tui_ui::overlay::ApprovalDecision::Deny);
     super::actions::drain_session_jobs(&mut jobs).await;
+    super::actions::drain_session_jobs(&mut system_jobs).await;
     if let Some(task) = update_check_task {
         task.abort();
     }

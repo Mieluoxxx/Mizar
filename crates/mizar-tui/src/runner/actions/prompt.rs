@@ -7,7 +7,6 @@ use mizar_agent_loop::{AgentLoop, AgentLoopContextExt, RunOptions, SteerInput};
 use mizar_client::events::{ActiveTaskKind, LoopClientMsg, PendingPrompt};
 use mizar_client::local_bash::{execute_local_bash_for_session, next_local_bash_call_id};
 use mizar_client::mentions;
-use mizar_client_core::HostExtensionFlags;
 use mizar_llm::ImageAttachment;
 use mizar_tui_ui::app::{NoticeLevel, UiEvent};
 use mizar_tui_ui::overlay::ApprovalDecision;
@@ -30,7 +29,7 @@ impl ActionCtx<'_> {
         self.app.can_resume_interrupted_turn = false;
         self.app.set_busy_state(true);
 
-        // 每次真正发请求前快照当前选择：`/model`、Ctrl+L 选择器、`/effort`、Tab、`/settings`
+        // 每次真正发请求前快照当前选择：`/model`、Ctrl+L 选择器、`/effort`、Shift+Tab、`/settings`
         // 五条路最终都汇到这里，无需在 UI 层（纯前端、无 Session 句柄）重复埋点。
         // `record_selection` 内部去重，与最新一条相同时不写。
         self.active_session.record_selection(
@@ -45,7 +44,7 @@ impl ActionCtx<'_> {
             prepare_input: None,
             provider: self.app.provider.clone(),
             model: self.app.model.clone(),
-            max_steps: self.config.max_steps,
+            max_steps: self.app.max_steps,
             max_tokens: None,
             temperature: None,
             reasoning_effort: self.app.reasoning_effort,
@@ -201,14 +200,13 @@ impl ActionCtx<'_> {
     }
 
     async fn reject_unhandled_image_mentions(&mut self, prompt: &str) -> bool {
-        let enabled =
-            HostExtensionFlags::from_disabled_plugins(&self.config.disabled_plugins).file_mentions;
+        let enabled = self.app.features.file_mentions;
         if enabled
             && prompt.contains('@')
             && !self.app.active_model_supports_images()
             && mentions::mentions_resolve_any_image(
                 &self.config.workspace,
-                self.config.restrict_to_workspace,
+                self.app.restrict_to_workspace,
                 prompt,
             )
             .await
@@ -275,7 +273,7 @@ impl ActionCtx<'_> {
             prepare_input: None,
             provider: self.app.provider.clone(),
             model: self.app.model.clone(),
-            max_steps: self.config.max_steps,
+            max_steps: self.app.max_steps,
             max_tokens: None,
             temperature: None,
             reasoning_effort: self.app.reasoning_effort,
