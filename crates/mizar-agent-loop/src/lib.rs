@@ -1047,7 +1047,7 @@ impl AgentLoop {
     /// 仅当最后一轮以 `error` 结束或进程异常退出留下未闭合 `TurnStart`，且可见历史仍保留
     /// 待推进上下文（用户输入、已提交工具结果或待核实的悬空工具调用）时返回 `Some`。
     pub fn inspect_recoverable_turn(session: &Session) -> Option<RecoverableTurn> {
-        session.with_visible_projection(|log, visible_indices, _, _| {
+        session.with_visible_projection(|log, visible_indices, _, _, _| {
             let mut last_turn_start: Option<(usize, u64)> = None;
             for (idx, entry) in log.iter().enumerate() {
                 if let SessionEvent::Trace {

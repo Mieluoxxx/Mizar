@@ -85,6 +85,14 @@ struct SessionInner {
 }
 
 impl SessionInner {
+    fn next_seq(&self) -> u64 {
+        self.log
+            .last()
+            .map_or(0, |e| e.seq)
+            .max(self.min_last_seq)
+            .saturating_add(1)
+    }
+
     fn visible_indices(&self) -> &[usize] {
         if self.latest_handoff.is_some() {
             &self.window_indices[self.window_start..]
@@ -156,7 +164,7 @@ pub struct TurnHistory {
 
 impl TurnHistory {
     pub fn refresh(&mut self, session: &Arc<Session>) {
-        session.with_visible_projection(|log, indices, pruned, version| {
+        session.with_visible_projection(|log, indices, pruned, version, _| {
             let owner = Arc::downgrade(session);
             if !self.owner.ptr_eq(&owner)
                 || self.mutation != version
@@ -588,12 +596,7 @@ impl Session {
         let persistence = self.ctx.session_persistence();
         let (entry, emitted_title) = {
             let mut inner = self.inner.lock().unwrap();
-            let seq = inner
-                .log
-                .last()
-                .map_or(0, |e| e.seq)
-                .max(inner.min_last_seq)
-                + 1;
+            let seq = inner.next_seq();
             inner.min_last_seq = seq;
             let ts = now_millis();
             let entry = SessionEntry { seq, event, ts };
@@ -980,13 +983,13 @@ impl Session {
         &self,
         f: impl FnOnce(&[SessionEntry], &[usize], &HashMap<u64, String>) -> R,
     ) -> R {
-        self.with_visible_projection(|log, visible, pruned, _| f(log, visible, pruned))
+        self.with_visible_projection(|log, visible, pruned, _, _| f(log, visible, pruned))
     }
 
-    /// 同一把锁下读取日志、可见窗口、剪枝替换与最近前缀变更序号。
+    /// 同一把锁下读取日志、可见窗口、剪枝替换、最近前缀变更序号与下一条事件序号。
     pub fn with_visible_projection<R>(
         &self,
-        f: impl FnOnce(&[SessionEntry], &[usize], &HashMap<u64, String>, u64) -> R,
+        f: impl FnOnce(&[SessionEntry], &[usize], &HashMap<u64, String>, u64, u64) -> R,
     ) -> R {
         let inner = self.inner.lock().unwrap();
         f(
@@ -994,6 +997,7 @@ impl Session {
             inner.visible_indices(),
             &inner.pruned_map,
             inner.visible_version,
+            inner.next_seq(),
         )
     }
 
@@ -1027,13 +1031,15 @@ impl Session {
 
     /// 返回经过最新 `Handoff` 封存后仍留在模型窗口内的表面事件。
     pub fn visible_log(&self) -> Vec<SessionEntry> {
-        let inner = self.inner.lock().unwrap();
-        inner
-            .visible_indices()
-            .iter()
-            .copied()
-            .map(|i| inner.log[i].clone())
-            .collect()
+        self.visible_log_with_next_seq().0
+    }
+
+    /// 在同一把锁下返回可见表面事件与它们之后的下一条事件序号。
+    pub fn visible_log_with_next_seq(&self) -> (Vec<SessionEntry>, u64) {
+        self.with_visible_projection(|log, indices, _, _, next_seq| {
+            let visible = indices.iter().copied().map(|i| log[i].clone()).collect();
+            (visible, next_seq)
+        })
     }
 
     /// 零克隆地借用当前可见表面事件切片进行读取检查。

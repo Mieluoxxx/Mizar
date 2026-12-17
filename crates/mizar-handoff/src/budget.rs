@@ -210,7 +210,7 @@ pub fn estimate_session_context_tokens(
 
 pub(crate) fn estimate_with_overhead(session: &Session, overhead: impl FnOnce() -> u64) -> u64 {
     let history = || {
-        session.with_visible_projection(|log, visible, pruned, mutation_seq| {
+        session.with_visible_projection(|log, visible, pruned, mutation_seq, _| {
             let anchor = visible
                 .iter()
                 .enumerate()

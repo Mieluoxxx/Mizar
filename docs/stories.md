@@ -479,6 +479,14 @@
   4. 闲置 ≥ 60 分钟且剪枝后可封存旧段 ≥ 20K tokens 时，在新用户输入落盘前按最近真实模型/工具活动边界自动 0-LLM 封存为 `seg-001`（`kind: "idle"`、`trigger: "auto-idle"`），首个 LLM 请求零冷 prefill 旧历史，只含 `<mizar-handoff kind="idle">`（无旧 `pinned_inputs`、含 `<mizar-digest>` 与末条助手结论）、尚未发给模型的尾部本地 `!` 命令输出（通过 `first_kept_seq` 保留在可见窗口且不计入封存 `seq_end` / digest）、本轮 `<available_skills>` / `/skill`、新 `User` 与 `<environment_context>`，`read("session://current#seg-001")` 可完整回读原段；闲置 < 60 分钟、可封存旧段 < 20K tokens（即使工作区长 `AGENTS.md` 或系统提示使整请求 > 20K）或进入 `step >= 2` 的长耗时工具均不触发自动封段。
   5. `session.unload` 后冷读 `session.history` 仍完整保留 `seg-001` 与 `seg-002` 两段 `<mizar-segments>` 目录，且 `Handoff` 消息的 `metadata` 同时携带结构化 `handoff`（`SegmentMeta`）与 `digest`（`HandoffDigest`）；无论会话驻留或卸载后，`session.list_segments` 复用索引返回目录、`session.read_segment` 按章节范围只读回读且跳过图片 blob 解码，不重新占用写锁；`handoff.set_config` 支持 `enabled`、`maxContextTokens` 与剪枝策略读写，且 `enabled: false` 时不仅停用自动/手动交接，也拒绝模型主动调用 `handoff` 工具并清理遗留暂存状态。
 
+### S32a. 封存快照与边界同锁，并发追加不静默丢失（独立 Agent）
+
+- **前置**：使用本地构建的 `mizar` 与可控制并发事件追加时机的本地模型端点（或直接以库调用驱动 `HandoffRuntime` 与 `Session`），在封存快照之后、`Handoff` 落盘之前向同一会话追加一条普通表面事件（如 `User` / `Assistant` / `ToolResult`）。
+- **操作**：
+  1. 完成一轮可封存对话，在触发封存（手动 `/compact`、`agent/post-tools`、溢出 emergency 或闲置 auto-idle 的 no-unsent-tail 分支）时，将并发追加安排在可见快照锁释放之后、Handoff 条目落盘之前。
+  2. 读取落盘后的 `Handoff` 条目与随后的模型可见投影（`session.history` 或下一轮请求体），并尝试 `read("session://current#<segment-id>")` 回读封存段。
+- **验收**：并发追加的表面事件仍出现在最新 Handoff 之后的可见投影中（其 `seq >= first_kept_seq`），既不被 `sealed_up_to_seq` 隐藏，也不依赖落入已封存分段范围；`segment.seq_end` 不包含该并发事件；同批并发工具与既有封存分段行为保持原样。
+
 ## S33. Unix 作业控制挂起恢复与子进程控制终端隔离（Agent + Computer Use）
 
 - **前置**：在支持 Kitty Keyboard Protocol、SGR 鼠标追踪与备用屏幕的真实终端（含 macOS / Linux PTY 及交互式 Shell `zsh`/`bash`）中启动启用 mock 或真实模型的 `mizar`；另由独立 Agent 在受控 PTY 中操作同一构建（可配置 `MIZAR_JOB_CONTROL_LOG=<path>` 采样诊断事件）。
