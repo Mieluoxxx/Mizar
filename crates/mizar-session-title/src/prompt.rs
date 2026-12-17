@@ -1,5 +1,3 @@
-//! 会话标题生成的消息抽取（仅提取 User 消息）与 Prompt 构造。
-
 use mizar_llm::Message;
 use mizar_session::{Session, SessionEntry, SessionEvent, derive_session_title};
 
@@ -53,12 +51,10 @@ fn clean_user_entry(entry: &SessionEntry) -> Option<String> {
     }
 }
 
-/// 仅从会话日志中提取干净的 `User` 输入列表，排除助手回复、工具调用/结果及系统提示。
 pub fn extract_user_messages(entries: &[SessionEntry]) -> Vec<String> {
     entries.iter().filter_map(clean_user_entry).collect()
 }
 
-/// 构造标题生成模型请求的 `[System, User]` 消息列表。
 pub fn build_title_messages(user_messages: &[String]) -> Vec<Message> {
     title_prompt(
         user_messages.first().map(String::as_str),

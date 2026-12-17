@@ -1,0 +1,6 @@
+# Workspace-wide banned APIs enforced via `cargo clippy -- -D warnings`.
+disallowed-methods = [
+    { path = "cordis::Context::plugin", reason = "use Context::try_plugin to handle CordisError instead of panicking" },
+    { path = "cordis::Context::inject", reason = "use Context::try_inject to handle CordisError instead of panicking" },
+    { path = "cordis::Context::scope", reason = "use Context::try_scope to handle CordisError instead of panicking" },
+]

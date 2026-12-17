@@ -72,7 +72,6 @@ pub fn resolve_agents_home(explicit: Option<&Path>) -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".agents"))
 }
 
-/// 向上查找最近的 `.git` 祖先目录作为项目根；找不到时回退到 `cwd` 本身。
 pub fn find_project_root(cwd: &Path) -> PathBuf {
     let mut cur = cwd.to_path_buf();
     loop {
@@ -94,7 +93,6 @@ fn canonical_or_raw(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// 判断目标路径是否可能命中任一潜在技能路径（根下 `<name>.md` 或任意非隐藏子目录 `<dir>/.../SKILL.md`）。
 pub fn is_potential_skill_path(root: &Path, target: &Path) -> bool {
     let Ok(rel) = target.strip_prefix(root) else {
         return false;
@@ -257,7 +255,6 @@ impl FilesystemSkillProvider {
 
     pub fn matches_mutation_path(&self, target: &Path, cwd: Option<&Path>) -> bool {
         let abs_target = canonical_or_raw(target);
-        // 技能目录可通过符号链接指向根目录外，目录中的 location 已是规范路径。
         if self.headers.lock().unwrap().contains_key(&abs_target) {
             return true;
         }
@@ -267,8 +264,6 @@ impl FilesystemSkillProvider {
     }
 }
 
-/// 扫描单个技能根目录，返回排序后的 `(skill_md_path, resource_base_dir)` 列表。
-/// 若某子目录直接包含 `SKILL.md`，加载后停止继续下钻；否则递归扫描下级目录以兼容技能包结构。
 fn scan_root_skill_files(
     root_path: &Path,
     cancel: &tokio_util::sync::CancellationToken,
@@ -325,7 +320,6 @@ fn scan_root_skill_files(
             }
         }
 
-        // LIFO 栈逆序压入以保持字典序遍历
         for item in next_subdirs.into_iter().rev() {
             stack.push(item);
         }
@@ -410,7 +404,6 @@ impl FilesystemSkillProvider {
                 break;
             }
         }
-        // Invalid UTF-8 anywhere in a skill has always disqualified the file from discovery.
         mizar_tools::truncate::visit_utf8(&mut reader, |_| {}).map_err(|e| e.to_string())?;
         let parsed = Arc::new(parse_skill_markdown(&header)?);
         let stable = reader

@@ -2,7 +2,6 @@ use std::io::{self, Write};
 
 use serde_json::Value;
 
-/// 解码后的单个 SSE 事件帧。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseEvent {
     pub event: Option<String>,
@@ -10,7 +9,6 @@ pub struct SseEvent {
     pub id: Option<String>,
 }
 
-/// 增量式 WHATWG SSE 解析器：跨分片缓冲、支持 `event:` / 多行 `data:` / 注释心跳。
 #[derive(Default)]
 pub struct SseParser {
     buf: Vec<u8>,
@@ -30,8 +28,6 @@ impl SseParser {
         Self::default()
     }
 
-    /// 喂入一块原始响应字节，返回本次解析出的完整 SSE 事件列表。
-    /// 若收到注释心跳行（`:...`）或有效事件，`on_activity` 会被调用一次。
     pub fn push(&mut self, bytes: &[u8], mut on_activity: impl FnMut()) -> Vec<SseEvent> {
         self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
@@ -54,7 +50,6 @@ impl SseParser {
         out
     }
 
-    /// 流结束时刷出最后残留的非空行/事件（处理未以空行结尾的服务器响应）。
     pub fn finish(&mut self, mut on_activity: impl FnMut()) -> Vec<SseEvent> {
         let mut out = Vec::new();
         if !self.buf.is_empty() {
@@ -115,7 +110,6 @@ impl EventFields {
     }
 }
 
-/// 可复制的 FNV-1a 状态，支持在同一消息前缀上计算不同的 JSON 后缀。
 #[derive(Clone, Copy)]
 pub struct Fnv128(u128);
 
@@ -149,8 +143,6 @@ impl Write for Fnv128 {
     }
 }
 
-/// 对有序前缀 JSON（如 system + tools + 前置 messages）计算确定性 128-bit FNV-1a 摘要，
-/// 用于 Anthropic 签名 thinking 块的前缀绑定校验，零额外依赖。
 pub fn prefix_digest(value: &Value) -> String {
     let mut hash = Fnv128::default();
     serde_json::to_writer(&mut hash, value).expect("writing a JSON value to FNV is infallible");

@@ -1,8 +1,3 @@
-//! Fiber：一个插件实例（对应 `packages/cordis/src/fiber.ts`）。
-//!
-//! 负责状态机（6 种状态）、effect 记账与倒序撤销、异步加载/卸载串行化（inertia）、
-//! 错误隔离，以及基于 epoch 的依赖变更自动重启。
-
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
@@ -18,24 +13,16 @@ use crate::reflect::ServiceImpl;
 use crate::registry::{Inject, PluginRuntime, ValidationError};
 use crate::utils::{BoxError, BoxFuture, DisposableList};
 
-/// epoch 的特殊值：依赖不齐。
 const INACTIVE: &str = "__INACTIVE__";
 
-/// 六种状态，数值和真 Cordis 完全一致。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum FiberState {
-    /// 依赖没到齐，等着
     Pending = 0,
-    /// 正在执行 apply（可能是异步的）
     Loading = 1,
-    /// 运行中
     Active = 2,
-    /// apply 出错了，被隔离，不影响别人
     Failed = 3,
-    /// 已卸载
     Disposed = 4,
-    /// 正在执行清理
     Unloading = 5,
 }
 
@@ -53,7 +40,6 @@ impl fmt::Display for FiberState {
     }
 }
 
-/// Cordis 核心错误类型。
 #[derive(Debug, Clone)]
 pub enum CordisError {
     InactiveEffect,
@@ -130,7 +116,6 @@ impl fmt::Display for CordisError {
 
 impl std::error::Error for CordisError {}
 
-/// effect 返回的撤销动作：可以是同步函数，也可以是带同步前缀 + 异步尾巴的清理函数。
 pub enum Cleanup {
     Sync(Box<dyn FnOnce() + Send>),
     Async(Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>),
@@ -175,7 +160,6 @@ struct EffectLifecycleInner<C> {
     state: EffectState<C>,
 }
 
-/// 单锁保护的副作用生命周期状态机：统一维护序号与状态跃迁，消除双锁失步与提前唤醒窗口。
 struct EffectLifecycle<C> {
     inner: Mutex<EffectLifecycleInner<C>>,
 }
@@ -208,7 +192,6 @@ impl<C> EffectLifecycle<C> {
             }
             EffectState::Ready { cleanup: Some(c) } => DisposeOutcome::RunCleanup(c),
             EffectState::Ready { cleanup: None } => DisposeOutcome::DoneNow,
-            // 已进入 Disposed 时，先进入的清理责任方会在清理完成后统一发出 done 信号
             EffectState::Disposed => DisposeOutcome::Wait,
         };
         (sn, outcome)
@@ -248,8 +231,6 @@ fn run_cleanup_detached(cleanup: Option<Cleanup>, done_tx: &watch::Sender<bool>)
             let _ = done_tx.send(true);
         }
         Some(Cleanup::Async(f)) => {
-            // 立即调用 f()，让它的同步前缀（如标记 uid=None、更新 epoch）马上生效，
-            // 再把返回的异步尾放到 Tokio 上执行，确保即使调用方不 await 也能完成清理。
             let fut = f();
             let done_tx = done_tx.clone();
             tokio::spawn(async move {
@@ -272,12 +253,10 @@ struct EffectInner {
     done_rx: watch::Receiver<bool>,
 }
 
-/// 一条可撤销注册的句柄。调用 `.dispose()` 可提前撤销。
 #[derive(Clone)]
 pub struct DisposableHandle(Arc<EffectInner>);
 
 impl DisposableHandle {
-    /// 撤销此注册。同步前缀会立即执行，异步部分在后台任务中完成；可选择 `.await` 等待清理结束。
     pub fn dispose(&self) -> BoxFuture<'static, ()> {
         let (sn, outcome) = self.0.lifecycle.begin_dispose();
         if let Some(sn) = sn
@@ -319,23 +298,16 @@ impl TransitionStep {
 struct FiberMutable {
     uid: Option<u64>,
     state: FiberState,
-    /// 运行期间可见的已注入服务快照（提供者自身的服务独立存在 `provisions`）。
     store: Option<HashMap<String, ServiceImpl>>,
-    /// 已提交绑定的上游注入服务（卸载完毕后逐一从提供者 dependents 移除）。
     committed: Vec<ServiceImpl>,
-    /// 本 Fiber 通过 `ctx.provide` 提供的服务列表（卸载前先等它们的消费者排空）。
     provisions: Vec<ServiceImpl>,
-    /// 依赖检查的最新结果：服务名 → 当前提供者。
     shadow_store: HashMap<String, ServiceImpl>,
-    /// epoch = 依赖提供者 reg_id 拼成的串，不齐时为 INACTIVE。
     epoch: String,
     config_raw: Arc<dyn Any + Send + Sync>,
     error: Option<CordisError>,
-    /// 是否有状态切换循环正在跑，确保加载与卸载串行进行。
     inertia_active: bool,
     disposables: DisposableList<DisposableHandle>,
     self_dispose: Option<DisposableHandle>,
-    /// 注册表条目编号：退场进入 `Disposed` 后再摘除（O-Remove）。
     registry_serial: Option<u64>,
 }
 
@@ -354,7 +326,6 @@ impl FiberMutable {
 }
 
 pub(crate) struct FiberInner {
-    /// 出生时固定的唯一标识（卸载清零 `mutable.uid` 后仍用于从上游 `dependents` 移除）。
     id: u64,
     pub(crate) root: Weak<RootContext>,
     pub(crate) parent: Option<Weak<FiberInner>>,
@@ -367,9 +338,6 @@ pub(crate) struct FiberInner {
     release_notify: Notify,
 }
 
-/// Fiber 句柄，代表一个挂载中的插件实例。
-///
-/// 实现了 `IntoFuture`，因此既可以忽略返回值（异步后台加载），也可以直接 `app.plugin(...).await?`。
 #[derive(Clone)]
 pub struct Fiber(pub(crate) Arc<FiberInner>);
 
@@ -382,7 +350,6 @@ impl Fiber {
         Arc::downgrade(&self.0)
     }
 
-    /// 创建根 Fiber：一出生就是 `ACTIVE`。
     pub(crate) fn new_root(root: Weak<RootContext>) -> Self {
         let (inertia_tx, inertia_rx) = watch::channel(false);
         Self(Arc::new(FiberInner {
@@ -413,7 +380,6 @@ impl Fiber {
         }))
     }
 
-    /// 创建子插件 Fiber，挂载到 `parent` 下并开始异步加载。
     pub(crate) fn new_child(
         parent: &Context,
         raw_config: Arc<dyn Any + Send + Sync>,
@@ -474,8 +440,6 @@ impl Fiber {
                     );
                 }
                 child_cleanup.set_epoch(INACTIVE.to_string());
-                // 若子插件卸载时尚未进入 ACTIVE（如 PENDING/FAILED），set_epoch 不会触发转换，
-                // 需显式驱动剩余 disposables 卸载或直接落到 Disposed（对应 vendor/cordis fiber.ts）。
                 let pending_action = {
                     let mut m = child_cleanup.mutable.lock().unwrap();
                     if m.inertia_active {
@@ -562,7 +526,6 @@ impl Fiber {
         self.0.realms.get(name).map(String::as_str)
     }
 
-    /// 绑定该 Fiber 的 `Context`（无 `Arc` 环，按需构造，保留所属隔离域）。
     pub fn ctx(&self) -> Context {
         let root = self
             .0
@@ -572,7 +535,6 @@ impl Fiber {
         Context::from_parts(root, self.clone(), Arc::clone(&self.0.realms))
     }
 
-    /// 插件显示名：向上查找最近的具名插件，否则返回 `"root"`。
     pub fn name(&self) -> String {
         let mut current = Some(Arc::clone(&self.0));
         while let Some(fiber) = current {
@@ -647,7 +609,6 @@ impl Fiber {
         });
         let handle = DisposableHandle(Arc::clone(&record));
 
-        // 持 fiber.mutable 锁同步入表并绑定 sn，杜绝并发 dispose 读到未写入的 sn
         let mut m = self.0.mutable.lock().unwrap();
         if m.uid.is_none() || m.state == FiberState::Unloading {
             return Err(CordisError::InactiveEffect);
@@ -657,7 +618,6 @@ impl Fiber {
         Ok((record, handle))
     }
 
-    /// 同步注册一个可撤销副作用（对应 `ctx.effect(() => cleanup)`）。
     pub fn effect<E, F>(
         &self,
         label: impl Into<String>,
@@ -688,9 +648,6 @@ impl Fiber {
         }
     }
 
-    /// 异步注册一个可撤销副作用（对应 `ctx.effect(async () => cleanup)`）。
-    ///
-    /// 不会阻塞当前 `apply`，但卸载时会等该异步过程结束后再执行它返回的清理函数。
     pub fn effect_async<E, Fut, F>(
         &self,
         label: impl Into<String>,
@@ -740,14 +697,10 @@ impl Fiber {
         Ok(handle)
     }
 
-    /// 查询一批依赖的最新提供者，并在单次持锁内原子更新 `shadow_store` 与 `epoch`。
-    ///
-    /// 必须在同一临界区内同步修改两处，避免并发的 `reload_step` 观察到“shadow 已删但 epoch 仍有效”的撕裂态。
     pub(crate) fn sync_impls(&self, names: &[&str]) {
         let Some(root) = self.0.root.upgrade() else {
             return;
         };
-        // 锁外查询服务表与提供者状态，避免持本 Fiber 锁时嵌套访问提供者锁。
         let updates: Vec<(&str, Option<ServiceImpl>)> = names
             .iter()
             .copied()
@@ -777,7 +730,6 @@ impl Fiber {
         self.0.dispatch_transition(transition);
     }
 
-    /// 重新计算 epoch：依赖是否齐了？提供者是否换了？
     pub(crate) fn refresh(&self) {
         let transition = {
             let mut m = self.0.mutable.lock().unwrap();
@@ -790,7 +742,6 @@ impl Fiber {
         self.0.dispatch_transition(transition);
     }
 
-    /// 卸载当前插件（若为根 Fiber，则卸载其下所有子插件并清理资源）。
     pub fn dispose(&self) -> BoxFuture<'static, ()> {
         let handle = self.0.mutable.lock().unwrap().self_dispose.clone();
         match handle {
@@ -823,7 +774,6 @@ impl Fiber {
         }
     }
 
-    /// 等待所有进行中的状态切换结束；若插件加载失败则把错误返回给等待者。
     pub async fn wait_settled(&self) -> Result<(), CordisError> {
         wait_watch_value(self.0.inertia_rx.clone(), false).await;
         if let Some(err) = self.0.mutable.lock().unwrap().error.clone() {
@@ -832,7 +782,6 @@ impl Fiber {
         Ok(())
     }
 
-    /// 重启当前插件（卸载后重新加载）。
     pub async fn restart(&self) -> Result<(), CordisError> {
         self.assert_active()?;
         self.0.set_epoch(INACTIVE.to_string());
@@ -840,7 +789,6 @@ impl Fiber {
         self.wait_settled().await
     }
 
-    /// 更新配置并用新配置重启插件。
     pub fn update<C: Send + Sync + Clone + 'static>(
         &self,
         config: C,
@@ -899,7 +847,6 @@ impl FiberInner {
             return None;
         }
         let old_epoch = std::mem::replace(&mut m.epoch, new_epoch.clone());
-        // 正在切换中：等当前切换结束后，它会自动对照最新 epoch 再决定下一步
         if m.inertia_active {
             return None;
         }
@@ -980,8 +927,6 @@ impl FiberInner {
             (epoch, Arc::clone(&m.config_raw), committed, missing)
         };
 
-        // 多线程 TOCTOU 防护：登记 dependents 后复核所绑定的提供者是否仍处于 ACTIVE 且 reg_id 一致，
-        // 避免依赖查询与提供者卸场交错导致消费者拿着失效绑定进入 apply 或卡住 L-Unload 屏障。
         let mut stale_names = missing_names;
         if stale_names.is_empty()
             && old_epoch != INACTIVE
@@ -1013,7 +958,6 @@ impl FiberInner {
             return Some(TransitionStep::Unload);
         }
 
-        // 让出一拍：确保 ctx.plugin() 先返回，再异步执行插件本体
         tokio::task::yield_now().await;
 
         let still_valid = old_epoch != INACTIVE && self.mutable.lock().unwrap().epoch == old_epoch;
@@ -1045,8 +989,6 @@ impl FiberInner {
     }
 
     async fn unload_step(self: &Arc<Self>) -> Option<TransitionStep> {
-        // 卸载屏障（L-Unload / vendor/cordis fiber.ts）：先等所有依赖本插件提供服务的消费者卸完，
-        // 再撤销本插件自身 disposables，确保消费者清理时服务底层资源仍然可用。
         loop {
             let notified = self.release_notify.notified();
             tokio::pin!(notified);
@@ -1071,7 +1013,6 @@ impl FiberInner {
         });
         join_all(futs).await;
 
-        // 释放本 Fiber 绑定的上游依赖，唤醒等待在卸载屏障上的服务提供者。
         let committed = std::mem::take(&mut self.mutable.lock().unwrap().committed);
         for impl_ in committed {
             if impl_.dependents.remove(self.id)
@@ -1145,7 +1086,6 @@ impl FiberInner {
                 new_state,
             },
         );
-        // 进入或离开 ACTIVE 时，通知依赖本插件服务的其他插件
         if old_state != FiberState::Active && new_state != FiberState::Active {
             return;
         }

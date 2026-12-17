@@ -1,5 +1,3 @@
-//! 输入框、排队待发送条与底部状态栏渲染。
-
 use mizar_client_core::{ui_format, ui_text};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect, Size};
@@ -60,7 +58,6 @@ pub(super) fn render_queued_strip(frame: &mut Frame<'_>, area: Rect, app: &AppSt
         }
         lines.push(Line::from(header));
 
-        // 最多展示 3 条；选中项尽量落在可见窗口内。
         let visible = area.height.saturating_sub(1).min(3) as usize;
         let sel_index = items
             .iter()
@@ -94,7 +91,6 @@ pub(super) fn render_queued_strip(frame: &mut Frame<'_>, area: Rect, app: &AppSt
     }
 }
 
-/// 队列条一行内除标记外可用的显示列数。
 fn avail_of(area: Rect, reserved: usize) -> usize {
     (area.width as usize).saturating_sub(reserved)
 }
@@ -125,7 +121,6 @@ pub(super) fn render_input_box(
         app.theme.border_focus
     };
 
-    // High/XHigh/Max 推理强度切换点火扫描波（1.2s 内沿边框做 OKLab 色彩脉冲）
     let mut ignition_progress: Option<f64> = None;
     if bash_mode.is_none()
         && let Some(started) = app.metrics.effort_ignition_at
@@ -351,7 +346,6 @@ pub(super) fn render_input_box(
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    // 若处于点火扫描窗口内且终端支持真彩色，在顶边与底边绘制流动高亮扫描段
     if let Some(p) = ignition_progress
         && app.theme.truecolor
         && area.width > 6
@@ -447,7 +441,6 @@ pub(super) fn render_input_box(
         }
     }
 
-    // 居中模态浮层打开时不把物理光标抢回到输入框
     if !is_overlay_modal {
         let rel_row = layout.cursor_row.saturating_sub(scroll_y);
         if rel_row < usize::from(text_rect.height) {
@@ -577,7 +570,7 @@ pub(super) fn render_inline_pills(
             spans.push(Span::styled(rest[..start].to_string(), base_style));
         }
         let after = &rest[start..];
-        let prefix_len = 8; // "[Image #" 与 "[paste #" 同为 8 字节
+        let prefix_len = 8;
         if let Some(end_rel) = after.find(']') {
             let token = &after[..=end_rel];
             let valid = if is_paste {
@@ -621,7 +614,6 @@ pub(super) fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &mut App
     let theme = app.theme.clone();
     let avail = area.width as usize;
 
-    // 右侧固定全局快捷键提示，随可用宽度逐级退场，至少保底 `? 帮助`
     let right_parts: Vec<&'static str> = if avail >= 86 {
         if app.features.side_panel {
             vec![

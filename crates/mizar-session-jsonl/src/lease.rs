@@ -1,10 +1,3 @@
-//! 跨进程会话写租约（对照 DeepSeek Harness `session-persistence-jsonl/src/lease.ts`）。
-//!
-//! 委托 OS 内核锁（`File::try_lock`）仲裁跨进程独占写权：
-//! - 冲突直接返回 `PersistenceError::SessionBusy`；
-//! - Unix 下加锁后核对 `dev/ino` 防陈旧 inode（最多重试 3 次）；
-//! - 释放即关闭文件句柄，永不删除锁文件，进程意外终止由内核自动释放。
-
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 

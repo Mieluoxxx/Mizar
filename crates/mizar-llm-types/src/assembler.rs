@@ -34,7 +34,6 @@ fn sorted_blocks<B>(blocks: impl Iterator<Item = (usize, B)>) -> Vec<(usize, B)>
     blocks
 }
 
-// 稠密元数据按块的排序位置对齐，稀疏元数据按协议传来的原始索引对齐。
 fn aligned_replay_blocks<B: Borrow<ContentBlock>>(
     blocks: &[(usize, B)],
     replay_len: usize,
@@ -57,7 +56,6 @@ fn aligned_replay_blocks<B: Borrow<ContentBlock>>(
     )
 }
 
-/// 增量流块组装器：把乱序/分片的 `StreamChunk` 组装为有序的 `ContentBlock` 列表与回放状态。
 #[derive(Default)]
 pub struct BlockAssembler {
     partials: HashMap<usize, PartialBlock>,
@@ -168,7 +166,6 @@ impl BlockAssembler {
             .collect()
     }
 
-    /// 中断时仅保留已有非空白文本与思考内容，丢弃尚未派发的工具调用。
     pub fn interrupted_blocks(&self) -> Vec<ContentBlock> {
         self.ordered()
             .into_iter()
@@ -235,7 +232,6 @@ impl BlockAssembler {
         })
     }
 
-    /// 按数值索引移交最终内容和对齐后的回放元数据。
     pub fn into_parts(self) -> (Vec<ContentBlock>, Option<ReplayEnvelope>) {
         let drop_tools = self.drop_tools();
         let ordered = sorted_blocks(

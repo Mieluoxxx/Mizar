@@ -1,5 +1,3 @@
-//! 自定义模态浮层渲染：设置中心与工具执行审批弹窗。
-
 use mizar_client_core::{ui_format, ui_text};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -55,7 +53,6 @@ pub(super) fn render_settings_modal(
         return;
     }
 
-    // 底部预留 3 行（分割线 + 当前项说明 + 保存路径提示）
     let list_h = (inner.height as usize).saturating_sub(3).max(1);
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(inner.height as usize);
 

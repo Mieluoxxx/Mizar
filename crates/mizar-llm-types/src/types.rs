@@ -7,16 +7,13 @@ use crate::error::{HttpErrorHints, LlmError, LlmErrorCode};
 pub struct ToolCall {
     pub id: String,
     pub name: String,
-    /// JSON 字符串参数。
     pub arguments: String,
 }
 
-/// 嵌套工具的执行摘要，ID 在父调用内唯一。参数和返回正文仅留在原工具通道。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NestedToolCall {
     pub id: String,
     pub name: String,
-    /// 未确认的调用没有终态，不能按成功或失败计数。
     pub status: NestedToolStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
@@ -40,7 +37,6 @@ pub enum ContentBlockKind {
     ToolCall,
 }
 
-/// 助手回复中的结构化内容块（保留流式顺序）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ContentBlock {
@@ -53,7 +49,6 @@ pub enum ContentBlock {
     ToolCall {
         id: String,
         name: String,
-        /// JSON 字符串参数。
         arguments: String,
     },
 }
@@ -97,51 +92,37 @@ impl ContentBlock {
     }
 }
 
-/// 跨协议切换与厂商原生回放状态（对上层不透明）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplayEnvelope {
-    /// 生成此回复的协议名，例如 `openai-completions` / `openai-responses` / `anthropic-messages`。
     pub protocol: String,
-    /// 生成此回复的 provider 路由名。
     pub provider: String,
-    /// 生成此回复的模型 ID。
     pub model: String,
-    /// 响应级私有元数据（如 `response_id`、`prefix_digest`）。
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub response: serde_json::Value,
-    /// 与 `ContentBlock` 一一按索引对齐的块级元数据（如 Anthropic thinking `signature`）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocks: Vec<serde_json::Value>,
 }
 
 impl ReplayEnvelope {
-    /// 判断是否与目标协议/路由/模型一致，一致时方可安全恢复厂商原生签名与 ID。
     pub fn matches(&self, protocol: &str, provider: &str, model: &str) -> bool {
         self.protocol == protocol && self.provider == provider && self.model == model
     }
 
-    /// 仅判断协议与模型是否一致（用于直接构造适配器、未经过命名字路由的场景）。
     pub fn matches_protocol_and_model(&self, protocol: &str, model: &str) -> bool {
         self.protocol == protocol && self.model == model
     }
 }
 
-/// 单条消息允许附带的图片上限（与 `dim` `MAX_IMAGES` 对齐，兼顾存储体积约束）。
 pub const MAX_IMAGES_PER_MESSAGE: usize = 20;
 
-/// 用户消息附带的图片负载（base64 编码 + MIME 类型及可选尺寸）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageAttachment {
-    /// 标准 MIME 类型，如 `"image/png"` / `"image/jpeg"` / `"image/webp"` / `"image/gif"`。
     pub media_type: String,
-    /// 不含 `data:` 前缀的纯 base64 编码字节。
     pub data: std::sync::Arc<str>,
-    /// 最终像素宽度（用于上下文预算估算与回放展示）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
-    /// 最终像素高度。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
 }
@@ -167,10 +148,8 @@ impl ImageAttachment {
     }
 }
 
-/// OpenAI `prompt_cache_key` 最大字符数上限。
 pub const OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH: usize = 64;
 
-/// 上游 Prompt Cache 保留策略（对齐 Pi `cacheRetention`：`none` / `short` / `long`）。
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum CacheRetention {
@@ -180,7 +159,6 @@ pub enum CacheRetention {
     Long,
 }
 
-/// 会话亲和路由请求头格式。
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum SessionAffinityMode {
@@ -190,7 +168,6 @@ pub enum SessionAffinityMode {
     OpenRouter,
 }
 
-/// 按字符边界把 `prompt_cache_key` 截断到最多 64 字符，空白字符串返回 `None`。
 pub fn clamp_openai_prompt_cache_key(key: &str) -> Option<String> {
     let trimmed = key.trim();
     if trimmed.is_empty() {
@@ -203,7 +180,6 @@ pub fn clamp_openai_prompt_cache_key(key: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-/// 解析 `sessionAffinityFormat` 配置字符串。
 pub fn parse_session_affinity_mode(raw: &str) -> Option<SessionAffinityMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "none" | "off" | "disabled" => Some(SessionAffinityMode::Disabled),
@@ -213,7 +189,6 @@ pub fn parse_session_affinity_mode(raw: &str) -> Option<SessionAffinityMode> {
     }
 }
 
-/// 根据 provider ID 与 base URL 推导默认会话亲和头模式（OpenRouter 走 `x-session-id`，其余走 OpenAI 亲和头）。
 pub fn detect_session_affinity_mode(provider: &str, base_url: Option<&str>) -> SessionAffinityMode {
     if provider.trim().eq_ignore_ascii_case("openrouter")
         || base_url.is_some_and(|url| url.to_ascii_lowercase().contains("openrouter.ai"))
@@ -224,7 +199,6 @@ pub fn detect_session_affinity_mode(provider: &str, base_url: Option<&str>) -> S
     }
 }
 
-/// 当请求头切片中尚未出现同名头（大小写不敏感）时追加一条，避免覆盖显式配置。
 pub fn push_header_if_absent(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
     if !headers
         .iter()
@@ -234,7 +208,6 @@ pub fn push_header_if_absent(headers: &mut Vec<(String, String)>, name: &str, va
     }
 }
 
-/// 按给定亲和模式向请求头注入会话粘性标识；`completions` 在 `OpenAi` 模式下额外携带 `x-session-affinity`。
 pub fn push_session_affinity_headers(
     headers: &mut Vec<(String, String)>,
     mode: SessionAffinityMode,
@@ -370,7 +343,6 @@ impl Message {
         }
     }
 
-    /// 提取可见文本内容。
     pub fn text_content(&self) -> String {
         match self {
             Self::System { content } | Self::User { content, .. } | Self::Tool { content, .. } => {
@@ -389,7 +361,6 @@ impl Message {
         }
     }
 
-    /// 提取思考过程文本。
     pub fn reasoning_content(&self) -> String {
         match self {
             Self::Assistant { blocks, .. } => blocks
@@ -400,7 +371,6 @@ impl Message {
         }
     }
 
-    /// 提取工具调用列表。
     pub fn tool_calls(&self) -> Vec<ToolCall> {
         match self {
             Self::Assistant { blocks, .. } => blocks
@@ -420,7 +390,6 @@ pub enum ToolChoice {
     Named(String),
 }
 
-/// 纯数据请求；宿主绑定取消句柄，传输头、句柄与消息编码缓存均不序列化。
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompletionRequest<C = ()> {
@@ -482,7 +451,6 @@ impl<C> CompletionRequest<C> {
     }
 }
 
-/// 告诉模型「有哪些工具可以用」。`parameters` 是 JSON Schema。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolSchema {
     pub name: String,
@@ -532,7 +500,6 @@ impl ReasoningEffort {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsage {
-    /// 百分比（0..=100）；无可比历史时复用率为空。
     #[serde(default)]
     pub cache_hit_rate: Option<u64>,
     #[serde(default)]
@@ -568,7 +535,6 @@ impl TokenUsage {
         })
     }
 
-    /// 重算加权比率，不能逐步平均百分比。
     pub fn update_rates(&mut self) {
         self.cache_hit_rate =
             Self::percent(self.cache_read_tokens.unwrap_or(0), self.prompt_tokens());
@@ -603,21 +569,12 @@ impl TokenUsage {
         self.total_tokens = Some(self.grand_total());
         self.update_rates();
     }
-    /// 一次请求的完整 prompt 体积：未命中缓存的净输入 + 缓存读取 + 缓存写入。
-    ///
-    /// 三种协议解析时都把命中量从 `input_tokens` 里扣了出去（分别落在
-    /// `cache_read_tokens` / `cache_write_tokens`），所以直接用 `input_tokens`
-    /// 会严重低估真实 prompt 体积。
     pub fn prompt_tokens(&self) -> u64 {
         self.input_tokens
             .saturating_add(self.cache_read_tokens.unwrap_or(0))
             .saturating_add(self.cache_write_tokens.unwrap_or(0))
     }
 
-    /// 一次请求四个分量的总和。
-    ///
-    /// 刻意不用 provider 上报的 `total_tokens`：各家口径不一致，且可以缺省；
-    /// 四项相加在口径正确的 provider 上与其 `total_tokens` 恒等，口径缺失时仍然可算。
     pub fn grand_total(&self) -> u64 {
         self.prompt_tokens().saturating_add(self.output_tokens)
     }
@@ -692,7 +649,6 @@ pub enum StreamChunk {
         index: usize,
         text: String,
     },
-    /// 推理摘要可展示和回放，但它的到达时间无法代表推理起点。
     ReasoningSummaryDelta {
         index: usize,
         text: String,
@@ -759,7 +715,6 @@ pub struct ModelInfo {
 }
 
 impl ModelInfo {
-    /// 模型是否支持接收图片输入（未声明 `input` 能力列表时默认放行，显式声明且不含 `"image"` 时拒绝）。
     pub fn supports_images(&self) -> bool {
         self.input.is_empty() || self.input.iter().any(|k| k.eq_ignore_ascii_case("image"))
     }

@@ -1,9 +1,3 @@
-//! 全屏三泳道轨迹分析场景（直连 `mizar-trajectory`，借鉴 `dsh-TUI` `TrajectoryScene.tsx`）：
-//!
-//! - 顶部：WaveBand 全会话波形带（支持鼠标点击列跳转到最近事件）；
-//! - 中部：`Timeline` 三泳道事件账本 与 `Hotspots` 工具耗时热点排行双视图；
-//! - 底部：固定高度 Inspector，展示单步 TTFT、耗时、Token、参数/结果与异常告警。
-
 use mizar_client_core::{ui_format, ui_text};
 use std::collections::BTreeMap;
 
@@ -215,7 +209,6 @@ impl TrajectorySceneState {
         }
     }
 
-    /// 返回 `true` 表示请求从后端刷新 `TrajectoryReport`（例如切换投影模式后）。
     pub fn handle_key(&mut self, key: KeyEvent) -> TrajectoryKeyOutcome {
         if self.search_active {
             match key.code {
@@ -375,11 +368,11 @@ pub fn render_trajectory_scene(
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2), // 标题与页签栏
-            Constraint::Length(4), // WaveBand 三泳道波形总览
-            Constraint::Min(4),    // 账本 / 热点主体
-            Constraint::Length(7), // 底部固定 Inspector
-            Constraint::Length(1), // 快捷键提示行
+            Constraint::Length(2),
+            Constraint::Length(4),
+            Constraint::Min(4),
+            Constraint::Length(7),
+            Constraint::Length(1),
         ])
         .split(area);
 
@@ -451,7 +444,6 @@ fn render_header(
         Span::styled(stats_str, Style::default().fg(theme.text_muted)),
     ]);
 
-    // 粗略记录可点区域
     state.tab_timeline_area = Some(Rect::new(area.x + 28, area.y, 10, 1));
     state.tab_hotspot_area = Some(Rect::new(area.x + 39, area.y, 10, 1));
     state.mode_chip_area = Some(Rect::new(area.x + 51, area.y, 24, 1));

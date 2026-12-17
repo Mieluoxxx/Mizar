@@ -1,6 +1,3 @@
-//! Native Mermaid previews and per-fence controls. All offsets refer to the
-//! original message, never to highlighted, soft-wrapped or generated text.
-
 mod cards;
 mod layout;
 mod parse;

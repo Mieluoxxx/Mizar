@@ -1,5 +1,3 @@
-//! 输出截断与临时文件落盘工具（对齐 `pi` 的 `truncate.ts` 规则：2000 行 / 50KB 阈值，按 UTF-8 与行边界安全截断）。
-
 use std::path::PathBuf;
 
 pub const DEFAULT_MAX_LINES: usize = 2000;
@@ -39,7 +37,6 @@ pub fn format_size(bytes: usize) -> String {
     }
 }
 
-/// 在不超过 `max_bytes` 的前提下返回合法 UTF-8 前缀切片。
 pub fn slice_utf8_head(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
@@ -51,7 +48,6 @@ pub fn slice_utf8_head(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-/// 在不超过 `max_bytes` 的前提下返回合法 UTF-8 后缀切片（用于超长末行截断）。
 pub fn slice_utf8_tail(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
@@ -79,7 +75,6 @@ impl TruncateResult {
     }
 }
 
-/// 头部截断：用于 `read` / `grep` / `find`。绝不在多字节 UTF-8 或普通行中间切断。
 pub fn truncate_head(content: &str, max_lines: usize, max_bytes: usize) -> TruncateResult {
     let total_bytes = content.len();
     let lines: Vec<&str> = content.split('\n').collect();
@@ -140,7 +135,6 @@ pub fn truncate_head(content: &str, max_lines: usize, max_bytes: usize) -> Trunc
     }
 }
 
-/// 截断单行过长文本（按字节数），保证输出总字节数不超过 `max_bytes` 且落在合法 UTF-8 边界。
 pub fn truncate_line_bytes(line: &str, max_bytes: usize) -> (String, bool) {
     if line.len() <= max_bytes {
         return (line.to_string(), false);
@@ -194,7 +188,6 @@ fn collect_budgeted_lines<'a>(
     (selected, stopped_by_bytes)
 }
 
-/// 按约 40% 头部 / 60% 尾部预算从给定候选行切片拼装中间省略文本，供内存与流式落盘路径共用。
 pub fn join_head_tail_lines(
     head_candidates: &[String],
     tail_candidates: Option<&[String]>,
@@ -249,7 +242,6 @@ pub fn join_head_tail_lines(
     (joined, head_count, tail_count, omitted_lines, truncated_by)
 }
 
-/// 头部 + 尾部双向截断（中间省略）：先按单行最大字节数收紧行宽，再按约 40% 头部 / 60% 尾部预算保留上下文。
 pub fn truncate_head_tail(
     content: &str,
     max_lines: usize,
@@ -272,7 +264,6 @@ pub fn truncate_head_tail(
         };
     }
 
-    // 剥离单个末尾换行符以对齐逻辑行数（例如 `seq 1 2100` 共 2100 行，末行为 "2100"）。
     let logical = content.strip_suffix('\n').unwrap_or(content);
     let raw_lines: Vec<&str> = logical.split('\n').collect();
     let total_lines = raw_lines.len();
@@ -324,7 +315,6 @@ pub fn truncate_head_tail(
     }
 }
 
-/// 截断单行过长文本（按字符数），避免 minified 文件炸掉上下文。
 pub fn truncate_line(line: &str, max_chars: usize) -> (String, bool) {
     match line.char_indices().nth(max_chars) {
         None => (line.to_string(), false),
@@ -332,7 +322,6 @@ pub fn truncate_line(line: &str, max_chars: usize) -> (String, bool) {
     }
 }
 
-/// Incremental UTF-8 validation with at most one incomplete scalar between chunks.
 #[derive(Default)]
 pub struct Utf8Chunks {
     pending: [u8; 4],
@@ -405,7 +394,6 @@ fn temp_output_path(prefix: &str) -> (PathBuf, PathBuf) {
     (dir, path)
 }
 
-/// Create a seekable output archive on a blocking I/O thread.
 pub fn create_temp_output_file_sync(prefix: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
     let (dir, path) = temp_output_path(prefix);
     std::fs::create_dir_all(&dir)?;
@@ -417,7 +405,6 @@ pub fn create_temp_output_file_sync(prefix: &str) -> std::io::Result<(PathBuf, s
     Ok((path, file))
 }
 
-/// 创建用于流式落盘的唯一临时输出文件。
 pub async fn create_temp_output_file(prefix: &str) -> std::io::Result<(PathBuf, tokio::fs::File)> {
     let (dir, path) = temp_output_path(prefix);
     tokio::fs::create_dir_all(&dir).await?;
@@ -425,7 +412,6 @@ pub async fn create_temp_output_file(prefix: &str) -> std::io::Result<(PathBuf, 
     Ok((path, file))
 }
 
-/// 把原始字节落盘到系统临时目录，供截断提示引用并保持内容逐字节一致。
 pub async fn write_temp_bytes(prefix: &str, content: &[u8]) -> std::io::Result<PathBuf> {
     let (dir, path) = temp_output_path(prefix);
     tokio::fs::create_dir_all(&dir).await?;
@@ -433,7 +419,6 @@ pub async fn write_temp_bytes(prefix: &str, content: &[u8]) -> std::io::Result<P
     Ok(path)
 }
 
-/// 把完整输出落盘到系统临时目录，供截断提示引用。
 pub async fn write_temp_output(prefix: &str, content: &str) -> std::io::Result<PathBuf> {
     write_temp_bytes(prefix, content.as_bytes()).await
 }

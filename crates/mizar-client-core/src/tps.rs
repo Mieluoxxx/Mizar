@@ -1,19 +1,11 @@
-//! 请求进行中按模型估算，结束后用供应商用量校准。时间一律取事件时间戳，
-//! 避免 UI 批量消费积压的增量时将整批记成同一毫秒。
-//! 一轮内累加有效请求的输出量和生成时间，工具执行与重试退避不入账。
-
 use std::collections::VecDeque;
 
 use mizar_llm_types::TokenUsage;
 
-/// ASCII 约 4 字符 / token。
 const CHARS_PER_TOKEN_ASCII: f64 = 4.0;
-/// CJK 汉字、假名、谚文、注音、彝文、CJK 标点与全角形式约 1.4 字符 / token。
 const CHARS_PER_TOKEN_CJK: f64 = 1.4;
-/// 其余文字（重音拉丁、西里尔、希腊、阿拉伯、希伯来、泰、天城文、emoji）按 2 字符 / token。
 const CHARS_PER_TOKEN_OTHER: f64 = 2.0;
 
-/// 短于该跨度的投递不是可靠的解码样本。
 pub const MIN_TPS_DECODE_MS: u128 = 100;
 const LIVE_MIN_MS: u128 = 2_000;
 const MAX_TPS: f64 = 10_000.0;
@@ -21,11 +13,6 @@ const MIN_REPLIES: usize = 3;
 const MAX_MODELS: usize = 256;
 const MAX_MARKS: usize = 65_536;
 
-/// 估算一段文本的 token 数，**保留小数**。
-///
-/// 浮点累加才可加：逐 delta 取整会把若干个 2-3 字符的碎片各自抬成 1 token
-/// （ASCII 因此虚高 4 倍），而旧的 `chars / 4` 又把 CJK 低估约 3 倍。
-/// 取整只在读取时做一次。
 pub fn estimate_tokens_fraction(text: &str) -> f64 {
     if text.is_empty() {
         return 0.0;
@@ -51,31 +38,28 @@ pub fn estimate_tokens_fraction(text: &str) -> f64 {
         + other as f64 / CHARS_PER_TOKEN_OTHER
 }
 
-/// BPE 词表按每个码点一两个 token 打包的书写系统。emoji 刻意不算：
-/// 它们不是东亚宽字符文本，而一个 ZWJ 组合是多个码点、可能被计多个 token。
 fn is_dense_script(code_point: u32) -> bool {
     matches!(code_point,
-        0x1100..=0x11ff      // Hangul Jamo
-        | 0x2e80..=0x303f    // CJK 部首 … CJK 符号与标点
-        | 0x3040..=0x33ff    // 假名、注音、谚文兼容字母、带圈/兼容 CJK
-        | 0x3400..=0x4dbf    // CJK 统一汉字扩展 A
-        | 0x4e00..=0x9fff    // CJK 统一汉字
-        | 0xa000..=0xa4cf    // 彝文音节与部首
-        | 0xa960..=0xa97f    // Hangul Jamo Extended-A
-        | 0xac00..=0xd7af    // 谚文音节
-        | 0xd7b0..=0xd7ff    // Hangul Jamo Extended-B
-        | 0xf900..=0xfaff    // CJK 兼容汉字
-        | 0xfe30..=0xfe4f    // CJK 兼容形式
-        | 0xfe50..=0xfe6f    // 小写变体（CJK 标点变体）
-        | 0xff00..=0xff60    // 全角形式
-        | 0xff61..=0xffdc    // 半角假名、半角谚文、半角 CJK 标点
-        | 0xffe0..=0xffe6    // 全角符号
-        | 0x1f200..=0x1f2ff  // 带圈表意文字补充
-        | 0x20000..=0x3fffd  // CJK 扩展 B–G
+        0x1100..=0x11ff
+        | 0x2e80..=0x303f
+        | 0x3040..=0x33ff
+        | 0x3400..=0x4dbf
+        | 0x4e00..=0x9fff
+        | 0xa000..=0xa4cf
+        | 0xa960..=0xa97f
+        | 0xac00..=0xd7af
+        | 0xd7b0..=0xd7ff
+        | 0xf900..=0xfaff
+        | 0xfe30..=0xfe4f
+        | 0xfe50..=0xfe6f
+        | 0xff00..=0xff60
+        | 0xff61..=0xffdc
+        | 0xffe0..=0xffe6
+        | 0x1f200..=0x1f2ff
+        | 0x20000..=0x3fffd
     )
 }
 
-/// 按供应商与模型隔离。只在请求结束时更新，流式增量使用步开始时的快照。
 #[derive(Debug, Clone, Default)]
 struct ModelRate {
     key: (String, String),
@@ -84,7 +68,6 @@ struct ModelRate {
     replies: usize,
 }
 
-/// 记录有效内容的累计字节数。同毫秒的增量合并，超长响应放弃突发检测。
 #[derive(Debug, Clone, Default)]
 struct Flow {
     marks: Vec<(u128, usize)>,
@@ -103,8 +86,6 @@ impl Flow {
         }
     }
 
-    // 中间 80% 字节的到达跨度折算到整段，若不到回答窗口的 1/4，
-    // 很可能看到的是网关集中释放缓冲的速度。
     fn burst(&self, window: u128) -> bool {
         if self.marks.is_empty() || self.marks.len() > MAX_MARKS {
             return false;
@@ -149,7 +130,6 @@ impl OpenStep {
             self.reasoning_bytes += text.len();
             self.answer_start = None;
         } else if self.answer_start.is_none() {
-            // 推理后重新计量回答段，避免长时间思考被误判为缓冲。
             self.answer_start = Some(ts);
             self.flow.marks.clear();
             self.flow.bytes = 0;
@@ -164,7 +144,6 @@ impl OpenStep {
         if reasoning > output || (output == 0 && self.bytes == 0) {
             return None;
         }
-        // 推理未流出、仅有短摘要或一次性返回时，不能把全部推理量摊到正文上。
         let reasoning_ms = self
             .last_reasoning
             .zip(self.first_reasoning)
@@ -232,7 +211,6 @@ pub struct TpsLedger {
 
 impl TpsLedger {
     pub fn rate(&self) -> Option<f64> {
-        // 新请求尚未积累足够内容时，不将上一轮的读数显示成当前速度。
         if self.open.is_some() {
             self.live
         } else {
@@ -250,7 +228,6 @@ impl TpsLedger {
         }
     }
 
-    /// 会话切换只保留模型的累计字节和 token 比例。
     pub fn reset(&mut self) {
         *self = Self {
             models: std::mem::take(&mut self.models),
@@ -330,7 +307,6 @@ impl TpsLedger {
         self.finish_step(None, ts_ms, usage);
     }
 
-    /// 只返回可入历史的单步实测值。缺少 usage 的估算只用于显示。
     pub fn finish_step(
         &mut self,
         start: Option<u128>,
@@ -346,7 +322,6 @@ impl TpsLedger {
             }
             return None;
         }
-        // 隐藏推理缺少对应字节，不参与可见内容的比例学习。
         if !sample.hidden
             && step.bytes > 0
             && let Some(output) = usage.map(|u| u.output_tokens)

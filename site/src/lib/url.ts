@@ -1,9 +1,7 @@
 export type Locale = 'zh' | 'en';
 
-/**
- * 安全拼接 `import.meta.env.BASE_URL` 与站内路径，
- * 保证在 `/` 或 `/<repo>/` 任意子路径下均与 `trailingSlash: 'always'` 严格匹配。
- */
+
+
 export function getNormalizedBase(): string {
   const raw = import.meta.env.BASE_URL || '/';
   const withLead = raw.startsWith('/') ? raw : `/${raw}`;
@@ -12,7 +10,6 @@ export function getNormalizedBase(): string {
     : withLead;
 }
 
-/** 剥离站点 base 前缀，返回以 `/` 开头的站内路径。 */
 function stripBase(pathname: string): string {
   const base = getNormalizedBase();
   if (base === '/') return pathname || '/';
@@ -23,13 +20,11 @@ function stripBase(pathname: string): string {
   return pathname || '/';
 }
 
-/** 从 URL 路径判断当前语言（剥离 base 后 `/en` 或 `/en/...` 为 `'en'`，其余为 `'zh'`）。 */
 export function getLocaleFromUrl(url: URL): Locale {
   const path = stripBase(url.pathname);
   return path === '/en' || path.startsWith('/en/') ? 'en' : 'zh';
 }
 
-/** 规范化内容条目 ID 为站内路由 slug（将 `foo/index` 收敛为 `foo`）。 */
 export function normalizeContentSlug(entryId: string): string {
   const withoutExt = entryId.replace(/\.mdx?$/, '').replace(/^\/+|\/+$/g, '');
   if (withoutExt === '' || withoutExt === 'index' || withoutExt === 'intro') {
@@ -38,7 +33,6 @@ export function normalizeContentSlug(entryId: string): string {
   return withoutExt.replace(/\/index$/, '');
 }
 
-/** 拆分内容条目 ID 为 `{ locale, slug }`（统一将首页与目录页收敛为规范 slug）。 */
 export function splitLocaleContentId(entryId: string): {
   locale: Locale;
   slug: string;
@@ -57,7 +51,6 @@ export function splitLocaleContentId(entryId: string): {
   };
 }
 
-/** 构造带 base 前缀、语言前缀与尾斜杠的文档页面链接（支持 `#hash`）。 */
 export function docHref(slug: string, locale: Locale = 'zh'): string {
   const base = getNormalizedBase();
   const [rawPath, hash] = slug.split('#');
@@ -77,14 +70,12 @@ export function docHref(slug: string, locale: Locale = 'zh'): string {
   return hash ? `${joined}#${hash}` : joined;
 }
 
-/** 构造静态资源/脚本路径（不强加尾斜杠）。 */
 export function assetHref(path: string): string {
   const base = getNormalizedBase();
   const clean = path.replace(/^\/+/, '');
   return base === '/' ? `/${clean}` : `${base}/${clean}`;
 }
 
-/** 规范化 pathname（剥离 base 前缀、语言前缀与首尾斜杠）用于激活态比对。 */
 export function normalizeRouteSlug(pathname: string): string {
   return splitLocaleContentId(stripBase(pathname)).slug;
 }

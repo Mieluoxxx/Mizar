@@ -1,5 +1,3 @@
-//! `tool_search` 插件：使用 BM25 检索当前会话未激活的 `Codemode`/`Deferred` 工具并动态加载到下一轮声明集。
-
 pub mod ranker;
 
 use std::collections::HashSet;
@@ -24,7 +22,6 @@ pub const SERVICE_TOOL_SEARCH: &str = "toolSearch";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolSearchConfig {
-    /// 当存在任意外部 MCP `Codemode` 或 `Deferred` 工具时自动激活 `tool_search`（默认 true）。
     pub auto_enable: bool,
     pub default_limit: usize,
 }
@@ -61,7 +58,6 @@ fn searchable_definition(tool: &ToolDefinition) -> bool {
 }
 
 fn sync_auto_enable(tools: &ToolRuntime, active: &Mutex<bool>) {
-    // 先按间接命名空间稳定声明，避免握手完成后首轮工具前缀漂移。
     let has_searchable =
         tools.has_matching_tool(searchable_definition) || !tools.namespace_statuses().is_empty();
     let changed = {

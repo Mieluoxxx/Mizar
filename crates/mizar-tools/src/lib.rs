@@ -1,10 +1,3 @@
-//! 工具注册表、分层暴露策略与三段执行管线（对齐 `NamiDSH` + `pi` 工具装载机制）。
-//!
-//! 每次工具调用经过三道 `waterfall`：
-//! - `tools/pre-execute`  → 执行前：拦截 / 检查（返回 `allow: false` 就不执行）
-//! - `tools/execute`      → 执行：可包一层超时、监控
-//! - `tools/post-execute` → 执行后：可改写结果或追加上下文提醒
-
 pub mod config;
 pub mod mutation_queue;
 pub mod truncate;
@@ -40,18 +33,14 @@ pub enum ToolError {
     DuplicateTool(String),
 }
 
-/// 工具暴露级别：决定工具是否声明给模型、能否被 `codemode` 脚本调用、能否被 `tool_search` 检索激活。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum ToolExposure {
-    /// 激活时既声明给模型，也可被 `codemode` 脚本调用（内置核心工具默认模式）。
     #[default]
     Direct,
-    /// 激活时声明给模型，但禁止被 `codemode` 脚本嵌套调用（适用于 `codemode`、`tool_search` 等编排工具）。
     ModelOnly,
     Codemode,
     Deferred,
-    /// 已注册但彻底不可达，无法激活，也不被脚本或模型调用。
     Hidden,
 }
 
@@ -67,7 +56,6 @@ impl ToolExposure {
     }
 }
 
-/// 工具并发执行模式。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum ToolExecutionMode {
@@ -76,7 +64,6 @@ pub enum ToolExecutionMode {
     Parallel,
 }
 
-/// 语义提示注解（兼容 MCP ToolAnnotations）。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct ToolAnnotations {
@@ -90,7 +77,6 @@ pub struct ToolAnnotations {
     pub open_world: bool,
 }
 
-/// 工具所属命名空间（例如 MCP Server）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolNamespace {
     pub name: String,
@@ -157,7 +143,6 @@ pub struct ToolResult {
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageAttachment>,
-    /// 持久化的子调用摘要，独立于仅供实时 UI 使用的 details。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nested_calls: Vec<NestedToolCall>,
     pub is_error: bool,
@@ -165,19 +150,14 @@ pub struct ToolResult {
     pub blocked: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_contexts: Vec<ToolContextNote>,
-    /// 面向脚本/编排层的结构化返回值（如 `codemode` 直接消费 JSON）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_content: Option<Value>,
-    /// 面向 UI 展示的附加细节（例如 diff、exit_code、loaded_tools，不拼进发给模型的纯文本）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
-    /// 结构化可追溯错误诊断（仅失败时存在，与 `content` 中的 `trace=` 同源）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorDiagnostic>,
-    /// 为 `true` 时，Agent Loop 在写完本步工具结果后优雅让出回合（不再发下一轮模型请求）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub yield_turn: bool,
-    /// 执行器内部标记：该调用确实阻塞等待并被正常超时或插话唤醒，重复调用守卫跳过本次计数。
     #[serde(skip)]
     pub skip_repeat_count: bool,
 }
@@ -281,13 +261,11 @@ impl ToolResult {
     }
 }
 
-/// 工具执行返回的富输出结构。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ToolOutput {
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageAttachment>,
-    /// 持久化的子调用摘要，独立于仅供实时 UI 使用的 details。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nested_calls: Vec<NestedToolCall>,
     pub is_error: bool,
@@ -365,7 +343,6 @@ impl From<&str> for ToolOutput {
     }
 }
 
-// 插件可能把附件复制到任意 JSON 字段，保留旁边的元数据供脚本使用。
 pub fn omit_image_data(value: &mut Value, payloads: &[&str]) {
     match value {
         Value::String(text)
@@ -386,7 +363,6 @@ pub fn omit_image_data(value: &mut Value, payloads: &[&str]) {
     }
 }
 
-/// 工具执行期间流式上报给 UI 的增量进度。
 #[derive(Debug, Clone)]
 pub struct ToolUpdate {
     pub preview: String,
@@ -395,7 +371,6 @@ pub struct ToolUpdate {
 
 pub type ToolUpdateCallback = Arc<dyn Fn(ToolUpdate) + Send + Sync>;
 
-/// 单会话级工具运行环境配置（仅驻留内存，`secret_env` 永不落盘）。
 #[derive(Debug, Clone, Default)]
 pub struct SessionToolConfig {
     pub cwd: Option<PathBuf>,
@@ -408,7 +383,6 @@ pub struct SessionToolConfig {
 const MIN_SECRET_REDACTION_LEN: usize = 4;
 
 impl SessionToolConfig {
-    /// 按值长度降序生成脱敏替换表，过滤过短值避免误伤正常文本。
     pub fn redaction_pairs(&self) -> Vec<(String, String)> {
         let mut pairs: Vec<(&str, &str)> = self
             .secret_env
@@ -477,7 +451,6 @@ pub fn redact_secrets_in_diagnostic(diag: &mut ErrorDiagnostic, pairs: &[(String
     }
 }
 
-/// 传给富工具执行函数的上下文。
 #[derive(Clone)]
 pub struct ToolCallContext {
     pub exec: ToolExecution,
@@ -576,7 +549,6 @@ pub struct ToolResultPayload {
     pub result: ToolResult,
 }
 
-/// Cordis consumes the event envelope. Listeners borrow the same result as the dispatcher.
 #[derive(Debug, Clone)]
 pub struct ToolResultEvent(Arc<ToolResultPayload>);
 
@@ -599,8 +571,6 @@ impl std::ops::DerefMut for ToolResultEvent {
     }
 }
 
-/// 仅用于文档的重载信息。字段类型取自工具输入 Schema，返回类型可用 title 标注公共结构。
-/// 不参与模型工具声明、调用路由或权限判断。
 #[derive(Debug)]
 pub struct ToolOverloads {
     pub discriminator: &'static str,
@@ -615,7 +585,6 @@ pub struct ToolVariant {
     pub output: Value,
 }
 
-/// 已注册工具的只读元数据视图（供 `tool_search`、`codemode`、`prepare_loadout` 与系统提示词读取）。
 #[derive(Debug, Clone)]
 pub struct ToolRuntimeInfo {
     pub declarable: bool,
@@ -651,7 +620,6 @@ impl ToolRuntimeInfo {
     }
 }
 
-/// 传给 `prepare_loadout` 钩子的当前会话工具装配视图。
 #[derive(Debug, Clone)]
 pub struct ToolLoadout {
     pub declared: Vec<ToolRuntimeInfo>,
@@ -662,7 +630,6 @@ pub struct ToolLoadout {
 #[derive(Debug, Clone, Default)]
 pub struct ToolLoadoutChanges {
     pub descriptions: HashMap<String, String>,
-    /// 附加到可见工具的提示规则，不改变发给提供方的工具声明。
     pub additional_guidelines: HashMap<String, Vec<String>>,
     pub hidden_declarations: Vec<String>,
 }
@@ -675,7 +642,6 @@ pub type ToolRichExecFn = Arc<
         + Sync,
 >;
 
-/// 按参数判定工具调用是否只读的可选回调。
 pub type ReadOnlyWithFn = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
 
 #[derive(Clone)]
@@ -694,7 +660,6 @@ pub struct ToolDefinition {
     pub prompt_guidelines: Vec<String>,
     pub declarable: bool,
     pub prepare_loadout: Option<PrepareLoadoutFn>,
-    /// 可选按参数判定只读回调（例如 `job` 的 `list/status/read/wait`）。
     pub read_only_with: Option<ReadOnlyWithFn>,
     pub execute: ToolRichExecFn,
 }
@@ -845,7 +810,6 @@ impl ToolDefinition {
     }
 }
 
-/// 向上追溯至最近已存在祖先并解析真实规范路径（支持尚不存在的尾路径及悬空/循环符号链接）。
 pub fn resolve_canonical_target(target: &Path) -> std::io::Result<Option<PathBuf>> {
     let mut cur = target.to_path_buf();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
@@ -893,7 +857,6 @@ pub fn resolve_canonical_target(target: &Path) -> std::io::Result<Option<PathBuf
     }
 }
 
-/// 单个会话的工具激活策略：与「默认继承 + 增量激活」、「显式指定工具集」或「差量启用/禁用」互斥。
 #[derive(Debug, Clone)]
 enum SessionToolPolicy {
     IncrementalAdded(Vec<String>),
@@ -904,8 +867,6 @@ enum SessionToolPolicy {
     },
 }
 
-/// Immutable metadata sorted by exposure and name. Derived indexes live
-/// exactly as long as this catalog and can be shared by independent consumers.
 #[derive(Default)]
 pub struct ToolCatalog {
     tools: Vec<ToolRuntimeInfo>,
@@ -943,17 +904,11 @@ struct ToolState {
     catalog: Option<Arc<ToolCatalog>>,
     stable_hooks: HashSet<String>,
     declarations: HashMap<Option<String>, Arc<[ToolRuntimeInfo]>>,
-    /// 显式全局覆盖（例如手动覆盖默认激活或无会话上下文下动态启用）。
     global_active_overrides: HashMap<String, bool>,
-    /// 由激活来源撤销，避免工具热重载时丢失仍生效的自动激活配置。
     auto_default_active: HashMap<String, bool>,
-    /// 若设置了 `Some(patterns)`，默认只激活匹配这些模式且未关闭的工具。
     include_patterns: Option<Vec<String>>,
-    /// 屏蔽规则（即使注册或尝试激活也不对外暴露）。
     exclude_patterns: Vec<String>,
-    /// 按会话管理的工具激活策略。
     session_policies: HashMap<String, SessionToolPolicy>,
-    /// 按会话管理的运行环境（cwd / 路径策略 / 环境变量 / 受控密钥）。
     session_configs: HashMap<String, Arc<SessionToolConfig>>,
 }
 
@@ -1147,7 +1102,6 @@ impl ToolState {
     }
 }
 
-/// 由发布者持有；刷新或卸载时释放旧代，等待方不会误等下一代。
 pub type NamespacePublisher = tokio::sync::watch::Sender<Option<Result<(), String>>>;
 pub type NamespaceStatus = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
 
@@ -1157,8 +1111,6 @@ pub struct ToolRuntime {
     state: Mutex<ToolState>,
 }
 
-/// Results are in input order. A server can revoke its entire batch atomically,
-/// while plugins with independent lifetimes can retain a cleanup per tool.
 pub struct ToolRegistrations {
     runtime: Weak<ToolRuntime>,
     outcomes: Vec<Result<String, ToolError>>,
@@ -1200,12 +1152,10 @@ impl ToolRegistrations {
 }
 
 impl ToolRuntime {
-    /// 工具插件调用它登记自己。返回的 `Cleanup` 放入 `ctx.effect` 即可随插件自动注销。
     pub fn register(self: &Arc<Self>, tool: ToolDefinition) -> Result<Cleanup, ToolError> {
         self.register_many([tool]).into_cleanups().pop().unwrap()
     }
 
-    /// Register a hook whose output depends only on its loadout and immutable configuration.
     pub fn register_stable_loadout(
         self: &Arc<Self>,
         tool: ToolDefinition,
@@ -1271,7 +1221,6 @@ impl ToolRuntime {
             st.stable_hooks.remove(name);
             st.global_active_overrides.remove(name);
         }
-        // 暂时卸载不等于用户取消激活；实际声明始终基于当前注册表与过滤策略。
         st.catalog_changed();
         drop(st);
         self.ctx.emit(EVENT_TOOLS_CHANGE, ());
@@ -1326,7 +1275,6 @@ impl ToolRuntime {
             .any(|t| !st.is_excluded(&t.name) && matches(t))
     }
 
-    /// 判断具体工具调用是否只读：静态注解为真，或工具声明的按参数回调返回真。
     pub fn is_tool_call_read_only(&self, name: &str, args: &Value) -> bool {
         let st = self.state.lock().unwrap();
         st.find(name).is_some_and(|t| {
@@ -1335,7 +1283,6 @@ impl ToolRuntime {
         })
     }
 
-    /// Select unexcluded document IDs from the same generation as the returned catalog.
     pub fn matching_catalog(
         &self,
         matches: impl Fn(&ToolDefinition) -> bool,
@@ -1375,7 +1322,6 @@ impl ToolRuntime {
         changed
     }
 
-    /// 配置全局工具选择（白名单模式列表 + 黑名单屏蔽模式列表）。
     pub fn set_tool_selection(&self, include: Option<Vec<String>>, exclude: Vec<String>) {
         self.update_policy(|st| {
             let changed = st.include_patterns != include || st.exclude_patterns != exclude;
@@ -1385,14 +1331,12 @@ impl ToolRuntime {
         });
     }
 
-    /// 全局覆盖某个工具的激活状态（仅在全局黑白名单允许的范围内覆盖默认激活状态）。
     pub fn set_global_active_override(&self, name: &str, active: bool) {
         self.update_policy(|st| {
             st.global_active_overrides.insert(name.to_string(), active) != Some(active)
         });
     }
 
-    /// 更新插件的按需自动默认启用状态（不绕过显式 `include_patterns` 白名单）。
     pub fn set_auto_default_active(&self, name: &str, active: Option<bool>) {
         self.update_policy(|st| {
             let prev = match active {
@@ -1403,7 +1347,6 @@ impl ToolRuntime {
         });
     }
 
-    /// 尚未连接的 MCP 工具先保留名字；实际声明和执行始终重新检查策略。
     pub fn restore_active_tools(&self, session_id: &str, names: Vec<String>) {
         self.update_policy(|st| {
             st.session_policies
@@ -1412,7 +1355,6 @@ impl ToolRuntime {
         });
     }
 
-    /// 等待中的远端工具尚未注册；不能让首轮快照覆盖之前保存的激活意图。
     pub fn active_tool_snapshot(&self, session_id: &str) -> Vec<String> {
         let st = self.state.lock().unwrap();
         if let Some(SessionToolPolicy::Explicit(names)) = st.session_policies.get(session_id) {
@@ -1441,7 +1383,6 @@ impl ToolRuntime {
             .collect()
     }
 
-    /// 设置会话级激活工具集合：保留仍处于激活集内的原顺序，新加入的工具追加到末尾，保证 Prompt Cache 稳定。
     pub fn set_active_tools(&self, session_id: &str, names: &[String]) -> Vec<String> {
         let result = {
             let mut st = self.state.lock().unwrap();
@@ -1481,8 +1422,6 @@ impl ToolRuntime {
         result
     }
 
-    /// 按会话设置差量工具策略：在保留热加载默认激活工具的前提下叠加 `enable` / `disable`。
-    /// 传 `None` 表示保留当前已配置集合；`disable` 始终优先于 `enable` 与默认激活。
     pub fn set_session_tool_policy(
         &self,
         session_id: &str,
@@ -1573,7 +1512,6 @@ impl ToolRuntime {
             .is_some()
     }
 
-    /// 在不破坏现有激活集合的前提下，增量激活一批工具（常用于 `tool_search`）。返回本次新增的工具名。
     pub fn activate_tools(&self, session_id: &str, names: &[String]) -> Vec<String> {
         let added = {
             let mut st = self.state.lock().unwrap();
@@ -1620,18 +1558,14 @@ impl ToolRuntime {
         added
     }
 
-    /// 重置指定会话的动态激活/显式工具集（常用于上下文压缩边界清理旧阶段按需激活的延迟工具）。
-    /// 返回是否实际清除了会话级状态。
     pub fn reset_session_activations(&self, session_id: &str) -> bool {
         self.update_policy(|st| st.session_policies.remove(session_id).is_some())
     }
 
-    /// 给模型看的工具清单（无特定会话上下文时返回默认声明集）。
     pub fn list(&self) -> Vec<ToolSchema> {
         self.list_declared(None)
     }
 
-    /// 给模型看的会话级声明工具清单（执行 `prepare_loadout`、动态替换描述并过滤 `hidden_declarations`）。
     pub fn list_declared(&self, session_id: Option<&str>) -> Vec<ToolSchema> {
         self.declared_infos(session_id)
             .iter()
@@ -1722,13 +1656,11 @@ impl ToolRuntime {
         infos
     }
 
-    /// 供 `codemode` 沙箱使用的可调用工具列表（包含当前活跃 `Direct` 工具以及所有 `Codemode`/`Deferred` 工具）。
     pub fn list_callable(&self, session_id: Option<&str>) -> Vec<ToolRuntimeInfo> {
         let st = self.state.lock().unwrap();
         st.resolve_callable_infos(session_id)
     }
 
-    /// 全局已注册且未被 `exclude` 屏蔽的全部工具元数据（供 `tool_search` 建立检索索引）。
     pub fn list_all(&self) -> Vec<ToolRuntimeInfo> {
         let st = self.state.lock().unwrap();
         st.tools
@@ -1765,7 +1697,6 @@ impl ToolRuntime {
         self.execute_internal(exec, cancel, on_update, false).await
     }
 
-    /// 供 `codemode` 沙箱发出的嵌套工具调用：禁止调用 `ModelOnly`/`Hidden`/未激活的工具，仍完整走三段管线。
     pub async fn execute_nested(
         self: &Arc<Self>,
         exec: ToolExecution,
@@ -1883,7 +1814,6 @@ impl ToolRuntime {
                             match (tool.execute)(args, call_ctx).await {
                                 Ok(output) => ToolResult::from_output(output),
                                 Err(err) => {
-                                    // 后置处理统一从原始请求补齐 tool/sessionId/callId。
                                     let diag = ErrorDiagnostic::new(
                                         "tool.execution_failed",
                                         format!("Tool '{}' failed: {err}", tool.name),
@@ -1911,8 +1841,6 @@ impl ToolRuntime {
             )
             .await;
 
-        // 统一为所有 `is_error = true` 工具返回补齐定位上下文与可追溯 `trace_id`，
-        // 并在日志中记录同源 `trace_id`，确保模型输出与后台日志一一对应。
         if result.is_error {
             if let Some(diag) = result.error.take() {
                 let mut diag = diag;
@@ -1970,8 +1898,6 @@ impl ToolRuntime {
             }
         }
 
-        // 在日志落盘、事件分发与返回模型前统一执行会话级受控密钥脱敏，
-        // 避免任意内置工具、MCP 或动态工具泄漏明文凭证。
         if !redaction_pairs.is_empty() {
             redact_in_place(&mut result.content, &redaction_pairs);
             for call in &mut result.nested_calls {
@@ -2018,7 +1944,6 @@ impl ToolRuntime {
         }
     }
 
-    /// 按嵌套调用的实际策略检查单个工具，避免复制整份沙箱目录。
     pub fn can_call_nested(&self, session_id: Option<&str>, name: &str) -> bool {
         let st = self.state.lock().unwrap();
         st.is_callable_in_sandbox(session_id, name)

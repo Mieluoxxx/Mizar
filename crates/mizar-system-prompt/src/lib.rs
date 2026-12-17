@@ -1,31 +1,22 @@
-//! 系统提示词（对应 `NamiDSH/packages/system-prompt`）。
-//!
-//! 系统提示词不是写死的字符串，而是由多个插件各自贡献「段落」按 `order` 拼起来的。
-
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use cordis::{BoxFuture, Cleanup, Context, CordisError, Service};
 
-/// 默认身份定位与语言对齐（`order = 0`，纯英文静态前缀）。
 pub const DEFAULT_IDENTITY: &str = "\
 You are a coding assistant running inside Mizar, a coding agent harness. Help users inspect files, run commands, and modify code. Respond in the same language as the user unless asked otherwise.";
 
-/// 默认运行时上下文标签协议说明（`order = 40`，纯英文静态前缀）。
 pub const DEFAULT_RUNTIME_PROTOCOL: &str = "\
 `<environment_context>` gives the workspace and date. Follow model-specific instructions in `<model_instructions>`, workspace instructions in `<project_instructions>`, updates in `<system-reminder>`, and loaded instructions in `<skill_content>`.
 `<mizar-handoff>` seals earlier work into tagged segments; call `handoff` when completing a major phase or reminded about context budget, and use `read(\"session://current#index\")` or `read(\"session://current#<id>\")` if you need exact earlier details. Prefer newer messages or current files on conflict.";
 
 #[derive(Debug, Clone, Default)]
 pub struct SystemPromptConfig {
-    /// 身份定位（`order = 0`）；`None` 使用 `DEFAULT_IDENTITY`，`Some("")` 关闭。
     pub identity: Option<String>,
     pub personality: Option<String>,
-    /// 可选的静态运行时上下文标签协议说明（`order = 40`）。
     pub runtime_protocol: Option<String>,
 }
 
-/// 渲染系统提示词段落时传入的请求上下文。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PromptRenderContext<'a> {
     pub session_id: Option<&'a str>,
@@ -38,7 +29,6 @@ type RenderSectionFn = dyn Fn(PromptRenderContext<'_>) -> Option<String> + Send 
 #[derive(Clone)]
 pub struct PromptSection {
     pub id: String,
-    /// 越小越靠前。
     pub order: i32,
     pub render: Arc<RenderSectionFn>,
 }
@@ -52,7 +42,6 @@ impl PromptSection {
         Self::new_contextual(id, order, move |_| render())
     }
 
-    /// 注册可感知会话与目标模型的提示词段落。
     pub fn new_contextual(
         id: impl Into<String>,
         order: i32,
@@ -108,7 +97,6 @@ impl SystemPrompt {
         prompt
     }
 
-    /// 其他插件调用它贡献一段提示词，返回 `Cleanup` 放入 `ctx.effect` 即可随插件卸载移除。
     pub fn section(self: &Arc<Self>, section: PromptSection) -> Cleanup {
         let id = section.id.clone();
         let reg_id = self.next_reg_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -132,7 +120,6 @@ impl SystemPrompt {
         Cleanup::sync(move || {
             if let Some(sp) = weak.upgrade() {
                 let mut sections = sp.sections.lock().unwrap();
-                // 仅移除本次注册的 reg_id，避免卸载旧段落时误删同名新段落。
                 if let Some(pos) = sections.iter().position(|entry| entry.reg_id == reg_id) {
                     *sections = sections[..pos]
                         .iter()
@@ -148,7 +135,6 @@ impl SystemPrompt {
         self.build_with_context(PromptRenderContext::default())
     }
 
-    /// 按请求上下文拼装系统提示词（透传 `session_id`、`provider` 与 `model`）。
     pub fn build_with_context(&self, ctx: PromptRenderContext<'_>) -> String {
         let sections = Arc::clone(&self.sections.lock().unwrap());
         let mut prompt = String::new();

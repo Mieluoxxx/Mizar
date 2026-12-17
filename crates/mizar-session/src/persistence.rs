@@ -1,5 +1,3 @@
-//! 会话持久化抽象接口（Seam）：把领域层 `mizar-session` 与具体存储引擎（如 JSONL）解耦。
-
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -66,7 +64,6 @@ impl ToDiagnostic for PersistenceError {
     }
 }
 
-/// 未驻留的历史快照。版本匹配时不构造消息，也不加载附件。
 pub struct ArchivedHistory {
     pub header: SessionHeader,
     pub last_seq: u64,
@@ -104,12 +101,6 @@ impl ArchivedHistory {
     }
 }
 
-/// 会话存储后端需要实现的最小持久化契约。
-///
-/// 约定：
-/// - `create_session` / `append_events` / `update_header` 应尽量做到非阻塞入队，保证单会话内严格按调用顺序落盘；
-/// - `flush` / `flush_async` 作为持久化同步屏障，确保在此之前的写入已原子提交；
-/// - 写操作不得反向调用 `Session` 的内部锁，避免重入死锁。
 pub trait SessionPersistence: Send + Sync + 'static {
     fn create_session(&self, header: &SessionHeader) -> PersistenceResult<()>;
 
@@ -180,12 +171,10 @@ pub trait SessionPersistence: Send + Sync + 'static {
 
     fn flush_async(&self, session_id: Option<String>) -> BoxFuture<'static, PersistenceResult<()>>;
 
-    /// 显式释放指定会话在当前进程持有的跨进程写锁（用于空闲会话卸载）。
     fn release_session_lock(&self, _session_id: &str) -> PersistenceResult<()> {
         Ok(())
     }
 
-    /// 永久删除指定会话的持久化数据；返回是否确实存在并被删除。
     fn delete_session(&self, _session_id: &str) -> PersistenceResult<bool> {
         Ok(false)
     }
@@ -197,13 +186,11 @@ pub trait SessionPersistence: Send + Sync + 'static {
         new_header: &SessionHeader,
     ) -> PersistenceResult<LoadedSession>;
 
-    /// 返回异步写入线程最近一次未恢复的持久化错误，供宿主及时感知并提示用户。
     fn last_error(&self) -> Option<String> {
         None
     }
 }
 
-/// 包装 `Arc<dyn SessionPersistence>` 以便通过 Cordis `ctx.provide` 注册与查找。
 #[derive(Clone)]
 pub struct SessionPersistenceHandle {
     backend: Arc<dyn SessionPersistence>,

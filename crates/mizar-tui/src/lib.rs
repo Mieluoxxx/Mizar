@@ -1,5 +1,3 @@
-//! 终端交互式 TUI 客户端宿主：桥接纯前端工作台 `mizar-tui-ui`、`mizar-client` 与 Cordis / AgentLoop / Trajectory 后端。
-
 pub mod clipboard;
 pub mod exec;
 pub mod runner;

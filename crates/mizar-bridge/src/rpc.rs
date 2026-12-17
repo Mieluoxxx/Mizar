@@ -107,7 +107,6 @@ const BATCH_BYTES: usize = 64 * 1024;
 const OUTPUT_HIGH_WATER: usize = 1024 * 1024;
 const INPUT_CAPACITY: usize = 32;
 
-// Infer each field's type so event callbacks can serialize borrowed payloads directly.
 macro_rules! rpc_params {
     ($($field:ident: $value:expr),+ $(,)?) => {{
         #[allow(non_camel_case_types, reason = "field names also name their inferred types")]
@@ -256,9 +255,6 @@ impl RpcPeer {
         };
 
         let (line_tx, mut line_rx) = mpsc::channel(INPUT_CAPACITY);
-        // Use a dedicated OS thread instead of tokio::io::stdin() so Runtime::drop
-        // does not block forever waiting on a tokio blocking-pool read when the
-        // parent process leaves stdin open across runtime.shutdown or SIGTERM.
         if let Err(err) = std::thread::Builder::new()
             .name("mizar-bridge-stdin".to_string())
             .spawn(move || {
@@ -341,7 +337,6 @@ impl RpcPeer {
                     continue;
                 }
 
-                // Incoming response to a reverse request sent by the bridge.
                 if let Some(id_val) = msg.id {
                     let key = id_key(&id_val);
                     if let Some(tx) = read_peer.pending.lock().unwrap().remove(&key) {
@@ -382,7 +377,6 @@ impl RpcPeer {
             params,
         }) {
             self.enqueue(bytes, immediate);
-            // Cordis emits synchronously. Hand the worker back to Tokio if a burst fills stdout.
             if !immediate
                 && self.congested()
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -424,7 +418,6 @@ impl RpcPeer {
         }
     }
 
-    // On single-thread runtimes the producer must yield asynchronously between stream polls.
     pub(crate) async fn produce<F: Future>(&self, future: F) -> F::Output {
         let mut future = pin!(future);
         loop {

@@ -1,5 +1,3 @@
-//! 终端 I/O 与帧渲染节流：同步缓冲输出、终端重建与脏帧门控。
-
 use std::cell::{Cell, RefCell};
 use std::io::{self, Write};
 use std::rc::Rc;
@@ -23,8 +21,6 @@ use tokio::sync::oneshot;
 
 use super::hyperlink_backend::HyperlinkBackend;
 
-// termina 0.4 的 EventStream 在后台忽略 poll 错误，PTY 关闭后会不断重读 EOF。
-// 后台只等就绪，不取走事件。select! 的其他分支胜出时保留同一次等待。
 struct InputWait {
     request: std::sync::mpsc::Sender<oneshot::Sender<io::Result<bool>>>,
     pending: Option<oneshot::Receiver<io::Result<bool>>>,
@@ -63,7 +59,6 @@ impl InputWait {
     }
 }
 
-/// 全程共用同一解析队列。编辑器与 OSC 5522 接管终端前先停止后台读取。
 pub(super) struct TerminalSession {
     input: RefCell<Option<InputWait>>,
     pub(super) reader: EventReader,
@@ -114,14 +109,12 @@ impl Drop for TerminalSession {
     }
 }
 
-/// 聚合 BSU、差分、OSC 8 补刷与 ESU。后端独占缓冲，无需逐格上锁。
 pub(super) struct FrameWriter {
     pub(super) bytes: Vec<u8>,
     defer_flush: bool,
 }
 
 impl FrameWriter {
-    /// 查询光标时即使在同步帧内也必须先发出 DSR。
     pub(super) fn flush_pending(&mut self) -> io::Result<()> {
         let mut out = io::stdout().lock();
         let result = out.write_all(&self.bytes);
@@ -156,7 +149,6 @@ pub(super) struct ManagedTerminal {
 impl ManagedTerminal {
     pub(super) fn draw_synced(&mut self, app: &mut AppState) -> io::Result<()> {
         let writer = self.terminal.backend_mut().writer_mut();
-        // 同一批通知只发一组查询；响应由输入线程异步接收，绘制绝不等颜色回包。
         let enhanced = !is_linux_console();
         if self.session.query_colors.take() && enhanced {
             writer.write_all(QUERY_TERMINAL_COLORS.as_bytes())?;

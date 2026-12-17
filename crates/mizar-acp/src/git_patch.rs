@@ -1,8 +1,3 @@
-//! ACP v2 结构化文件差异与绝对路径 `git_patch` 生成器。
-//!
-//! 遵循 ACP v2 Diff 规范：所有路径均为原生绝对路径、不带 Git 默认 `a/` `b/` 前缀，
-//! 单 patch 上限 1 MiB，前 8000 字节含 NUL 字节时按二进制文件处理并省略文本 patch。
-
 use std::path::Path;
 
 use agent_client_protocol::v2::schema;
@@ -21,7 +16,6 @@ pub enum FileChangeOp {
     Delete,
 }
 
-/// 根据操作类型与变更前后文本构建 ACP v2 `Diff`。
 pub fn build_v2_diff(
     op: FileChangeOp,
     abs_path: &Path,

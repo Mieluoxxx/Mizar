@@ -1,13 +1,3 @@
-//! 按模型 ID 注入特化系统提示词的独立 Cordis 插件。
-//!
-//! - 内置默认：编译期内嵌官方模型家族提示词（如 `deepseek.md`），随二进制升级自动更新
-//! - 用户目录：`$MIZAR_HOME/prompt/*.md`（默认 `~/.mizar/prompt/*.md`），隔离模式下跳过个人目录但保留内置默认
-//! - 覆盖与屏蔽：用户同名非空文件覆盖内置，用户同名空文件（或纯空白）显式屏蔽内置条目
-//! - 静态加载：仅在启动期加载一次入内存，运行期不做磁盘 IO 与热刷新，保证 KV Cache 前缀稳定
-//! - 匹配规则：对目标模型 ID 取最后一个 `/` 后的末段并转小写，与 ID 做精确或分隔符边界前缀匹配，
-//!   多条同时命中时按最长匹配覆盖（`id.len()` 最大者胜出）
-//! - 注入权重：`order = 10`（紧跟 `identity(0)` 之后，高于 `personality(20)`、`coding_tools(30)` 与 `project_instructions(80)`）
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,26 +9,19 @@ use mizar_system_prompt::{PromptSection, SystemPrompt};
 pub const SERVICE_MODEL_PROMPTS: &str = "modelPrompts";
 pub const PLUGIN_MODEL_PROMPTS: &str = "model-prompts";
 pub const MODEL_PROMPTS_SECTION_ID: &str = "model_prompts";
-/// 紧跟 `identity(0)` 之后，位于 `personality(20)` 与工具/项目指令之前的高权重槽位。
 pub const MODEL_PROMPTS_SECTION_ORDER: i32 = 10;
 pub const DEFAULT_MAX_FILE_BYTES: usize = 65_536;
 
-/// 编译期内置模型特化提示词（`(id, content)`）。
 pub const BUILTIN_MODEL_PROMPTS: &[(&str, &str)] =
     &[("deepseek", include_str!("../prompts/deepseek.md"))];
 
 #[derive(Debug, Clone)]
 pub struct ModelPromptsConfig {
     pub enabled: bool,
-    /// 是否加载二进制内嵌的官方默认模型提示词（默认 `true`）。
     pub include_builtins: bool,
-    /// 可选显式覆盖 `$MIZAR_HOME`（默认读取环境变量 `MIZAR_HOME`，再回退 `~/.mizar`）。
     pub mizar_home: Option<PathBuf>,
-    /// 是否扫描个人全局目录（隔离模式下为 `false`，仅跳过个人文件、保留内置默认）。
     pub include_default_global: bool,
-    /// 可选直接指定 prompt 目录；为 `None` 时使用 `<mizar_home>/prompt`。
     pub prompt_dir: Option<PathBuf>,
-    /// 单个 `.md` 文件允许的最大字节数，超出则告警跳过。
     pub max_file_bytes: usize,
 }
 
@@ -63,7 +46,6 @@ pub enum ModelPromptSource {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelPromptEntry {
-    /// 规范化后的小写匹配前缀（例如 `deepseek`、`deepseek-flash`）。
     pub id: String,
     pub source: ModelPromptSource,
     pub content: String,
@@ -72,12 +54,10 @@ pub struct ModelPromptEntry {
 
 #[derive(Default)]
 struct LoadedModelPrompts {
-    /// 已按 `id.len()` 降序、`id` 字典序升序预排，首个命中即最长匹配。
     entries: Vec<ModelPromptEntry>,
     warnings: Vec<String>,
 }
 
-/// 运行期可重载的模型特化提示词服务，`/reload` 时重新扫描用户目录。
 pub struct ModelPrompts {
     config: ModelPromptsConfig,
     prompt_dir: Option<PathBuf>,
@@ -101,7 +81,6 @@ impl ModelPrompts {
         self.loaded.read().unwrap().warnings.clone()
     }
 
-    /// 按最长匹配覆盖策略查找命中指定模型 ID 的提示词条目。
     pub fn match_model(&self, model: &str) -> Option<ModelPromptEntry> {
         let normalized = normalize_model_id(model)?;
         self.loaded
@@ -319,7 +298,6 @@ fn load_prompt_entries(
     }
 
     let mut entries: Vec<ModelPromptEntry> = by_id.into_values().collect();
-    // 预排序：按 id 长度降序、字典序升序，查找首个命中即实现最长匹配覆盖。
     entries.sort_unstable_by(|a, b| b.id.len().cmp(&a.id.len()).then_with(|| a.id.cmp(&b.id)));
     (entries, warnings)
 }
@@ -400,7 +378,6 @@ fn load_user_dir(
         let is_user_dup = !seen_user_ids.insert(id.clone());
         let trimmed = raw_content.trim();
         if trimmed.is_empty() {
-            // 用户同名空文件显式屏蔽同 ID 的内置或前序条目。
             by_id.remove(&id);
             continue;
         }

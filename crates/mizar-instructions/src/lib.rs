@@ -1,9 +1,3 @@
-//! `AGENTS.md` 与 `CLAUDE.md` 启动期静态发现、去重、预算裁切与 `SystemPrompt` 注入插件。
-//!
-//! - 全局目录：`~/.mizar/`（支持 `MIZAR_HOME` 覆盖）与 `~/.agents/`（支持 `MIZAR_AGENTS_HOME` 覆盖）
-//! - 项目祖先链：从 `project_root`（向上查找 `.git`）到 `workspace`，按 `AGENTS.md` / `CLAUDE.md` 与 `.local.md` 顺序加载
-//! - 静态注入：仅在启动期读取一次并通过 `SystemPrompt::section` 注入（`order = 80`），随插件卸载自动清理
-
 pub mod config;
 pub mod digest;
 pub mod files;
@@ -54,7 +48,6 @@ fn build_snapshot(config: &InstructionsConfig) -> InstructionsSnapshot {
     }
 }
 
-/// 运行期可重载的指令服务：向 `SystemPrompt` 注册动态段落，`/reload` 时重新发现磁盘文件。
 pub struct AgentInstructions {
     config: RwLock<InstructionsConfig>,
     module_enabled: AtomicBool,
@@ -294,7 +287,6 @@ fn apply_chain_budget(files: &[DiscoveredFile], budget_bytes: usize) -> ChainBud
         .map(|f| format_file_section(&f.display_path, &f.content))
         .collect();
 
-    // 从最宽泛的头部开始淘汰，尽量保住越靠近当前工作区的指令
     let mut suffix_bytes = joined_sections_bytes(&rendered);
     let mut paths_bytes = 0;
     for (drop_count, section) in rendered.iter().enumerate() {
@@ -323,7 +315,6 @@ fn apply_chain_budget(files: &[DiscoveredFile], budget_bytes: usize) -> ChainBud
         paths_bytes += files[drop_count].display_path.len() + if drop_count == 0 { 0 } else { 2 };
     }
 
-    // 仅剩最后（最具体）一个文件仍超出预算 -> 按 UTF-8 安全二分截断
     let drop_count = files.len() - 1;
     let mut sections = Vec::new();
     let notice_cost = if drop_count > 0 {
@@ -383,7 +374,6 @@ pub fn render_instructions_section(
     let intro_overhead = SECTION_INTRO.len() + 2;
     let total_body_budget = max_bytes.saturating_sub(intro_overhead);
 
-    // 两条链共享同一份总预算：更具体的项目链优先吃预算，剩余部分再分给全局链
     let p_out = apply_chain_budget(project_files, total_body_budget);
     let p_bytes = joined_sections_bytes(&p_out.sections);
     let global_budget = if p_out.sections.is_empty() {

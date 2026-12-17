@@ -1,8 +1,6 @@
 mod wire;
 pub use wire::WireArray;
 
-/// 部分网关把参数中的字面 \u 原样塞进 SSE。仅在外层 JSON 失败时保留
-/// 非法转义的原文；完整参数交给 agent-loop 严格解析，不能修补截断对象。
 pub fn parse_stream_frame(data: &str) -> serde_json::Result<serde_json::Value> {
     serde_json::from_str(data).or_else(|error| {
         let bytes = data.as_bytes();
@@ -89,8 +87,6 @@ fn load_ca_certs_from_path(path: &Path, certs: &mut Vec<reqwest::Certificate>) -
     true
 }
 
-/// 从常见系统/代理环境变量（`SSL_CERT_FILE` / `CURL_CA_BUNDLE` / `REQUESTS_CA_BUNDLE` /
-/// `NODE_EXTRA_CA_CERTS`）及标准系统证书路径加载额外根证书，确保企业或沙箱 HTTPS 代理正常校验。
 pub fn configure_custom_ca_roots(mut builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut loaded_any = false;
@@ -132,7 +128,6 @@ pub fn configure_custom_ca_roots(mut builder: reqwest::ClientBuilder) -> reqwest
     builder
 }
 
-/// 构造带自定义根证书与连接调优的 HTTP 客户端。
 pub fn build_http_client() -> reqwest::Client {
     let builder = || {
         reqwest::Client::builder()
@@ -151,40 +146,33 @@ pub fn build_http_client() -> reqwest::Client {
                 }
             }))
     };
-    // 自定义证书不可用时，回退客户端仍须限制重定向，以免凭据跨源。
     configure_custom_ca_roots(builder())
         .build()
         .unwrap_or_else(|_| builder().build().expect("failed to initialize HTTP client"))
 }
 
-/// 获取进程级复用的共享 `reqwest::Client`（跨适配器、跨热重载复用连接池与 HTTP/2 连接）。
 pub fn shared_http_client() -> reqwest::Client {
     static SHARED: OnceLock<reqwest::Client> = OnceLock::new();
     SHARED.get_or_init(build_http_client).clone()
 }
 
-/// 协议流式解码器接口，由各个具体协议适配器实现（纯解析逻辑，便于单元测试）。
 pub trait SseStreamDecoder: Send + 'static {
-    /// 处理单帧 SSE 事件。返回 `Ok(true)` 表示流已自然终止。
     fn on_event(
         &mut self,
         event: SseEvent,
         emit: &mut dyn FnMut(StreamChunk) -> bool,
     ) -> Result<bool, LlmError>;
 
-    /// 代理可能在协议已给出结束原因后吞掉最后的结束标记。
     fn has_terminal_finish(&self) -> bool {
         false
     }
 
-    /// 底层响应流在 `on_event` 尚未返回 `Ok(true)` 时到达 EOF 的检查（默认拒绝静默截断）。
     fn on_eof_without_done(&self) -> Result<(), LlmError> {
         Err(LlmError::transport(
             "SSE stream ended unexpectedly before completion marker",
         ))
     }
 
-    /// 流结束时刷出收尾分片（例如未能提前发出的 Finish/Usage）。
     fn on_finish(&mut self, _emit: &mut dyn FnMut(StreamChunk) -> bool) -> Result<(), LlmError> {
         Ok(())
     }
@@ -239,7 +227,6 @@ fn http_date_delay_ms(value: &str) -> Option<u64> {
 
 fn reset_delay_ms(value: &str, unit_ms: f64) -> Option<u64> {
     if let Some(n) = nonnegative_number(value) {
-        // 网关混用相对时长和 Unix 时间戳，后者通常是十位秒或十三位毫秒。
         if n >= 1_000_000_000_000.0 {
             return Some(remaining_ms(n.ceil() as i64));
         }
@@ -374,7 +361,6 @@ async fn read_bounded_body(
         let bytes = match next {
             Ok(Some(bytes)) => bytes,
             Ok(None) => break,
-            // 错误体残缺时仍以已收到的状态码和响应头为准，避免把鉴权失败当作断流重试。
             Err(_) if error_body => break,
             Err(err) => return Err(err),
         };
@@ -428,7 +414,6 @@ impl SseBody {
 
     fn push(&mut self, mut bytes: &[u8]) -> Result<Vec<SseEvent>, LlmError> {
         const BOM: &[u8] = b"\xef\xbb\xbf";
-        // 合法 SSE 可能以未知字段开头，只有在 EOF 仍无协议字段时才能判为普通文本。
         while !self.started
             && let Some((&byte, rest)) = bytes.split_first()
         {
@@ -459,7 +444,6 @@ impl SseBody {
             if byte == b'\n' {
                 self.field.clear();
             } else if self.field.len() <= b"event".len() {
-                // 多留一字节可将 event 与更长的未知字段区分开。
                 self.field.push(byte);
             }
             bytes = rest;
@@ -481,14 +465,12 @@ impl SseBody {
     }
 }
 
-/// 共用 SSE 流式请求驱动：处理取消、HTTP 错误归类、空闲超时与帧解码。
 pub fn spawn_encoded_sse_stream<D: SseStreamDecoder>(
     req_spec: SseRequest,
     decoder: D,
 ) -> BoxChunkStream {
     let (tx, mut rx) = mpsc::channel(CHUNK_QUEUE_CAPACITY + 1);
     tokio::spawn(async move {
-        // 即使消费者暂停且数据队列已满，取消或终态错误也能入队并立即释放 HTTP 任务。
         let Ok(error_slot) = tx.try_reserve() else {
             return;
         };
@@ -538,7 +520,6 @@ async fn drive_sse_stream(
         hints,
         pending: Vec::new(),
     };
-    // 空响应可能在上层才被判为错误，也需要这次响应的重试限制。
     if hints != HttpErrorHints::default() && !output.emit(StreamChunk::ResponseHints(hints)) {
         return Ok(());
     }
@@ -550,7 +531,6 @@ async fn drive_sse_stream(
 struct SseOutput<'a> {
     tx: &'a ChunkSender,
     hints: HttpErrorHints,
-    // 解码回调是同步的，仅暂存当前事件溢出的分片，交付完才解码下一帧。
     pending: Vec<StreamChunk>,
 }
 
@@ -649,7 +629,6 @@ async fn decode_sse(
                 true
             });
             if !output.pending.is_empty() {
-                // 消费端背压占用的时间不计入上游 idle 或终态宽限。
                 let start = Instant::now();
                 output.flush(cancel).await?;
                 if let Some(deadline) = watchdog.deadline().checked_add(start.elapsed()) {
@@ -680,7 +659,6 @@ async fn decode_sse(
     result
 }
 
-/// 预编译的 Pi 字面量、环境变量模板或凭据命令。动态部分在每次请求时求值。
 pub struct PiValue(PiExpression);
 
 enum PiExpression {
@@ -793,7 +771,6 @@ fn resolve_command(provider: &str, cmd: &str) -> Result<String, LlmError> {
     Ok(val)
 }
 
-/// 展开 Pi 风格的 `$$`、`$!`、`$VAR`、`${VAR}` 或 `!command`，并返回缺失变量名。
 pub fn expand_pi_value(provider: &str, raw: &str) -> Result<(String, Vec<String>), LlmError> {
     if !raw.starts_with('!') && !raw.contains('$') {
         return Ok((raw.to_owned(), Vec::new()));
@@ -801,8 +778,6 @@ pub fn expand_pi_value(provider: &str, raw: &str) -> Result<(String, Vec<String>
     PiValue::parse(raw).resolve(provider)
 }
 
-/// 按请求解析静态 `api_key`（支持 `$VAR` / `${VAR}` / `!command`）或 `api_key_env`；
-/// 当引用了环境变量但缺失或为空时，返回 `LlmErrorCode::MissingCredential`。
 pub fn resolve_credential(
     provider: &str,
     api_key: Option<&str>,
@@ -839,12 +814,10 @@ pub fn resolve_credential(
     Ok(None)
 }
 
-/// 标准化根 URL（去除末尾斜杠）。
 pub fn trim_base_url(base_url: &str) -> &str {
     base_url.trim_end_matches('/')
 }
 
-/// 保证路径以 `/v1` 结尾（用于 Anthropic Messages 避免重复拼接 `/v1`）。
 pub fn ensure_v1_root(base_url: &str) -> String {
     let trimmed = trim_base_url(base_url);
     if trimmed.ends_with("/v1") {
@@ -854,7 +827,6 @@ pub fn ensure_v1_root(base_url: &str) -> String {
     }
 }
 
-/// 通用模型列表发现请求（兼容 OpenAI `{ data: [...] }` 及 Anthropic `{ data: [...] }` / Gemini `{ models: [...] }`）。
 pub async fn discover_models_http(
     client: &reqwest::Client,
     url: &str,
@@ -871,14 +843,12 @@ pub async fn discover_models_http(
     Ok(parse_models_payload(&payload))
 }
 
-/// 将单个前置错误包装为只产出一帧 `Err(err)` 的 `BoxChunkStream`。
 pub fn error_chunk_stream(err: LlmError) -> BoxChunkStream {
     let (tx, rx) = futures_mpsc::unbounded();
     let _ = tx.unbounded_send(Err(err));
     Box::pin(rx)
 }
 
-/// 构造 `LlmAdapter::info` 的标准返回体。
 pub fn provider_info(
     provider: &str,
     display_name: Option<&str>,
@@ -893,7 +863,6 @@ pub fn provider_info(
     }
 }
 
-/// 优先返回本地目录快照；为空时按构造好的请求头远端发现 `/models`。
 pub fn discover_models_or_cached(
     models: &ModelCatalog,
     client: &reqwest::Client,

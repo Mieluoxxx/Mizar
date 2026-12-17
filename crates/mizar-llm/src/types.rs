@@ -18,7 +18,6 @@ fn parse_cache_retention_str(raw: &str) -> Option<CacheRetention> {
     }
 }
 
-/// 解析有效缓存保留策略：调用显式值 > `MIZAR_CACHE_RETENTION` > 默认 `Short`。
 pub fn resolve_cache_retention(explicit: Option<CacheRetention>) -> CacheRetention {
     if let Some(retention) = explicit {
         return retention;

@@ -49,7 +49,6 @@ fn arguments_preview(raw: &str, secrets: &[String]) -> String {
             _ => {}
         }
     }
-    // 先解码转义的字段和值，避免引号或换行掩盖凭据。
     let clean = match serde_json::from_str(raw) {
         Ok(mut value) => {
             redact(&mut value, secrets);
@@ -247,7 +246,6 @@ fn session_totals(entries: &[SessionEntry]) -> (usize, usize, TraceUsageSummary)
             SessionEvent::Assistant {
                 usage: measured, ..
             } => {
-                // 旧会话或被强杀的步骤可能只在助手消息上记录用量。
                 if let Some(u) = measured {
                     usage.add_usage(u);
                     counted_assistant_usage = true;

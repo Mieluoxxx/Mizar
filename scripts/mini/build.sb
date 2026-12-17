@@ -1,4 +1,3 @@
-;; Applied to offline Cargo, build scripts and the version check, not to GitHub CLI.
 (version 1)
 (allow default)
 (deny network*)

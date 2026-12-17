@@ -1,9 +1,7 @@
 import type { Readable } from "node:stream";
 
-/**
- * Split a byte stream strictly on LF (0x0a), stripping an optional trailing CR (0x0d).
- * Avoids node:readline, which splits on U+2028/U+2029 inside valid JSON strings.
- */
+
+
 export function attachNdjsonReader(
   stream: Readable,
   onLine: (line: string) => void,

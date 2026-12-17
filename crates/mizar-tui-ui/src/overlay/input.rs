@@ -1,5 +1,3 @@
-//! 浮层输入三层路由：内联补全（`/` 与 `@`）、列表选择器与自定义交互弹窗，外加鼠标点击命中。
-
 use mizar_client_core::{ApprovalDecision, SettingEntry, SettingItemKind};
 use termina::event::{KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 
@@ -313,7 +311,7 @@ fn handle_slash_key(
                 execute_now: !chosen.takes_arg,
             })
         }
-        _ => None, // 交给编辑器继续输入过滤
+        _ => None,
     }
 }
 

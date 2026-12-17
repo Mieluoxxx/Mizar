@@ -1,39 +1,23 @@
-//! `@` 文件与目录引用解析、光标上下文识别、模糊评分与替换格式化。
-//!
-//! 融合 `dsh-TUI`（词界 `@token`、带空格引号 `@"..."`、`#L12-14` 行范围切片与 `strip-first` 解析）
-//! 与 `pi`（中文标点与括号/反引号边界、目录连续下钻补全）两套语义。
-
 use std::collections::HashSet;
 
 pub const FILE_MENTIONS_SOURCE: &str = "file-mentions";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MentionToken {
-    /// `@` 在原字符串中的 UTF-8 字节起始偏移。
     pub start: usize,
-    /// 整个引用令牌（含引号与 `#L` 后缀）在原字符串中的独占结束字节偏移。
     pub end: usize,
-    /// 去掉前导 `@`、引号与 `#L` 行后缀后的路径文本。
     pub path: String,
-    /// 仅当解析出 `#L` 行范围后缀时存在：保留后缀的字面路径（用于后缀文件名的回退解析）。
     pub literal: Option<String>,
-    /// 1-based 起始行号（含）。
     pub start_line: Option<usize>,
-    /// 1-based 结束行号（含；单行形式等于 `start_line`）。
     pub end_line: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MentionCaret {
-    /// `@` 在原字符串中的字节起始偏移。
     pub start: usize,
-    /// 整个引用令牌的结束偏移（含闭合引号与 `#L` 后缀）。
     pub end: usize,
-    /// 路径部分的结束偏移（位于 `#L` 后缀之前；未闭合引号时等于 `end`）。
     pub path_end: usize,
-    /// 光标之前正在编辑的路径查询文本（不含 `@`、开引号及 `#L`）。
     pub query: String,
-    /// 是否以 `@"` 引号形式开头。
     pub is_quoted: bool,
 }
 
@@ -45,9 +29,7 @@ pub enum MentionCandidateKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MentionCandidate {
-    /// 相对工作区（或带 `~/`、`/` 前缀）的规范化显示路径；目录以 `/` 结尾。
     pub path: String,
-    /// 末级文件或目录名。
     pub name: String,
     pub kind: MentionCandidateKind,
 }
@@ -94,7 +76,6 @@ pub fn matching_closer(opener: char) -> Option<char> {
     }
 }
 
-/// 判断 `@` 之前的字符是否构成合法的 `@` 引用触发边界。
 pub fn is_mention_boundary_char(ch: char) -> bool {
     ch.is_whitespace() || is_opening_wrapper(ch) || is_cjk_punctuation(ch)
 }
@@ -110,9 +91,6 @@ fn has_mention_boundary(text: &str, at: usize) -> bool {
         .is_none_or(is_mention_boundary_char)
 }
 
-/// 剥离末尾合法的 `#L7` 或 `#L7-9` 行范围后缀。
-///
-/// 对非法范围（如 `#L0`、`#L14-12`、空路径 `#L5`）返回 `None`，由调用方将其视为普通字面路径。
 pub fn split_line_suffix(raw: &str) -> Option<(&str, usize, usize)> {
     let (path, rest) = raw.rsplit_once("#L")?;
     if path.is_empty() || rest.is_empty() {
@@ -165,7 +143,6 @@ fn scan_unquoted_end(text: &str, after_at: usize, opener: Option<char>) -> usize
     trim_unmatched_closer(text, after_at, end, opener)
 }
 
-/// 从输入文本中按出现顺序提取所有去重后的 `@` 引用令牌。
 pub fn extract_mentions(text: &str) -> Vec<MentionToken> {
     let mut tokens = Vec::new();
     let mut seen = HashSet::new();
@@ -184,7 +161,6 @@ pub fn extract_mentions(text: &str) -> Vec<MentionToken> {
         }
         let opener = prev_char.filter(|&ch| is_opening_wrapper(ch));
 
-        // 引号形式：@"my dir/a.ts" 或 @"my dir/a.ts"#L3-5
         if text[at + 1..].starts_with('"') {
             let body_start = at + 2;
             let Some(close_rel) = text[body_start..].find(['"', '\n']) else {
@@ -227,7 +203,6 @@ pub fn extract_mentions(text: &str) -> Vec<MentionToken> {
             continue;
         }
 
-        // 无引号形式：@src/app.rs 或 @src/app.rs#L12-14
         let end = scan_unquoted_end(text, at + 1, opener);
         let raw = &text[at + 1..end];
         if raw.is_empty() || raw.starts_with('@') {
@@ -260,7 +235,6 @@ pub fn extract_mentions(text: &str) -> Vec<MentionToken> {
     tokens
 }
 
-/// 识别光标当前正在编辑的 `@` 引用令牌（支持句子中间、`@"带空格路径"` 以及 `#L` 后缀保留）。
 pub fn mention_at_caret(text: &str, cursor: usize) -> Option<MentionCaret> {
     if cursor > text.len() || !text.is_char_boundary(cursor) {
         return None;
@@ -271,7 +245,6 @@ pub fn mention_at_caret(text: &str, cursor: usize) -> Option<MentionCaret> {
         .map(|p| cursor + p)
         .unwrap_or(text.len());
 
-    // 1. 优先识别光标落在 `@"..."` 引号令牌内部的情况
     if let Some(rel_at_quote) = text[line_start..cursor].rfind("@\"") {
         let at = line_start + rel_at_quote;
         if has_mention_boundary(text, at) {
@@ -309,7 +282,6 @@ pub fn mention_at_caret(text: &str, cursor: usize) -> Option<MentionCaret> {
         }
     }
 
-    // 2. 无引号 `@token`：向左扫描到空白或中文标点停下，跳过前导包装符号检查是否为 `@`
     let token_left = text[line_start..cursor]
         .char_indices()
         .rev()
@@ -333,7 +305,6 @@ pub fn mention_at_caret(text: &str, cursor: usize) -> Option<MentionCaret> {
         return None;
     }
 
-    // 如果紧邻 `@` 的字符也是 `@`（如 `@@`）或前面是闭合的另一 token，不触发
     if !has_mention_boundary(text, at) {
         return None;
     }
@@ -462,7 +433,6 @@ pub(crate) fn normalized_score(
     )
 }
 
-/// 对候选项（路径 + 末级名）做子序列模糊打分，兼顾前缀、连续命中、词边界、文件名加权与路径深度。
 pub fn fuzzy_subsequence_score(
     query: &str,
     candidate_path: &str,
@@ -478,10 +448,6 @@ pub fn fuzzy_subsequence_score(
     )
 }
 
-/// 生成插入编辑器的替换文本及从 `token_start` 起算的新光标字节偏移。
-///
-/// - 文件：`@path[suffix] `（末尾带空格，自动结束补全）
-/// - 目录：`@dir/[suffix]`（末尾不加空格，光标紧贴 `/` 以便连续下钻；引号目录光标置于闭合 `"` 前）
 pub fn format_mention_replacement(
     candidate: &MentionCandidate,
     preserve_suffix: &str,

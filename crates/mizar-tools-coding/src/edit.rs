@@ -1,5 +1,3 @@
-//! `edit` 工具：对文件进行 Pi 式多段原子精确/模糊局部替换（支持 `edits[]` 与 `replaceAll`），保留 BOM 与 CRLF/LF，并发受写锁队列保护。
-
 use std::path::PathBuf;
 
 use mizar_tools::mutation_queue::with_file_mutation_queue;
@@ -99,7 +97,6 @@ pub fn create_edit_tool(
                     let applied =
                         apply_edits_to_normalized_content(&normalized, &edits, &raw_path)?;
 
-                    // 先计算 diff 再落盘，防止生成阶段出错留下半成品状态。
                     let (diff, first_changed_line, compact) =
                         render_diff(&raw_path, &applied.base_content, &applied.new_content, 4);
                     const MAX_PATCH_CONTENT_BYTES: usize = 1024 * 1024;

@@ -7,17 +7,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-/// 随包与内嵌技能提供方的标准优先级（与 `deepseek-harness` 的 `BUNDLED_SKILL_RANK` 对齐）。
 pub const BUNDLED_SKILL_RANK: u32 = 600;
 pub const RUNTIME_SKILL_RANK: u32 = 250;
 
-/// 校验技能名是否符合严格 kebab-case 命名规范：`^[a-z0-9]+(?:-[a-z0-9]+)*$`。
 pub fn is_skill_name(name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
     let bytes = name.as_bytes();
-    let mut prev_hyphen = true; // 禁止以 '-' 开头
+    let mut prev_hyphen = true;
     for &b in bytes {
         let is_lower_alnum = b.is_ascii_lowercase() || b.is_ascii_digit();
         if is_lower_alnum {
@@ -190,7 +188,6 @@ fn render_resource_hint(summary: &SkillSummary) -> Vec<String> {
     }
 }
 
-/// 统一渲染用户 `/<name>` 手势加载后的 `<skill_content>` 块。
 pub fn render_skill_content(def: &SkillDefinition) -> String {
     let mut lines = Vec::new();
     lines.push(format!(

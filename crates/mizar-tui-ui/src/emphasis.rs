@@ -1,10 +1,3 @@
-//! `pi-emphasis` 闭环视觉语法引擎：
-//!
-//! 1. 生成交互式 TUI 期间注入的 `reply_style` 规范文本（由宿主挂载进 `mizar-system-prompt`）；
-//! 2. 保持 `Session` 存储、剪贴板复制与导出文本的原始纯净 Markdown；
-//! 3. 在渲染层将 `[[Done]]` / `[[Failed]]` / `[[Needs you]]` 等标记渲染为语义胶囊、
-//!    为标题/引导词自动加图标，并为 `✓`/`✗`/`→`/`├──` 与锚定加粗词着色。
-
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 
@@ -275,7 +268,6 @@ static KNOWN_WORDS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(
     words.into_iter().map(str::to_ascii_lowercase).collect()
 });
 
-/// 解析 `[[label]]` 的图标、规范词与语义色调，与 `pi-emphasis` `splitLabel`/`toneOf` 一致。
 pub fn parse_pill(raw_label: &str) -> ParsedPill {
     let own = starts_with_pua_glyph(raw_label);
     let body = match own {
@@ -335,7 +327,6 @@ pub fn tone_of_key(key: &str) -> PillTone {
     }
 }
 
-/// 将 `[[label]]` 渲染为带语义背景/圆角帽的 `Span` 列表（空格转为 `\u{00a0}` 防折行截断）。
 pub fn render_pill_spans(
     raw_label: &str,
     theme: &Theme,
@@ -418,7 +409,6 @@ fn lookup_icon(table: &[(&str, &'static str)], key: &str) -> Option<&'static str
     table.iter().find(|(k, _)| *k == key).map(|(_, ic)| *ic)
 }
 
-/// 给已知标题或行首加粗标签补充图标（例如 `Finding:` -> ` Finding:`）。
 pub fn decorate_label_with_icon(label: &str, cfg: &EmphasisConfig) -> String {
     if !cfg.enabled || !cfg.icons || starts_with_pua_glyph(label).is_some() {
         return label.to_string();
@@ -439,7 +429,6 @@ pub fn decorate_label_with_icon(label: &str, cfg: &EmphasisConfig) -> String {
     }
 }
 
-/// 若加粗词是 `Check:` / `Do:` / `Next:` 等行动引导词，返回带图标文本。
 pub fn decorate_action_lead_in(bold_inner: &str, cfg: &EmphasisConfig) -> String {
     if !cfg.enabled || !cfg.icons || starts_with_pua_glyph(bold_inner).is_some() {
         return bold_inner.to_string();
@@ -452,7 +441,6 @@ pub fn decorate_action_lead_in(bold_inner: &str, cfg: &EmphasisConfig) -> String
     bold_inner.to_string()
 }
 
-/// 根据同一份词库动态生成紧凑英文 `reply_style` 提示词段落（`<= 800B`），保证模型规范与渲染器永远同步。
 pub fn reply_guidance_prompt() -> String {
     let pick = |list: &[&str], max: usize| -> String {
         list.iter()

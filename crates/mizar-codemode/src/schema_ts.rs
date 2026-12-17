@@ -1,5 +1,3 @@
-//! JSON Schema 到 TypeScript 类型声明渲染（直接对齐 `pi-codemode` `declarations.ts` 与 `describeOutput`）。
-
 use std::collections::{HashMap, HashSet};
 
 use mizar_tools::ToolRuntimeInfo;
@@ -8,11 +6,8 @@ use serde_json::Value;
 use crate::declarations::to_codemode_identifier;
 
 const INDENT: &str = "  ";
-/// 单个输入参数类型渲染的默认最大字符数；超出后会先剥离属性注释重试，仍超出则回退为 `unknown`。
 pub const DEFAULT_INPUT_SCHEMA_MAX_CHARS: usize = 16_000;
-/// 单个 schema 内允许展开本地 `$ref` 的最大次数，防止共享定义放大输出。
 const MAX_REF_EXPANSIONS: usize = 32;
-/// 单个属性标签最大长度；过长的默认示例或正则直接略过。
 const MAX_TAG_CHARS: usize = 80;
 
 const TAG_KEYWORDS: &[&str] = &[
@@ -101,7 +96,6 @@ fn percent_decode(segment: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// 解析本地 JSON Pointer `$ref`（`#` 或 `#/$defs/...`），忽略远程引用和格式错误的转义。
 pub fn resolve_schema_ref<'a>(ref_str: &str, root: &'a Value) -> Option<&'a Value> {
     if ref_str == "#" {
         return matches!(root, Value::Bool(_) | Value::Object(_)).then_some(root);
@@ -120,8 +114,6 @@ enum Detail {
     Shape,
 }
 
-/// 按渲染后的完整对象类型比较，避免把可选性、引用目标或约束不同的字段合并。
-/// 只在类型节点处替换，不能对声明文本做全局替换（枚举值和注释也可能包含代码）。
 enum Aliases {
     Named(Vec<(String, String)>),
     Count(HashMap<String, usize>),
@@ -135,7 +127,6 @@ impl Aliases {
     fn extract(&mut self, schema: &Value, ty: String) -> String {
         let (definitions, name) = match self {
             Self::Named(definitions) => {
-                // 只有工具提供的重载元数据可以指定类型名，外部 title 可能只是说明文字。
                 let Some(name) = schema
                     .get("title")
                     .and_then(Value::as_str)
@@ -206,7 +197,6 @@ fn render_type(schema: &Value, detail: Detail, aliases: Option<&mut Aliases>) ->
     to_type(schema, &mut ctx)
 }
 
-/// 将 JSON Schema 转为 TypeScript，超长时先剥离注释再退化为 `unknown`。
 pub fn schema_to_type(schema: &Value, max_chars: Option<usize>) -> String {
     let rendered = render_type(schema, Detail::Full, None);
     let Some(limit) = max_chars else {
@@ -561,7 +551,6 @@ fn object_type(obj: &serde_json::Map<String, Value>, ctx: &mut SchemaContext<'_>
                 .unwrap_or_default();
             let tags = constraint_tags(prop_val);
             if matches!(ctx.detail, Detail::Compact | Detail::Output) {
-                // TS 的 number 已覆盖整数返回字段，避免仅为一个标签展开整段对象。
                 if ctx.detail != Detail::Output || tags.as_slice() != ["@integer"] {
                     lines.extend(tags);
                 }
@@ -594,7 +583,6 @@ fn object_type(obj: &serde_json::Map<String, Value>, ctx: &mut SchemaContext<'_>
     lines.join("\n")
 }
 
-/// 参数列表由工具显式关联，不能从两个独立的输入、输出联合类型按顺序猜测对应关系。
 fn render_overloads(info: &ToolRuntimeInfo, full: bool) -> Option<String> {
     let overloads = info.overloads?;
     let props = info.parameters.get("properties")?.as_object()?;
@@ -622,7 +610,6 @@ fn render_overloads(info: &ToolRuntimeInfo, full: bool) -> Option<String> {
     lines.push("declare const tools: {".into());
     lines.extend(members);
     lines.push("};".into());
-    // 多个重载共享参数说明和约束，每个字段只渲染一次。
     for (field, schema) in props {
         if field == overloads.discriminator {
             continue;
@@ -655,7 +642,6 @@ fn render_discovery_types(
             .map_or_else(|| "string".into(), |s| render_type(s, output, aliases));
         format!("tools.{id}(args: {args}): Promise<{result}>;")
     };
-    // SharedN 别名只在独立签名内生效，避免命名空间列表中不同工具的别名冲突。
     if !share_types {
         return render(None);
     }
@@ -682,12 +668,10 @@ fn render_discovery_types(
     }
 }
 
-/// OnlyMode 常驻输入签名。完整参数说明由 api(name) 按需提供。
 pub(super) fn input_shape(info: &ToolRuntimeInfo) -> String {
     render_type(&info.parameters, Detail::Shape, None)
 }
 
-/// OnlyMode 常驻紧凑返回类型；过长的联合 Schema 返回 `None` 交由上层折叠。
 pub(super) fn compact_output_shape(info: &ToolRuntimeInfo, max_chars: usize) -> Option<String> {
     let rendered = match info.output_schema.as_ref() {
         Some(schema) => render_type(schema, Detail::Shape, None),
@@ -696,7 +680,6 @@ pub(super) fn compact_output_shape(info: &ToolRuntimeInfo, max_chars: usize) -> 
     (rendered.len() <= max_chars).then_some(rendered)
 }
 
-/// 超过软预算时折叠说明，优先保留输入约束，即使返回类型本身已经很大。
 pub(super) fn discovery_signature(info: &ToolRuntimeInfo, single: bool, full: bool) -> String {
     const SOFT_LIMIT: usize = 2_000;
     if let Some(signature) = render_overloads(info, full) {
@@ -727,7 +710,6 @@ pub(super) fn discovery_signature(info: &ToolRuntimeInfo, single: bool, full: bo
     }
 }
 
-/// 渲染工具在 `tools` 命名空间下的单个 TypeScript 成员签名：`id(args: T): Promise<R>;`。
 pub fn render_tool_signature(info: &ToolRuntimeInfo, input_max_chars: usize) -> String {
     let id = to_codemode_identifier(&info.name);
     let input = schema_to_type(&info.parameters, Some(input_max_chars));
@@ -735,7 +717,6 @@ pub fn render_tool_signature(info: &ToolRuntimeInfo, input_max_chars: usize) -> 
     format!("{id}(args: {input}): Promise<{output}>;")
 }
 
-/// 渲染工具返回的 TypeScript 类型（未声明 `output_schema` 时为 `string`）。
 pub fn render_tool_output_type(output_schema: Option<&Value>) -> String {
     match output_schema {
         Some(schema) => schema_to_type(schema, None),
@@ -743,7 +724,6 @@ pub fn render_tool_output_type(output_schema: Option<&Value>) -> String {
     }
 }
 
-/// 渲染工具的说明正文与 TypeScript 声明片段（对齐 `pi-codemode` `renderToolSample`）。
 pub fn render_tool_sample(info: &ToolRuntimeInfo, input_max_chars: usize) -> String {
     let mut desc = info.description.trim().to_string();
     let bullets: Vec<String> = info
@@ -842,7 +822,6 @@ fn describe_union_fields(schema: &Value, root: &Value) -> Option<String> {
     described.map(|parts| parts.join(" | "))
 }
 
-/// 为已直接声明的工具生成单行返回值摘要（过长时引导调 `describeTool()`）。
 pub fn describe_output(name: &str, output_schema: Option<&Value>) -> String {
     let ty = render_tool_output_type(output_schema);
     if ty == "string" {

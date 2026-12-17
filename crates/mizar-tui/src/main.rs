@@ -1,4 +1,3 @@
-//! 终端宿主入口：先解析、再选宿主，非交互输入绝不进入 TUI。
 mod cli;
 use cli::{Cli, Command, ExecArgs, Launch};
 use cordis::{Context, Service};
@@ -177,7 +176,6 @@ async fn tui(
     tui_cfg.cli_theme = theme;
     tui_cfg.max_steps = spine_cfg.agent.max_steps;
     tui_cfg.sessions_dir = spine_cfg.sessions_dir.clone();
-    // 由 TUI 合并启动配置与会话，避免 AgentLoop 用启动模型覆盖其他供应商的默认值。
     tui_cfg.provider = spine_cfg.agent.provider.take();
     tui_cfg.model = spine_cfg.agent.model.take();
     tui_cfg.reasoning_effort = spine_cfg.agent.reasoning_effort.take();
@@ -224,9 +222,9 @@ async fn tui(
         ));
     }
 
-    app.plugin(AgentSpinePlugin, spine_cfg);
+    app.try_plugin(AgentSpinePlugin, spine_cfg)?;
 
-    app.plugin(LlmRouter::plugin(), resolved.router);
+    app.try_plugin(LlmRouter::plugin(), resolved.router)?;
     tui_cfg.provider = Some(resolved.active_provider);
     tui_cfg.model = resolved.active_model;
 

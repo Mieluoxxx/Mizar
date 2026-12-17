@@ -1,5 +1,4 @@
 #!/bin/bash
-# Install alongside build.sb in ~/Builds/mizar/bin on the Apple Silicon builder.
 set -euo pipefail
 umask 077
 export PATH="$HOME/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -28,7 +27,6 @@ git fetch --quiet --no-tags "$repo" '+refs/heads/main:refs/remotes/origin/main' 
 commit=$(git rev-parse "refs/tags/$tag^{commit}")
 [[ -z $expected || $commit == "$expected" ]] || fail 'Tag commit changed'
 git merge-base --is-ancestor "$commit" refs/remotes/origin/main || fail 'Tag is not on main'
-# This checkout is reserved for tagged source. Never discard local edits.
 [[ -z $(git status --porcelain) ]] || fail 'Dirty builder checkout'
 git checkout --quiet --detach "$commit"
 [[ -z $(git status --porcelain) ]] || fail 'Unexpected changes in builder checkout'
@@ -45,7 +43,6 @@ clean_env=(/usr/bin/env -i HOME="$root/work/home" CARGO_HOME="$root/deps" CARGO_
 isolated=("${clean_env[@]}" /usr/bin/sandbox-exec -D SOURCE="$root/source" -D DEPS="$root/deps"
   -D WORK="$root/work" -D TOOLCHAIN="$toolchain" -f "$root/bin/build.sb"
   /usr/bin/env DYLD_FALLBACK_LIBRARY_PATH="$toolchain/lib")
-# Only fetch dependencies when the locked set isn't already cached.
 if ! "${isolated[@]}" cargo fetch --frozen --target "$target" 2>/dev/null; then
   "${clean_env[@]}" cargo fetch --locked --target "$target"
 fi
@@ -62,7 +59,6 @@ cp LICENSE README.md "$stage/$name/"
 install -m 755 "$bin" "$stage/$name/mizar"
 chmod 755 "$stage/$name"
 chmod 644 "$stage/$name/"{LICENSE,README.md}
-# Keep local account details and packaging timestamps out of the shared archives.
 stamp=$(date -u -r "$(git show -s --format=%ct "$commit")" +%Y%m%d%H%M.%S)
 TZ=UTC touch -t "$stamp" "$stage/$name" "$stage/$name/"*
 COPYFILE_DISABLE=1 tar --format ustar --uid 0 --gid 0 --uname root --gname wheel \

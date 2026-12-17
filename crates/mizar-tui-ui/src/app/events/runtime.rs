@@ -1,5 +1,3 @@
-//! 工具卡片生命周期、Token 用量、日志、本地 Bash、审批与上下文压缩事件归约。
-
 use mizar_client_core::tool_format::{MAX_ARGS_SUMMARY_COLS, truncate_display};
 use mizar_client_core::{ui_format, ui_text};
 use serde_json::Value;
@@ -24,7 +22,6 @@ impl AppState {
         if self.draft.first_item.is_some_and(|start| idx >= start) {
             return Some(idx);
         }
-        // 有些端点每步从同一个标识重新计数，历史卡片仍需保留自己的参数和回执。
         if let ChatItem::ToolCall { id, .. } = &mut self.items[idx] {
             self.call_indices.remove(call_id);
             *id = format!("history:{}:{idx}:{call_id}", self.session_id);
@@ -51,7 +48,6 @@ impl AppState {
         let extra = self.tool_extras.entry(id.clone()).or_default();
         let args_summary = if status == ToolState::Drafting {
             extra.full_args.push_str(&arguments);
-            // 未闭合的参数也要有稳定的单行摘要，大段脚本只取标题可用的前缀。
             truncate_display(&extra.full_args, MAX_ARGS_SUMMARY_COLS)
         } else {
             extra.full_args = arguments;
@@ -215,7 +211,6 @@ impl AppState {
 
     pub(super) fn record_usage(&mut self, usage: mizar_llm_types::TokenUsage) {
         self.metrics.total_usage.accumulate(&usage);
-        // 上下文占用估算用「最近一次请求」的 prompt 全量，而不是累计值。
         let last = usage.prompt_tokens();
         if last > 0 {
             self.metrics.last_prompt_tokens = Some(last);
@@ -308,7 +303,6 @@ impl AppState {
             ActivityState::HandingOff { .. } => self.activity = ActivityState::Idle,
             _ => {}
         }
-        // 遵循 dsh-TUI 原则：total_usage 计费读数永不随交接回退，仅刷新上下文占用视图
         if outcome == "sealed"
             && let Some(after) = tokens_after.filter(|&v| v > 0)
         {

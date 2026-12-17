@@ -60,6 +60,9 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Architecture lint
+        run: python3 scripts/lint-arch.py
+
       - name: Format check
         run: cargo fmt --all -- --check
 

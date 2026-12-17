@@ -1,5 +1,3 @@
-//! 代理回合派发、本地 `!`/`!!` Bash 执行、中断取消与外部编辑器唤起。
-
 use mizar_client_core::{ui_format, ui_text};
 use std::sync::Arc;
 
@@ -29,9 +27,6 @@ impl ActionCtx<'_> {
         self.app.can_resume_interrupted_turn = false;
         self.app.set_busy_state(true);
 
-        // 每次真正发请求前快照当前选择：`/model`、Ctrl+L 选择器、`/effort`、Shift+Tab、`/settings`
-        // 五条路最终都汇到这里，无需在 UI 层（纯前端、无 Session 句柄）重复埋点。
-        // `record_selection` 内部去重，与最新一条相同时不写。
         self.active_session.record_selection(
             self.app.provider.clone(),
             self.app.model.clone(),
@@ -163,7 +158,6 @@ impl ActionCtx<'_> {
                 self.app.pending_steers += 1;
                 return;
             }
-            // 回合刚好收尾关闭 steer 窗口时，不中断当前收尾，顺延到 RunFinished 后立即发出。
             let pending = if images.is_empty() {
                 PendingPrompt::text(text)
             } else {
@@ -336,8 +330,6 @@ impl ActionCtx<'_> {
                 tokio::select! {
                     res = child.wait() => break res,
                     _ = self.job_control.recv_stop() => {
-                        // 外部编辑器运行期间若收到作业控制暂停（如编辑器内 Ctrl+Z），同步停止宿主，
-                        // 待 Shell fg 恢复后继续等待编辑器退出。
                         self.job_control.stop_self();
                     }
                 }

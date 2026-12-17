@@ -1,5 +1,3 @@
-//! 增强型流式 Markdown、CJK 强强调修正与 `pi-emphasis` 行内渲染引擎。
-
 use std::sync::Arc;
 
 use ratatui::style::{Modifier, Style};
@@ -40,7 +38,6 @@ pub(crate) struct MarkdownView<'a> {
     pub mode: mizar_client_core::InteractionMode,
 }
 
-/// 带软换行与超链接元信息的渲染行，供选区复制、OSC 8 发射与鼠标点击命中复用。
 #[derive(Debug, Clone, Default)]
 pub struct RenderedLine {
     pub line: Line<'static>,
@@ -187,7 +184,6 @@ fn shift_rendered_lines_links(lines: &mut [RenderedLine], base: u32) -> u32 {
     max_group
 }
 
-/// 在调用方维护 `max_group` 的前提下，O(|src|) 将 `src` 追加至 `dst` 并平移链接组号，避免重复扫描旧行。
 pub fn extend_rendered_lines_with_base(
     dst: &mut Vec<RenderedLine>,
     mut src: Vec<RenderedLine>,
@@ -197,7 +193,6 @@ pub fn extend_rendered_lines_with_base(
     dst.extend(src);
 }
 
-/// 将 `src` 追加至 `dst` 并平移 `group_id`，防止多段拼接（流式前缀/思考/正文）产生同消息内链接组号冲突。
 pub fn extend_rendered_lines_reindexed(dst: &mut Vec<RenderedLine>, src: Vec<RenderedLine>) {
     let mut base = dst
         .iter()

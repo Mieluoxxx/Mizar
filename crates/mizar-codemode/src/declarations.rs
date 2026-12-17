@@ -1,4 +1,3 @@
-//! 固定声明；可变目录仅在沙箱内按需读取。
 use mizar_tool_search::TOOL_SEARCH_TOOL_NAME;
 use mizar_tools::{ToolExposure, ToolLoadout, ToolLoadoutChanges};
 
@@ -6,7 +5,6 @@ use crate::schema_ts::{compact_output_shape, input_shape};
 
 pub const CODEMODE_TOOL_NAME: &str = "codemode";
 pub const CODEMODE_DESCRIPTION: &str = r#"Run an async JavaScript body in QuickJS (no Node, network or timers). Start with await api() to list available tools and MCP namespaces. api() returns a Promise<string> and rejects on unknown or ambiguous names or connection failures. Use await api("github") for a namespace, await api("tools.github.get_me") for a compact signature (add {full:true} for details) or await describeTool("read") for metadata. Returning ALL_TOOLS can exceed the output limit. Call await tools.name(args) or tools.mcp.github.get_me({}). Failures reject. Use Promise.allSettled for independent calls. Filter or aggregate in JavaScript before returning. Avoid raw tool responses and entire Promise.allSettled arrays. Logs and return values share an 8 KiB total inline limit across all prints—keep combined output under 8 KiB. For truncated output, read only the relevant parts of the saved file. print(...args) and console.log(...args) print output and return undefined. store(key,value)/load(key) persist JSON in this session on success or exit()."#;
-/// 将工具原始名转为合法 JS 标识符（如 `mcp__fff__grep` 原样可用，`-`/`.` 等替换为 `_`）。
 pub fn to_codemode_identifier(name: &str) -> String {
     let mut out: String = name
         .chars()
@@ -29,7 +27,6 @@ pub fn prepare_codemode_loadout(loadout: &ToolLoadout, only_mode: bool) -> ToolL
     if !only_mode {
         return changes;
     }
-    // 搜索和会话恢复都可能激活 MCP 工具。仅隐藏声明，保留沙箱内的发现和调用。
     changes.hidden_declarations = loadout
         .declared
         .iter()
@@ -37,7 +34,6 @@ pub fn prepare_codemode_loadout(loadout: &ToolLoadout, only_mode: bool) -> ToolL
         .map(|t| t.name.clone())
         .collect();
 
-    // 固定顺序，只取会话可调用的本地工具。MCP 握手与远端说明不进入前缀。
     let mut rules = Vec::new();
     for name in [
         "bash", "read", "write", "edit", "job", "handoff", "grep", "find",

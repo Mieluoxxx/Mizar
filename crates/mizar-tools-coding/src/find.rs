@@ -1,5 +1,3 @@
-//! `find` 工具：优先调用本地 `fd`（尊重 `.gitignore` 与隐藏文件），若宿主未安装 `fd` 则自动回退到同源 Rust `ignore` + `globset` 实现。
-
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 

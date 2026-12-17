@@ -1,5 +1,3 @@
-//! `pie` 饼图解析与终端水平占比条渲染。
-
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 

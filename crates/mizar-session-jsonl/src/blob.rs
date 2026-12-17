@@ -1,5 +1,3 @@
-//! 基于 SHA-256 内容寻址的图片附件外置存储（消除单行 JSONL 体积膨胀与多会话重复副本）。
-
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -13,7 +11,6 @@ pub const BLOB_REF_PREFIX: &str = "blob:sha256:";
 
 pub fn resolve_blobs_dir(sessions_dir: &Path) -> PathBuf {
     match sessions_dir.parent() {
-        // `Path::new("sessions").parent()` 返回 `Some("")`，只有非空父目录才挂同级 `blobs/`
         Some(parent) if !parent.as_os_str().is_empty() => parent.join("blobs"),
         _ => sessions_dir.join("blobs"),
     }
@@ -56,7 +53,6 @@ impl BlobStore {
         }
         if let Err(err) = std::fs::rename(&tmp, &target) {
             let _ = std::fs::remove_file(&tmp);
-            // 多进程并发写入同一内容寻址文件时，目标文件已存在即可直接复用
             if target.try_exists().unwrap_or(false) {
                 return Ok(blob_ref);
             }
@@ -77,7 +73,6 @@ impl BlobStore {
         Ok(data)
     }
 
-    /// 在写入 JSONL 前将内联图片 base64 原子外置到 `blobs/<sha256>`，替换为引用串。
     pub fn externalize_event<'a>(
         &self,
         event: &'a SessionEvent,

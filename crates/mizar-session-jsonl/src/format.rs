@@ -1,5 +1,3 @@
-//! 宽容单会话 JSONL 文件格式、按 `cwd` 分桶的路径编解码与恢复扫描。
-
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -85,7 +83,6 @@ fn normalize_lexical_path(raw: &str) -> String {
     }
 }
 
-/// 基于 canonicalize 后的 `cwd` 构造稳定且路径安全的目录桶名。
 pub fn encode_cwd_bucket(cwd: Option<&str>) -> String {
     let Some(raw) = cwd.map(str::trim).filter(|s| !s.is_empty()) else {
         return GLOBAL_BUCKET.to_string();
@@ -306,7 +303,6 @@ fn session_header_line(header: &SessionHeader) -> SessionLineOut<'_> {
         fork_seq: &header.fork_seq,
         created_at_ms: header.created_at_ms,
         updated_at_ms: header.updated_at_ms,
-        // 首行写 0 计数，由读取端按实际 `entry` 行数累加还原，避免 append-only 模式重写首行
         event_count: 0,
         surface_count: 0,
         sealed_up_to_seq: &header.sealed_up_to_seq,
@@ -432,7 +428,6 @@ fn for_each_jsonl_line(file: File, mut visit: impl FnMut(u64, &str)) -> std::io:
     let mut offset = 0u64;
     loop {
         raw_buf.clear();
-        // 按字节读行，避免崩溃截断的半个 UTF-8 序列中断整文件恢复
         if reader.read_until(b'\n', &mut raw_buf)? == 0 {
             break;
         }
@@ -460,14 +455,11 @@ pub fn read_session_seqs(path: &Path) -> PersistenceResult<HashSet<u64>> {
                 ..
             }) => seq,
             Ok(_) => None,
-            Err(_) => {
-                // The tolerant reader uses the last value for duplicate envelope keys.
-                serde_json::from_str::<Value>(trimmed).ok().and_then(|row| {
-                    row.get("seq")?
-                        .as_u64()
-                        .filter(|_| row["record"] == "entry")
-                })
-            }
+            Err(_) => serde_json::from_str::<Value>(trimmed).ok().and_then(|row| {
+                row.get("seq")?
+                    .as_u64()
+                    .filter(|_| row["record"] == "entry")
+            }),
         };
         if let Some(seq) = seq {
             seqs.insert(seq);
@@ -480,7 +472,6 @@ pub fn read_session_seqs(path: &Path) -> PersistenceResult<HashSet<u64>> {
 pub(crate) struct FileSummary {
     pub header: SessionHeader,
     pub latest_selection: Option<(u64, SessionSelection)>,
-    // 旧首行可能声明比实际行数更大的计数，后续追加仍须按两者最大值还原。
     counted_events: u64,
     counted_surface: u64,
 }

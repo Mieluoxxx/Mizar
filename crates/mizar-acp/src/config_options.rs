@@ -1,5 +1,3 @@
-//! ACP v2 会话配置选项（`mode` / `model` / `thought_level`）。
-
 use agent_client_protocol::v2::schema;
 use agent_client_protocol::{Error, Result};
 use mizar_llm_router::LlmRouter;
@@ -58,7 +56,6 @@ pub fn build_config_options(
 ) -> Vec<schema::SessionConfigOption> {
     let mut out = Vec::new();
 
-    // 1. mode
     let mode_options = schema::SessionConfigSelectOptions::Ungrouped(vec![
         schema::SessionConfigSelectOption::new("auto", "Auto")
             .description("Execute tools automatically without prompting"),
@@ -78,7 +75,6 @@ pub fn build_config_options(
         .description("Controls tool approval and write permissions"),
     );
 
-    // 2. model（从 LlmRouter 目录按 provider 分组）
     if let Some(router) = router {
         let cfg = router.config();
         let mut groups = Vec::new();
@@ -130,7 +126,6 @@ pub fn build_config_options(
         }
     }
 
-    // 3. thought_level（按 ACP v2 规范从低到高排序）
     let effort_options: Vec<_> = ReasoningEffort::ALL
         .into_iter()
         .map(|effort| {

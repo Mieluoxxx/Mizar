@@ -1,13 +1,3 @@
-//! ACP v2 工具审批门禁插件（`tools/pre-execute` 瀑布流 -> `session/request_permission`）。
-//!
-//! - `Auto`：全部放行。
-//! - `ReadOnly`：仅放行 `annotations.read_only == true` 的工具。
-//! - `Ask`：对非只读且未命中会话白/黑名单的工具，通过 `ForegroundState::with_user_action`
-//!   向 Client 发起 ACP v2 `session/request_permission`：
-//!   - `bash` 使用 `PermissionSubject::Command`
-//!   - 其他工具使用 `PermissionSubject::ToolCall`
-//!   - 收到会话取消时调用 `SentRequest::cancellation_handle().cancel()` 主动发 `$/cancel_request`。
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -155,7 +145,6 @@ pub fn register_approval_hook(
                                     "User denied permission for `{}`.",
                                     exec.name
                                 )),
-                                // ACP v2 规定未提供或无法识别的 optionId 严禁视为批准。
                                 _ => PreExecuteDecision::deny(format!(
                                     "Unrecognized permission option for `{}`.",
                                     exec.name

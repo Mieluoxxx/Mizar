@@ -238,9 +238,6 @@ const safeMarkdownJson = JSON.stringify(markdownSource).replace(/</g, '\\u003c')
       (() => {
         const THEME_KEY = 'mizar-docs-theme';
 
-        // ------------------------------------------------------------------
-        // 1. 三态主题切换（System / Light / Dark，遵循 dark-mode-toggle 规范）
-        // ------------------------------------------------------------------
         function applyTheme(mode: string, persist = true) {
           const normalized =
             mode === 'light' || mode === 'dark' ? mode : 'system';
@@ -306,9 +303,6 @@ const safeMarkdownJson = JSON.stringify(markdownSource).replace(/</g, '\\u003c')
           }
         });
 
-        // ------------------------------------------------------------------
-        // 2. 剪贴板复制（遵循 modern-web-guidance copy-button 规范）
-        // ------------------------------------------------------------------
         const siteRoot = document.querySelector<HTMLElement>('[data-site]');
         const copyCopiedLabel = siteRoot?.dataset.copyCopied || 'Copied';
         const copyMarkdownCopiedLabel =
@@ -424,7 +418,6 @@ const safeMarkdownJson = JSON.stringify(markdownSource).replace(/</g, '\\u003c')
           });
         }
 
-        // Copy as Markdown
         const markdownScript = document.getElementById('mizar-page-markdown');
         let pageMarkdown = '';
         if (markdownScript?.textContent) {
@@ -444,7 +437,6 @@ const safeMarkdownJson = JSON.stringify(markdownSource).replace(/</g, '\\u003c')
             });
           });
 
-        // 标题锚点点击复制链接
         document
           .querySelectorAll<HTMLAnchorElement>('[data-heading-anchor]')
           .forEach((anchor) => {
@@ -462,9 +454,6 @@ const safeMarkdownJson = JSON.stringify(markdownSource).replace(/</g, '\\u003c')
             });
           });
 
-        // ------------------------------------------------------------------
-        // 3. CodeTabs（遵循 tabs 规范：Selection follows focus + until-found）
-        // ------------------------------------------------------------------
         document
           .querySelectorAll<HTMLElement>('[data-code-tabs]')
           .forEach((groupEl) => {
@@ -521,9 +510,6 @@ const safeMarkdownJson = JSON.stringify(markdownSource).replace(/</g, '\\u003c')
             });
           });
 
-        // ------------------------------------------------------------------
-        // 4. 移动端 Section Nav 抽屉
-        // ------------------------------------------------------------------
         const sectionNav = document.querySelector<HTMLElement>('[data-section-nav]');
         const sectionToggle = sectionNav?.querySelector<HTMLButtonElement>('[data-slot="section-toggle"]');
         if (sectionNav && sectionToggle) {
@@ -558,9 +544,6 @@ const safeMarkdownJson = JSON.stringify(markdownSource).replace(/</g, '\\u003c')
           });
         }
 
-        // ------------------------------------------------------------------
-        // 5. ScrollSpy 右侧 CONTENTS 高亮（原生 :target-current + IO 回退）
-        // ------------------------------------------------------------------
         const tocLinks = Array.from(
           document.querySelectorAll<HTMLAnchorElement>('[data-toc-link]'),
         );
@@ -621,9 +604,6 @@ const safeMarkdownJson = JSON.stringify(markdownSource).replace(/</g, '\\u003c')
           }
         }
 
-        // ------------------------------------------------------------------
-        // 6. Cmd/Ctrl+K 搜索浮层（Pagefind 主引擎 + search-index.json 降级）
-        // ------------------------------------------------------------------
         const dialogEl = document.getElementById('mizar-search-dialog');
         if (dialogEl instanceof HTMLDialogElement) {
           const dialog: HTMLDialogElement = dialogEl;
@@ -853,7 +833,6 @@ const safeMarkdownJson = JSON.stringify(markdownSource).replace(/</g, '\\u003c')
               }
             }
 
-            // 降级搜索（用于 dev 模式或 Pagefind 无命中时精确匹配中文/字段名，按当前语言过滤）
             const docs = (await ensureFallback()).filter(
               (doc) => (doc.locale || 'zh') === activeLocale,
             );
@@ -901,7 +880,6 @@ const safeMarkdownJson = JSON.stringify(markdownSource).replace(/</g, '\\u003c')
 
           closeBtn?.addEventListener('click', () => dialog.close());
 
-          // 遵循 dialog 规范：仅当不支持 closedBy 属性时提供 pointer light-dismiss 回退
           if (!('closedBy' in HTMLDialogElement.prototype)) {
             const panel = dialog.querySelector<HTMLElement>('[data-slot="panel"]');
             let pressedOutside = false;
@@ -922,8 +900,6 @@ const safeMarkdownJson = JSON.stringify(markdownSource).replace(/</g, '\\u003c')
               if (pressedOutside && isOutside(e)) dialog.close();
             });
           } else {
-            // 即便支持 closedby="any"，因为 dialog 自身占满视口包裹固定居中 panel，
-            // 点击 panel 外围（即 dialog 元素自身区域）时也应关闭弹窗
             const panel = dialog.querySelector<HTMLElement>('[data-slot="panel"]');
             dialog.addEventListener('click', (e) => {
               if (panel && e.target instanceof Node && !panel.contains(e.target)) {

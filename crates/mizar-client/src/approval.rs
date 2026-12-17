@@ -1,5 +1,3 @@
-//! 工具执行前危险操作审批门禁（`tools/pre-execute` 瀑布流钩子与 `ApprovalGatePlugin`）。
-
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
@@ -15,14 +13,12 @@ use mizar_tools::{
 };
 use tokio::sync::mpsc;
 
-/// 运行期共享审批策略快照（供异步工具执行前瀑布流无锁检查）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ApprovalSnapshot {
     pub mode: ApprovalMode,
     pub always_allowed: HashSet<String>,
 }
 
-/// `ApprovalGatePlugin` 插件配置：关联活跃会话 ID、审批策略快照与事件回调。
 #[derive(Clone)]
 pub struct ApprovalGateConfig {
     pub active_session_id: Arc<RwLock<String>>,
@@ -66,7 +62,6 @@ impl ApprovalGateConfig {
     }
 }
 
-/// 官方危险工具审批门禁 Cordis 插件（依赖 `tools` 服务，在卸载时自动撤销拦截钩子）。
 #[derive(Default, Clone, Copy)]
 pub struct ApprovalGatePlugin;
 
@@ -106,19 +101,16 @@ impl Plugin for ApprovalGatePlugin {
     }
 }
 
-/// 判断给定工具在 `Ask` 模式下是否需要向用户请求交互审批（只读工具自动豁免）。
 pub fn tool_needs_approval(ctx: &Context, tool_name: &str) -> bool {
     let args = serde_json::Value::Null;
     tool_call_needs_approval(ctx, tool_name, &args)
 }
 
-/// 按具体参数判断工具调用是否需要审批：静态只读或按参数只读回调通过时豁免。
 pub fn tool_call_needs_approval(ctx: &Context, tool_name: &str, args: &serde_json::Value) -> bool {
     !ctx.get::<ToolRuntime>("tools")
         .is_some_and(|rt| rt.is_tool_call_read_only(tool_name, args))
 }
 
-/// 注册 `tools/pre-execute` 审批瀑布流钩子，并通过 `mpsc::UnboundedSender<ClientEvent>` 投递弹窗请求。
 pub fn register_approval_hook(
     ctx: &Context,
     tx: mpsc::UnboundedSender<ClientEvent>,
@@ -130,7 +122,6 @@ pub fn register_approval_hook(
     })
 }
 
-/// 注册 `tools/pre-execute` 审批瀑布流钩子，向自定义回调投递 `ClientEvent::ApprovalRequested`。
 pub fn register_approval_hook_with<F>(
     ctx: &Context,
     active_sid: Arc<RwLock<String>>,
@@ -159,7 +150,6 @@ where
                     return next.call(exec).await;
                 }
 
-                // 若当前工具来自已经切换走的旧会话，直接拒绝，避免弹出孤儿审批框。
                 if exec
                     .session_id
                     .as_deref()
@@ -170,7 +160,6 @@ where
 
                 let raw_args = serde_json::to_string_pretty(&exec.args)
                     .unwrap_or_else(|_| exec.args.to_string());
-                // `truncate_display` 会把换行/回车折叠为空格，无需提前分配整串拷贝。
                 let args_preview = truncate_display(&raw_args, 400);
                 let (tx, rx) = futures::channel::oneshot::channel();
                 emit(ClientEvent::ApprovalRequested {

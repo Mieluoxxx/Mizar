@@ -1,7 +1,3 @@
-//! 纯函数轨迹投影与统计折叠（参考 `deepseek-harness/packages/session/session-stats` 与 `ui-trajectory`）。
-//!
-//! 折叠本身不产生任何副作用，也不依赖在线运行时对象，可用于实时会话和离线回放。
-
 use std::collections::{BTreeMap, HashMap};
 
 use mizar_llm_types::TokenUsage;
@@ -77,7 +73,6 @@ fn preview_text(text: &str, max_chars: usize) -> String {
     out
 }
 
-/// 增量轨迹折叠器：每次仅消费新增 `TraceEvent`，避免在长会话评估时重复重扫全量事件历史。
 #[derive(Clone)]
 pub struct IncrementalFolder {
     session_id: String,
@@ -253,7 +248,6 @@ impl IncrementalFolder {
                 {
                     step_entry.ended_at_ms = Some(ev.ts_ms);
                     step_entry.outcome = Some(outcome.clone());
-                    // 上游中断不会生成助手消息，步结束仍须计入最终尝试的耗时和用量。
                     if step_entry.duration_ms.is_none()
                         && let Some(open) = open
                     {
@@ -365,7 +359,6 @@ impl IncrementalFolder {
                 } else {
                     format!("{name} {preview}")
                 };
-                // 未落定的调用不编造耗时（duration_ms 保持 None）
                 let rec = self.push_record(ev, RecordKind::Tool, label, "tool");
                 rec.turn = Some(*turn);
                 rec.step = Some(*step);
@@ -455,7 +448,6 @@ impl IncrementalFolder {
     }
 }
 
-/// 将有序 `TraceEvent` 流纯折叠为结构化的 `TrajectorySnapshot`。
 pub fn fold_trajectory(session_id: &str, events: &[TraceEvent]) -> TrajectorySnapshot {
     let mut folder = IncrementalFolder::new(session_id);
     for ev in events {

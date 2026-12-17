@@ -1,16 +1,3 @@
-//! Mizar 上下文分段交接引擎（完全以 `handoff` 取代旁路摘要压缩）。
-//!
-//! 核心机制：
-//! - **Cache-aware 尾部去重清理**：步前只清理被后续完整 `read` 覆盖的旧 `read` 与零命中搜索结果，
-//!   热缓存期保护前缀敏感协议，避免破坏 Prompt Cache；
-//! - **常驻 `handoff` 工具 + 75%/90% 水位引导**：
-//!   - 主模型可在任务阶段收尾时主动调用 `handoff` 给工作段打 `title` + `tags` 封存翻页；
-//!   - 达到 75% 水位注入软提醒，达到 90% 水位通过 `ToolChoice::Named("handoff")` 强制当步交接（100% 吃热缓存前缀）；
-//!   - `/compact [focus]` 命令底层直接复刻当前热缓存上下文触发一次受控 `handoff`；
-//! - **0-LLM 紧急交接兜底**：直撞 `ContextWindowExceeded` / HTTP 400 或弱端点连续无视强制工具时，
-//!   纯本地基于 `HandoffDigest` 生成紧急交接单并附带 `session://current#seg-XXX` 指针；
-//! - **统一 `write` 写前读守卫**：拦截未读或已被封存出上下文的 `>50` 行文件整文件覆写，始终放行 `session://` 只读协议。
-
 pub mod budget;
 pub mod digest;
 pub mod guards;
@@ -42,9 +29,7 @@ pub const EVENT_HANDOFF_START: &str = "handoff/start";
 pub const EVENT_HANDOFF_PROGRESS: &str = "handoff/progress";
 pub const EVENT_HANDOFF_END: &str = "handoff/end";
 
-/// 默认闲置超时自动封段时长：60 分钟（设为 0 表示关闭）。
 pub const DEFAULT_IDLE_SEAL_MS: u128 = 60 * 60 * 1_000;
-/// 默认闲置超时自动封段的未封存旧历史最小估算 token 阈值。
 pub const DEFAULT_IDLE_SEAL_MIN_TOKENS: u64 = 20_000;
 
 #[derive(Debug, Error)]
@@ -120,23 +105,14 @@ pub struct HandoffConfig {
     pub auto_handoff: bool,
     pub context_window_override: Option<u64>,
     pub default_context_window: u64,
-    /// 可选上下文硬上限（默认 `None`，释放模型真实可用窗口；设为 `Some(cap)` 时按 `usable_tokens.min(cap)` 封顶）。
     pub max_context_tokens: Option<u64>,
-    /// 软提醒水位比例（默认 0.75）。
     pub soft_trigger_ratio: f64,
-    /// 强制交接水位比例（默认 0.90）。
     pub hard_trigger_ratio: f64,
-    /// 是否清理被同文件后续完整 `read` 覆盖的旧 `read` 结果（默认 `true`）。
     pub supersede_reads: bool,
-    /// 是否清理零命中/无信息量工具结果（默认 `true`）。
     pub drop_useless: bool,
-    /// 热缓存期间尾部可清理的后续消息估算 token 上限（默认 `8_000`）。
     pub prune_warm_suffix_tokens: u64,
-    /// 会话闲置达到该毫秒数后允许清仓最新交接边界之后的全部可见候选（默认 90 分钟）。
     pub prune_idle_flush_ms: u128,
-    /// 会话闲置达到该毫秒数后，在新一轮用户输入前 0-LLM 原地封存旧历史（默认 60 分钟，0 表示关闭）。
     pub idle_seal_ms: u128,
-    /// 触发闲置自动封段所需的最小未封存旧历史估算 token 数（默认 20,000）。
     pub idle_seal_min_tokens: u64,
 }
 

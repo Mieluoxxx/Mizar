@@ -1,4 +1,3 @@
-//! 宿主共用的配置管线。只构造配置，不打印、不挂载插件。
 use crate::{
     AgentSpineConfig, AgentToolsMode, CliLlmOverride, EnvLlmOverride, LoadedMizarConfig,
     ResolvedLlmRouter, load_mizar_config, load_mizar_config_isolated, resolve_default_sessions_dir,
@@ -35,7 +34,6 @@ pub struct HostOptions {
 }
 
 impl HostOptions {
-    /// CLI 和环境显式指定的路由优先于持久化的 provider/model 对。
     pub fn has_route_override(&self) -> bool {
         self.mock
             || self.llm.provider.is_some()
@@ -118,7 +116,6 @@ pub fn assemble_host(
         return Err(diagnostics);
     }
     let mut spine = if profile == HostProfile::Bridge {
-        // Bridge 继承路由和任务策略，身份、工具与存储由连接宿主决定。
         let mut spine = AgentSpineConfig::new(workspace);
         loaded.apply_jobs(&mut spine);
         spine

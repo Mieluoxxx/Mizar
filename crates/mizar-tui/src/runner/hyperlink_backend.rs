@@ -1,9 +1,3 @@
-//! 基于 termina 的 ratatui 后端，支持 OSC 8 终端原生超链接。
-//!
-//! 链接元数据独立保存在 `LinkEmitHandle` 中，`ratatui::Buffer` 仅存纯可见字符：
-//! - 全屏绘制：按 `(x, y)` 查 `ScreenLinkMap` 动态收发 `\x1b]8;id=mizar-{group};{url}\x1b\\`；
-//! - 同步帧补刷：对两帧间链接归属变化但被 `Buffer::diff` 跳过的 cell，在同一 `BSU..ESU` 帧内补画；
-
 use mizar_client_core::ui_text;
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -35,7 +29,6 @@ struct LinkEmitState {
     drawn_cells: HashSet<(u16, u16)>,
 }
 
-/// 供 `ManagedTerminal` 与 `HyperlinkBackend` 共享的帧级超链接状态句柄。
 #[derive(Clone, Default)]
 pub(super) struct LinkEmitHandle {
     inner: Rc<RefCell<LinkEmitState>>,
@@ -73,7 +66,6 @@ impl HyperlinkBackend {
         self.links.clone()
     }
 
-    /// 补刷链接归属发生变化（增/改/删）但本帧被 `ratatui::Buffer::diff` 跳过的 cell。
     pub(super) fn patch_unchanged_link_cells(
         &mut self,
         buf: Option<&Buffer>,
@@ -98,7 +90,6 @@ impl HyperlinkBackend {
             if drawn.contains(&(x, y)) {
                 continue;
             }
-            // 若命中宽字符的右侧续格，改补刷左侧起始格，避免覆盖破坏双宽字形
             let left_sym = if x > buf.area.x {
                 Some(buf[(x - 1, y)].symbol())
             } else {
@@ -160,7 +151,6 @@ impl Backend for HyperlinkBackend {
 
             let need_move = !matches!(expected_next, Some(p) if x == p.x && y == p.y);
             let link_changed = active_link != next_link;
-            // 在光标跳转或链接变化前先关闭旧 OSC 8，避免把移动间隙染进超链接区间
             if active_link.is_some() && (need_move || link_changed) {
                 writer.write_all(b"\x1b]8;;\x1b\\")?;
                 active_link = None;
@@ -168,9 +158,6 @@ impl Backend for HyperlinkBackend {
             if need_move {
                 write!(writer, "{}", move_to(x, y))?;
             }
-            // 携带图形转义序列的单元格（Kitty/iTerm2/Sixel）不可按可见列宽推算光标，
-            // 置空预期位置以强制下格显式 MoveTo，且防止同行右侧空格被误跳过；
-            // Kitty Unicode 占位符固定占 1 列（附加 diacritic 不得再累加列宽）。
             let sym = cell.symbol();
             if sym.contains('\x1b') {
                 expected_next = None;
@@ -178,7 +165,6 @@ impl Backend for HyperlinkBackend {
                 let step_w = if sym.contains('\u{10EEEE}') {
                     1
                 } else {
-                    // 按实际字形列宽推进预期光标，避免双宽汉字链接每字误判跳跃而重发 OSC 8
                     display_width(sym).max(1) as u16
                 };
                 expected_next = Some(Position {
@@ -188,7 +174,6 @@ impl Backend for HyperlinkBackend {
             }
 
             if (fg, bg, modifier) != (cell.fg, cell.bg, cell.modifier) {
-                // 移除属性时先复位再重放，避免粗体/暗淡共用 SGR 22 等互斥问题。
                 if !cell.modifier.contains(modifier) {
                     write!(writer, "{}", Csi::Sgr(Sgr::Reset))?;
                     (fg, bg, modifier) = (Color::Reset, Color::Reset, Modifier::empty());
@@ -242,7 +227,6 @@ impl Backend for HyperlinkBackend {
     }
 
     fn get_cursor_position(&mut self) -> io::Result<Position> {
-        // 暂停异步读取，让光标回报以外的事件留给事件循环。
         self.session.pause();
         write!(
             self.writer,
@@ -259,7 +243,6 @@ impl Backend for HyperlinkBackend {
         };
         let deadline = Instant::now() + Duration::from_millis(500);
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-            // 暂停后台输入时的 wake 也可能使 poll 提前返回 false。
             if reader.poll(Some(remaining), is_position)?
                 && let Event::Csi(Csi::Cursor(Cursor::ActivePositionReport { line, col })) =
                     reader.read(is_position)?

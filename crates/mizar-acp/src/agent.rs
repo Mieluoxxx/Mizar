@@ -1,5 +1,3 @@
-//! ACP v2 Agent 核心实现：完整覆盖 ACP v2 基线与核心扩展方法。
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{
@@ -109,7 +107,6 @@ impl AcpAgent {
             approval_registry: Arc::new(Mutex::new(HashMap::new())),
         };
 
-        // 注册工具审批钩子到连接级子作用域。
         register_approval_hook(
             &agent.scope_ctx,
             connection,
@@ -119,7 +116,6 @@ impl AcpAgent {
             Error::internal_error().data(format!("failed to register approval hook: {e}"))
         })?;
 
-        // 挂载运行时事件投影器到连接级子作用域。
         let sessions_lookup = Arc::clone(&agent.sessions);
         let sessions_all = Arc::clone(&agent.sessions);
         attach_event_projector(ProjectorDeps {
@@ -403,7 +399,6 @@ impl AcpAgent {
             .list_headers(&query)
             .map_err(|e| Error::internal_error().data(e.to_string()))?;
 
-        // 补充仅驻留内存（尚未首条落盘）的活跃会话。
         let existing_ids: HashSet<String> = headers.iter().map(|h| h.id.clone()).collect();
         for s in store.list() {
             let h = s.header();
@@ -769,7 +764,6 @@ impl AcpAgent {
             return Ok(PromptAdmission::RunNow { message_id });
         }
 
-        // 忙碌且非本地 `/compact` 命令时优先尝试步间 steer；否则按到达顺序 hold。
         let can_steer = parse_compact_command(&parsed.text).is_none()
             && active.held_prompts.is_empty()
             && self.app_ctx.agent_loop().is_ok();
@@ -878,7 +872,6 @@ impl AcpAgent {
             return responder.respond_with_error(session_not_found(&session_id));
         };
 
-        // 标记幂等键已插入并立即响应 `{ messageId }` + 回显 `user_message`。
         let (options, foreground, turn_cancel) = {
             let mut guard = self.sessions.lock().unwrap();
             let Some(active) = guard.get_mut(&sid_str) else {
@@ -891,7 +884,6 @@ impl AcpAgent {
         };
         self.sync_approval_entry(&sid_str);
 
-        // 本地 `/compact` 命令按 ACP v2 规范也走完整 `user_message` -> `running` -> `idle`。
         if let Some(focus) = parse_compact_command(&parsed.text) {
             let meta = serde_json::json!({ ACP_MESSAGE_ID_META_KEY: message_id.0.as_ref() });
             session.append(SessionEvent::user_with_metadata(
@@ -918,8 +910,6 @@ impl AcpAgent {
             });
         }
 
-        // 普通对话回合：通过 `InsertionWaiters` 在 `AgentLoop` 写入用户消息瞬间返回 `messageId`，
-        // 同时先发射 `running` 状态并后台执行完整回合。
         let msg_id_str = message_id.0.to_string();
         let insert_rx = self.insertion_waiters.register(msg_id_str.clone());
         let run_opts = RunOptions {
@@ -952,7 +942,6 @@ impl AcpAgent {
                     .await
             });
 
-            // 等待用户消息落盘事件（或回合提前异常退出）。
             let inserted = insert_rx.await.is_ok();
             if !inserted {
                 let err = match turn_handle.await {
@@ -1394,7 +1383,6 @@ pub async fn run_acp(cfg: AcpCliConfig) -> std::result::Result<(), String> {
                                 });
                             }
 
-                            // 步间窗口刚好关闭，退化为有序排队等待下一轮插入。
                             agent.insertion_waiters.cancel_waiter(&msg_id_str);
                             let (ticket, cancel_epoch) = {
                                 let mut guard = agent.sessions.lock().unwrap();

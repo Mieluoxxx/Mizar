@@ -1,8 +1,3 @@
-//! 终端超链接元数据、URL 安全清洗、屏幕点击命中索引与 Hover 叠绘。
-//!
-//! 链接元数据与可见文本严格分离，不向 `ratatui::Buffer` cell 写入任何 OSC 8 转义字节，
-//! 以免破坏列宽计算、宽字符对齐与鼠标划词复制结果。
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -12,10 +7,8 @@ use ratatui::style::Modifier;
 
 use crate::theme::Theme;
 
-/// 单个超链接目标的最大字节数上限，防止异常长序列撑爆终端解析缓冲。
 pub const MAX_HYPERLINK_URL_BYTES: usize = 2048;
 
-/// 单行内的超链接列区间（相对于该行首列的显示列偏移 `[col_start, col_end)`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineLink {
     pub col_start: u16,
@@ -49,7 +42,6 @@ impl LineLink {
     }
 }
 
-/// 投影到终端屏幕绝对坐标后的单行超链接命中段。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenLinkHit {
     pub row: u16,
@@ -59,7 +51,6 @@ pub struct ScreenLinkHit {
     pub group_id: u64,
 }
 
-/// 每帧重建的屏幕超链接索引，同时服务于鼠标 Hover/Click 命中与后端 OSC 8 发射。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ScreenLinkMap {
     pub hits: Vec<ScreenLinkHit>,
@@ -74,7 +65,6 @@ impl ScreenLinkMap {
         self.hits.is_empty()
     }
 
-    /// 登记一行可见文本中的超链接区间，按 `[0, max_w)` 裁剪并平移至屏幕坐标 `(x_offset, row)`。
     pub fn push_line_links(
         &mut self,
         row: u16,
@@ -143,7 +133,6 @@ impl ScreenLinkMap {
         self.hits.iter().filter(move |h| h.group_id == group_id)
     }
 
-    /// 按行有序归并找出两帧之间超链接归属发生变化的屏幕坐标，跳过整行未变区域避免全屏展开。
     pub fn diff_changed_cells(&self, prev: &ScreenLinkMap, area: Rect) -> Vec<(u16, u16)> {
         if self.hits == prev.hits || area.width == 0 || area.height == 0 {
             return Vec::new();
@@ -219,9 +208,6 @@ impl ScreenLinkMap {
     }
 }
 
-/// 校验并清洗超链接目标：
-/// - 拒绝控制字符（防止 OSC 8 终端转义注入）及超长 URL；
-/// - 仅放行安全 scheme：`http://`、`https://`、`mailto:` 与本地 `file:///`（拒绝远程 host/UNC）。
 pub fn sanitize_link_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_HYPERLINK_URL_BYTES {
@@ -231,7 +217,6 @@ pub fn sanitize_link_url(raw: &str) -> Option<String> {
         return None;
     }
 
-    // 尖括号目标允许含空格，统一百分号编码以避免破坏 OSC 8 或系统打开器解析。
     let encoded = if trimmed.contains(' ') {
         trimmed.replace(' ', "%20")
     } else {
@@ -290,7 +275,6 @@ pub fn sanitize_link_url(raw: &str) -> Option<String> {
             Some(encoded)
         }
         "file" => {
-            // 仅允许本地 file:/// 或 file://localhost/，阻断远程 authority/UNC 凭据泄漏。
             parse_local_file_path(&encoded)?;
             Some(encoded)
         }
@@ -298,7 +282,6 @@ pub fn sanitize_link_url(raw: &str) -> Option<String> {
     }
 }
 
-/// 将已校验的本地 `file://` URI 解码为本地文件系统路径（自动剥离 `#L10-L20` 等片段与查询串）。
 pub fn parse_local_file_path(url: &str) -> Option<PathBuf> {
     let (scheme, rest) = url.split_once(':')?;
     if !scheme.eq_ignore_ascii_case("file") {
@@ -363,8 +346,6 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// 从 `http://` 或 `https://` 起始位置扫描裸 URL 的结束字节偏移，
-/// 自动剔除句尾中英文标点与不平衡外层右括号。
 pub fn find_bare_url_end(s: &str) -> usize {
     let mut end = 0usize;
     for (idx, ch) in s.char_indices() {
@@ -407,7 +388,6 @@ fn count_byte(s: &str, needle: u8) -> usize {
     s.bytes().filter(|&b| b == needle).count()
 }
 
-/// 在当前帧 `Buffer` 上叠绘 Hover 中的超链接高亮（同 `group_id` 跨行联动）。
 pub fn paint_link_hover_overlay(
     buf: &mut Buffer,
     link_map: &ScreenLinkMap,

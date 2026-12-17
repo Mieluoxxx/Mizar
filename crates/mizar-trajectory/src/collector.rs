@@ -1,9 +1,3 @@
-//! 轨迹采集服务 `ctx.trajectory`（`TrajectoryRuntime`）。
-//!
-//! 对已接入 `SessionStore` 的会话直接以 `Session` 作为唯一权威事实源（支持从 JSONL
-//! 持久化历史重建完整轨迹报告与导出，不再在内存中双份缓存大文本载荷）；
-//! 当未挂载 `SessionStore`（如独立的工具级单元测试）时，仍保留轻量内存缓冲作为兜底。
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::Write;
@@ -53,7 +47,6 @@ pub struct TrajectoryAnomalyEvent {
 #[derive(Debug, Clone, Default)]
 pub struct TrajectoryConfig {
     pub detector: DetectorConfig,
-    /// 可选：将每条轨迹事件实时追加写入 `{export_dir}/{session_id}.jsonl`。
     pub export_dir: Option<PathBuf>,
 }
 
@@ -285,7 +278,6 @@ fn project_entry(session_id: &str, entry: &SessionEntry) -> Option<ProjectedEntr
     })))
 }
 
-/// 将任意 `SessionEntry` 切片映射为 `Vec<TraceEvent>`（单源派生，不额外复制底层存储）。
 pub fn trace_events_from_entries(session_id: &str, entries: &[SessionEntry]) -> Vec<TraceEvent> {
     let mut blocked_ids = HashSet::new();
     let mut out = Vec::with_capacity(entries.len());
@@ -297,21 +289,18 @@ pub fn trace_events_from_entries(session_id: &str, entries: &[SessionEntry]) -> 
     out
 }
 
-/// 从 `Session` 的完整只追加日志派生轨迹事件流。
 pub fn trace_events_from_session(session: &Session) -> Vec<TraceEvent> {
     session.with_all_entries(|entries| trace_events_from_entries(&session.id, entries))
 }
 
 #[derive(Default)]
 struct SessionTraceBuffer {
-    /// 仅在没有对应 `SessionStore` 管理会话时（独立工具/事件测试）使用的内存事件缓冲。
     standalone_events: Vec<TraceEvent>,
     current_turn: u64,
     current_step: usize,
     pending_tool_calls: VecDeque<(String, String)>,
     blocked_tool_calls: HashSet<String>,
     emitted_finding_keys: HashSet<(String, Option<u64>)>,
-    /// 增量折叠/检测工作区（避免每次 `evaluate_and_emit_new_findings` / `inspect` 从头重扫全会话）。
     inc_mode_managed: bool,
     inc_last_entry_count: usize,
     managed_session: Weak<Session>,
@@ -439,7 +428,6 @@ impl TrajectoryRuntime {
             .and_then(|s| s.get(session_id))
     }
 
-    /// 以短锁增量同步受 `Session` 管理的轨迹状态，仅复制并折叠新增条目切片。
     fn sync_managed_session(&self, session: &Arc<Session>) {
         let source = Arc::downgrade(session);
         let start = {
@@ -619,13 +607,11 @@ impl TrajectoryRuntime {
             .unwrap_or_default()
     }
 
-    /// 对指定会话（内存激活或 JSONL 持久化历史）做一次完整轨迹折叠、时间轴投影与异常检测。
     pub fn inspect(&self, session_id: &str, mode: TimelineMode) -> Option<TrajectoryReport> {
         self.inspect_shared(session_id, mode)
             .map(|report| (*report).clone())
     }
 
-    /// 复用同一版本与时间轴模式的完整报告；引用在下一次记录回填后仍是原版本的快照。
     pub fn inspect_shared(
         &self,
         session_id: &str,
@@ -662,7 +648,6 @@ impl TrajectoryRuntime {
             timeline,
             findings,
         });
-        // 折叠期间可能已卸载或重新加载同一 ID。按 buffers → reports 的顺序核对来源再发布。
         let buffers = self.buffers.lock().unwrap();
         if !buffers
             .get(session_id)
@@ -696,7 +681,6 @@ impl TrajectoryRuntime {
         Some(report)
     }
 
-    /// 仅返回当前告警，保留在线守卫去重与尚未闭合的尾链。
     pub fn findings_only(&self, session_id: &str) -> Vec<AnomalyFinding> {
         self.with_synced_buffer(session_id, |buf| {
             let folder = buf.inc_folder.as_ref().expect("folder initialized");
@@ -708,7 +692,6 @@ impl TrajectoryRuntime {
         .unwrap_or_default()
     }
 
-    /// 读取整场会话的统计与告警计数。
     pub fn summary(&self, session_id: &str) -> Option<TrajectoryStatsSummary> {
         self.with_synced_buffer(session_id, |buf| {
             let folder = buf.inc_folder.as_ref().expect("folder initialized");
@@ -726,7 +709,6 @@ impl TrajectoryRuntime {
         })
     }
 
-    /// 纯离线分析：对任意传入的 `TraceEvent` 切片运行折叠 + 时间轴 + 异常检测。
     pub fn inspect_events(
         &self,
         session_id: &str,
@@ -752,7 +734,6 @@ impl TrajectoryRuntime {
         let mut summaries = Vec::new();
         let mut seen = HashSet::new();
 
-        // 1. 优先汇总内存活跃 Session（通过增量折叠器直接汇总统计与异常，无需重算时间轴）
         if let Some(store) = self.ctx.get::<SessionStore>("sessions") {
             for s in store.list() {
                 if !seen.insert(s.id.clone()) {
@@ -764,7 +745,6 @@ impl TrajectoryRuntime {
             }
         }
 
-        // 2. 补充仅存在于持久化后端的历史会话（不把冷会话全部灌入内存缓存）
         if let Some(backend) = self.ctx.session_persistence()
             && let Ok(headers) = backend.list_sessions(&SessionListQuery {
                 cwd: None,
@@ -799,7 +779,6 @@ impl TrajectoryRuntime {
             }
         }
 
-        // 3. 补充独立事件模式缓冲
         let standalone_ids: Vec<String> = {
             let buffers = self.buffers.lock().unwrap();
             buffers
@@ -818,7 +797,6 @@ impl TrajectoryRuntime {
         summaries
     }
 
-    /// 导出某会话的 JSONL 格式轨迹文本。
     pub fn export_jsonl(&self, session_id: &str) -> Option<String> {
         let events = if let Some(session) = self.resolve_session(session_id) {
             trace_events_from_session(&session)
@@ -836,7 +814,6 @@ impl TrajectoryRuntime {
         Some(out)
     }
 
-    /// 构造某会话的完整结构化导出对象 `TrajectoryExport`（优先从权威 `Session` 提取原始记录）。
     pub fn build_trace_export(
         &self,
         session_id: &str,
@@ -856,7 +833,6 @@ impl TrajectoryRuntime {
         build_trajectory_export(report, None, meta, max_result_chars)
     }
 
-    /// 解析 JSONL 文本为 `Vec<TraceEvent>`，供离线检验使用。
     pub fn parse_jsonl(input: &str) -> Result<Vec<TraceEvent>, String> {
         let mut events = Vec::new();
         for (idx, raw_line) in input.lines().enumerate() {

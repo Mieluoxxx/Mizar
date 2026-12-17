@@ -333,7 +333,6 @@ export function getGroupTitleForSlug(
   );
 }
 
-/** 统一使用手册内线性前后翻页（PREVIOUS / NEXT）。 */
 export function getPagination(
   slug: string,
   locale: Locale = 'zh',

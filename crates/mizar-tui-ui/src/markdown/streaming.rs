@@ -1,5 +1,3 @@
-//! 围栏代码块状态机与流式增量 Markdown 渲染器。
-
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
@@ -119,14 +117,12 @@ impl Fence {
     }
 }
 
-/// Commit stable rows incrementally. A Mermaid fence stays in source form until closed.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct StreamingMarkdown {
     scanned: usize,
     line_start: usize,
     committed: usize,
     fence: Option<Fence>,
-    // Body byte offset and first rendered row of an open Mermaid fence.
     mermaid_start: Option<(usize, usize)>,
     pending_header: Option<std::ops::Range<usize>>,
     in_table: bool,
@@ -136,7 +132,6 @@ pub(crate) struct StreamingMarkdown {
     tail: Vec<RenderedLine>,
     tail_start: usize,
     table: Option<super::table::StreamingTable>,
-    // 临时分块预览的字节位置、已绘制行数和链接组号。
     preview: (usize, usize, u32),
 }
 
@@ -153,8 +148,6 @@ impl StreamingMarkdown {
             .map_or_else(|| &self.tail[row - start], |(_, rows)| &rows[row - start])
     }
 
-    // The open fence was streamed as ordinary code. Replace just those rows
-    // when its closing delimiter is complete, even across multiple updates.
     fn truncate_rows(&mut self, rows: &mut Vec<RenderedLine>, keep: usize) {
         let committed = self.blocks.last().map_or(0, |b| b.0);
         if keep >= committed {
@@ -174,7 +167,6 @@ impl StreamingMarkdown {
         }
     }
 
-    /// 未闭合的长列表、树或超长单行只重算尾块；闭合或回合结束后走完整语义排版。
     fn update_tail(
         &mut self,
         text: &str,
@@ -331,7 +323,6 @@ impl StreamingMarkdown {
             {
                 self.tree = false;
             }
-            // A later row can still supply a table delimiter, align a list, or continue tree rails.
             if self.pending_header.is_none() && !bullet && !self.tree {
                 safe = end + 1;
             }

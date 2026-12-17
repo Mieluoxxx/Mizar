@@ -1,5 +1,3 @@
-//! 统计报表、会话/工具/MCP/技能/指令检索、模型切换、轨迹导出与侧栏刷新。
-
 use mizar_client_core::{ui_format, ui_text};
 use std::collections::HashSet;
 

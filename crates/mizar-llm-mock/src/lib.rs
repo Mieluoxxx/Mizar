@@ -1,7 +1,3 @@
-//! 离线假模型（对应 `NamiDSH/packages/llm-mock`）。
-//!
-//! 不需要 API Key，用几条规则模拟「决定调工具 → 拿到结果 → 回答」。
-
 use std::time::Duration;
 
 use futures::channel::mpsc;
@@ -172,7 +168,6 @@ impl LlmAdapter for MockAdapter {
                 None => String::new(),
             };
 
-            // 模拟逐字流式输出
             for ch in reply.chars() {
                 if options.cancel.is_cancelled() {
                     let _ = tx.unbounded_send(Err(LlmError::cancelled()));

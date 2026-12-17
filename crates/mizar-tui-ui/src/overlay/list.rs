@@ -1,5 +1,3 @@
-//! 浮层共享列表导航、模糊过滤与斜杠命令索引。
-
 use mizar_client_core::ui_text;
 use mizar_client_core::{ModelPickerItem, SessionPickerItem, SettingEntry, SkillPickerItem};
 use mizar_llm_types::ReasoningEffort;
@@ -256,7 +254,6 @@ impl HistoryMatches {
     }
 }
 
-/// 可搜索列表选择器的共享按键归约结果。
 pub(super) enum ListNavOutcome {
     Close,
     Moved,
@@ -266,7 +263,6 @@ pub(super) enum ListNavOutcome {
     Unhandled,
 }
 
-/// 统一处理可搜索列表选择器的 `Esc / ↑ / ↓ / Enter / 查询编辑` 导航，消除各选择器重复按键分支。
 pub(super) fn handle_searchable_list_key(
     key: KeyEvent,
     query: &mut String,

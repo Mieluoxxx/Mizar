@@ -1,5 +1,3 @@
-//! 单后台写入线程（Single-Writer）：保障单会话事件顺序落盘、惰性创建与 `flush` 同步屏障。
-
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -198,7 +196,6 @@ impl WriterState {
         let seen = mat.and_then(|m| m.seen_seqs.as_ref());
         let mut added = HashSet::new();
         buf.clear();
-        // Reserve the leading separator. A partial last line needs it in the same write.
         if existing {
             buf.push(b'\n');
         }
@@ -230,7 +227,6 @@ impl WriterState {
                             summary = Some(FileSummary::new(header));
                         }
                         if let Err(error) = push_entry(buf, entry, &self.blobs) {
-                            // Earlier commands in this group would already have committed on their own.
                             if n > 0 {
                                 self.apply_group(id, &commands[..n], buf)?;
                             }
@@ -326,7 +322,6 @@ impl WriterState {
         let mut fresh_header = new_header.clone();
         fresh_header.event_count = 0;
         fresh_header.surface_count = 0;
-        // 按实际复制末序号截断，避免越界 `up_to_seq` 将子会话新条目误纳入继承前缀。
         fresh_header.fork_seq = max_copied_seq;
         fresh_header.sealed_up_to_seq = copied_entries
             .iter()
@@ -373,7 +368,6 @@ impl WriterState {
         let mut write = || -> PersistenceResult<Option<FileStamp>> {
             push_header(&mut bytes, &fresh_header)?;
             for entry in &mut copied_entries {
-                // Drop unreadable references before persisting the child. Keep valid addresses on disk.
                 self.blobs.resolve_images(
                     &mut entry.event,
                     self.logger.as_ref(),
@@ -533,9 +527,6 @@ pub(crate) fn run_indexed_writer(
         leases: HashMap::new(),
     };
     let mut sticky_error: Option<String> = None;
-    // 记录自上次针对该会话 flush 以来发生跨进程写锁冲突的会话 ID：
-    // 即使写入批次与后续 `flush(Some(sid))` 不在同一批到达，也绝不会静默吞掉 `SessionBusy`，
-    // 同时不毒化写线程、不影响其他无锁会话与 `list_sessions`（`flush(None)`）。
     let mut busy_errors: HashSet<String> = HashSet::new();
 
     let mut writes = Vec::with_capacity(MAX_BATCH_COMMANDS);
@@ -562,8 +553,6 @@ pub(crate) fn run_indexed_writer(
             for group in writes.chunk_by(|a, b| {
                 a.append_target().is_some() && a.append_target() == b.append_target()
             }) {
-                // 会话已撞锁后跳过该会话后续写入，直到 Flush/ForkSession 上报清除，
-                // 避免对端回合中途放锁导致前丢后写的半截撕裂日志。
                 if let Some(target) = group[0].append_target()
                     && busy_errors.contains(target)
                 {

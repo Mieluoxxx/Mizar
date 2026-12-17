@@ -1,5 +1,3 @@
-//! `grep` 工具：基于本地 `rg` (`ripgrep --json`) 执行正则/字面量搜索，遵守 `.gitignore`，截断长行与输出。
-
 use serde::{Deserialize, de::IgnoredAny};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -281,7 +279,6 @@ pub fn create_grep_tool(
                             let (short, capped) = truncate_line(clean, GREP_MAX_LINE_LENGTH);
                             let sep = if is_match && !limit_hit { ':' } else { '-' };
                             let formatted = format!("{rel}{sep}{line_num}{sep} {short}");
-                            // 只计算行间换行。超出预算后继续统计匹配，不再拼接正文。
                             let separator = if text.is_empty() { "" } else { "\n" };
                             if text.len() + separator.len() + formatted.len() > DEFAULT_MAX_BYTES {
                                 bytes_truncated = true;

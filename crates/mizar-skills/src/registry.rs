@@ -50,7 +50,6 @@ pub trait SkillProvider: Send + Sync + 'static {
         options: SkillLookupOptions,
     ) -> BoxFuture<'_, Result<SkillProviderObservation, String>>;
 
-    /// Observe a provider once. A missing observation reuses the previous fingerprint's candidates.
     fn observe(
         &self,
         options: SkillLookupOptions,
@@ -109,8 +108,6 @@ struct CachedEntry<V> {
     value: V,
 }
 
-/// 带单调版本号的目录容器：`data` 锁内原子递增 `revision`（`Release`），
-/// 并在释放 `data` 锁后于 `cache` 锁内仅淘汰旧版本缓存，防止跨锁撕裂与陈旧快照写回。
 struct VersionedCatalog<P, R, K, V> {
     cache_max: usize,
     revision: AtomicU64,
@@ -151,7 +148,6 @@ where
         };
         if let Some(rev) = new_rev {
             let mut cache = self.cache.lock().unwrap();
-            // 仅剔除旧版本条目，保留并发期间已基于最新 rev 完成写入的新快照
             cache.retain(|_, entry| entry.revision >= rev);
             (res, true)
         } else {
@@ -409,7 +405,6 @@ impl SkillRegistry {
             }
             let mut rt = self.catalog.snapshot_runtime();
             let mut all_candidates = Vec::new();
-            // 运行时注册 skill（rank = 250）
             rt.sort_by(|a, b| a.definition.summary.name.cmp(&b.definition.summary.name));
             for (idx, entry) in rt.into_iter().enumerate() {
                 let def = entry.definition;
@@ -429,7 +424,6 @@ impl SkillRegistry {
                 });
             }
 
-            // 所有已注册提供方
             for reg in &providers {
                 let Some((_, obs)) = observations.get(&reg.id) else {
                     continue;
@@ -452,7 +446,6 @@ impl SkillRegistry {
                 }
             }
 
-            // 按 rank 升序 -> provider_order 升序 -> local_order 升序去重，先胜出
             all_candidates.sort_by(|a, b| {
                 a.candidate
                     .rank

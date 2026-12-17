@@ -1,5 +1,3 @@
-//! Markdown 块级渲染主循环（标题、列表、引用、围栏代码块、树形导轨、表格与段落）。
-
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -21,7 +19,6 @@ use super::tree::{
 use super::wrap::{wrap_rich_spans_with_prefixes, wrap_styled_spans_rich};
 use super::{InlineCtx, MarkdownView, RenderedLine, RichSpan};
 
-/// 完整富文本 Markdown 渲染（支持表格、语法着色代码块、CJK 加粗修正与 `pi-emphasis` 胶囊/图标）。
 pub fn render_markdown_rich(
     text: &str,
     max_width: usize,
@@ -77,7 +74,6 @@ pub(crate) fn render_with_view(
         let raw_line = lines[idx];
         let trimmed = raw_line.trim_start();
 
-        // 1. 围栏代码块（``` 或 ~~~）
         if let Some(fence) = Fence::open(trimmed, view) {
             tree_rails.clear();
             let offset = |i: usize| lines[i].as_ptr() as usize - text.as_ptr() as usize;
@@ -108,7 +104,6 @@ pub(crate) fn render_with_view(
             continue;
         }
 
-        // 2. GFM 表格（表头含 `|` 且下一行匹配分割线）
         if idx + 1 < lines.len() && is_table_pair(lines[idx], lines[idx + 1]) {
             tree_rails.clear();
             let start = idx;
@@ -123,7 +118,6 @@ pub(crate) fn render_with_view(
             continue;
         }
 
-        // 3. 空行（若处于未闭合的树分支作用域中，按前瞻行决定是否续画竖脊）
         if raw_line.trim().is_empty() {
             let mut end = idx + 1;
             while end < lines.len() && lines[end].trim().is_empty() {
@@ -144,7 +138,6 @@ pub(crate) fn render_with_view(
             continue;
         }
 
-        // 4. 分割线
         if is_horizontal_rule(trimmed) {
             tree_rails.clear();
             let rule = "─".repeat(width.min(48));
@@ -155,7 +148,6 @@ pub(crate) fn render_with_view(
             continue;
         }
 
-        // 5. 标题
         if let Some((level, heading)) = parse_heading_level(trimmed) {
             tree_rails.clear();
             let unwrapped = heading
@@ -181,7 +173,6 @@ pub(crate) fn render_with_view(
             continue;
         }
 
-        // 5.5 树形行与带 `│` 前缀行（支持 `**├── ...**` 外层粗体剥离、状态栈维护及子列表归位）
         if let Some(tree_line) = parse_tree_line(raw_line) {
             match tree_line.kind {
                 TreeKind::Branch { depth, is_open } => {
@@ -253,7 +244,6 @@ pub(crate) fn render_with_view(
             continue;
         }
 
-        // 6. 无序列表（若处于活跃树作用域内，自动补齐外层 `│  ` 竖脊并对齐所属层级；成组 `key — desc` 对齐）
         if let Some(rest) = strip_unordered_bullet(trimmed) {
             let indent_cols = raw_line.len() - trimmed.len();
             let rail_span = (!tree_rails.is_empty())
@@ -272,7 +262,6 @@ pub(crate) fn render_with_view(
             continue;
         }
 
-        // 7. 有序列表
         if let Some((num_prefix, rest)) = parse_ordered_list(trimmed) {
             let indent_cols = raw_line.len() - trimmed.len();
             let mut first_prefixes = Vec::new();
@@ -303,7 +292,6 @@ pub(crate) fn render_with_view(
             continue;
         }
 
-        // 8. 引用行
         if let Some(quoted) = trimmed.strip_prefix("> ") {
             tree_rails.clear();
             let bar = Span::styled("▎ ", dim_style);
@@ -319,7 +307,6 @@ pub(crate) fn render_with_view(
             continue;
         }
 
-        // 9. 普通段落（树作用域下缩进≥2格的纯文本视为无短横线树子行，否则退出树作用域）
         if !tree_rails.is_empty() {
             let indent_cols = raw_line.len() - trimmed.len();
             if indent_cols >= 2 {
@@ -354,8 +341,6 @@ pub(crate) fn render_with_view(
     out
 }
 
-/// 若顶级段落以工作模式胶囊（如 `[[Investigate]]` 或去重后的 `**Investigate** [[Investigate]]`）开头
-/// 且后续正文超出单行宽度，将模式胶囊独立成标题行，避免长段中文/英文正文粘连在胶囊末尾。
 fn split_leading_mode_pill_paragraph(
     raw_line: &str,
     base: Style,

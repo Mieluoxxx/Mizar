@@ -1,8 +1,3 @@
-//! Agent 循环（对应 `NamiDSH/packages/agent-loop`）。
-//!
-//! Agent 循环本身也只是一个插件。它不知道模型是哪家、有哪些工具，只认四个服务名：
-//! `llm`、`tools`、`sessions`、`systemPrompt`。
-
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -139,7 +134,6 @@ pub struct AgentStatusEvent {
     pub status: AgentStatus,
 }
 
-/// 在首轮用户消息落盘前派发（紧随 `<environment_context>` 之后），允许技能等模块按 Turn-0 严格顺序前置注入上下文。
 #[derive(Clone)]
 pub struct AgentPrepareTurnEvent {
     pub session: Arc<Session>,
@@ -148,7 +142,6 @@ pub struct AgentPrepareTurnEvent {
     pub cancel: CancellationToken,
 }
 
-/// 步前插件可写入的单步请求指令（如强制交接时指定 `tool_choice` 并临时关闭 reasoning）。
 #[derive(Debug, Clone, Default)]
 pub struct StepDirectives {
     pub tool_choice: Option<mizar_llm::ToolChoice>,
@@ -166,7 +159,6 @@ pub struct AgentPreStepEvent {
     pub cancel: CancellationToken,
 }
 
-/// 单步内一次工具调用的执行观测摘要，随 `EVENT_AGENT_POST_TOOLS` 广播给步级后处理插件。
 #[derive(Debug, Clone)]
 pub struct StepToolOutcome {
     pub call_id: String,
@@ -175,11 +167,9 @@ pub struct StepToolOutcome {
     pub is_error: bool,
     pub blocked: bool,
     pub skip_repeat_count: bool,
-    /// 仅在 `is_error == true` 时保留截断后的错误正文摘要，供空转守卫做错误族归一化。
     pub error_summary: Option<String>,
 }
 
-/// 当单步所有工具批次执行完毕、结果全部落盘后派发（供 `handoff` 原子封存与步级空转守卫观测）。
 #[derive(Clone)]
 pub struct AgentPostToolsEvent {
     pub session: Arc<Session>,
@@ -190,7 +180,6 @@ pub struct AgentPostToolsEvent {
     pub outcomes: Vec<StepToolOutcome>,
 }
 
-/// 当模型调用遭遇上下文窗口溢出或隐性连续截断时发出（`serial` 派发，返回 `Some(true)` 表示已释放空间并允许当前步重试）。
 #[derive(Clone)]
 pub struct AgentContextOverflowEvent {
     pub session: Arc<Session>,
@@ -256,13 +245,11 @@ pub struct AgentToolUpdateEvent {
     pub details: Option<Value>,
 }
 
-/// 用户插话成功入队后广播（在释放队列锁之后），供 `job.wait` 唤醒等待者。
 #[derive(Clone)]
 pub struct AgentSteerEvent {
     pub session_id: String,
 }
 
-/// 回合提前结束（报错、取消、让出或达到步数上限）时退回尚未注入的步间插话，防止用户输入静默丢失。
 #[derive(Clone)]
 pub struct AgentSteerReturnedEvent {
     pub session: Arc<Session>,
@@ -357,18 +344,14 @@ pub struct AgentStepEndEvent {
     pub model: Option<String>,
     pub outcome: StepOutcome,
     pub usage: Option<TokenUsage>,
-    /// 最后一次模型调用的实际起止时间，排除重试退避、会话写入与事件回调。
     pub request_ms: Option<std::ops::Range<u128>>,
     pub ts_ms: u128,
 }
 
 #[derive(Debug, Clone)]
 pub struct AgentLoopConfig {
-    /// 用哪个适配器，默认第一个注册的。
     pub provider: Option<String>,
     pub model: Option<String>,
-    /// 单轮最大工具步数上限；默认 `None` 表示不限步数（与 pi / deepseek-harness 一致），
-    /// 靠模型自然收敛、重复工具守卫与 `CancellationToken` 控制终止。
     pub max_steps: Option<usize>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
@@ -392,7 +375,6 @@ impl Default for AgentLoopConfig {
 
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
-    /// 仅供手势解析的可信输入；外部管道数据仍原样进入消息。
     pub prepare_input: Option<String>,
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -404,7 +386,6 @@ pub struct RunOptions {
     pub metadata: Option<Value>,
 }
 
-/// 活跃回合进行中提交的步间插话输入（由 `AgentLoop::steer` 投递）。
 #[derive(Debug, Clone)]
 pub struct SteerInput {
     pub input: String,
@@ -412,7 +393,6 @@ pub struct SteerInput {
     pub metadata: Option<Value>,
 }
 
-/// 单轮执行收尾报告（供 CLI / 评测精确判定收敛原因与最后一步结果）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnRunReport {
     pub usage: TokenUsage,
@@ -424,11 +404,8 @@ pub struct TurnRunReport {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoverableTurn {
-    /// 可恢复的原回合号（运行时控制恢复时沿用，不创建新 Turn）。
     pub turn: u64,
-    /// 该回合已执行到的最大步数（恢复后步骤号从此续接）。
     pub last_step: usize,
-    /// 中断前已写入会话但尚未落盘 `ToolResult` 的悬空工具调用。
     pub unconfirmed_tool_calls: Vec<ToolCall>,
 }
 
@@ -551,7 +528,6 @@ impl SessionLockGuard {
             .unwrap_or_default()
     }
 
-    /// 原子检查：若存在已接受的 steer 则取出并继续循环；否则立刻关闭 steer 接收窗口（仍保留会话运行锁直至 flush 完成）。
     fn try_finish_or_drain(&self) -> Option<Vec<SteerInput>> {
         let mut active = self.active_sessions.lock().unwrap();
         if let Some(st) = active.get_mut(&self.session_id) {
@@ -645,7 +621,6 @@ impl TurnGuard {
 
 impl Drop for TurnGuard {
     fn drop(&mut self) {
-        // 展开栈时不再调用可能重入或 panic 的事件监听器；独立资源守卫仍会释放。
         if std::thread::panicking() {
             return;
         }
@@ -810,7 +785,6 @@ impl StepGuard {
                     self.align_tool_draft_id(draft, id);
                     draft.call_id = id.to_owned();
                 } else if draft.call_id.is_empty() {
-                    // 块索引会跨步复用，临时标识必须限定在本会话的当前步骤。
                     draft.call_id = format!(
                         "draft:{}:{}:{}:{index}",
                         self.session.id, self.turn, self.step
@@ -898,11 +872,9 @@ impl StepGuard {
 
 impl Drop for StepGuard {
     fn drop(&mut self) {
-        // 展开栈时不再调用可能重入或 panic 的事件监听器；独立资源守卫仍会释放。
         if std::thread::panicking() {
             return;
         }
-        // 用量是本次请求的累计快照，只有最终尝试才能计入本步。
         if let Some(usage) = self.usage {
             self.ctx.emit(
                 EVENT_AGENT_USAGE,
@@ -1003,7 +975,6 @@ impl AgentLoop {
         })
     }
 
-    /// 等待类工具先订阅插话事件，再复查队列以覆盖订阅前已入队的消息。
     pub fn has_pending_steer(&self, session_id: &str) -> bool {
         self.active_sessions
             .lock()
@@ -1012,7 +983,6 @@ impl AgentLoop {
             .is_some_and(|s| !s.steers.is_empty())
     }
 
-    /// 向正在执行的会话投递步间插话消息；仅当会话活跃且尚未进入收尾阶段时返回 `true`。
     pub fn steer(&self, session_id: &str, msg: SteerInput) -> bool {
         let mut active = self.active_sessions.lock().unwrap();
         let Some(state) = active.get_mut(session_id) else {
@@ -1032,7 +1002,6 @@ impl AgentLoop {
         true
     }
 
-    /// 精准取消单个正在执行的工具调用（不影响同批次其他并行工具或整轮会话）。
     pub fn cancel_tool_call(&self, session_id: &str, tool_call_id: &str) -> bool {
         let map = self.active_tool_cancels.lock().unwrap();
         let Some(token) = map.get(&(session_id.to_owned(), tool_call_id.to_owned())) else {
@@ -1042,10 +1011,6 @@ impl AgentLoop {
         true
     }
 
-    /// 检查会话末尾是否处于「意外中断且可恢复」状态。
-    ///
-    /// 仅当最后一轮以 `error` 结束或进程异常退出留下未闭合 `TurnStart`，且可见历史仍保留
-    /// 待推进上下文（用户输入、已提交工具结果或待核实的悬空工具调用）时返回 `Some`。
     pub fn inspect_recoverable_turn(session: &Session) -> Option<RecoverableTurn> {
         session.with_visible_projection(|log, visible_indices, _, _, _| {
             let mut last_turn_start: Option<(usize, u64)> = None;
@@ -1142,8 +1107,6 @@ impl AgentLoop {
         })
     }
 
-    /// 跑一次：用户输入 → [调模型 → 有工具调用就执行 → 结果写回会话 → 再调模型] → 最终回答。
-    /// 过程中发出 `agent/*` 事件，网页端、TUI 和轨迹检测插件靠它们拿到实时流和生命周期边界。
     pub async fn run(
         &self,
         session: Arc<Session>,
@@ -1154,7 +1117,6 @@ impl AgentLoop {
             .await
     }
 
-    /// 与 [`Self::run`] 相同，但允许在单次调用时覆盖 `provider`、`model`、`reasoning_effort` 等参数。
     pub async fn run_with_options(
         &self,
         session: Arc<Session>,
@@ -1167,7 +1129,6 @@ impl AgentLoop {
             .map(|report| report.text)
     }
 
-    /// 执行一轮对话并返回完整收尾报告（含终止原因与最后一步结果），供无头模式判定退出码。
     pub async fn run_with_report(
         &self,
         session: Arc<Session>,
@@ -1179,7 +1140,6 @@ impl AgentLoop {
             .await
     }
 
-    /// 运行时恢复控制：沿用意外中断的原 `turn` 与既有上下文继续推进，不插入用户消息也不创建新 Turn。
     pub async fn resume_turn_with_options(
         &self,
         session: Arc<Session>,
@@ -1191,7 +1151,6 @@ impl AgentLoop {
             .map(|report| report.text)
     }
 
-    /// 运行时恢复控制并返回完整收尾报告。
     pub async fn resume_turn_with_report(
         &self,
         session: Arc<Session>,
@@ -1327,8 +1286,6 @@ impl AgentLoop {
                     return Err(AgentError::Llm(LlmError::cancelled()));
                 }
                 ensure_environment_context(&session);
-                // 若上次进程/循环在工具执行中途崩溃，绝不自动重放未确认的工具调用；
-                // 为悬空调用写入明确诊断结果，交由模型先核实当前状态再决定是否重试。
                 for pending in &recovery.unconfirmed_tool_calls {
                     let diag = tool_call_diagnostic(
                         "tool.interrupted_unconfirmed",
@@ -1470,7 +1427,6 @@ impl AgentLoop {
             let mut mid_thinking_retries = 0;
             let mut recovered_overflow = false;
             let (usage, finish_reason, blocks, replay, text, calls) = 'attempt: loop {
-                // 重试也消耗请求预算，但沿用原步骤的事件编号。
                 requests += 1;
                 let landing = requests >= 2 && max_steps == Some(requests);
                 let final_attempt =
@@ -1487,7 +1443,6 @@ impl AgentLoop {
                     .into(),
                 );
                 messages.extend_from_slice(history.messages());
-                // 仅追加到请求副本，既不污染历史，也不改动工具声明和前缀。
                 if is_resume && steps_executed == 1 {
                     messages.push(Message::user(RESUME_INTERRUPTED_REMINDER).into());
                 }
@@ -1580,7 +1535,6 @@ impl AgentLoop {
                     && !recovered_overflow
                     && overflow_recoveries_this_turn < 3
                     && let Some(delay) = overflow_delay
-                    // 压缩可能立即调用同一网关，等待应从收到溢出响应开始。
                     && (delay.is_zero() || sleep_cancellable(delay, &cancel).await.is_ok())
                     && self
                         .ctx
@@ -1609,7 +1563,6 @@ impl AgentLoop {
                     overflow_recoveries_this_turn += 1;
                     consecutive_short_cutoffs = 0;
                     self.set_short_cutoffs(&session.id, 0);
-                    // 压缩会改变可见历史并重置工具激活态，系统提示与声明工具必须同步自同一轮压缩之后刷新。
                     prompt_text = build_prompt();
                     history.refresh(&session);
                     tool_list = tools.list_declared(Some(&session.id));
@@ -1619,7 +1572,6 @@ impl AgentLoop {
                     && let Some(err) = &error
                     && let RetryDecision::Wait(delay) = retry.decide(err, step_retries)
                 {
-                    // 普通重试复用同一步的冻结快照，步间插话只在下一步生效。
                     Some((delay, err.code.as_str()))
                 } else {
                     None
@@ -1644,7 +1596,6 @@ impl AgentLoop {
                 }
                 if let Some(err) = error {
                     if err.code == LlmErrorCode::Cancelled {
-                        // 中断时尚未生成完整的内容不写入会话上下文，保证空 Enter 恢复时上下文干净一致。
                         step_guard.finish(StepOutcome::Cancelled, usage);
                         turn_guard.set_reason(TurnEndReason::Cancelled);
                     } else {
@@ -1665,7 +1616,6 @@ impl AgentLoop {
                     0
                 };
                 self.set_short_cutoffs(&session.id, consecutive_short_cutoffs);
-                // 只有增量而没有闭块的协议会由组装器补全标识，调用顺序与块索引一致。
                 for (draft, call) in progress.tool_drafts.values().zip(&calls) {
                     step_guard.align_tool_draft_id(draft, &call.id);
                 }
@@ -1678,7 +1628,6 @@ impl AgentLoop {
             let exhausted = max_steps == Some(requests);
             let landing = exhausted && requests >= 2;
             if landing && !calls.is_empty() {
-                // 不持久化被拒绝的工具块及其协议回放，避免下一轮缺少配对结果。
                 flush_interrupted_assistant(&session, blocks, usage);
             } else {
                 session.append(SessionEvent::Assistant {
@@ -1946,7 +1895,6 @@ impl AgentLoop {
                 },
             );
             let args = if !declared_names.contains(call.name.as_str()) {
-                // 直调工具必须在当前请求实际公布的 allowlist 内，防止绕过按需暴露直接调用隐藏/未激活工具。
                 Err(tool_call_diagnostic(
                     "tool.not_allowed",
                     format!("Tool '{}' is not active in the current session", call.name),
@@ -1962,7 +1910,6 @@ impl AgentLoop {
                 }))
             } else {
                 parse_tool_arguments(&call.name, &call.arguments).map_err(|msg| {
-                    // 畸形工具参数不再吞成 `{}`，直接返回校验错误供模型自我修正重试。
                     tool_call_diagnostic("tool.invalid_args", msg, &session.id, call)
                         .with_retryable(true)
                         .with_hint(

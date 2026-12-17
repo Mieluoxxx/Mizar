@@ -1,5 +1,3 @@
-//! 基于宽容单会话 JSONL（按 `cwd` 分桶、惰性落盘与 Blob 图片外置）的 `SessionPersistence` 实现与 Cordis 插件。
-
 pub mod blob;
 pub mod format;
 mod history;
@@ -177,7 +175,6 @@ impl JsonlSessionPersistence {
         reply_rx.recv().map_err(|_| PersistenceError::Closed)?
     }
 
-    // 唯一匹配时直接解析目标文件，不为取得路径额外完整扫描一次。重复 ID 仍选最新会话。
     fn flushed_path(&self, id: &str) -> PersistenceResult<Option<PathBuf>> {
         validate_session_id(id)?;
         self.flush(Some(id))?;
@@ -363,7 +360,6 @@ impl SessionPersistence for JsonlSessionPersistence {
     }
 }
 
-/// 将 `JsonlSessionPersistence` 作为 Cordis 插件挂载到 `SERVICE_SESSION_PERSISTENCE`。
 #[derive(Default, Clone, Copy)]
 pub struct JsonlPersistencePlugin;
 

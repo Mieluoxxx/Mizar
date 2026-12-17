@@ -1,13 +1,3 @@
-//! Anthropic Messages 协议适配器。
-//!
-//! 支持 Anthropic 官方 API（`https://api.anthropic.com`）以及兼容 Messages 协议的网关
-//! （如 DeepSeek Anthropic 兼容端点 `https://api.deepseek.com/anthropic`）。
-//! 自动处理：
-//! - `System` 抽取至顶层 `system` 字段
-//! - 连续 `Tool` 结果折叠进 `role: "user"` 的 `tool_result` 内容块
-//! - 流式 `message_start` / `content_block_*` / `message_delta` / `message_stop` 状态机
-//! - 思考签名（`signature`）与前缀摘要（`prefixDigest`）绑定，跨模型切换安全降级
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,9 +32,7 @@ pub struct MessagesConfig {
     pub model: String,
     pub default_max_tokens: u32,
     pub anthropic_version: String,
-    /// 为 `true` 时使用 `Authorization: Bearer <key>`，否则使用原生 `x-api-key`。
     pub use_bearer_auth: bool,
-    /// 为 `true` 时发送自适应思考（`thinking.type = "adaptive"` + `output_config.effort`）。
     pub force_adaptive_thinking: bool,
     pub thinking_budget_tokens: Option<u32>,
     pub supports_cache_control_on_tools: bool,
@@ -181,7 +169,6 @@ struct MessagePrefix<'a> {
 impl<'a> MessagePrefix<'a> {
     fn new(system: &'a str, tools: &'a [Value]) -> Self {
         let mut hash = Fnv128::default();
-        // 旧会话摘要使用 serde_json::Map 排序后的顶层键顺序。
         hash.update(br#"{"messages":["#);
         Self {
             hash,
@@ -191,7 +178,6 @@ impl<'a> MessagePrefix<'a> {
         }
     }
 
-    // 仅在追加 assistant 之前或整批结束时调用，此时最后一个 user/tool 合并块也已封口。
     fn digest(&mut self, messages: &WireArray) -> String {
         self.hash.update(&messages.contents()[self.written..]);
         self.written = messages.contents().len();
@@ -205,7 +191,6 @@ impl<'a> MessagePrefix<'a> {
     }
 }
 
-/// 构建 Anthropic Messages 请求体，并返回当前请求的前缀摘要（用于后续签名回放校验）。
 pub fn build_request_body(
     config: &MessagesConfig,
     options: &GenerateOptions,
@@ -361,7 +346,6 @@ fn request_parts(
     }
     let request_prefix_digest = prefix.digest(&wire_messages);
 
-    // 必须在前后摘要算完之后再注入 cache_control，避免缓存策略差异破坏签名 thinking 回放匹配。
     let retention =
         resolve_cache_retention(options.cache_retention.or(config.default_cache_retention));
     let cache_ctrl = (retention != CacheRetention::None).then(|| {
@@ -437,7 +421,6 @@ fn request_parts(
     if !wire_tools.is_empty() {
         body["tools"] = Value::Array(wire_tools);
     }
-    // Anthropic API 禁止强制指定单个工具（type: "tool"）与 thinking 同开。
     if !forced_named_tool && let Some(effort_str) = adaptive_effort {
         body["thinking"] = json!({ "type": "adaptive" });
         body["output_config"] = json!({ "effort": effort_str });
@@ -526,7 +509,6 @@ fn parse_block_index(payload: &Value, err_msg: &str) -> Result<usize, LlmError> 
         .ok_or_else(|| LlmError::malformed(err_msg))
 }
 
-/// Anthropic Messages SSE 状态机解码器。
 pub struct MessagesSseDecoder {
     provider: String,
     model: String,
@@ -829,7 +811,6 @@ impl SseStreamDecoder for MessagesSseDecoder {
                 if let Some(entry) = self.blocks.get_mut(&index)
                     && !entry.closed
                 {
-                    // 截断原因要到 message_delta 才能确定，提前交付工具会泄漏残缺参数。
                     if !matches!(entry.state, BlockKindState::ToolUse { .. })
                         && !emit(StreamChunk::BlockEnd {
                             index,
@@ -940,7 +921,6 @@ impl MessagesAdapter {
         Self::with_model_catalog(config, models, client)
     }
 
-    /// 路由内的各模型目标共享同一快照，目录以 `models` 为准。
     pub fn with_model_catalog(
         mut config: MessagesConfig,
         models: Arc<ModelCatalog>,

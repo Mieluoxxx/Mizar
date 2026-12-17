@@ -1,8 +1,3 @@
-//! Agent 自有只读终端展示流（`terminal_update` / `terminal_output_chunk`）。
-//!
-//! 跨 chunk 处理裸 `\n` → `\r\n` 归一化，避免 pipe 输出在终端模拟器中阶梯错位，
-//! 且保证每个 chunk 独立做 RFC 4648 base64 编码。
-
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 

@@ -1,5 +1,3 @@
-//! 同路径文件写锁队列：同一路径的 `write`/`edit` 操作严格串行，不同文件仍可并发执行。
-
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -12,7 +10,6 @@ struct SlotEntry<L> {
     waiters: usize,
 }
 
-/// 按键串行化的 RAII 租约锁表：正常返回、Future 取消或 panic 均会严格先释放锁再回收空槽位。
 pub(crate) struct KeyedLockTable<K, L> {
     entries: Mutex<HashMap<K, SlotEntry<L>>>,
 }
@@ -56,7 +53,6 @@ impl<K: Eq + std::hash::Hash + Clone, L> SlotLease<'_, K, L> {
 
 impl<K: Eq + std::hash::Hash + Clone, L> Drop for SlotLease<'_, K, L> {
     fn drop(&mut self) {
-        // 先在表锁外卸掉内部锁引用，避免持表锁期间触发外部状态清理
         drop(self.lock.take());
         let mut map = self
             .table
@@ -91,7 +87,6 @@ async fn mutation_queue_key(path: &Path) -> PathBuf {
     if let Ok(canon) = tokio::fs::canonicalize(&lexical).await {
         return canon;
     }
-    // 文件尚未创建时，尝试解析其已存在的最近祖先目录，避免软链接指向同一目录却产生不同 key
     if let (Some(parent), Some(name)) = (lexical.parent(), lexical.file_name())
         && let Ok(canon_parent) = tokio::fs::canonicalize(parent).await
     {
@@ -100,14 +95,12 @@ async fn mutation_queue_key(path: &Path) -> PathBuf {
     lexical
 }
 
-/// 按路径串行化执行文件变更操作。
 pub async fn with_file_mutation_queue<F, Fut, T>(path: &Path, op: F) -> T
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = T>,
 {
     let key = mutation_queue_key(path).await;
-    // 严格先绑定 lease 再获取异步锁：局部变量按逆序 Drop，确保完成、取消或 panic 时均先释放锁再回收表项
     let lease = lock_table().acquire(key, || AsyncMutex::new(()));
     let _guard = lease.lock().lock().await;
     op().await

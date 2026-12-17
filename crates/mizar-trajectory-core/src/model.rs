@@ -1,5 +1,3 @@
-//! 轨迹领域模型：原始边界事件、纯折叠账本记录、全会话统计与检测告警结构。
-
 use mizar_llm_types::{NestedToolCall, TokenUsage, ToolCall};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -97,7 +95,6 @@ pub enum TraceEventKind {
     },
 }
 
-/// 一条带单调序号与毫秒时间戳的权威轨迹事实事件。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TraceEvent {
@@ -107,25 +104,16 @@ pub struct TraceEvent {
     pub kind: TraceEventKind,
 }
 
-/// 全日志统计口径（参考 `deepseek-harness/packages/session/session-stats`）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionStats {
-    /// 至少包含一个已闭合步的轮次数。
     pub turns: u64,
-    /// 已闭合步数（`step/end` 总数）。
     pub steps: u64,
-    /// 失败步骤不会生成助手消息，其模型耗时仍计入总量。
     pub llm_ms: u64,
-    /// 成功配对 `tool/call -> tool/result` 的工具墙钟总耗时（毫秒）。
     pub tool_ms: u64,
-    /// 首 token 延迟总和（毫秒）。
     pub ttft_ms: u64,
-    /// 携带首 token 记录的步数。
     pub ttft_steps: u64,
-    /// 上报用量的步的解码总耗时（毫秒）。
     pub decode_ms: u64,
-    /// 上报用量的步的输出 token 总数。
     pub decode_tokens: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -146,7 +134,6 @@ pub enum RecordKind {
     Anomaly,
 }
 
-/// 轨迹账本中的单条折叠记录（对应 `TrajectoryCellProps`）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TrajectoryRecord {
@@ -171,7 +158,6 @@ pub struct TrajectoryRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nested_calls: Vec<NestedToolCall>,
     pub started_at_ms: Option<u128>,
-    /// 未落定记录保持 `None`，不伪造耗时。
     pub duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttft_ms: Option<u64>,
@@ -217,7 +203,6 @@ pub struct TrajectorySnapshot {
     pub records: Vec<TrajectoryRecord>,
 }
 
-/// 一条轨迹异常检测告警。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TrajectoryFinding {
@@ -285,7 +270,6 @@ pub struct TimelineModel {
     pub turn_boundaries: Vec<TimelineTurnBoundary>,
 }
 
-/// 返回给前端或 CLI 的完整轨迹检测报告。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TrajectoryReport {
@@ -295,7 +279,6 @@ pub struct TrajectoryReport {
     pub findings: Vec<TrajectoryFinding>,
 }
 
-/// 会话列表摘要。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TrajectorySummary {

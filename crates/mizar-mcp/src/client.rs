@@ -1,5 +1,3 @@
-//! MCP 协议客户端会话（`initialize`、`tools/list`、`tools/call`、资源列举与读取）。
-
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;

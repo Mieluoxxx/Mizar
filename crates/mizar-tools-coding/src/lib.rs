@@ -1,5 +1,3 @@
-//! 核心编码工具套件：`read` / `write` / `edit` / `bash` / `grep` / `find`。
-
 pub mod bash;
 pub mod edit;
 pub mod edit_diff;
@@ -38,25 +36,19 @@ pub use write::create_write_tool;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CodingToolsPreset {
-    /// 全部 6 个内置编码工具：`read`、`write`、`edit`、`bash`、`grep`、`find`。
     All,
-    /// `pi` 极简默认 4 件套：`read`、`bash`、`edit`、`write`。
     #[default]
     MinimalCoding,
-    /// 纯只读套件：`read`、`grep`、`find`。
     ReadOnly,
 }
 
 #[derive(Clone)]
 pub struct CodingToolsConfig {
     pub workspace: PathBuf,
-    /// 是否将文件工具（read/write/edit/grep/find）限制在 workspace 目录内部（默认 false，不设审批流）。
     pub restrict_to_workspace: bool,
     pub preset: CodingToolsPreset,
-    /// 是否向 `SystemPrompt` 贡献可用工具与工作目录段落。
     pub inject_system_prompt: bool,
     pub ensure_bin: Option<EnsureBinFn>,
-    /// 是否查找个人配置目录下的托管工具。
     pub managed_bins: bool,
 }
 
@@ -125,7 +117,6 @@ fn build_coding_tools_with_sessions(
     tools
 }
 
-/// 根据当前会话已声明工具构建 `tools_guide` 系统提示词段落（纯英文静态模板）。
 pub fn build_tools_guide(declared: &[ToolRuntimeInfo]) -> String {
     let has = |name: &str| declared.iter().any(|info| info.name == name);
     let mut lines = Vec::new();

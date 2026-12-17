@@ -1,8 +1,3 @@
-//! 事件总线（对应 `packages/cordis/src/events.ts`）。
-//!
-//! 保留全部五种触发方式：`emit` / `parallel` / `serial` / `bail` / `waterfall`。
-//! 所有通过 `ctx.on*` 注册的监听都会作为 Fiber 的 effect 记账，插件卸载时自动摘除。
-
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
@@ -29,13 +24,11 @@ pub enum DispatchMode {
     Waterfall,
 }
 
-/// `internal/plugin` 事件载荷：插件挂载或卸载时发出。
 #[derive(Clone)]
 pub struct InternalPluginEvent {
     pub fiber: Fiber,
 }
 
-/// `internal/status` 事件载荷：插件 Fiber 状态变化时发出。
 #[derive(Clone)]
 pub struct InternalStatusEvent {
     pub fiber: Fiber,
@@ -43,14 +36,12 @@ pub struct InternalStatusEvent {
     pub new_state: FiberState,
 }
 
-/// `internal/service` 事件载荷：服务上线或下线时发出。
 #[derive(Debug, Clone)]
 pub struct InternalServiceEvent {
     pub name: String,
     pub available: bool,
 }
 
-/// `internal/dispatch` 事件载荷：任何非 `internal/` 事件被触发时发出。
 #[derive(Debug, Clone)]
 pub struct InternalDispatchEvent {
     pub mode: DispatchMode,
@@ -59,13 +50,10 @@ pub struct InternalDispatchEvent {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EventOptions {
-    /// 插到同优先级区段之首，而不是之尾。
     pub prepend: bool,
-    /// 调度优先级（数值越小越先执行，默认 `0`）。
     pub priority: i32,
 }
 
-/// `parallel` 模式下收集所有失败 listener 错误的聚合错误。
 #[derive(Debug)]
 pub struct AggregateError {
     pub errors: Vec<BoxError>,
@@ -83,7 +71,6 @@ impl fmt::Display for AggregateError {
 
 impl std::error::Error for AggregateError {}
 
-/// 洋葱模型（`waterfall`）的下一层调用句柄。
 pub struct Next<I, O> {
     func: Box<dyn FnOnce(I) -> O + Send>,
 }
@@ -95,7 +82,6 @@ impl<I, O> Next<I, O> {
         }
     }
 
-    /// 放行并把（可能改写后的）输入传给下一层。
     pub fn call(self, input: I) -> O {
         (self.func)(input)
     }
@@ -150,8 +136,6 @@ impl EventsService {
         }
     }
 
-    /// 取出某个事件的当前监听列表快照，并按需触发 `internal/dispatch`。
-    /// 锁在返回前立即释放，避免监听函数内部再次操作事件总线时死锁。
     fn dispatch(&self, mode: DispatchMode, name: &str) -> Option<Arc<[HookEntry]>> {
         if self.has_internal_dispatch.load(Ordering::Acquire) && !name.starts_with("internal/") {
             self.emit(
@@ -165,7 +149,6 @@ impl EventsService {
         self.hooks.read().unwrap().get(name).cloned()
     }
 
-    /// 广播：同步调用所有监听者，不管返回值。
     pub fn emit<P: Any>(&self, name: &str, payload: P) {
         let any: &dyn Any = &payload;
         let hooks = self.dispatch(DispatchMode::Emit, name);
@@ -178,7 +161,6 @@ impl EventsService {
         }
     }
 
-    /// 同步版 `serial`：按顺序调用，谁返回 `Some(result)` 就停下并返回它。
     pub fn bail<P: Any, R: 'static>(&self, name: &str, payload: P) -> Option<R> {
         let any: &dyn Any = &payload;
         let hooks = self.dispatch(DispatchMode::Bail, name);
@@ -195,7 +177,6 @@ impl EventsService {
         None
     }
 
-    /// 串行异步：逐个 await，谁返回 `Some(result)` 就停下并返回它。
     pub async fn serial<P: Any, R: 'static>(&self, name: &str, payload: P) -> Option<R> {
         let futs: Vec<_> = {
             let any: &dyn Any = &payload;
@@ -220,7 +201,6 @@ impl EventsService {
         None
     }
 
-    /// 并行异步：所有监听者同时跑，全部结束后若有失败则聚合抛出 `AggregateError`。
     pub async fn parallel<P: Any>(&self, name: &str, payload: P) -> Result<(), AggregateError> {
         let futs: Vec<_> = {
             let any: &dyn Any = &payload;
@@ -243,8 +223,6 @@ impl EventsService {
         }
     }
 
-    /// 瀑布（洋葱模型）：`inner` 是最里层的默认实现。
-    /// 每个监听者拿到 `(input, next)`：调用 `next.call(input)` 往里传，不调用即拦截。
     pub fn waterfall<I, O, F>(&self, name: &str, input: I, inner: F) -> O
     where
         I: Send + 'static,
@@ -282,7 +260,6 @@ impl EventsService {
         downcast_waterfall::<O>(current(Box::new(input)), "output", &event_name)
     }
 
-    /// 注册监听（通过 `ctx.fiber().effect(...)` 记账，插件卸载时自动取消）。
     pub(crate) fn register_hook(
         self: &Arc<Self>,
         ctx: &Context,

@@ -1,6 +1,3 @@
-//! 轨迹采集、纯折叠投影、三泳道时间轴、异常检测与重复调用守卫
-//!（参考 `deepseek-harness` `ui-trajectory` / `session-stats` / `repeat-tool-reminder`）。
-
 pub mod collector;
 pub mod export;
 pub mod guard;

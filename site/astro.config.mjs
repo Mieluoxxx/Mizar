@@ -32,7 +32,6 @@ function resolveSiteAndBase() {
 
 const { site, base } = resolveSiteAndBase();
 
-/** 将 MDX 中的站内绝对路径链接自动补全 base 前缀（兼容 GitHub Pages 子路径）。 */
 function rehypeBaseLinks() {
   const prefixHref = (href) => {
     if (

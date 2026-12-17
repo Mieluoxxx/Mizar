@@ -1,5 +1,3 @@
-//! OpenAI Responses 协议适配器（对应 `NamiDSH/packages/llm-responses`）。
-
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -81,12 +79,10 @@ impl Default for ResponsesConfig {
     }
 }
 
-/// 把项目内部统一的 `Message` 翻译成 OpenAI Responses API 的 `input` 条目（不带厂商原生推理签名）。
 pub fn to_wire(message: &Message) -> Vec<Value> {
     to_wire_inner(message, None)
 }
 
-/// 把 `Message` 翻译为 Responses API 的 `input` 条目；若同协议/路由/模型命中且含原生保序输出序列则一并回放。
 pub fn to_wire_with_replay(message: &Message, provider: &str, model: &str) -> Vec<Value> {
     to_wire_inner(message, Some((provider, model)))
 }
@@ -153,7 +149,6 @@ fn to_wire_inner(message: &Message, replay_target: Option<(&str, &str)>) -> Vec<
                 }
             }
 
-            // 跨模型/跨路由或无原生保序回放数据时，仍严格按 blocks 原序输出，且剥离 reasoning 与 fc_* id 避免配对校验错误。
             let mut items = Vec::with_capacity(blocks.len());
             for block in blocks {
                 match block {
@@ -249,7 +244,6 @@ fn clamp_message_id(id: &str) -> String {
     if id.len() <= 64 {
         return id.to_string();
     }
-    // OpenAI Responses 要求 message.id 不超过 64 字符，超长时转为确定性短哈希。
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in id.as_bytes() {
         hash ^= u64::from(*byte);
@@ -284,7 +278,6 @@ fn normalize_reasoning_item(
         obj.insert("encrypted_content".to_string(), json!(enc));
     }
     let mut normalized = Value::Object(obj);
-    // 兼容只靠流式 delta 输出明文思维链、但在 done 快照里留空的 Responses 网关。
     if !has_replayable_reasoning(&normalized)
         && !fallback_text.trim().is_empty()
         && let Some(map) = normalized.as_object_mut()
@@ -533,7 +526,6 @@ fn make_json_schema_node_strict(schema: &mut Value) -> bool {
     true
 }
 
-/// 将工具 JSON Schema 转换为 OpenAI Responses strict 子集；若含不支持关键字则返回 `None` 以便回退非 strict。
 fn make_strict_json_schema(schema: &Value) -> Option<Value> {
     let mut cloned = schema.clone();
     if !make_json_schema_node_strict(&mut cloned) {
@@ -545,7 +537,6 @@ fn make_strict_json_schema(schema: &Value) -> Option<Value> {
     Some(cloned)
 }
 
-// 同一适配器内也可能动态替换工具；以 schema 内容区分，并缓存不支持 strict 的结果。
 #[derive(Default)]
 struct StrictSchemaCache {
     entries: HashMap<Arc<[u8]>, Option<Value>>,
@@ -555,7 +546,6 @@ struct StrictSchemaCache {
 impl StrictSchemaCache {
     fn convert(&mut self, schema: &Value) -> Option<Value> {
         const CAPACITY: usize = 256;
-        // Value 的相等性合并了 -0.0 与 0.0，但 strict 转换应保留原有数字的序列化形式。
         let bytes = serde_json::to_vec(schema).expect("JSON schema is serializable");
         if let Some(cached) = self.entries.get(bytes.as_slice()) {
             return cached.clone();
@@ -624,7 +614,6 @@ fn build_request_body_with(
         if config.use_top_level_instructions {
             body["instructions"] = Value::String(instructions);
         } else {
-            // 对顶层 instructions 不进前缀缓存的路由，内联放在 input[0] 才能稳定命中 Prompt Cache。
             let mut item = json!({ "type": "message", "role": instruction_role });
             item["content"] = Value::String(instructions);
             input.push(item);
@@ -645,7 +634,6 @@ fn build_request_body_with(
                 .then_some((index, &r.response))
         })
         .collect::<Vec<_>>();
-    // 历史只记录生效时的名称，不从旧会话复活已撤销的工具。
     let mut additions = HashMap::<usize, Vec<Value>>::new();
     let mut declared = HashSet::new();
     let mut baseline = None;
@@ -901,7 +889,6 @@ fn classify_incomplete_finish(reason: Option<&str>) -> FinishReason {
     }
 }
 
-/// done 快照可补齐增量，但不能把已收到的坏尾部截成可执行对象。
 fn reconcile_arguments(acc: &mut String, final_args: &str) {
     if acc.is_empty() || final_args.starts_with(acc.as_str()) {
         final_args.clone_into(acc);
@@ -957,7 +944,6 @@ fn emit_completed_block(
     emit(StreamChunk::BlockEnd { index, block })
 }
 
-/// OpenAI Responses SSE 解码器。
 pub struct ResponsesSseDecoder {
     provider: String,
     model: String,
@@ -1130,7 +1116,6 @@ impl ResponsesSseDecoder {
                 if let Some(id) = item_id.filter(|id| !id.is_empty())
                     && slot.item_id().is_some_and(|active| active != id)
                 {
-                    // 同一索引上的另一项不能接收原工具的参数或替它闭合。
                     return Some(
                         self.item_id_to_slot
                             .get(id)
@@ -1660,7 +1645,6 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                                 return Ok(true);
                             }
                             if let Err(err) = validate_function_call(item, &call_id, &name) {
-                                // 只有响应终态才能区分正常的长度截断与上游损坏。
                                 self.tool_error.get_or_insert(err);
                                 return Ok(false);
                             }
@@ -1904,7 +1888,6 @@ impl ResponsesAdapter {
         Self::with_model_catalog(config, models, client)
     }
 
-    /// 路由内的各模型目标共享同一快照，目录以 `models` 为准。
     pub fn with_model_catalog(
         mut config: ResponsesConfig,
         models: Arc<ModelCatalog>,

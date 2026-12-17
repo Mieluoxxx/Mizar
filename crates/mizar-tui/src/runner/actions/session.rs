@@ -1,5 +1,3 @@
-//! 会话新建、恢复、重命名、手动压缩、分叉回溯与分支树查看。
-
 use mizar_client_core::{ui_format, ui_text};
 use std::sync::{Arc, RwLock};
 
@@ -128,9 +126,7 @@ impl ActionCtx<'_> {
                 .handoff_now(Arc::clone(&session), opts, cancel)
                 .await
             {
-                Ok(_) | Err(HandoffError::Llm(_)) => {
-                    // Pipeline 内部已广播 `EVENT_HANDOFF_END`，避免重复投递
-                }
+                Ok(_) | Err(HandoffError::Llm(_)) => {}
                 Err(err @ (HandoffError::AlreadyRunning(_) | HandoffError::Cordis(_))) => {
                     let _ = tx.send(LoopClientMsg::Task {
                         run_id,

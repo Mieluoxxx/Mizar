@@ -1,6 +1,3 @@
-//! `codemode` 插件：把 `codemode` 工具常驻注册到 `ToolRuntime`，支持 QuickJS 沙箱执行、
-//! 固定描述与按需发现。
-
 mod catalog;
 pub mod declarations;
 mod discovery;
@@ -29,7 +26,6 @@ pub const SERVICE_CODEMODE: &str = "codemode";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodemodeConfig {
     pub enabled: Option<bool>,
-    /// 隐藏沙箱工具与 `tool_search` 的顶层声明，改由脚本统一调度（默认 false）。
     pub only_mode: bool,
     pub max_workers: usize,
     pub timeout_ms: u64,
@@ -216,7 +212,6 @@ impl Plugin for CodemodePlugin {
                     cleanup.unload(sid);
                 },
             )?;
-            // 多个 Bridge / runtime 共享进程级堆准入上限，最后一个实例释放后可重新配置。
             static POOL: std::sync::Mutex<std::sync::Weak<Semaphore>> =
                 std::sync::Mutex::new(std::sync::Weak::new());
             let worker_sem = {

@@ -1,5 +1,3 @@
-//! ASCII/Unicode 树形目录导轨解析与键值描述列对齐。
-
 use ratatui::style::Style;
 
 use crate::editor::display_width;
@@ -43,7 +41,6 @@ pub(super) fn match_tree_branch_token(s: &str) -> Option<(usize, bool)> {
     None
 }
 
-/// 解析行首树线前缀（支持 `├──` / `└──` / `├─` / `└─` 及嵌套 `│  `）。
 pub(super) fn split_tree_prefix_raw(s: &str) -> Option<(usize, Vec<bool>, TreeKind, usize)> {
     let mut pos = 0usize;
     let mut ancestor_rails: Vec<bool> = Vec::new();
@@ -78,7 +75,6 @@ pub(super) fn split_tree_prefix_raw(s: &str) -> Option<(usize, Vec<bool>, TreeKi
             if !rest_preview.starts_with('│') && match_tree_branch_token(rest_preview).is_none() {
                 return Some((pos, ancestor_rails, TreeKind::RailLine, pos));
             }
-            // 若紧跟的是另一层 `│` 或 `├──`/`└──`，把多出的空白组折算为闭合层
             push_closed_gap(&mut ancestor_rails, after_spaces);
             continue;
         }
@@ -102,7 +98,6 @@ pub(super) fn split_tree_prefix_raw(s: &str) -> Option<(usize, Vec<bool>, TreeKi
     }
 }
 
-/// 识别树形行（兼容模型习惯性把整行写成 `**├── ...**` 或 `**│  ├── ...**` 的情况）。
 pub(super) fn parse_tree_line(raw_line: &str) -> Option<ParsedTreeLine> {
     if let Some((pref_end, rails, kind, rest_start)) = split_tree_prefix_raw(raw_line) {
         return Some(ParsedTreeLine {

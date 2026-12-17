@@ -1,8 +1,3 @@
-//! 迷你版 Cordis 插件框架（对应 `NamiDSH/packages/cordis`）。
-//!
-//! 保留核心机制：Context 树、Fiber 状态机、effect 记账与倒序撤销、服务依赖注入与通知、
-//! 五种事件分发（emit / parallel / serial / bail / waterfall）、配置校验与错误隔离。
-
 pub mod context;
 pub mod events;
 pub mod fiber;

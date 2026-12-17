@@ -1,5 +1,3 @@
-//! QuickJS (`rquickjs`) 沙箱执行器：安全运行模型编写的多工具 JS 编排脚本。
-
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -246,7 +244,6 @@ fn format_failure_nested_summary(calls: &[CodemodeNestedCall]) -> String {
     lines.join("\n")
 }
 
-// 限制异常摘要长度，为日志和归档路径留出空间。
 fn bound_failure_error_section(err: &str) -> (String, bool) {
     let bounded = slice_utf8_head(err, MAX_FAILURE_ERROR_BYTES);
     let head = bounded
@@ -659,7 +656,6 @@ pub(crate) async fn run_script(
                             let mut kept = attachments.lock().unwrap();
                             kept.extend(res.images.into_iter().map(|image| (n, image)));
                             kept.sort_by_key(|(call, _)| *call);
-                            // 按调用顺序保留附件，多留一张让统一出口报告截断。
                             kept.truncate(MAX_IMAGES_PER_MESSAGE + 1);
                         }
                         if res.is_error {
@@ -684,8 +680,6 @@ pub(crate) async fn run_script(
                 .catch(&ctx)
                 .map_err(|e| format!("Prelude error: {e}"))?;
 
-            // Prelude bindings are already in the outer scope. A parameterless body lets
-            // a script use local names such as `const tools = await api()`.
             let wrapped = format!(
                 "(async () => {{\n  try {{\n    const __v = await (async () => {{\n{code}\n    }})();\n    __host_clear_exit();\n    return __v === undefined ? null : JSON.stringify(__v, __number);\n  }} catch (__e) {{\n    if (!(__e && __e.__codemodeExit === true)) {{\n      __host_clear_exit();\n    }}\n    throw __e;\n  }}\n}})()"
             );
@@ -730,7 +724,6 @@ pub(crate) async fn run_script(
         }
     };
 
-    // 仅正常结束路径驱动剩余微任务收尾；失败/超时/主动退出立即取消在途任务，防止 `rt.idle()` 挂起或改写快照状态。
     if script_outcome.is_ok()
         && !call_ctx.cancel.is_cancelled()
         && !timed_out_hit.load(Ordering::SeqCst)

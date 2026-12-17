@@ -1,8 +1,3 @@
-//! 轻量日志门面（对应 `packages/cordis/src/logger.ts`）。
-//!
-//! 用环境变量 `CORDIS_LOG` 调整日志级别：`debug` / `info` / `warn` / `error` / `silent`。
-//! 支持在运行时切换输出目标（如 TUI 模式下重定向或静默，避免污染 `stdout`）。
-
 use std::fmt::{self, Display};
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -67,7 +62,6 @@ fn env_threshold() -> LogLevel {
     })
 }
 
-/// 日志器：`ctx.logger().info(...)`、`ctx.logger().child("name").warn(...)`。
 #[derive(Debug, Clone)]
 pub struct Logger {
     name: String,
@@ -91,7 +85,6 @@ impl Logger {
         }
     }
 
-    /// 创建子日志器（对应 JS 版 `ctx.logger('name')`），与父日志器共享级别与输出目标。
     pub fn child(&self, name: impl Into<String>) -> Self {
         Self {
             name: name.into(),

@@ -1,5 +1,3 @@
-//! 会话事件日志的数据模型、头信息与可见性定义。
-
 use mizar_llm::{
     ContentBlock, ImageAttachment, Message, NestedToolCall, ReasoningEffort, ReplayEnvelope,
     TokenUsage,
@@ -12,9 +10,7 @@ pub const SESSION_FORMAT_VERSION: u32 = 1;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum EntryVisibility {
-    /// 对模型可见并参与对话展示（User / ContextNotice / Assistant / ToolResult / Handoff）。
     Surface,
-    /// 仅保存在审计与轨迹日志中，不参与模型消息构造，也不出现在 `session.log()` 中。
     LogOnly,
 }
 
@@ -26,7 +22,6 @@ pub enum TraceSeverity {
     Error,
 }
 
-/// 仅用于轨迹回放与诊断审计的边界事件（不直接发给 LLM）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum SessionTraceEvent {
@@ -72,7 +67,6 @@ pub enum SessionTraceEvent {
         name: String,
         arguments: String,
     },
-    /// 记录工具执行是否被审批或守卫拦截，以及单次调用独立耗时（毫秒）。
     ToolOutcome {
         tool_call_id: String,
         blocked: bool,
@@ -91,11 +85,9 @@ pub enum SessionTraceEvent {
         #[serde(default)]
         evidence: Value,
     },
-    /// 交接事务开始标记（LogOnly，崩溃/回放时未闭合的 start 自动忽略，避免卡死）。
     HandoffStart {
         trigger: String,
     },
-    /// 交接事务结束标记（LogOnly）。
     HandoffEnd {
         status: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,7 +99,6 @@ pub enum SessionTraceEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tokens_after: Option<u64>,
     },
-    /// 仅用于日志留存与 UI 回放的轮次级提示（`LogOnly`，不进入 `session.log()` 与模型上下文）。
     TurnNotice {
         turn: u64,
         severity: TraceSeverity,
@@ -134,7 +125,6 @@ impl SessionTraceEvent {
     }
 }
 
-/// 若压缩切点落在当前未完成 turn 中途，钉住该 turn 的原始用户输入并附带 `seq` 句柄。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PinnedInput {
@@ -144,7 +134,6 @@ pub struct PinnedInput {
     pub truncated: bool,
 }
 
-/// 交接段来源分类。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum HandoffKind {
@@ -166,7 +155,6 @@ impl HandoffKind {
     }
 }
 
-/// 封存工作段的轻量目录元数据：用于模型顶部章节索引、`session://current#<id>` 回读与 UI 标签展示。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SegmentMeta {
@@ -180,7 +168,6 @@ pub struct SegmentMeta {
     pub seq_end: u64,
 }
 
-/// 交接检查点的确定性硬事实摘要：由代码从历史事件直接提取并跨轮滚动，不依赖 LLM 复述。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HandoffDigest {
@@ -200,7 +187,6 @@ impl HandoffDigest {
     }
 }
 
-/// 投影层工具结果剪枝项：不修改原始 `ToolResult`，仅在构造模型消息时替换为紧凑预览。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PrunedToolResult {
@@ -219,7 +205,6 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metadata: Option<Value>,
     },
-    /// 插件注入的合成上下文消息（例如重复工具提醒），对模型可见但在轨迹视图中区分归属。
     ContextNotice {
         source: String,
         text: String,
@@ -243,7 +228,6 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageAttachment>,
     },
-    /// 上下文交接节点：将 `seq < first_kept_seq` 的表面历史封存为可回读章节，原始事件仍保留在持久日志中。
     Handoff {
         meta: SegmentMeta,
         summary: String,
@@ -257,12 +241,9 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "HandoffDigest::is_empty")]
         digest: HandoffDigest,
     },
-    /// 零模型投影层批量剪枝记录（`EntryVisibility::LogOnly`）：
-    /// 一次性锁存较早 `ToolResult` 的紧凑预览，原文仍完整保留在日志中。
     ToolResultPrune {
         pruned: Vec<PrunedToolResult>,
     },
-    /// 本地执行的 Shell 命令（`!` 载入上下文 / `!!` 仅本地审计不载入上下文）。
     BashExecution {
         command: String,
         output: String,
@@ -273,15 +254,12 @@ pub enum SessionEvent {
         #[serde(default)]
         exclude_from_context: bool,
     },
-    /// 内部审计 / 轨迹边界事件（`EntryVisibility::LogOnly`）。
     Trace {
         detail: SessionTraceEvent,
     },
     ActiveTools {
         names: Vec<String>,
     },
-    /// 当前模型与推理强度的选择快照（`EntryVisibility::LogOnly`）：
-    /// 不进模型上下文、不占压缩预算，仅供恢复会话与跨会话沿用上次选择时读取。
     Selection {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider: Option<String>,
@@ -296,7 +274,6 @@ pub enum SessionEvent {
     },
 }
 
-/// 一次 `Selection` 事件的只读投影。三个字段各自可缺省，`None` 表示「当时未指定」。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSelection {
     pub provider: Option<String>,
@@ -383,7 +360,6 @@ impl SessionEvent {
         self.visibility() == EntryVisibility::Surface
     }
 
-    /// 若本事件是 `Selection` 快照，投影为 `SessionSelection`。
     pub fn as_selection(&self) -> Option<SessionSelection> {
         match self {
             Self::Selection {
@@ -548,7 +524,6 @@ pub struct SessionHeaderPatch {
     pub sealed_up_to_seq: Option<u64>,
 }
 
-/// 面向桥接与前端展示的历史消息视图（在模型消息字段上附加 `seq`、`ts`、`source` 与 `metadata`）。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryMessage {
@@ -579,10 +554,7 @@ pub struct SessionListQuery {
 pub struct LoadedSession {
     pub header: SessionHeader,
     pub entries: Vec<SessionEntry>,
-    /// 持久化存储中实际见到的最大事件 seq（含被跳过的未知事件）。
     pub max_persisted_seq: Option<u64>,
-    /// 读取时因无法反序列化而跳过的条目数（例如用旧版二进制打开新版写入的会话）。
-    /// `> 0` 时调用方应告警：历史并未丢，仅本次水合并未载入这些条目。
     pub skipped_events: usize,
 }
 
@@ -742,7 +714,6 @@ fn shorten_absolute_paths(input: &str) -> String {
         let prev_char = input[..i].chars().next_back();
         let at_boundary = prev_char.is_none_or(is_abs_path_prefix_boundary);
 
-        // Unix 绝对路径：`/a/b/c`（排除 URL `://` 与根下只有 1~2 段的 `/settings`、`/tmp/x`）
         if ch == '/'
             && at_boundary
             && !input[i + 1..].starts_with('/')
@@ -752,7 +723,6 @@ fn shorten_absolute_paths(input: &str) -> String {
             continue;
         }
 
-        // Windows 驱动器绝对路径：`C:\a\b\c`
         if ch.is_ascii_alphabetic()
             && at_boundary
             && bytes.get(i + 1) == Some(&b':')
@@ -812,7 +782,6 @@ fn shorten_uuids(input: &str) -> String {
     out
 }
 
-/// A title source line after stripping a pasted resume command, before formatting paths and UUIDs.
 pub(crate) fn session_title_line(input: &str) -> Option<&str> {
     input
         .lines()
@@ -821,7 +790,6 @@ pub(crate) fn session_title_line(input: &str) -> Option<&str> {
         .find(|line| !line.is_empty())
 }
 
-/// 从首条用户输入提取简短单行会话标题（剥离 `mizar --resume` 前缀、缩窄绝对路径与 UUID，超 72 字符截断）。
 pub fn derive_session_title(input: &str) -> Option<String> {
     let first_line = session_title_line(input)?;
     let paths_cleaned = shorten_absolute_paths(first_line);

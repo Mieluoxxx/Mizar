@@ -1,6 +1,3 @@
-//! `SessionTitleRuntime` Cordis 服务（`"sessionTitle"`）：
-//! 监听用户每轮输入事件，在后台异步生成并维护简洁的 `MMDD｜TYPE｜Topic` 会话标题。
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -115,7 +112,6 @@ impl SessionTitleRuntime {
         self.config.lock().unwrap().clone()
     }
 
-    /// 热更新配置，供 `/settings` 或宿主同步切换使用。
     pub fn update_config(&self, f: impl FnOnce(&mut SessionTitleConfig)) {
         let mut guard = self.config.lock().unwrap();
         f(&mut guard);
@@ -218,7 +214,6 @@ impl SessionTitleRuntime {
         };
 
         let expected_title = header.title.clone();
-        // 先释放 `states` 锁再允许 `in_flight_guard` 退出析构，避免嵌套持锁。
         let prev_triggered_turn = {
             let mut states = self.states.lock().unwrap();
             if in_flight_guard.task.cancel.is_cancelled() {
@@ -287,7 +282,6 @@ impl SessionTitleRuntime {
         }));
     }
 
-    /// 显式立即重生成当前会话标题（供 `/rename` 无参调用）。
     pub async fn regenerate_now(
         &self,
         session: Arc<Session>,

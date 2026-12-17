@@ -1,5 +1,3 @@
-//! 工具调用卡片渲染、组上下文计算与窄宽度路径省略。
-
 use mizar_client_core::tool_format::{CODEMODE_FAILURE_LINES, truncate_middle_display};
 use mizar_client_core::ui_format;
 use ratatui::style::{Color, Modifier, Style};
@@ -35,7 +33,6 @@ fn tool_status_glyph(status: ToolState, theme: &Theme) -> (&'static str, Color) 
     }
 }
 
-/// 对文件路径优先保留根目录/家目录前缀与尾部文件名（如 `~/…/crates/mizar-tui-ui/src/ui.rs`）。
 fn truncate_path_middle(path: &str, max_cols: usize) -> String {
     if display_width(path) <= max_cols {
         return path.to_string();
@@ -364,7 +361,6 @@ pub(super) fn build_tool_lines(
         .and_then(|e| e.diff_raw.as_deref())
         .filter(|diff| !diff.trim().is_empty());
 
-    // `write` 在已有彩色 diff 时不再重复展开整段文件内容
     if !extra_arg_lines.is_empty() && !(name == "write" && diff_opt.is_some()) {
         for raw in extra_arg_lines.into_iter().take(arg_limit) {
             push_wrapped_detail_line(
@@ -389,7 +385,6 @@ pub(super) fn build_tool_lines(
     }
 
     let mut body = tool_body(output_preview, extra);
-    // 成功时完整回执不含子调用状态，保留预览首行。旧会话无子调用元数据。
     if name == "codemode"
         && status == ToolState::Done
         && inline_meta.is_some()
@@ -427,7 +422,6 @@ pub(super) fn build_tool_lines(
                 body_w,
             );
         }
-        // 部分回执把同一份差异附在正文末尾，保留说明即可；正常变更回执直接抑制冗余正文。
         body = body
             .trim_end()
             .strip_suffix(diff.trim_end())

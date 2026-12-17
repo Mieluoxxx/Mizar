@@ -27,7 +27,6 @@ impl CallableCatalog {
     }
 }
 
-// 只等待明确点名的命名空间，不因短工具名相似而启动等待。
 #[derive(Default)]
 pub(super) struct Waiting(std::sync::Mutex<Vec<String>>);
 

@@ -1,5 +1,3 @@
-//! Strict subset: consume the entire block or leave it as source.
-
 use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -108,7 +106,6 @@ fn label<'a>(text: &'a str) -> Option<Cow<'a, str>> {
     (!normalized.is_empty()).then_some(normalized)
 }
 
-/// 剥离可选的 YAML frontmatter（`---\ntitle: ...\n---`），返回 `(title, body)`。
 fn strip_frontmatter<'a>(source: &'a str) -> (Option<Cow<'a, str>>, &'a str) {
     let trimmed = source.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
     let Some(after_open) = trimmed
@@ -141,7 +138,6 @@ fn strip_frontmatter<'a>(source: &'a str) -> (Option<Cow<'a, str>>, &'a str) {
     (None, source)
 }
 
-/// 在忽略双引号 `"..."` 内部字符的前提下定位闭合定界符。
 fn find_closing_delim<'a>(input: &'a str, close: &str) -> Option<(&'a str, &'a str)> {
     let bytes = input.as_bytes();
     let close_bytes = close.as_bytes();
@@ -162,7 +158,6 @@ fn find_closing_delim<'a>(input: &'a str, close: &str) -> Option<(&'a str, &'a s
     None
 }
 
-/// 扫描节点或子图 ID：允许字母/数字/`_`，以及不构成边操作符起始的单个 `-`。
 fn scan_id(text: &str) -> (&str, &str) {
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -174,7 +169,6 @@ fn scan_id(text: &str) -> (&str, &str) {
         }
         if ch == '-' {
             let next = bytes.get(i + 1).copied();
-            // 停在边操作符起始（`--`, `-.`, `->`）或尾随 `-` 前，避免吞掉箭头。
             if i > 0
                 && let Some(b) = next
                 && b != b'-'
@@ -192,9 +186,7 @@ fn scan_id(text: &str) -> (&str, &str) {
     text.split_at(i)
 }
 
-/// 解析紧跟在节点 ID 后的形状与标签，返回 `(shape, label, rest)`。
 fn parse_node_shape<'a>(input: &'a str) -> Option<(NodeShape, Cow<'a, str>, &'a str)> {
-    // 先匹配多字符定界符，避免被单字符 `[` / `(` / `{` 抢先吃掉。
     let candidates: &[(&str, &str, NodeShape)] = &[
         ("(((", ")))", NodeShape::Circle),
         ("((", "))", NodeShape::Circle),
@@ -220,9 +212,7 @@ fn parse_node_shape<'a>(input: &'a str) -> Option<(NodeShape, Cow<'a, str>, &'a 
     None
 }
 
-/// 解析一条边操作符与可选标签，返回 `(dotted, label, rest)`。
 fn parse_edge_op<'a>(input: &'a str) -> Option<(bool, Cow<'a, str>, &'a str)> {
-    // 1. 内联标签：`-- 标签 -->` / `-- 标签 ---` / `-. 标签 .->` / `-. 标签 .-` / `== 标签 ==>`
     if let Some(after) = input.strip_prefix("-.")
         && !after.starts_with("->")
         && !after.starts_with(".->")
@@ -254,7 +244,6 @@ fn parse_edge_op<'a>(input: &'a str) -> Option<(bool, Cow<'a, str>, &'a str)> {
         return Some((false, label(raw_label)?, rest.trim_start()));
     }
 
-    // 2. 标准箭头与连线（含虚线、加粗、双向与无箭头线）
     let (dotted, mut rest) = if let Some(r) = input
         .strip_prefix("<-..->")
         .or_else(|| input.strip_prefix("<-.->"))
@@ -276,7 +265,6 @@ fn parse_edge_op<'a>(input: &'a str) -> Option<(bool, Cow<'a, str>, &'a str)> {
         (false, r.trim_start())
     };
 
-    // 3. 可选管道标签：`|标签|`
     let mut condition = Cow::Borrowed("");
     if let Some(tail) = rest.strip_prefix('|') {
         let (value, tail) = find_closing_delim(tail, "|")?;
@@ -286,7 +274,6 @@ fn parse_edge_op<'a>(input: &'a str) -> Option<(bool, Cow<'a, str>, &'a str)> {
     Some((dotted, condition, rest))
 }
 
-/// 识别合法的 Mermaid 视觉/交互修饰指令（仅跳过配色，不把未知语句误放过）。
 fn is_style_directive(line: &str) -> bool {
     if line.contains(char::is_control) {
         return false;
@@ -322,7 +309,6 @@ fn parse_subgraph_header<'a>(rest: &'a str) -> Option<Cow<'a, str>> {
             return label(raw_title);
         }
     }
-    // 裸标题（如 `subgraph Phase 1`）
     label(rest)
 }
 
@@ -361,7 +347,6 @@ impl<'a> Graph<'a> {
             self.nodes[index].shape = shape;
             *input = next;
         }
-        // 支持节点尾部 `:::className` 样式后缀（忽略配色，不阻断流程图解析）。
         if let Some(after_cls) = input.strip_prefix(":::") {
             let (cls, rest) = scan_id(after_cls);
             if cls.is_empty() {
@@ -386,7 +371,6 @@ impl<'a> Graph<'a> {
     }
 
     pub fn parse(source: &'a str) -> Option<Self> {
-        // Bound work when rendering model output, including repeated references to long labels.
         if source.len() > 24 * 1024 {
             return None;
         }
@@ -482,7 +466,6 @@ impl<'a> Graph<'a> {
             return None;
         }
 
-        // A compact preview repeats the destination on every incoming edge.
         let repeated: usize = graph
             .edges
             .iter()
@@ -545,7 +528,6 @@ impl<'a> Graph<'a> {
         Some(idx)
     }
 
-    /// 解析 `stateDiagram-v2` / `stateDiagram` 为共享 `Graph`，直接复用横向/纵向/紧凑布局。
     pub fn parse_state_diagram(source: &'a str) -> Option<Self> {
         if source.len() > 24 * 1024 {
             return None;
@@ -607,7 +589,6 @@ impl<'a> Graph<'a> {
                     subgraph_stack.push(sg_idx);
                     continue;
                 }
-                // `state "描述" as S1`
                 let (title, id) = parse_state_alias(rest)?;
                 let idx = graph.ensure_state_node(id, false, subgraph_stack.last().copied())?;
                 graph.nodes[idx].label = title;
@@ -634,7 +615,6 @@ impl<'a> Graph<'a> {
                 continue;
             }
 
-            // `S1 : 状态描述`
             if let Some((lhs, rhs)) = line.split_once(':') {
                 let idx = graph.ensure_state_node(lhs, false, active_sg)?;
                 graph.nodes[idx].label = label(rhs)?;

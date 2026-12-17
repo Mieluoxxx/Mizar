@@ -1,5 +1,3 @@
-//! TUI 核心状态机：会话投影、主题与 `pi-emphasis` 状态、插件开关、队列收口与生命周期管理。
-
 use mizar_client_core::ui_format;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -50,14 +48,12 @@ pub use state::{
     PendingSettingsModelPick, RevisionCounters, ViewportState, turn_end_program_status,
 };
 
-/// 由后端异步事件与终端外部状态投递给 UI 主循环的消息。
 pub type UiEvent = mizar_client_core::ClientEvent;
 
 #[derive(Default)]
 enum DraftTtft {
     #[default]
     Pending,
-    // 满 32 项时须记住被挤出的旧样本，撤销重试才不会缩短历史。
     Sampled {
         evicted_ms: Option<u64>,
     },
@@ -65,7 +61,6 @@ enum DraftTtft {
 
 #[derive(Default)]
 struct StepDraft {
-    // 通知可能把同一次尝试的草稿分成多段，重试时要保留夹在中间的通知。
     first_item: Option<usize>,
     ttft: DraftTtft,
 }
@@ -122,25 +117,19 @@ pub struct AppState {
     pub approval_mode: ApprovalMode,
     pub always_allowed_tools: HashSet<String>,
 
-    /// 滚动与虚拟化视口状态。
     pub viewport: ViewportState,
-    /// 用量、性能仪表、显影动画与 Toast 状态。
     pub metrics: MetricsState,
-    /// 渲染期重建的命中矩形、超链接映射、导轨与缓冲快照。
     pub frame: FrameGeometry,
 
-    // 主题、视觉语法与插件开关
     pub theme_preset: ThemePreset,
     pub probed_colors: TerminalColors,
     pub theme: Theme,
     pub emphasis: EmphasisConfig,
     pub features: TuiFeatures,
 
-    // 选区与缩略图预览
     pub selection: SelectionState,
     pub image_previews: ImagePreviewStore,
 
-    // 侧栏、轨迹场景与浮层栈
     pub git_branch: Option<String>,
     pub git_dirty: bool,
     pub side_panel: SidePanelState,
@@ -153,23 +142,15 @@ pub struct AppState {
     pub file_cache: WorkspaceFileCache,
     dismissed_mention: Option<(usize, String)>,
 
-    // 确认退出 / 终端状态记忆
     pub should_quit: bool,
     pub terminal_focused: bool,
     last_ctrl_c_at: Option<Instant>,
-    /// 最近一次回合结束原因，供状态栏与排队消息调度区分完成/截断/步数上限/中断/失败。
     pub last_turn_end_reason: Option<UiTurnEndReason>,
-    /// 当前会话末尾是否处于意外中断且可通过空输入框 Enter 恢复的状态（以 Session 真相为准）。
     pub can_resume_interrupted_turn: bool,
-    /// 已投递到 AgentLoop、等待本步结束后注入同一回合的步间插话数量。
     pub pending_steers: usize,
-    /// 上一次失败步骤未写入会话上下文的草稿起始项索引，供恢复前清理残影。
     interrupted_draft_start: Option<usize>,
-    /// 上一次失败步骤尚未提交就被标错的 Drafting 工具草稿 ID 集合。
     failed_draft_tool_ids: HashSet<String>,
-    /// 最近一次 step 结束编号与结果，用于截断提示定位具体步骤。
     pub last_step_outcome: Option<(usize, UiStepOutcome)>,
-    /// 最近一次上报的终端 ProgramStatus，用于直接观测非 Completed 终态不产生 Done。
     pub last_program_status: Option<(ProgramStatusState, Option<String>)>,
 }
 
@@ -258,7 +239,6 @@ impl AppState {
         }
     }
 
-    /// 运行时更新插件化特性开关，并同步控制 `emphasis`、侧栏、轨迹场景与选区状态。
     pub fn set_features(&mut self, features: TuiFeatures) {
         self.features = features;
         self.emphasis.enabled = features.emphasis && EmphasisConfig::from_env().enabled;
@@ -403,7 +383,6 @@ impl AppState {
         emit_program_status(state, kind, message);
     }
 
-    /// 从挂起或外部编辑器恢复后清空帧/排版/图片缓存，并重新同步终端标签页进度与 OSC 7501 状态。
     pub fn prepare_full_redraw(&mut self) {
         self.frame.last_buffer = None;
         self.item_cache.invalidate_layout();
@@ -652,8 +631,6 @@ impl AppState {
         }
     }
 
-    /// 恢复中断回合前清理上一次失败步骤残留的未提交草稿（半截 Assistant 与未提交工具草稿），
-    /// 保留已提交的工具卡片与历史对话，使界面状态与 Session 上下文保持一致。
     pub(super) fn remove_uncommitted_interrupted_draft(&mut self) {
         let Some(start) = self.interrupted_draft_start.take() else {
             self.failed_draft_tool_ids.clear();
@@ -713,7 +690,6 @@ impl AppState {
         self.scroll_to_bottom();
     }
 
-    /// 在对话流插入一张处于运行态的本地 `!` / `!!` Bash 卡片。
     pub fn start_local_bash(
         &mut self,
         call_id: impl Into<String>,
@@ -853,7 +829,6 @@ impl AppState {
         self.viewport.effective_scroll(viewport_height, total_lines)
     }
 
-    /// 当前是否处于拖拽选区触及/越过视口边缘、需要事件循环驱动自动滚动的状态。
     pub fn selection_needs_autoscroll(&self) -> bool {
         self.features.selection
             && !self.overlay.is_open()
@@ -861,7 +836,6 @@ impl AppState {
             && self.selection.needs_autoscroll(&self.frame.selection_geom)
     }
 
-    /// 拖拽选区期间在不清空选区的前提下滚动当前栏，并标记在下一帧渲染后重同步选区终点。
     pub(crate) fn scroll_drag_pane(&mut self, up: bool, lines: u16) -> bool {
         let Some(pane) = self.selection.pane else {
             return false;
@@ -913,7 +887,6 @@ impl AppState {
         moved
     }
 
-    /// 由 TUI 事件循环定时调用：按边缘距离与按住时长推进一次拖拽自动滚动。
     pub fn tick_selection_autoscroll(&mut self) -> bool {
         if !self.selection_needs_autoscroll() {
             return false;

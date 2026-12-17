@@ -1,5 +1,3 @@
-//! 对话流的常驻行高索引、视口富文本缓存与正在追加的 Markdown。
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -59,7 +57,6 @@ impl AssistantRows {
     }
 }
 
-/// Fenwick nodes cover all transcript items.
 #[derive(Debug, Default, Clone)]
 pub struct TranscriptRenderCache {
     heights: HashMap<usize, (ItemRenderKey, usize)>,
@@ -96,7 +93,6 @@ impl TranscriptRenderCache {
     }
 
     pub(crate) fn invalidate_layout(&mut self) {
-        // 下次 configure 前保留旧高度，用于求取回看锚点。
         self.layout = None;
     }
 

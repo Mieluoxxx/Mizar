@@ -1,6 +1,5 @@
 use image::{DynamicImage, GenericImageView, ImageBuffer, Pixel, Primitive, imageops::FilterType};
 
-// Match image's Lanczos3 sample positions, clipped support, f32 normalization and pass order.
 fn weights(source: u32, dest: u32, output: u32, weights: &mut Vec<f32>) -> usize {
     fn sinc(t: f32) -> f32 {
         if t == 0.0 {
@@ -53,12 +52,10 @@ impl Sample for f32 {
     }
 }
 
-/// 预计算水平 Lanczos3 权重表的内存上限，避免极端宽高比图片分配过大临时表。
 const MAX_HORIZONTAL_WEIGHT_BYTES: u64 = 4 * 1024 * 1024;
 
 struct HorizontalTable {
     weights: Vec<f32>,
-    /// 每个输出列 `x` 对应的 `(源行子像素起始偏移, 权重切片结束下标)`。
     columns: Vec<(usize, usize)>,
 }
 
@@ -151,7 +148,6 @@ fn resize<P: Pixel<Subpixel = S> + 'static, S: Sample>(
 }
 
 pub(super) fn lanczos3(image: &DynamicImage, w: u32, h: u32) -> DynamicImage {
-    // Small images already have a cheap intermediate. Keep image's fast path for these.
     if u64::from(image.width()) * u64::from(h) <= 256 * 1024 {
         return image.resize_exact(w, h, FilterType::Lanczos3);
     }

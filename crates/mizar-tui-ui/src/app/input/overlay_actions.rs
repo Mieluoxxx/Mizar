@@ -1,5 +1,3 @@
-//! `/`、`@` 输入补全浮层同步与浮层动作回调处理。
-
 use super::commands::parse_effort;
 use crate::app::{AppAction, AppState, ApprovalMode, NoticeLevel, PendingSettingsModelPick};
 use crate::mentions::format_mention_replacement;
@@ -9,12 +7,10 @@ use crate::theme::ThemePreset;
 use mizar_client_core::{ui_format, ui_text};
 
 impl AppState {
-    /// 根据光标上下文同步 `/` 或 `@` 补全浮层。
     pub fn sync_input_completion_overlay(&mut self) {
         if self.overlay.is_modal() {
             return;
         }
-        // Bash 模式下禁止触发 `/` 斜杠命令补全
         if self.bash_mode().is_none()
             && let Some((start, query)) = self.input.active_slash_trigger()
         {

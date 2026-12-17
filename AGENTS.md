@@ -15,7 +15,7 @@ Mizar 是 Rust 编写的终端 AI 编程 Agent（微内核 `cordis` + 多 crate 
 
 **禁止编写任何测试代码**：不建 `tests/`，不写 `#[cfg(test)]`，不加 `[dev-dependencies]`。
 
-- **静态门禁**：`scripts/lint-arch.py` 校验依赖图、workspace 依赖与 `[lints]`、编译隔离和源码结构（禁 `tests/`、`#[cfg(test)]`、`mod.rs`、`pub static`）；结构、类型、feature 组合与 lint 由 `rustc`、workspace clippy lints（`mod_module_files`、`disallowed_methods`、`disallowed_types`、`disallowed_macros`）和 `clippy -D warnings` 兜底。
+- **静态门禁**：`scripts/lint-arch.py` 校验依赖图、workspace 依赖与 `[lints]`、编译隔离和源码结构（禁 `tests/`、`#[cfg(test)]`、`mod.rs`、`pub static`）；结构、类型、feature 组合与 lint 由 `rustc`、workspace clippy lints（`mod_module_files`、`disallowed_methods`、`disallowed_types`、`disallowed_macros`、`undocumented_unsafe_blocks`）和 `clippy -D warnings` 兜底。
 - **行为验收只写用户故事**（见 [docs/stories.md](docs/stories.md)）：UI 交互交给 Computer Use 在真实终端实操验收，代码与 CLI 行为交给独立上下文的 Agent 实跑验证。
 - 新增核心能力或修完真坑时，只增补/更新对应用户故事（写清执行方、前置条件、操作步骤与可观测验收结果）。
 

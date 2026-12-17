@@ -1,5 +1,3 @@
-//! 工作区与运行期观测信息汇总（工具、MCP、指令文件、Git 变更、用户技能与轨迹异常）。
-
 use mizar_client_core::{ui_format, ui_text};
 use std::collections::HashSet;
 use std::path::Path;
@@ -16,7 +14,6 @@ use mizar_tools::{ToolExposure, ToolRuntime};
 use mizar_trajectory::TrajectoryRuntime;
 use tokio_util::sync::CancellationToken;
 
-/// 工作区与后端服务观测数据的纯数据快照，供各宿主前端渲染侧栏或仪表盘。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspacePanelSnapshot {
     pub instructions: Vec<InstructionSummaryRow>,
@@ -29,12 +26,10 @@ pub struct WorkspacePanelSnapshot {
 }
 
 impl WorkspacePanelSnapshot {
-    /// 一次性采集工作区及全部后端观测维度。
     pub async fn collect(ctx: &Context, workspace: &Path, session_id: Option<&str>) -> Self {
         collect_workspace_panel_snapshot(ctx, workspace, session_id).await
     }
 
-    /// 将工作区观测数据合并进前端侧栏模型（保留前端自己维护的上下文用量与已触达文件列表）。
     pub fn apply_to_side_panel(&self, panel: &mut SidePanelData, runtime_anomalies: &[String]) {
         panel.instructions = self.instructions.clone();
         panel.git_changes = self.git_changes.clone();
@@ -56,7 +51,6 @@ impl WorkspacePanelSnapshot {
     }
 }
 
-/// 收集完整工作区面板快照（同步聚合服务状态与异步采集 Git 摘要）。
 pub async fn collect_workspace_panel_snapshot(
     ctx: &Context,
     workspace: &Path,
@@ -81,7 +75,6 @@ pub async fn collect_workspace_panel_snapshot(
     }
 }
 
-/// 汇总全局已注册工具及其在当前会话下的可见性（exposure 与声明状态）。
 pub fn collect_tools_summary(ctx: &Context, session_id: Option<&str>) -> Vec<ToolSummaryRow> {
     let Some(rt) = ctx.get::<ToolRuntime>("tools") else {
         return Vec::new();
@@ -111,7 +104,6 @@ pub fn collect_tools_summary(ctx: &Context, session_id: Option<&str>) -> Vec<Too
         .collect()
 }
 
-/// 汇总所有已配置的 MCP Server 连接状态与可用能力。
 pub fn collect_mcps_summary(ctx: &Context) -> Vec<McpSummaryRow> {
     let Some(mgr) = ctx.get::<McpManager>("mcp") else {
         return Vec::new();
@@ -152,7 +144,6 @@ pub fn collect_mcps_summary(ctx: &Context) -> Vec<McpSummaryRow> {
         .collect()
 }
 
-/// 探测并返回当前工作区/会话加载的 `AGENTS.md` / `CLAUDE.md` 指令作用域摘要。
 pub fn collect_instructions_summary(
     ctx: &Context,
     _session_id: Option<&str>,
@@ -219,7 +210,6 @@ fn split_git_status_header(stdout: &str) -> (Option<String>, std::str::Lines<'_>
     (branch, lines)
 }
 
-/// 带超时采集工作区的分支名、`git status --porcelain`（最多 24 条）与 `git diff --shortstat`。
 pub async fn collect_git_summary(workspace: &Path) -> (Option<String>, Vec<FileTouchRow>, String) {
     let (status, diff) = tokio::join!(
         git_output(workspace, &["status", "--porcelain", "-b"]),
@@ -258,7 +248,6 @@ pub async fn collect_git_summary(workspace: &Path) -> (Option<String>, Vec<FileT
     (branch, changes, stat)
 }
 
-/// 轻量采集工作区的当前 Git 分支名与工作区脏状态（供底栏常驻展示）。
 pub async fn collect_git_branch_status(workspace: &Path) -> (Option<String>, bool) {
     let Some(bytes) = git_output(workspace, &["status", "--porcelain", "-b"]).await else {
         return (None, false);
@@ -268,7 +257,6 @@ pub async fn collect_git_branch_status(workspace: &Path) -> (Option<String>, boo
     (branch, lines.any(|l| !l.trim().is_empty()))
 }
 
-/// 列举当前工作区下可由用户通过 `/<skill>` 直接调用的技能名称列表。
 pub async fn collect_user_skill_names(ctx: &Context, workspace: &Path) -> Vec<String> {
     let Some(reg) = ctx.get::<SkillRegistry>("skills") else {
         return Vec::new();
@@ -284,7 +272,6 @@ pub async fn collect_user_skill_names(ctx: &Context, workspace: &Path) -> Vec<St
     .collect()
 }
 
-/// 采集指定会话的轨迹异常发现（去重格式化为 `[Severity] title: summary`）。
 pub fn collect_trajectory_findings(ctx: &Context, session_id: &str) -> Vec<String> {
     let Some(traj) = ctx.get::<TrajectoryRuntime>("trajectory") else {
         return Vec::new();

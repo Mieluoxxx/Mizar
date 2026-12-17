@@ -10,7 +10,6 @@ use mizar_tools::truncate::{
 };
 
 const MAX_INLINE_BYTES: usize = 8 * 1024;
-// An extra scalar distinguishes an exact fit from a line crossing the byte boundary.
 const PREFIX_BYTES: usize = MAX_INLINE_BYTES + 4;
 
 struct ScratchPath(PathBuf);
@@ -56,7 +55,6 @@ pub(super) struct ScriptLogs {
     prefix: String,
     has_lines: bool,
     spill: Option<Spill>,
-    // Only needed once the prefix no longer contains the entire log.
     tail: VecDeque<u8>,
 }
 
@@ -108,7 +106,6 @@ impl ScriptLogs {
                 break;
             }
         }
-        // The tool runtime prepends a one-line diagnostic to failed results.
         let max_lines = DEFAULT_MAX_LINES - usize::from(failed);
         let max_bytes = MAX_INLINE_BYTES - if failed { 96 } else { 0 };
         if head.len() <= max_bytes && head.matches('\n').count() < max_lines {
@@ -135,7 +132,6 @@ impl ScriptLogs {
         let footer = format!("\n\n[Truncated.{saved}]");
         let lines = max_lines - footer.matches('\n').count();
         if !failed {
-            // Keep a useful preview even when the return value is one long line.
             let preview = slice_utf8_head(&head, max_bytes.saturating_sub(footer.len()));
             let preview = preview
                 .match_indices('\n')
@@ -148,7 +144,6 @@ impl ScriptLogs {
             };
         }
 
-        // A full, unbounded exception (after) belongs only in the archive on overflow.
         let bytes = max_bytes.saturating_sub(before.len() + footer.len());
         let lines = lines.saturating_sub(before.matches('\n').count());
         let logs = if self.has_lines {
@@ -177,7 +172,6 @@ impl ScriptLogs {
         let tail = if self.tail.is_empty() {
             &self.prefix
         } else {
-            // The ring may begin in the middle of a UTF-8 scalar, never end in one.
             let raw = self.tail.make_contiguous();
             let start = raw
                 .iter()
@@ -188,8 +182,6 @@ impl ScriptLogs {
         let bytes = bytes - GAP.len();
         let head_lines = ((lines - 1) / 3).max(1);
         let tail_lines = lines - 1 - head_lines;
-        // Keep full lines when the line limit binds. A byte limit can split a long
-        // line on either side of the explicit gap, including a line ending in `\n`.
         let head = slice_utf8_head(&self.prefix, bytes / 3);
         let head = head
             .match_indices('\n')

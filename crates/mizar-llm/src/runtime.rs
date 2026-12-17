@@ -20,7 +20,6 @@ pub struct ModelRouteInfo {
     pub default_cache_retention: Option<CacheRetention>,
 }
 
-/// 一个提供方的不可变模型快照，路由和各协议适配器共享同一目录及索引。
 pub struct ModelCatalog {
     models: Arc<[ModelInfo]>,
     by_id: HashMap<String, usize>,
@@ -64,7 +63,6 @@ impl ModelCatalog {
     }
 }
 
-/// 模型适配器：把统一的 `GenerateOptions` 翻译成具体模型协议的流式输出。
 pub trait LlmAdapter: Send + Sync + 'static {
     fn stream(&self, options: GenerateOptions) -> BoxChunkStream;
 
@@ -72,7 +70,6 @@ pub trait LlmAdapter: Send + Sync + 'static {
         None
     }
 
-    /// 返回当前路由的协议与静态模型目录信息（可选）。
     fn info(&self) -> Option<ProviderInfo> {
         None
     }
@@ -102,13 +99,11 @@ pub trait LlmAdapter: Send + Sync + 'static {
         None
     }
 
-    /// 异步发现远端或目录中的可用模型（默认返回 `info()` 里的静态列表）。
     fn discover_models(&self) -> BoxFuture<'static, Result<Vec<ModelInfo>, LlmError>> {
         let models = self.info().map(|i| i.models).unwrap_or_default();
         Box::pin(async move { Ok(models) })
     }
 
-    /// 带额外请求头的模型发现（供路由层注入 provider headers）；默认回退到 `discover_models()`。
     fn discover_models_with_headers(
         &self,
         extra_headers: &[(String, String)],
@@ -132,7 +127,6 @@ pub struct LlmRuntime {
 }
 
 impl LlmRuntime {
-    /// 适配器插件调用它注册自己。返回的 `Cleanup` 放入 `ctx.effect` 即可随插件卸载自动注销。
     pub fn register_adapter(
         self: &Arc<Self>,
         provider: impl Into<String>,
@@ -156,7 +150,6 @@ impl LlmRuntime {
         Ok(self.make_unregister_cleanup(id, provider))
     }
 
-    /// 原子替换（或新增）指定路由的适配器，适用于路由配置热更新。
     pub fn upsert_adapter(
         self: &Arc<Self>,
         provider: impl Into<String>,
@@ -182,7 +175,6 @@ impl LlmRuntime {
         self.make_unregister_cleanup(id, provider)
     }
 
-    /// 显式移除指定路由适配器。
     pub fn remove_adapter(&self, provider: &str) -> bool {
         self.remove_adapter_if(|e| e.provider == provider)
     }
@@ -203,7 +195,6 @@ impl LlmRuntime {
         removed
     }
 
-    /// 原子同步指定集合的适配器（先移除再原地更新/追加），只触发一次 `EVENT_ADAPTERS_UPDATED`。
     pub fn sync_adapters(
         self: &Arc<Self>,
         removed: &[String],
@@ -214,7 +205,6 @@ impl LlmRuntime {
         }
     }
 
-    /// 恢复路由拥有的快照，包括被其他注册者移除或替换的项。调用者在解锁后广播变更。
     pub fn reconcile_adapters(
         &self,
         removed: &[String],
@@ -273,7 +263,6 @@ impl LlmRuntime {
         changed
     }
 
-    /// 显式设置默认 provider（`resolve_adapter(None)` 优先选用）；传 `None` 则恢复按注册序回退。
     pub fn set_default_provider(&self, provider: Option<String>) {
         *self.default_provider.lock().unwrap() = provider;
     }
@@ -375,14 +364,11 @@ impl LlmRuntime {
         Ok(adapter)
     }
 
-    /// 中间件重试时绕过自身，沿用相同的模型能力判定。
     pub fn stream_direct(&self, mut options: GenerateOptions) -> Result<BoxChunkStream, LlmError> {
         let adapter = self.resolve_stream_adapter(&mut options)?;
         Ok(adapter.stream(options))
     }
 
-    /// 流式调用。外层包了一道 `waterfall("llm/stream")`：
-    /// 其他插件可以在这里加重试、日志或改写请求，无需修改核心代码。
     pub fn stream(&self, mut options: GenerateOptions) -> Result<BoxChunkStream, LlmError> {
         let adapter = self.resolve_stream_adapter(&mut options)?;
 
@@ -413,7 +399,6 @@ impl Service for LlmRuntime {
     }
 }
 
-/// 为 `cordis::Context` 补充 `ctx.llm()` 扩展方法（对应 TS `declare module`）。
 pub trait LlmContextExt {
     fn llm(&self) -> Result<Arc<LlmRuntime>, CordisError>;
 }

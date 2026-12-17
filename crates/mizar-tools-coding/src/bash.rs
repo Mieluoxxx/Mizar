@@ -1,5 +1,3 @@
-//! 托管工具排在搜索路径末尾，以保留用户已有工具链的优先级。
-
 use std::ffi::{OsStr, OsString};
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
@@ -34,7 +32,6 @@ const HEAD_CAPTURE_CAP: usize = 32 * 1024;
 const TAIL_CAPTURE_CAP: usize = 32 * 1024;
 const POST_EXIT_DRAIN_GRACE: Duration = Duration::from_millis(200);
 
-/// 固定优先使用 POSIX 兼容 shell，避免继承用户交互式 `fish`/`nu`/`csh` 导致语法失败。
 pub fn resolve_shell() -> String {
     for candidate in ["/bin/bash", "/usr/bin/bash", "/bin/sh"] {
         if Path::new(candidate).exists() {
@@ -49,7 +46,6 @@ pub fn resolve_shell() -> String {
     "/bin/sh".to_string()
 }
 
-/// 将 `extra` 目录追加到 `PATH` 末尾（若尚未存在），确保用户原有工具链始终优先。
 pub(crate) fn append_path_if_missing(current_path: Option<&OsStr>, extra: &Path) -> OsString {
     let mut dirs: Vec<PathBuf> = current_path
         .map(std::env::split_paths)
@@ -77,8 +73,6 @@ pub(crate) fn clamp_tool_timeout(timeout_secs: Option<f64>) -> Result<f64, Strin
     }
 }
 
-/// 为非交互子进程创建独立会话与进程组（`PGID == child PID`）并脱离宿主控制终端；
-/// 仅在 `setsid(2)` 返回 `EPERM` 时回退 `setpgid(0, 0)`，防止子进程及后台孙进程访问 `/dev/tty` 或干扰前台进程组。
 pub fn detach_controlling_tty(cmd: &mut Command) {
     #[cfg(unix)]
     // SAFETY: setsid(2) 与 setpgid(2) 均为 POSIX 异步信号安全调用。
@@ -114,6 +108,7 @@ fn log_bash_job_control(event: &str, extra: Value) {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
     #[cfg(unix)]
+    // SAFETY: 仅调用只读 POSIX 查询（tcgetpgrp/getpid/getpgrp），无内存副作用。
     let (pid, pgid, tpgid) = unsafe {
         let t = libc::tcgetpgrp(libc::STDIN_FILENO);
         let t = if t > 0 {
@@ -171,7 +166,6 @@ fn force_stop(child: &mut tokio::process::Child) -> bool {
         let error = std::io::Error::last_os_error();
         #[cfg(target_os = "macos")]
         if error.raw_os_error() == Some(libc::EPERM) {
-            // Darwin 在组内仅剩待回收的组长时也可能返回 EPERM。回收前先确认组内无其他成员。
             let mut members = [0 as libc::pid_t; 2];
             // SAFETY: 缓冲区为两个 pid_t，传入字节数与实际容量一致。
             let count = unsafe {
@@ -207,7 +201,6 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
-/// 有界输出收集器：<= 64KB 留存内存，超出立即转流式落盘防 OOM，同时维护首/尾 32KB 滑动窗口实现 O(1) 预览。
 #[derive(Default)]
 struct OutputCollector {
     in_mem: Vec<u8>,
@@ -261,7 +254,6 @@ impl OutputCollector {
             return;
         }
 
-        // 超过阈值时迁移到流式临时文件并释放 in_mem，防止百 MB 输出 OOM。
         self.spill_error = async {
             let (path, file) = create_temp_output_file("mizar-bash-").await?;
             let mut file = BufWriter::with_capacity(256 * 1024, file);
@@ -311,7 +303,6 @@ fn format_spilled_head_tail(
     total_lines: usize,
 ) -> (String, usize, Option<TruncatedBy>) {
     let head_str = String::from_utf8_lossy(head_buf);
-    // head_buf 可能在中间行字节边界被截断，丢弃末段不完整行（除非整段只有这一行）。
     let head_complete = match head_str.rfind('\n') {
         Some(pos) => &head_str[..pos],
         None => head_str.as_ref(),
@@ -328,7 +319,6 @@ fn format_spilled_head_tail(
     };
     let tail_str = String::from_utf8_lossy(tail_slice);
     let tail_trimmed = tail_str.strip_suffix('\n').unwrap_or(&tail_str);
-    // tail_buf 起点可能落在某行中途，丢弃首段残行（除非整段只有一行）。
     let tail_complete = match tail_trimmed.find('\n') {
         Some(pos) => &tail_trimmed[pos + 1..],
         None => tail_trimmed,
@@ -377,7 +367,6 @@ fn unix_signal_name(sig: i32) -> String {
     }
 }
 
-/// 本地 shell 命令执行结果。
 #[derive(Debug, Clone)]
 pub struct LocalBashResult {
     pub display: String,
@@ -385,7 +374,6 @@ pub struct LocalBashResult {
     pub truncated_output: String,
     pub truncation_notice: Option<String>,
     pub exit_code: Option<i32>,
-    /// 是否真正取得进程退出状态（缺失状态或内部哨兵不算正常退出）。
     pub exit_status_known: bool,
     pub signal: Option<String>,
     pub cancelled: bool,
@@ -396,7 +384,6 @@ pub struct LocalBashResult {
 }
 
 impl LocalBashResult {
-    /// 生成供会话事件与上下文推导使用的输出文本（含截断落盘路径提示，不含重复退出码尾注）。
     pub fn session_output(&self) -> String {
         match &self.truncation_notice {
             Some(note) if self.truncated_output.is_empty() => note.clone(),
@@ -406,7 +393,6 @@ impl LocalBashResult {
     }
 }
 
-/// 底层异步执行 Shell 进程，统一流式预览、整棵进程组取消、继承 fd 防挂起与大输出流式落盘。
 pub async fn execute_bash_process<F>(
     command: &str,
     cwd: &Path,
@@ -532,7 +518,6 @@ impl<F: FnMut(&str, &[u8])> Capture<F> {
             j.registry.append_output(&j.id, &text);
         }
         if let Some(collector) = &mut self.collector {
-            // 无脱敏规则时保留原始字节供前台二进制溢写。日志坐标仍以解码后的文本为准。
             let bytes = if self.redact { text.as_bytes() } else { chunk };
             collector.push(bytes).await;
             if let Some(preview) = self.preview.as_mut() {
@@ -561,7 +546,6 @@ impl<F: FnMut(&str, &[u8])> Capture<F> {
     }
 }
 
-/// 唯一的进程所有者。发布时只切换输出和取消来源，不重启进程或重置执行期限。
 async fn supervise<F: FnMut(&str, &[u8]) + Send>(
     proc: SharedProcess,
     timeout: Option<Duration>,
@@ -607,7 +591,6 @@ async fn supervise<F: FnMut(&str, &[u8]) + Send>(
         j.registry.mark_running(&j.id, started);
     }
     while !wait_done || stdout.is_some() || stderr.is_some() {
-        // 先处理零等待发布。正数窗口结束时先检查真实退出状态，包括正在排空管道的情况。
         if let Some(j) = &mut job
             && !wait_done
             && reason.is_none()
@@ -648,7 +631,6 @@ async fn supervise<F: FnMut(&str, &[u8]) + Send>(
             _ = until(deadline), if running => Some(StopReason::TimedOut),
             _ = until(handoff), if running => continue,
             _ = until(escalation) => {
-                // TERM 后暂不回收组长，直到完成升级，避免使用已被复用的 PID。
                 escalation = None;
                 orphaned |= !force_stop(child);
                 reap_limit = Some(Instant::now() + Duration::from_secs(1));
@@ -804,7 +786,6 @@ async fn supervise<F: FnMut(&str, &[u8]) + Send>(
             .read_to_end(&mut bytes)
             .await
             .map_err(|e| e.to_string())?;
-        // 截断处的半个字符应舍弃，命令本身输出的无效字节仍按原有策略替换。
         if bytes.len() < collector.total_bytes
             && let Some(tail) = bytes.utf8_chunks().last()
             && std::str::from_utf8(tail.invalid()).is_err_and(|e| e.error_len().is_none())
@@ -914,7 +895,6 @@ async fn supervise<F: FnMut(&str, &[u8]) + Send>(
     }))
 }
 
-/// 后台启动参数：由 `bash` 工具在审批后解析。
 struct BackgroundRequest {
     pub yield_ms: u64,
     pub timeout_secs: Option<f64>,
@@ -923,11 +903,8 @@ struct BackgroundRequest {
     pub label: String,
 }
 
-/// 后台启动后交给调用方的结果。
 enum BackgroundStart {
-    /// 在等待窗口内完成：等价于普通前台结果（不发布 ID、事件或通知）。
     Completed(LocalBashResult),
-    /// 已发布任务 ID，返回首屏分页信息。
     Published {
         job_id: String,
         page: mizar_jobs::LogPage,
@@ -943,7 +920,6 @@ struct SharedProcess {
     child_pid: Option<u32>,
 }
 
-/// 启动一个带独立进程组的 shell 命令。
 fn spawn_shell(
     command: &str,
     cwd: &Path,
@@ -993,7 +969,6 @@ fn spawn_shell(
     })
 }
 
-/// 调用方中途被丢弃时，未发布的监督任务仍负责停止并回收。发布后监督任务忽略调用方取消。
 async fn run_bash_background<F: FnMut(&str, &[u8]) + Send + 'static>(
     command: &str,
     cwd: &Path,
@@ -1035,7 +1010,6 @@ async fn run_bash_background<F: FnMut(&str, &[u8]) + Send + 'static>(
         env.redaction_pairs.to_vec(),
         Some(job),
     ));
-    // 两个分支按顺序取值，防止瞬间退出时 join 比已发送的回执先被观察到。
     if let Ok(receipt) = rx.await {
         return Ok(receipt);
     }
@@ -1276,7 +1250,6 @@ async fn execute_bash_tool(
     finish_bash_output(res, allow_failure, &eff_cwd, &redaction_pairs)
 }
 
-/// 将前台或立即完成的结果转为统一工具输出。
 fn finish_bash_output(
     res: LocalBashResult,
     allow_failure: bool,

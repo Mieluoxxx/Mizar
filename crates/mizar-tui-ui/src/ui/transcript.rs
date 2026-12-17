@@ -1,5 +1,3 @@
-//! 对话流虚拟化渲染与流式 Markdown 增量前缀缓存。
-
 use mizar_client_core::ui_format;
 use std::sync::Arc;
 
@@ -172,7 +170,6 @@ fn prepare_item(app: &mut AppState, idx: usize, width: usize) -> Option<Arc<[Ren
 }
 
 fn measure_row(app: &mut AppState, idx: usize, width: usize) -> usize {
-    // 流式末项长度不通过 revision 驱动，必须单独检查显影进度。
     if let Some(height) = app.item_cache.measured_height(idx)
         && !(idx + 1 == app.items.len() && matches!(app.items[idx], ChatItem::Assistant { .. }))
     {
@@ -191,7 +188,6 @@ fn sync_item_cache_layout(app: &mut AppState, width_usize: usize, welcome_total_
         app.verbose_expanded,
     );
     app.item_cache.welcome_rows = welcome_total_lines;
-    // 初次只写入常量成本的高度估计，不解析屏幕以外的 Markdown、Diff 或工具详情。
     for idx in app.item_cache.measured_end()..total_items {
         let estimated = match &app.items[idx] {
             ChatItem::User { text } | ChatItem::Notice { text, .. } => 2 + text.len() / width_usize,
@@ -216,7 +212,6 @@ fn sync_item_cache_layout(app: &mut AppState, width_usize: usize, welcome_total_
     }
 }
 
-/// 按文档逻辑坐标范围从聊天区（含已滚出视口的内容）提取纯文本。
 pub(crate) fn extract_chat_selection(
     app: &mut AppState,
     start: LogicalPoint,
@@ -277,7 +272,6 @@ pub(crate) fn extract_chat_selection(
         first_emitted = false;
     };
 
-    // 1. 欢迎序言区
     if let LogicalRow::ChatWelcome(w0) = start.row
         && welcome_total_lines > 0
     {
@@ -293,7 +287,6 @@ pub(crate) fn extract_chat_selection(
         }
     }
 
-    // 2. 消息条目区
     let (item_lo, item_lo_line) = match start.row {
         LogicalRow::ChatWelcome(_) => (0, 0),
         LogicalRow::ChatItem { item, line } => (item, line),
@@ -363,7 +356,6 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
 
     let welcome = cached_welcome_section(app, width_usize, usize::from(content_area.height));
     let welcome_total_lines = welcome.lines.len() + usize::from(total_items > 0);
-    // 在重新估算前记录锚点：窗口宽度、侧栏或折叠状态变化后仍显示同一条消息。
     let anchor = (!app.viewport.auto_scroll)
         .then(|| app.item_cache.anchor(app.viewport.scroll_from_top))
         .flatten();
@@ -371,7 +363,6 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
     let view = usize::from(content_area.height);
     let mut budget = view + view.min(12);
     if app.viewport.auto_scroll {
-        // 从底部向上按真实高度填满一屏，绝不依赖尚未校正的历史估值。
         for idx in (0..total_items).rev() {
             budget = budget.saturating_sub(measure_row(app, idx, width_usize));
             if budget == 0 {
@@ -399,7 +390,6 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
                 break;
             }
         }
-        // 回看时预热上方邻近条目；接近末尾则补足不足一屏的剩余空间。
         let mut above = budget.max(4);
         for idx in (0..first).rev() {
             above = above.saturating_sub(measure_row(app, idx, width_usize));
@@ -437,7 +427,6 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
         );
     }
 
-    // 顶部吸顶轮次条（仅当活动 turn 首行已滚出视口上方且视口足够高时显示）
     let show_sticky = content_area.height >= 6
         && app.frame.timeline_snap.pinned_idx.is_some()
         && total_lines > content_area.height as usize;
@@ -479,7 +468,6 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
     };
     app.frame.selection_geom.chat_sticky_rows = sticky_rows as u16;
 
-    // Pass 2：二分定位仅取样/物化命中当前可见视口 `[vis_line_start .. vis_line_end)` 的条目
     let view_h = content_area.height as usize;
     let vis_line_start = scroll_top + sticky_rows;
     let vis_line_end = scroll_top + view_h;
@@ -586,7 +574,6 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
         }
     }
 
-    // 2 列时间轴导轨绘制（使用同一份 timeline_snap 快照）
     if reserve_rail {
         let rail_area = Rect::new(
             content_area.x + content_area.width,

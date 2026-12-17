@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-/// 提供方无关的统一错误码分类。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum LlmErrorCode {
@@ -27,7 +26,6 @@ pub enum LlmErrorCode {
 }
 
 impl LlmErrorCode {
-    /// 标准化错误码字符串（供结构化诊断输出）。
     pub fn as_str(self) -> &'static str {
         match self {
             Self::NoAdapter => "no_adapter",
@@ -51,7 +49,6 @@ impl LlmErrorCode {
         }
     }
 
-    /// 瞬时性、适合自动重试的错误码。
     pub fn is_retryable(self) -> bool {
         matches!(
             self,
@@ -67,7 +64,6 @@ pub struct HttpErrorHints {
     pub ratelimit_limit_zero: bool,
 }
 
-/// 统一的 LLM 错误结构，携带稳定分类码、进程内唯一追溯 ID、HTTP 状态码与建议重试等待时间。
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 #[error("{message}")]
 pub struct LlmError {
