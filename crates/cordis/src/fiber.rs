@@ -527,11 +527,8 @@ impl Fiber {
         );
 
         if fiber.uid().is_some() && parent.fiber().state() != FiberState::Unloading {
-            let names: Vec<String> = fiber.0.inject.iter().map(str::to_string).collect();
-            for name in &names {
-                fiber.check_impl(name);
-            }
-            fiber.refresh();
+            let names: Vec<&str> = fiber.0.inject.iter().collect();
+            fiber.sync_impls(&names);
         }
 
         Ok(fiber)
@@ -743,45 +740,54 @@ impl Fiber {
         Ok(handle)
     }
 
-    /// 检查某个依赖现在由谁提供（只认当前隔离域下 `ACTIVE` 的提供者）。
-    pub(crate) fn check_impl(&self, name: &str) {
+    /// 查询一批依赖的最新提供者，并在单次持锁内原子更新 `shadow_store` 与 `epoch`。
+    ///
+    /// 必须在同一临界区内同步修改两处，避免并发的 `reload_step` 观察到“shadow 已删但 epoch 仍有效”的撕裂态。
+    pub(crate) fn sync_impls(&self, names: &[&str]) {
         let Some(root) = self.0.root.upgrade() else {
             return;
         };
-        let impl_opt = root
-            .reflect
-            .get_impl_in_realm(name, self.realm_of(name), true);
-        let mut m = self.0.mutable.lock().unwrap();
-        if m.uid.is_none() {
-            return;
-        }
-        if let Some(impl_) = impl_opt {
-            m.shadow_store.insert(name.to_string(), impl_);
-        } else {
-            m.shadow_store.remove(name);
-        }
+        // 锁外查询服务表与提供者状态，避免持本 Fiber 锁时嵌套访问提供者锁。
+        let updates: Vec<(&str, Option<ServiceImpl>)> = names
+            .iter()
+            .copied()
+            .map(|name| {
+                (
+                    name,
+                    root.reflect
+                        .get_impl_in_realm(name, self.realm_of(name), true),
+                )
+            })
+            .collect();
+        let transition = {
+            let mut m = self.0.mutable.lock().unwrap();
+            if m.uid.is_none() {
+                return;
+            }
+            for (name, impl_opt) in updates {
+                if let Some(impl_) = impl_opt {
+                    m.shadow_store.insert(name.to_string(), impl_);
+                } else {
+                    m.shadow_store.remove(name);
+                }
+            }
+            let epoch = self.0.compute_epoch(&m);
+            self.0.apply_epoch_locked(&mut m, epoch)
+        };
+        self.0.dispatch_transition(transition);
     }
 
     /// 重新计算 epoch：依赖是否齐了？提供者是否换了？
     pub(crate) fn refresh(&self) {
-        let epoch = {
-            let m = self.0.mutable.lock().unwrap();
+        let transition = {
+            let mut m = self.0.mutable.lock().unwrap();
             if m.uid.is_none() {
                 return;
             }
-            let mut buf = String::new();
-            let mut missing = false;
-            for name in self.0.inject.iter() {
-                if let Some(impl_) = m.shadow_store.get(name) {
-                    let _ = write!(buf, ":{}", impl_.reg_id);
-                } else {
-                    missing = true;
-                    break;
-                }
-            }
-            if missing { INACTIVE.to_string() } else { buf }
+            let epoch = self.0.compute_epoch(&m);
+            self.0.apply_epoch_locked(&mut m, epoch)
         };
-        self.0.set_epoch(epoch);
+        self.0.dispatch_transition(transition);
     }
 
     /// 卸载当前插件（若为根 Fiber，则卸载其下所有子插件并清理资源）。
@@ -872,29 +878,47 @@ impl IntoFuture for Fiber {
 }
 
 impl FiberInner {
-    fn set_epoch(self: &Arc<Self>, new_epoch: String) {
-        let transition = {
-            let mut m = self.mutable.lock().unwrap();
-            if m.epoch == new_epoch {
-                return;
-            }
-            let old_epoch = std::mem::replace(&mut m.epoch, new_epoch.clone());
-            // 正在切换中：等当前切换结束后，它会自动对照最新 epoch 再决定下一步
-            if m.inertia_active {
-                return;
-            }
-            m.inertia_active = true;
-            let _ = self.inertia_tx.send(true);
-            let step = if new_epoch != INACTIVE && old_epoch == INACTIVE {
-                TransitionStep::Reload
+    fn compute_epoch(&self, m: &FiberMutable) -> String {
+        let mut buf = String::new();
+        for name in self.inject.iter() {
+            if let Some(impl_) = m.shadow_store.get(name) {
+                let _ = write!(buf, ":{}", impl_.reg_id);
             } else {
-                TransitionStep::Unload
-            };
-            let target_state = step.state();
-            let old_state = std::mem::replace(&mut m.state, target_state);
-            Some((step, old_state, target_state))
-        };
+                return INACTIVE.to_string();
+            }
+        }
+        buf
+    }
 
+    fn apply_epoch_locked(
+        &self,
+        m: &mut FiberMutable,
+        new_epoch: String,
+    ) -> Option<(TransitionStep, FiberState, FiberState)> {
+        if m.epoch == new_epoch {
+            return None;
+        }
+        let old_epoch = std::mem::replace(&mut m.epoch, new_epoch.clone());
+        // 正在切换中：等当前切换结束后，它会自动对照最新 epoch 再决定下一步
+        if m.inertia_active {
+            return None;
+        }
+        m.inertia_active = true;
+        let _ = self.inertia_tx.send(true);
+        let step = if new_epoch != INACTIVE && old_epoch == INACTIVE {
+            TransitionStep::Reload
+        } else {
+            TransitionStep::Unload
+        };
+        let target_state = step.state();
+        let old_state = std::mem::replace(&mut m.state, target_state);
+        Some((step, old_state, target_state))
+    }
+
+    fn dispatch_transition(
+        self: &Arc<Self>,
+        transition: Option<(TransitionStep, FiberState, FiberState)>,
+    ) {
         if let Some((step, old_state, target_state)) = transition {
             self.after_state_change(old_state, target_state);
             let fiber = Arc::clone(self);
@@ -902,6 +926,14 @@ impl FiberInner {
                 fiber.run_transitions(step).await;
             });
         }
+    }
+
+    fn set_epoch(self: &Arc<Self>, new_epoch: String) {
+        let transition = {
+            let mut m = self.mutable.lock().unwrap();
+            self.apply_epoch_locked(&mut m, new_epoch)
+        };
+        self.dispatch_transition(transition);
     }
 
     async fn run_transitions(self: Arc<Self>, mut step: TransitionStep) {
@@ -918,52 +950,61 @@ impl FiberInner {
     }
 
     async fn reload_step(self: &Arc<Self>) -> Option<TransitionStep> {
-        let (old_epoch, raw_config, committed_check) = {
+        let (old_epoch, raw_config, committed_check, missing_names) = {
             let mut m = self.mutable.lock().unwrap();
             let epoch = m.epoch.clone();
             let mut committed = Vec::new();
+            let mut missing = Vec::new();
             if epoch != INACTIVE {
-                let snapshot = m.shadow_store.clone();
-                committed.reserve(snapshot.len());
-                for impl_ in snapshot.values() {
-                    if impl_.fiber_uid == self.id {
-                        continue;
+                let mut snapshot = HashMap::new();
+                for name in self.inject.iter() {
+                    if let Some(impl_) = m.shadow_store.get(name) {
+                        snapshot.insert(name.to_string(), impl_.clone());
+                    } else {
+                        missing.push(name.to_string());
                     }
-                    impl_.dependents.add(self.id);
-                    committed.push(impl_.clone());
                 }
-                m.store = Some(snapshot);
-                m.committed = committed.clone();
+                if missing.is_empty() {
+                    committed.reserve(snapshot.len());
+                    for impl_ in snapshot.values() {
+                        if impl_.fiber_uid == self.id {
+                            continue;
+                        }
+                        impl_.dependents.add(self.id);
+                        committed.push(impl_.clone());
+                    }
+                    m.store = Some(snapshot);
+                    m.committed = committed.clone();
+                }
             }
-            (epoch, Arc::clone(&m.config_raw), committed)
+            (epoch, Arc::clone(&m.config_raw), committed, missing)
         };
 
         // 多线程 TOCTOU 防护：登记 dependents 后复核所绑定的提供者是否仍处于 ACTIVE 且 reg_id 一致，
-        // 避免 check_impl 与提供者卸场交错导致消费者卡住 L-Unload 屏障。
-        let stale_names: Vec<String> = if old_epoch != INACTIVE
+        // 避免依赖查询与提供者卸场交错导致消费者拿着失效绑定进入 apply 或卡住 L-Unload 屏障。
+        let mut stale_names = missing_names;
+        if stale_names.is_empty()
+            && old_epoch != INACTIVE
             && !committed_check.is_empty()
             && let Some(root) = self.root.upgrade()
         {
-            committed_check
-                .iter()
-                .filter(|impl_| {
-                    !root
-                        .reflect
-                        .get_impl_in_realm(&impl_.name, impl_.realm.as_deref(), true)
-                        .is_some_and(|cur| cur.reg_id == impl_.reg_id)
-                })
-                .map(|impl_| impl_.name.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
+            stale_names.extend(
+                committed_check
+                    .iter()
+                    .filter(|impl_| {
+                        !root
+                            .reflect
+                            .get_impl_in_realm(&impl_.name, impl_.realm.as_deref(), true)
+                            .is_some_and(|cur| cur.reg_id == impl_.reg_id)
+                    })
+                    .map(|impl_| impl_.name.clone()),
+            );
+        }
 
         if !stale_names.is_empty() {
             let fiber = Fiber(Arc::clone(self));
-            for name in &stale_names {
-                fiber.check_impl(name);
-            }
-            fiber.refresh();
+            let stale_refs: Vec<&str> = stale_names.iter().map(String::as_str).collect();
+            fiber.sync_impls(&stale_refs);
             let old_state = {
                 let mut m = self.mutable.lock().unwrap();
                 std::mem::replace(&mut m.state, FiberState::Unloading)
