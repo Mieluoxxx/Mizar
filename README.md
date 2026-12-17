@@ -146,6 +146,7 @@ Mizar enforces two strict compile-time dependency firewalls across its **34 crat
 - **TypeScript SDK**: [`sdk/ts/`](sdk/ts/) (`@mizar/sdk`, zero runtime dependencies, published as `mizar-sdk-<tag>.tgz` on GitHub Releases)
 - **Contributing & Verification**: See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`AGENTS.md`](AGENTS.md). Before opening a PR, run the workspace static gates:
   ```sh
+  python3 scripts/lint-arch.py
   cargo check --locked -p mizar-agent-spine --no-default-features --all-targets
   cargo fmt --all -- --check
   cargo clippy --locked --workspace --all-targets -- -D warnings

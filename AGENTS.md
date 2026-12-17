@@ -5,19 +5,17 @@ Mizar 是 Rust 编写的终端 AI 编程 Agent（微内核 `cordis` + 多 crate 
 ## 架构边界
 
 - **坚守 Cordis 范式**：改动 `crates/cordis`、插件生命周期或装配拓扑前先读 [docs/cordis-paradigm.md](docs/cordis-paradigm.md)；禁止重演 `v0.2.2`（拍扁 crate / 删除 `cordis` 退回静态装配）。
-
-- **零异步/运行时边界**：`mizar-client-core`、`mizar-tui-ui`、`mizar-llm-types`、`mizar-trajectory-core`、`mizar-image` 禁止引入 `tokio` / `cordis` / `reqwest` / `rquickjs`。
-- **零终端依赖边界**：`mizar-client`、`mizar-client-core` 与 `mizar-bridge` 禁止引入 `ratatui` / `termina` / `mizar-tui-ui`（确保外围宿主直嵌与无头桥接零终端依赖）。
-- **终端后端**：`mizar-tui-ui` 仅用同步 `termina`；只有 `mizar-tui` 可开启 `event-stream`。`ratatui` 与 `ratatui-image` 禁用默认后端。
+- **模块与插件边界**：跨 crate 仅依赖公开契约，不得暴露内部实现、绕过 `Context` 跨插件直连，或让核心层反向依赖上层插件；禁止跨 crate `pub static` 状态，插件间运行时协作统一通过 Cordis 服务注入（`inject` / `try_inject`）与事件完成。
+- **编译隔离边界**：`mizar-client-core`、`mizar-tui-ui`、`mizar-llm-types`、`mizar-trajectory-core`、`mizar-image` 禁止引入 `tokio` / `cordis` / `reqwest` / `rquickjs`；`mizar-client`、`mizar-client-core`、`mizar-bridge`、`mizar-acp` 禁止引入 `ratatui` / `termina` / `mizar-tui-ui`。
 - **Workspace 依赖**：新增依赖统一进根 `Cargo.toml` 的 `[workspace.dependencies]`，子 crate 写 `{ workspace = true }` 并带 `[lints] workspace = true`。
-- **文档与参考仓**：改 crate 结构 / `inject` / 服务名时同步更新 `docs/plugins.md`；`references/` 为 TS 原版参考，**禁止 `git add`**。
-- **会话持久化**：采用 `mizar-session-jsonl` 宽容只追加 JSONL（默认 `~/.mizar/sessions/<encoded-cwd>/<YYYYMMDDTHHMMSSZ>_<id>.jsonl`，图片外置 `blobs/<sha256>`，`MIZAR_SESSIONS_DIR` 可覆写）；不要读取旧版残留的 `sessions.sqlite`。
+- **代码约定**：禁止 `mod.rs`（统一用 `foo.rs` + `foo/bar.rs`）；注释只写原因、约束或坑点，禁止复述代码的无意义注释；公共错误用 `thiserror` 与 `cordis::BoxError`，全局惰性初始化用标准库 `LazyLock` / `OnceLock`，终端后端用 `termina`——禁止引入 `anyhow`、`crossterm`、`lazy_static`、`once_cell`、`async-trait` 等老旧或冗余 crate，插件内优先用 `try_plugin` / `try_inject` / `try_scope` 而非 panic 版本（`clippy.toml` 禁用 `Context::plugin` / `inject` / `scope`）。
+- **文档同步**：改 crate 结构 / `inject` / 服务名时同步更新 [docs/plugins.md](docs/plugins.md)。
 
 ## 验证策略
 
 **禁止编写任何测试代码**：不建 `tests/`，不写 `#[cfg(test)]`，不加 `[dev-dependencies]`。
 
-- **静态门禁**：结构、类型、feature 组合与 lint 由 `rustc` 和 `clippy -D warnings` 兜底。
+- **静态门禁**：`scripts/lint-arch.py` 校验依赖图、workspace 依赖与 `[lints]`、编译隔离和源码结构（禁 `tests/`、`#[cfg(test)]`、`mod.rs`、`pub static`）；结构、类型、feature 组合与 lint 由 `rustc`、workspace clippy lints（`mod_module_files`、`disallowed_methods`、`disallowed_types`、`disallowed_macros`）和 `clippy -D warnings` 兜底。
 - **行为验收只写用户故事**（见 [docs/stories.md](docs/stories.md)）：UI 交互交给 Computer Use 在真实终端实操验收，代码与 CLI 行为交给独立上下文的 Agent 实跑验证。
 - 新增核心能力或修完真坑时，只增补/更新对应用户故事（写清执行方、前置条件、操作步骤与可观测验收结果）。
 
@@ -26,9 +24,18 @@ Mizar 是 Rust 编写的终端 AI 编程 Agent（微内核 `cordis` + 多 crate 
 CI 门禁（clippy warning 即失败）：
 
 ```sh
+python3 scripts/lint-arch.py
 cargo check --locked -p mizar-agent-spine --no-default-features --all-targets
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
+```
+
+改动 `sdk/ts/` 时还需通过 TypeScript SDK 门禁（Node.js 24、pnpm 12）：
+
+```sh
+pnpm --dir sdk/ts install --frozen-lockfile
+pnpm --dir sdk/ts typecheck
+pnpm --dir sdk/ts build
 ```
 
 提交信息 `Verified:` 只列实际跑过的命令，不加 AI 署名。
