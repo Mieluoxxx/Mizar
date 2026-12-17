@@ -291,16 +291,13 @@ impl ReflectService {
         while let Some((order, fibers)) = root.registry.next_dependents(names, after, through) {
             after = order;
             for fiber in fibers {
-                let mut matched = false;
-                for &name in names {
-                    if !fiber.has_inject(name) || fiber.realm_of(name) != realm {
-                        continue;
-                    }
-                    fiber.check_impl(name);
-                    matched = true;
-                }
-                if matched {
-                    fiber.refresh();
+                let matched: Vec<&str> = names
+                    .iter()
+                    .copied()
+                    .filter(|&name| fiber.has_inject(name) && fiber.realm_of(name) == realm)
+                    .collect();
+                if !matched.is_empty() {
+                    fiber.sync_impls(&matched);
                     affected.push(fiber);
                 }
             }
