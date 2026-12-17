@@ -1,5 +1,3 @@
-//! Launchpad 欢迎页与 MIZAR 双色调 ASCII Shadow 艺术字构建。
-
 use mizar_client_core::ui_text;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -10,14 +8,12 @@ use crate::editor::display_width;
 use crate::markdown::{RenderedLine, wrap_styled_spans_rich};
 use crate::theme::{Theme, mix_oklab};
 
-/// Launchpad 快捷操作芯片在欢迎页行内的水平跨度元数据。
 pub(super) struct WelcomeChipSpan {
     pub action: LaunchpadQuickAction,
     pub x_offset: u16,
     pub width: u16,
 }
 
-/// 欢迎页序言构行结果：包含行序列以及快捷操作行相对该块的索引与各按钮水平跨度。
 pub(super) struct WelcomeSection {
     pub lines: Vec<RenderedLine>,
     pub chips_line_idx: Option<usize>,
@@ -60,14 +56,12 @@ pub(super) fn cached_welcome_section(
     section
 }
 
-/// 统一构建 Launchpad 欢迎页序言行与快捷芯片相对布局。
 pub(super) fn build_welcome_section(app: &AppState, width: usize, height: usize) -> WelcomeSection {
     let theme = &app.theme;
     let model_label = app.active_model_label();
     let effort_str = format_effort_label(app.reasoning_effort);
     let effort_col = effort_color(theme, app.reasoning_effort);
 
-    // 极窄或极矮终端紧凑模式（如 20x8）
     if height < 7 || width < 36 {
         let mut lines = wrap_styled_spans_rich(
             vec![
@@ -327,7 +321,6 @@ fn build_shortcut_spans(items: &[(&str, &str)], theme: &Theme) -> Vec<Span<'stat
     spans
 }
 
-/// 将欢迎页带标签前导的元数据/快捷键行按视口宽度折行并保持 10 列悬挂缩进，确保 `lines.len()` 与真实行数一致。
 fn push_welcome_wrapped(
     lines: &mut Vec<RenderedLine>,
     prefix_first: Span<'static>,
@@ -342,7 +335,6 @@ fn push_welcome_wrapped(
     ));
 }
 
-/// 欢迎页使用的 MIZAR ANSI Shadow 立体艺术字（固定 6 行、最大显示宽度 42 列）。
 const WELCOME_ASCII_LOGO: [&str; 6] = [
     "███╗   ███╗ ██╗ ███████╗  █████╗  ██████╗",
     "████╗ ████║ ██║ ╚══███╔╝ ██╔══██╗ ██╔══██╗",
@@ -399,7 +391,6 @@ fn push_banner_run(
     spans.push(span);
 }
 
-/// 将双色调 ANSI Shadow 艺术字逐行写入欢迎页（实心主面在 OKLab 空间从 `link` 渐变至 `accent`，立体阴影复用 `accent_soft`）。
 fn append_welcome_banner(lines: &mut Vec<Line<'_>>, theme: &Theme) {
     let face_base = Style::default().add_modifier(Modifier::BOLD);
     let shadow_style = Style::default().fg(theme.accent_soft);

@@ -1,5 +1,3 @@
-//! 输入区粘贴图片的终端内联缩略图缓存（基于 `ratatui-image` 自动适配 Kitty / iTerm2 / Sixel / Halfblocks）。
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -13,7 +11,6 @@ use ratatui_image::{FilterType, FontSize, Resize};
 use crate::terminal::TerminalGraphicsCaps;
 use crate::theme::Rgb8;
 
-/// 每个附件只保留当前尺寸的预览。绘制只登记需求，宿主负责在后台执行耗时工作。
 pub struct ImagePreviewStore {
     picker: Picker,
     background_color: Option<Rgba<u8>>,
@@ -24,7 +21,6 @@ pub struct ImagePreviewStore {
 enum PreviewState {
     Queued(Arc<ImageAttachment>),
     Building(u64),
-    // 缓存失败结果，避免损坏的图片在每帧重复解码。
     Ready(Option<Protocol>),
 }
 
@@ -46,12 +42,9 @@ impl Default for ImagePreviewStore {
 }
 
 impl ImagePreviewStore {
-    /// 基于 `TerminalGuard` 单次原子探测得到的图形能力与字体像素尺寸构造适配器，避免重复读写 stdin。
     pub fn from_caps(caps: TerminalGraphicsCaps) -> Self {
         let picker = match caps.cell_size {
             Some((w, h)) => {
-                // `from_fontsize` 负责保留 tmux 与 iTerm2 环境变量探测，再叠加实测的 Kitty/Sixel 能力；
-                // 优先级保持 Kitty > Iterm2 > Sixel > Halfblocks，避免 iTerm2 被 DA1 的 Sixel 能力覆盖降级。
                 #[allow(deprecated)]
                 let mut picker = Picker::from_fontsize(FontSize::new(w, h));
                 if caps.kitty {
@@ -59,7 +52,6 @@ impl ImagePreviewStore {
                 } else if caps.sixel && picker.protocol_type() != ProtocolType::Iterm2 {
                     picker.set_protocol_type(ProtocolType::Sixel);
                 } else if picker.tmux_detected() && !caps.kitty && !caps.sixel {
-                    // 未执行 tmux passthrough 探测时，屏蔽残余环境变量对 iTerm2 的盲猜以防乱码
                     picker.set_protocol_type(ProtocolType::Halfblocks);
                 }
                 picker
@@ -74,7 +66,6 @@ impl ImagePreviewStore {
         }
     }
 
-    /// 同步透明 PNG 合成底色：Kitty 保持原生透明；iTerm2 仅在不透明主题面板下合成；Sixel / Halfblocks 优先用主题底色回退终端底色。
     pub fn set_background_rgb(&mut self, panel_bg: Option<Rgb8>, terminal_bg: Option<Rgb8>) {
         let next_rgb = match self.picker.protocol_type() {
             ProtocolType::Kitty => None,
@@ -90,7 +81,6 @@ impl ImagePreviewStore {
         self.clear();
     }
 
-    /// 按当前终端真实字体宽高比，计算与给定行高视觉呈正方形的缩略图内部列宽。
     pub fn square_inner_width(&self, inner_rows: u16) -> u16 {
         let font = self.picker.font_size();
         let cell_w = u32::from(font.width.max(1));
@@ -115,7 +105,6 @@ impl ImagePreviewStore {
         }
     }
 
-    /// 返回独立的纯计算任务，不让 UI crate 依赖宿主运行时。
     pub fn next_job(&mut self) -> Option<impl FnOnce() -> PreviewResult + Send + 'static> {
         let (&id, (size, state)) = self
             .entries
@@ -138,7 +127,6 @@ impl ImagePreviewStore {
         })
     }
 
-    /// 删除、撤销、尺寸或协议变更后，即使附件 ID 相同也不能接收旧请求的结果。
     pub fn complete(&mut self, result: PreviewResult) -> bool {
         if let Some((_, state)) = self.entries.get_mut(&result.id)
             && matches!(state, PreviewState::Building(request) if *request == result.request)
@@ -153,7 +141,6 @@ impl ImagePreviewStore {
         self.entries.retain(|id, _| active(*id));
     }
 
-    /// 切换屏幕模式或外部编辑器恢复后清空缓存，确保 Kitty 虚拟图元重新传输。
     pub fn clear(&mut self) {
         self.entries.clear();
     }
@@ -170,8 +157,6 @@ fn build_protocol(
     }
     let bytes = mizar_image::decode_image_base64(attachment.data.as_bytes()).ok()?;
     let mut dyn_img = image::load_from_memory(&bytes).ok()?;
-    // `ratatui-image` 仅在产生 letterbox padding 时叠加 background_color；
-    // 先等比缩放到单元格像素盒内再对含 Alpha 图像预合成底色，避免无 padding 透明 PNG 变黑且大幅降低合成像素量。
     if let Some(bg) = background_color
         && dyn_img.color().has_alpha()
     {

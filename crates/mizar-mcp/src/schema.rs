@@ -1,6 +1,5 @@
 use serde_json::{Value, json};
 
-/// 只检查 schema 关键字，default/enum 等中的用户数据不是属性声明。
 pub fn is_mcp_input_schema_declarable(schema: &Value) -> bool {
     match schema {
         Value::Array(items) => items.iter().all(is_mcp_input_schema_declarable),
@@ -24,7 +23,6 @@ pub fn is_mcp_input_schema_declarable(schema: &Value) -> bool {
     }
 }
 
-// 包入 CallToolResult 后，原始本地指针仍需相对于 structuredContent 求值。
 fn relocate(schema: &mut Value) {
     match schema {
         Value::Array(items) => items.iter_mut().for_each(relocate),

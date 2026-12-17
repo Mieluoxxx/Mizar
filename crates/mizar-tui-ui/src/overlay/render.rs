@@ -1,5 +1,3 @@
-//! 浮层渲染总分发与通用列表框（内联补全框、居中选择器、会话选择器与分支树）。
-
 use mizar_client_core::{ui_format, ui_text};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -60,7 +58,6 @@ pub(super) fn list_window(count: usize, selected: usize, cap: usize) -> (usize, 
     (sel, start, end)
 }
 
-/// 按终端显示宽度对齐单条会话选择器行，保障包含全角符号（如 `｜`）时跨行列对齐。
 pub fn format_session_picker_row(
     item: &SessionPickerItem,
     title_col_w: usize,

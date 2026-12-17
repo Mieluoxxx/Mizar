@@ -1,5 +1,3 @@
-//! 无头调用方依赖标准输出解析结果，诊断信息必须走标准错误。
-
 mod ndjson;
 
 use std::io::{self, IsTerminal, Read, Write};
@@ -34,7 +32,6 @@ use crate::runner::{
 };
 use ndjson::{ExecStream, now_ms, write_event};
 
-/// 无头输出格式。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum ExecOutputFormat {
     #[default]
@@ -92,7 +89,6 @@ fn system_text(raw: String) -> Result<String, String> {
 }
 fn open_output(path: &Path) -> io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
-    // 不提前清空原文件；推理结束后只使用已打开的句柄。
     opts.write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
@@ -152,7 +148,6 @@ fn prepare_input(cfg: ExecConfig) -> Result<Input, String> {
     })
 }
 
-// 阻塞 stdin 不放进 Tokio blocking 池，否则 runtime drop 会一直等待管道 EOF。
 async fn read_input(cfg: ExecConfig, cancel: &CancellationToken) -> Result<Input, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
@@ -174,8 +169,6 @@ fn validate_non_blank_prompt(text: String, source: &str) -> Result<String, Strin
     Ok(text)
 }
 
-/// 格式化单行诊断错误，保留 error code / HTTP status / provider message / retry_after_ms，
-/// 并兼容 Harbor `BaseInstalledAgent.ERROR_PATTERNS`（末尾匹配优先 `LastMatchWins`）。
 fn format_sanitized_llm_error(err: &LlmError, sanitized_msg: String) -> String {
     let lower = sanitized_msg.to_ascii_lowercase();
 
@@ -265,7 +258,6 @@ async fn check_exec_flush_error(
     session: &Session,
     run_res: &Result<TurnRunReport, AgentError>,
 ) -> Option<(String, ErrorDiagnostic)> {
-    // The turn-end entry precedes run_with_report's flush. Later appends still need a barrier.
     let covered = !matches!(run_res, Err(AgentError::SessionBusy { .. }))
         && session.with_all_entries(|log| {
             log.last().is_none_or(|entry| {
@@ -318,7 +310,6 @@ fn register_gate(app: &Context, denied: Arc<AtomicBool>) -> Result<(), cordis::C
 }
 const APPROVAL_ERROR: &str = "approval required; headless exec denied the tool. Review the task and use --no-approve only if trusted";
 
-/// 运行无头一次性任务，返回进程应使用的退出码。
 pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
     let exec_started = std::time::Instant::now();
     let mut log_secrets = mizar_llm::env_secret_values();
@@ -451,7 +442,6 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
             .values()
             .filter_map(|r| r.api_key.clone()),
     );
-    // 路由被显式指定时沿用启动选择。恢复会话时只校验真正要请求的路由。
     let restore_route = cfg.resume_session.is_some() && !cfg.host.has_route_override();
     let route_error = |err: LlmError, secrets: &[String]| {
         let message =
@@ -507,7 +497,18 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
 
     let include_tools = spine_cfg.include_tools.clone();
     let enabled_tools = spine_cfg.enable_tools.clone();
-    app.plugin(AgentSpinePlugin, spine_cfg);
+    if let Err(e) = app.try_plugin(AgentSpinePlugin, spine_cfg) {
+        app.fiber().dispose().await;
+        return finish(
+            &log_secrets,
+            TurnExitOutcome::failure("startup", e.to_string()),
+            None,
+            None,
+            None,
+            Some(resolved.active_provider),
+            resolved.active_model,
+        );
+    }
     let denied = Arc::new(AtomicBool::new(false));
     if ask && let Err(e) = register_gate(&app, Arc::clone(&denied)) {
         app.fiber().dispose().await;
@@ -521,11 +522,22 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
             resolved.active_model,
         );
     }
-    app.plugin(LlmRouter::plugin(), router);
+    if let Err(e) = app.try_plugin(LlmRouter::plugin(), router) {
+        app.fiber().dispose().await;
+        return finish(
+            &log_secrets,
+            TurnExitOutcome::failure("startup", e.to_string()),
+            None,
+            None,
+            None,
+            Some(resolved.active_provider),
+            resolved.active_model,
+        );
+    }
     if ext_flags.file_mentions {
         let mention_secrets = Arc::clone(&logger_secrets);
         let mention_ws = cfg.workspace.clone();
-        app.plugin(
+        if let Err(e) = app.try_plugin(
             FileMentionsPlugin,
             FileMentionsConfig::with_callback(mention_ws, restrict_to_workspace, move |ev| {
                 if let ClientEvent::Notice { level, text } = ev {
@@ -538,7 +550,18 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
                     eprintln!("[{tag} mentions] {clean}");
                 }
             }),
-        );
+        ) {
+            app.fiber().dispose().await;
+            return finish(
+                &log_secrets,
+                TurnExitOutcome::failure("startup", e.to_string()),
+                None,
+                None,
+                None,
+                Some(resolved.active_provider),
+                resolved.active_model,
+            );
+        }
     }
 
     let init_res = tokio::select! {
@@ -731,7 +754,6 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
     exit_code
 }
 
-// 包括输入、配置和挂载失败的早退路径。
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {

@@ -1,5 +1,3 @@
-//! 行内词级 Diff 与宽屏双栏 Diff 预览引擎。
-
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use similar::{ChangeTag, TextDiff};
@@ -36,7 +34,6 @@ fn expand_tabs(s: &str) -> String {
     s.replace('\t', "   ")
 }
 
-/// 隔离共同前导缩进后再做词级 Diff（借鉴 `pi` `renderIntraLineDiff`）。
 fn intra_line_word_diff_spans(
     old_line: &str,
     new_line: &str,
@@ -169,7 +166,6 @@ fn render_unified_word_diff(
     out
 }
 
-/// 宽屏双栏 Split Diff（对齐 `dsh-TUI` `SplitDiffView.tsx`：纯增删块保留单栏全宽，普通修改左右双栏词级高亮）。
 fn render_split_diff(lines: &[&str], max_width: usize, theme: &Theme, limit: usize) -> DiffPreview {
     let del_style = Style::default().fg(theme.diff_del_fg).bg(theme.diff_del_bg);
     let add_style = Style::default().fg(theme.diff_add_fg).bg(theme.diff_add_bg);

@@ -1,9 +1,3 @@
-//! 无头模式与离线分析的结构化轨迹 JSON 导出与原子落盘。
-//!
-//! 从权威 `TrajectoryReport` 与原始 `SessionEntry` 组装自包含的 `TrajectoryExport`，
-//! 保留首字时间、每轮 token/cache 用量、完整工具调用参数、截断后工具结果摘要、
-//! 压缩事件、异常检测报告与终止原因，并支持跨目录自动创建与原子写盘。
-
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,14 +9,11 @@ use mizar_trajectory_core::{
 };
 use serde::{Deserialize, Serialize};
 
-/// 导出结构版本号。
 pub const TRAJECTORY_EXPORT_SCHEMA_VERSION: u32 = 1;
-/// 工具结果摘要默认最大字符数。
 pub const DEFAULT_TOOL_RESULT_SUMMARY_MAX_CHARS: usize = 512;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// 导出元信息（由执行宿主在退出前传入）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TraceExportMeta {
     pub exit_code: i32,
@@ -39,7 +30,6 @@ pub struct TraceExportMeta {
     pub output_format: Option<String>,
 }
 
-/// 汇总后的 token 与缓存用量。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct TraceUsageSummary {
@@ -98,7 +88,6 @@ impl TraceUsageSummary {
     }
 }
 
-/// 单步执行摘要。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TraceStepSummary {
     pub step: usize,
@@ -112,7 +101,6 @@ pub struct TraceStepSummary {
     pub usage: Option<TokenUsage>,
 }
 
-/// 单轮对话摘要（包含首字时间与每轮汇总用量）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TraceTurnSummary {
     pub turn: u64,
@@ -125,7 +113,6 @@ pub struct TraceTurnSummary {
     pub steps: Vec<TraceStepSummary>,
 }
 
-/// 完整工具调用记录（保留未截断参数）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TraceToolCallEntry {
     pub seq: u64,
@@ -137,7 +124,6 @@ pub struct TraceToolCallEntry {
     pub started_at_ms: Option<u128>,
 }
 
-/// 截断后的工具执行结果摘要。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TraceToolResultSummary {
     pub seq: u64,
@@ -155,7 +141,6 @@ pub struct TraceToolResultSummary {
     pub duration_ms: Option<u64>,
 }
 
-/// 结构化上下文交接事件。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TraceHandoffEvent {
     pub seq: u64,
@@ -200,7 +185,6 @@ impl TraceHandoffEvent {
     }
 }
 
-/// 面向无头评测与排障导出的完整 `trajectory.json` 顶层结构。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrajectoryExport {
     pub schema_version: u32,
@@ -251,7 +235,6 @@ impl TrajectoryExport {
         }
     }
 
-    /// 构造未生成会话或早退场景下的空结构化导出，确保任何失败路径都能完整落盘。
     pub fn empty(session_id: impl Into<String>, meta: TraceExportMeta) -> Self {
         let session_id = session_id.into();
         let report = TrajectoryReport {
@@ -268,7 +251,6 @@ impl TrajectoryExport {
     }
 }
 
-/// 按 Unicode 字符数截断工具输出为摘要，返回 `(摘要文本, 原始字符数, 是否截断)`。
 pub fn truncate_tool_result_summary(content: &str, max_chars: usize) -> (String, usize, bool) {
     let original_chars = content.chars().count();
     if original_chars <= max_chars {
@@ -282,7 +264,6 @@ pub fn truncate_tool_result_summary(content: &str, max_chars: usize) -> (String,
     )
 }
 
-/// 从原始 `SessionEntry` 序列提取结构化交接事件（start / checkpoint / end）。
 pub fn extract_handoff_events_from_entries(
     entries: &[SessionEntry],
     max_summary_chars: usize,
@@ -340,7 +321,6 @@ pub fn extract_handoff_events_from_entries(
     events
 }
 
-/// 从 `TrajectoryReport` 与可选 `SessionEntry` 切片构造 `TrajectoryExport`。
 pub fn build_trajectory_export(
     mut report: TrajectoryReport,
     session_entries: Option<&[SessionEntry]>,
@@ -430,7 +410,6 @@ pub fn build_trajectory_export(
         if let Some(ref content) = rec.output_detail {
             let (summary, original_chars, truncated) =
                 truncate_tool_result_summary(content, max_result_chars);
-            // 同步截断内嵌 report 中工具结果明细，避免大输出导致 JSON 体积膨胀
             if truncated {
                 rec.output_detail = Some(summary.clone());
             }
@@ -485,7 +464,6 @@ pub fn build_trajectory_export(
     export
 }
 
-/// 自动创建父目录并以同目录临时文件 + rename 原子写入 `trajectory.json`。
 pub fn write_trace_export_atomic(path: &Path, export: &TrajectoryExport) -> std::io::Result<()> {
     if path.as_os_str().is_empty() {
         return Err(std::io::Error::new(

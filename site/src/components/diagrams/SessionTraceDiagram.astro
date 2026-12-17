@@ -42,36 +42,30 @@ const isEn = locale === 'en';
       </marker>
     </defs>
 
-    {/* 左半区：JSONL 会话与 /tree 分叉 */}
     <g>
       <rect x="21" y="20" width="390" height="460" fill="var(--grey-2)" stroke="var(--border-strong)" stroke-width="1.35" />
       <rect x="21" y="20" width="390" height="26" fill="var(--grey-3)" stroke="var(--border-strong)" stroke-width="1.35" />
       <text x="33" y="37" font-size={isEn ? 10.5 : 11} font-weight="700" fill="var(--grey-11)">{isEn ? 'JSONL Append Log & /tree Fork' : 'JSONL 只追加日志 & /tree 分叉'}</text>
       <text x="399" y="37" font-size="9.5" text-anchor="end" fill="var(--link)">mizar-session</text>
 
-      {/* 持久化架构横条 */}
       <rect x="33" y="56" width="366" height="46" fill="var(--grey-1)" stroke="var(--border-strong)" stroke-width="1" />
       <text x="45" y="75" font-size="10" font-weight="700" fill="var(--grey-11)">mizar-session-jsonl (cwd-bucket · Blob · Lazy)</text>
       <text x="45" y="92" font-size={isEn ? 8.3 : 8.8} fill="var(--grey-9)">{isEn ? 'Single-Writer · non-silent errors · 0 version reject' : 'Single-Writer 线程 · 错必上报 · 不以版本号拒开'}</text>
 
-      {/* 主干时间线 */}
       <line x1="50" y1="120" x2="50" y2="404" stroke="var(--border-strong)" stroke-width="1.6" />
 
-      {/* Turn 1: #1 USER */}
       <rect x="46" y="128" width="8" height="8" fill="var(--link)" />
       <line x1="54" y1="132" x2="66" y2="132" stroke="var(--link)" stroke-width="1.2" />
       <rect x="66" y="114" width="164" height="36" fill="var(--grey-1)" stroke="var(--border-strong)" stroke-width="1" />
       <text x="76" y="130" font-size="10" font-weight="700" fill="var(--grey-11)">#1 USER (Turn 1)</text>
       <text x="76" y="144" font-size="9" fill="var(--grey-8)">{isEn ? '"Debug config merge"' : '"排查 config 合并逻辑"'}</text>
 
-      {/* #2 ASST + TOOL */}
       <rect x="46" y="176" width="8" height="8" fill="var(--grey-9)" />
       <line x1="54" y1="180" x2="66" y2="180" stroke="var(--border-strong)" stroke-width="1.2" />
       <rect x="66" y="160" width="164" height="40" fill="var(--grey-1)" stroke="var(--border-strong)" stroke-width="1" />
       <text x="76" y="177" font-size="10" font-weight="700" fill="var(--grey-11)">#2 ASST + TOOL</text>
       <text x="76" y="192" font-size={isEn ? 8.5 : 8.8} fill="var(--grey-8)">{isEn ? 'read · edit · BASH!!(local)' : 'read · edit · BASH!!(仅本地)'}</text>
 
-      {/* 分叉分支线（从 #2 分叉出新会话） */}
       <path d="M 230 180 H 242 V 222 H 251" fill="none" stroke="var(--status-ok)" stroke-width="1.4" marker-end="url(#sess-arr-ok)" />
       <rect x="254" y="126" width="145" height="172" fill="var(--code-add-tint)" stroke="var(--status-ok)" stroke-width="1.3" />
       <rect x="254" y="126" width="145" height="24" fill="url(#sess-hatch-fork)" stroke="var(--status-ok)" stroke-width="1.3" />
@@ -87,7 +81,6 @@ const isEn = locale === 'en';
       <text x="273" y="265" font-size="8.5" fill="var(--grey-9)">{isEn ? 'Try edits safely' : '无损探索不同修改方案'}</text>
       <text x="273" y="279" font-size="8.5" fill="var(--grey-8)">{isEn ? 'Mainline untouched' : '主干历史保持纯净不变'}</text>
 
-      {/* #3 Handoff 检查点 */}
       <rect x="46" y="242" width="8" height="8" fill="var(--status-degraded)" />
       <line x1="54" y1="246" x2="66" y2="246" stroke="var(--status-degraded)" stroke-width="1.3" />
       <rect x="66" y="214" width="164" height="68" fill="var(--grey-3)" stroke="var(--status-degraded)" stroke-width="1.2" />
@@ -97,21 +90,18 @@ const isEn = locale === 'en';
       <text x="80" y="252" font-size={isEn ? 7.6 : 8.2} fill="var(--grey-10)">{isEn ? '75%/90% · IdleSeal · session://' : '75%/90% · IdleSeal · 回读索引'}</text>
       <text x="80" y="267" font-size={isEn ? 7.8 : 8.2} fill="var(--grey-8)">{isEn ? 'Hot-cache · FileGuardTracker' : '热缓存清理 · FileGuard 防误写'}</text>
 
-      {/* #4 USER (Turn 2) */}
       <rect x="46" y="312" width="8" height="8" fill="var(--link)" />
       <line x1="54" y1="316" x2="66" y2="316" stroke="var(--link)" stroke-width="1.2" />
       <rect x="66" y="296" width="164" height="40" fill="var(--code-mark-tint)" stroke="var(--link)" stroke-width="1" />
       <text x="76" y="313" font-size="10" font-weight="700" fill="var(--grey-11)">#4 USER (Turn 2)</text>
       <text x="76" y="328" font-size="9" fill="var(--grey-9)">{isEn ? 'Continue from summary' : '基于摘要继续当前会话'}</text>
 
-      {/* #5 ASST */}
       <rect x="46" y="368" width="8" height="8" fill="var(--grey-9)" />
       <line x1="54" y1="372" x2="66" y2="372" stroke="var(--border-strong)" stroke-width="1.2" />
       <rect x="66" y="352" width="333" height="44" fill="var(--grey-1)" stroke="var(--border-strong)" stroke-width="1" />
       <text x="76" y="370" font-size="10" font-weight="700" fill="var(--grey-11)">{isEn ? '#5 ASST · derive_messages() Projection' : '#5 ASST · derive_messages() 窗口投影'}</text>
       <text x="76" y="387" font-size="9" fill="var(--grey-8)">{isEn ? 'Skips LogOnly trace events & !! local cmds' : '自动跳过 LogOnly 轨迹事件与 !! 本地命令'}</text>
 
-      {/* 底部恢复条 */}
       <rect x="33" y="410" width="366" height="56" fill="var(--grey-3)" stroke="var(--border)" stroke-width="1" />
       <text x="45" y="431" font-size="10" font-weight="700" fill="var(--grey-11)">{isEn ? 'Session Resume & Crash Recovery' : '断点续聊 & 崩溃自愈'}</text>
       <text x="45" y="449" font-size={isEn ? 9 : 9.5} fill="var(--grey-9)">{isEn ? '--continue / -s <id> / -r · prints cmd on exit' : '--continue / -s <id> / -r · 退出自动打印恢复命令'}</text>
@@ -120,25 +110,21 @@ const isEn = locale === 'en';
       <rect x="409" y="478" width="4" height="4" fill="var(--grey-1)" stroke="var(--grey-7)" stroke-width="1" />
     </g>
 
-    {/* 右半区：Ctrl+T / /trace 全屏三泳道解剖 */}
     <g>
       <rect x="429" y="20" width="390" height="460" fill="var(--grey-2)" stroke="var(--link)" stroke-width="1.4" />
       <rect x="429" y="20" width="390" height="26" fill="var(--code-mark-tint)" stroke="var(--link)" stroke-width="1.4" />
       <text x="441" y="37" font-size={isEn ? 10.5 : 11} font-weight="700" fill="var(--grey-11)">{isEn ? 'Ctrl+T / /trace 3-Lane Profiler' : 'Ctrl+T / /trace 三泳道轨迹解剖'}</text>
       <text x="807" y="37" font-size="9.5" font-weight="700" text-anchor="end" fill="var(--link)">TRAJECTORY</text>
 
-      {/* 顶部页签栏 */}
       <rect x="441" y="56" width="366" height="26" fill="var(--grey-3)" stroke="var(--border)" stroke-width="1" />
       <text x="453" y="73" font-size="10" font-weight="700" fill="var(--link)">Timeline</text>
       <line x1="451" y1="80" x2="505" y2="80" stroke="var(--link)" stroke-width="2" />
       <text x="521" y="73" font-size="10" fill="var(--grey-9)">Hotspots</text>
       <text x="795" y="73" font-size={isEn ? 9 : 9.5} text-anchor="end" fill="var(--grey-8)">{isEn ? '[Axis: Duration / Seq / Actual]' : '[轴: Duration / Seq / Actual]'}</text>
 
-      {/* 1. WaveBand 全会话波形带 */}
       <rect x="441" y="90" width="366" height="72" fill="var(--grey-1)" stroke="var(--border-strong)" stroke-width="1" />
       <text x="451" y="106" font-size="9.5" font-weight="700" fill="var(--grey-10)">{isEn ? '① WaveBand Overview (Click bar to jump)' : '① WaveBand 全会话波形带 (点击列跳转)'}</text>
 
-      {/* 波形脉冲柱 */}
       <rect x="453" y="122" width="18" height="10" fill="var(--link)" />
       <rect x="475" y="116" width="34" height="16" fill="var(--link)" />
       <rect x="515" y="138" width="24" height="10" fill="var(--status-ok)" />
@@ -150,15 +136,12 @@ const isEn = locale === 'en';
       <rect x="723" y="136" width="26" height="12" fill="var(--status-ok)" />
       <rect x="755" y="120" width="36" height="12" fill="var(--link)" />
 
-      {/* 波形光标 */}
       <line x1="636" y1="112" x2="636" y2="154" stroke="var(--grey-11)" stroke-width="1.3" stroke-dasharray="2 2" />
       <polygon points="632,111 640,111 636,116" fill="var(--grey-11)" />
 
-      {/* 2. Timeline 三泳道 */}
       <rect x="441" y="172" width="366" height="122" fill="var(--grey-1)" stroke="var(--border-strong)" stroke-width="1" />
       <text x="451" y="189" font-size="9.5" font-weight="700" fill="var(--grey-10)">{isEn ? '② Timeline 3-Lane Ledger (Lane 0 / 1 / 2)' : '② Timeline 三泳道账本 (Lane 0 / 1 / 2)'}</text>
 
-      {/* Lane 0 */}
       <text x="451" y="213" font-size="9" font-weight="600" fill="var(--grey-8)">{isEn ? 'L0 In/Alert' : 'L0 输入/告警'}</text>
       <line x1="522" y1="209" x2="795" y2="209" stroke="var(--border)" stroke-width="1" />
       <rect x="524" y="201" width="46" height="16" fill="var(--grey-3)" stroke="var(--border-strong)" stroke-width="0.9" />
@@ -168,7 +151,6 @@ const isEn = locale === 'en';
       <rect x="698" y="201" width="84" height="16" fill="var(--code-del-tint)" stroke="var(--status-degraded)" stroke-width="0.9" />
       <text x="740" y="213" font-size="8.5" text-anchor="middle" fill="var(--callout-caution-ink)">⚠ RepeatGuard</text>
 
-      {/* Lane 1 */}
       <text x="451" y="244" font-size="9" font-weight="600" fill="var(--link)">{isEn ? 'L1 LLM Turn' : 'L1 模型响应'}</text>
       <line x1="522" y1="240" x2="795" y2="240" stroke="var(--border)" stroke-width="1" />
       <rect x="562" y="231" width="28" height="18" fill="var(--grey-4)" stroke="var(--link)" stroke-width="1" />
@@ -178,7 +160,6 @@ const isEn = locale === 'en';
       <rect x="720" y="231" width="64" height="18" fill="var(--code-mark-tint)" stroke="var(--link)" stroke-width="1" />
       <text x="752" y="243" font-size="8.5" text-anchor="middle" fill="var(--link)">LLM T2</text>
 
-      {/* Lane 2 */}
       <text x="451" y="275" font-size="9" font-weight="600" fill="var(--callout-tip-ink)">{isEn ? 'L2 Tool Run' : 'L2 工具执行'}</text>
       <line x1="522" y1="271" x2="795" y2="271" stroke="var(--border)" stroke-width="1" />
       <rect x="626" y="262" width="44" height="18" fill="var(--code-add-tint)" stroke="var(--status-ok)" stroke-width="1" />
@@ -188,7 +169,6 @@ const isEn = locale === 'en';
       <rect x="736" y="262" width="38" height="18" fill="var(--code-del-tint)" stroke="var(--status-outage)" stroke-width="1" />
       <text x="755" y="274" font-size="8.5" text-anchor="middle" fill="var(--callout-danger-ink)">err</text>
 
-      {/* Hotspots 热点排行预览 */}
       <rect x="441" y="302" width="366" height="72" fill="var(--grey-1)" stroke="var(--border-strong)" stroke-width="1" />
       <text x="451" y="319" font-size="9.5" font-weight="700" fill="var(--grey-10)">{isEn ? '③ Hotspots Latency Ranking (Tab)' : '③ Hotspots 耗时热点排行 (Tab 切换)'}</text>
       <text x="451" y="338" font-size="9.5" font-weight="700" fill="var(--link)">▸ bash           4 calls    820ms</text>
@@ -196,7 +176,6 @@ const isEn = locale === 'en';
       <text x="451" y="356" font-size="9.5" fill="var(--grey-9)">  grep           6 calls     74ms   err:1</text>
       <rect x="698" y="348" width="28" height="8" fill="var(--status-outage)" />
 
-      {/* 底部 Inspector */}
       <rect x="441" y="384" width="366" height="82" fill="var(--grey-3)" stroke="var(--link)" stroke-width="1.1" />
       <text x="453" y="403" font-size="10" font-weight="700" fill="var(--grey-11)">{isEn ? '④ Step Inspector & /export' : '④ Inspector 单步检查器 & /export'}</text>
       <text x="453" y="421" font-size="9.5" fill="var(--grey-10)">{isEn ? 'TTFT: 280ms · Total: 1,380ms · ↑12.4k ↓840 tokens' : 'TTFT: 280ms · 耗时: 1,380ms · ↑12.4k ↓840 tokens'}</text>

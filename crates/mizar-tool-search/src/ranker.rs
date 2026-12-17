@@ -1,5 +1,3 @@
-//! BM25 工具元数据检索排序器（对齐 `pi` `tool-search/tool.ts`）。
-
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeSet, BinaryHeap, HashMap};
 
@@ -67,7 +65,6 @@ fn stem(term: &str) -> String {
     term.to_string()
 }
 
-/// 按标识符边界（`camelCase` / `snake_case` / `__`）与空白拆分英文/Unicode词元，过滤停用词并做轻量单数词干化。
 pub fn tokenize(text: &str) -> Vec<String> {
     let mut raw_tokens = Vec::new();
     let mut cur = String::new();
@@ -164,7 +161,6 @@ struct Frequency {
     field_weight: u8,
 }
 
-/// Document IDs are positions in the original catalog. Each posting occurs once per document.
 #[derive(Default)]
 pub struct Bm25Index {
     docs: Vec<IndexedDoc>,
@@ -236,7 +232,6 @@ impl Bm25Index {
         mode: SearchMode,
     ) -> Vec<(usize, f64)> {
         let mut terms: BTreeSet<_> = tokenize(query).into_iter().collect();
-        // 只有顶层检索会改变后续声明。忽略 MCP 公共前缀，要求命中过半有效词。
         let min_coverage = if mode == SearchMode::Activate {
             terms.remove("mcp");
             terms.len() / 2 + 1
@@ -302,7 +297,6 @@ impl Bm25Index {
             }
         }
         let ranked = best.into_sorted_vec();
-        // 已点名的工具只激活精确匹配项，避免顺带加载说明中提到它的其他工具。
         let exact_only =
             mode == SearchMode::Activate && ranked.first().is_some_and(|Reverse(h)| h.exact);
         ranked

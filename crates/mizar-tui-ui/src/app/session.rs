@@ -1,5 +1,3 @@
-//! 会话生命周期重置、历史视图投影回放与上下文占用统计更新。
-
 use mizar_client_core::{
     ActivityState, NoticeLevel, SessionReplayItem, SessionViewData, ToolExtraMeta, ToolState,
 };
@@ -30,9 +28,6 @@ impl AppState {
         let reason_est = est(reason_chars);
         let tool_est = est(tool_chars);
         let body_est = user_est + asst_est + reason_est + tool_est;
-        // 上下文占用优先用最近一次请求的实测 prompt 全量（或 handoff 后的 tokens_after），
-        // 该总量本身已包含系统提示与工具开销，因此先拆出 system 份额，再把剩余预算按字符比例分摊，
-        // 保证五项总和与顶部状态栏 ctx% 严格一致。
         let measured = self.metrics.last_prompt_tokens.filter(|v| *v > 0);
         let (system_tokens, user_tokens, assistant_tokens, reasoning_tokens, tool_tokens) =
             match measured {
@@ -128,10 +123,8 @@ impl AppState {
         );
     }
 
-    /// 从投影后的纯会话视图重建界面对话流（供 `/tree` 分叉回溯与 `--resume` / `--continue` 使用）。
     pub fn restore_session_view(&mut self, view: SessionViewData) {
         self.reset_for_new_session(view.session_id, view.session_title);
-        // 清理 reset 推送的默认欢迎通知，由真实历史替代
         self.items.clear();
         self.item_meta.clear();
         self.metrics.total_usage = view.total_usage;

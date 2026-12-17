@@ -1,5 +1,4 @@
 #!/bin/bash
-# Run from a workstation. Only a version tag is accepted as input.
 set -euo pipefail
 tag=${1:-}
 if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then

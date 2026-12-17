@@ -1,4 +1,3 @@
-//! 单次回合内共享不可变消息和协议片段。缓存不跨会话，不保留请求头或凭据。
 use crate::Message;
 use std::sync::{Arc, OnceLock};
 
@@ -52,7 +51,6 @@ impl std::ops::Deref for RequestMessage {
 }
 
 impl RequestMessage {
-    /// 仅用于不依赖相邻消息的编码。协议、路由或图片能力变化时不得复用旧编码。
     pub fn wire_array(
         &self,
         protocol: &'static str,
@@ -71,7 +69,6 @@ impl RequestMessage {
         }
         let array: Arc<[u8]> =
             Arc::from(serde_json::to_vec(&build()).expect("JSON values are serializable"));
-        // 一次性请求不保留冗余缓冲；每条消息至多缓存一种路由。
         if Arc::strong_count(&self.0) > 1 && self.0.wire.get().is_none() {
             let _ = self.0.wire.set(Encoded {
                 protocol,

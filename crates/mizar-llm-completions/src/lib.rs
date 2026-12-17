@@ -1,8 +1,3 @@
-//! OpenAI Chat Completions 兼容协议适配器。
-//!
-//! 通过 `CompletionsPlugin` 与 `CompletionsCompat` 方言开关接入任何 Chat Completions
-//! 协议端点（OpenAI / DeepSeek / OpenRouter / vLLM / Qwen 等）。
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,7 +42,6 @@ pub enum MaxTokensField {
     MaxCompletionTokens,
 }
 
-/// 兼容网关方言开关（对应 `llm-pi-ai` 的 `OpenAICompletionsCompat`）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CompletionsCompat {
@@ -85,7 +79,6 @@ pub struct CompletionsConfig {
     pub provider: String,
     pub display_name: Option<String>,
     pub api_key: Option<String>,
-    /// 若配置了环境变量名且 `api_key` 为空，则在每次请求时动态读取。
     pub api_key_env: Option<String>,
     pub base_url: String,
     pub model: String,
@@ -123,7 +116,6 @@ impl CompletionsConfig {
     }
 }
 
-/// 统一消息格式 → OpenAI Chat Completions 格式（带跨协议回放降级）。
 pub fn to_wire(message: &Message, provider: &str, model: &str) -> Value {
     match message {
         Message::System { content } => json!({ "role": "system", "content": content }),
@@ -190,7 +182,6 @@ pub fn to_wire(message: &Message, provider: &str, model: &str) -> Value {
                 obj.insert("content".to_string(), Value::String(text));
             }
 
-            // 仅当由同协议/同路由/同模型生成时保留 reasoning_content 供同轮工具续传。
             if replay
                 .as_ref()
                 .is_some_and(|r| r.matches(PROTOCOL_COMPLETIONS, provider, model))
@@ -248,7 +239,6 @@ fn request_parts(
     {
         messages.push(json!({ "role": "system", "content": sys }));
     }
-    // 并行调用须先收齐所有工具回执，中途插入用户图片会破坏协议配对。
     for batch in options.messages.chunk_by(|a, b| {
         matches!(
             (a.as_ref(), b.as_ref()),
@@ -455,7 +445,6 @@ impl WireUsage {
         let proxy_cache = proxy_cache_read
             .unwrap_or(0)
             .saturating_add(proxy_cache_write.unwrap_or(0));
-        // 仅当 `total_tokens == prompt + completion` 时扣除非标顶层缓存字段，避免对已净扣的代理二次扣减。
         if proxy_cache > 0
             && let (Some(prompt), Some(completion), Some(total)) = (
                 self.prompt_tokens,
@@ -510,7 +499,6 @@ struct ChunkFunctionDelta {
     arguments: Option<String>,
 }
 
-/// OpenAI Chat Completions SSE 解码器。
 pub struct CompletionsSseDecoder {
     provider: String,
     model: String,
@@ -834,7 +822,6 @@ impl CompletionsAdapter {
         Self::with_model_catalog(config, models, client)
     }
 
-    /// 路由内的各模型目标共享同一快照，目录以 `models` 为准。
     pub fn with_model_catalog(
         mut config: CompletionsConfig,
         models: Arc<ModelCatalog>,

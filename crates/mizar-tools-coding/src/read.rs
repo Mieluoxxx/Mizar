@@ -1,5 +1,3 @@
-//! `read` 工具：按行分页流式读取文件（支持 `offset` 与 `limit`，输出 `<line>\t<text>` 行号，限制单行字符数与总输出上限）。
-
 use std::collections::VecDeque;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
@@ -88,7 +86,6 @@ impl FileVersion {
 }
 
 struct LineIndex {
-    // Entry i is the start of 1-based line 1 + STRIDE * i.
     offsets: Vec<u64>,
     total_lines: usize,
     complete: bool,
@@ -147,7 +144,6 @@ async fn scan_page(
 ) -> Result<(Page, LineIndex), cordis::BoxError> {
     let cap = limit.unwrap_or(usize::MAX).min(DEFAULT_MAX_LINES + 1);
     let mut page = Page::default();
-    // 大文件按需延长稀疏行号索引；已完成的索引只读，不复制检查点。
     let mut index = LineIndex {
         offsets: cached
             .filter(|c| !c.complete)
@@ -191,11 +187,9 @@ async fn scan_page(
             break;
         }
 
-        // 缓冲区中还有至少一个字节，证明下页存在；无需为一个精确总数继续扫描到 EOF。
         if progressive && !room {
             break;
         }
-        // 在同一块读缓冲内同步消费全部完整行，避免按行反复触发 async fill_buf 状态机。
         let mut cursor = 0usize;
         while cursor < buf.len() {
             let room = page.lines.len() < cap && page.bytes <= DEFAULT_MAX_BYTES + 4096;
@@ -303,7 +297,6 @@ async fn indexed_page(
 }
 
 fn parse_session_uri(raw_rest: &str) -> Result<(Option<String>, SegmentDetail), String> {
-    // 支持 `session://current#seg-001?detail=tools` 与 `session://current?detail=tools#seg-001` 两种写法。
     let (before_hash, hash_part) = match raw_rest.split_once('#') {
         Some((head, tail)) => (head, Some(tail)),
         None => (raw_rest, None),

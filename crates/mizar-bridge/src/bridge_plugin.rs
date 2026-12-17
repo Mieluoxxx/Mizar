@@ -143,7 +143,6 @@ impl BridgeState {
         })
     }
 
-    // 显式跨提供方时不能沿用当前默认模型。
     pub(crate) fn resolve_route(
         &self,
         provider: Option<String>,
@@ -174,7 +173,6 @@ impl BridgeState {
         {
             return Some(v.token.clone());
         }
-        // A slower reader must not replace a newer token with a stale header or log position.
         if session.last_seq() != last_seq || session.header() != *header {
             return None;
         }
@@ -433,7 +431,6 @@ impl Plugin for BridgePlugin {
     ) -> BoxFuture<'static, Result<Option<Cleanup>, BoxError>> {
         let state = Arc::clone(&self.state);
         Box::pin(async move {
-            // Confirm AgentLoop service is accessible; subscriptions bind to this fiber.
             let _ = ctx.service::<AgentLoop>("agentLoop")?;
 
             subscribe_events(&ctx, Arc::clone(&state))?;

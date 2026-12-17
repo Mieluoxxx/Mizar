@@ -38,7 +38,6 @@ pub async fn dispatch_rpc(
     params: Value,
 ) -> Result<Value, RpcError> {
     let logger = state.ctx.logger_named("bridge.rpc");
-    // 卸载与会话加载、回合占位及配置变更互斥；不阻塞取消、工具回执等控制消息。
     let lifecycle = state.session_lifecycle.clone();
     let (_write, _read) = match method.as_str() {
         "session.unload" => (Some(lifecycle.write().await), None),
@@ -281,7 +280,6 @@ async fn handle_router_reload(state: Arc<BridgeState>, params: Value) -> Result<
         .ctx
         .llm()
         .map_err(|e| RpcError::internal(e.to_string()))?;
-    // 配置、默认提供方与 Bridge 快照作为一次更新发布，禁止空配置清空可用路由。
     let mut current = state.route.write().unwrap();
     let resolved = mizar_agent_spine::ResolvedLlmRouter::reselect(cfg, &current.provider)
         .ok_or_else(|| RpcError::invalid_params("providers must not be empty"))?;
@@ -609,7 +607,6 @@ struct SessionIdParams {
 #[serde(rename_all = "camelCase")]
 struct SessionHistoryParams {
     session_id: String,
-    // An empty token opts in to receiving a version with the first full snapshot.
     #[serde(default)]
     if_version: Option<String>,
     #[serde(default)]
@@ -625,7 +622,6 @@ async fn handle_session_history(state: Arc<BridgeState>, params: Value) -> Resul
         let is_paginated = p.before_seq.is_some() || p.limit.is_some();
         if let Some(session) = sessions.get_loaded(&p.session_id) {
             loop {
-                // Session exposes separate locked reads. An append between them invalidates this projection.
                 let seq = session.last_seq();
                 let header = session.header();
                 let version = if p.if_version.is_some() && !is_paginated {
@@ -648,7 +644,6 @@ async fn handle_session_history(state: Arc<BridgeState>, params: Value) -> Resul
             }
         }
 
-        // 归档只读分页由存储层执行，不创建驻留会话或获取写租约。
         let requested = p.if_version.as_deref().filter(|_| !is_paginated);
         let archived = sessions
             .archived_history(&p.session_id, p.before_seq, p.limit, requested)
@@ -1367,7 +1362,6 @@ async fn spawn_bridge_turn(
             ),
         ));
     }
-    // 卸载后再唤醒时，若内存工具配置已释放但磁盘头信息存有 cwd，自动同步回 ToolRuntime。
     if let Some(header_cwd) = session.header().cwd
         && let Ok(tools) = state.ctx.tools()
         && tools.session_config(&session.id).is_none()

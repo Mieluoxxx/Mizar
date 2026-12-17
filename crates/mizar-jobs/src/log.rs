@@ -1,15 +1,10 @@
-//! 脱敏增量日志环：按绝对字节位置保留最近输出，支持跨块脱敏与 UTF-8 字符边界。
-
 use std::collections::VecDeque;
 
-/// 单任务默认保留的脱敏日志上限。
 pub const DEFAULT_LOG_CAPACITY: usize = 1024 * 1024;
-/// 单页读取默认字节数与范围。
 pub const DEFAULT_PAGE_BYTES: usize = 16 * 1024;
 pub const MIN_PAGE_BYTES: usize = 4;
 pub const MAX_PAGE_BYTES: usize = 256 * 1024;
 
-/// 单页日志读取结果。
 #[derive(Debug, Clone, Default)]
 pub struct LogPage {
     pub output: String,
@@ -20,7 +15,6 @@ pub struct LogPage {
     pub eof: bool,
 }
 
-/// 一次解码和脱敏，前台预览、溢写文件与后台日志共用同一份安全输出。
 #[derive(Default)]
 pub struct OutputDecoder {
     pending: Vec<u8>,
@@ -41,7 +35,6 @@ impl OutputDecoder {
         self.pending.extend_from_slice(chunk);
         let mut out = Vec::with_capacity(self.pending.len());
         let mut i = 0;
-        // 只保留实际可能构成敏感值前缀或未完整 UTF-8 字符的尾部。
         'scan: while i < self.pending.len() {
             let rest = &self.pending[i..];
             for (secret, placeholder) in &self.redactions {
@@ -71,7 +64,6 @@ impl OutputDecoder {
     }
 }
 
-/// 只接收已脱敏、完整的 UTF-8 文本。日志坐标始终以该文本的字节数计。
 pub struct LogRing {
     data: VecDeque<u8>,
     capacity: usize,
@@ -115,7 +107,6 @@ impl LogRing {
                 self.data.extend(bytes);
             }
         }
-        // 确保 earliest_offset 落在字符边界上。
         while self.dropped < self.total_len {
             let start = self.dropped;
             if self.data.is_empty() || self.is_char_boundary_at(start) {
@@ -146,7 +137,6 @@ impl LogRing {
         self.data.len()
     }
 
-    /// 按绝对字节位置读取一页；返回错误码字符串（`invalid_offset` / `invalid_limit`）。
     pub fn read(
         &self,
         offset: Option<usize>,
@@ -163,7 +153,6 @@ impl LogRing {
             return Err("invalid_offset".into());
         }
         let (logical_start, dropped_bytes) = if requested < earliest {
-            // 请求落在淘汰区：从最早可读位置开始并报告跳过字节。
             (earliest, earliest - requested)
         } else {
             if requested > earliest && !self.is_char_boundary_at(requested) {
@@ -196,7 +185,6 @@ impl LogRing {
         })
     }
 
-    /// 每个等待者保留已匹配的前缀长度。即使前一块随后被日志环淘汰也能连续匹配。
     pub(crate) fn scan(
         &self,
         matcher: &mut LiteralMatcher<'_>,
@@ -213,7 +201,6 @@ impl LogRing {
     }
 }
 
-/// KMP 字面量搜索。每个字节只扫描一次，等待时无需复制整段日志。
 pub(crate) struct LiteralMatcher<'a> {
     needle: &'a [u8],
     fallback: Vec<usize>,
@@ -252,7 +239,6 @@ impl<'a> LiteralMatcher<'a> {
     }
 }
 
-/// 返回当前位置完整 UTF-8 字符的字节数；不完整时返回 0（flush 时按单字节容错）。
 fn utf8_char_len(bytes: &[u8], flush: bool) -> usize {
     let Some(&b) = bytes.first() else {
         return 0;

@@ -583,7 +583,6 @@ export interface AgentUsageEvent {
   usage: TokenUsage;
 }
 
-/** Redacted metadata for a session-owned background task. Times are milliseconds. */
 export interface JobSnapshot {
   id: string;
   kind: "bash";

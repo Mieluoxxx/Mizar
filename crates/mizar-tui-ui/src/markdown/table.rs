@@ -1,5 +1,3 @@
-//! GFM 表格解析、水位线列宽分配与多行单元格排版。
-
 use std::borrow::Cow;
 
 use ratatui::style::{Modifier, Style};
@@ -110,7 +108,6 @@ fn clip_spans_iter<'a>(
     (out, links, used)
 }
 
-/// 按终端显示列宽裁剪 `Span` 列表，返回裁剪后的 spans 与真实显示宽度（供表格对齐与分栏 Diff 共用）。
 pub(crate) fn clip_spans_to_width(
     spans: &[Span<'static>],
     max_w: usize,
@@ -170,7 +167,6 @@ fn parse_table_row_spans(
         .collect()
 }
 
-/// 在 `[mins[c], maxs[c]]` 区间内按 Water-filling（削峰填谷）分配总宽 `target`。
 fn water_fill_clamped(mins: &[usize], maxs: &[usize], target: usize) -> Vec<usize> {
     let cols = mins.len();
     if cols == 0 {
@@ -200,7 +196,6 @@ fn water_fill_clamped(mins: &[usize], maxs: &[usize], target: usize) -> Vec<usiz
     let mut widths: Vec<usize> = (0..cols).map(|c| lo.clamp(mins[c], maxs[c])).collect();
     let rem = target.saturating_sub(widths.iter().sum::<usize>());
     if rem > 0 {
-        // 只向 `lo + 1` 时实际可扩张的列派发余数，优先补给自然宽更大的列
         let mut candidates: Vec<usize> = (0..cols)
             .filter(|&c| widths[c] < maxs[c] && lo >= mins[c])
             .collect();
@@ -212,7 +207,6 @@ fn water_fill_clamped(mins: &[usize], maxs: &[usize], target: usize) -> Vec<usiz
     widths
 }
 
-/// 按 Water-filling（「保短缩长」）计算表格各列显示宽度，优先保护短列与表头完整。
 fn allocate_table_col_widths(
     nat_widths: &[usize],
     header_widths: &[usize],
@@ -230,7 +224,6 @@ fn allocate_table_col_widths(
         return desired;
     }
 
-    // 短列（<= 12）全量保护；宽列按表头宽度适度保护（4..=10），避免被极端长列误伤
     const SHORT_COL_PROTECT: usize = 12;
     const HEADER_PROTECT_MAX: usize = 10;
     let floors: Vec<usize> = (0..cols)
@@ -248,7 +241,6 @@ fn allocate_table_col_widths(
     if floors.iter().sum::<usize>() <= avail {
         water_fill_clamped(&floors, &desired, avail)
     } else {
-        // 极窄终端连保护底线都超出时，从保底宽度起用 water-filling 退让
         let min_bounds = vec![usize::from(avail >= cols); cols];
         water_fill_clamped(&min_bounds, &floors, avail)
     }
@@ -279,7 +271,6 @@ fn clip_rendered_line(rl: RenderedLine, max_w: usize) -> (RenderedLine, usize) {
     )
 }
 
-/// 将单元格富文本折行到指定列宽；极窄列（`< 4`）安全降级为单行裁剪加省略号。
 fn wrap_table_cell(cell_spans: &[RichSpan], col_w: usize) -> Vec<WrappedCellLine> {
     if col_w == 0 {
         return vec![(Vec::new(), Vec::new(), 0)];
@@ -358,7 +349,6 @@ pub(super) fn render_table_block(
     out
 }
 
-/// 已闭合单元格只解析一次；列宽分配变化时才重新折行历史行。
 #[derive(Debug, Clone, Default)]
 struct TableRows {
     aligns: Vec<ColAlign>,
@@ -530,7 +520,6 @@ impl TableRows {
     }
 }
 
-/// 以块内字节偏移为边界，半行不修改已确认行的列宽和链接编号。
 #[derive(Debug, Clone, Default)]
 pub(super) struct StreamingTable {
     rows: TableRows,

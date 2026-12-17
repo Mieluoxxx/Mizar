@@ -1,9 +1,3 @@
-//! 全链路可追溯错误诊断结构（纯同步数据结构，零异步/运行时依赖）。
-//!
-//! 每个对外或对模型暴露的错误都携带进程内唯一 `trace_id`（如 `e_4a9f_0001`）、
-//! 稳定层级错误码（如 `tool.invalid_args`、`llm.rate_limit`）、可重试标记、
-//! 可执行自愈建议 `hint`、因果链 `causes` 与稀疏定位上下文 `context`。
-
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{self, Write as _};
@@ -26,14 +20,12 @@ fn process_tag() -> u16 {
     })
 }
 
-/// 生成短小、跨进程低碰撞、日志可直接 grep 的错误追溯 ID（形如 `e_4a9f_0001`）。
 pub fn next_error_trace_id() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     format!("e_{:04x}_{seq:04}", process_tag())
 }
 
-/// 统一结构化错误诊断：同时服务「模型调用自愈」与「开发者查日志/RPC/轨迹」。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ErrorDiagnostic {
@@ -81,7 +73,6 @@ impl ErrorDiagnostic {
         self
     }
 
-    /// 沿 `std::error::Error::source()` 自动采集完整根因链，便于日志一次定位根因。
     pub fn with_error_chain(mut self, err: &(dyn Error + 'static)) -> Self {
         let mut cursor = err.source();
         while let Some(src) = cursor {
@@ -112,7 +103,6 @@ impl ErrorDiagnostic {
         self
     }
 
-    /// 面向模型的紧凑自愈格式：首行给出错误码、追溯 ID、可重试标记与摘要，可选附带可执行 `Hint`。
     pub fn format_for_model(&self) -> String {
         let mut out = format!(
             "[ERROR {} | trace={} | retryable={}] {}",
@@ -125,7 +115,6 @@ impl ErrorDiagnostic {
         out
     }
 
-    /// 面向日志 grep 的单行结构化输出：包含 `trace`、`code`、`retryable`、`msg`、`ctx` 与 `causes`。
     pub fn format_for_log(&self) -> String {
         let mut out = format!(
             "trace={} code={} retryable={} msg={:?}",
@@ -147,7 +136,6 @@ impl ErrorDiagnostic {
         out
     }
 
-    /// 对诊断对象全部面向外部/日志的文本字段做凭据脱敏。
     pub fn sanitize_in_place(&mut self, secrets: &[String]) {
         let mut sorted = secrets.to_vec();
         sort_secrets(&mut sorted);
@@ -163,14 +151,12 @@ impl ErrorDiagnostic {
         }
     }
 
-    /// 消费并返回脱敏后的诊断对象。
     pub fn sanitized(mut self, secrets: &[String]) -> Self {
         self.sanitize_in_place(secrets);
         self
     }
 }
 
-/// 收集常见环境变量中的 API 凭据值，用于对错误诊断和日志做精确脱敏。
 pub fn env_secret_values() -> Vec<String> {
     [
         "API_KEY",
@@ -184,7 +170,6 @@ pub fn env_secret_values() -> Vec<String> {
     .collect()
 }
 
-/// 对错误文本与警告日志做凭据脱敏：先精确替换已知密钥，再匹配 Bearer / Header / Query 参数与常见 Key 前缀。
 pub fn sanitize_diagnostic_text(input: &str, secrets: &[String]) -> String {
     let mut sorted = secrets.to_vec();
     sort_secrets(&mut sorted);
@@ -273,7 +258,6 @@ fn redact_named_secrets(input: &str) -> String {
             continue;
         }
         let key = &input[start..i];
-        // 保留内核生成的 `[secret:<KEY>]` 脱敏占位符，避免二次脱敏破坏变量名提示。
         if start > 0
             && bytes[start - 1] == b'['
             && key == "secret"
@@ -418,7 +402,6 @@ impl fmt::Display for ErrorDiagnostic {
     }
 }
 
-/// 将任意领域错误投影为统一可追溯诊断对象。
 pub trait ToDiagnostic {
     fn to_diagnostic(&self) -> ErrorDiagnostic;
 }

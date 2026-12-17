@@ -1,5 +1,3 @@
-//! 键盘主路由、粘贴与队列选择器快捷交互，受 `AppState.features` 插件开关约束。
-
 use mizar_client_core::{ui_format, ui_text};
 use std::time::{Duration, Instant};
 
@@ -119,7 +117,6 @@ impl AppState {
             return AppAction::None;
         }
 
-        // 1. 全屏轨迹场景优先接管全部键盘输入
         if self.features.trajectory_view && self.trajectory_scene.open {
             return match self.trajectory_scene.handle_key(key) {
                 TrajectoryKeyOutcome::ReloadReport => {
@@ -134,8 +131,6 @@ impl AppState {
         let shift = key.modifiers.contains(Modifiers::SHIFT);
         let super_ = key.modifiers.contains(Modifiers::SUPER);
 
-        // 2. 跨平台选区复制快捷键（对齐 Codex：Ctrl+C / Cmd+C / Ctrl+Shift+C / Ctrl+Insert）；
-        // 若无活跃选区，Cmd+C / Ctrl+Shift+C / Ctrl+Insert 不做中断，仅 Ctrl+C 继续走清输入/中断/退出链路
         let is_copy_shortcut =
             (matches!(key.code, KeyCode::Char('c' | 'C')) && !alt && (ctrl || super_))
                 || (matches!(key.code, KeyCode::Insert) && ctrl && !alt && !shift);
@@ -147,10 +142,7 @@ impl AppState {
             return AppAction::None;
         }
 
-        // 2.5 Ctrl+C（无活跃选区时）：队列选择器打开时只收起它；模态弹窗先关闭/拒绝；
-        // 非空输入先清空；否则走中断或双击退出
         if matches!(key.code, KeyCode::Char('c')) && ctrl && !shift {
-            // 选择器打开时 Ctrl+C 只收起选择器，不能误触成 CancelRun / 退出。
             if self.queue.selected_id().is_some() {
                 self.queue.clear_selection();
                 return AppAction::None;
@@ -191,19 +183,16 @@ impl AppState {
             return AppAction::None;
         }
 
-        // 3. 浮层栈（模态与补全）按键分派
         if let Some(action) = self.overlay.handle_key(key, &self.user_skill_names) {
             return self.apply_overlay_action(action);
         }
 
-        // 3.5 队列选择器：浮层之后、全局快捷键之前，才不会被补全或历史回溯劫走
         if self.queue.selected_id().is_some()
             && let Some(action) = self.handle_queue_selector_key(key, ctrl, alt, shift)
         {
             return action;
         }
 
-        // 4. 全局功能快捷键
         match key.code {
             KeyCode::Char('d') if ctrl => {
                 if !self.is_running_activity() && self.input.is_empty() {
@@ -216,7 +205,6 @@ impl AppState {
                 if !self.features.trajectory_view {
                     return AppAction::None;
                 }
-                // 把 Ctrl+T 设为打开全屏轨迹（对齐 dsh-TUI），Ctrl+O 仅切换思考过程显示
                 return AppAction::OpenTrajectoryScene(self.trajectory_scene.mode);
             }
             KeyCode::Char('o') if ctrl => {
@@ -323,8 +311,6 @@ impl AppState {
             }
             KeyCode::Enter if ctrl && !alt && !shift => return self.prepare_submit(true),
             KeyCode::Enter if alt && !ctrl && !shift => {
-                // 草稿空时 Alt+Enter 原来的语义（往空草稿里塞换行）没有意义，
-                // 正好当作不依赖 Kitty 键盘协议的立即发送备用入口。
                 if self.input.is_empty() && !self.queue.is_empty() {
                     return self.prepare_submit(true);
                 }
@@ -347,11 +333,6 @@ impl AppState {
             KeyCode::Left => return self.edit_input(TextInput::move_left),
             KeyCode::Right => return self.edit_input(TextInput::move_right),
             KeyCode::Up if alt && !ctrl && !shift => {
-                // Alt+↑：一步把队尾撤回输入框直接编辑，不用先进选择器再按 ⏎。
-                // 草稿非空时与草稿交换（草稿进队尾），不会丢字。
-                //
-                // termina 将 CSI 1;3A 解析为 Alt+↑，但 ESC ESC [ A 不会合成这个按键。
-                // 终端无法发送 Alt+↑ 时，可在空草稿上按 ↑ 打开队列选择器。
                 if let Some(last) = self.queue.items().last().map(|item| item.id)
                     && !self.is_bash_running()
                 {
@@ -361,7 +342,6 @@ impl AppState {
                 return self.edit_input(TextInput::move_up);
             }
             KeyCode::Up => {
-                // 草稿空且队列非空时，↑ 进入队列选择器（优先于历史回溯）。
                 if self.input.is_empty()
                     && !self.overlay.is_open()
                     && !self.is_bash_running()
@@ -396,7 +376,6 @@ impl AppState {
         self.sync_input_completion_overlay();
     }
 
-    /// 队列选择器的按键处理：↑↓ 移动，⏎ 撤回，Ctrl/Alt+⏎ 撤回并立即发送，Del 丢弃，Esc 关闭。
     fn handle_queue_selector_key(
         &mut self,
         key: KeyEvent,
@@ -408,7 +387,6 @@ impl AppState {
         match key.code {
             KeyCode::Up if !ctrl && !alt && !shift => {
                 if !self.queue.move_selection_up() {
-                    // 越过首项就交出选择器，把这次按键还给历史回溯。
                     self.input.move_up();
                     self.sync_input_completion_overlay();
                 }
@@ -451,7 +429,6 @@ impl AppState {
                 self.queue.clear_selection();
                 Some(AppAction::None)
             }
-            // 其他键（含普通字符）交还给正常编辑：先收起选择器，再让按键继续下落。
             _ => {
                 self.queue.clear_selection();
                 None

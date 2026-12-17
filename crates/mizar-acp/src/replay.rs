@@ -1,9 +1,3 @@
-//! ACP v2 `session/resume` 历史重放闸门与历史投影（借鉴 `codex-acp/src/AcpV2Replay.ts`）。
-//!
-//! - 重放期间通过 `tokio::task_local!` 区分历史回放与后台实时通知，实时通知自动缓冲不穿插。
-//! - 历史推完后发送 `replay_complete`，再同步当前状态快照并顺序 drain 缓冲的实时通知。
-//! - 每条历史实体使用基于 `SessionEntry.seq` 或 `acpMessageId` 的确定性 ID，整包替换并显式清 `_meta: null`。
-
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -46,7 +40,6 @@ impl ReplayGate {
         }
     }
 
-    /// 经由重放闸门发出 `session/update`：若该会话正在重放历史且非当前历史读上下文，则入队缓冲。
     pub fn emit(&self, session_id: &schema::SessionId, update: schema::SessionUpdate) {
         let sid = session_id.0.as_ref();
         let is_in_history = IN_HISTORY_REPLAY
@@ -73,7 +66,6 @@ impl ReplayGate {
         }
     }
 
-    /// 执行受闸门保护的历史重放：先推历史，再推 `replay_complete`，同步状态后 drain 实时队列。
     pub async fn run_replay<T, F, Fut>(
         &self,
         session_id: &schema::SessionId,
@@ -165,7 +157,6 @@ fn is_history_update(update: &schema::SessionUpdate) -> bool {
     )
 }
 
-/// 将 `SessionEntry` 日志确定性投影为 ACP v2 整包重放更新序列。
 pub fn project_entries_for_replay(entries: &[SessionEntry]) -> Vec<schema::SessionUpdate> {
     let mut updates = Vec::new();
     for entry in entries {

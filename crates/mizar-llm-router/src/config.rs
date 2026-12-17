@@ -1,5 +1,3 @@
-//! `models.json` 和 Bridge 路由共用一套字段：`api`、`name`、`authHeader`。
-
 use std::collections::BTreeMap;
 
 use mizar_llm::{ModelInfo, ReasoningEffort};
@@ -38,7 +36,6 @@ pub fn parse_protocol_api(raw: &str) -> Result<ProtocolKind, String> {
     }
 }
 
-/// Pi 兼容开关：既覆盖 Provider 默认项，也可在单个模型或 `modelOverrides` 上局部覆写。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct CompatConfig {
@@ -349,7 +346,6 @@ impl RouterModelConfig {
     }
 
     fn resolve_exact_effort(&self, eff: ReasoningEffort) -> Option<ReasoningEffort> {
-        // 显式关闭只接受模型自身的映射，不参与相邻档位回退。
         if eff == ReasoningEffort::Off {
             return match self.thinking_level_map.get("off") {
                 Some(Some(mapped)) => parse_effort_key(mapped),
@@ -369,7 +365,6 @@ impl RouterModelConfig {
                 other => other.or(Some(eff)),
             },
             Some(None) => None,
-            // Pi 规则：未映射的档位默认到 high 为止可用。
             None => (!matches!(eff, ReasoningEffort::XHigh | ReasoningEffort::Max)).then_some(eff),
         }
     }
@@ -403,7 +398,6 @@ impl RouterModelConfig {
         Vec::new()
     }
 
-    /// 按 Pi 的 `thinkingLevelMap`、`reasoningEfforts` 与 `reasoning` 能力裁剪/映射推理档位。
     pub fn resolve_thinking_level(&self, requested: ReasoningEffort) -> Option<ReasoningEffort> {
         if self.reasoning == Some(false) {
             return None;
@@ -412,7 +406,6 @@ impl RouterModelConfig {
             return self.resolve_exact_effort(requested);
         }
 
-        // 先向下兼容最接近的可用档位，再向上回退。off 不参与回退。
         let order = &ReasoningEffort::ALL[1..];
         let pos = order.iter().position(|&e| e == requested)?;
         order[..=pos]
@@ -533,7 +526,6 @@ impl ProviderRouteConfig {
         }
     }
 
-    /// 获取经过 `modelOverrides` 合并后的模型列表。
     pub fn resolved_models(&self) -> Vec<RouterModelConfig> {
         self.models
             .iter()
@@ -554,7 +546,6 @@ impl ProviderRouteConfig {
             .unwrap_or(self.protocol)
     }
 
-    /// 显式 model 优先，其次取目录首项；离线演示有固定的默认模型。
     pub fn default_model_id(&self) -> Option<String> {
         self.model
             .clone()

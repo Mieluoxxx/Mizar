@@ -1,5 +1,3 @@
-//! 会话标题分类、解析与格式化（`MMDD｜TYPE｜Topic`）。
-
 use chrono::{DateTime, Local};
 
 const FULLWIDTH_PIPE: char = '｜';
@@ -100,7 +98,6 @@ fn clean_topic(raw: &str) -> Option<String> {
     }
 }
 
-/// 从模型原始输出解析 `TYPE｜Topic`（兼容半角 `|`、前缀 `MMDD|` 及 `TYPE: Topic`）。
 pub fn parse_model_title_output(raw: &str) -> Option<ParsedModelTitle> {
     let without_think = strip_think_blocks(raw);
     let line = without_think
@@ -125,7 +122,6 @@ pub fn parse_model_title_output(raw: &str) -> Option<ParsedModelTitle> {
         return Some(ParsedModelTitle { kind, topic });
     }
 
-    // 兼容 `TYPE: Topic` / `TYPE：Topic` / `TYPE - Topic`
     for sep in [':', '：', '-'] {
         if let Some((left, right)) = line.split_once(sep)
             && let Some(kind) = SessionTitleType::parse(left)
@@ -135,7 +131,6 @@ pub fn parse_model_title_output(raw: &str) -> Option<ParsedModelTitle> {
         }
     }
 
-    // 兼容精确大写前缀 `FEA Topic`
     if let Some((first, rest)) = line.split_once(char::is_whitespace)
         && first.len() == 3
         && first.bytes().all(|b| b.is_ascii_uppercase())
@@ -158,7 +153,6 @@ fn local_mmdd(ts_ms: u128) -> String {
     dt.format("%m%d").to_string()
 }
 
-/// 按本地日期格式化为 `MMDD｜TYPE｜Topic`（分隔符为全角 `｜` U+FF5C）。
 pub fn format_session_title(ts_ms: u128, parsed: &ParsedModelTitle) -> String {
     format!(
         "{}{FULLWIDTH_PIPE}{}{FULLWIDTH_PIPE}{}",
@@ -168,7 +162,6 @@ pub fn format_session_title(ts_ms: u128, parsed: &ParsedModelTitle) -> String {
     )
 }
 
-/// 将 `"provider/model"`（支持模型 id 本身含 `/`）或裸 `"model"` 拆分为 `(Option<provider>, model)`。
 pub fn parse_model_ref(raw: &str) -> Option<(Option<String>, String)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

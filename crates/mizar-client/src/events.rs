@@ -1,5 +1,3 @@
-//! 客户端事件订阅、后端枚举投影、核心服务就绪等待与活跃任务代次控制器。
-
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -30,7 +28,6 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// 等待核心后端服务就绪时的失败原因。
 #[derive(Debug, Error)]
 pub enum WaitServicesError {
     #[error("等待核心服务（agentLoop / sessions / llm）超时")]
@@ -86,8 +83,6 @@ pub fn to_ui_log_record(record: &LogRecord) -> UiLogRecord {
     }
 }
 
-/// 事件循环内部统一 FIFO 消息信封：保证总线事件（如 `TurnEnd`）与后台任务结束事件（如 `RunFinished`）
-/// 严格按投递顺序到达，同时为本地派生任务附带 `(run_id, session_id)` 代次标识，杜绝过期任务或旧会话污染新状态。
 #[derive(Debug, Clone)]
 pub enum LoopClientMsg {
     Bus(ClientEvent),
@@ -133,12 +128,10 @@ pub struct ActiveTask {
     pub session_id: String,
     pub kind: ActiveTaskKind,
     pub cancel: CancellationToken,
-    /// 回合恰好收尾关闭 steer 窗口时顺延至 `RunFinished` 后立刻发出的输入（不取消当前回合）。
     pub deferred_prompt: Option<PendingPrompt>,
     pub user_cancelled: bool,
 }
 
-/// 后台异步任务代次控制器：保证任何时刻最多只有一个活跃任务，并精确隔离旧 `run_id` / 旧会话遗留事件。
 #[derive(Debug, Default)]
 pub struct RunController {
     pub next_run_id: u64,
@@ -173,8 +166,6 @@ impl RunController {
         }
     }
 
-    /// 当步间 steer 撞上回合收尾窗口时，不打断当前任务，而是顺延到本次 `RunFinished` 后立即发出。
-    /// 若已有顺延消息，返回被挤出的旧消息交由前端保留，绝不静默丢弃。
     pub fn defer_prompt_after_finish(&mut self, prompt: PendingPrompt) -> Option<PendingPrompt> {
         let task = self.active.as_mut()?;
         task.deferred_prompt.replace(prompt)
@@ -229,7 +220,6 @@ impl RunController {
     }
 }
 
-/// 订阅当前会话相关的 Agent 与轨迹事件并投递到 `tx`。
 pub fn subscribe_session_events(
     ctx: &Context,
     session_id_rx: Arc<RwLock<String>>,
@@ -283,7 +273,6 @@ impl<F: Fn(ClientEvent) + Clone + Send + Sync + 'static> SessionForwarder<'_, F>
     }
 }
 
-/// 订阅当前会话相关的 Agent、压缩、轨迹与标题事件，并通过自定义闭包投递。
 pub fn subscribe_session_events_into<F>(
     ctx: &Context,
     session_id_rx: Arc<RwLock<String>>,
@@ -488,7 +477,6 @@ where
     Ok(sub.handles)
 }
 
-/// 等待 `agentLoop`、`sessions`、`llm` 核心服务以及所有已挂载插件就绪（消除异步挂载竞态）。
 pub async fn wait_for_services(ctx: &Context) -> Result<(), WaitServicesError> {
     match tokio::time::timeout(
         Duration::from_secs(5),

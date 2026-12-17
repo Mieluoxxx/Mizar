@@ -1,5 +1,3 @@
-//! ACP v2 宿主运行时装配（复用 `AgentSpinePlugin` 与 `HostProfile::Acp`）。
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -35,7 +33,6 @@ pub struct StartedAcpRuntime {
 
 pub async fn start_runtime(cfg: AcpCliConfig) -> Result<StartedAcpRuntime, String> {
     let app = Context::new();
-    // Keep stdout exclusive for ACP JSON-RPC 2.0 frames.
     app.logger().set_handler(|rec| {
         let secrets = env_secret_values();
         let clean = sanitize_diagnostic_text(&rec.message, &secrets);
@@ -105,7 +102,6 @@ pub async fn start_runtime(cfg: AcpCliConfig) -> Result<StartedAcpRuntime, Strin
         .await
         .map_err(|e| format!("core services failed to become ready: {e}"))?;
 
-    // 显式确认关键服务已就绪。
     let _ = Arc::clone(
         &app.service::<mizar_agent_loop::AgentLoop>("agentLoop")
             .map_err(|e| format!("agentLoop unavailable: {e}"))?,

@@ -1,5 +1,3 @@
-//! TUI 应用核心值对象、动作枚举与内聚子状态（帧几何、视口滚屏、性能计量、版本计数）。
-
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -41,7 +39,6 @@ pub enum ChatItem {
     },
 }
 
-/// 将 UI 轮次终态映射为 OSC 7501 终端程序状态与说明，保证非正常收敛不误标为 `Done`。
 pub fn turn_end_program_status(reason: &UiTurnEndReason) -> (ProgramStatusState, &'static str) {
     match reason {
         UiTurnEndReason::Completed => (ProgramStatusState::Done, "Turn completed"),
@@ -62,7 +59,6 @@ pub enum LaunchpadQuickAction {
     ToggleSidePanel,
 }
 
-/// 从 `/settings` 暂跳到 `ModelPicker` 选择配置项模型时保存的现场（避免污染当前会话活跃模型）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingSettingsModelPick {
     pub setting_key: String,
@@ -72,7 +68,6 @@ pub struct PendingSettingsModelPick {
     pub save_path_hint: String,
 }
 
-/// UI 层处理按键/提交后需要 Runner 执行的外部动作。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppAction {
     None,
@@ -126,7 +121,6 @@ pub enum AppAction {
     Quit,
 }
 
-/// 每帧渲染期间同步重建的几何命中表、超链接映射与画面缓冲快照，用于输入命中与选区复制。
 pub struct FrameGeometry {
     pub jobs_rect: Option<Rect>,
     pub selection_geom: SelectionGeometry,
@@ -160,7 +154,6 @@ impl Default for FrameGeometry {
 }
 
 impl FrameGeometry {
-    /// 渲染帧首重置所有瞬态命中区与导轨快照，保留上一帧复用的 `Buffer` 内存。
     pub fn begin_frame(&mut self, width: u16) {
         self.last_frame_width = width;
         self.jobs_rect = None;
@@ -182,7 +175,6 @@ impl FrameGeometry {
     }
 }
 
-/// 对话区滚动与虚拟化视口尺寸。
 pub struct ViewportState {
     pub scroll_from_top: usize,
     pub auto_scroll: bool,
@@ -267,12 +259,9 @@ impl ViewportState {
     }
 }
 
-/// Token 用量、TTFT/TPS 性能仪表、打字机显影、动效与瞬态 Toast 状态。
 pub struct MetricsState {
     pub total_usage: TokenUsage,
-    /// 最近一次完成步骤的完整 prompt 体积（含缓存命中/写入），用于上下文占用估算。
     pub last_prompt_tokens: Option<u64>,
-    /// 本次 handoff 流式生成交接单的累计字数。
     pub handoff_progress_chars: usize,
     pub last_step_start_ms: Option<u128>,
     pub last_ttft_ms: Option<u64>,
@@ -342,7 +331,6 @@ impl MetricsState {
     }
 }
 
-/// 驱动各后台刷新与渲染缓存失效的单调版本号集合。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RevisionCounters {
     pub session: u64,

@@ -1,4 +1,3 @@
-//! 追加已经由 serde_json 编码的消息片段，不再逐步重建整个 Value 树。
 use serde_json::Value;
 
 #[derive(Default)]
@@ -26,7 +25,6 @@ impl WireArray {
         self.0.extend_from_slice(items);
     }
 
-    /// 唯一允许拼接的来源是不可变消息的 JSON 数组缓存。去掉外层方括号后合并。
     pub fn append(
         &mut self,
         msg: &mizar_llm::RequestMessage,
@@ -53,7 +51,6 @@ impl WireArray {
         serde_json::from_slice(&bytes).expect("encoded JSON array")
     }
 
-    /// Messages 的块须按连续 user/tool 分组合并；按 serde_json 默认排序保持签名前缀不变。
     pub fn push_blocks(&mut self, role: &str, blocks: &Self) {
         if !self.0.is_empty() {
             self.0.push(b',');
@@ -68,7 +65,6 @@ impl WireArray {
         self.0.push(b'}');
     }
 
-    /// 仅在计算签名摘要后为最后一个 user 内容块追加 cache_control。
     pub fn set_user_cache_control(&mut self, ctrl: &Value) {
         if let Some(end) = self.1.take() {
             let mut field = br#","cache_control":"#.to_vec();

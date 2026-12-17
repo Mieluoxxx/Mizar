@@ -1,16 +1,3 @@
-//! Cache-Aware 尾部工具结果剪枝（借鉴 `references/omp` `pruning.ts` 与 `session-maintenance.ts`）。
-//!
-//! 核心不变量：
-//! 1. **仅剪两类确定性死重**：
-//!    - `supersedeReads`：被同文件后续完整（或同区间）`read` 覆盖的旧 `read` 结果 -> `[Superseded by a newer read of this file]`；
-//!    - `dropUseless`：零命中 / 无信息量工具结果 -> `[Uneventful result elided]`；
-//!    - 始终保护 `skill://` / `SKILL.md` 读取。
-//! 2. **严格遵守 Prompt Cache 边界**：
-//!    - 热缓存期改写旧回执会使前缀缓存失效，敏感协议需保护完整历史；
-//!    - 达到闲置时限或上下文承压时可清仓，避免为重复结果付出摘要开销；
-//!    - 已封存至最新 `Handoff` 边界之前的条目永不触碰。
-//! 3. **Append-only 持久化**：只追加 `SessionEvent::ToolResultPrune`，绝不原地改写历史条目，保证 `--resume` 与 `fork` 前缀字节一致。
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -98,8 +85,6 @@ struct Candidate {
     tokens_saved: u64,
 }
 
-/// 查找最近一条真实模型/工具活动条目的 `(seq, ts)`。
-/// 新一轮用户输入、本地 `!` 命令和插件通知尚未发给模型，不能据此把已闲置的会话重新算热。
 pub fn last_activity_point(entries: &[SessionEntry]) -> Option<(u64, u128)> {
     entries
         .iter()
@@ -119,7 +104,6 @@ pub fn last_activity_point(entries: &[SessionEntry]) -> Option<(u64, u128)> {
         .map(|entry| (entry.seq, entry.ts))
 }
 
-/// 查找最近一条真实模型/工具活动条目的时间戳（毫秒）。
 pub fn last_activity_ts(entries: &[SessionEntry]) -> Option<u128> {
     last_activity_point(entries).map(|(_, ts)| ts)
 }
@@ -214,7 +198,6 @@ fn parse_read_key(
     }
 }
 
-/// 判断一次成功的无偏移/无上限 `read` 结果是否完整呈现了整个文件（未发生行截断、字节截断或单行截断）。
 fn is_complete_read_result(key: &ReadKey, content: &str, is_error: bool) -> bool {
     if is_error || !matches!(key, ReadKey::Whole(_)) {
         return false;
@@ -276,7 +259,6 @@ fn collect_tool_calls<'a>(
     calls
 }
 
-/// 纯规划函数：基于当前可见表面日志、`ToolResultPrune` 映射与提示词缓存边界计算本次应追加的剪枝标记。
 pub fn plan_tail_pruning(
     visible: &[SessionEntry],
     all_entries: &[SessionEntry],
@@ -349,7 +331,6 @@ fn plan_pruning<'a>(
                 _ => None,
             })
             .collect();
-        // Newest visible call wins, including duplicate IDs. Only unresolved calls cross a checkpoint.
         let fallback = if all_entries.len() > len {
             all_entries
         } else {
@@ -449,7 +430,6 @@ fn plan_pruning<'a>(
         }
     }
 
-    // 小回执的占位文本可能更长，清仓时写这种标记只会使实测用量锚点失效。
     if opts.idle_flush_ms == 0 && opts.warm_suffix_tokens == 0 {
         candidates.retain(|candidate| candidate.tokens_saved > 0);
     }
@@ -478,7 +458,6 @@ fn plan_pruning<'a>(
     }
 }
 
-/// 针对实时 `Session` 执行一次 cache-aware 尾部剪枝，并将选定结果以 append-only `ToolResultPrune` 落盘。
 pub fn prune_session_tail(
     session: &Arc<Session>,
     workspace: Option<&str>,

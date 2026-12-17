@@ -1,5 +1,3 @@
-//! 只读会话投影、模型选择优先级解析与会话报告生成（零终端依赖）。
-
 use mizar_client_core::{ui_format, ui_text};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -20,35 +18,17 @@ use mizar_session::{
     SessionTraceEvent, TraceSeverity,
 };
 
-/// 选择解析的输入：各来源的值与「是否显式指定」标记。
-///
-/// 优先级链（高的先，逐字段独立判定）：
-/// ```text
-/// 1. 显式路由和 CLI 推理强度    → 各自覆盖会话中的对应选择
-/// 2. 会话记录（仅 resume）     → 恢复语义：会话当时的模型优先于全局配置
-/// 3. settings.json 的默认值
-/// 4. 最近一个会话的记录（仅冷启动）  → 「沿用上次」
-/// 5. 现有推导（models.json 字典序 + models[0]）
-/// ```
 #[derive(Debug, Clone, Default)]
 pub struct SelectionSources {
-    /// 显式路由（CLI、环境变量或 mock）固定 provider 和 model。
     pub model_from_env: bool,
-    /// `settings.json` 是否写了 `defaultModel`。
     pub model_from_settings: bool,
-    /// `settings.json` 是否写了 `reasoningEffort`。
     pub reasoning_effort_from_settings: bool,
-    /// `--reasoning-effort` 优先于会话记录。
     pub effort_from_cli: bool,
-    /// 启动时已解析出的默认选择（来自 `models.json` 推导或 settings）。
     pub startup: SessionSelection,
-    /// resume 时该会话自己的记录。
     pub session: Option<SessionSelection>,
-    /// 当前工作区最近一个会话的记录（冷启动用）。
     pub latest_workspace: Option<SessionSelection>,
 }
 
-/// 返回需要覆盖启动值的选择。显式路由与推理强度相互独立。
 pub fn resolve_selection(sources: &SelectionSources, resumed: bool) -> Option<SessionSelection> {
     let saved = if resumed {
         sources.session.as_ref()?
@@ -57,7 +37,6 @@ pub fn resolve_selection(sources: &SelectionSources, resumed: bool) -> Option<Se
     };
     let mut resolved = sources.startup.clone();
     if !sources.model_from_env && (resumed || !sources.model_from_settings) {
-        // 切换提供方时不要沿用原提供方的默认模型。
         if saved.provider.is_some() && saved.provider != resolved.provider {
             resolved.provider.clone_from(&saved.provider);
             resolved.model = None;
@@ -72,7 +51,6 @@ pub fn resolve_selection(sources: &SelectionSources, resumed: bool) -> Option<Se
     (resolved != sources.startup).then_some(resolved)
 }
 
-/// 把会话层的选择投影为客户端契约形态（`mizar-client-core` 禁止依赖 `mizar-session`）。
 pub fn to_ui_selection(sel: mizar_session::SessionSelection) -> SessionSelection {
     SessionSelection {
         provider: sel.provider,
@@ -81,7 +59,6 @@ pub fn to_ui_selection(sel: mizar_session::SessionSelection) -> SessionSelection
     }
 }
 
-/// 当前宿主没有传入已加载的配置，只需检查两个 settings 来源，不必重新加载模型目录。
 fn startup_selection_is_explicit(workspace: &Path) -> bool {
     if std::env::var("MODEL").is_ok_and(|model| !model.trim().is_empty()) {
         return true;
@@ -105,7 +82,6 @@ fn startup_selection_is_explicit(workspace: &Path) -> bool {
     false
 }
 
-/// 仅在启动选择仍有字段待定时，取当前工作区最近一次会话的选择。
 pub fn latest_workspace_selection(
     sessions: &SessionStore,
     workspace: &Path,
@@ -124,7 +100,6 @@ pub fn latest_workspace_selection(
     sessions.peek_selection(&latest.id)
 }
 
-/// 在指定 Provider 下按 ID 精确匹配或按名称忽略大小写查找模型定义。
 pub fn find_model_in_provider<'a>(provider: &'a ProviderInfo, spec: &str) -> Option<&'a ModelInfo> {
     provider.models.iter().find(|m| m.id == spec).or_else(|| {
         provider
@@ -134,8 +109,6 @@ pub fn find_model_in_provider<'a>(provider: &'a ProviderInfo, spec: &str) -> Opt
     })
 }
 
-/// 解析 `/model <spec>`：优先识别带 `/` 的完整模型 ID（如 `mayoru-completions/gemini-4-hydrogen`），
-/// 仅当 `/` 前缀匹配已注册 provider ID 时才拆分 `<provider>/<model>`。
 pub fn resolve_model_switch(
     providers: &[ProviderInfo],
     current_provider: Option<&str>,
@@ -226,7 +199,6 @@ fn join_mid_dot(parts: &[String]) -> String {
     out
 }
 
-/// 构造 `/session` 命令的只读会话身份与账目报告。
 pub fn build_session_info_report(
     ctx: &Context,
     session: &Session,
@@ -246,7 +218,6 @@ pub fn build_session_info_report(
     )
 }
 
-/// 以显式持久化标记、路径、上下文快照与当前时间戳构造 `/session` 报告（便于确定性测试）。
 pub fn build_session_info_report_at(
     session: &Session,
     persisted: bool,
@@ -584,7 +555,6 @@ pub fn build_session_info_report_at(
     lines.join("\n")
 }
 
-/// 将持久化会话日志投影为纯前端可重放的 `SessionViewData`（含 `!` 与 `!!` 本地命令记录）。
 pub fn project_session_view(
     session: &Session,
     finish_notice: impl Into<String>,
@@ -731,7 +701,6 @@ pub fn project_session_view(
     }
 }
 
-/// 生成恢复会话的重放视图。
 pub fn project_resume_view(session: &Session) -> SessionViewData {
     let header = session.header();
     let title_suffix = header
@@ -749,7 +718,6 @@ pub fn project_resume_view(session: &Session) -> SessionViewData {
     project_session_view(session, finish_notice)
 }
 
-/// 生成分叉会话的重放视图。
 pub fn project_fork_view(session: &Session, from_seq: u64) -> SessionViewData {
     let finish_notice = ui_format!(
         "🌿 已从事件 #{from_seq} 分叉至新会话 `{}`",
@@ -771,7 +739,6 @@ fn tree_block_chars(block: &ContentBlock) -> Option<impl Iterator<Item = char> +
         ContentBlock::ToolCall { name, .. } => (name.as_str(), true),
         ContentBlock::Reasoning { .. } => return None,
     };
-    // Look ahead only when the display reaches whitespace. Preserve internal whitespace verbatim.
     let mut next_word = 0;
     let body = text
         .char_indices()
@@ -792,7 +759,6 @@ fn tree_block_chars(block: &ContentBlock) -> Option<impl Iterator<Item = char> +
     )
 }
 
-/// 将持久化会话日志投影为 `/tree` 覆盖层条目列表（保留 `!` 与 `!!` 归属标识）。
 pub fn project_session_tree(session: &Session) -> Vec<SessionTreeEntry> {
     session.with_all_entries(|entries| {
         entries
@@ -918,7 +884,6 @@ fn format_cwd_tail(raw: Option<&str>) -> String {
     }
 }
 
-/// 仅通过 `list_headers` 轻量查询非空历史会话列表用于 `/resume` 选择器（不加载事件日志）。
 pub fn collect_session_picker_items(sessions: &SessionStore) -> Vec<SessionPickerItem> {
     sessions
         .list_headers(&SessionListQuery {

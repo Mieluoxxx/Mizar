@@ -1,5 +1,3 @@
-//! TUI 交互式事件主循环：终端接管、帧绘制、后台任务与事件通道汇流。
-
 use mizar_client_core::ui_format;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -42,8 +40,6 @@ fn resume_terminal_if_foreground(
         log_job_control_event("job_resume_deferred_bg", json!({ "trigger": trigger }));
         return Ok(false);
     }
-    // 无论此前是否走过可捕获挂起（如不可捕获的 SIGSTOP），只要重回前台并恢复，
-    // 都强制重入 Raw Mode、恢复输入协议、使旧画布失效并触发完整重绘。
     terminal.session.pause();
     terminal
         .session
@@ -129,7 +125,6 @@ pub(super) async fn run_event_loop(
     let mut drag_scroll_tick = tokio::time::interval(Duration::from_millis(45));
     drag_scroll_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    // 在事件循环内串行复核，避免定时卸载和用户切回同一会话并发执行。
     let mut deferred = std::collections::HashMap::<String, std::sync::Weak<Session>>::new();
     let mut unload_tick = tokio::time::interval(Duration::from_secs(10));
     unload_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -178,12 +173,10 @@ pub(super) async fn run_event_loop(
                 }
             }
 
-            // 仅为实际绘制的缩略图解码，限制同时展开的像素缓冲数。预览不阻塞终端输入。
             while preview_jobs.len() < 2 && let Some(job) = app.image_previews.next_job() {
                 preview_jobs.spawn_blocking(job);
             }
 
-            // 合并同一批刷新请求；慢 Git 只占一个后台任务，不锁住输入、重绘或新回合。
             let open = app.features.side_panel && app.side_panel.open;
             let revision = (app.revisions.workspace, open);
             if panel_jobs.is_empty() && panel_revision != Some(revision) {
@@ -325,7 +318,6 @@ pub(super) async fn run_event_loop(
                     }
                     (AppAction::None, true)
                 }
-                // Queue subsequent keystrokes behind the paste to preserve its insertion point.
                 maybe_term = session.next_event(), if !terminal_suspended && paste_jobs.is_empty() => {
                     drain_term_events(app, maybe_term, &session)
                 }
@@ -390,7 +382,6 @@ pub(super) async fn run_event_loop(
             if switching || (!jobs_were_open && app.overlay.jobs_open()) {
                 super::background_jobs::refresh(ctx, active_session, app);
             }
-            // 切换成功后才卸载；分叉仍可读取父会话，恢复失败时保留当前会话。
             if let Some(id) = old_id && id != active_session.id && let Ok(sessions) = ctx.sessions() {
                 let has_jobs = ctx
                     .get::<mizar_jobs::JobsRuntime>(mizar_jobs::SERVICE_JOBS)

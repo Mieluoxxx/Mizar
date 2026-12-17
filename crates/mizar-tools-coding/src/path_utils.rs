@@ -1,5 +1,3 @@
-//! 路径规范化与解析辅助函数（兼容 `~`、`@` 前缀及 macOS 常见 Unicode 空格变体）。
-
 use std::path::{Path, PathBuf};
 
 use mizar_tools::normalize_lexical;

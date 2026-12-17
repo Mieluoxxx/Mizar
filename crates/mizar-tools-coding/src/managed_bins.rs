@@ -24,7 +24,6 @@ fn executable_in(dir: &Path, name: &str) -> Option<PathBuf> {
             return None;
         }
     }
-    // 工具子进程可能切换工作目录，不能把相对路径交给它解析。
     std::path::absolute(path).ok()
 }
 

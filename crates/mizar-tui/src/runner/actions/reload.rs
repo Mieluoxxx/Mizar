@@ -1,5 +1,3 @@
-//! `/reload`：统一刷新配置、模型路由、MCP、技能、指令与人格提示。
-
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

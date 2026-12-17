@@ -67,7 +67,6 @@ impl Tool {
     }
 
     async fn ensure(&self, force: bool) -> InstallResult {
-        // 只共享仍有调用方等待的结果，失败或取消后下一次调用可以重新安装。
         let flight = {
             let mut slot = self.flight.lock().unwrap();
             slot.upgrade().unwrap_or_else(|| {
@@ -80,7 +79,6 @@ impl Tool {
             #[cfg(unix)]
             let path = if self.name == "fd" && path.file_name().is_some_and(|name| name == "fdfind")
             {
-                // Debian 的包只提供 fdfind，补上本地别名才能在 bash 中直接使用 fd。
                 let dir = bin_dir()?;
                 fs::create_dir_all(&dir)
                     .await
@@ -281,7 +279,6 @@ async fn download(
     let mut last_byte = start;
     let mut received = 0u64;
     loop {
-        // 即使下一块迟迟未到，也要在累计字节数撑不住最低均速时及时切源。
         let speed_window = Duration::from_secs_f64(received as f64 / slow_bps.max(1) as f64);
         let chunk = tokio::select! {
             chunk = response.chunk() => chunk.map_err(|e| e.to_string())?,
@@ -325,7 +322,6 @@ async fn copy_output(
 }
 
 async fn extract_binary(archive: &Path, name: &str, staged: &Path) -> Result<(), String> {
-    // 只让目标成员的内容落盘，归档里的路径、链接和权限不能影响暂存区以外的文件。
     let mut listing = Vec::new();
     copy_output(
         Command::new("tar").arg("-tzf").arg(archive),

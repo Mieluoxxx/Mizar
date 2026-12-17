@@ -1,11 +1,3 @@
-//! 统一 `write` 写前读守卫（收口 >50 行首读要求 + 压后陈旧整文件覆写拦截）。
-//!
-//! 挂载在 Cordis 的 `tools/pre-execute` 与 `tools/post-execute` waterfall 上，零侵入 `mizar-tools-coding`：
-//! 1. **新建与小文件放行**：目标文件尚不存在，或已存在文件行数 `<= 50` 时允许直接 `write`；
-//! 2. **已存在且超过 50 行的文件**：本会话尚未成功 `read` 过、或最近一次有效 `read`/`write`
-//!    已被压缩出当前上下文（`seq < compacted_up_to_seq`）时，拦截整文件 `write` 并提示先 `read` 或改用 `edit`；
-//! 3. **`edit` 与嵌套调用放行**：`edit` 自带精确上下文锚点匹配，始终放行（且不刷新整文件 `read` 状态）。
-
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -20,9 +12,7 @@ const WRITE_GUARD_LINE_THRESHOLD: usize = 50;
 
 #[derive(Debug, Default)]
 struct SessionFileGuardState {
-    /// 每个规范路径最近一次成功 `read` / `write` 的事件序号。
     last_read_seq: HashMap<PathBuf, u64>,
-    /// 待与 `EVENT_SESSION_EVENT` 实际落盘序号对齐的近期工具调用。
     pending_calls: HashMap<String, PathBuf>,
 }
 
@@ -62,7 +52,6 @@ pub(crate) fn extract_raw_path(args: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty() && !s.starts_with("session://"))
 }
 
-/// 流式统计文件行数是否严格超过 `threshold`，达到 `threshold + 1` 行时提前返回以保持 O(1) 内存。
 fn file_exceeds_line_threshold(path: &Path, threshold: usize) -> bool {
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
@@ -103,7 +92,6 @@ fn file_exceeds_line_threshold(path: &Path, threshold: usize) -> bool {
 }
 
 fn rebuild(session: &Session, workspace: Option<&str>) -> SessionFileGuardState {
-    // 锁内只提取必要的数据；解析参数和路径规范化均在两把锁外完成。
     let calls = session.with_all_entries(|log| {
         let mut pending = HashMap::new();
         let mut calls = Vec::new();
@@ -188,7 +176,6 @@ impl FileGuardTracker {
         Self::default()
     }
 
-    /// 由 `EVENT_SESSION_EVENT` 将工具写入会话后的真实 `Entry.seq` 回填至 `last_read_seq`。
     pub fn reconcile_tool_result_seq(&self, session_id: &str, tool_call_id: &str, actual_seq: u64) {
         if tool_call_id.is_empty() {
             return;
@@ -203,7 +190,6 @@ impl FileGuardTracker {
         st.record_seq(canon, actual_seq);
     }
 
-    /// `tools/pre-execute`：拦截对未读或已被压出上下文的大文件（>50 行）执行整文件 `write`（`edit` 与嵌套调用放行）。
     pub fn check_pre_execute(
         &self,
         exec: &ToolExecution,
@@ -225,7 +211,6 @@ impl FileGuardTracker {
         let header = session.header();
         let ws = header.cwd.or_else(|| sessions.default_cwd());
         let canon = normalize_tool_path(ws.as_deref(), raw_path);
-        // 新建不存在的文件及 `<= 50` 行的小文件始终放行，只保护已存在大文件的整文件覆写
         if !canon.is_file() || !file_exceeds_line_threshold(&canon, WRITE_GUARD_LINE_THRESHOLD) {
             return PreExecuteDecision::allow();
         }

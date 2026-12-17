@@ -1,5 +1,3 @@
-//! 终端原始模式、同步输出（BSU/ESU）、Kitty 键盘增强、OSC 7501/9;4 状态协议与 OSC 11 探测。
-
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -14,10 +12,8 @@ use base64::engine::general_purpose::STANDARD;
 
 use crate::theme::{Rgb8, TerminalColors};
 
-/// 标记当前 TUI 终端是否处于挂起状态（外部编辑器或作业控制暂停），避免后台期间向 stdout 写状态序列。
 static TERMINAL_SUSPENDED: AtomicBool = AtomicBool::new(false);
 
-/// 判断当前进程组是否为控制终端的前台进程组；非 Unix 或无控制终端时返回 `true`。
 #[cfg(unix)]
 pub fn is_foreground_tty() -> bool {
     // SAFETY: tcgetpgrp/getpgrp 为只读 POSIX 查询，无内存副作用且不会触发 SIGTTOU。
@@ -40,7 +36,6 @@ pub fn is_foreground_tty() -> bool {
     true
 }
 
-/// 在退出/挂起清理期间临时阻塞当前线程的 `SIGTTOU`，防止后台写终端离场序列时在 `TOSTOP` 模式下再次阻塞或自旋。
 #[cfg(unix)]
 struct SigttouBlockGuard {
     old: libc::sigset_t,
@@ -74,8 +69,6 @@ impl Drop for SigttouBlockGuard {
     }
 }
 
-/// 当环境变量 `MIZAR_JOB_CONTROL_LOG` 指定日志文件路径时，追加一条 JSONL 作业控制诊断记录；
-/// 未配置时直接短路返回，无任何额外开销或磁盘 I/O。
 pub fn log_job_control_event(event: &str, extra: serde_json::Value) {
     static LOG_PATH: std::sync::LazyLock<Option<std::path::PathBuf>> =
         std::sync::LazyLock::new(|| {
@@ -161,7 +154,6 @@ pub fn log_job_control_event(event: &str, extra: serde_json::Value) {
     }
 }
 
-/// 普通终端模拟器和 SSH 的 PTY 也通过 is_terminal()，不能以此识别内核虚拟控制台。
 pub fn is_linux_console() -> bool {
     static CONSOLE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         if std::env::var_os("TERM").is_some_and(|term| term == "linux") {
@@ -205,7 +197,6 @@ impl ProgramStatusState {
     }
 }
 
-/// 生成符合 OSC 7501（Program Status Protocol）的控制序列（对齐 `pi` / `dsh-TUI`）。
 pub fn format_osc_7501(
     state: ProgramStatusState,
     kind: Option<&str>,
@@ -260,7 +251,6 @@ pub fn emit_program_status(state: ProgramStatusState, kind: Option<&str>, messag
     write_stdout_flush(format_osc_7501(state, kind, message).as_bytes());
 }
 
-/// 生成 OSC 9;4 终端标签页进度指示（`active=true` 为不确定脉冲，`false` 为清除）。
 pub fn emit_terminal_progress(active: bool) {
     if is_linux_console() {
         return;
@@ -306,7 +296,6 @@ fn write_input_modes(out: &mut impl Write, enabled: bool) -> io::Result<()> {
 }
 
 fn leave_terminal_modes(out: &mut impl Write, pop_keyboard_flags: bool) -> io::Result<()> {
-    // 在切回主屏前清理工作台，忽略备用屏幕请求的终端也能把干净的行交还给 Shell。
     out.write_all(b"\x1b[0m\x1b[2J\x1b[H")?;
     if is_linux_console() {
         out.write_all(b"\x1b[?25h")?;
@@ -343,7 +332,6 @@ pub struct TerminalGraphicsCaps {
     pub cell_size: Option<(u16, u16)>,
 }
 
-/// 同步探测用；调用者在 EINTR 后按原截止时间重新计算等待时间。
 #[cfg(unix)]
 pub fn read_tty_chunk(
     fd: std::os::fd::BorrowedFd<'_>,
@@ -373,8 +361,6 @@ pub fn read_tty_chunk(
     }
 }
 
-/// 在 raw mode 下以单次原子批量探测终端配色（OSC 10/11/4）、图形协议（Kitty/Sixel）与单元格像素尺寸。
-/// 全部 OSC 查询使用 ST (`ESC \`) 终止以避免迟到回复产生 BEL (`Ctrl+G`)，并以单一 DA1 作为结束哨兵。
 pub fn probe_terminal_capabilities(timeout: Duration) -> (TerminalColors, TerminalGraphicsCaps) {
     let (colors, graphics, _) = probe_terminal_capabilities_with_rtt(timeout);
     (colors, graphics)
@@ -421,7 +407,6 @@ fn probe_terminal_capabilities_with_rtt(
             .as_millis()
             .min(i32::MAX as u128) as i32;
         let wait_ms = if da1_rtt.is_some() {
-            // DA1 之后短暂静默抽干，防止异步/分片回复泄漏到 EventStream
             let s = String::from_utf8_lossy(&buf);
             let grace = if s.contains("10;rgb:") { 5 } else { 25 };
             rem_ms.min(grace)
@@ -457,8 +442,6 @@ fn probe_terminal_capabilities_with_rtt(
     )
 }
 
-/// 仅在低延迟本地/快链路且仍位于前台 raw mode 时，在退场禁用鼠标/Kitty 协议后发一次 DA1 哨兵，
-/// 抽干终端处理关闭指令前已在途的鼠标移动与 key-release 字节，避免残留字符漏入 Shell（参考 Neovim #31885）。
 #[cfg(unix)]
 fn drain_pending_input_with_da1(out: &mut impl Write, startup_rtt: Duration) {
     use std::os::fd::AsFd;
@@ -615,7 +598,6 @@ fn parse_hex_component(hex: &str) -> Option<u8> {
     })
 }
 
-/// RAII 终端守卫：支持全屏进入、鼠标追踪开关、外部编辑器切换与 Unix 作业控制挂起恢复。
 pub struct TerminalGuard {
     terminal: PlatformTerminal,
     pub probed_colors: TerminalColors,
@@ -635,7 +617,6 @@ impl TerminalGuard {
             let _ = leave_terminal_modes(out, true);
         });
         terminal.enter_raw_mode()?;
-        // 探测完成前不启用主题通知，也不启动事件读取线程。
         let (probed_colors, mut probed_graphics, da1_rtt) = if is_linux_console() {
             (
                 TerminalColors::default(),
@@ -680,7 +661,6 @@ impl TerminalGuard {
             "{}",
             private_mode(DecPrivateModeCode::ClearAndEnableAlternateScreen, true)
         )?;
-        // 重置残留 SGR 属性并清空画布，避免 Shell 提示符或前序颜色污染恢复后的首帧。
         out.write_all(b"\x1b[0m\x1b[2J\x1b[H")?;
         write_mouse_modes(out, mouse_capture)?;
         write_input_modes(out, true)?;
@@ -688,8 +668,6 @@ impl TerminalGuard {
             | KittyKeyboardFlags::REPORT_EVENT_TYPES
             | KittyKeyboardFlags::REPORT_ALTERNATE_KEYS;
         if self.keyboard_flags_pushed {
-            // 未经过常规离场（如不可捕获的 SIGSTOP 或外部重置）恢复时，用 SetFlags 幂等覆写，
-            // 避免重复 PushFlags 造成 Kitty 键盘协议栈失衡。
             write!(
                 out,
                 "{}",
@@ -735,7 +713,6 @@ impl TerminalGuard {
             Ok(())
         };
         if restore_cooked {
-            // 即使输出失败也必须恢复原始 termios。
             result.and(self.terminal.enter_cooked_mode())
         } else {
             result
@@ -757,12 +734,10 @@ impl TerminalGuard {
         self.resume_terminal(mouse_capture)
     }
 
-    /// 收到作业控制挂起信号时安全退场：清理终端输入协议并按前台归属恢复 cooked mode。
     pub fn suspend_for_job_control(&mut self) -> io::Result<()> {
         self.leave_modes_guarded(is_foreground_tty())
     }
 
-    /// 进程重新回到前台并收到 SIGCONT 时强制重入 Raw Mode 与终端输入协议。
     pub fn resume_from_job_control(&mut self, mouse_capture: bool) -> io::Result<()> {
         self.resume_terminal(mouse_capture)
     }

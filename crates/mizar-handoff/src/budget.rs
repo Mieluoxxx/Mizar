@@ -1,9 +1,3 @@
-//! 上下文预算公式、CJK/代码混合 token 估算与真实 `TokenUsage` 锚点校准。
-//!
-//! 统一基于模型真实可用窗口（`context_window - reserved_output`）与可选 `max_context_tokens`
-//! 推导触发阈值，并以固定的 `keep_recent_tokens`（小窗自动钳位）切分保留尾部；
-//! 实测校准锚点使用 `u.prompt_tokens()`（已含 `cache_read` 与 `cache_write`）。
-
 use std::collections::HashMap;
 
 use mizar_llm::{ContentBlock, ImageAttachment, Message};
@@ -11,16 +5,13 @@ use mizar_session::{Session, SessionEntry, SessionEvent};
 
 use crate::HandoffConfig;
 
-/// 根据模型窗口与配置推导出的单次上下文预算阈值表。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextBudget {
     pub context_window: u64,
     pub reserved_output: u64,
     pub usable_tokens: u64,
     pub effective_window: u64,
-    /// 软提醒水位（默认 75%）。
     pub trigger_tokens: u64,
-    /// 强制交接水位（默认 90%）。
     pub hard_trigger_tokens: u64,
 }
 
@@ -56,9 +47,6 @@ pub fn compute_budget(
     }
 }
 
-/// 兼顾中文/非 ASCII 字符与英文代码的轻量 token 估算：
-/// - 每个非 ASCII 字符约计 1 token（中文单字在常见 tokenizer 中约 0.7~1.3 tok）
-/// - ASCII 字节按 `bytes / 4` 估算。
 pub fn estimate_text_tokens(text: &str) -> u64 {
     if text.is_empty() {
         return 0;
@@ -75,7 +63,6 @@ pub fn estimate_text_tokens(text: &str) -> u64 {
     non_ascii_chars + ascii_bytes.div_ceil(4)
 }
 
-/// 估算单张图片占据的上下文 token（按像素面积近似，不直接将 base64 字符长度除以 4）。
 pub fn estimate_image_tokens(image: &ImageAttachment) -> u64 {
     match (image.width, image.height) {
         (Some(w), Some(h)) if w > 0 && h > 0 => {
@@ -128,7 +115,6 @@ pub fn estimate_entry_tokens(entry: &SessionEntry) -> u64 {
             for b in blocks {
                 match b {
                     ContentBlock::Text { text } => sum += estimate_text_tokens(text),
-                    // 推理块在多协议中通常不重放或仅占极小开销；保守按 1/4 计入避免低估
                     ContentBlock::Reasoning { text } => sum += estimate_text_tokens(text) / 4,
                     ContentBlock::ToolCall {
                         name, arguments, ..
@@ -181,7 +167,6 @@ pub(crate) fn estimate_tool_output_tokens(content: &str, images: &[ImageAttachme
     estimate_text_tokens(content) + images.iter().map(estimate_image_tokens).sum::<u64>()
 }
 
-/// 剪枝后模型只收到替换文本，因此旧附件不再占用预算。
 pub fn estimate_entry_tokens_with_pruned(
     entry: &SessionEntry,
     pruned_map: &HashMap<u64, String>,
@@ -194,10 +179,6 @@ pub fn estimate_entry_tokens_with_pruned(
     estimate_entry_tokens(entry)
 }
 
-/// 估算当前会话发往模型的总上下文 token 数：
-/// 若最新一次边界变更之后存在有效的实测 `Assistant.usage.prompt_tokens()`，
-/// 则以该实测值（含 `cache_read` + `cache_write`）作为锚点，加上锚点之后新增条目的增量估算；
-/// 否则全量按估算值求和。
 pub fn estimate_session_context_tokens(
     session: &Session,
     system_prompt_text: &str,
@@ -233,7 +214,6 @@ pub(crate) fn estimate_with_overhead(session: &Session, overhead: impl FnOnce() 
     if anchored {
         return tokens;
     }
-    // Dynamic prompt and tool hooks may themselves consult or append to the session.
     let overhead = overhead();
     if session.last_seq() == seq {
         return tokens.saturating_add(overhead);

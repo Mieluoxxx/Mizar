@@ -1,5 +1,3 @@
-//! ACP v2 斜杠命令目录（`availableCommands`）与本地内建命令（`/compact`）。
-
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -9,7 +7,6 @@ use mizar_skills::{SkillLookupOptions, SkillRegistry};
 
 pub const COMPACT_COMMAND: &str = "compact";
 
-/// 聚合内建命令（`/compact`）与工作区 `SkillRegistry` 技能列表，保证命令名唯一。
 pub async fn build_available_commands(
     ctx: &Context,
     cwd: PathBuf,
@@ -47,7 +44,6 @@ pub async fn build_available_commands(
     commands
 }
 
-/// 解析 `/compact [focus]` 本地命令。
 pub fn parse_compact_command(input: &str) -> Option<Option<String>> {
     let trimmed = input.trim();
     if trimmed == "/compact" {

@@ -1,5 +1,3 @@
-//! 客户端附件与工具回执共用同一套校验和压缩规则，以符合模型的图片输入限制。
-
 mod base64_codec;
 mod resize;
 
@@ -21,7 +19,6 @@ use thiserror::Error;
 pub use base64_codec::{decode_image_base64, encode_image_base64};
 
 pub const MAX_IMAGE_EDGE: u32 = 2048;
-/// 视觉模型按编码后的体积限制请求。
 pub const MAX_IMAGE_BASE64_BYTES: usize = 5_000_000;
 pub const MAX_IMAGE_PIXELS: u64 = 100_000_000;
 pub const MAX_IMAGE_INPUT_BYTES: usize = 32 * 1024 * 1024;
@@ -90,7 +87,6 @@ pub enum ImageProcessError {
     BudgetExceeded { base64_len: usize, limit: usize },
 }
 
-/// 文件扩展名与服务端声明的格式均可能与实际内容不符。
 pub fn sniff_image_format(bytes: &[u8]) -> Option<ImageFormat> {
     let head = &bytes[..bytes.len().min(16)];
     if head.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
@@ -294,19 +290,16 @@ fn encode_jpeg_bytes(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, ImagePr
     Ok(buf)
 }
 
-/// 解码前校验像素数，避免小体积压缩文件触发过大的内存分配。
 pub fn process_image_bytes(bytes: &[u8]) -> Result<ProcessedImage, ImageProcessError> {
     process_image_bytes_with_budget(bytes, None, MAX_IMAGE_BASE64_BYTES)
 }
 
-/// 校验并处理严格 RFC 4648 标准 Base64 图片输入；当原图无需旋转/缩放/重压缩时直接复用输入串，跳过重复 Base64 编码。
 pub fn process_image_base64(data: Cow<'_, str>) -> Result<ProcessedImage, ImageProcessError> {
     let bytes = decode_image_base64(data.as_ref())
         .map_err(|e| ImageProcessError::InvalidBase64(e.to_string()))?;
     process_image_bytes_with_budget(&bytes, Some(data), MAX_IMAGE_BASE64_BYTES)
 }
 
-/// 在解码前后分别按 `max_input_bytes` 校验输入上限，再执行 [`process_image_base64`] 的校验与直通复用逻辑。
 pub fn process_image_base64_with_input_limit(
     data: Cow<'_, str>,
     max_input_bytes: usize,
@@ -384,7 +377,6 @@ fn process_image_bytes_with_budget(
     let format = sniff_image_format(bytes).ok_or(ImageProcessError::UnsupportedFormat)?;
     let orig_mime = media_type_for_format(format).ok_or(ImageProcessError::UnsupportedFormat)?;
 
-    // PNG 的 IHDR 固定位于前 33 字节；先校验 IHDR 并拒绝超大分辨率，避免无 IDAT 或畸形块触发误报或扫描整文件
     if format == ImageFormat::Png
         && let Some((ihdr_w, ihdr_h)) = parse_png_ihdr_dimensions(bytes)
     {
@@ -427,10 +419,8 @@ fn process_image_bytes_with_budget(
         }
         return Ok(finish(orig_mime, bytes, orig_w, orig_h, false));
     }
-    // 需重编码时提前释放原始 Base64 缓冲，避免与后续缩放/编码叠加峰值内存。
     drop(canonical_base64);
 
-    // 先正方向再算等比缩放，避免竖拍/横拍在带 EXIF 旋转时误算宽高
     img.apply_orientation(orientation);
     let (oriented_w, oriented_h) = img.dimensions();
 

@@ -1,7 +1,3 @@
-//! 前端无关的共享纯客户端契约、排队队列、文件缓存与算法层。
-//!
-//! 本 crate 严禁引入 `tokio`、`cordis`、`reqwest`、`rquickjs`、`ratatui` 或 `termina`。
-
 use serde::{Deserialize, Serialize};
 
 mod language;
@@ -56,10 +52,6 @@ pub const PLUGIN_TUI_TRAJECTORY_VIEW: &str = "tui-trajectory-view";
 pub const PLUGIN_TUI_SELECTION: &str = "tui-selection";
 pub const PLUGIN_TUI_CLIPBOARD: &str = "tui-clipboard";
 
-/// 客户端宿主的官方扩展插件启用开关。
-///
-/// 由 `settings.json` 中的 `disabledPlugins` 归一化派生：禁用总开关 `"tui"` 会级联关闭
-/// 全部 `tui_*` 子特性，但不影响宿主的 `"file-mentions"` / `"local-bash"` / `"approval-gate"`。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostExtensionFlags {
@@ -93,7 +85,6 @@ impl Default for HostExtensionFlags {
 }
 
 impl HostExtensionFlags {
-    /// 根据 `disabledPlugins` ID 列表派生客户端扩展开关。
     pub fn from_disabled_plugins(ids: &[String]) -> Self {
         let mut flags = Self::default();
         for raw in ids {

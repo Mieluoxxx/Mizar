@@ -1,6 +1,3 @@
-//! Layered flowchart layout (horizontal for LR/RL, vertical for TD/TB/BT) with graceful fallback.
-//! Only draw a connector if its endpoints are unambiguous.
-
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -41,7 +38,6 @@ fn subgraph_title(graph: &Graph<'_>, sg_idx: usize) -> String {
     parts.join(" / ")
 }
 
-/// 当每一层最多只属于一个子图、且同一子图仅占据一段连续层时，返回连续层段 `(start..=end, sg_idx)`。
 fn contiguous_subgraph_bands(
     graph: &Graph<'_>,
     levels: &[Vec<usize>],
@@ -105,8 +101,6 @@ pub(super) fn render(graph: &Graph<'_>, width: usize, theme: &Theme) -> Vec<Rend
     rows
 }
 
-/// A narrow view also covers graphs whose joins or cycles would cross other nodes.
-/// Keep IDs here so nodes with identical labels can still be distinguished.
 pub(super) fn compact(graph: &Graph<'_>, width: usize, theme: &Theme) -> Vec<RenderedLine> {
     let mut rows = Vec::new();
     let accent = Style::default().fg(theme.accent);
@@ -192,8 +186,6 @@ fn layers(graph: &Graph<'_>) -> Option<Vec<Vec<usize>>> {
     seen.into_iter().all(|v| v).then_some(levels)
 }
 
-// Coordinates are terminal columns. Never overwrite an existing span, including
-// the second cell of a wide character.
 fn put(line: &mut Line<'static>, col: usize, value: impl Into<String>, style: Style) -> Option<()> {
     let pad = col.checked_sub(line.width())?;
     if pad > 0 {
@@ -203,7 +195,6 @@ fn put(line: &mut Line<'static>, col: usize, value: impl Into<String>, style: St
     Some(())
 }
 
-/// 在指定宽度内渲染一段带标题的横向边框栏 `╭─ title ───╮`（或窄时裁剪）。
 fn render_band_header(
     line: &mut Line<'static>,
     left: usize,
@@ -253,7 +244,6 @@ fn render_band_header(
     Some(())
 }
 
-/// 水平分层布局（用于 `LR` 与 `RL`）。宽屏展示横向流程图，宽度不足或含回边/交叉边时返回 `None` 优雅降级。
 fn layered_horizontal(graph: &Graph<'_>, width: usize, theme: &Theme) -> Option<Vec<RenderedLine>> {
     let mut levels = layers(graph)?;
     let reversed = graph.direction == Direction::RightLeft;
@@ -270,7 +260,6 @@ fn layered_horizontal(graph: &Graph<'_>, width: usize, theme: &Theme) -> Option<
         }
     }
 
-    // 仅处理相邻列单向推进的边；含跨列跳边或回边交由纵向/紧凑布局处理。
     for edge in &graph.edges {
         let ok = if reversed {
             col_of[edge.from] == col_of[edge.to] + 1
@@ -296,7 +285,6 @@ fn layered_horizontal(graph: &Graph<'_>, width: usize, theme: &Theme) -> Option<
         })
         .collect();
 
-    // 预计算每个列隙（连接左列 g 与右列 g + 1）的边集合、拓扑模式和所需宽度。
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum GapKind {
         Parallel,
@@ -345,7 +333,6 @@ fn layered_horizontal(graph: &Graph<'_>, width: usize, theme: &Theme) -> Option<
             return None;
         };
 
-        // 同列隙里不允许两条不同边落到同一行入口造成重叠。
         if kind == GapKind::Parallel {
             let mut used = Vec::new();
             for e in &edges {
@@ -424,7 +411,6 @@ fn layered_horizontal(graph: &Graph<'_>, width: usize, theme: &Theme) -> Option<
     let warn_style = Style::default().fg(theme.warning);
     let dim_style = Style::default().fg(theme.text_dim);
 
-    // 严格按从左到右顺序填充：列 c -> 列隙 c -> 列 c+1，保证 put 列号单调递增。
     for c in 0..num_cols {
         let x = col_x[c];
         let w = col_w[c];
@@ -516,7 +502,6 @@ fn layered_horizontal(graph: &Graph<'_>, width: usize, theme: &Theme) -> Option<
                         let rem_x = trunk_x + 1;
                         let rem_w = (gx + gw).checked_sub(rem_x)?;
                         if reversed {
-                            // RL 模式下 LeftHub 实为合流：主箭头在 hub_y 左侧指向左列
                             draw_horizontal_plain(
                                 row,
                                 rem_x,
@@ -541,7 +526,6 @@ fn layered_horizontal(graph: &Graph<'_>, width: usize, theme: &Theme) -> Option<
                     }
                 }
                 if reversed {
-                    // 替换 hub_y 的左端为左箭头 `◀`
                     canvas[hub_y] = replace_left_arrow(&canvas[hub_y], gx, stroke);
                 }
             }
@@ -724,7 +708,6 @@ fn draw_horizontal_plain(
     Some(())
 }
 
-/// 将已写入列 `gx` 处 1 格线替换为左箭头 `◀`（用于 RL 模式合流口）。
 fn replace_left_arrow(line: &Line<'static>, gx: usize, stroke: Style) -> Line<'static> {
     let mut out = Line::default();
     let mut col = 0;
@@ -751,8 +734,6 @@ fn connectors(
     let mut labels = Line::default();
     let mut arrows = Line::default();
     let mut branches = Vec::new();
-    // A single fork or join can share a horizontal stroke. Independent vertical
-    // edges need no shared stroke. More complex crossings use the compact view.
     let first = edges.first()?;
     let top_node = |e: &Edge<'_>| if upward { e.to } else { e.from };
     let bot_node = |e: &Edge<'_>| if upward { e.from } else { e.to };
@@ -851,7 +832,6 @@ fn layered_vertical(graph: &Graph<'_>, width: usize, theme: &Theme) -> Option<Ve
     if upward {
         levels.reverse();
     }
-    // 预计算层级后，将存在回边出发的节点排到本层最右侧，让右侧回边通道尽可能避免被同层节点阻挡。
     let mut initial_rank = vec![0; graph.nodes.len()];
     for (r, level) in levels.iter().enumerate() {
         for &id in level {
@@ -955,8 +935,6 @@ fn layered_vertical(graph: &Graph<'_>, width: usize, theme: &Theme) -> Option<Ve
         }
         rows.extend([top, body, bottom]);
     }
-    // Route return edges and non-adjacent forward skip-edges outside the rightmost nodes,
-    // placing the arrowhead at the destination row.
     for edge in &graph.edges {
         let (from, to) = (rank[edge.from], rank[edge.to]);
         let is_forward_adj = if upward {

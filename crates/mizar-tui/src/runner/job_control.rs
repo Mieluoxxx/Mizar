@@ -1,6 +1,3 @@
-//! Unix 作业控制信号监听：在 SIGTSTP / SIGTTIN / SIGTTOU 挂起前清理终端模式，
-//! 并在 SIGCONT 重回前台后触发 Raw Mode、输入协议与全屏缓冲重建。
-
 #[cfg(unix)]
 use std::task::{Context, Poll, Waker};
 
@@ -93,7 +90,6 @@ impl JobControl {
         Self::drain_signal(&mut self.sigcont);
     }
 
-    /// 排空重复挂起信号后以不可捕获的 SIGSTOP 暂停当前进程；待 SIGCONT 唤醒后清理过期信号。
     pub(super) fn stop_self(&mut self) {
         Self::drain_signal(&mut self.sigtstp);
         Self::drain_signal(&mut self.sigttin);

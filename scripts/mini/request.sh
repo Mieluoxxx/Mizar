@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Called only by the hosted Release workflow. The Mini never runs workflow steps.
 set -euo pipefail
 name="Mizar $TAG [mini:$GITHUB_RUN_ID]"
 asset="mizar-$TAG-aarch64-apple-darwin.tar.gz"

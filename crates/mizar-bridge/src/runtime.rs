@@ -79,7 +79,6 @@ pub(crate) async fn start_runtime(
     peer: RpcPeer,
 ) -> Result<StartedRuntime, String> {
     let app = Context::new();
-    // Keep stdout exclusive for NDJSON JSON-RPC 2.0 frames.
     app.logger().set_handler(|rec| {
         let secrets = env_secret_values();
         let clean = sanitize_diagnostic_text(&rec.message, &secrets);
@@ -122,8 +121,6 @@ pub(crate) async fn start_runtime(
         mount_plugin(&app, "AgentSpinePlugin", AgentSpinePlugin, spine_cfg)?;
 
         if cfg.tools_mode == BridgeToolsMode::Coding {
-            // 桥接进程自身已独立挂载 ToolSearch / Codemode / Skills / bridge-scope MCP，
-            // 这里仅补挂内置编码工具插件，避免与热重载 MCP 或服务名冲突。
             if let Some(jobs) = jobs_cfg.filter(|j| j.enabled) {
                 mount_plugin(&app, "JobsPlugin", JobsPlugin, jobs)?;
             }

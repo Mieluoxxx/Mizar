@@ -1,6 +1,3 @@
-//! 30fps 指数衰减平滑吐字控制器（借鉴 `dsh-TUI` `smoothReveal.ts` / `oh-my-pi`）：
-//! 将后端突发到达的大块流式 delta 平滑化为稳定节奏，同时保证安全落在 UTF-8 字符边界。
-
 use std::collections::HashMap;
 
 pub const REVEAL_MIN_STEP_BYTES: usize = 4;
@@ -14,14 +11,13 @@ pub enum RevealSlot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlotRevealState {
-    /// 正在平滑推进揭示进度。
     Animating {
         revealed_bytes: usize,
         total_bytes: usize,
     },
-    /// 当前活跃流已追平到 `revealed_bytes`，后续新文本到达时从该偏移继续平滑揭示。
-    CaughtUp { revealed_bytes: usize },
-    /// 条目已完成流式输出（或已强制对齐），固定展示完整文本。
+    CaughtUp {
+        revealed_bytes: usize,
+    },
     Finalized,
 }
 
@@ -29,7 +25,6 @@ enum SlotRevealState {
 pub struct RevealController {
     pub enabled: bool,
     slots: HashMap<RevealSlot, SlotRevealState>,
-    // Each Animating slot occurs exactly once, so len() is the pending count.
     animating: Vec<RevealSlot>,
     generation: u64,
 }
@@ -52,7 +47,6 @@ impl RevealController {
         self.generation = self.generation.wrapping_add(1);
     }
 
-    /// 新草稿会复用原下标，不能继承旧草稿的揭示进度。
     pub fn remove_item(&mut self, item_idx: usize) {
         let text = self.slots.remove(&RevealSlot::AssistantText(item_idx));
         let reasoning = self.slots.remove(&RevealSlot::AssistantReasoning(item_idx));
@@ -72,7 +66,6 @@ impl RevealController {
         self.enabled && !self.animating.is_empty()
     }
 
-    /// 注册或更新流式条目长度；若已追平后又收到新文本，从上次已揭示偏移继续平滑推进。
     pub fn observe(&mut self, slot: RevealSlot, total_bytes: usize, active: bool) {
         use SlotRevealState::{Animating, CaughtUp, Finalized};
         let previous = self.slots.get(&slot).copied();
@@ -120,7 +113,6 @@ impl RevealController {
         }
     }
 
-    /// 立即对齐所有槽位（例如取消、切换会话或关闭平滑吐字）。
     pub fn snap_all(&mut self) {
         self.animating.clear();
         let mut changed = false;
@@ -142,7 +134,6 @@ impl RevealController {
         }
     }
 
-    /// 推进一帧动画；返回是否有可见进度发生变化。
     pub fn tick(&mut self) -> bool {
         if !self.has_pending() {
             return false;
@@ -171,7 +162,6 @@ impl RevealController {
         true
     }
 
-    /// 获取当前帧允许显示的 UTF-8 安全前缀切片。
     pub fn visible_slice<'a>(&self, slot: RevealSlot, full_text: &'a str) -> &'a str {
         if !self.enabled {
             return full_text;

@@ -1,5 +1,3 @@
-//! MCP 服务器配置解析（`mcpServers` 及 `exposure` / `toolExposure` 分级控制）。
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -33,7 +31,6 @@ impl From<McpExposure> for ToolExposure {
 pub struct McpServerConfig {
     #[serde(default)]
     pub protocol: McpProtocol,
-    /// Stdio 启动命令。
     #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]
@@ -43,7 +40,6 @@ pub struct McpServerConfig {
     #[serde(default)]
     pub cwd: Option<PathBuf>,
 
-    /// Streamable HTTP MCP 服务端地址。
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
@@ -84,7 +80,6 @@ impl McpServerConfig {
         if let Some(&exact) = self.tool_exposure.get(raw_tool_name) {
             return exact;
         }
-        // 最长具体前缀/模式优先匹配通配符规则
         let mut best: Option<(usize, McpExposure)> = None;
         for (pattern, &exp) in &self.tool_exposure {
             if pattern.contains('*') && wildcard_matches(pattern, raw_tool_name) {

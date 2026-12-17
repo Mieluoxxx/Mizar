@@ -1,11 +1,3 @@
-//! 确定性硬事实提取器与 0-LLM 紧急交接构造器。
-//!
-//! 核心不变量：
-//! 1. 已修改文件（`write`/`edit`）与关键命令（`bash`/`BashExecution`）由代码直接从事件流提取，
-//!    多轮交接之间从结构化 `HandoffDigest` 直接滚动，严禁从自然语言摘要反向解析；
-//! 2. 若封存切点落在当前未完成 turn 中途，钉住该 turn 的最新用户输入原话并附 `[seq #N]` 句柄；
-//! 3. 物理溢出或弱端点连续无视强制工具时，纯本地构造最小紧急交接单（0 LLM 调用）。
-
 use std::collections::{HashMap, HashSet};
 
 use mizar_llm::ContentBlock;
@@ -19,7 +11,6 @@ const MAX_COMMANDS_RUN: usize = 32;
 const MAX_PINNED_INPUT_CHARS: usize = 2_000;
 const MAX_COMMAND_PREVIEW_CHARS: usize = 140;
 
-/// 若封存边界跨越未完成回合，钉住该回合最新的用户输入原文，防止新上下文偏离用户原意。
 pub fn collect_active_turn_pinned_inputs(
     sealed_entries: &[SessionEntry],
     previous_pinned: &[PinnedInput],
@@ -56,7 +47,6 @@ pub fn collect_active_turn_pinned_inputs(
     }]
 }
 
-/// 从上一份 `HandoffDigest` + 本次被封存的 `sealed_entries` 中确定性提取硬事实。
 pub fn build_handoff_digest(
     previous: &HandoffDigest,
     sealed_entries: &[SessionEntry],
@@ -147,8 +137,6 @@ pub fn build_handoff_digest(
     }
 }
 
-/// 0-LLM 紧急交接构造器：用于 HTTP 400 上下文物理溢出或弱模型无视强制 `handoff` 时的瞬间解卡。
-/// 返回 `(title, tags, summary, next_step)`。
 pub fn build_emergency_handoff_payload(
     segment_id: &str,
     sealed_entries: &[SessionEntry],
@@ -210,8 +198,6 @@ const MAX_IDLE_SEAL_TOPIC_CHARS: usize = 160;
 const MAX_IDLE_SEAL_CONCLUSION_CHARS: usize = 600;
 const MAX_IDLE_SEAL_SUMMARY_CHARS: usize = 1_200;
 
-/// 0-LLM 闲置超时自动封段构造器：在新一轮用户输入落盘前确定性封存已冷缓存的旧历史，
-/// 返回 `(title, tags, summary, next_step)`。
 pub fn build_idle_seal_payload(
     segment_id: &str,
     sealed_entries: &[SessionEntry],
@@ -331,7 +317,6 @@ fn extract_module_tag(raw_path: &str) -> Option<String> {
         return None;
     }
 
-    // 优先识别 monorepo 容器目录（如 crates/<name>/...、packages/<name>/...）下的顶层模块名。
     for (idx, seg) in segments.iter().enumerate() {
         let lower = seg.to_ascii_lowercase();
         if matches!(
@@ -468,7 +453,6 @@ fn extract_last_assistant_conclusion(sealed_entries: &[SessionEntry]) -> Option<
         return Some(full_text);
     }
 
-    // 优先从末尾按自然段向前回溯收集结论段，保持语义完整。
     let paragraphs: Vec<&str> = full_text
         .split("\n\n")
         .map(str::trim)
@@ -491,7 +475,6 @@ fn extract_last_assistant_conclusion(sealed_entries: &[SessionEntry]) -> Option<
         return Some(picked.join("\n\n"));
     }
 
-    // 单段超长时截取末尾窗口并附加省略前缀。
     let keep = MAX_IDLE_SEAL_CONCLUSION_CHARS.saturating_sub(3);
     let chars: Vec<char> = full_text.chars().collect();
     let start = chars.len().saturating_sub(keep);

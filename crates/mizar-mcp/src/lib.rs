@@ -1,6 +1,3 @@
-//! MCP 插件：连接配置文件与程序注册的 MCP Server，将远程工具以 `mcp__<server>__<tool>` 注册进 `ToolRuntime`，
-//! 并支持 `Direct` / `Codemode` / `Deferred` / `Hidden` 分级暴露及 `list_mcp_resources` 资源工具。
-
 pub mod client;
 pub mod config;
 mod schema;
@@ -47,18 +44,12 @@ const MAX_SERVERS_SECTION_CHARS: usize = 4096;
 #[derive(Debug, Clone)]
 pub struct McpPluginConfig {
     pub workspace: PathBuf,
-    /// 可选覆盖全局配置目录（默认 `~/.mizar`，或 `MIZAR_HOME`）。
     pub global_config_dir: Option<PathBuf>,
-    /// 显式跳过全局 `mcp.json`（用于 `--isolated` 隔离模式），仅加载工作区 `.mizar/mcp.json`。
     pub skip_global_config: bool,
-    /// 是否从 `~/.mizar/mcp.json` 与 `<workspace>/.mizar/mcp.json` 自动加载配置（默认 true）。
     pub load_config_files: bool,
-    /// 在调度任何连接前按服务器原名过滤。
     pub only_servers: Option<Vec<String>>,
-    /// 代码内显式追加/覆盖的 MCP Server 配置。
     pub servers: HashMap<String, McpServerConfig>,
     pub auto_enable_codemode: bool,
-    /// 连接时是否异步后台连接（默认 true，不阻塞首屏启动；测试可设 false 并调用 `wait_ready`）。
     pub background_connect: bool,
 }
 
@@ -237,7 +228,6 @@ impl McpManager {
         }
     }
 
-    /// Wait until each named, enabled server has either published its tools or failed.
     pub async fn wait_ready_for(&self, names: &[String]) {
         loop {
             let notified = self.ready_notify.notified();
@@ -262,7 +252,6 @@ impl McpManager {
         }
     }
 
-    /// 只阻塞直接声明；显式白名单也可将间接工具提升为直接声明。
     pub async fn wait_for_initial_catalog(&self, include: Option<&[String]>) {
         let names = {
             let config = self.config.lock().unwrap();
@@ -698,7 +687,6 @@ impl McpManager {
             make_list_resources_def(true),
             make_read_resource_def(),
         ];
-        // connect_lock 串行化连接与关闭；注册时会同步通知工具监听器。
         let cleanups: Vec<_> = defs
             .into_iter()
             .filter_map(|def| tools_rt.register(def).ok())

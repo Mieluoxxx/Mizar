@@ -316,7 +316,6 @@ export class MizarClient {
         new Promise<void>((resolve) => setTimeout(resolve, 1500)),
       ]);
     } catch {
-      // Fall through to signal termination.
     }
 
     if (this.proc === proc && proc.exitCode === null && proc.signalCode === null) {

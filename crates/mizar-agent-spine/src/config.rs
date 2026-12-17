@@ -1,11 +1,3 @@
-//! 全局与项目级配置加载：统一存放在 `~/.mizar/` 与 `<workspace>/.mizar/`。
-//!
-//! 支持的配置文件：
-//! - `settings.json`：默认模型、推理强度、工具预设/过滤、codemode 与 tool_search 选项
-//! - `models.json`：多提供方路由（复用 `mizar_llm_router::RouterConfig` 格式）
-//! - `mcp.json`：MCP Server 配置（由 `mizar-mcp` 从同一目录加载）
-//! - `SOUL.md`：独立人格/身份设定，自动注入 `SystemPrompt` 的 `personality` 段落（`order = 20`）
-
 pub mod route;
 pub mod settings;
 
@@ -35,8 +27,6 @@ pub fn resolve_project_config_dir(workspace: &Path) -> PathBuf {
     workspace.join(CONFIG_DIR_NAME)
 }
 
-/// 解析默认持久化 JSONL 会话目录：支持 `MIZAR_SESSIONS_DIR` 环境变量覆盖
-/// （设为 `"none"` / `"off"` / `"memory"` 或空串可禁用自动落盘），默认 `~/.mizar/sessions`。
 pub fn resolve_default_sessions_dir() -> Option<PathBuf> {
     if let Ok(raw) = std::env::var("MIZAR_SESSIONS_DIR") {
         let trimmed = raw.trim();
@@ -56,12 +46,9 @@ pub fn resolve_default_sessions_dir() -> Option<PathBuf> {
 pub struct LoadedMizarConfig {
     pub global_dir: Option<PathBuf>,
     pub project_dir: PathBuf,
-    /// 是否处于 `--isolated` 隔离模式（跳过个人全局配置、个人 skills、全局指令与全局 MCP）。
     pub isolated: bool,
     pub settings: SettingsConfig,
-    /// 设置写回到启动时选定的层，避免打开弹窗和保存之间切换路径。
     pub settings_path: Option<PathBuf>,
-    /// 从 `~/.mizar/SOUL.md` 或 `<workspace>/.mizar/SOUL.md` 加载的人格设定（项目级覆盖全局级）。
     pub soul: Option<String>,
     pub soul_path: Option<PathBuf>,
     pub inherited_disabled_plugins: Vec<String>,
@@ -127,7 +114,6 @@ pub fn load_mizar_config(workspace: &Path) -> LoadedMizarConfig {
     load_mizar_config_with_global(workspace, resolve_global_config_dir().as_deref())
 }
 
-/// 以隔离模式加载配置：完全跳过个人全局目录（`~/.mizar` / `$MIZAR_HOME`），仅加载工作区 `<workspace>/.mizar/`。
 pub fn load_mizar_config_isolated(workspace: &Path) -> LoadedMizarConfig {
     let mut cfg = load_mizar_config_with_global(workspace, None);
     cfg.isolated = true;

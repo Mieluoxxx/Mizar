@@ -1,5 +1,3 @@
-//! 分类速查。分类栏与页脚固定，正文按终端显示列宽排版。
-
 use std::sync::LazyLock;
 
 use mizar_client_core::ui_text;
@@ -19,7 +17,6 @@ use crate::theme::Theme;
 enum Row {
     Section(&'static str),
     Action(&'static str, &'static str),
-    // 仅在完整文案无法与按键同行时使用短文案。
     Adaptive(&'static str, &'static str, &'static str),
 }
 
@@ -214,7 +211,6 @@ fn commands() -> Vec<Row> {
         Action("/help", ui_text("打开快捷键速查", "Show shortcuts")),
         Action("/exit", ui_text("退出工作台", "Quit Mizar")),
     ];
-    // 只展示当前终端与版本实际提供的内置命令。
     let entries = builtin_slash_entries(&[]);
     rows.retain(|row| match row {
         Action(key, _) | Adaptive(key, _, _) if key.starts_with('/') => {
@@ -285,7 +281,6 @@ impl HelpView {
         geometry: &mut OverlayGeometry,
     ) {
         let rect = centered_rect(area, area.width.min(64), area.height.min(24));
-        // 背景中的双列字符若跨过弹窗左边缘，会占用边框所在的单元格。
         if rect.x > area.x {
             let buffer = frame.buffer_mut();
             for y in rect.top()..rect.bottom() {
@@ -327,7 +322,6 @@ impl HelpView {
         let at_end = *scroll > 0 && *scroll == self.max_scroll();
         let key = (body.width, [theme.accent, theme.text, theme.text_muted]);
         if self.layout_key != Some(key) {
-            // 改变列宽后仍从同一条操作开始显示。
             let anchor = self
                 .starts
                 .partition_point(|&start| start <= *scroll)

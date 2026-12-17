@@ -1,6 +1,3 @@
-//! 2 列语义化对话时间轴导轨（借鉴 `dsh-TUI` `timeline-rail.ts`）：
-//! 以用户回合为单位取代传统比例滚动条，同一份冻结快照同时驱动绘制、顶部吸顶提示与鼠标点击命中。
-
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};

@@ -1,4 +1,3 @@
-//! 唯一的命令树；只有终端宿主需要知道 clap。
 use clap::{Args, Parser, Subcommand};
 use mizar_acp::{AcpApprovalMode, AcpCliConfig};
 use mizar_agent_spine::{CliLlmOverride, host::HostOptions, resolve_default_sessions_dir};
@@ -24,36 +23,26 @@ pub struct Cli {
     pub agent: CommonAgentArgs,
     #[command(flatten)]
     pub input: Prompt,
-    /// Open the interactive session picker
     #[arg(short='r',long, conflicts_with_all=["session","latest","prompt","prompt_file","isolated","no_persist"])]
     pub resume: bool,
-    /// Theme: auto, mist-dark, mist-light, sakura-dark, system, ansi16
     #[arg(long, value_parser=theme, conflicts_with_all=["prompt","prompt_file"])]
     pub theme: Option<ThemePreset>,
 }
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Run one headless task (stdin is read when piped)
     #[command(visible_alias = "e")]
     Exec(Box<ExecArgs>),
-    /// Long-lived NDJSON JSON-RPC 2.0 bridge over stdio
     Bridge(BridgeArgs),
-    /// Agent Client Protocol v2 (ACP v2) server over stdio
     Acp(AcpArgs),
-    /// Check or install a release
     Update {
-        /// Install a specific release (e.g. v1.2.3)
         #[arg(short='v', long, value_parser=release_version)]
         version: Option<String>,
-        /// Reinstall even if already current
         #[arg(short = 'f', long)]
         force: bool,
-        /// Check only; do not install
         #[arg(long)]
         check: bool,
     },
-    /// Install or locate rg and fd (both by default)
     InstallTools {
         #[arg(long)]
         force: bool,
@@ -64,92 +53,65 @@ pub enum Command {
 
 #[derive(Args, Default)]
 pub struct Prompt {
-    /// Run a headless task with this prompt
     #[arg(short, long, conflicts_with = "prompt_file")]
     pub prompt: Option<String>,
-    /// Run a headless task with a UTF-8 prompt file
     #[arg(long)]
     pub prompt_file: Option<PathBuf>,
 }
 
 #[derive(Args, Default)]
 pub struct CommonAgentArgs {
-    /// Existing workspace (default: WORKSPACE or cwd)
     #[arg(short = 'C', long)]
     workspace: Option<PathBuf>,
-    /// Select a configured or built-in provider
     #[arg(long,value_parser=nonempty)]
     provider: Option<String>,
-    /// Select the model ID
     #[arg(long,value_parser=nonempty)]
     model: Option<String>,
     #[arg(long,value_parser=["completions","responses","messages","openai-completions","openai-responses","anthropic-messages","anthropic"])]
     protocol: Option<String>,
-    /// Override the provider endpoint
     #[arg(long,value_parser=nonempty)]
     base_url: Option<String>,
-    /// off, low, medium, high, xhigh or max
     #[arg(long,value_parser=effort)]
     reasoning_effort: Option<ReasoningEffort>,
-    /// Per-turn model request budget, including handoff
     #[arg(long)]
     max_steps: Option<NonZeroUsize>,
-    /// Maximum output tokens per request
     #[arg(long)]
     max_tokens: Option<NonZeroU32>,
-    /// Override context window size in tokens
     #[arg(long)]
     context_window: Option<NonZeroU64>,
-    /// Skip personal configuration and disable persistence
     #[arg(long)]
     isolated: bool,
-    /// Use the offline model
     #[cfg(feature = "mock")]
     #[arg(long)]
     mock: bool,
-    /// Start with read, bash, edit and write
     #[arg(long, conflicts_with = "read_only")]
     minimal: bool,
-    /// Only read, grep and find. No codemode; MCP requires --only-mcp
     #[arg(long)]
     read_only: bool,
-    /// Absolute allowlist (supports *) or relative +name,-name changes, never mixed
     #[arg(short='t',long,value_delimiter=',',allow_hyphen_values=true,value_parser=nonempty)]
     tools: Vec<String>,
-    /// Tool denylist (-xt, repeatable, comma-separated, supports *)
     #[arg(long,value_delimiter=',',value_parser=nonempty)]
     exclude_tools: Vec<String>,
-    /// Do not connect to MCP servers
     #[arg(long, conflicts_with = "only_mcp")]
     no_mcp: bool,
-    /// Connect only these MCP servers
     #[arg(long,value_delimiter=',',value_parser=nonempty)]
     only_mcp: Vec<String>,
-    /// Disable JavaScript tool orchestration
     #[arg(long)]
     no_codemode: bool,
-    /// Disable skill discovery and invocation
     #[arg(long)]
     no_skills: bool,
-    /// Disable @path expansion
     #[arg(long)]
     no_mentions: bool,
-    /// Skip AGENTS.md and CLAUDE.md discovery
     #[arg(long)]
     no_instructions: bool,
-    /// Keep sessions in memory only
     #[arg(long)]
     no_persist: bool,
-    /// Require approval for risky tools (denied in exec)
     #[arg(long, conflicts_with = "no_approve")]
     approve: bool,
-    /// Disable approval for this invocation only
     #[arg(long)]
     no_approve: bool,
-    /// Resume the latest session in this workspace
     #[arg(short='c',long="continue",conflicts_with_all=["session","no_persist","isolated"])]
     latest: bool,
-    /// Resume an exact session ID
     #[arg(short='s',long,value_name="ID",value_parser=nonempty,conflicts_with_all=["no_persist","isolated"])]
     session: Option<String>,
 }
@@ -160,98 +122,70 @@ pub struct ExecArgs {
     pub agent: CommonAgentArgs,
     #[command(flatten)]
     pub input: Prompt,
-    /// Use - to force reading stdin
     #[arg(value_name="PROMPT",conflicts_with_all=["prompt","prompt_file"])]
     positional: Option<String>,
-    /// Final text, one JSON object, or streamed NDJSON
     #[arg(long, value_enum, default_value = "text")]
     output_format: ExecOutputFormat,
-    /// Stream NDJSON events, ending with result
     #[arg(long, visible_alias = "json", conflicts_with = "output_format")]
     ndjson: bool,
-    /// Write the final answer to a file
     #[arg(short = 'o', long)]
     output_file: Option<PathBuf>,
-    /// Total timeout including stdin, in seconds
     #[arg(long)]
     timeout: Option<NonZeroU64>,
-    /// Export trajectory JSON (overrides MIZAR_TRACE_OUT)
     #[arg(long)]
     trace_out: Option<PathBuf>,
-    /// Replace the identity (text or UTF-8 file path)
     #[arg(long)]
     system_prompt: Option<String>,
-    /// Append system instructions (text or UTF-8 file path)
     #[arg(long)]
     append_system_prompt: Option<String>,
-    /// Suppress progress
     #[arg(short, long, conflicts_with = "verbose")]
     quiet: bool,
-    /// Show detailed progress on stderr
     #[arg(short, long)]
     verbose: bool,
 }
 
 #[derive(Args)]
 pub struct BridgeArgs {
-    /// Existing workspace (default: WORKSPACE or cwd)
     #[arg(short = 'C', long)]
     workspace: Option<PathBuf>,
-    /// JSONL directory, or none/off/memory
     #[arg(long)]
     sessions_dir: Option<String>,
-    /// Skip personal configuration and keep sessions in memory
     #[arg(long)]
     isolated: bool,
-    /// Use the offline model
     #[cfg(feature = "mock")]
     #[arg(long)]
     mock: bool,
-    /// Built-in tool suite: none or coding
     #[arg(long,value_parser=BridgeToolsMode::parse,default_value="none")]
     tools_mode: BridgeToolsMode,
-    /// Override system identity
     #[arg(long, overrides_with = "identity_file", allow_hyphen_values = true)]
     identity: Option<String>,
-    /// Read system identity from a UTF-8 file
     #[arg(long, overrides_with = "identity")]
     identity_file: Option<PathBuf>,
-    /// Additional system personality
     #[arg(long, allow_hyphen_values = true)]
     personality: Option<String>,
-    /// Print bridge protocol version and exit
     #[arg(long)]
     pub protocol_version: bool,
-    /// Print binary version and exit
     #[arg(short = 'V', long)]
     pub version: bool,
 }
 
 #[derive(Args)]
 pub struct AcpArgs {
-    /// Existing workspace (default: WORKSPACE or cwd)
     #[arg(short = 'C', long)]
     workspace: Option<PathBuf>,
-    /// JSONL directory, or none/off/memory
     #[arg(long)]
     sessions_dir: Option<String>,
-    /// Skip personal configuration and keep sessions in memory
     #[arg(long)]
     isolated: bool,
-    /// Use the offline model
     #[cfg(feature = "mock")]
     #[arg(long)]
     mock: bool,
-    /// Built-in coding tools preset: minimal, all, read-only
     #[arg(long, value_parser = preset_parser)]
     tools_preset: Option<CodingToolsPreset>,
-    /// Default tool approval mode: auto, ask, read_only
     #[arg(long, value_parser = AcpApprovalMode::parse)]
     approval_mode: Option<AcpApprovalMode>,
-    /// Print ACP protocol version and exit
     #[arg(long)]
     pub protocol_version: bool,
-    /// Print binary version and exit
     #[arg(short = 'V', long)]
     pub version: bool,
 }
@@ -502,7 +436,6 @@ impl AcpArgs {
 
 pub fn parse() -> Result<Cli, i32> {
     let mut args: Vec<OsString> = std::env::args_os().collect();
-    // clap 的 short 只能是单字符；只规范化这个复合拼写，不消费值。
     for arg in args.iter_mut().skip(1).take_while(|a| *a != "--") {
         if *arg == "-xt" {
             *arg = "--exclude-tools".into();
@@ -521,7 +454,6 @@ pub fn parse() -> Result<Cli, i32> {
         if !e.use_stderr() {
             return if e.print().is_ok() { 0 } else { 141 };
         }
-        // clap 可能在读到输出选项之前失败；仅探测诊断编码，不恢复解析。
         let opts: Vec<_> = args
             .iter()
             .take_while(|s| *s != "--")

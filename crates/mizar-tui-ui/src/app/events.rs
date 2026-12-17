@@ -1,5 +1,3 @@
-//! `UiEvent` 异步后端事件总路由及回合、步进与流式增量归约。
-
 use super::{
     ActivityState, AppState, ChatItem, DraftTtft, NoticeLevel, ToolState, UiAgentStatus, UiEvent,
     UiLogLevel, UiStepOutcome, UiTurnEndReason, turn_end_program_status,
@@ -88,7 +86,6 @@ impl AppState {
                 self.fail_unfinished_tool_drafts();
                 self.draft = Default::default();
                 self.metrics.last_step_start_ms = Some(ts_ms);
-                // 本轮工具执行期间用户可能已切换下一轮的模型。
                 self.metrics.tps.on_model_step_start(provider.zip(model));
                 self.sync_live_tps();
             }
@@ -107,7 +104,6 @@ impl AppState {
                 usage,
                 request_ms,
             } => {
-                // 正常的工具步骤先结束生成，再分批派发；排队中的调用此时仍有效。
                 if matches!(
                     outcome,
                     UiStepOutcome::Error { .. } | UiStepOutcome::Cancelled
@@ -144,7 +140,6 @@ impl AppState {
                 ts_ms,
                 summary,
             } => {
-                // 部分推理模型在跳过思考时会发送单个空格占位；尚未出现实质思考前不要为此打开空助手块。
                 let has_open_reasoning = matches!(
                     self.items.last(),
                     Some(ChatItem::Assistant { reasoning, .. }) if !reasoning.is_empty()
@@ -196,7 +191,6 @@ impl AppState {
                 arguments_delta,
                 ts_ms,
             } => {
-                // 每个草稿增量都携带完整工具名；只计算新增的后缀。最终 ToolCall 不再计数。
                 let suffix = match self.tool_call_index(&call_id).map(|i| &self.items[i]) {
                     Some(ChatItem::ToolCall {
                         name: old,
@@ -351,7 +345,6 @@ impl AppState {
         }
     }
 
-    // 高频增量只更新速度，避免每个分片都重建整个上下文快照。
     fn sync_live_tps(&mut self) {
         let ctx = &mut self.side_panel_data.context;
         let rate = self.metrics.tps.rate();
@@ -371,7 +364,6 @@ impl AppState {
         self.enter_agent_activity();
     }
 
-    /// 运行时恢复中断回合：沿用原上下文进入运行态，清理上次失败步骤未提交的半截草稿，不插入用户消息。
     pub fn begin_resume_turn(&mut self) {
         self.remove_uncommitted_interrupted_draft();
         self.can_resume_interrupted_turn = false;

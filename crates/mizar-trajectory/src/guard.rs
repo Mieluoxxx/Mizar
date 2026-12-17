@@ -1,12 +1,3 @@
-//! 步级重复工具调用与空转守卫。
-//!
-//! 挂载在 `agent/post-tools` 串行钩子上（`priority = 20`，位于 `mizar-handoff` 默认 `0` 之后）：
-//! - 在单步所有工具批次落盘完毕后再统一判定，避免把 `ContextNotice` 插在并行 `ToolResult` 中间
-//! - 按优先级检测三类确定性空转信号：同类报错连击（`SameErrorFamily`）> 精确重复调用（`ExactActionRepeat`）> 步级 `A -> B -> A -> B` 振荡循环（`AbabActionCycle`）
-//! - 支持 `*` 通配符 `include` / `exclude`（被排除的工具及 `skip_repeat_count` 标记对空转状态透明）
-//! - 单步内若已发生 `handoff` 封段换窗，自动清空旧连击状态并跳过提醒
-//! - 新一轮用户输入（`agent/turn-start`）自动清零本轮状态与提醒配额
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -33,11 +24,8 @@ do not save or generalize it into memory, skills, or persistent instruction file
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuardSignalKind {
-    /// 同一工具连续触发同类归一化错误。
     SameErrorFamily,
-    /// 同一工具以规范化相同参数连续重复调用。
     ExactActionRepeat,
-    /// 最近 4 步整步工具动作批呈现 `A -> B -> A -> B`（`A != B`）振荡循环。
     AbabActionCycle,
 }
 
@@ -55,19 +43,12 @@ pub struct GuardRepeatEvent {
 
 #[derive(Debug, Clone)]
 pub struct RepeatGuardConfig {
-    /// 精确重复与同类报错的触发阈值（默认 `3`，必须 >= 2）。
     pub repeat_threshold: usize,
-    /// 触发提醒后进入的步数冷却（默认 `4`；0 表示不冷却）。
     pub cooldown_steps: usize,
-    /// 单个 Turn 内最多向模型注入提醒的次数（默认 `2`）。
     pub max_reminders_per_turn: usize,
-    /// 仅跟踪匹配这些通配符的工具；为空表示跟踪全部工具。
     pub include: Vec<String>,
-    /// 排除这些工具（对空转检测透明：既不计数也不打断）。
     pub exclude: Vec<String>,
-    /// 提醒与事件中参数/详情预览的最大字符数（默认 `500`）。
     pub arguments_preview_chars: usize,
-    /// 达到阈值时是否向会话追加 `<system-reminder>`（默认 `true`）。
     pub inject_reminder: bool,
 }
 
@@ -199,7 +180,6 @@ fn observe_step(
         return None;
     }
 
-    // 1. 同类报错连击：若同一步内同一工具既有成功又有报错，不把该工具计入持续报错连击。
     let succeeded_tools: HashSet<&str> = tracked_calls
         .iter()
         .filter(|(o, _)| !o.is_error)
@@ -230,7 +210,6 @@ fn observe_step(
     }
     state.error_streaks = next_error_streaks;
 
-    // 2. 精确重复调用：按 `(tool_name, canonical_args)` 跨步与同步内累计，本步未出现的链自然清零。
     let mut step_action_counts: HashMap<(String, String), usize> = HashMap::new();
     for (outcome, canonical_args) in &tracked_calls {
         *step_action_counts
@@ -253,7 +232,6 @@ fn observe_step(
     }
     state.action_streaks = next_action_streaks;
 
-    // 3. 步级 A -> B -> A -> B 振荡循环：按排序后的整步动作批指纹判定。
     let mut batch_parts: Vec<String> = tracked_calls
         .iter()
         .map(|(o, args)| format!("{}:{args}", o.name))
@@ -364,7 +342,6 @@ impl Plugin for RepeatToolGuardPlugin {
                             return None;
                         }
 
-                        // 本步刚完成 handoff 封段换窗时清空旧连击，不把旧窗口提醒漏到新窗口。
                         let sealed_by_handoff = ev.session.with_visible_entries(|entries| {
                             matches!(
                                 entries.last().map(|e| &e.event),
@@ -452,7 +429,6 @@ impl Plugin for RepeatToolGuardPlugin {
                 },
             )?;
 
-            // 用户新一轮提问开始时重置状态，跨轮次的合理复查不当作空转。
             let states_reset = states;
             ctx.on(EVENT_AGENT_TURN_START, move |ev: &AgentTurnStartEvent| {
                 states_reset.lock().unwrap().remove(&ev.session.id);

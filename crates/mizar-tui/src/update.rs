@@ -1,5 +1,3 @@
-//! 自更新与启动异步版本检查（参考 `pi` 的 version-check + 自更新校验闭环，适配单二进制 GitHub Releases 分发）。
-
 use std::cmp::Ordering;
 use std::env;
 use std::fs;
@@ -15,7 +13,6 @@ pub const DEFAULT_RELEASE_REPO_URL: &str = "https://github.com/Mieluoxxx/Mizar";
 pub const VERSION_CHECK_TIMEOUT: Duration = Duration::from_secs(6);
 pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// 返回当前二进制声明的版本号（优先读取构建期注入的 `MIZAR_VERSION`，否则回退 `CARGO_PKG_VERSION`）。
 pub fn current_version() -> &'static str {
     option_env!("MIZAR_VERSION")
         .map(str::trim)
@@ -62,7 +59,6 @@ fn strip_v_prefix(raw: &str) -> &str {
     trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed)
 }
 
-/// 轻量 SemVer 2.0.0 版本号，用于精确比较正式版与预发布标签（`v0.1.0` > `v0.1.0-alpha.1`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemVer {
     pub major: u64,
@@ -169,7 +165,6 @@ fn build_release_client(timeout: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(timeout)
         .user_agent(format!("mizar/{}", current_version()))
-        // 一旦重定向指向 `/releases/tag/...` 即停止，避免下载整页 Release HTML，同时免受 GitHub API 限流
         .redirect(Policy::custom(|attempt| {
             if attempt.previous().len() >= 5 || attempt.url().path().contains("/releases/tag/") {
                 attempt.stop()
@@ -181,7 +176,6 @@ fn build_release_client(timeout: Duration) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("创建 HTTP 客户端失败：{e}"))
 }
 
-/// 通过 `<base_url>/releases/latest` 的重定向头解析最新 Release 标签。
 pub async fn fetch_latest_tag(
     client: &reqwest::Client,
     base_url: &str,
@@ -212,7 +206,6 @@ pub async fn fetch_latest_tag(
     Err(format!("远端返回异常状态码：HTTP {}", resp.status()))
 }
 
-/// TUI 启动后在后台静默检查更新；断网、超时或无新版均返回 `None`。
 pub async fn check_for_new_version() -> Option<String> {
     if is_version_check_disabled() || detect_release_target().is_err() {
         return None;
@@ -337,7 +330,6 @@ impl Drop for StagingDirGuard {
     }
 }
 
-/// 校验压缩包 SHA256、解压到同目录暂存区、试运行 `--version` 后再原子替换目标可执行文件。
 pub fn stage_and_replace_binary(
     exe_path: &Path,
     target_tag: &str,
@@ -408,7 +400,6 @@ pub fn stage_and_replace_binary(
         ));
     }
 
-    // 同一挂载点内 rename 在 Unix 下为原子替换，正在运行的其他 mizar 进程不受影响
     fs::rename(&staged_bin, exe_path)
         .map_err(|e| format!("原子替换可执行文件失败（{}）：{e}", exe_path.display()))?;
 
@@ -488,7 +479,6 @@ pub async fn run_update_with_base_and_exe(
     let exe_dir = canonical_exe
         .parent()
         .ok_or_else(|| format!("无法解析可执行文件目录：{}", canonical_exe.display()))?;
-    // 下载大文件前先试探目录写权限，避免白下几十 MB 后才报权限错误
     drop(StagingDirGuard::create_in(exe_dir, "mizar-update")?);
 
     let archive_name = format!("mizar-{target_tag}-{target_triple}.tar.gz");

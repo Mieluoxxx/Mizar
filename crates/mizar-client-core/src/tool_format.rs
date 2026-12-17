@@ -1,7 +1,3 @@
-//! 客户端纯展示格式化与摘要工具函数（参数/结果摘要、家目录缩写、Diff 统计、Token 格式化等）。
-//!
-//! 迁移自 `mizar-tui-ui/src/app.rs`，供前端无关宿主共用。
-
 use crate::{ui_format, ui_text};
 use std::fmt::Write as _;
 
@@ -67,7 +63,6 @@ fn is_home_suffix_boundary(ch: char) -> bool {
         )
 }
 
-/// 将文本中的用户家目录绝对路径缩写为 `~`（带边界检查，避免误替换同前缀用户名路径）。
 pub fn abbreviate_home_with(text: &str, home: Option<&str>) -> String {
     let Some(raw_home) = home else {
         return text.to_string();
@@ -111,13 +106,11 @@ pub fn abbreviate_home_with(text: &str, home: Option<&str>) -> String {
     out
 }
 
-/// 使用当前系统家目录将路径或命令中的 `$HOME` 缩写为 `~`。
 pub fn abbreviate_home_path(text: &str) -> String {
     let home = dirs::home_dir();
     abbreviate_home_with(text, home.as_deref().and_then(std::path::Path::to_str))
 }
 
-/// 判断是否为只读/检索/发现类工具（`Done` 态在默认折叠模式下单行收口）。
 pub fn is_read_only_compact_tool(name: &str) -> bool {
     matches!(
         name,
@@ -172,7 +165,6 @@ pub fn format_bash_display(output: &str, exit_code: Option<i32>, cancelled: bool
     display
 }
 
-/// 判断工具的主要参数是否为路径（窄宽度时优先保留首部前缀与尾部文件名）。
 pub fn is_path_arg_tool(name: &str) -> bool {
     matches!(name, "read" | "edit" | "write" | "read_mcp_resource")
 }
@@ -248,7 +240,6 @@ fn value_inline(val: &Value) -> String {
     }
 }
 
-/// 为展开态解析完整参数与附带脚本/写入正文。
 pub fn format_expanded_tool_args(
     name: &str,
     args_summary: &str,
@@ -566,7 +557,6 @@ pub fn extract_inline_meta(
 
 pub const CODEMODE_FAILURE_LINES: usize = 16;
 
-/// Leave room for both the label and the last value of a long log line.
 pub fn truncate_middle_display(text: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
@@ -585,12 +575,10 @@ pub fn truncate_middle_display(text: &str, width: usize) -> String {
     let left = width * 2 / 3;
     let mut head = truncate_display(text, left + 1);
     let tail = truncate_display_chars(text.chars().rev(), width - left);
-    // Both slices include an ellipsis at the cut. Keep only the first one.
     head.extend(tail.chars().rev().skip(1));
     head
 }
 
-/// Live events have lengths so script text cannot masquerade as a section heading.
 fn codemode_failure_preview(content: &str, details: Option<&Value>) -> Option<String> {
     let body = content
         .strip_prefix("[ERROR ")
@@ -601,7 +589,6 @@ fn codemode_failure_preview(content: &str, details: Option<&Value>) -> Option<St
         if let Some(layout) = details.and_then(|v| v.get("failure_sections")) {
             let count = |key: &str| usize::try_from(layout.get(key)?.as_u64()?).ok();
             let (summary, rest) = lines.split_at_checked(count("summary_lines")?)?;
-            // Each subsequent section starts with a blank line and a heading.
             let (error, rest) = rest.get(2..)?.split_at_checked(count("error_lines")?)?;
             let logs = match count("output_lines")? {
                 0 => &[][..],
@@ -609,7 +596,6 @@ fn codemode_failure_preview(content: &str, details: Option<&Value>) -> Option<St
             };
             (summary, error, logs)
         } else {
-            // JSONL replay and older runtimes only have the plain-text receipt.
             let start = lines.iter().position(|l| *l == "Script error:")?;
             let rest = &lines[start + 1..];
             let rest = match rest.last() {
@@ -631,8 +617,6 @@ fn codemode_failure_preview(content: &str, details: Option<&Value>) -> Option<St
     let error: Vec<_> = error.iter().copied().filter(nonempty).collect();
     let logs: Vec<_> = logs.iter().copied().filter(nonempty).collect();
     let clip = |s: &str| truncate_middle_display(s, MAX_PREVIEW_LINE_COLS);
-    // Keep three summary lines, the error and up to five recent logs. Reuse spare
-    // rows for the stack, older output and finally the individual nested calls.
     let available = CODEMODE_FAILURE_LINES - 1 - usize::from(!logs.is_empty());
     let error_rows = error.len().min(available - 3 - logs.len().min(5));
     let log_rows = logs.len().min(available - 3 - error_rows);

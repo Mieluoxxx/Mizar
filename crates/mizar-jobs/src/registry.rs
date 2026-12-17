@@ -1,5 +1,3 @@
-//! 会话后台任务注册表：任务归属、状态机、容量预算、日志环、等待与回收。
-
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -62,14 +60,12 @@ impl JobStatus {
     }
 }
 
-/// 停止请求原因：首个原因决定最终终态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
     Killed,
     TimedOut,
 }
 
-/// 任务结算结果：由生产者提供，注册表负责状态转换与广播。
 #[derive(Debug, Clone, Default)]
 pub struct JobSettlement {
     pub exit_code: Option<i32>,
@@ -79,7 +75,6 @@ pub struct JobSettlement {
     pub stop_reason: Option<StopReason>,
 }
 
-/// 等待动作的唤醒原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitReason {
     Exit,
@@ -99,7 +94,6 @@ impl WaitReason {
     }
 }
 
-/// 任务最新快照（无日志正文）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobSnapshot {
     pub id: String,
@@ -122,7 +116,6 @@ impl JobSnapshot {
         self.to_json_with_keys(false)
     }
 
-    /// 事件载荷使用 camelCase 键，与 Bridge 协议的参数命名一致。
     pub fn to_event_json(&self) -> Value {
         self.to_json_with_keys(true)
     }
@@ -163,7 +156,6 @@ impl JobSnapshot {
     }
 }
 
-/// 会话实例持有的一份任务所有权记录。
 #[derive(Clone)]
 pub struct OwnerToken {
     pub session: Weak<Session>,
@@ -308,7 +300,6 @@ pub struct JobEventPayload {
     pub job: JobSnapshot,
 }
 
-/// 状态变更与准入在同一把锁下裁决。只有监督任务能发布和结算，锁外按顺序广播。
 pub struct JobRegistry {
     state: Mutex<RegistryState>,
     change: Notify,
@@ -348,7 +339,6 @@ impl JobRegistry {
         {
             return;
         }
-        // 插件热挂载时初始列表和事件可能交错，跳过已经退休的快照。
         if !self
             .ctx
             .get::<mizar_session::SessionStore>("sessions")
@@ -394,7 +384,6 @@ impl JobRegistry {
         self.state.lock().unwrap().producers.insert(id);
     }
 
-    /// 预留名额。停止令牌与 starting 记录同时创建，卸载不会错过正在启动的进程。
     pub fn register(
         &self,
         owner: &OwnerToken,
@@ -736,7 +725,6 @@ impl JobRegistry {
             j.notice_pending = false;
         }
     }
-    /// 清理过期终态任务与超限记录。
     pub fn purge_expired(&self) {
         Self::purge_locked(&mut self.state.lock().unwrap());
     }
@@ -777,7 +765,6 @@ impl JobRegistry {
                 remove.insert(id.clone());
             }
         }
-        // 宿主日志总预算：淘汰最旧终态任务直到满足。
         let total: usize = st.jobs.values().map(|j| j.log.retained_bytes()).sum();
         if total > HOST_LOG_BUDGET {
             let mut remaining = total;
@@ -936,7 +923,6 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// 解析并校验 `job` 工具参数。
 pub fn parse_job_args(args: &Value) -> Result<JobAction, String> {
     let obj = args
         .as_object()
@@ -1054,7 +1040,6 @@ pub enum JobAction {
     },
 }
 
-/// 判断参数是否属于只读 `job` 动作（仅成功解析的 list/status/read/wait）。
 pub fn is_read_only_job_action(args: &Value) -> bool {
     matches!(
         parse_job_args(args),

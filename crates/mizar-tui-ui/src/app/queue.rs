@@ -1,5 +1,3 @@
-//! 排队消息入队、出队、撤回编辑与插话派发。
-
 use mizar_client_core::{NoticeLevel, QueuedPrompt};
 use mizar_client_core::{ui_format, ui_text};
 use mizar_llm_types::ImageAttachment;
@@ -7,7 +5,6 @@ use mizar_llm_types::ImageAttachment;
 use super::{AppAction, AppState};
 
 impl AppState {
-    /// 入队并把选择器自动定位到新条目：消息一旦入队，就能立即用 ↑ 撤回编辑。
     pub(super) fn enqueue_prompt_with_images(
         &mut self,
         prompt: String,
@@ -31,19 +28,14 @@ impl AppState {
         self.push_notice(NoticeLevel::Error, msg);
     }
 
-    /// 出队唯一入口：`prepare_submit`、选择器与 `runner` 的自动续发都走这里，
-    /// 两处各自 `remove(0)` 会重复发送。
     pub fn dequeue_prompt(&mut self, id: u64) -> Option<QueuedPrompt> {
         self.queue.dequeue_by_id(id)
     }
 
-    /// 取出队首一条；`runner` 在上一轮成功收尾后调用它继续发送。
     pub fn dequeue_next(&mut self) -> Option<QueuedPrompt> {
         self.queue.dequeue_next()
     }
 
-    /// 把队列项撤回输入框：草稿为空则直接填入，非空则与草稿交换。
-    /// 交换而非覆盖，是为了不丢主人已经写下的字；两者互斥，保证同一段文字只在一处。
     pub(super) fn retract_queued(&mut self, id: u64) -> bool {
         if !self.queue.items().iter().any(|item| item.id == id) {
             return false;
@@ -73,7 +65,6 @@ impl AppState {
         true
     }
 
-    /// 丢弃选中的队列项（不发送）。
     pub(super) fn discard_queued(&mut self, id: u64) -> bool {
         let dropped = self.queue.discard_by_id(id);
         if dropped {
@@ -116,7 +107,6 @@ impl AppState {
         Self::prompt_action(item.text, images, steer)
     }
 
-    /// 步间插话队首：不打断当前步骤，投递到当前回合的步间 steer 通道。
     pub(super) fn steer_queue_head(&mut self) -> AppAction {
         let Some(item) = self.dequeue_next() else {
             return AppAction::None;
@@ -131,7 +121,6 @@ impl AppState {
         )
     }
 
-    /// 空闲时把队首当作普通消息发出（唤醒中断后滞留的队列）。
     pub(super) fn submit_queue_head(&mut self) -> AppAction {
         let Some(item) = self.dequeue_next() else {
             return AppAction::None;

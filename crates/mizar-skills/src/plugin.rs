@@ -26,7 +26,6 @@ pub struct SkillsConfig {
     pub workspace: PathBuf,
     pub enabled: bool,
     pub include_default_roots: bool,
-    /// 是否包含用户全局 `~/.agents/skills`（默认 true；`--isolated` 时置为 false）。
     pub include_user_roots: bool,
     pub agents_home: Option<PathBuf>,
     pub custom_skill_dirs: Vec<PathBuf>,
@@ -248,7 +247,6 @@ fn render_catalog_message(state: &CatalogState, is_update: bool) -> String {
     lines.join("\n")
 }
 
-/// 从用户消息文本中提取空白定界的 `/<skill-name>` 手势（保持首次出现顺序，避免误匹配 `/usr/bin` 或 `5/8`）。
 pub fn extract_skill_gestures(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for word in text.split_whitespace() {
@@ -262,7 +260,6 @@ pub fn extract_skill_gestures(text: &str) -> Vec<String> {
     out
 }
 
-/// 为当前步生成待注入的 `<available_skills>` 目录消息（若目录无变化或没有可用的文件读取工具则返回 `None`）。
 async fn collect_catalog_notice(
     ctx: &Context,
     reg: &SkillRegistry,
@@ -403,7 +400,6 @@ fn advance_gesture_watermark(
         .or_insert(max_seq);
 }
 
-/// 扫描最近一轮尚未处理的 `/<name>` 技能手势，返回按顺序解析后的 `<skill_content>` 列表与最大用户 seq。
 async fn collect_gesture_notices(
     reg: &SkillRegistry,
     session: &mizar_session::Session,
@@ -520,7 +516,6 @@ impl Plugin for SkillsPlugin {
                 Ok::<_, cordis::CordisError>(Some(reg_cleanup))
             })?;
 
-            // 按单次写入结果刷新缓存，即使外层 codemode 脚本随后失败也不漏掉已完成的写入。
             {
                 let reg_for_mut = Arc::clone(&registry);
                 let fs_for_mut = Arc::clone(&fs_provider);
@@ -544,8 +539,6 @@ impl Plugin for SkillsPlugin {
                 })?;
             }
 
-            // 1）首轮用户消息落盘前通过 `agent/prepare-turn` 按严格顺序注入 `<available_skills>` 与 `/<name>` `<skill_content>`；
-            // 2）每步模型请求前兜底检查目录增量（如压后重注）及用户中途 steer 携带的新手势。
             let published_catalogs = Arc::new(Mutex::new(PublishedCatalogs::default()));
             let processed_gesture_seqs: Arc<Mutex<HashMap<String, u64>>> =
                 Arc::new(Mutex::new(HashMap::new()));
@@ -650,7 +643,6 @@ impl Plugin for SkillsPlugin {
                         };
                         let max_desc_len = reg.catalog_description_max_length().max(3);
 
-                        // 1. 按当前会话可用的读取方式注入或更新 <available_skills> 目录
                         publish_catalog_if_needed(
                             &ctx_inner,
                             &reg,
@@ -661,7 +653,6 @@ impl Plugin for SkillsPlugin {
                         )
                         .await;
 
-                        // 若本轮已在 `agent/prepare-turn` 展开过手势，则在 step 1 推进已处理水位，避免对本轮用户输入重复注入
                         let already_prepared_this_turn = ev.step == 1
                             && prepared_map
                                 .lock()
@@ -684,7 +675,6 @@ impl Plugin for SkillsPlugin {
                             return None;
                         }
 
-                        // 2. 扫描最近一轮用户直输消息中的 `/<name>` 手势，仅展开 user_invocable 技能且仅处理尚未处理过的新增消息
                         if let Some((rendered_skills, max_user_seq)) =
                             collect_gesture_notices(&reg, &session, &lookup, &processed_gestures)
                                 .await
@@ -714,7 +704,6 @@ impl Plugin for SkillsPlugin {
     }
 }
 
-/// 辅助函数：读取工作区下可用技能摘要清单。
 pub async fn list_workspace_skills(
     ctx: &Context,
     workspace: &std::path::Path,

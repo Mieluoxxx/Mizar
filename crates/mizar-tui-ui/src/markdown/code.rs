@@ -1,5 +1,3 @@
-//! 代码按显示列断行，保留每行在原消息里的字节范围。复制时不经过屏幕缓冲区。
-
 use std::ops::Range;
 
 use ratatui::text::{Line, Span};
@@ -23,7 +21,6 @@ fn columns(symbol: &str) -> usize {
     if symbol == "\t" { 4 } else { symbol.width() }
 }
 
-/// 避免段落折行时丢掉词间空格。高亮只提供样式，位置以原文的字素为准。
 pub(super) fn wrap_code(
     source: &str,
     spans: Vec<Span<'static>>,
@@ -46,7 +43,6 @@ pub(super) fn wrap_code(
         },
         ..Default::default()
     };
-    // 常见短行直接复用高亮结果，不必重新拼接每个字素。
     if source.len() <= width && source.bytes().all(|b| matches!(b, b' '..=b'~')) {
         return vec![row(Line::from(spans), 0, source.len())];
     }
@@ -79,7 +75,6 @@ pub(super) fn wrap_code(
     rows
 }
 
-/// 首尾行只取选中的列。宽字符与制表符按完整字素复制。
 pub(crate) fn selected_code(source: &str, lo: u16, hi: u16) -> String {
     let mut out = String::new();
     let mut col = 0;

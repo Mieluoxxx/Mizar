@@ -1,7 +1,3 @@
-//! Cordis 运行时事件 -> ACP v2 `session/update` 实时投影器。
-//!
-//! 所有监听都挂在 `acp-connection` 子作用域下，连接断开或 Fiber 销毁时自动撤销。
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -58,7 +54,6 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
         Arc::new(Mutex::new(HashMap::new()));
     let compactions: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
 
-    // 1. 新步开始：重置本步流式文本/思考 messageId
     {
         let streams = Arc::clone(&streams);
         deps.scope_ctx
@@ -70,7 +65,6 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
             })?;
     }
 
-    // 2. 流式文本增量 -> agent_message_chunk
     {
         let streams = Arc::clone(&streams);
         let replay = deps.replay.clone();
@@ -96,7 +90,6 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
             })?;
     }
 
-    // 3. 流式思考增量 -> agent_thought_chunk
     {
         let streams = Arc::clone(&streams);
         let replay = deps.replay.clone();
@@ -124,7 +117,6 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
         )?;
     }
 
-    // 4. 断流重试清理草稿：利用 ACP v2 整包 content: [] 清除未收敛文本/思考
     {
         let streams = Arc::clone(&streams);
         let replay = deps.replay.clone();
@@ -161,7 +153,6 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
             })?;
     }
 
-    // 5. 工具调用草稿 -> 首次发出 Pending 态 tool_call_update
     {
         let streams = Arc::clone(&streams);
         let replay = deps.replay.clone();
@@ -191,7 +182,6 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
         )?;
     }
 
-    // 5b. 草稿 ID 重映射同步
     {
         let streams = Arc::clone(&streams);
         deps.scope_ctx.on(
@@ -207,7 +197,6 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
         )?;
     }
 
-    // 6. 工具正式执行 -> InProgress + capabilities.cancel + bash 关联展示终端
     {
         let streams = Arc::clone(&streams);
         let terminals = Arc::clone(&terminals);
@@ -275,7 +264,6 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
             })?;
     }
 
-    // 7. 工具流式增量 -> bash 走 terminal_output_chunk，其余走 tool_call_content_chunk
     {
         let terminals = Arc::clone(&terminals);
         let replay = deps.replay.clone();
@@ -317,7 +305,6 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
             })?;
     }
 
-    // 8. 工具结果 -> 完成终端 / 结构化 Diff / 文本内容 + 清除 cancel capability
     {
         let streams = Arc::clone(&streams);
         let terminals = Arc::clone(&terminals);
@@ -412,7 +399,6 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
             })?;
     }
 
-    // 9. 用户输入落盘通知 -> 精确唤醒 session/prompt 插入确认
     {
         let waiters = deps.insertion_waiters.clone();
         deps.scope_ctx
@@ -428,7 +414,6 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
             })?;
     }
 
-    // 10. 上下文用量更新 -> usage_update
     {
         let replay = deps.replay.clone();
         let lookup = Arc::clone(&deps.lookup_session);
@@ -451,7 +436,6 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
             })?;
     }
 
-    // 11. 上下文交接生命周期 -> ACP compaction_update
     {
         let compactions = Arc::clone(&compactions);
         let replay = deps.replay.clone();
@@ -510,7 +494,6 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
             })?;
     }
 
-    // 12. 技能变更 -> 向所有活跃会话推送 available_commands_update
     {
         let app_ctx = deps.app_ctx.clone();
         let replay = deps.replay.clone();
@@ -534,7 +517,6 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
         })?;
     }
 
-    // 13. 会话标题变更 -> session_info_update（覆盖手动改名与后台自动标题生成）
     {
         let replay = deps.replay.clone();
         let lookup = Arc::clone(&deps.lookup_session);
@@ -554,7 +536,6 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
         )?;
     }
 
-    // 14. 会话卸载时清理流式状态与终端状态
     {
         let streams = Arc::clone(&streams);
         let terminals = Arc::clone(&terminals);

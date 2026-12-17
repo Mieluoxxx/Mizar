@@ -1,9 +1,3 @@
-//! 提交时 `@` 文件/目录/图片引用展开、`agent/pre-step` 钩子与 `FileMentionsPlugin`。
-//!
-//! 保留用户输入原文在 `SessionEvent::User` 中（气泡只渲染用户所写），
-//! 同时把解析得到的 `<attached-file ...>`、`<attached-directory ...>` 与图片附件
-//! 以 `SessionEvent::ContextNotice { source: "file-mentions", .. }` 注入本轮模型上下文。
-
 use std::collections::{BinaryHeap, HashMap};
 use std::fmt;
 use std::io::{self, Read};
@@ -25,15 +19,10 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
-/// 单文件最大附着字符数（防止误 `@` 大文件挤爆上下文）。
 pub const MENTION_MAX_FILE_CHARS: usize = 50_000;
-/// 单条消息所有 `@` 附件共享的总字符预算。
 pub const MENTION_MAX_TOTAL_CHARS: usize = 200_000;
-/// 目录列举最大条目数。
 pub const MENTION_MAX_DIR_ENTRIES: usize = 200;
-/// 单文本文件读取上限（16 MiB），避免超大二进制文件引发内存膨胀。
 const MENTION_MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
-// Bound concurrent file reads and image decoders across sessions.
 static FILE_READERS: Semaphore = Semaphore::const_new(4);
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -46,7 +35,6 @@ pub struct MentionExpansionResult {
     pub errors: Vec<String>,
 }
 
-/// `FileMentionsPlugin` 插件配置：绑定工作区边界与客户端事件投递通道。
 #[derive(Clone)]
 pub struct FileMentionsConfig {
     pub workspace: PathBuf,
@@ -90,7 +78,6 @@ impl FileMentionsConfig {
     }
 }
 
-/// 官方客户端文件/目录/图片 `@` 引用展开 Cordis 插件（依赖 `llm` 探测视觉能力）。
 #[derive(Default, Clone, Copy)]
 pub struct FileMentionsPlugin;
 
@@ -235,7 +222,6 @@ fn read_text_attachment(
                     pending_cr = false;
                     line += 1;
                 } else if line >= start {
-                    // split('\n') strips one trailing CR, including at EOF or a chunk boundary.
                     if pending_cr {
                         selected.push('\r', cap);
                     }
@@ -341,7 +327,6 @@ async fn resolve_mention_with_fallback(
     mention: &MentionToken,
     restrict_to_workspace: bool,
 ) -> Option<(PathBuf, std::fs::Metadata, bool)> {
-    // strip-first + literal-fallback（兼容文件名本身含 `#L...` 的文件）
     if let Some((path, meta)) =
         try_resolve_mention(workspace, &mention.path, restrict_to_workspace).await
     {
@@ -379,7 +364,6 @@ async fn read_directory_listing(target: &Path) -> Option<String> {
     Some(listing.join("\n"))
 }
 
-/// 快速探测文本中的 `@` 引用是否包含受支持的魔数图片文件（用于在不支持视觉的模型上预检拦截）。
 pub async fn mentions_resolve_any_image(
     workspace: &Path,
     restrict_to_workspace: bool,
@@ -406,7 +390,6 @@ pub async fn mentions_resolve_any_image(
     false
 }
 
-/// 解析用户文本中的所有 `@` 引用，按出现顺序生成 `<attached-file>` / `<attached-directory>` 块及图片附件。
 pub async fn expand_text_mentions(
     workspace: &Path,
     restrict_to_workspace: bool,
@@ -527,7 +510,6 @@ fn model_supports_images(ctx: &Context, provider: Option<&str>, model: Option<&s
         .is_none_or(|info| info.supports_images())
 }
 
-/// 挂载 `agent/pre-step` 监听器：在每轮首次请求模型前，自动展开最新用户消息中的 `@` 引用。
 pub fn register_mention_hook(
     ctx: &Context,
     workspace: PathBuf,
@@ -539,7 +521,6 @@ pub fn register_mention_hook(
     })
 }
 
-/// 挂载 `agent/pre-step` 监听器并通过自定义闭包投递 `ClientEvent`（便于上层包装成 `LoopClientMsg`）。
 pub fn register_mention_hook_with<F>(
     ctx: &Context,
     workspace: PathBuf,

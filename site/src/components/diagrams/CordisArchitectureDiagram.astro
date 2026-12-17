@@ -48,9 +48,7 @@ const isEn = locale === 'en';
       </marker>
     </defs>
 
-    {/* ================= 左侧：运行时与插件栈 (29 Crates) ================= */}
 
-    {/* 第 1 层：宿主、桥接、ACP、跨端运行时与装配层 (5) */}
     <g>
       <rect x="21" y="20" width="514" height="72" fill="var(--grey-2)" stroke="var(--border-strong)" stroke-width="1.3" />
       <rect x="21" y="20" width="514" height="22" fill="var(--grey-3)" stroke="var(--border-strong)" stroke-width="1.3" />
@@ -80,10 +78,8 @@ const isEn = locale === 'en';
       <rect x="19" y="18" width="4" height="4" fill="var(--grey-1)" stroke="var(--grey-7)" stroke-width="1" />
     </g>
 
-    {/* L1 -> L2 */}
     <line x1="278" y1="92" x2="278" y2="104" stroke="var(--grey-9)" stroke-width="1.2" marker-end="url(#cord-arr-ink)" />
 
-    {/* 第 2 层：编排、观测与持久化层 (4) */}
     <g>
       <rect x="21" y="106" width="514" height="66" fill="var(--grey-2)" stroke="var(--border-strong)" stroke-width="1.3" />
       <rect x="21" y="106" width="514" height="22" fill="var(--grey-3)" stroke="var(--border-strong)" stroke-width="1.3" />
@@ -106,10 +102,8 @@ const isEn = locale === 'en';
       <text x="470" y="159" font-size="7.8" text-anchor="middle" fill="var(--grey-8)">"sessionTitle"</text>
     </g>
 
-    {/* L2 -> L3 */}
     <line x1="278" y1="172" x2="278" y2="184" stroke="var(--grey-9)" stroke-width="1.2" marker-end="url(#cord-arr-ink)" />
 
-    {/* 第 3 层：工具、后台任务、交接与指令插件层 (9) */}
     <g>
       <rect x="21" y="186" width="514" height="145" fill="var(--grey-2)" stroke="var(--border-strong)" stroke-width="1.3" />
       <rect x="21" y="186" width="514" height="22" fill="var(--grey-3)" stroke="var(--border-strong)" stroke-width="1.3" />
@@ -119,7 +113,6 @@ const isEn = locale === 'en';
           : 'L3 工具、后台任务、交接与指令插件层 (9 Crates · 由 spinePlugins 热启停)'}
       </text>
 
-      {/* Row 1 */}
       <rect x="33" y="214" width="124" height="24" fill="var(--grey-1)" stroke="var(--border-strong)" stroke-width="1" />
       <text x="95" y="230" font-size="9.5" font-weight="600" text-anchor="middle" fill="var(--grey-11)">mizar-tools-coding</text>
 
@@ -132,7 +125,6 @@ const isEn = locale === 'en';
       <rect x="422" y="214" width="101" height="24" fill="var(--grey-1)" stroke="var(--border-strong)" stroke-width="1" />
       <text x="472" y="230" font-size="9.5" font-weight="600" text-anchor="middle" fill="var(--grey-11)">mizar-mcp</text>
 
-      {/* Row 2 */}
       <rect x="33" y="243" width="120" height="24" fill="var(--grey-1)" stroke="var(--border-strong)" stroke-width="1" />
       <text x="93" y="259" font-size="9.2" font-weight="600" text-anchor="middle" fill="var(--grey-11)">mizar-jobs ("jobs")</text>
 
@@ -145,13 +137,11 @@ const isEn = locale === 'en';
       <rect x="403" y="243" width="120" height="24" fill="var(--code-add-tint)" stroke="var(--status-ok)" stroke-width="1" />
       <text x="463" y="259" font-size="8.4" font-weight="600" text-anchor="middle" fill="var(--callout-tip-ink)">mizar-model-prompts</text>
 
-      {/* Row 3: Handoff */}
       <rect x="33" y="272" width="490" height="24" fill="var(--code-mark-tint)" stroke="var(--link)" stroke-width="1" />
       <text x="278" y="288" font-size="8.8" font-weight="600" text-anchor="middle" fill="var(--grey-11)">
         {isEn ? 'mizar-handoff (handoff · 75%/90% · IdleSeal · Hot-Cache Prune · FileGuard)' : 'mizar-handoff (handoff 分段交接 · 75%/90% · IdleSeal 闲置封段 · 热缓存清理 · FileGuard)'}
       </text>
 
-      {/* Waterfall 管线条 */}
       <rect x="33" y="301" width="490" height="22" fill="var(--grey-3)" stroke="var(--border)" stroke-width="1" />
       <text x="278" y="316" font-size={isEn ? 9 : 9.5} font-weight="600" text-anchor="middle" fill="var(--grey-10)">
         {isEn
@@ -160,16 +150,13 @@ const isEn = locale === 'en';
       </text>
     </g>
 
-    {/* L3 -> L4 */}
     <line x1="278" y1="331" x2="278" y2="343" stroke="var(--grey-9)" stroke-width="1.2" marker-end="url(#cord-arr-ink)" />
 
-    {/* 第 4 层：基础服务与 LLM 栈 (11) */}
     <g>
       <rect x="21" y="345" width="514" height="122" fill="var(--grey-2)" stroke="var(--border-strong)" stroke-width="1.3" />
       <rect x="21" y="345" width="514" height="22" fill="var(--grey-3)" stroke="var(--border-strong)" stroke-width="1.3" />
       <text x="33" y="360" font-size={isEn ? 10 : 10.5} font-weight="700" fill="var(--grey-11)">{isEn ? 'L4 Core Services & HTTP / Protocol Stack (4 + 7 = 11 Crates)' : 'L4 核心基础服务 & HTTP / 协议路由栈 (4 + 7 = 11 Crates)'}</text>
 
-      {/* 4 Core Services */}
       <rect x="33" y="373" width="114" height="26" fill="var(--code-mark-tint)" stroke="var(--link)" stroke-width="1" />
       <text x="90" y="390" font-size="9.5" font-weight="700" text-anchor="middle" fill="var(--grey-11)">mizar-llm ("llm")</text>
 
@@ -182,7 +169,6 @@ const isEn = locale === 'en';
       <rect x="418" y="373" width="105" height="26" fill="var(--grey-1)" stroke="var(--border-strong)" stroke-width="1" />
       <text x="470" y="390" font-size="9.5" font-weight="700" text-anchor="middle" fill="var(--grey-11)">mizar-tools</text>
 
-      {/* Router & HTTP & Retry */}
       <rect x="33" y="406" width="186" height="24" fill="var(--grey-3)" stroke="var(--border-strong)" stroke-width="1" />
       <text x="126" y="422" font-size="9" font-weight="600" text-anchor="middle" fill="var(--grey-11)">mizar-llm-router ("llmRouter")</text>
 
@@ -192,7 +178,6 @@ const isEn = locale === 'en';
       <rect x="391" y="406" width="132" height="24" fill="var(--grey-3)" stroke="var(--border-strong)" stroke-width="1" />
       <text x="457" y="422" font-size="9" font-weight="600" text-anchor="middle" fill="var(--grey-11)">mizar-llm-retry</text>
 
-      {/* 4 Protocol Adapters */}
       <rect x="33" y="436" width="136" height="23" fill="var(--grey-1)" stroke="var(--border)" stroke-width="1" />
       <text x="101" y="451" font-size="9" text-anchor="middle" fill="var(--grey-10)">mizar-llm-completions</text>
 
@@ -206,10 +191,8 @@ const isEn = locale === 'en';
       <text x="477" y="451" font-size="9" text-anchor="middle" fill="var(--grey-10)">mizar-llm-mock</text>
     </g>
 
-    {/* L4 -> L5 */}
     <line x1="278" y1="467" x2="278" y2="480" stroke="var(--status-ok)" stroke-width="1.3" marker-end="url(#cord-arr-ok)" />
 
-    {/* 第 5 层：cordis 微内核 (1) */}
     <g>
       <rect x="21" y="483" width="514" height="84" fill="var(--code-add-tint)" stroke="var(--status-ok)" stroke-width="1.4" />
       <rect x="21" y="483" width="514" height="84" fill="url(#cord-hatch-spine)" />
@@ -231,17 +214,14 @@ const isEn = locale === 'en';
       <rect x="19" y="565" width="4" height="4" fill="var(--status-ok)" />
     </g>
 
-    {/* ================= 中间：编译隔离红线 (Compilation Firewall) ================= */}
     <g>
       <rect x="548" y="20" width="78" height="547" fill="var(--code-del-tint)" stroke="var(--status-outage)" stroke-width="1.8" />
       <rect x="548" y="20" width="78" height="547" fill="url(#cord-hatch-firewall)" />
 
-      {/* 红线顶部标签 */}
       <rect x="553" y="26" width="68" height="36" fill="var(--grey-2)" stroke="var(--status-outage)" stroke-width="1.2" />
       <text x="587" y="42" font-size={isEn ? 9.5 : 10} font-weight="700" text-anchor="middle" fill="var(--callout-danger-ink)">{isEn ? 'COMPILE' : '编译隔离'}</text>
       <text x="587" y="56" font-size={isEn ? 9.5 : 10} font-weight="700" text-anchor="middle" fill="var(--callout-danger-ink)">{isEn ? 'BOUNDARY' : '红线'}</text>
 
-      {/* 四项禁令依赖卡片 */}
       <rect x="552" y="170" width="70" height="153" fill="var(--grey-2)" stroke="var(--status-outage)" stroke-width="1.3" />
       <text x="587" y="187" font-size="9.5" font-weight="700" text-anchor="middle" fill="var(--callout-danger-ink)">{isEn ? 'FORBIDDEN' : '禁止引入'}</text>
       <line x1="558" y1="194" x2="616" y2="194" stroke="var(--status-outage)" stroke-width="0.9" />
@@ -254,7 +234,6 @@ const isEn = locale === 'en';
       <text x="587" y="300" font-size="7.8" font-weight="700" text-anchor="middle" fill="var(--callout-danger-ink)">✕ ratatui*</text>
       <text x="587" y="314" font-size="6.4" text-anchor="middle" fill="var(--grey-8)">(client*/bridge/acp)</text>
 
-      {/* 红线底部说明 */}
       <rect x="552" y="468" width="70" height="86" fill="var(--grey-2)" stroke="var(--status-outage)" stroke-width="1.2" />
       <text x="587" y="489" font-size="9.5" font-weight="700" text-anchor="middle" fill="var(--callout-danger-ink)">{isEn ? 'NO CROSS' : '严禁越界'}</text>
       <text x="587" y="508" font-size="8.5" text-anchor="middle" fill="var(--grey-9)">{isEn ? 'Async/HTTP/JS' : '异步/HTTP/JS'}</text>
@@ -265,21 +244,13 @@ const isEn = locale === 'en';
       <rect x="624" y="565" width="4" height="4" fill="var(--status-outage)" />
     </g>
 
-    {/* ================= 单向安全依赖跨线 ================= */}
-    {/* mizar-client -> mizar-client-core */}
     <line x1="535" y1="56" x2="635" y2="56" stroke="var(--link)" stroke-width="1.5" marker-end="url(#cord-arr-link)" />
-    {/* mizar-tui -> mizar-tui-ui */}
     <path d="M 535 76 H 544 V 141 H 635" fill="none" stroke="var(--link)" stroke-width="1.5" marker-end="url(#cord-arr-link)" />
-    {/* mizar-trajectory -> mizar-trajectory-core */}
     <path d="M 535 152 H 542 V 225 H 635" fill="none" stroke="var(--link)" stroke-width="1.5" marker-end="url(#cord-arr-link)" />
-    {/* L3 tools/mcp -> mizar-image */}
     <path d="M 535 226 H 544 V 309 H 635" fill="none" stroke="var(--link)" stroke-width="1.5" marker-end="url(#cord-arr-link)" />
-    {/* mizar-llm -> mizar-llm-types */}
     <path d="M 535 386 H 542 V 406 H 635" fill="none" stroke="var(--link)" stroke-width="1.5" marker-end="url(#cord-arr-link)" />
 
-    {/* ================= 右侧：受保护的 5 个纯核心 Crate ================= */}
     <g>
-      {/* 1. mizar-client-core */}
       <rect x="639" y="20" width="180" height="74" fill="var(--grey-2)" stroke="var(--link)" stroke-width="1.4" />
       <rect x="639" y="20" width="180" height="22" fill="var(--code-mark-tint)" stroke="var(--link)" stroke-width="1.4" />
       <rect x="639" y="20" width="180" height="22" fill="url(#cord-hatch-core)" />
@@ -291,7 +262,6 @@ const isEn = locale === 'en';
       <text x="649" y="84" font-size="8.3" font-weight="600" fill="var(--callout-tip-ink)">{isEn ? '✓ Zero ratatui / termina' : '✓ 零 ratatui / termina'}</text>
       <rect x="817" y="18" width="4" height="4" fill="var(--link)" />
 
-      {/* 2. mizar-tui-ui */}
       <rect x="639" y="104" width="180" height="74" fill="var(--grey-2)" stroke="var(--link)" stroke-width="1.4" />
       <rect x="639" y="104" width="180" height="22" fill="var(--code-mark-tint)" stroke="var(--link)" stroke-width="1.4" />
       <rect x="639" y="104" width="180" height="22" fill="url(#cord-hatch-core)" />
@@ -302,7 +272,6 @@ const isEn = locale === 'en';
       <text x="649" y="153" font-size={isEn ? 8.2 : 8.6} fill="var(--grey-9)">{isEn ? '4-State Dots · 1-Line Cards' : '4 态圆灯 · 1 行折叠卡片'}</text>
       <text x="649" y="168" font-size="8.3" font-weight="600" fill="var(--link)">{isEn ? 'cargo check -p sub-sec loop' : 'cargo check -p 秒级回路'}</text>
 
-      {/* 3. mizar-trajectory-core */}
       <rect x="639" y="188" width="180" height="74" fill="var(--grey-2)" stroke="var(--link)" stroke-width="1.4" />
       <rect x="639" y="188" width="180" height="22" fill="var(--code-mark-tint)" stroke="var(--link)" stroke-width="1.4" />
       <rect x="639" y="188" width="180" height="22" fill="url(#cord-hatch-core)" />
@@ -312,7 +281,6 @@ const isEn = locale === 'en';
       <text x="649" y="237" font-size={isEn ? 8.4 : 8.8} fill="var(--grey-9)">{isEn ? 'Anomaly Rules · RepeatGuard' : '异常规则引擎 · RepeatGuard'}</text>
       <text x="649" y="252" font-size="8.3" font-weight="600" fill="var(--callout-tip-ink)">{isEn ? '✓ Zero Async · Pure Logic' : '✓ 零异步 · 纯函数逻辑'}</text>
 
-      {/* 4. mizar-image */}
       <rect x="639" y="272" width="180" height="74" fill="var(--grey-2)" stroke="var(--link)" stroke-width="1.4" />
       <rect x="639" y="272" width="180" height="22" fill="var(--code-mark-tint)" stroke="var(--link)" stroke-width="1.4" />
       <rect x="639" y="272" width="180" height="22" fill="url(#cord-hatch-core)" />
@@ -323,7 +291,6 @@ const isEn = locale === 'en';
       <text x="649" y="321" font-size="8.4" fill="var(--grey-9)">EXIF · ≤100MP · ≤2048px/5MB</text>
       <text x="649" y="336" font-size="8.3" font-weight="600" fill="var(--callout-tip-ink)">{isEn ? '✓ Zero tokio / cordis' : '✓ 零 tokio / cordis'}</text>
 
-      {/* 5. mizar-llm-types */}
       <rect x="639" y="366" width="180" height="80" fill="var(--grey-2)" stroke="var(--link)" stroke-width="1.4" />
       <rect x="639" y="366" width="180" height="22" fill="var(--code-mark-tint)" stroke="var(--link)" stroke-width="1.4" />
       <rect x="639" y="366" width="180" height="22" fill="url(#cord-hatch-core)" />
@@ -333,13 +300,11 @@ const isEn = locale === 'en';
       <text x="649" y="415" font-size="8.8" fill="var(--grey-9)">BlockAssembler · SseParser</text>
       <text x="649" y="432" font-size="8.4" font-weight="600" fill="var(--callout-tip-ink)">{isEn ? '✓ Zero tokio / reqwest' : '✓ 零 tokio / reqwest'}</text>
 
-      {/* 纯核心之间的依赖线 */}
       <line x1="729" y1="94" x2="729" y2="102" stroke="var(--link)" stroke-width="1.2" marker-end="url(#cord-arr-link)" />
       <line x1="729" y1="178" x2="729" y2="186" stroke="var(--link)" stroke-width="1.2" marker-end="url(#cord-arr-link)" />
       <line x1="729" y1="262" x2="729" y2="270" stroke="var(--link)" stroke-width="1.2" marker-end="url(#cord-arr-link)" />
       <line x1="729" y1="346" x2="729" y2="363" stroke="var(--link)" stroke-width="1.2" stroke-dasharray="3 2" marker-end="url(#cord-arr-link)" />
 
-      {/* 右下总结卡：34 Crates 统计与边界 */}
       <rect x="639" y="462" width="180" height="105" fill="var(--grey-3)" stroke="var(--border-strong)" stroke-width="1.2" />
       <text x="729" y="483" font-size={isEn ? 10 : 10.5} font-weight="700" text-anchor="middle" fill="var(--grey-11)">{isEn ? 'Pure Cores (5 Crates)' : '纯核心孤岛 (5 Crates)'}</text>
       <text x="651" y="503" font-size="9.2" fill="var(--grey-10)">{isEn ? '• 34 Workspace Crates' : '• 全仓 34 Crates Virtual'}</text>

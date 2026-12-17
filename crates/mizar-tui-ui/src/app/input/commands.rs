@@ -1,5 +1,3 @@
-//! 输入提交收口、本地 `!`/`!!` Bash 模式与 `/` 斜杠命令分派。
-
 use mizar_client_core::{ui_format, ui_text};
 use std::path::PathBuf;
 
@@ -8,7 +6,6 @@ use mizar_llm_types::{ImageAttachment, MAX_IMAGES_PER_MESSAGE, ReasoningEffort};
 use crate::app::{ActivityState, AppAction, AppState, ApprovalMode, NoticeLevel};
 use crate::theme::ThemePreset;
 
-/// 本地命令和内置斜杠命令消费的是参数文本，不接收模型附件。
 fn builtin_command(text: &str) -> Option<&str> {
     let cmd = text.trim_start().strip_prefix('/')?.trim_start();
     let name = cmd.split_whitespace().next()?;
@@ -16,7 +13,6 @@ fn builtin_command(text: &str) -> Option<&str> {
 }
 
 impl AppState {
-    /// 拖放路径和显式粘贴共用相同的输入语义，不能把命令参数或 @ 引用改写成图片令牌。
     pub fn accepts_image_paste(&self) -> bool {
         self.bash_mode().is_none()
             && builtin_command(self.input.text()).is_none()
@@ -30,8 +26,6 @@ impl AppState {
             if self.queue.selected_id().is_some() {
                 return AppAction::None;
             }
-            // 上一轮意外中断且可恢复时，留空按普通 Enter 优先从原回合继续（而非跳过原回合去发排队消息）；
-            // 正常空闲或显式 Ctrl+Enter 插队仍保留现有队列行为。
             if !immediate
                 && self.can_resume_interrupted_turn
                 && !self.is_running_activity()
@@ -41,8 +35,6 @@ impl AppState {
             {
                 return AppAction::ResumeInterruptedTurn;
             }
-            // 草稿为空时队列才是「主人现在想发的东西」：立即发送插队发队首，
-            // 普通回车在空闲时直接发队首，运行中则保留排队等本轮收尾。
             if !self.queue.is_empty() {
                 if immediate {
                     return self.steer_queue_head();
@@ -161,7 +153,6 @@ impl AppState {
         self.input.push_history(trimmed);
         self.scroll_to_bottom();
 
-        // 技能手势、绝对路径与未知 / 前缀仍作为普通消息提交。
         if let Some(cmd_line) = builtin_command(trimmed) {
             return self.handle_slash_command(cmd_line);
         }

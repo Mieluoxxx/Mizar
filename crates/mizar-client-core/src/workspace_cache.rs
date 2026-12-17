@@ -1,7 +1,3 @@
-//! 工作区文件与目录索引缓存（遵守 `.gitignore` 的后台非阻塞刷新与路径直列模式）。
-//!
-//! 迁移自 `mizar-tui-ui/src/overlay.rs`，供 TUI `@` 补全与外围宿主共用。
-
 use std::cmp::Reverse;
 use std::fs::DirEntry;
 use std::path::{Path, PathBuf};
@@ -31,7 +27,6 @@ impl IndexedCandidate {
     fn new(candidate: MentionCandidate) -> Self {
         let path = candidate.path.trim_end_matches('/');
         let basename_start = path.rfind('/').map_or(0, |i| i + 1);
-        // A literal backslash in a Unix filename is normalized only in the display path.
         let other_name_lower =
             (path[basename_start..] != candidate.name).then(|| candidate.name.to_ascii_lowercase());
         Self {
@@ -57,8 +52,6 @@ impl IndexedCandidate {
     }
 }
 
-/// 将字符串中出现的 ASCII 字符映射为 64 位存在性位掩码（非 ASCII 字符忽略），
-/// 用作子序列匹配的必要条件预过滤，只允许假阳性、绝不漏匹配。
 fn ascii_char_mask(text: &str) -> u64 {
     let mut mask = 0u64;
     for b in text.bytes() {
@@ -136,7 +129,6 @@ struct CachedWorkspaceState {
     generation: u64,
 }
 
-/// 工作区文件与目录索引缓存（遵守 `.gitignore`，在后台发布浅层与完整快照）。
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceFileCache {
     shared: Arc<Mutex<CachedWorkspaceState>>,
@@ -194,7 +186,6 @@ impl WorkspaceFileCache {
         index
     }
 
-    /// 检查后台索引是否刚更新了新代次，供展开的 `@` 浮层无感刷新候选列表。
     pub fn consume_generation_update(&mut self) -> bool {
         let generation = self.shared.lock().unwrap().generation;
         let changed = self.last_seen_gen != generation;
@@ -406,7 +397,6 @@ pub fn list_path_candidates(workspace: &Path, query: &str, limit: usize) -> Vec<
                 path_lower.push(sep);
             }
             let score = normalized_score(&query_lower, &path_lower, &e.name_lower, e.kind, depth)?;
-            // Within one kind the display prefix and trailing separator are identical.
             Some((i, score, e.kind, e.name.as_str()))
         }),
         limit,

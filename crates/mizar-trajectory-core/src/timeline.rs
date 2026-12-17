@@ -1,9 +1,3 @@
-//! 三泳道时间轴投影（参考 `deepseek-harness/packages/client/ui-trajectory/src/client/timeline.ts`）。
-//!
-//! - Lane 0：输入 / 上下文提醒 / 告警（`user` / `context` / `anomaly`）
-//! - Lane 1：模型响应（`assistant`，可携带 `ttft_offset` 区分首 token 等待与解码阶段）
-//! - Lane 2：工具调用（`tool`）
-
 use crate::model::{
     RecordKind, TimelineMode, TimelineModel, TimelineSpan, TimelineTurnBoundary, TrajectoryRecord,
 };
@@ -16,7 +10,6 @@ fn lane_for(kind: RecordKind) -> u8 {
     }
 }
 
-/// 将账本记录投影为三泳道时间轴模型。
 pub fn derive_timeline(records: &[TrajectoryRecord], mode: TimelineMode) -> Option<TimelineModel> {
     if records.is_empty() {
         return None;
@@ -101,7 +94,6 @@ fn derive_timed(records: &[TrajectoryRecord], compress_idle: bool) -> Option<Tim
 
     let origin = raw.iter().map(|r| r.start_ms).min()?;
 
-    // 压缩空闲模式：如果两个相邻活动区间之间有空隙，把空隙累计扣除（对齐 ui-trajectory `compressIdle`）
     let idle_before = if compress_idle {
         let mut sorted_idx: Vec<usize> = (0..raw.len()).collect();
         sorted_idx.sort_by_key(|&i| (raw[i].start_ms, raw[i].end_ms));

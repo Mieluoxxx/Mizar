@@ -53,7 +53,6 @@ def main():
         with (ROOT / f'logs/{tag}.log').open('w') as log:
             subprocess.run([ROOT / 'bin/build-macos.sh', tag, commit], check=True,
                            stdout=log, stderr=subprocess.STDOUT, timeout=1200)
-        # Do not publish a release or replace an existing asset. Bind the upload to this draft ID.
         if request(api(f"releases/{release['id']}")) == pending:
             asset = ROOT / 'dist' / filename
             url = f"https://uploads.github.com/repos/{REPO}/releases/{release['id']}/assets?name={filename}"

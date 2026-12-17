@@ -1,5 +1,3 @@
-//! 本地 `!` / `!!` Shell 命令执行、会话审计落盘与 `LocalBashFinished` 事件构造。
-
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,17 +9,11 @@ use tokio_util::sync::CancellationToken;
 
 static LOCAL_BASH_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// 分配进程内唯一的本地 `!` / `!!` 命令调用 ID。
 pub fn next_local_bash_call_id() -> String {
     let seq = LOCAL_BASH_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("local-bash-{seq}")
 }
 
-/// 在指定工作区与会话上执行本地 `!` / `!!` Shell 命令：
-///
-/// 1. 复用底层 `execute_bash_process` 完成流式预览、整棵子进程树取消与大输出截断落盘；
-/// 2. 将截断结果与上下文排除标记写入 `SessionEvent::BashExecution`；
-/// 3. 构造并返回 `ClientEvent::LocalBashFinished` 供上层前端更新状态与侧栏。
 pub async fn execute_local_bash_for_session<F>(
     session: &Arc<Session>,
     call_id: String,

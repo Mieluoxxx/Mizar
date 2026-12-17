@@ -1,5 +1,3 @@
-//! `classDiagram` 与 `erDiagram` 的共享卡片网格 + 关系渲染。
-
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -122,7 +120,6 @@ impl CardDiagram {
                 continue;
             }
 
-            // `ClassName : +member`
             if let Some((lhs, rhs)) = line.split_once(':') {
                 let name = lhs.trim();
                 let member = rhs.trim();
@@ -432,7 +429,6 @@ pub(super) fn render(diagram: &CardDiagram, width: usize, theme: &Theme) -> Vec<
     let mut rows: Vec<RenderedLine> = Vec::new();
     let mut i = 0;
     while i < boxes.len() {
-        // 贪心把多个卡片横排在同一行（卡片间留 2 列空隙）
         let mut row_boxes = vec![&boxes[i]];
         let mut used_w = boxes[i][0].width();
         i += 1;

@@ -1,6 +1,3 @@
-//! ACP v2 Prompt 幂等键、内容块解析、与 `TurnEndReason` 停止原因映射
-//! （借鉴 `codex-acp/src/AcpV2Prompt.ts` 与官方 `simple_agent_v2.rs`）。
-
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
@@ -19,7 +16,6 @@ use tokio::sync::watch;
 pub const ACP_MESSAGE_ID_META_KEY: &str = "acpMessageId";
 const KEYED_PROMPT_ID_PREFIX: &str = "acp-prompt-v1:";
 
-/// 根据 `(session_id, idempotency_key)` 派生确定性 `messageId`，重启后可从会话日志还原。
 pub fn keyed_prompt_id(session_id: &str, key: &schema::IdempotencyKey) -> schema::MessageId {
     let payload = serde_json::json!([session_id, key.as_str()]).to_string();
     schema::MessageId::new(format!(
@@ -46,7 +42,6 @@ pub enum KeyAdmission {
     },
 }
 
-/// 单会话生命周期内的幂等键账本（跨 `session/resume` 保留，首次访问可从 JSONL 历史水合）。
 #[derive(Default)]
 pub struct PromptKeys {
     hydrated: bool,
@@ -125,7 +120,6 @@ pub struct ParsedPrompt {
     pub echo_blocks: Vec<schema::ContentBlock>,
 }
 
-/// 校验并解析 ACP v2 `session/prompt` 内容块；遇到未广告或不支持的类型直接返回 `-32602`。
 pub fn parse_prompt_blocks(blocks: &[schema::ContentBlock]) -> Result<ParsedPrompt> {
     if blocks.is_empty() {
         return Err(Error::invalid_params().data("prompt must contain at least one content block"));
@@ -197,7 +191,6 @@ pub fn parse_prompt_blocks(blocks: &[schema::ContentBlock]) -> Result<ParsedProm
     })
 }
 
-/// 将 `TurnEndReason` 映射为 ACP v2 `StopReason`。
 pub fn map_turn_end_reason(reason: &TurnEndReason) -> schema::StopReason {
     match reason {
         TurnEndReason::Completed | TurnEndReason::Yielded => schema::StopReason::EndTurn,
@@ -211,7 +204,6 @@ pub fn map_turn_end_reason(reason: &TurnEndReason) -> schema::StopReason {
     }
 }
 
-/// 跟踪正在等待插入确认的 prompt（通过 `AgentTurnInputEvent` 精确解除阻塞）。
 #[derive(Default, Clone)]
 pub struct InsertionWaiters {
     inner: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<u64>>>>,

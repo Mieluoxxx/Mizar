@@ -1,7 +1,3 @@
-//! 客户端核心共享契约类型（供 TUI 与外围嵌入式宿主复用，零终端/异步运行时依赖）。
-//!
-//! 迁移自 `mizar-tui-ui` 的 `app.rs` / `overlay.rs` / `side_panel.rs` 纯数据契约与辅助方法。
-
 use crate::ui_text;
 use std::sync::{Arc, Mutex};
 
@@ -19,21 +15,19 @@ pub enum ToolState {
     Blocked,
 }
 
-/// 主界面前后台运行状态机：替代分散状态字段，消除状态组合失效与互相踩踏。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ActivityState {
     #[default]
     Idle,
-    /// Agent 对话回合运行中；自动交接作为子阶段内嵌于此状态中，不会遮蔽 `is_busy()` 语义。
     Agent {
         streaming_assistant_open: bool,
         handoff_status: Option<String>,
         retry_status: Option<String>,
     },
-    /// 用户触发 `!` / `!!` 本地 Bash 命令执行中。
     LocalBash,
-    /// 独立触发的 `/compact` 手动上下文交接进行中。
-    HandingOff { status: String },
+    HandingOff {
+        status: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,23 +70,18 @@ pub struct PendingApproval {
     pub responder: Option<oneshot::Sender<ApprovalDecision>>,
 }
 
-/// 工具卡富展示附属数据（存放在 side-table 以保持聊天条目轻量）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolExtraMeta {
     pub full_content: String,
     pub diff_raw: Option<String>,
     pub full_args: String,
     pub inline_meta: Option<String>,
-    /// 为 `true` 时（如 `!!` 本地命令），不计入模型上下文估算。
     pub exclude_from_context: bool,
 }
 
-/// 输入前缀识别得到的 Bash 交互模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BashInputMode {
-    /// `!` 开头：执行结果载入后续对话上下文。
     Context,
-    /// `!!` 开头：执行结果仅本地展示与审计，不载入上下文。
     NoContext,
 }
 
@@ -116,7 +105,6 @@ impl BashInputMode {
         matches!(self, Self::NoContext)
     }
 
-    /// 剥离 `!` / `!!` 前缀并裁剪两端空白，返回待执行命令。
     pub fn extract_command(self, input: &str) -> &str {
         let trimmed = input.trim();
         match self {
@@ -126,7 +114,6 @@ impl BashInputMode {
     }
 }
 
-/// 本地 Bash 命令异步执行完成后的 UI 投影负载。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalBashOutput {
     pub display: String,
@@ -222,19 +209,13 @@ pub struct SessionViewData {
     pub session_title: Option<String>,
     pub items: Vec<SessionReplayItem>,
     pub finish_notice: String,
-    /// 该会话最后记录的模型 / 推理强度快照；`None` 表示日志里没有（旧会话）。
-    /// 仅作数据携带——是否采用、如何叠加进优先级链由宿主层决定，本层不参与决策。
     pub selection: Option<SessionSelection>,
-    /// 该会话累计的 Token 用量（来自 `SessionEvent::Assistant.usage` 累加）。
     pub total_usage: TokenUsage,
-    /// 该会话最近一次实测（或压缩后）上下文 token 数，供跨 resume 恢复占用估算。
     pub last_prompt_tokens: Option<u64>,
-    /// 该会话末尾是否处于「意外中断且可恢复」状态（供 `--resume` / `/resume` 重放后立即展示 Enter 恢复提示）。
     #[serde(default)]
     pub can_resume_interrupted_turn: bool,
 }
 
-/// 会话内记录的模型与推理强度选择（客户端侧的纯数据形态）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSelection {
     pub provider: Option<String>,
@@ -242,10 +223,6 @@ pub struct SessionSelection {
     pub reasoning_effort: Option<ReasoningEffort>,
 }
 
-/// 排队待发送的一条消息。
-///
-/// 用单调递增的 `id` 而不是下标寻址：`RunFinished` 的自动出队会在一瞬间改变下标，
-/// 选中态若按位置记录就会「高亮第二条却撤回第三条」。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedPrompt {
     pub id: u64,
@@ -444,26 +421,19 @@ pub struct ContextBreakdownSnapshot {
     #[serde(default)]
     pub tps_estimated: bool,
     pub ttft_ms: Option<u64>,
-    /// 最近 32 次有效模型请求的实测速度，按时间排列。
     pub tps_history: Vec<f64>,
     pub ttft_history: Vec<u64>,
-    /// 累计缓存读取量（provider 命中缓存、未计入 `input_tokens` 的部分）。
     pub cache_read_tokens: u64,
     pub history_reuse_rate: Option<u64>,
     pub cache_missed_tokens: u64,
-    /// 累计缓存写入量（Anthropic `cache_creation_input_tokens`）。
     pub cache_write_tokens: u64,
-    /// 累计净输入（未命中缓存的部分）。**不是** prompt 全量。
     pub input_tokens: u64,
     pub output_tokens: u64,
-    /// 累计四项总和（`input + cache_read + cache_write + output`）。
     pub total_tokens: u64,
-    /// 最近一次请求的完整 prompt 体积，用于估算当前上下文占用；无用量时回退到字符估算。
     pub last_prompt_tokens: Option<u64>,
 }
 
 impl ContextBreakdownSnapshot {
-    /// 最近有效请求的中位速度。最多 32 项，保留时间顺序供趋势图使用。
     pub fn tps_median(&self) -> Option<f64> {
         let n = self.tps_history.len();
         if n == 0 {
@@ -474,14 +444,12 @@ impl ContextBreakdownSnapshot {
         Some((sorted[(n - 1) / 2] + sorted[n / 2]) / 2.0)
     }
 
-    /// 累计请求过的 prompt 总量（含命中与写入缓存的部分）。
     pub fn cumulative_prompt_tokens(&self) -> u64 {
         self.input_tokens
             .saturating_add(self.cache_read_tokens)
             .saturating_add(self.cache_write_tokens)
     }
 
-    /// 累计缓存命中率（`0.0..=100.0`）。分母是 prompt 全量，不是净输入。
     pub fn cache_hit_rate(&self) -> f64 {
         let prompt = self.cumulative_prompt_tokens();
         if prompt == 0 {
@@ -505,18 +473,15 @@ pub struct SidePanelData {
     pub findings: Vec<String>,
 }
 
-/// 由后端异步事件与宿主扩展投递给前端宿主的统一客户端事件。
 #[derive(Debug, Clone)]
 pub enum ClientEvent {
     Status(UiAgentStatus),
     TurnStart {
         turn: u64,
     },
-    /// 步间插话已被 Agent Loop 正式写入当前回合上下文。
     SteerApplied {
         text: String,
     },
-    /// 回合提前结束时退回尚未注入的步间插话，交由前端放回队首以防丢失。
     SteerReturned {
         items: Vec<(String, Vec<ImageAttachment>)>,
     },

@@ -1,5 +1,3 @@
-//! 常驻 `handoff` 工具定义：主模型主动或按水位指引封存当前工作段，并附带 `title`、`tags`、交接摘要与下一步。
-
 use std::sync::Arc;
 
 use mizar_tools::{ToolAnnotations, ToolDefinition, ToolExecutionMode, ToolOutput};
@@ -13,7 +11,6 @@ const MAX_TAGS: usize = 6;
 const MAX_TAG_LEN: usize = 32;
 const MAX_TITLE_CHARS: usize = 120;
 
-/// 规范化 `handoff` 工具参数（模型调用与 `/compact` 强制调用共用同一解析校验）。
 pub(crate) fn parse_handoff_args(args: &Value) -> Result<StagedHandoffInput, String> {
     let title = args
         .get("title")

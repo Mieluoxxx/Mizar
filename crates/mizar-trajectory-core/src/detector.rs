@@ -1,5 +1,3 @@
-//! 轨迹异常检测规则引擎 + JSON 规范化（参考 `deepseek-harness/packages/guard/repeat-tool-reminder`）。
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Value, json};
@@ -14,15 +12,10 @@ pub use mizar_llm_types::wildcard_matches;
 
 #[derive(Debug, Clone)]
 pub struct DetectorConfig {
-    /// 连续重复相同 `(tool, canonical_args)` 的告警阈值（默认 3）。
     pub repeat_threshold: usize,
-    /// 连续工具报错告警阈值（默认 3）。
     pub consecutive_error_threshold: usize,
-    /// 单步 LLM 耗时告警阈值（毫秒，默认 60_000）。
     pub slow_step_ms: u64,
-    /// 单次工具耗时告警阈值（毫秒，默认 30_000）。
     pub slow_tool_ms: u64,
-    /// 首 token 延迟告警阈值（毫秒，默认 15_000）。
     pub slow_ttft_ms: u64,
 }
 
@@ -38,7 +31,6 @@ impl Default for DetectorConfig {
     }
 }
 
-/// 递归对 JSON 对象的 key 字典序重排（对齐 DSH `sortJsonValue`），确保属性顺序不影响重复判定。
 pub fn sort_json_value(value: &Value) -> Value {
     match value {
         Value::Array(items) => Value::Array(items.iter().map(sort_json_value).collect()),
@@ -53,12 +45,10 @@ pub fn sort_json_value(value: &Value) -> Value {
     }
 }
 
-/// 规范化 JSON Value 为确定性紧凑字符串。
 pub fn canonicalize_json(value: &Value) -> String {
     serde_json::to_string(&sort_json_value(value)).unwrap_or_else(|_| value.to_string())
 }
 
-/// 规范化工具参数字符串（合法 JSON 先深度排序，畸形 JSON 回退到去空白原文）。
 pub fn canonicalize_args_str(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -70,7 +60,6 @@ pub fn canonicalize_args_str(raw: &str) -> String {
     }
 }
 
-/// 带省略计数的前缀截断，用于展示重复参数。
 pub fn preview_chars(text: &str, cap: usize) -> String {
     let total = text.chars().count();
     if total <= cap {
@@ -138,7 +127,6 @@ fn error_streak_to_finding(
     })
 }
 
-/// 模型、首 token 和工具耗时超过阈值，独立于调用本身的成功或失败。
 pub const HIGH_LATENCY_RULE: &str = "R06_HIGH_LATENCY";
 
 fn push_r06_for_record(
@@ -204,11 +192,9 @@ fn push_r06_for_record(
 
 enum CallArguments {
     Record(usize),
-    // Public push_event also accepts events without a folded record to refer back to.
     Detached { name: String, canon: String },
 }
 
-/// 增量轨迹异常检测器：按事件逐条维护 R01..R05 状态机，并对新完成的记录增量执行 R06 检测。
 pub struct IncrementalDetector {
     cfg: DetectorConfig,
     repeat_streak: Option<RepeatStreak>,
@@ -296,11 +282,9 @@ impl IncrementalDetector {
         self.active_error.take();
     }
 
-    /// 推进单条事件并同步消费所有连续已决（耗时确定）的折叠记录用于 R06 检测。
     pub fn push_event(&mut self, ev: &TraceEvent, records: &[TrajectoryRecord]) {
         match &ev.kind {
             TraceEventKind::TurnStart { turn } => {
-                // 如果上一个 turn 还留有未闭合的 step/tool，记为 R05
                 if let Some(prev_turn) = self.current_turn
                     && prev_turn != *turn
                 {
@@ -354,7 +338,6 @@ impl IncrementalDetector {
                 arguments,
             } => {
                 let canon = canonicalize_args_str(arguments);
-                // Online folding just appended this call. Offline replay supplies the complete ledger.
                 let matches_call = |r: &TrajectoryRecord| {
                     r.seq == ev.seq
                         && r.call_id.as_ref() == Some(call_id)
@@ -381,7 +364,6 @@ impl IncrementalDetector {
                 self.open_tools
                     .insert(call_id.clone(), (*turn, *step, ev.seq, name.clone()));
 
-                // R03：如果同工具同参数之前被拦截过仍重试
                 if self
                     .denied_keys
                     .get(name)
@@ -405,7 +387,6 @@ impl IncrementalDetector {
                     });
                 }
 
-                // R01：连续相同调用统计
                 match &mut self.repeat_streak {
                     Some(s) if s.name == *name && s.canonical_args == canon => {
                         self.active_repeat.take();
@@ -487,7 +468,6 @@ impl IncrementalDetector {
             _ => {}
         }
 
-        // 前置记录未闭合 ToolResult 时停住，保证 R06 输出严格保持 records 顺序
         while let Some(rec) = records.get(self.next_r06_record_idx) {
             if rec.kind == RecordKind::Tool
                 && rec.duration_ms.is_none()
@@ -511,7 +491,6 @@ impl IncrementalDetector {
         self.settled_r06_findings.len()
     }
 
-    /// 收集仅自上次增量游标以来的新增告警（含末尾尚未换段但已越过阈值的 R01/R02 尾链）。
     pub fn collect_new_findings(
         &self,
         event_cursor: usize,
@@ -525,7 +504,6 @@ impl IncrementalDetector {
         out
     }
 
-    /// 输出与全量 `detect_anomalies` 完全等价的当前告警列表（不改变未闭合尾链状态）。
     pub fn findings(&self, records: &[TrajectoryRecord]) -> Vec<TrajectoryFinding> {
         let mut out = self.settled_event_findings.clone();
         out.extend(self.repeat_finding().cloned());
@@ -537,7 +515,6 @@ impl IncrementalDetector {
         out
     }
 
-    /// 包含在线守卫直接记录的 `Anomaly` 事件（对 `GUARD_REPEAT_TOOL` 与 R01 同 seq 去重）。
     pub fn findings_with_guards(&self, records: &[TrajectoryRecord]) -> Vec<TrajectoryFinding> {
         let mut out = self.findings(records);
         out.extend(self.visible_guards().cloned());
@@ -572,7 +549,6 @@ impl IncrementalDetector {
     }
 }
 
-/// 对一段有序轨迹事件和折叠快照执行全量异常规则检测。
 pub fn detect_anomalies(
     events: &[TraceEvent],
     snapshot: &TrajectorySnapshot,

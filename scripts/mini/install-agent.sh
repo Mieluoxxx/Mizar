@@ -1,5 +1,4 @@
 #!/bin/bash
-# Run on the Mac mini after copying these files to ~/Builds/mizar/bin.
 set -euo pipefail
 umask 077
 root="$HOME/Builds/mizar"

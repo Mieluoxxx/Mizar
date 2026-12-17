@@ -1,9 +1,3 @@
-//! 会话日志（对应 `NamiDSH/packages/session`）。
-//!
-//! 会话 = 一条只追加的事件日志。发给模型的消息列表是从日志「推导」出来的。
-//! 支持可选的持久化后端（`SessionPersistence`）、上下文交接分段（`Handoff`）
-//! 以及同源承载 `LogOnly` 审计/轨迹事件。
-
 pub mod model;
 pub mod persistence;
 
@@ -72,7 +66,6 @@ struct SessionInner {
     surface_indices: Vec<usize>,
     handoff_indices: Vec<usize>,
     latest_handoff: Option<(usize, u64)>,
-    // 与 surface_indices 错开一格，保留尾部前的一格可放检查点，回选边界无需搬动尾部。
     window_indices: Vec<usize>,
     window_start: usize,
     pruned_map: HashMap<u64, String>,
@@ -153,7 +146,6 @@ impl SessionInner {
     }
 }
 
-/// 由一次 turn 持有。可见窗口改变时整体撤销；普通追加只投影新条目。
 #[derive(Default)]
 pub struct TurnHistory {
     owner: std::sync::Weak<Session>,
@@ -266,7 +258,6 @@ fn collect_segments_up_to(log: &[SessionEntry], up_to_seq: u64) -> Vec<SegmentMe
         .collect()
 }
 
-/// 将交接节点统一格式化为发给模型的三段式上下文块（章节目录 + 确定性硬事实 + 交接单）。
 pub fn render_handoff_message(
     meta: &SegmentMeta,
     summary: &str,
@@ -356,8 +347,6 @@ pub fn render_handoff_message(
     out
 }
 
-/// 检查从持久化或分叉截断加载的日志尾部是否残留未返回 `ToolResult` 的工具调用。
-/// 若存在悬挂工具调用，则自动追加合成的 `TOOL_OUTCOME_UNKNOWN` 错误结果以保持对话协议合法。
 pub fn repair_dangling_tool_calls(loaded: &mut LoadedSession) -> Vec<SessionEntry> {
     let visible = collect_visible_indices(&loaded.entries);
     let mut pending = Vec::new();
@@ -418,7 +407,6 @@ pub fn repair_dangling_tool_calls(loaded: &mut LoadedSession) -> Vec<SessionEntr
 }
 
 impl Session {
-    /// 仅比较同一段未压缩历史的相邻请求。没有缓存活动证据时不推断浪费。
     pub fn measure_cache(
         &self,
         usage: &mut mizar_llm::TokenUsage,
@@ -551,12 +539,10 @@ impl Session {
         self.inner.lock().unwrap().header.clone()
     }
 
-    /// 分配会话内单调递增的轮次号（从 1 开始）。
     pub fn next_turn(&self) -> u64 {
         self.turn_counter.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// 追加一条事件（`Surface` 或 `LogOnly`），同步写入可选持久化队列，并广播 `session/event`。
     pub fn append(self: &Arc<Self>, event: SessionEvent) {
         let _ = self.append_returning_seq(event);
     }
@@ -591,7 +577,6 @@ impl Session {
         );
     }
 
-    /// 追加一条事件并返回新分配的单调递增 `seq`。
     pub fn append_returning_seq(self: &Arc<Self>, event: SessionEvent) -> u64 {
         let persistence = self.ctx.session_persistence();
         let (entry, emitted_title) = {
@@ -670,7 +655,6 @@ impl Session {
         seq
     }
 
-    /// 更新并持久化会话工作目录（供按会话隔离工作区的宿主热更新）。
     pub fn set_cwd(self: &Arc<Self>, cwd: Option<String>) -> bool {
         let persistence = self.ctx.session_persistence();
         let ts = now_millis();
@@ -696,14 +680,10 @@ impl Session {
         true
     }
 
-    /// 设置会话标题（标记为人工设置 `TitleSource::Manual`）。
-    /// 空标题返回 `false` 且不做修改。
     pub fn set_title(self: &Arc<Self>, title: impl Into<String>) -> bool {
         self.set_title_with_source(title, TitleSource::Manual)
     }
 
-    /// 设置会话标题及来源（`Auto` / `Manual`）。
-    /// 空标题或与当前完全一致时返回 `false`。
     pub fn set_title_with_source(
         self: &Arc<Self>,
         title: impl Into<String>,
@@ -745,10 +725,6 @@ impl Session {
         true
     }
 
-    /// 原子 CAS 更新自动生成的标题，避免异步生成期间用户手动或并发改名被覆盖。
-    ///
-    /// - 返回 `Ok(applied)` 表示完成写入并广播更新事件（或已等于目标值）；
-    /// - 返回 `Err(current_title)` 表示因所有权或预期旧值不匹配而跳过写入。
     pub fn compare_and_set_title_auto(
         self: &Arc<Self>,
         expected_title: Option<&str>,
@@ -804,7 +780,6 @@ impl Session {
         }
     }
 
-    /// 清空会话标题与来源标记。
     pub fn clear_title(self: &Arc<Self>) -> bool {
         let persistence = self.ctx.session_persistence();
         let ts = now_millis();
@@ -836,19 +811,15 @@ impl Session {
         true
     }
 
-    /// 便捷追加一条仅用于审计/轨迹回放的 `LogOnly` 边界事件。
     pub fn append_trace(self: &Arc<Self>, detail: SessionTraceEvent) {
         self.append(SessionEvent::Trace { detail });
     }
 
-    /// 最新一条 `Selection` 快照（含 `LogOnly`）。
     pub fn latest_selection(&self) -> Option<SessionSelection> {
         let inner = self.inner.lock().unwrap();
         inner.latest_selection.clone()
     }
 
-    /// 记录当前模型与推理强度快照。与最新一条完全相同时不写，避免每轮都追加。
-    /// 返回是否真的追加了一条。
     pub fn record_selection(
         self: &Arc<Self>,
         provider: Option<String>,
@@ -871,7 +842,6 @@ impl Session {
         true
     }
 
-    /// 以显式计算好的 `meta`、`first_kept_seq` 与确定性硬事实 `digest` 追加一条 `Handoff` 封存节点。
     #[allow(clippy::too_many_arguments)]
     pub fn handoff_at(
         self: &Arc<Self>,
@@ -894,7 +864,6 @@ impl Session {
         })
     }
 
-    /// 返回当前会话所有已封存工作段目录（按时间升序）。
     pub fn list_segments(&self) -> Vec<SegmentMeta> {
         let inner = self.inner.lock().unwrap();
         inner
@@ -907,18 +876,15 @@ impl Session {
             .collect()
     }
 
-    /// 分配下一个单调递增的段 ID（如 `seg-001`）。
     pub fn next_segment_id(&self) -> String {
         let inner = self.inner.lock().unwrap();
         format!("seg-{:03}", inner.handoff_indices.len() + 1)
     }
 
-    /// 渲染 `session://current#index` 章节索引视图。
     pub fn render_segment_index(&self) -> String {
         render_segment_index_for(&self.id, &self.list_segments())
     }
 
-    /// 读取指定已封存段的结构化元数据、硬事实摘要与渲染正文（绕过 `sealed_up_to_seq` 投影截断）。
     pub fn read_segment_record(
         &self,
         segment_id: &str,
@@ -928,13 +894,11 @@ impl Session {
         read_segment_record_with_indices(&inner.log, &inner.handoff_indices, segment_id, detail)
     }
 
-    /// 读取指定已封存段（绕过 `sealed_up_to_seq` 投影截断，直接读取原始 append-only 日志）。
     pub fn read_segment(&self, segment_id: &str, detail: SegmentDetail) -> Result<String, String> {
         self.read_segment_record(segment_id, detail)
             .map(|rec| rec.content)
     }
 
-    /// 追加一批锁存的投影层工具输出剪枝记录（不修改原始 `ToolResult` 事件）。
     pub fn append_prune(self: &Arc<Self>, pruned: Vec<PrunedToolResult>) -> Option<u64> {
         if pruned.is_empty() {
             return None;
@@ -942,18 +906,15 @@ impl Session {
         Some(self.append_returning_seq(SessionEvent::ToolResultPrune { pruned }))
     }
 
-    /// 返回当前已锁存的所有工具结果剪枝映射（`target_seq -> replacement`）。
     pub fn pruned_map(&self) -> HashMap<u64, String> {
         let inner = self.inner.lock().unwrap();
         inner.pruned_map.clone()
     }
 
-    /// 返回最新一条事件序号（空会话返回 `0`）。
     pub fn last_seq(&self) -> u64 {
         self.inner.lock().unwrap().log.last().map_or(0, |e| e.seq)
     }
 
-    /// 若会话发生过交接封存，返回最新一条 `Handoff` 条目本身的 `seq` 与 `first_kept_seq`。
     pub fn latest_handoff_boundary(&self) -> Option<(u64, u64)> {
         let inner = self.inner.lock().unwrap();
         inner
@@ -986,7 +947,6 @@ impl Session {
         self.with_visible_projection(|log, visible, pruned, _, _| f(log, visible, pruned))
     }
 
-    /// 同一把锁下读取日志、可见窗口、剪枝替换、最近前缀变更序号与下一条事件序号。
     pub fn with_visible_projection<R>(
         &self,
         f: impl FnOnce(&[SessionEntry], &[usize], &HashMap<u64, String>, u64, u64) -> R,
@@ -1017,7 +977,6 @@ impl Session {
         }
     }
 
-    /// 返回对模型可见、参与对话展示的表面事件列表（不含 `LogOnly` 轨迹边界事件）。
     pub fn log(&self) -> Vec<SessionEntry> {
         self.inner
             .lock()
@@ -1029,12 +988,10 @@ impl Session {
             .collect()
     }
 
-    /// 返回经过最新 `Handoff` 封存后仍留在模型窗口内的表面事件。
     pub fn visible_log(&self) -> Vec<SessionEntry> {
         self.visible_log_with_next_seq().0
     }
 
-    /// 在同一把锁下返回可见表面事件与它们之后的下一条事件序号。
     pub fn visible_log_with_next_seq(&self) -> (Vec<SessionEntry>, u64) {
         self.with_visible_projection(|log, indices, _, _, next_seq| {
             let visible = indices.iter().copied().map(|i| log[i].clone()).collect();
@@ -1042,7 +999,6 @@ impl Session {
         })
     }
 
-    /// 零克隆地借用当前可见表面事件切片进行读取检查。
     pub fn with_visible_entries<R>(&self, f: impl FnOnce(&[&SessionEntry]) -> R) -> R {
         let inner = self.inner.lock().unwrap();
         let refs: Vec<&SessionEntry> = inner
@@ -1054,29 +1010,24 @@ impl Session {
         f(&refs)
     }
 
-    /// 返回完整只追加事件流（含 `Surface` 与 `LogOnly` 轨迹边界事件）。
     pub fn all_entries(&self) -> Vec<SessionEntry> {
         self.inner.lock().unwrap().log.clone()
     }
 
-    /// 零克隆地借用完整事件切片进行统计或轨迹投影。
     pub fn with_all_entries<R>(&self, f: impl FnOnce(&[SessionEntry]) -> R) -> R {
         let inner = self.inner.lock().unwrap();
         f(&inner.log)
     }
 
-    /// 返回同一追加日志前缀的长度与有效标题输入数，供首尾摘录保留原始编号。
     pub fn title_input_counts(&self) -> (usize, usize) {
         let inner = self.inner.lock().unwrap();
         (inner.log.len(), inner.title_input_count)
     }
 
-    /// 从日志推导出发给模型的消息列表（自动应用最新 `Handoff` 窗口与 `ToolResultPrune` 剪枝投影并跳过 `LogOnly` 事件）。
     pub fn derive_messages(&self) -> Vec<Message> {
         self.derive_messages_snapshot().1
     }
 
-    /// Return a replay cursor with this projection. Later appends cannot alter its log prefix.
     pub fn derive_messages_snapshot(&self) -> (usize, Vec<Message>) {
         self.with_visible_and_pruned(|log, indices, pruned| {
             (log.len(), project_messages(log, indices, pruned))
@@ -1118,7 +1069,6 @@ fn collect_pruned_map(entries: &[SessionEntry]) -> HashMap<u64, String> {
     pruned_map
 }
 
-/// 从完整事件切片投影带 `seq`/`ts`/`source`/`metadata` 的历史消息页（可冷读直接调用）。
 pub fn project_history_page(
     log: &[SessionEntry],
     before_seq: Option<u64>,
@@ -1129,8 +1079,6 @@ pub fn project_history_page(
     project_history_page_from_indices(log, &indices, &pruned_map, before_seq, limit, None)
 }
 
-/// 与 [`project_history_page`] 相同，但允许归档冷读传入全量 `SegmentMeta` 目录，
-/// 避免仅加载最新检查点单页时 `<mizar-segments>` 丢失更早的已封存章节。
 pub fn project_history_page_with_segments(
     log: &[SessionEntry],
     before_seq: Option<u64>,
@@ -1150,7 +1098,6 @@ pub fn project_history_page_with_segments(
     )
 }
 
-/// 按可见顺序截取历史页。首项可能是晚于保留消息写入的检查点，只有尾部保证按 seq 升序。
 pub fn history_page_slice<T>(
     rows: &[T],
     before: Option<u64>,
@@ -1159,7 +1106,6 @@ pub fn history_page_slice<T>(
 ) -> (&[T], bool) {
     let end = match (before, rows) {
         (Some(b), [head, tail @ ..]) => {
-            // 检查点自身是终止游标；在首条保留消息之前仍须返回检查点。
             let first = seq(head);
             if b == first || (b < first && tail.first().is_none_or(|row| b < seq(row))) {
                 return (&[], false);
@@ -1199,7 +1145,6 @@ impl SegmentDetail {
     }
 }
 
-/// 读取已封存章节时的结构化返回：同时提供目录元数据、确定性硬事实摘要与渲染正文。
 #[derive(Debug, Clone)]
 pub struct SegmentReadRecord {
     pub meta: SegmentMeta,
@@ -1207,7 +1152,6 @@ pub struct SegmentReadRecord {
     pub content: String,
 }
 
-/// 从完整事件流中按时间升序提取全部已封存章节目录（可供归档只读冷读复用）。
 pub fn list_segments_from_entries(log: &[SessionEntry]) -> Vec<SegmentMeta> {
     log.iter()
         .filter_map(|entry| match &entry.event {
@@ -1217,7 +1161,6 @@ pub fn list_segments_from_entries(log: &[SessionEntry]) -> Vec<SegmentMeta> {
         .collect()
 }
 
-/// 渲染 `session://current#index` 章节索引文本。
 pub fn render_segment_index_for(session_id: &str, segments: &[SegmentMeta]) -> String {
     if segments.is_empty() {
         return "No sealed handoff segments in this session yet.".to_owned();
@@ -1248,7 +1191,6 @@ pub fn render_segment_index_for(session_id: &str, segments: &[SegmentMeta]) -> S
     out
 }
 
-/// 从完整事件流中读取指定已封存段的结构化记录与渲染正文（可供归档只读冷读复用）。
 pub fn read_segment_record_from_entries(
     log: &[SessionEntry],
     segment_id: &str,
@@ -1697,13 +1639,10 @@ impl SessionStore {
         self.sessions.lock().unwrap().contains_key(id)
     }
 
-    /// 仅查找已驻留内存的会话，不触发磁盘加载或写锁获取。
     pub fn get_loaded(&self, id: &str) -> Option<Arc<Session>> {
         self.sessions.lock().unwrap().get(id).cloned()
     }
 
-    /// 刷盘并卸载内存中的会话实例，同时释放持久化后端持有的跨进程写锁。
-    /// 调用方须先确认该会话无活跃回合。
     pub fn unload(&self, id: &str) -> PersistenceResult<bool> {
         let Some(session) = self.sessions.lock().unwrap().get(id).cloned() else {
             return Ok(false);
@@ -1711,7 +1650,6 @@ impl SessionStore {
         self.unload_instance(&session)
     }
 
-    /// 对异步排空前捕获的实例执行卸载，不能按字符串 ID 重新选中另一代会话。
     pub fn unload_instance(&self, session: &Arc<Session>) -> PersistenceResult<bool> {
         let id = session.id.as_str();
         if !self
@@ -1723,7 +1661,6 @@ impl SessionStore {
         {
             return Ok(false);
         }
-        // 与标题 CAS 使用同一把锁：已入队的更新由 flush 排空，之后拒绝旧实例回写。
         {
             let mut inner = session.inner.lock().unwrap();
             if inner.retired {
@@ -1758,8 +1695,6 @@ impl SessionStore {
         Ok(true)
     }
 
-    /// 卸载并永久删除指定会话（先停用内存实例与写租约，再由持久化后端移除磁盘记录）。
-    /// 调用方须先确认该会话无活跃回合。
     pub fn delete(&self, id: &str) -> PersistenceResult<bool> {
         let was_loaded = self.unload(id)?;
         let deleted_persisted = if let Some(backend) = self.ctx.session_persistence() {
@@ -1770,7 +1705,6 @@ impl SessionStore {
         Ok(was_loaded || deleted_persisted)
     }
 
-    /// 仅用于未加载的归档；调用方应优先使用已驻留会话的实时版本。
     pub fn archived_history(
         &self,
         id: &str,
@@ -1784,7 +1718,6 @@ impl SessionStore {
         storage.load_history(id, before, limit, version)
     }
 
-    /// 仅用于未加载的归档；复用存储层章节索引，不将完整会话水合进内存。
     pub fn archived_segments(&self, id: &str) -> PersistenceResult<Option<Vec<SegmentMeta>>> {
         let Some(storage) = self.ctx.session_persistence() else {
             return Ok(None);
@@ -1792,7 +1725,6 @@ impl SessionStore {
         storage.load_segments(id)
     }
 
-    /// 仅用于未加载的归档；按章节范围回读并跳过图片 blob 解码，不水合完整会话。
     pub fn archived_segment(
         &self,
         id: &str,
@@ -1805,7 +1737,6 @@ impl SessionStore {
         storage.load_segment(id, segment_id, detail)
     }
 
-    /// 只读加载或快照指定会话（不写入内存缓存，也不执行悬挂工具调用修复/落盘）。
     pub fn inspect_readonly(&self, id: &str) -> Option<LoadedSession> {
         if let Some(existing) = self.sessions.lock().unwrap().get(id).cloned() {
             let inner = existing.inner.lock().unwrap();
@@ -1825,7 +1756,6 @@ impl SessionStore {
         backend.load_session(id).ok().flatten()
     }
 
-    /// 只读窥视某个会话最后记录的选择：不水合进内存、不触发悬挂工具调用修复（后者会写库）。
     pub fn peek_selection(&self, session_id: &str) -> Option<SessionSelection> {
         if let Some(session) = self.sessions.lock().unwrap().get(session_id).cloned() {
             return session.latest_selection();
@@ -1837,7 +1767,6 @@ impl SessionStore {
             .flatten()
     }
 
-    /// 优先从内存返回；若内存中不存在且挂载了持久化后端，则自动从后端水合重建（包含悬挂工具调用自愈）。
     pub fn get(&self, id: &str) -> Option<Arc<Session>> {
         if let Some(existing) = self.sessions.lock().unwrap().get(id).cloned() {
             return Some(existing);
@@ -1900,7 +1829,6 @@ impl SessionStore {
         self.create(id)
     }
 
-    /// 基于现有会话的 `up_to_seq` 前缀分叉出新会话（优先在持久化层同一事务内完成前缀复制）。
     pub fn fork(
         &self,
         from_session_id: &str,
@@ -1941,7 +1869,6 @@ impl SessionStore {
                     log.iter().filter(|e| e.seq <= up_to_seq).cloned().collect()
                 });
             let max_seq = entries.iter().map(|e| e.seq).max();
-            // 按实际复制末序号截断，避免越界 `up_to_seq` 将子会话新条目误纳入继承前缀。
             new_header.fork_seq = max_seq;
             LoadedSession {
                 header: new_header,
@@ -1976,7 +1903,6 @@ impl SessionStore {
         self.sessions.lock().unwrap().values().cloned().collect()
     }
 
-    /// 沿 `parent_id` 向上回溯会话谱系链（首元素为当前 `session_id`，最多 64 代，防环）。
     pub fn lineage_session_ids(&self, session_id: &str) -> Vec<String> {
         let mut chain = Vec::new();
         let mut cur = Some(session_id.to_string());
@@ -2000,7 +1926,6 @@ impl SessionStore {
         chain
     }
 
-    /// 列出全部会话头信息（若挂载持久化后端则直接按索引查询，否则汇总内存会话），按最近活跃时间倒序。
     pub fn list_headers(&self, query: &SessionListQuery) -> PersistenceResult<Vec<SessionHeader>> {
         if let Some(backend) = self.ctx.session_persistence() {
             return backend.list_sessions(query);
@@ -2074,7 +1999,6 @@ impl Service for SessionStore {
         let store = Arc::downgrade(&self);
         let ctx = ctx.clone();
         Box::pin(async move {
-            // 服务卸载前刷新持久化屏障，再清掉内存会话缓存
             ctx.effect("sessions.clear", || {
                 Ok::<_, CordisError>(Some(Cleanup::async_fn(move || async move {
                     if let Some(s) = store.upgrade() {

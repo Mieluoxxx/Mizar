@@ -1,4 +1,3 @@
-//! Per-bucket derived metadata. The JSONL files and their directory order remain authoritative.
 use std::collections::HashMap;
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufWriter, Write};
@@ -99,7 +98,6 @@ impl Bucket {
                 .truncate(false)
                 .open(dir.join(".mizar-index.lock"))?;
             lock.lock()?;
-            // Another writer can publish a different session between our scan and rename.
             if FileStamp::at(&path) != self.sidecar_stamp {
                 for (name, file) in Self::read_sidecar(&path) {
                     if self
@@ -157,7 +155,6 @@ impl DirectoryIndex {
         )
     }
 
-    // 按 ID 查询只检查分桶目录版本；目录变化时只列文件名，不读取无关日志。
     pub fn paths(&self, root: &Path, blobs: &Path, id: &str) -> PersistenceResult<Vec<PathBuf>> {
         if !root.exists() {
             return Ok(Vec::new());
@@ -212,7 +209,6 @@ impl DirectoryIndex {
             return;
         };
         let bucket = self.bucket(dir);
-        // 扫描中的桶会自行核对文件版本，写线程不为派生缓存等待目录扫描。
         let Ok(mut bucket) = bucket.try_lock() else {
             return;
         };
@@ -267,7 +263,6 @@ impl DirectoryIndex {
             if name.extension().is_none_or(|ext| ext != "jsonl") {
                 continue;
             }
-            // Relative metadata avoids resolving the full bucket path for every unchanged file.
             let Ok(meta) = item.metadata() else { continue };
             let meta = if meta.is_symlink() {
                 let Ok(target) = fs::metadata(item.path()) else {

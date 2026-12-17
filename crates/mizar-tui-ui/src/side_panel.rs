@@ -1,9 +1,3 @@
-//! 可折叠、支持鼠标拖拽调宽的右侧分栏面板（借鉴 `dsh-TUI` `SidePanelLayout` + `ContextBarView`）。
-//!
-//! - 按 `Ctrl+B` 在宽终端（`>= 96` 列）展开/关闭右侧面板，窄屏自动退回整屏聊天；
-//! - 1 列分割线与面板标题分隔线对齐绘制 `├` 丁字接头，支持鼠标拖拽调整宽度；
-//! - 内置 4 个页签：Context（分段上下文条 + TPS/TTFT）、Files（会话涉及文件）、Tools（工具与 MCP）、Stats（轨迹与告警）。
-
 use mizar_client_core::{ui_format, ui_text};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -120,7 +114,6 @@ impl SidePanelState {
         *rev = rev.wrapping_add(1);
     }
 
-    /// 计算双栏几何；窄屏时自动隐藏分栏。返回 `(chat_w, divider_x, panel_w)`。
     pub fn split_columns(&self, total_width: u16) -> Option<(u16, u16, u16)> {
         if !self.open || total_width < SIDE_PANEL_MIN_TOTAL_WIDTH {
             return None;
@@ -140,7 +133,6 @@ impl SidePanelState {
     }
 }
 
-/// 最大余数法把 5 类已用 token 分配到整数列宽中，保证各段之和与总占用严格一致（对齐 `ContextBarView`）。
 pub fn allocate_context_bar_columns(
     counts: [u64; 5],
     window: u64,
@@ -224,7 +216,6 @@ pub fn render_side_panel(
     sel_geom.side_panel_rect = Some(area);
     state.tab_hit_boxes.clear();
 
-    // Row 0: 页签栏
     let mut tab_spans = vec![Span::raw(" ")];
     let mut x_cursor = area.x + 1;
     for tab in SidePanelTab::all() {
@@ -253,7 +244,6 @@ pub fn render_side_panel(
         .buffer_mut()
         .set_line(area.x, area.y, &tab_line, area.width);
 
-    // Row 1: 水平连接线（与分割线 row 1 的 `├` 对齐）
     let border_style = Style::default().fg(theme.border);
     {
         let buf = frame.buffer_mut();
@@ -262,7 +252,6 @@ pub fn render_side_panel(
         }
     }
 
-    // 主体内容区域 (row 2 .. height - 2)
     let body_y = area.y + 2;
     let body_h = area.height.saturating_sub(4);
     let body_area = Rect::new(area.x + 1, body_y, area.width.saturating_sub(2), body_h);
@@ -336,7 +325,6 @@ pub fn render_side_panel(
         );
     }
 
-    // 底部提示（与分割线 bottom_junction 对齐）
     if area.height >= 4 {
         let rule_y = area.y + area.height - 2;
         let hint_y = area.y + area.height - 1;
@@ -368,7 +356,6 @@ fn side_panel_windowed_count(tab: SidePanelTab, data: &SidePanelData) -> Option<
     }
 }
 
-/// 按文档逻辑坐标范围从侧栏（含已滚出视口的内容）提取纯文本。
 pub(crate) fn extract_side_panel_selection(
     state: &SidePanelState,
     data: &SidePanelData,
@@ -495,7 +482,6 @@ fn build_context_lines(
         ),
     ]));
 
-    // 分段进度条
     let bar_w = width.max(8);
     let (segs, free) = allocate_context_bar_columns(
         [

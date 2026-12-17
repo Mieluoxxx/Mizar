@@ -1,5 +1,3 @@
-//! CJK 禁则感知的富文本断行引擎，保留软换行标志与跨行超链接区段。
-
 use std::sync::Arc;
 
 use ratatui::style::{Color, Style};
@@ -11,7 +9,6 @@ use crate::hyperlink::LineLink;
 use super::inline::is_cjk_char;
 use super::{LinkMeta, RenderedLine, RichSpan};
 
-/// 按终端显示列宽对富文本 `Span` 折行，并准确记录每一行是否为软换行续行。
 pub fn wrap_styled_spans_rich(
     spans: Vec<Span<'static>>,
     prefix_first: Option<Span<'static>>,
@@ -90,7 +87,6 @@ fn wrap_items<'a>(spans: &'a [RichSpan], avail_w: usize) -> (Vec<Piece<'a>>, Vec
     let mut items: Vec<WrapItem> = Vec::new();
     let mut emit = |kind, range: std::ops::Range<usize>, width| {
         if let Some(prev) = items.last_mut() {
-            // Opening punctuation binds to the next atom. Closing punctuation binds backwards.
             if (prev.kind == TokenKind::Open && kind != TokenKind::Space)
                 || (kind == TokenKind::Close
                     && prev.kind != TokenKind::Space
@@ -427,7 +423,6 @@ pub(super) fn wrap_rich_spans_with_prefixes(
             b.flush();
             b.push_pieces(pieces, aw);
         } else {
-            // 单个原子词块本身超过续行可用宽度：若当前行已有内容先整块换行，再按分隔符/字符安全切分
             if b.has_content {
                 b.clear_space();
                 b.flush();

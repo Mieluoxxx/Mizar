@@ -10,9 +10,6 @@ Mizar 是基于自研 **Cordis 微内核（35 个 Cargo Crate，含 30 个运行
 系统围绕「流式推理 → 并行/串行工具执行 → 只追加 JSONL 会话持久化 → KV Cache 前缀稳定」主循环设计，同时提供交互式全屏 TUI 工作台、确定性无头 `exec` 模式、长驻 stdio JSON-RPC 2.0 桥接模式 `mizar bridge` 以及原生 ACP v2 宿主模式 `mizar acp`。
 
 ## 安装
-
-{/* Intel Mac 的最后一个预编译版本为 v0.3.4（https://github.com/Mieluoxxx/Mizar/releases/tag/v0.3.4）。 */}
-
 Mizar 固定基于 Rust `1.98.0`（Edition 2024）构建，预编译包支持 Apple Silicon Mac 和 Linux（x86_64、ARM64），可通过官方安装脚本获取预编译单二进制，或从源码构建与升级：
 
 <CodeTabs

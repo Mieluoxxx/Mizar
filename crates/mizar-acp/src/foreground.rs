@@ -1,11 +1,3 @@
-//! ACP v2 前台活动状态机（借鉴 `codex-acp/src/AcpV2ForegroundState.ts`）。
-//!
-//! 严格维护以下不变量：
-//! - 仅当所有活跃工具均被人工交互阻塞时才切 `requires_action`；并行可运行工具存在时保持 `running`。
-//! - 收到人工响应不自动回切 `running`，等待实际工具/模型推进时再转。
-//! - `snapshot()` 绝不重放历史 `stopReason` / `error`。
-//! - `idle` / `unknown` 边界清空旧 `active_items` 与 `pending_actions`。
-
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -143,7 +135,6 @@ impl ForegroundState {
         }
     }
 
-    /// 挂起前台人工交互（如权限审批），自动维护 `requires_action` 状态与取消令牌。
     pub async fn with_user_action<T, Fut>(
         &self,
         item_id: Option<String>,
@@ -259,6 +250,5 @@ fn compute_action_transition(guard: &mut Inner) -> Option<schema::StateUpdate> {
             schema::RequiresActionStateUpdate::new(),
         ));
     }
-    // 人工回应本身并不代表前台已恢复推进，保持现状等待后续运行信号。
     None
 }

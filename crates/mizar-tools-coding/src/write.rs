@@ -1,5 +1,3 @@
-//! `write` 工具：创建或覆写文件，自动创建父目录，并发调用受 `with_file_mutation_queue` 同路径写锁保护。
-
 use std::path::PathBuf;
 
 use mizar_tools::mutation_queue::with_file_mutation_queue;

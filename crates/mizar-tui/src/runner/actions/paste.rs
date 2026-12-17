@@ -1,5 +1,3 @@
-//! 剪贴板读取、文件引用格式化与拖拽/多图异步粘贴准备。
-
 use mizar_client_core::{ui_format, ui_text};
 use std::path::{Path, PathBuf};
 
@@ -50,7 +48,6 @@ enum PastedImageRead {
 fn read_pasted_image(path: &Path, available: bool) -> PastedImageRead {
     use std::io::Read;
     const LIMIT: u64 = images::MAX_IMAGE_INPUT_BYTES as u64;
-    // Check before open: clipboard paths can also name directories, FIFOs and devices.
     if !std::fs::metadata(path).ok().is_some_and(|m| m.is_file()) {
         return PastedImageRead::NotImage;
     }
@@ -108,7 +105,6 @@ impl PasteTarget {
     }
 }
 
-/// 原生文件列表允许混合图片和 @ 引用；自动识别的文本必须全部命中，否则原样插入。
 fn prepare_paths(
     workspace: &Path,
     available: usize,

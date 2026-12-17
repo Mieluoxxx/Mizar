@@ -1,4 +1,3 @@
-//! 归档会话的轻量分页目录：仅缓存可见行偏移，不缓存正文和图片。不同会话独立建索引。
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
@@ -27,10 +26,8 @@ pub(crate) struct Offsets {
     checkpoint: Option<(u64, u64, u64)>,
     #[serde(default)]
     segments: Vec<SegmentMeta>,
-    /// 每个已封存章节对应的 `(segment_id, handoff_seq, handoff_offset)`，供冷读直接 seek。
     #[serde(default)]
     handoff_rows: Vec<(String, u64, u64)>,
-    /// 落在已封存章节范围内的可渲染事件 `(seq, byte_offset)`，按 `seq` 升序排列。
     #[serde(default)]
     archived_rows: Vec<(u64, u64)>,
     #[serde(skip)]
@@ -217,7 +214,6 @@ impl Offsets {
                 return Err(PersistenceError::Backend("历史章节索引已失效".into()));
             }
             let ts = parse_u128_value(&row["ts"]).unwrap_or_default();
-            // 章节正文回读只展示图片附件数量，不读取/解码外置图片 blob。
             let event: SessionEvent = serde_json::from_value(row["event"].take())?;
             entries.push(SessionEntry { seq, ts, event });
         }
@@ -237,14 +233,12 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    // 小会话不生成附属文件。大归档重启后也可以直接定位页面；JSONL 始终为事实来源。
     const DISK_THRESHOLD: u64 = 1024 * 1024;
     fn load(path: &Path, stamp: FileStamp, id: &str) -> Option<Self> {
         if stamp.file_size < Self::DISK_THRESHOLD {
             return None;
         }
         let bytes = fs::read(path.with_extension("jsonl.offsets-v3")).ok()?;
-        // 对原始 JSON 字节校验，缺行、剪枝信息损坏或旧版无摘要时均回退到日志。
         let (digest, json) = bytes.split_at_checked(64)?;
         if digest != sha256_hex(json).as_bytes() {
             return None;
@@ -305,7 +299,6 @@ impl HistoryCache {
         mut read: impl FnMut(&Snapshot) -> PersistenceResult<T>,
     ) -> PersistenceResult<Option<T>> {
         let slot = self.slot(path);
-        // 与其他进程并发追加时，绝不把不同版本的行或头信息拼在一起。
         let mut rebuild = false;
         for _ in 0..3 {
             let mut cached = slot.lock().unwrap();
@@ -347,7 +340,6 @@ impl HistoryCache {
             let res = read(&snapshot);
             if FileStamp::at(path) == Some(stamp) {
                 if res.is_err() && !rebuild {
-                    // 即使派生文件可解析，错误偏移也不能阻断原始 JSONL 的恢复。
                     rebuild = true;
                     continue;
                 }

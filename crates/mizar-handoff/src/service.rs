@@ -1,7 +1,3 @@
-//! `HandoffRuntime` Cordis 服务（`"handoff"`）：
-//! 统一编排 Cache-aware 尾部去重清理、常驻 `handoff` 工具、75% 软提醒 / 90% 强制交接、
-//! `/compact [focus]` 热缓存交接管线、0-LLM 物理溢出紧急交接以及写前读守卫。
-
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -243,7 +239,6 @@ impl HandoffRuntime {
         estimate_with_overhead(session, || self.overhead_tokens(&session.id))
     }
 
-    /// 探测当前会话上下文压力快照（供 TUI 状态栏、`/stats` 与调试面板展示）。
     pub fn inspect_context(
         &self,
         session: &Session,
@@ -265,7 +260,6 @@ impl HandoffRuntime {
         }
     }
 
-    /// 供 `handoff` 工具调用：校验参数与防空转冷却，暂存交接单，等待本步工具全部落盘后原子封存。
     pub(crate) fn stage_model_handoff(
         &self,
         session_id: &str,
@@ -292,7 +286,6 @@ impl HandoffRuntime {
             }
         };
 
-        // 防连续空转：非强制触发时，距离上次交接必须至少累积 2 条非交接表面事件（如 User + Assistant）。
         if !forced {
             let non_handoff_surface = session.with_visible_entries(|entries| {
                 entries
@@ -330,8 +323,6 @@ impl HandoffRuntime {
         })
     }
 
-    /// 手动 `/compact [focus]` 底层入口：复用当前热缓存前缀单步强制调用 `handoff` 工具，
-    /// 极端溢出或弱端点失败时自动降级为 0-LLM 紧急交接。
     pub async fn handoff_now(
         &self,
         session: Arc<Session>,
@@ -595,7 +586,6 @@ impl HandoffRuntime {
             return;
         };
 
-        // 1. 零克隆快速路径：先按最近真实模型/工具活动时间戳排除活跃会话。
         let Some((last_activity_seq, last_ts)) = ev.session.with_all_entries(last_activity_point)
         else {
             return;
@@ -605,9 +595,6 @@ impl HandoffRuntime {
             return;
         }
 
-        // 2. 借用可见投影检查 Assistant 与本次可封存旧历史（seq <= last_activity_seq）的剪枝后估算体积；
-        //    排除系统提示词、AGENTS.md、工具定义、上一份交接单与尚未发给模型的尾部条目（如本地 `!` 命令输出）。
-        //    确认达到门槛后才在同一把锁内克隆待封存条目与上一份 digest。
         let Some((
             previous_digest,
             sealed_entries,
@@ -784,7 +771,6 @@ impl HandoffRuntime {
             return;
         };
 
-        // 1. 先执行 cache-aware 去重卫生清理（不伤热缓存）。
         let pruning = cfg.supersede_reads || cfg.drop_useless;
         if pruning {
             let opts = TailPruneOptions {
@@ -809,8 +795,6 @@ impl HandoffRuntime {
         let budget = self.compute_session_budget(ev.provider.as_deref(), ev.model.as_deref(), &cfg);
         let estimated = self.estimated_tokens(&ev.session);
 
-        // 2. 90% 强制水位：通过 ToolChoice::Named("handoff") + 关闭当步 thinking 强制本步交接。
-        // 若弱端点连续 2 次无视强制工具，直接 0-LLM Emergency Handoff 兜底，绝不死锁。
         if estimated >= budget.hard_trigger_tokens {
             let attempts = {
                 let mut meta = self.sessions_meta.lock().unwrap();
@@ -859,7 +843,6 @@ impl HandoffRuntime {
             return;
         }
 
-        // 3. 75% 软提醒水位：仅注入一次 ContextNotice，让主模型自然收尾当前子步骤后主动调用 handoff。
         if estimated >= budget.trigger_tokens {
             if !ev
                 .session
@@ -1247,7 +1230,6 @@ impl Service for HandoffRuntime {
     fn init(self: Arc<Self>, ctx: &Context) -> BoxFuture<'static, Result<(), CordisError>> {
         let ctx = ctx.clone();
         Box::pin(async move {
-            // 0. 注册常驻 `handoff` 工具（稳定 Prompt Cache，--read-only 下亦可用）
             if let Ok(tools) = ctx.tools() {
                 let tool = create_handoff_tool(Arc::clone(&self));
                 ctx.effect("handoff.tool", move || {
@@ -1269,7 +1251,6 @@ impl Service for HandoffRuntime {
                 },
             )?;
 
-            // 0.5 轮前闲置自动分段（0-LLM，priority = -50，早于 mizar-skills 默认 priority = 0 与新 User 落盘）
             let rt = Arc::clone(&self);
             register_effect(&ctx, "handoff.prepare-turn", || {
                 ctx.on_serial_with::<AgentPrepareTurnEvent, (), _, _>(
@@ -1288,7 +1269,6 @@ impl Service for HandoffRuntime {
                 )
             })?;
 
-            // 1. 步前：cache-aware 去重清理 + 75% 软提醒 / 90% 强制 handoff（priority = -20）
             let rt = Arc::clone(&self);
             register_effect(&ctx, "handoff.pre-step", || {
                 ctx.on_serial_with::<AgentPreStepEvent, (), _, _>(
@@ -1307,7 +1287,6 @@ impl Service for HandoffRuntime {
                 )
             })?;
 
-            // 2. 工具批次结束后原子落盘暂存的 handoff，绝不留悬空工具调用
             let rt = Arc::clone(&self);
             register_effect(&ctx, "handoff.post-tools", || {
                 ctx.on_serial::<AgentPostToolsEvent, (), _, _>(
@@ -1322,7 +1301,6 @@ impl Service for HandoffRuntime {
                 )
             })?;
 
-            // 3. 步后记录 answeredRoute
             let meta = Arc::clone(&self.sessions_meta);
             register_effect(&ctx, "handoff.step-end", || {
                 ctx.on(EVENT_AGENT_STEP_END, move |ev: &AgentStepEndEvent| {
@@ -1336,7 +1314,6 @@ impl Service for HandoffRuntime {
                 })
             })?;
 
-            // 4. 物理上下文溢出（HTTP 400 / 隐性连续截断）立即 0-LLM Emergency Handoff 恢复
             let rt = Arc::clone(&self);
             register_effect(&ctx, "handoff.overflow", || {
                 ctx.on_serial::<AgentContextOverflowEvent, bool, _, _>(
@@ -1348,7 +1325,6 @@ impl Service for HandoffRuntime {
                 )
             })?;
 
-            // 5. 统一 `write` 写前读守卫（>50 行首读要求 + 封存后陈旧整文件覆写拦截）
             let guards = Arc::clone(&self.file_guards);
             let c_pre = ctx.clone();
             register_effect(&ctx, "handoff.pre-execute-guard", || {
@@ -1371,7 +1347,6 @@ impl Service for HandoffRuntime {
                 )
             })?;
 
-            // 6. 追踪成功 `read`/`write` 的文件可见序号
             let guards = Arc::clone(&self.file_guards);
             let c_post = ctx.clone();
             register_effect(&ctx, "handoff.post-execute-guard", || {
@@ -1397,7 +1372,6 @@ impl Service for HandoffRuntime {
                 )
             })?;
 
-            // 7. 追踪会话真实落盘序号，对齐 FileGuardTracker 的 `last_read_seq`
             let guards = Arc::clone(&self.file_guards);
             register_effect(&ctx, "handoff.session-event-seq", || {
                 ctx.on(EVENT_SESSION_EVENT, move |ev: &SessionEventPayload| {

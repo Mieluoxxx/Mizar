@@ -1,5 +1,3 @@
-//! 插件登记表：`ctx.plugin()` 和 `ctx.inject()` 的实现（对应 `packages/cordis/src/registry.ts`）。
-
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -11,7 +9,6 @@ use crate::context::Context;
 use crate::fiber::{Cleanup, CordisError, Fiber, FiberInner};
 use crate::utils::{BoxError, BoxFuture, DisposableList};
 
-/// 依赖声明：保存所需的服务名列表（保留声明顺序并去重）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Inject {
     names: Vec<String>,
@@ -70,7 +67,6 @@ impl From<Vec<String>> for Inject {
     }
 }
 
-/// 单条配置校验问题。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationIssue {
     pub message: String,
@@ -91,7 +87,6 @@ impl ValidationIssue {
     }
 }
 
-/// 配置校验失败错误（对应 `fiber.ts` 的 `ValidationError`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationError {
     pub issues: Vec<ValidationIssue>,
@@ -124,16 +119,12 @@ impl fmt::Display for ValidationError {
 
 impl std::error::Error for ValidationError {}
 
-/// 插件在登记表中的唯一身份。
-///
-/// 具名结构体插件默认以 `TypeId` 作为身份；闭包 / 动态构造的 `PluginDef` 使用实例 ID。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PluginKey {
     Type(TypeId),
     Instance(u64),
 }
 
-/// 插件 trait：对应 JS 版的函数 / 对象 / Service 类三种写法的统一抽象。
 pub trait Plugin: Send + Sync + 'static {
     type Config: Send + Sync + Clone + 'static;
 
@@ -160,7 +151,6 @@ pub trait Plugin: Send + Sync + 'static {
     ) -> BoxFuture<'static, Result<Option<Cleanup>, BoxError>>;
 }
 
-/// 将外部闭包返回值统一转换为 `Result<Option<Cleanup>, BoxError>`。
 pub trait IntoPluginReturn {
     fn into_plugin_return(self) -> Result<Option<Cleanup>, BoxError>;
 }
@@ -204,7 +194,6 @@ struct PluginDefInner<C> {
     apply_fn: ApplyFn<C>,
 }
 
-/// 便捷插件构建器：用于把同步/异步闭包快速组装成带 `name`、`inject`、`validate` 的插件。
 pub struct PluginDef<C = ()>(Arc<PluginDefInner<C>>);
 
 impl<C> Clone for PluginDef<C> {
@@ -221,7 +210,6 @@ fn normalize_plugin_name(name: Option<&str>) -> Option<String> {
 }
 
 impl<C: Send + Sync + Clone + 'static> PluginDef<C> {
-    /// 用异步闭包创建插件。
     pub fn new<F, Fut, R>(name: impl Into<String>, apply_fn: F) -> Self
     where
         F: Fn(Context, C) -> Fut + Send + Sync + 'static,
@@ -231,7 +219,6 @@ impl<C: Send + Sync + Clone + 'static> PluginDef<C> {
         Self::build(Some(name.into()), apply_fn)
     }
 
-    /// 创建匿名插件（`name` 为空时，其 `Fiber::name()` 会向上继承父插件名）。
     pub fn anonymous<F, Fut, R>(apply_fn: F) -> Self
     where
         F: Fn(Context, C) -> Fut + Send + Sync + 'static,
@@ -266,7 +253,6 @@ impl<C: Send + Sync + Clone + 'static> PluginDef<C> {
         )
     }
 
-    /// 用同步闭包创建插件。
     pub fn sync<F, R>(name: impl Into<String>, apply_fn: F) -> Self
     where
         F: Fn(Context, C) -> R + Send + Sync + 'static,
@@ -369,7 +355,6 @@ impl<P: Plugin> ErasedPlugin for P {
     }
 }
 
-/// 同一个插件（不管挂了几份）共享一个 `PluginRuntime`。
 pub struct PluginRuntime {
     order: u64,
     pub key: PluginKey,
@@ -391,7 +376,6 @@ impl PluginRuntime {
 #[derive(Default)]
 struct RegistryState {
     runtimes: Vec<Arc<PluginRuntime>>,
-    // Registration order is (runtime order, fiber serial within that runtime).
     dependents: HashMap<String, Vec<Dependent>>,
     last_runtime_order: u64,
 }
@@ -462,7 +446,6 @@ impl RegistryService {
         self.state.lock().unwrap().last_runtime_order
     }
 
-    // Snapshot one runtime at a time: a reentrant listener may mount/detach fibers on later runtimes.
     pub(crate) fn next_dependents(
         &self,
         names: &[&str],
@@ -491,7 +474,6 @@ impl RegistryService {
         Some((order, fibers.into_values().collect()))
     }
 
-    /// 每个插件实例分配一个递增 `uid`（根 Fiber 为 0，插件从 1 开始）。
     pub(crate) fn next_uid(&self) -> u64 {
         self.counter.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -518,7 +500,6 @@ impl RegistryService {
         state.runtimes.iter().any(|r| &r.key == key)
     }
 
-    /// 删除一个插件（按实例或类型）：卸载它的全部 Fiber 实例。
     pub fn delete<P: Plugin>(&self, plugin: &P) -> Option<Arc<PluginRuntime>> {
         self.delete_by_key(&plugin.key())
     }
@@ -544,12 +525,10 @@ impl RegistryService {
         Some(removed)
     }
 
-    /// 按注册顺序返回当前所有 `PluginRuntime` 的快照。
     pub fn values(&self) -> Vec<Arc<PluginRuntime>> {
         self.state.lock().unwrap().runtimes.clone()
     }
 
-    /// `ctx.inject(['a'], cb)`：创建一个只有依赖声明的匿名子插件。
     pub fn inject<F, Fut, R>(
         &self,
         ctx: &Context,
@@ -565,7 +544,6 @@ impl RegistryService {
         self.plugin(ctx, def, ())
     }
 
-    /// `ctx.plugin()`：创建一个 Fiber 并开始异步加载。
     pub fn plugin<P: Plugin>(
         &self,
         ctx: &Context,

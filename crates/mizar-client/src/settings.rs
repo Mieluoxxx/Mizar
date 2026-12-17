@@ -1,5 +1,3 @@
-//! 前端无关设置条目构建、运行期配置热切换、原子落盘与内置模块启停控制器。
-
 use mizar_client_core::{ui_format, ui_text};
 use std::path::Path;
 
@@ -13,7 +11,6 @@ use mizar_client_core::{
 use mizar_llm::ReasoningEffort;
 use mizar_session_title::{SessionTitleContextExt, parse_model_ref};
 
-/// 前端传递给设置列表构建器的纯视图状态快照（零终端/UI 结构依赖）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsViewSnapshot {
     pub interaction_mode: InteractionMode,
@@ -43,7 +40,6 @@ impl Default for SettingsViewSnapshot {
     }
 }
 
-/// 内置 Cordis 模块热切换的结构化执行结果，供各宿主前端同步各自界面与提示。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleToggleOutcome {
     pub ok: bool,
@@ -169,7 +165,6 @@ fn choice_entry(
     }
 }
 
-/// 根据前端视图快照与 Cordis 运行时服务状态构建统一 `/settings` 条目列表。
 pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec<SettingEntry> {
     let english = mizar_client_core::ui_language() == mizar_client_core::UiLanguage::English;
     const THEME_OPTS: &[&str] = &[
@@ -423,7 +418,6 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
     items
 }
 
-/// 运行期热更新内置 `SpinePlugins` 模块的启用状态，并可选原子写回 `disabledPlugins`。
 pub async fn toggle_spine_module(
     ctx: &Context,
     settings_path: Option<&Path>,
@@ -517,7 +511,6 @@ pub async fn toggle_spine_module(
     }
 }
 
-/// 运行期热更新与终端实例无关的模块配置（`handoff.*`、`sessionTitle.*`）。
 pub fn apply_runtime_setting_change(ctx: &Context, key: &str, value: &str) {
     if key.starts_with("handoff.")
         && let Ok(hf) = ctx.handoff()
@@ -591,7 +584,6 @@ fn remove_nested_json(
     }
 }
 
-/// 将单条设置原子写入指定的 `settings.json` 文件。
 pub fn persist_setting_change_to(path: &Path, key: &str, value: &str) -> Result<(), String> {
     use serde_json::Value;
 

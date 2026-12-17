@@ -1,4 +1,3 @@
-//! 只从当前会话实例的注册表读取已发布任务。界面游标不改变模型的读取位置和通知状态。
 use cordis::Context;
 use mizar_client_core::ui_text;
 use mizar_jobs::{
@@ -76,7 +75,6 @@ pub(super) fn refresh(ctx: &Context, session: &Arc<Session>, app: &mut AppState)
         && let Some(j) = snapshots.iter().find(|j| j.id == id)
         && j.output_bytes > cursor
     {
-        // 大量突发输出只取末尾一屏以上的预览。任意起点最多跳过三个 UTF-8 续字节。
         let start = cursor
             .max(j.earliest_offset)
             .max(j.output_bytes.saturating_sub(JobRow::LOG_LIMIT));

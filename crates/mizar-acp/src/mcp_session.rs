@@ -1,5 +1,3 @@
-//! ACP v2 会话级 MCP Server 校验与独立 Cordis Fiber 生命周期挂载。
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -8,10 +6,6 @@ use agent_client_protocol::{Error, Result};
 use cordis::{Context, Fiber, Service};
 use mizar_mcp::{McpManager, McpPluginConfig, McpServerConfig};
 
-/// 严格校验 ACP v2 `mcpServers` 列表并转换为 Mizar `McpServerConfig` 映射：
-/// - 拒绝重复 server name（`-32602`）
-/// - 拒绝相对路径 stdio `command`（`-32602`）
-/// - 拒绝未广告或未知传输类型（如已废弃的 SSE，`-32602`）
 pub fn parse_and_validate_mcp_servers(
     servers: &[schema::McpServer],
     session_cwd: &Path,
@@ -85,8 +79,6 @@ pub fn parse_and_validate_mcp_servers(
     Ok(converted)
 }
 
-/// 在独立隔离域 `isolate("mcp")` 下的子 Fiber 中挂载会话专属 MCP Server，
-/// 避免与全局 `"mcp"` 服务名冲突，卸载 Fiber 时自动关闭子进程与注销工具。
 pub async fn mount_session_mcp_fiber(
     parent_ctx: &Context,
     session_id: &str,

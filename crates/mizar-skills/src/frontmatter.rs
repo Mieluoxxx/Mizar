@@ -79,7 +79,6 @@ fn parse_scalar_value(raw: &str) -> Value {
     Value::String(unquote_yaml_scalar(trimmed))
 }
 
-/// 解析技能 Markdown 文件的 YAML Frontmatter 与正文。
 pub fn parse_skill_markdown(raw: &str) -> Result<ParsedSkillFile, String> {
     let (yaml, body) = extract_frontmatter(raw)
         .ok_or_else(|| "missing YAML frontmatter (`--- ... ---`)".to_string())?;
@@ -96,7 +95,6 @@ pub fn parse_skill_markdown(raw: &str) -> Result<ParsedSkillFile, String> {
             idx += 1;
             continue;
         }
-        // 只处理顶层键（无前导缩进）
         if line.starts_with([' ', '\t']) {
             idx += 1;
             continue;
@@ -140,7 +138,6 @@ pub fn parse_skill_markdown(raw: &str) -> Result<ParsedSkillFile, String> {
             _ => {}
         }
 
-        // 支持 YAML 多行块标量（`|` / `>` / `|-` / `>-`）
         if matches!(val, "|" | "|-" | ">" | ">-") {
             let fold = val.starts_with('>');
             let mut block_lines = Vec::new();

@@ -1,5 +1,3 @@
-//! LLM 路由覆盖（CLI / 环境变量）、临时路由构造与激活路由校验逻辑。
-
 #[cfg(feature = "router")]
 use mizar_llm::LlmError;
 use mizar_llm::ReasoningEffort;
@@ -422,7 +420,6 @@ impl ResolvedLlmRouter {
             active_model,
         })
     }
-    /// 验证激活的 provider / model / 协议与凭据是否完整就绪，返回解析后的原始凭据以供脱敏登记。
     pub fn validate_active_route(&self) -> Result<Option<String>, LlmError> {
         let Some(route) = self.router.providers.get(&self.active_provider) else {
             return Err(LlmError::new(
@@ -457,7 +454,6 @@ impl ResolvedLlmRouter {
 
 #[cfg(feature = "router")]
 impl LoadedMizarConfig {
-    /// 按严格优先序（`CLI > Env > LoadedConfig`）解析宿主共用的 LLM 路由。
     pub fn resolve_llm_router_with_cli(
         &self,
         env: EnvLlmOverride,
@@ -507,7 +503,6 @@ impl LoadedMizarConfig {
             let mut route = build_adhoc_provider_route(&prov, is_builtin, effective_protocol, &env);
             if let Some(url) = effective_base_url {
                 route.base_url = Some(url);
-                // 显式指定自定义 endpoint 时，禁止静默退回 gpt-4o / claude 默认模型名
                 route.model = None;
             }
             if !is_builtin {
@@ -523,8 +518,6 @@ impl LoadedMizarConfig {
             });
         }
 
-        // 未显式指定 --provider：
-        // 若显式给了 CLI/Env 路由或配置为空，尝试构建无 models.json 临时路由；否则走已加载 models.json 挑选提供方。
         let adhoc_route_override = env.explicit_api_key.is_some()
             && (effective_protocol.is_some() || effective_base_url.is_some());
         if router.providers.is_empty() || adhoc_route_override {

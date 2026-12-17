@@ -1,6 +1,3 @@
-//! 支持 Unicode / 中文宽度、词级编辑、原子粘贴块与撤销栈的现代终端编辑器
-//!（融合 `pi` `editor.ts` + `dsh-TUI` `PromptEditor.tsx`）。
-
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
@@ -70,7 +67,6 @@ impl CachedInputLayout {
         let row = self.rows.partition_point(|r| r.end < cursor);
         let col = display_width(&text[self.rows[row].start..cursor]);
         let split = col >= self.width;
-        // A full row before a hard newline or EOF acquires a separate cursor row.
         let extra = split
             && self
                 .rows
@@ -136,11 +132,9 @@ enum HistoryNavState {
     },
 }
 
-/// 多行文本编辑器：按 UTF-8 字符边界编辑、原子粘贴块（长文本与图片）、词级导航/撤销，并按终端显示列宽折行定位光标。
 #[derive(Debug, Default, Clone)]
 pub struct TextInput {
     text: String,
-    /// 当前光标在 `text` 中的 UTF-8 字节偏移。
     cursor: usize,
     history: Vec<Arc<str>>,
     history_nav: HistoryNavState,
@@ -192,7 +186,6 @@ impl TextInput {
         self.next_image_id
     }
 
-    // 排序时借用令牌和附件，只有提交或交给后台工作时才获取所有权。
     fn positioned_images(&self) -> impl Iterator<Item = (u64, &str, &Arc<ImageAttachment>)> {
         let mut positioned = Vec::new();
         for entry in self.pastes.values() {
@@ -277,7 +270,6 @@ impl TextInput {
         self.image_seq = 0;
     }
 
-    /// 展开所有原子文本粘贴令牌为原始文本（图片令牌保留在正文中）。
     pub fn expand_text(&self) -> String {
         let mut out = self.text.clone();
         for entry in self.pastes.values() {
@@ -288,7 +280,6 @@ impl TextInput {
         out
     }
 
-    /// 将编辑器内的折叠文本粘贴块就地展开为可编辑文本（保留图片原子块）。
     pub fn expand_pastes_in_place(&mut self) -> bool {
         if !self.has_collapsed_pastes() {
             return false;
@@ -307,7 +298,6 @@ impl TextInput {
         out
     }
 
-    /// 提取展开后的文本与当前编辑器内按顺序排列的所有有效图片附件，随后清空草稿状态。
     pub fn take_with_images(&mut self) -> (String, Vec<(String, ImageAttachment)>) {
         let images: Vec<_> = self
             .positioned_images()
@@ -347,7 +337,6 @@ impl TextInput {
         }
     }
 
-    /// 外部编辑器收到的是展开后的正文；只保留编辑前后都存在的图片令牌。
     pub fn apply_external_edit(&mut self, value: &str) {
         self.push_undo();
         self.pastes.retain(|token, entry| {
@@ -369,8 +358,6 @@ impl TextInput {
         self.image_seq = 0;
     }
 
-    /// 用队列内容替换草稿，并清空撤销栈：被换下的草稿已经停放到队列尾部，
-    /// 留着撤销点会让 `Ctrl+Z` 把同一段文字同时还原进输入框，造成重复发送。
     pub fn restore_queued_draft(&mut self, text: String, images: Vec<(String, ImageAttachment)>) {
         self.text_revision = self.text_revision.wrapping_add(1);
         self.text = text;
@@ -395,7 +382,6 @@ impl TextInput {
 
     pub fn insert_char(&mut self, ch: char) {
         let normalized = if ch == '\r' { '\n' } else { ch };
-        // 在词边界或换行前记录撤销点，避免单字母打字塞满撤销栈
         if normalized.is_whitespace() || self.undo_stack.is_empty() {
             self.push_undo();
         }
@@ -417,7 +403,6 @@ impl TextInput {
         self.cursor += normalized.len();
     }
 
-    /// 插入剪贴板或 `@` 图片原子占位符（如 `[Image #1]` 或 `[Image #1 · 4032×3024 → 2048×1536]`）。
     pub fn insert_image(&mut self, summary_suffix: Option<&str>, image: ImageAttachment) -> String {
         self.push_undo();
         self.history_nav = HistoryNavState::Inactive;
@@ -447,7 +432,6 @@ impl TextInput {
         token
     }
 
-    /// 处理终端 Bracketed Paste：超过阈值自动折叠为 `[paste #N +X lines]` 原子令牌。
     pub fn insert_paste(&mut self, raw: &str) {
         if raw.is_empty() {
             return;
@@ -481,7 +465,6 @@ impl TextInput {
         }
     }
 
-    /// 在当前词内替换为补全内容，并把光标定位到 `replacement` 内指定字节偏移处。
     pub fn replace_byte_range_with_cursor(
         &mut self,
         start: usize,
@@ -499,7 +482,6 @@ impl TextInput {
         self.cursor = start + cursor_offset.min(replacement.len());
     }
 
-    /// 在当前词内替换为补全内容（例如 `/` 命令或 `@` 文件路径补全）。
     pub fn replace_byte_range(&mut self, start: usize, end: usize, replacement: &str) {
         self.replace_byte_range_with_cursor(start, end, replacement, replacement.len());
     }
@@ -607,7 +589,6 @@ impl TextInput {
         self.kill_range(self.cursor, line_end);
     }
 
-    /// 粘回最近一次剪切（Ctrl+W / Ctrl+K）的内容（Emacs KillRing）。
     pub fn yank(&mut self) -> bool {
         if self.kill_ring.is_empty() {
             return false;
@@ -720,7 +701,6 @@ impl TextInput {
         self.cursor = self.line_end_at(self.cursor);
     }
 
-    /// 向上移动一行；若已在首行则向上翻找历史输入。
     pub fn move_up(&mut self) {
         let line_start = self.line_start_at(self.cursor);
         if line_start == 0 {
@@ -733,7 +713,6 @@ impl TextInput {
         self.move_cursor_to_line_col(prev_start, prev_end, target_col);
     }
 
-    /// 向下移动一行；若已在末行且处于历史回溯中则向下恢复。
     pub fn move_down(&mut self) {
         let Some(nl_rel) = self.text[self.cursor..].find('\n') else {
             self.recall_next_history();
@@ -812,7 +791,6 @@ impl TextInput {
         BashInputMode::from_input(&self.text)
     }
 
-    /// 检测光标当前是否处于 `/` 命令首行前缀或 `@` 文件引用片段中，返回 `(token_start_byte, query)`。
     pub fn active_slash_trigger(&self) -> Option<(usize, String)> {
         if self.bash_mode().is_some() || !self.text.starts_with('/') {
             return None;
@@ -825,7 +803,6 @@ impl TextInput {
             return None;
         }
         let token = &up_to_cursor[1..];
-        // 对齐 pi / dsh-TUI：包含 `/` 时代表输入文件系统路径（如 `/Users/...`），不弹出命令补全
         if token.contains('/') {
             return None;
         }

@@ -1,8 +1,3 @@
-//! 套件插件（对应 `NamiDSH/packages/agent-spine` + `pi` Coding Agent 套件）。
-//!
-//! 把每个 Agent 都需要的核心服务一次挂上；
-//! 「连哪个模型」和「入口（命令行 / TUI）」故意留在外面，由使用方决定。
-
 pub mod config;
 #[cfg(all(feature = "router", feature = "coding"))]
 pub mod host;
@@ -78,7 +73,6 @@ use plugins::ModuleSpec;
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum AgentToolsMode {
-    /// 不预装默认工具，仅提供底层核心服务。
     None,
     #[cfg(feature = "coding")]
     Coding {
@@ -93,40 +87,28 @@ pub enum AgentToolsMode {
 
 #[derive(Debug, Clone)]
 pub struct AgentSpineConfig {
-    /// 文件工具允许访问的根目录。
     pub workspace: PathBuf,
     pub identity: Option<String>,
     pub personality: Option<String>,
     pub agent: AgentLoopConfig,
     pub tools_mode: AgentToolsMode,
-    /// 可选：全局工具白名单（支持 `*` 通配）。
     pub include_tools: Option<Vec<String>>,
     pub enable_tools: Vec<String>,
-    /// 可选：全局工具黑名单（支持 `*` 通配，例如 `mcp__fff__multi_grep`）。
     pub exclude_tools: Vec<String>,
-    /// 是否启用轨迹采集与异常检测服务（默认开启）。
     #[cfg(feature = "trajectory")]
     pub trajectory: Option<TrajectoryConfig>,
-    /// 是否启用重复工具调用守卫（默认开启）。
     #[cfg(feature = "trajectory")]
     pub repeat_guard: Option<RepeatGuardConfig>,
-    /// 是否启用上下文分段交接、缓存感知去重清理与写前读守卫服务（默认开启）。
     #[cfg(feature = "handoff")]
     pub handoff: Option<HandoffConfig>,
-    /// 是否启用按模型 ID 前缀最长匹配注入 `~/.mizar/prompt/<id>.md` 的特化提示词服务（默认开启）。
     #[cfg(feature = "model-prompts")]
     pub model_prompts: Option<ModelPromptsConfig>,
-    /// 是否启用基于对话主题的会话标题自动生成服务（默认开启）。
     #[cfg(feature = "session-title")]
     pub session_title: Option<SessionTitleConfig>,
-    /// 可选：JSONL 会话持久化目录；为 `None` 时保持纯内存模式（适合测试）。
     pub sessions_dir: Option<PathBuf>,
-    /// 是否启用会话后台任务管理服务（默认开启；仅可写编码模式装配）。
     #[cfg(feature = "coding")]
     pub jobs: Option<mizar_jobs::JobsConfig>,
-    /// 启动阶段屏蔽的内置可选模块 ID 列表（如 `mcp`、`skills` 等）。
     pub disabled_plugins: Vec<String>,
-    /// 本次宿主禁止装配的模块，不进入可热启停列表。
     pub blocked_modules: Vec<&'static str>,
 }
 
@@ -314,9 +296,6 @@ impl Plugin for AgentSpinePlugin {
                 specs.push(ModuleSpec::ModelPrompts(mp_cfg));
             }
 
-            // 在 `instructions` / `skills` 之前装配 `handoff`：
-            // 使同一次 `agent/pre-step` 中先完成去重清理与水位检查，
-            // 随后指令与技能立即可见最新封存边界并当步完成重注/激活。
             #[cfg(feature = "handoff")]
             if let Some(handoff_cfg) = config.handoff {
                 specs.push(ModuleSpec::Handoff(handoff_cfg));

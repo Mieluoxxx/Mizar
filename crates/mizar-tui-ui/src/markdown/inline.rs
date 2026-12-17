@@ -1,5 +1,3 @@
-//! 行内富文本解析：反引号代码、CJK 修正粗斜体、`[[Pill]]`、动作引导词图标与裸链接包装。
-
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 
@@ -15,7 +13,6 @@ use super::tree::{match_tree_branch_token, split_tree_prefix_raw};
 use super::wrap::wrap_rich_spans_with_prefixes;
 use super::{InlineCtx, RenderedLine, RichSpan};
 
-/// 判断字符是否属于“无空格分隔的东亚文字”（用于 CJK 加粗闭合修正，对齐 `dsh-TUI` `cjk-emphasis.ts`）。
 pub(super) fn is_cjk_char(ch: char) -> bool {
     let cp = ch as u32;
     (0x3040..=0x30FF).contains(&cp)
@@ -65,7 +62,6 @@ fn is_unicode_punct(ch: char) -> bool {
         )
 }
 
-/// 匹配 `**...**` 或 `__...__`，跳过内部平衡反引号代码，并包含针对 `**证据与影响：**源码中` 的 CJK 标点闭合修正。
 pub(super) fn try_parse_strong(
     line: &str,
     byte_idx: usize,
@@ -122,7 +118,6 @@ pub(super) fn try_parse_strong(
     None
 }
 
-/// 匹配轻量行内斜体 `*...*`（排除 `**`、`crates/*/src` 与 `2 * 3` 等非强调星号）。
 fn try_parse_italic(line: &str, byte_idx: usize) -> Option<(String, usize)> {
     let rest = line.get(byte_idx..)?.strip_prefix('*')?;
     if rest.is_empty() || rest.starts_with('*') || rest.starts_with(char::is_whitespace) {
@@ -205,7 +200,6 @@ pub(super) fn try_parse_pill(line: &str, byte_idx: usize) -> Option<(&str, usize
     Some((inner, byte_idx + 2 + rel_end + 2))
 }
 
-/// 富文本行内解析：支持反引号代码、CJK 修正粗体、`[[Pill]]`、动作引导词图标、`✓/✗/→/├──` 着色与超链接。
 pub fn parse_inline_rich(
     line: &str,
     base: Style,
@@ -225,7 +219,6 @@ pub fn parse_inline_rich(
         .collect()
 }
 
-/// 解析单行富文本并按列宽折行，保留所有链接元数据与软换行标志（供 Notice 等单行富文本调用）。
 #[allow(clippy::too_many_arguments)]
 pub fn render_inline_line_rich(
     line: &str,
@@ -252,7 +245,6 @@ pub fn render_inline_line_rich(
     )
 }
 
-/// 在已着色的纯文本 `Span` 列表（例如用户输入行）中识别裸 URL 并按列宽折行，保留链接可点击能力。
 pub fn wrap_spans_with_bare_links(
     spans: Vec<Span<'static>>,
     prefix_first: Option<Span<'static>>,
@@ -343,7 +335,6 @@ pub(super) fn parse_inline_segments(
             break;
         };
 
-        // 1. 转义字符（\* \[ 等）
         if ch == '\\'
             && let Some(next_ch) = tail[1..].chars().next()
             && matches!(next_ch, '*' | '_' | '[' | ']' | '`' | '\\')
@@ -354,7 +345,6 @@ pub(super) fn parse_inline_segments(
             continue;
         }
 
-        // 2. 行内代码
         if ch == '`'
             && let Some((code, next_byte)) = try_parse_inline_code(line, pos)
         {
@@ -368,7 +358,6 @@ pub(super) fn parse_inline_segments(
             continue;
         }
 
-        // 3. pi-emphasis 状态胶囊 [[Word]]
         if tail.starts_with("[[")
             && let Some((pill_label, next_byte)) = try_parse_pill(line, pos)
         {
@@ -383,12 +372,10 @@ pub(super) fn parse_inline_segments(
             continue;
         }
 
-        // 4. 粗体（含 CJK 邻接修正、同词胶囊去重、内部 `code`/`[[Pill]]`/链接、行首标签与行动引导词图标）
         if let Some((inner, next_byte)) =
             try_parse_strong(line, pos, "**").or_else(|| try_parse_strong(line, pos, "__"))
         {
             flush_buf(&mut buf, &mut spans);
-            // 若紧跟同词 `[[Pill]]`（例如 `**Investigate** [[Investigate]]`），跳过冗余粗体避免双份图标/标签
             if !in_link && !inner.contains("[[") && !inner.contains('`') {
                 let after_ws = skip_ascii_spaces(line, next_byte);
                 if let Some((pill_label, _)) = try_parse_pill(line, after_ws)
@@ -414,7 +401,6 @@ pub(super) fn parse_inline_segments(
             continue;
         }
 
-        // 4.5 行内斜体 `*...*`
         if ch == '*'
             && let Some((inner, next_byte)) = try_parse_italic(line, pos)
         {
@@ -426,7 +412,6 @@ pub(super) fn parse_inline_segments(
             continue;
         }
 
-        // 5. Markdown 链接 [label](url)、尖括号自动链接 <url> 与裸 URL
         if !in_link && let Some((link_spans, next_byte)) = ctx.try_parse_any_link(line, pos, base) {
             flush_buf(&mut buf, &mut spans);
             spans.extend(link_spans);
@@ -435,7 +420,6 @@ pub(super) fn parse_inline_segments(
             continue;
         }
 
-        // 6. 树线连接符 ├── / └── / ├─ / └─ 降暗（排除表格框线续接符，必须位于字符索引）
         if emphasis.enabled
             && !in_link
             && let Some((tok_len, _)) = match_tree_branch_token(tail)
@@ -449,7 +433,6 @@ pub(super) fn parse_inline_segments(
             continue;
         }
 
-        // 7. ✓ / ✗ / → 语义着色
         if emphasis.enabled && !in_link && matches!(ch, '✓' | '✔' | '✗' | '✘' | '→') {
             flush_buf(&mut buf, &mut spans);
             let col = match ch {
@@ -515,7 +498,6 @@ fn push_strong_segment(
     out.push(RichSpan::plain(Span::styled(decorated, span_style)));
 }
 
-/// 渲染粗体内部文本：支持内联代码 `` `code` ``、嵌套胶囊 `**[[Passed]]**`、嵌套链接 `**[label](url)**`、自动链接、树线前缀或混排。
 fn render_strong_inner_spans(
     inner: &str,
     strong_style: Style,

@@ -1,11 +1,8 @@
-//! 轻量代码行词法高亮（字符串、注释、数字、类型名与关键字）。
-
 use ratatui::style::Style;
 use ratatui::text::Span;
 
 use crate::theme::Theme;
 
-/// 轻量关键词/字符串/注释着色（覆盖 Rust/TS/JS/Python/Shell/JSON 常见语法）。
 pub(super) fn highlight_code_line(line: &str, lang: &str, theme: &Theme) -> Vec<Span<'static>> {
     let trimmed = line.trim_start();
     if trimmed.starts_with("//")
@@ -29,7 +26,6 @@ pub(super) fn highlight_code_line(line: &str, lang: &str, theme: &Theme) -> Vec<
 
     while i < bytes.len() {
         let b = bytes[i];
-        // 行尾注释
         if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
             if i > plain_start {
                 spans.push(Span::styled(line[plain_start..i].to_string(), base_style));
@@ -40,7 +36,6 @@ pub(super) fn highlight_code_line(line: &str, lang: &str, theme: &Theme) -> Vec<
             ));
             return spans;
         }
-        // 字符串字面量
         if b == b'"' || b == b'\'' {
             if i > plain_start {
                 spans.push(Span::styled(line[plain_start..i].to_string(), base_style));
@@ -66,7 +61,6 @@ pub(super) fn highlight_code_line(line: &str, lang: &str, theme: &Theme) -> Vec<
             plain_start = i;
             continue;
         }
-        // 标识符 / 关键词 / 数字
         if b.is_ascii_alphanumeric() || b == b'_' {
             let start = i;
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
@@ -94,7 +88,6 @@ pub(super) fn highlight_code_line(line: &str, lang: &str, theme: &Theme) -> Vec<
             }
             continue;
         }
-        // UTF-8 多字节字符安全步进
         let ch_len = line[i..].chars().next().map(char::len_utf8).unwrap_or(1);
         i += ch_len;
     }

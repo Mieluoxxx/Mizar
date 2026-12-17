@@ -1,5 +1,3 @@
-//! 全局与项目级 `settings.json` 配置模型、规范化辅助函数与原子增量写回。
-
 use std::path::{Path, PathBuf};
 
 use mizar_llm::ReasoningEffort;
@@ -73,7 +71,6 @@ pub struct SessionTitleSettings {
     pub thinking_level: Option<String>,
 }
 
-/// 缺省或无法识别的标题档位沿用 low；显式 default 表示由模型决定。
 pub fn normalize_session_title_thinking_level(raw: Option<&str>) -> Option<ReasoningEffort> {
     let raw = raw.unwrap_or_default().trim();
     let effort = match raw.to_ascii_lowercase().as_str() {
@@ -114,12 +111,10 @@ pub struct SettingsConfig {
     pub reasoning_effort: Option<ReasoningEffort>,
     pub max_steps: Option<usize>,
     pub personality: Option<String>,
-    /// `"all"` | `"minimal"` | `"read-only"`
     pub tools_preset: Option<String>,
     pub tools: Option<Vec<String>>,
     #[serde(default)]
     pub exclude_tools: Vec<String>,
-    /// 声明式屏蔽的内置可选 Cordis 模块 ID 列表（受保护核心模块不可禁用）。
     #[serde(default)]
     pub disabled_plugins: Vec<String>,
     pub restrict_to_workspace: Option<bool>,
@@ -134,7 +129,6 @@ pub struct SettingsConfig {
     pub ui: Option<UiSettings>,
 }
 
-/// 规范化插件 ID 列表：裁剪空白、过滤空串、排序并去重。
 pub fn normalize_disabled_plugins(ids: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut out: Vec<String> = ids
         .into_iter()
@@ -180,7 +174,6 @@ impl SettingsConfig {
         overlay_opt(&mut self.reasoning_effort, other.reasoning_effort);
         overlay_opt(&mut self.max_steps, other.max_steps);
         overlay_opt(&mut self.personality, other.personality);
-        // 项目层不能放宽上层的工具限制；黑名单与禁用模块始终做并集。
         if self.tools_preset.is_none() || other.tools_preset.as_deref().is_some_and(is_read_only) {
             overlay_opt(&mut self.tools_preset, other.tools_preset);
         }
@@ -270,7 +263,6 @@ impl SettingsConfig {
     }
 }
 
-/// 原子化增量修补 `settings.json`：仅更新调用方修改的键，完好保留其他手写字段。
 pub fn patch_settings_file(
     path: &Path,
     patch: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<(), String>,
@@ -318,7 +310,6 @@ pub fn patch_settings_file(
     Ok(())
 }
 
-/// 只修改本层的目标 ID，不把项目与全局合并后的运行时快照写回磁盘。
 pub fn persist_plugin_toggle(path: &Path, id: &str, enabled: bool) -> Result<(), String> {
     patch_settings_file(path, |root| {
         let mut ids = root

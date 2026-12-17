@@ -1,5 +1,3 @@
-//! 工作台动作总分派器与侧栏工作区状态快照。
-
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 

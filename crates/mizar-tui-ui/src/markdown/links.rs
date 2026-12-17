@@ -1,5 +1,3 @@
-//! 行内 Markdown 链接、尖括号自动链接与裸 URL 解析。
-
 use std::sync::Arc;
 
 use ratatui::style::{Modifier, Style};
@@ -54,7 +52,6 @@ pub(super) fn try_parse_link(line: &str, byte_idx: usize) -> Option<(&str, &str,
         return None;
     }
 
-    // 扫描 label：支持内部行内代码、转义字符与平衡方括号。
     let mut pos = 0usize;
     let mut bracket_depth = 0usize;
     let mut close_bracket = None;

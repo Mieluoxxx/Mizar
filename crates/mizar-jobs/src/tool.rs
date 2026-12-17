@@ -1,5 +1,3 @@
-//! `job` 工具定义与执行：list / status / read / wait / kill。
-
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -15,7 +13,6 @@ use crate::registry::{
 
 pub const JOB_TOOL_NAME: &str = "job";
 
-/// 创建 `job` 工具；每次调用按当前调用会话的实例校验任务归属。
 pub fn create_job_tool(registry: Arc<JobRegistry>) -> ToolDefinition {
     ToolDefinition::async_rich_tool(
         JOB_TOOL_NAME,
@@ -122,7 +119,6 @@ async fn execute_job(
             } = tokio::select! {
                 biased;
                 _ = call_ctx.cancel.cancelled() => {
-                    // 取消工具调用只注销等待者，不停止任务。
                     return Err("Operation aborted".into());
                 }
                 res = &mut wait_fut => res.map_err(cordis::BoxError::from)?,
@@ -160,7 +156,6 @@ async fn execute_job(
             ToolOutput::text(structured.to_string()).with_structured(structured)
         }
     };
-    // 只有直调工具结果实际送达终态快照时才撤销待发通知；嵌套脚本不算送达。
     if !call_ctx.exec.nested
         && let Some(id) = terminal_job
     {
@@ -227,7 +222,6 @@ fn kill_fields() -> Value {
     json!({"requested":{"type":"boolean"}})
 }
 
-/// Bash 后台启动回执和 job.read 使用相同的返回结构。
 pub fn page_schema() -> Value {
     object_schema(merge_fields(snapshot_fields(), log_fields()))
 }
@@ -245,9 +239,7 @@ fn job_output_schema() -> Value {
     json!({"oneOf":[list,snapshot,page_schema(),wait(false),wait(true),object_schema(kill)]})
 }
 
-/// 解析器和签名共用允许的参数。仅在展示类型中组合字段，保持原始输出 Schema 的闭合对象语义。
 pub(crate) static JOB_ACTIONS: LazyLock<ToolOverloads> = LazyLock::new(|| {
-    // allOf 的各部分必须允许其他部分的属性。实际输出 Schema 只在合并后关闭额外属性。
     let component = |fields| {
         let mut schema = object_schema(fields);
         schema

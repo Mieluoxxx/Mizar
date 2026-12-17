@@ -1,5 +1,3 @@
-//! 渐进式技能发现、分层注册表、热失效与目录注入（参考 `pi` 与 `deepseek-harness/packages/skill`）。
-
 pub mod filesystem;
 pub mod frontmatter;
 pub mod plugin;

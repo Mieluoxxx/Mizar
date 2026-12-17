@@ -1,6 +1,3 @@
-//! `sequenceDiagram` 解析与终端字符渲染（支持 autonumber、actor/participant、
-//! activate/deactivate 激活柱、自调用、alt/else/opt/loop/par/critical/rect 控制块与 Note）。
-
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -198,7 +195,6 @@ impl<'a> SequenceDiagram<'a> {
                 continue;
             }
 
-            // 消息行：`A->>B: 标签` / `A-->>+B: 标签` / `A->B` 等
             let (msg_lhs, msg_label) = match line.split_once(':') {
                 Some((l, r)) => (l.trim(), r.trim()),
                 None => (line, ""),
@@ -283,9 +279,7 @@ fn parse_block_divider(line: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// 解析 `A->>+B` 等箭头形式，返回 `(from, to, dotted, cross_end, activate_to, deactivate_from)`。
 fn parse_message_arrow(lhs: &str) -> Option<(&str, &str, bool, bool, bool, bool)> {
-    // 顺序很重要：先长操作符后短操作符，避免 `->` 抢先匹配 `-->>`。
     const OPS: &[(&str, bool, bool)] = &[
         ("-->>", true, false),
         ("->>", false, false),
@@ -372,7 +366,6 @@ fn render_graphic(
         .map(|t| (display_width(t) + 4).max(6).next_multiple_of(2))
         .collect();
 
-    // 统计相邻列之间的最小中心距，保证标签与自调用有足够空间。
     let mut adj_span = vec![0usize; n.saturating_sub(1)];
     for i in 0..n.saturating_sub(1) {
         adj_span[i] = box_w[i] / 2 + box_w[i + 1] / 2 + 3;
@@ -389,7 +382,6 @@ fn render_graphic(
             let text = format_msg_label(diagram.autonumber, msg_no, label);
             let lw = display_width(&text);
             if from == to {
-                // 自调用向右探出，占当前列右侧空间
                 let need = lw + 6;
                 if from + 1 < n {
                     adj_span[from] = adj_span[from].max(need + 2);
@@ -446,7 +438,6 @@ fn render_graphic(
 
     let mut rows: Vec<Line<'static>> = Vec::new();
 
-    // 1. 顶部参与者盒子
     let (mut top, mut body, mut bottom) = (Line::default(), Line::default(), Line::default());
     for i in 0..n {
         let left = centers[i] - box_w[i] / 2;
@@ -465,7 +456,6 @@ fn render_graphic(
     }
     rows.extend([top, body, bottom]);
 
-    // 追踪每个参与者的激活深度
     let mut active = vec![0usize; n];
     let mut seq_no = 0usize;
 
@@ -589,9 +579,6 @@ fn render_graphic(
                 let h = if dotted { "┄" } else { "─" };
 
                 if from == to {
-                    // 自调用环回：两行呈现
-                    // Line 1: ... ┃──╮ <label> ...
-                    // Line 2: ... ┃◀─╯ ...
                     let cx = centers[from];
                     let mut top_line = Line::default();
                     let mut bot_line = Line::default();
@@ -638,7 +625,6 @@ fn render_graphic(
                     let span = rx - lx - 1;
                     let lw = display_width(&text);
 
-                    // 标签行（位于箭头上方居中，清晰不挤占箭头）
                     if !text.is_empty() {
                         let mut lbl_line = Line::default();
                         let label_col = lx + 1 + span.saturating_sub(lw) / 2;
@@ -669,7 +655,6 @@ fn render_graphic(
                         rows.push(lbl_line);
                     }
 
-                    // 箭头行
                     let mut arrow_line = Line::default();
                     for (i, &c) in centers.iter().enumerate() {
                         if c < lx {
@@ -742,7 +727,6 @@ fn render_graphic(
 
     rows.push(draw_lifelines(&active)?);
 
-    // 底部参与者回显（长时序图更易对照）
     let (mut btop, mut bbody, mut bbot) = (Line::default(), Line::default(), Line::default());
     for i in 0..n {
         let left = centers[i] - box_w[i] / 2;

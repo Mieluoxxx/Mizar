@@ -1,16 +1,13 @@
 import { getCalloutDefaultTitle, getUiStrings } from '../data/i18n';
 import type { Locale } from './url';
 
-/**
- * 将 MDX 原始正文清理为可直接复制或检索的纯正 Markdown / 纯文本。
- */
+
 export function cleanMdxToMarkdown(
   title: string,
   rawBody: string,
   locale: Locale = 'zh',
 ): string {
   const ui = getUiStrings(locale);
-  // 1. 移除顶层 import 块，并提取顶层 CodeTabs export 数组以供还原
   let body = rawBody.replace(/^import\s+[\s\S]*?;\s*\n?/gm, '');
   const exportedTabs = new Map<string, string>();
   body = body.replace(
@@ -21,7 +18,6 @@ export function cleanMdxToMarkdown(
     },
   );
 
-  // 1b. 将带 title/kind meta 的 Markdown fenced code block 转为标准 Markdown 标题 + 围栏
   body = body.replace(
     /^(`{3,4})([^\s`]+)[ \t]+(?=[^\n]*(?:\btitle=|\bkind=))([^\n]+)$/gm,
     (_m, fence: string, lang: string, meta: string) => {
@@ -32,7 +28,6 @@ export function cleanMdxToMarkdown(
     },
   );
 
-  // 2. 将 <DiagramEmbed ... /> 转为引用摘要
   body = body.replace(/<DiagramEmbed\b([\s\S]*?)\/>/g, (_m, attrs: string) => {
     const idMatch = attrs.match(/\bid="([^"]+)"/);
     const titleMatch = attrs.match(/\btitle="([^"]+)"/);
@@ -45,7 +40,6 @@ export function cleanMdxToMarkdown(
     return `> **${prefix}${locale === 'en' ? ' ' : ''}${diagramTitle}**${captionLine}`;
   });
 
-  // 3. 将 <DocCard ... /> 转为 Markdown 列表项
   body = body.replace(/^[ \t]*<DocCard\b([\s\S]*?)\/?>/gm, (_m, attrs: string) => {
     const titleMatch = attrs.match(/\btitle="([^"]+)"/);
     const descMatch = attrs.match(/\bdescription="([^"]+)"/);
@@ -54,7 +48,6 @@ export function cleanMdxToMarkdown(
     return `- **${titleMatch?.[1] || ''}**${sep}${descMatch?.[1] || ''}`;
   });
 
-  // 4. 将 <CodeTabs ... tabs={[...]} /> 或 <CodeTabs tabs={varName} /> 拆分为带标题的 fenced code blocks
   const formatTabArray = (arrSrc: string): string => {
     const blocks: string[] = [];
     const tabRegex = /\{\s*label:\s*'([^']+)',\s*lang:\s*'([^']+)',\s*code:\s*`([\s\S]*?)`,?\s*\}/g;
@@ -75,7 +68,6 @@ export function cleanMdxToMarkdown(
     return arrSrc ? formatTabArray(arrSrc) : '';
   });
 
-  // 保护 fenced code blocks，避免后续 JSX/HTML 清理误伤示例代码
   const codePlaceholders: string[] = [];
   body = body.replace(/^(`{3,4})[^\n]*\n[\s\S]*?^\1[ \t]*$/gm, (block) => {
     const token = `__MIZAR_CODE_BLOCK_${codePlaceholders.length}__`;
@@ -95,7 +87,6 @@ export function cleanMdxToMarkdown(
       .replace(/&#123;/g, '{')
       .replace(/&#125;/g, '}');
 
-  // 5. 将 <Callout> 转为完整的多行 Markdown blockquote
   body = body.replace(
     /<Callout(?:\s+type="([^"]+)")?(?:\s+title="([^"]+)")?\s*>([\s\S]*?)<\/Callout>/g,
     (_m, type: string | undefined, calloutTitle: string | undefined, inner: string) => {
@@ -109,7 +100,6 @@ export function cleanMdxToMarkdown(
     },
   );
 
-  // 6. 将 <Steps> 转为标准有序列表（去除 JSX 缩进，避免变成缩进代码块）
   body = body.replace(/<Steps\b[^>]*>([\s\S]*?)<\/Steps>/g, (_m, inner: string) => {
     const items: string[] = [];
     let stepIdx = 0;
@@ -125,17 +115,14 @@ export function cleanMdxToMarkdown(
     return items.join('\n');
   });
 
-  // 7. 移除剩余包装标签并还原内联 HTML / 实体
   body = decodeInlineHtml(body.replace(/<\/?CardGroup[^>]*>/g, ''));
 
-  // 还原受保护的代码块
   body = body.replace(/__MIZAR_CODE_BLOCK_(\d+)__/g, (_m, idx: string) => codePlaceholders[Number(idx)] ?? '');
 
   const cleaned = body.replace(/\n{3,}/g, '\n\n').trim();
   return title ? `# ${title}\n\n${cleaned}\n` : `${cleaned}\n`;
 }
 
-/** 提取搜索用纯文本片段。 */
 export function extractPlainText(
   rawBody: string,
   locale: Locale = 'zh',

@@ -1,5 +1,3 @@
-//! 设置中心、宿主/模块热更新、鼠标捕获与外部链接打开。
-
 use mizar_client_core::{ui_format, ui_text};
 use std::path::Path;
 

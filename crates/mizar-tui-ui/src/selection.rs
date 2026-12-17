@@ -1,13 +1,3 @@
-//! 全屏应用级鼠标文本选区与剪贴板引擎（借鉴 `dsh-TUI` `selection.ts` + `pi` `tui-alt-screen.ts`）：
-//!
-//! - 解决开启 `EnableMouseCapture` 后终端原生划词复制失效的问题；
-//! - 聊天区与侧栏均以**文档逻辑坐标**保存选区（免疫虚拟化懒测量高度修正、跨屏滚动与流式追加），
-//!   支持向上/向下拖出视口边缘时持续自动滚动并跨多屏完整复制；
-//! - 支持单击拖拽按字符选区、双击按词选区（含路径/标识符连接符）、三击选整行；
-//! - 方向感知多栏围栏（Direction-Aware Fence）：从聊天区起手拖选绝不越界抓到侧栏/时间轨，
-//!   从侧栏起手拖选也只复制侧栏列；
-//! - 自动根据渲染阶段登记的 `soft_wrapped` 标志拼接软换行，去除边框装饰并同步写入 OSC 52 + 系统剪贴板。
-
 use std::io::Write;
 use std::time::{Duration, Instant};
 
@@ -45,34 +35,26 @@ pub struct CellPoint {
     pub row: u16,
 }
 
-/// 跨屏稳定的文档逻辑行定位（同一 `SelectionPane` 内具备严格全序）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LogicalRow {
-    /// 聊天区顶部欢迎序言的第 `line` 行。
     ChatWelcome(usize),
-    /// 聊天区第 `item` 条消息内的第 `line` 渲染行（免疫上方懒测量高度修正与流式追加）。
     ChatItem { item: usize, line: usize },
-    /// 侧栏当前页签内容的第 `row` 逻辑行。
     SidePanel(usize),
-    /// 输入框屏幕行（无跨屏滚动）。
     Screen(u16),
 }
 
-/// 文档逻辑选区端点：`col` 为相对当前栏左侧 `fence.x` 的列偏移。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LogicalPoint {
     pub row: LogicalRow,
     pub col: u16,
 }
 
-/// 拖拽触及/越过视口上下边缘时的自动滚动方向与本帧步长（行数）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DragScrollDir {
     Up(u16),
     Down(u16),
 }
 
-/// 每一渲染行登记给选区系统的几何元信息（屏幕行、逻辑行、可选择列范围与软换行标志）。
 #[derive(Debug, Clone)]
 pub struct SelectableRowSpan {
     pub pane: SelectionPane,
@@ -83,17 +65,12 @@ pub struct SelectableRowSpan {
     pub soft_wrapped: bool,
 }
 
-/// 每帧重建的屏幕可选择区域索引。
 #[derive(Debug, Default, Clone)]
 pub struct SelectionGeometry {
     pub chat_rect: Option<Rect>,
-    /// 聊天区顶部吸顶轮次条占用的行数（0 或 1），不可选中且属于向上自动滚动热区。
     pub chat_sticky_rows: u16,
-    /// 侧栏完整区域（含页签栏与底栏，供滚轮命中路由使用）。
     pub side_panel_rect: Option<Rect>,
-    /// 侧栏可滚动内容体区域（选区围栏与上下自动滚动边界）。
     pub side_panel_body_rect: Option<Rect>,
-    /// 侧栏当前页签可滚动的最大偏移量。
     pub side_panel_max_scroll: usize,
     pub input_rect: Option<Rect>,
     pub rows: Vec<SelectableRowSpan>,
@@ -159,7 +136,6 @@ impl SelectionGeometry {
         None
     }
 
-    /// 校验选区水平围栏是否仍一致（允许纵向高度变化如输入框增高而不丢选区），一致时同步最新围栏。
     pub(crate) fn sync_selection_fence(&self, sel: &mut SelectionState) -> bool {
         let Some(pane) = sel.pane else {
             return true;
@@ -185,7 +161,6 @@ impl SelectionGeometry {
         self.rows.iter().find(|r| r.pane == pane && r.row == row)
     }
 
-    /// 查找屏幕行对应的可选行元数据；越出当前已渲染内容上下界时自动吸附到首行或末行。
     pub fn nearest_row(&self, pane: SelectionPane, screen_row: u16) -> Option<&SelectableRowSpan> {
         let mut first: Option<&SelectableRowSpan> = None;
         let mut last: Option<&SelectableRowSpan> = None;
@@ -256,22 +231,14 @@ pub struct SelectionState {
     pub granularity: SelectionGranularity,
     pub pane: Option<SelectionPane>,
     pub fence: Option<Rect>,
-    /// 拖拽期间最新原始终端坐标（未裁剪，用于边缘自动滚动方向与越界距离判断）。
     drag_pointer: Option<CellPoint>,
-    /// 起手按下的屏幕行号（用于区分“边行水平划词”与“纵向拖抵边缘”）。
     press_row: Option<u16>,
-    /// 本次拖拽是否发生过纵向跨行移动（对齐 Codex：边行水平划词绝不误滚视口）。
     moved_vertically: bool,
-    /// 聊天区起手按下时若处于流式贴底态，先暂停自动滚底；若松手为空点击则恢复贴底（对齐 Codex `resume_on_empty`）。
     resume_auto_scroll_on_empty: bool,
-    /// 连续同向自动滚动计数，用于长按贴边时平滑加速。
     autoscroll_dir_up: Option<bool>,
     autoscroll_ticks: u16,
-    /// 视口因自动滚动或拖拽滚轮移动后置位，在同帧渲染完成后立即按新几何同步 `focus`。
     pending_drag_sync: bool,
-    /// 双击选词或三击选行时锁定的原始单元边界 `[unit_start, unit_end]`，用于双向拖拽不丢首单元。
     origin_unit: Option<(LogicalPoint, LogicalPoint)>,
-    /// 最近一次单击的静默逻辑锚点（无高亮，但支持滚屏后 `Shift+Click` 跨屏延伸选区，对齐 Codex）。
     shift_anchor: Option<(SelectionPane, LogicalPoint)>,
     last_click_at: Option<Instant>,
     last_click_pos: Option<CellPoint>,
@@ -304,7 +271,6 @@ impl SelectionState {
         self.shift_anchor = None;
     }
 
-    /// 失焦、关鼠标捕获或收到其他按键时中止拖拽自动滚动，但保留已高亮的选区便于随后复制。
     pub fn stop_dragging(&mut self) {
         self.dragging = false;
         self.drag_pointer = None;
@@ -354,7 +320,6 @@ impl SelectionState {
         }
     }
 
-    /// `Shift + 左键`：若当前栏已有活跃选区或上次单击锚点，则直接跨屏延伸选区（对齐 Codex）。
     pub fn shift_extend(
         &mut self,
         col: u16,
@@ -427,7 +392,6 @@ impl SelectionState {
             )
         });
 
-        // 对齐 Pi / OMP：同逻辑行且命中同一单词（或缓冲不可用时列差 <= 1）均计入连击
         let now = Instant::now();
         let same_word = word_bounds.is_some() && self.last_click_word == word_bounds;
         let same_cell = self
@@ -523,7 +487,6 @@ impl SelectionState {
         let prev = self.drag_pointer;
         self.drag_pointer = Some(CellPoint { col, row });
         if prev != Some(CellPoint { col, row }) {
-            // 对齐 Codex / Pi：一旦发生实质拖拽即结束连击计数，防止松手后紧接单击误触发双击选词。
             self.last_click_at = None;
             self.last_click_word = None;
             self.click_count = 0;
@@ -542,7 +505,6 @@ impl SelectionState {
         self.apply_drag_point(col, row, geom, buf);
     }
 
-    /// 视口自动滚动或拖拽滚轮重排后，将当前按住的鼠标位置重新映射到最新可见行以延伸 `focus`。
     pub(crate) fn sync_drag_to_geometry(&mut self, geom: &SelectionGeometry, buf: Option<&Buffer>) {
         if !self.dragging {
             return;
@@ -574,7 +536,6 @@ impl SelectionState {
         };
         let logical_row = row_meta.logical_row;
         let screen_row = row_meta.row;
-        // 指针向上越出选区视口时向行首延伸，向下越出时向行尾延伸（与浏览器/终端划词直觉一致）。
         let clamped_col = if row < row_meta.row {
             fence.x
         } else if row > row_meta.row {
@@ -621,12 +582,6 @@ impl SelectionState {
         }
     }
 
-    /// 供事件循环判断当前是否应挂载边缘自动滚动定时器（非边缘拖选时零开销）。
-    ///
-    /// 对齐 Codex `moved_vertically` 规则：
-    /// - 越出视口上下界（`ptr.row < top` 或 `ptr.row > bottom`）立即自动滚动；
-    /// - 停留在顶行/底行边缘时，仅在发生过纵向拖移（`moved_vertically`）后才触发自动滚动，
-    ///   避免在顶行或底行水平划词时把文字从光标下拽走。
     pub fn needs_autoscroll(&self, geom: &SelectionGeometry) -> bool {
         if !self.dragging || !self.moved {
             return false;
@@ -643,7 +598,6 @@ impl SelectionState {
         self.moved_vertically && (ptr.row == top || ptr.row == bottom)
     }
 
-    /// 每次自动滚动 tick 推进方向与步长（支持越界距离加速 + 贴边长按渐进加速）。
     pub fn advance_autoscroll_step(&mut self, geom: &SelectionGeometry) -> Option<DragScrollDir> {
         if !self.dragging || !self.moved {
             return None;
@@ -699,7 +653,6 @@ impl SelectionState {
         }
         self.stop_dragging();
         if self.granularity == SelectionGranularity::Char && !self.moved {
-            // 单纯点击（无拖拽）不产生单格幽灵选区，但保留 `shift_anchor` 供后续 `Shift+Click` 延伸。
             let keep_resume = self.resume_auto_scroll_on_empty;
             let keep_shift_anchor = self.shift_anchor;
             self.clear();
@@ -741,7 +694,6 @@ fn expand_word_bounds(buf: &Buffer, fence: Rect, col: u16, row: u16) -> (u16, u1
     while lo > min_x {
         let prev = lo - 1;
         let sym = buf[(prev, row)].symbol();
-        // 宽字符占位格 symbol 为空或空格时需小心，不跨空格
         if sym.is_empty() || is_word_char(sym) {
             lo = prev;
         } else {
@@ -761,7 +713,6 @@ fn expand_word_bounds(buf: &Buffer, fence: Rect, col: u16, row: u16) -> (u16, u1
     (lo, hi)
 }
 
-/// 将逻辑选区投影到当前可见帧并叠加高亮到 `ratatui::Buffer`。
 pub fn paint_selection_overlay(
     buf: &mut Buffer,
     sel: &SelectionState,
@@ -816,7 +767,6 @@ pub fn paint_selection_overlay(
     }
 }
 
-/// 从单行缓冲区切片 `[c_start..=c_end]` 提取纯文本（剥离图形序列、胶囊帽与不可折行空格）。
 pub(crate) fn extract_row_slice_from_buffer(
     buf: &Buffer,
     row: u16,
@@ -830,13 +780,11 @@ pub(crate) fn extract_row_slice_from_buffer(
             break;
         }
         let sym = buf[(col, row)].symbol();
-        // 图形协议的首格可能包含整张图片的传输序列；Kitty 其余格是 Unicode 占位符。
         if sym.contains(['\x1b', '\u{10EEEE}']) {
             col += 1;
             continue;
         }
         let step = display_width(sym).max(1) as u16;
-        // 剥除 pi-emphasis 的 Nerd Font 圆角胶囊帽（复制保持纯文本，对齐 pi-emphasis 约定）
         if sym == "\u{e0b6}" || sym == "\u{e0b4}" {
             col = col.saturating_add(step);
             continue;
@@ -849,7 +797,6 @@ pub(crate) fn extract_row_slice_from_buffer(
     line_str.replace('\u{00a0}', " ").trim_end().to_string()
 }
 
-/// 复用单行草稿 `Buffer` 按与屏幕渲染完全一致的宽字符网格切片提取逻辑行文本。
 pub(crate) fn extract_line_slice(
     scratch: &mut Buffer,
     line: &Line<'_>,
@@ -871,7 +818,6 @@ pub(crate) fn extract_line_slice(
     extract_row_slice_from_buffer(scratch, 0, c_start, c_end)
 }
 
-/// 从单帧渲染缓冲提取选区文本（供无跨屏滚动的输入框及纯屏幕选区使用）。
 pub fn extract_selected_text(
     buf: &Buffer,
     sel: &SelectionState,
@@ -919,18 +865,15 @@ pub fn extract_selected_text(
     }
 }
 
-/// 写入剪贴板（OSC 52 终端序列 + 后台调用系统剪贴板工具），绝不阻塞事件循环。
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     if text.is_empty() {
         return Ok(());
     }
-    // 1. 发送 OSC 52（支持 Ghostty / Kitty / WezTerm / iTerm2 / Windows Terminal / SSH）
     let b64 = STANDARD.encode(text.as_bytes());
     let mut stdout = std::io::stdout();
     let _ = write!(stdout, "\x1b]52;c;{b64}\x07");
     let _ = stdout.flush();
 
-    // 只保留一个后台写入者和最新的一次待写请求，避免慢剪贴板无限派生线程。
     static PENDING: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     static WORKER: std::sync::OnceLock<Option<std::thread::Thread>> = std::sync::OnceLock::new();
     if let Some(worker) = WORKER.get_or_init(|| {

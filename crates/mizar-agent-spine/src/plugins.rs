@@ -1,8 +1,3 @@
-//! 内置 Cordis 模块控制器（`"spinePlugins"`）：
-//!
-//! 统一管理 `mizar-agent-spine` 装配的可选内置 Cordis 模块生命周期（启动屏蔽与运行期热挂载/热卸载），
-//! 核心服务受保护，以免热卸载切断正在运行的会话。
-
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
@@ -48,7 +43,6 @@ use crate::config::normalize_disabled_plugins;
 pub const SERVICE_SPINE_PLUGINS: &str = "spinePlugins";
 pub const EVENT_SPINE_PLUGINS_CHANGE: &str = "spinePlugins/change";
 
-/// 受 Gate 2 自保护的核心服务 ID：任何情况下均不允许禁用。
 const PROTECTED_MODULES: &[(&str, &str, &str)] = &[
     (
         "llm",
@@ -82,7 +76,6 @@ const PROTECTED_MODULES: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// 所有已知的内置可选模块稳定 ID（含不同模式或 Cargo feature 下可能未激活的模块）。
 const KNOWN_OPTIONAL_IDS: &[&str] = &[
     "jobs",
     "tools-coding",
@@ -98,8 +91,6 @@ const KNOWN_OPTIONAL_IDS: &[&str] = &[
     "repeat-guard",
 ];
 
-/// 官方客户端宿主与 TUI 扩展模块 ID（由上层宿主/TUI 读取 `disabledPlugins` 自行控制挂载，
-/// `SpinePlugins` 识别为合法已知 ID，不触发未知模块告警）。
 pub const KNOWN_HOST_EXTENSION_IDS: &[&str] = &[
     "file-mentions",
     "local-bash",
@@ -400,7 +391,6 @@ async fn mount_module_and_wait(
     Ok(fibers)
 }
 
-/// 内置 Cordis 模块控制器服务（`"spinePlugins"`）。
 pub struct SpinePlugins {
     ctx: Context,
     slots: Mutex<Vec<ModuleSlot>>,
@@ -455,12 +445,10 @@ impl SpinePlugins {
         }))
     }
 
-    /// 启动阶段校验 `disabledPlugins` 时记录的拒绝或告警信息。
     pub fn startup_errors(&self) -> Vec<String> {
         self.startup_errors.clone()
     }
 
-    /// 列出全部受管模块状态（包含受保护核心模块与当前运行时可选模块）。
     pub fn list(&self) -> Vec<SpineModuleStatus> {
         let mut out: Vec<SpineModuleStatus> = PROTECTED_MODULES
             .iter()
@@ -471,13 +459,11 @@ impl SpinePlugins {
         out
     }
 
-    /// 列出当前运行时可用的可选模块状态（供 `/settings` `[模块]` 分组展示）。
     pub fn optional_modules(&self) -> Vec<SpineModuleStatus> {
         let slots = self.slots.lock().unwrap();
         slots.iter().map(ModuleSlot::status).collect()
     }
 
-    /// 查询单个模块状态。
     pub fn get(&self, id: &str) -> Option<SpineModuleStatus> {
         if let Some(&entry) = PROTECTED_MODULES.iter().find(|(pid, _, _)| *pid == id) {
             return Some(module_status(entry, true, true));
@@ -502,7 +488,6 @@ impl SpinePlugins {
             .is_some_and(ModuleSlot::is_enabled)
     }
 
-    /// 返回当前处于禁用状态的可选模块 ID（已排序去重，可直接回写 `"disabledPlugins"`）。
     pub fn disabled_ids(&self) -> Vec<String> {
         let slots = self.slots.lock().unwrap();
         normalize_disabled_plugins(
@@ -583,9 +568,6 @@ impl SpinePlugins {
         }
     }
 
-    /// 热切换指定可选内置模块的启用状态。
-    ///
-    /// 返回 `Ok(true)` 表示实际发生了挂载/卸载切换；`Ok(false)` 表示状态未变。
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<bool, SpinePluginError> {
         if is_protected_module_id(id) {
             if !enabled {
@@ -619,7 +601,6 @@ impl SpinePlugins {
                 };
                 Action::Noop(stale)
             } else if !enabled {
-                // 卸载前同步热更新后的易变配置（如 handoff.*），避免重新启用时状态脑裂
                 #[cfg(feature = "handoff")]
                 if id == "handoff"
                     && let Some(handoff) = self.ctx.get::<HandoffRuntime>("handoff")

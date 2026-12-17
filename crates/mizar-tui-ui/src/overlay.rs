@@ -1,8 +1,3 @@
-//! 声明式浮层栈（`OverlayState`）：
-//!
-//! 统一承接 `/` 命令补全、`@` 文件模糊引用、交互式 `/model`、`/effort`、
-//! `/theme` 选择器、`Ctrl+R` 历史模糊搜索、`?` 帮助面板，以及可选的 `tools/pre-execute` 审批弹窗。
-
 use futures::channel::oneshot;
 use mizar_client_core::ui_text;
 pub use mizar_client_core::{
@@ -140,7 +135,6 @@ struct OverlayGeometry {
 #[derive(Default)]
 pub struct OverlayState {
     pub active: Option<OverlayKind>,
-    /// 排队等待处理的工具审批请求，避免后到的审批静默覆盖当前浮层并丢弃 oneshot 响应器。
     pub approval_queue: std::collections::VecDeque<PendingApproval>,
     pub jobs: JobsPanel,
     geometry: OverlayGeometry,
@@ -167,7 +161,6 @@ impl OverlayState {
         self.geometry.last_box
     }
 
-    /// 若当前无激活浮层且审批队列非空，将队首审批提升为激活弹窗并返回被请求的工具名。
     pub fn promote_next_approval(&mut self) -> Option<String> {
         if self.active.is_some() {
             return None;
@@ -178,7 +171,6 @@ impl OverlayState {
         Some(tool)
     }
 
-    /// 以指定裁决排空所有尚未响应的审批弹窗与队列（用于取消运行/切换会话/退出清理）。
     pub fn resolve_all_approvals(&mut self, decision: ApprovalDecision) {
         if let Some(OverlayKind::Approval(mut ap)) = self.active.take()
             && let Some(tx) = ap.responder.take()
@@ -369,8 +361,6 @@ impl OverlayState {
         }
     }
 
-    /// 请求工具审批；若当前已展示审批或其它模态浮层，先压入 `approval_queue` 避免丢失并发响应通道。
-    /// 返回 `true` 表示该审批立即成为当前活动弹窗；返回 `false` 表示已排队等待当前浮层关闭。
     pub fn open_approval(
         &mut self,
         tool_name: String,

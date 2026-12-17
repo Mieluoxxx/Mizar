@@ -1,5 +1,3 @@
-//! 鼠标点击、拖拽选区、侧栏分割线调整、时间轴导轨与滚轮交互。
-
 use termina::event::{Modifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use crate::app::{AppAction, AppState, LaunchpadQuickAction};
@@ -39,7 +37,6 @@ impl AppState {
 
         match mouse.kind {
             MouseEventKind::Moved => {
-                // 在终端窗口外松开左键导致 MouseUp 丢失时，回到窗口收到无按键 Moved 立即兜底收口选区，避免持续自动滚动。
                 if self.features.selection && self.selection.dragging {
                     let copied = self.selection.finish_release();
                     let resume = self.selection.take_resume_auto_scroll_on_empty();
@@ -66,7 +63,6 @@ impl AppState {
                 if self.selection.dragging {
                     self.selection.stop_dragging();
                 }
-                // 对齐 Codex：在已选中栏内右键单击直接复制当前选区
                 if self.features.selection
                     && self.selection.is_active()
                     && self
@@ -79,13 +75,11 @@ impl AppState {
                 }
             }
             MouseEventKind::Down(MouseButton::Middle) => {
-                // 对齐 OMP：拖拽中收到其他按键按下立即结束残留拖拽
                 if self.selection.dragging {
                     self.selection.stop_dragging();
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                // Cmd/Ctrl + 左键点击命中超链接时直接打开，不启动文本选区
                 if mouse
                     .modifiers
                     .intersects(Modifiers::CONTROL | Modifiers::SUPER)
@@ -96,12 +90,10 @@ impl AppState {
                     return AppAction::OpenUrl(url);
                 }
                 if self.features.side_panel {
-                    // 1. 侧栏分割线拖拽
                     if self.side_panel.divider_col == Some(col) {
                         self.side_panel.dragging_divider = true;
                         return AppAction::None;
                     }
-                    // 2. 侧栏页签点击
                     if let Some(&(tab, _)) = self
                         .side_panel
                         .tab_hit_boxes
@@ -116,7 +108,6 @@ impl AppState {
                         return AppAction::RefreshSidePanelData;
                     }
                 }
-                // 3. 时间轴导轨点击跳转
                 if self.features.timeline_rail
                     && let Some(geo) = &self.frame.rail_geo
                     && let Some(hit) = hit_test_rail(geo, col, row)
@@ -133,7 +124,6 @@ impl AppState {
                     }
                     return AppAction::None;
                 }
-                // 4. 启动应用级文本选区（Shift+左键延伸已有选区或锚点，普通左键开启新选区）
                 if self.features.selection {
                     let extended = mouse.modifiers.contains(Modifiers::SHIFT)
                         && self.selection.shift_extend(
@@ -150,8 +140,6 @@ impl AppState {
                             self.frame.last_buffer.as_ref(),
                         );
                     }
-                    // 对齐 Codex：在贴底流式输出时按下即暂停自动滚底，避免点击/双击瞬间文字跳走；
-                    // 若松手只是空点击，则由 `resume_auto_scroll_on_empty` 自动恢复贴底。
                     if self.selection.pane == Some(SelectionPane::Chat) && self.viewport.auto_scroll
                     {
                         let max_scroll = self
@@ -222,7 +210,6 @@ impl AppState {
                         return AppAction::None;
                     }
                 }
-                // 单击未拖动：检查是否点中 Launchpad 快捷入口
                 if let Some(qa) = self
                     .frame
                     .launchpad_hit_rects
@@ -246,7 +233,6 @@ impl AppState {
                         LaunchpadQuickAction::ToggleSidePanel => self.toggle_side_panel(false),
                     };
                 }
-                // 单击未拖动：检查是否点中超链接
                 if let Some(hit) = self.frame.link_map.hit_test(col, row) {
                     let url = hit.url.to_string();
                     self.selection.clear();

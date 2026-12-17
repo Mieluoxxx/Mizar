@@ -1,5 +1,3 @@
-//! 异步运行循环：将 Cordis / AgentLoop / Trajectory 事件接入终端界面，并按 `disabledPlugins` 条件挂载客户端与 TUI 扩展。
-
 use mizar_client_core::{ui_format, ui_text};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -82,7 +80,6 @@ pub(crate) fn latest_session_in_workspace(
     sessions.get(&latest_id)
 }
 
-/// TUI 退出时返回给宿主进程的可恢复会话摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TuiExitSummary {
     pub session_id: String,
@@ -128,7 +125,6 @@ fn resolve_resume_executable(current_exe: Option<&Path>, cwd: Option<&Path>) -> 
     "mizar".to_string()
 }
 
-/// 根据退出会话信息构造可直接复制执行的 `-s` 恢复命令；未开启持久化或空会话 ID 时返回 `None`。
 pub fn format_resume_command(
     summary: &TuiExitSummary,
     flags: &[String],
@@ -169,11 +165,8 @@ pub struct TuiConfig {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
-    /// CLI、环境变量或 mock 显式指定路由时，覆盖会话记录。
     pub model_from_env: bool,
-    /// 模型是否由 `settings.json` 的 `defaultModel` 指定（优先级低于会话记录）。
     pub model_from_settings: bool,
-    /// 强度是否由 `settings.json` 的 `reasoningEffort` 指定（优先级低于会话记录）。
     pub reasoning_effort_from_settings: bool,
     pub effort_from_cli: bool,
     pub approval_mode: ApprovalMode,
@@ -367,7 +360,6 @@ impl HostExtensionsRuntime {
     }
 }
 
-/// 将交互式 TUI 回复视觉语法提示段挂载到系统提示词注册表。
 pub fn mount_reply_guidance_section(
     ctx: &Context,
     emphasis: &EmphasisConfig,
@@ -386,7 +378,6 @@ pub fn mount_reply_guidance_section(
     ))))
 }
 
-/// 官方 TUI 回复视觉语法提示段 Cordis 插件（依赖 `systemPrompt`，卸载时自动清理段落）。
 #[derive(Default, Clone, Copy)]
 pub struct TuiEmphasisPlugin;
 
@@ -417,7 +408,6 @@ impl Plugin for TuiEmphasisPlugin {
     }
 }
 
-/// 构造 `/session` 命令的只读会话身份与账目报告（`TuiConfig` + `AppState` 薄包装）。
 pub fn build_session_info_report(
     ctx: &Context,
     config: &TuiConfig,
@@ -434,7 +424,6 @@ pub fn build_session_info_report(
     )
 }
 
-// 启动与会话选择器共用同一套优先级，避免继承上一个会话的临时选择。
 fn apply_selection(
     ctx: &Context,
     config: &TuiConfig,
@@ -493,7 +482,6 @@ fn settings_snapshot_from_app(app: &AppState) -> SettingsViewSnapshot {
     }
 }
 
-/// 基于 `AppState` 与 Cordis 运行时服务状态构建 `/settings` 条目列表（薄包装）。
 pub fn build_settings_entries(ctx: &Context, app: &AppState) -> Vec<SettingEntry> {
     let mut entries =
         mizar_client::settings::build_settings_entries(ctx, &settings_snapshot_from_app(app));
@@ -675,7 +663,6 @@ fn drain_term_events(
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => break,
             Err(err) => {
-                // 终端断开后无法再显示错误提示，走正常退出流程以取消任务、刷新会话。
                 mizar_tui_ui::terminal::log_job_control_event(
                     "terminal_read_failed",
                     serde_json::json!({"error": err.to_string()}),
@@ -705,7 +692,6 @@ fn drain_ui_channel<T>(
     };
     let (mut next_action, mut dirty) =
         process_loop_ui_msg_dirty(app, active_session, task_state, to_msg(first));
-    // 把缓冲区积压的 delta 一次性排空，降低高并发流式输出时的重绘次数
     while next_action == AppAction::None
         && let Ok(more) = rx.try_recv()
     {
@@ -735,7 +721,6 @@ struct BootstrappedTui {
     _logger_restore: LoggerRestoreGuard,
 }
 
-/// 在子 Fiber 作用域 `scope_ctx` 上初始化会话、装配 `AppState` 并挂载全部短寿命订阅与 TUI 扩展插件。
 async fn bootstrap_tui_session(
     ctx: &Context,
     scope_ctx: &Context,
@@ -782,7 +767,6 @@ async fn bootstrap_tui_session(
     let (loop_tx, loop_rx) = mpsc::unbounded_channel::<LoopClientMsg>();
     let (ui_tx, ui_rx) = mpsc::unbounded_channel::<UiEvent>();
 
-    // 重定向 Cordis 日志，确保任何插件输出都不会污染终端 stdout
     let log_tx = ui_tx.clone();
     ctx.logger().set_handler(move |record| {
         if record.level >= LogLevel::Warn {
@@ -852,7 +836,6 @@ async fn bootstrap_tui_session(
         }
     }
 
-    // 仅唤醒 UI。刷新时按当前会话实例读取快照，合并同一批任务的通知。
     let (job_tx, job_changes) = mpsc::channel(1);
     for event in [
         mizar_jobs::EVENT_JOB_STARTED,
@@ -917,7 +900,6 @@ async fn bootstrap_tui_session(
         app.set_theme_preset(preset);
     }
 
-    // 共享审批快照（供 tools/pre-execute 异步瀑布流无锁读取当前审批策略）
     let approval_snap = Arc::new(RwLock::new(ApprovalSnapshot {
         mode: app.approval_mode,
         always_allowed: app.always_allowed_tools.clone(),
@@ -993,7 +975,6 @@ async fn flush_session_on_exit(
     }
 }
 
-/// 在已装配 `AgentSpinePlugin` 与模型适配器的 `Context` 上启动 TUI，并在恢复终端后返回当前会话摘要。
 pub async fn run_tui_with_summary(
     ctx: Context,
     config: TuiConfig,

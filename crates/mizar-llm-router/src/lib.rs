@@ -1,13 +1,3 @@
-//! 多提供方声明式路由与动态重载服务。
-//!
-//! 通过一份配置把多个提供方及单模型覆盖路由分别映射到 `openai-completions`、`openai-responses`、
-//! `anthropic-messages` 或 `mock` 协议适配器，支持：
-//! - `apiKey` / `apiKeyEnv` 按请求动态读取（支持字面量、`$VAR`、`${VAR}`、`!command`）
-//! - 同一 Provider 下不同模型独立覆盖 `api`、`baseUrl`、`headers`、`compat`、`thinkingLevelMap`
-//! - 运行时热更新配置（不可变适配器快照：在飞请求不中断，新请求立即生效）
-//! - `llm-router/request-headers` waterfall 钩子动态注入请求头
-//! - 统一 `provider_infos()` 与远端 `/models` 模型发现
-
 pub mod config;
 
 use std::collections::{BTreeMap, HashMap};
@@ -487,7 +477,6 @@ impl LlmRouter {
         self.state.lock().unwrap().config.clone()
     }
 
-    /// 配置与注册表在同一临界区发布，监听器在解锁后可以重入。
     pub fn apply_config(&self, next: RouterConfig) -> Result<(), CordisError> {
         let llm = self.ctx.llm()?;
         let changed = {

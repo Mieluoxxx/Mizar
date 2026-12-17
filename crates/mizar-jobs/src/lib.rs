@@ -1,8 +1,3 @@
-//! Mizar 会话后台任务管理器（`jobs` 服务）。
-//!
-//! 提供通用任务类型、注册表、脱敏增量日志环、`JobsPlugin` 与 `job` 工具。
-//! 首个生产者由 `mizar-tools-coding` 提供，注册表只接收输出、停止请求及结算结果。
-
 pub mod log;
 pub mod registry;
 pub mod tool;
@@ -28,7 +23,6 @@ pub const SERVICE_JOBS: &str = "jobs";
 pub const EVENT_JOB_STARTED: &str = "job/started";
 pub const EVENT_JOB_FINISHED: &str = "job/finished";
 
-/// 通知模式：默认 `quiet`，终态摘要随下一次正常请求发给模型；`off` 关闭。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobNotificationMode {
     Quiet,
@@ -62,7 +56,6 @@ impl Default for JobsConfig {
     }
 }
 
-/// 生产者准入控制：每个编码工具代次持有唯一种子，卸载时关闭准入。
 #[derive(Clone)]
 pub struct JobsProducer {
     registry: Arc<JobRegistry>,
@@ -93,7 +86,6 @@ impl JobsProducer {
     }
 }
 
-/// `"jobs"` Cordis 服务。
 pub struct JobsRuntime {
     registry: Arc<JobRegistry>,
     config: Mutex<JobsConfig>,
@@ -115,7 +107,6 @@ impl JobsRuntime {
         self.config.lock().unwrap().notify = mode;
     }
 
-    /// 创建一代生产者令牌；`close()` 后该代不再允许创建新任务。
     pub fn new_producer(&self) -> JobsProducer {
         let producer_id = self.producer_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.registry.open_producer(producer_id);
@@ -138,7 +129,6 @@ impl JobsRuntime {
         self.registry.has_jobs(session_id)
     }
 
-    /// 宿主在撤销其他服务之前停止接收并排空命令。
     pub async fn shutdown(&self) {
         self.shutdown.cancel();
         self.registry.shutdown().await;
@@ -180,7 +170,6 @@ impl Plugin for JobsPlugin {
             });
             ctx.provide(SERVICE_JOBS, Arc::clone(&runtime))?;
 
-            // 注册 job 工具。
             let tool = create_job_tool(Arc::clone(&registry));
             {
                 let tools = Arc::clone(&tools);
@@ -189,7 +178,6 @@ impl Plugin for JobsPlugin {
                 })?;
             }
 
-            // 会话生命周期：加载时登记代次，卸载时清理已退休实例。
             let store = Arc::clone(&sessions);
             let runtime_loaded = Arc::clone(&runtime);
             ctx.on(
@@ -216,7 +204,6 @@ impl Plugin for JobsPlugin {
                 runtime.session_registered(&session);
             }
 
-            // 插话打断等待：在 steer 成功入队后由 AgentLoop 广播。
             let registry_steer = Arc::clone(&registry);
             ctx.on(
                 mizar_agent_loop::EVENT_AGENT_STEER,
@@ -225,7 +212,6 @@ impl Plugin for JobsPlugin {
                 },
             )?;
 
-            // 完成通知：下一次正常请求前追加一条简短摘要（quiet 模式）。
             let notify_registry = Arc::clone(&registry);
             ctx.on_with(
                 mizar_agent_loop::EVENT_AGENT_REQUEST,
@@ -306,7 +292,6 @@ impl JobsContextExt for Context {
     }
 }
 
-/// 宿主共用的异步卸载入口：先排空所属后台任务，再执行同步卸载。
 pub async fn unload_session_with_jobs(
     ctx: &Context,
     sessions: &Arc<SessionStore>,
@@ -317,7 +302,6 @@ pub async fn unload_session_with_jobs(
     };
     let jobs = ctx.get::<JobsRuntime>(SERVICE_JOBS);
     let sessions = Arc::clone(sessions);
-    // 让排空和刷盘在同一任务中完成，即使调用者放弃等待也不会留下永久关闭的会话。
     tokio::spawn(async move {
         if let Some(rt) = &jobs {
             rt.registry

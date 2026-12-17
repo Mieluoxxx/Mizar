@@ -5,7 +5,6 @@ const MAX_KEYS: usize = 256;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const LIMIT: &str = "Session store limit exceeded (256 keys / 4 MiB including keys)";
 
-// 保存 JSON 原文，按实际 UTF-8 字节计费，避免在宿主堆展开成 Value 树。
 type Values = HashMap<String, Arc<str>>;
 
 #[derive(Default)]
@@ -44,7 +43,6 @@ impl SessionStore {
             return Ok(());
         }
         let mut map = self.sessions.lock().unwrap();
-        // 以最新快照重验并发提交；超额时不提交任何修改。
         let mut next = map.get(&session).map(|v| (**v).clone()).unwrap_or_default();
         for (key, value) in changes {
             if let Some(value) = value {
@@ -101,7 +99,6 @@ impl Transaction {
         }
         self.count = count;
         self.bytes = bytes;
-        // 新增后又删除的键无需墓碑，避免反复写删撑大暂存表。
         if value.is_none() && !self.base.contains_key(&key) {
             self.changes.remove(&key);
         } else {

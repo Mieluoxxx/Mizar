@@ -1,5 +1,3 @@
-//! `edit` 工具的精确/模糊多 hunk 匹配、BOM 与换行保留、原子重叠检查、紧凑 diff 与近邻预览。
-
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::{self, Write};
@@ -67,7 +65,6 @@ fn map_fuzzy_char(ch: char) -> char {
     }
 }
 
-/// 模糊匹配归一化：NFKC 归一化 + 按行去除行尾空白 + Unicode 弯引号/破折号/特殊空格转 ASCII。
 pub fn normalize_for_fuzzy_match(text: &str) -> String {
     let nfkc: String = text.nfkc().map(map_fuzzy_char).collect();
     nfkc.split('\n')
@@ -215,7 +212,6 @@ fn line_number_at(content: &str, byte_idx: usize) -> usize {
     memchr::memchr_iter(b'\n', &content.as_bytes()[..clamped]).count() + 1
 }
 
-/// 匹配失败时定位最相近的行区段预览（`<line>\t<text>` 格式），辅助模型快速修正 `oldText`。
 pub fn find_closest_snippet(normalized_content: &str, old_text: &str) -> Option<String> {
     let content_lines: Vec<&str> = normalized_content.split('\n').collect();
     if content_lines.is_empty() || (content_lines.len() == 1 && content_lines[0].is_empty()) {
@@ -390,8 +386,6 @@ pub fn apply_edits_to_normalized_content(
         match_length: usize,
     }
 
-    // 优先在单遍精确扫描中直接收集命中，全部精确命中时免去第二遍全文匹配；
-    // 若任意段精确未命中但可经模糊归一化命中，则整体切换至模糊归一化视图保持多段坐标一致。
     let mut fuzzy_view = None;
     let mut need_fuzzy = false;
     let mut matched: Vec<Matched> = Vec::with_capacity(total);

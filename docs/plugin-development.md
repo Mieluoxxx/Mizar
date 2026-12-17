@@ -902,12 +902,14 @@ fiber.wait_settled().await?;
 
 合入本仓库前，请逐项确认：
 
+- **模块与插件边界**：跨 crate 仅依赖公开契约，不得暴露内部实现、绕过 `Context` 跨插件直连，或让核心层反向依赖可选插件；插件间运行时协作统一通过 Cordis 服务注入（`inject` / `try_inject`）与事件完成。
 - **模块文件结构**：禁止使用 `mod.rs`，统一采用 `foo.rs` + `foo/bar.rs`。
 - **错误处理**：公共错误统一用 `thiserror` 与 `cordis::BoxError`，不引入 `anyhow`；面向模型的工具错误优先构造 `ErrorDiagnostic` 以保留 `traceId`。
 - **严禁编写 Rust 测试代码**：本仓库不建 `tests/`、不写 `#[cfg(test)]`、不加 `[dev-dependencies]`；行为验收通过在 [docs/stories.md](stories.md) 中增补用户故事并由真实终端/二进制黑盒实测完成。
 - **必须全部通过静态门禁**（`clippy` 任何 warning 即失败）：
 
 ```sh
+python3 scripts/lint-arch.py
 cargo check --locked -p mizar-agent-spine --no-default-features --all-targets
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings

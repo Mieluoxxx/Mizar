@@ -1,4 +1,3 @@
-//! 当前会话任务列表和只读日志。选中项以 ID 固定，列表重排不会改变停止目标。
 use super::{
     OverlayAction, OverlayGeometry,
     render::{centered_rect, list_window, render_modal_frame},
@@ -330,7 +329,6 @@ impl JobsPanel {
     }
 }
 
-// 暂停时冻结已显示的日志，注册表仍继续收集输出。恢复跟随后从独立游标追上最新页。
 type Point = (usize, u16);
 #[derive(Default)]
 struct LogView {

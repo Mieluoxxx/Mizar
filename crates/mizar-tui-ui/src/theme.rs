@@ -1,9 +1,6 @@
-//! Oklab / OKHSL 感知色彩引擎与终端自适应主题系统（融合 `pi` 对比度衍生与 `dsh-TUI` 雾蓝/樱粉语义色板）。
-
 use ratatui::style::Color;
 use termina::escape::csi::ThemeMode;
 
-/// 线性 sRGB <-> Oklab <-> OKHSL 色彩数学（基于 Björn Ottosson 参考实现）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgb8 {
     pub r: u8,
@@ -20,7 +17,6 @@ impl Rgb8 {
         Color::Rgb(self.r, self.g, self.b)
     }
 
-    /// 感知亮度（ITU-R BT.601，与 `dsh-TUI` 一致以 140 为亮/暗分界）。
     pub fn luma(self) -> f64 {
         0.299 * f64::from(self.r) + 0.587 * f64::from(self.g) + 0.114 * f64::from(self.b)
     }
@@ -30,10 +26,8 @@ impl Rgb8 {
     }
 }
 
-/// 终端探测得到的底层配色信息（`OSC 10` / `OSC 11` / `OSC 4`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TerminalColors {
-    /// DEC 2031 的显式偏好独立于 RGB，避免迟到的 OSC 11 回包把 Auto 切回旧主题。
     pub reported_theme: Option<ThemeMode>,
     pub foreground: Option<Rgb8>,
     pub background: Option<Rgb8>,
@@ -271,7 +265,6 @@ fn chroma_stops(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
     (c0, c_mid, c_max)
 }
 
-/// 将 OKHSL (`hue` 0..360, `sat` 0..1, `light` 0..1) 转换为 sRGB8，保证色域安全且感知饱和度一致。
 pub fn okhsl_to_rgb(hue_deg: f64, saturation: f64, lightness: f64) -> Rgb8 {
     let sat = saturation.clamp(0.0, 1.0);
     let light = lightness.clamp(0.0, 1.0);
@@ -295,7 +288,6 @@ pub fn okhsl_to_rgb(hue_deg: f64, saturation: f64, lightness: f64) -> Rgb8 {
     linear_srgb_to_rgb8(oklab_to_linear_srgb([l, chroma * a, chroma * b]))
 }
 
-/// 从 sRGB8 提取 OKHSL `(h, s, l)`。
 pub fn rgb_to_okhsl(rgb: Rgb8) -> (f64, f64, f64) {
     let [l, lab_a, lab_b] = rgb_to_oklab(rgb);
     let chroma = lab_a.hypot(lab_b);
@@ -316,7 +308,6 @@ pub fn rgb_to_okhsl(rgb: Rgb8) -> (f64, f64, f64) {
     (hue, sat.clamp(0.0, 1.0), lightness)
 }
 
-/// 在 Oklab 感知均匀空间中混合两种颜色（`amount = 0.0` 返回 `a`，`1.0` 返回 `b`）。
 pub fn mix_oklab(a: Rgb8, b: Rgb8, amount: f64) -> Rgb8 {
     let t = amount.clamp(0.0, 1.0);
     let la = rgb_to_oklab(a);
@@ -375,14 +366,12 @@ impl ThemePreset {
     }
 }
 
-/// 语义化 TUI 主题色板。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Theme {
     pub id: &'static str,
     pub is_light: bool,
     pub truecolor: bool,
 
-    // 表面与层级
     pub panel_bg: Color,
     pub card_bg: Color,
     pub card_bg_alt: Color,
@@ -390,7 +379,6 @@ pub struct Theme {
     pub selection_bg: Color,
     pub selection_fg: Color,
 
-    // 文字与边框
     pub text: Color,
     pub text_muted: Color,
     pub text_dim: Color,
@@ -402,14 +390,12 @@ pub struct Theme {
     pub border_busy: Color,
     pub border_plan: Color,
 
-    // 语义状态
     pub success: Color,
     pub warning: Color,
     pub error: Color,
     pub info: Color,
     pub magenta: Color,
 
-    // Diff 与语法
     pub diff_add_fg: Color,
     pub diff_add_bg: Color,
     pub diff_add_word_bg: Color,
@@ -424,11 +410,9 @@ pub struct Theme {
     pub syntax_number: Color,
     pub syntax_type: Color,
 
-    // 上下文分段条（System / User / Assistant / Reasoning / Tools / Free）
     pub context_segments: [Color; 5],
     pub context_free: Color,
 
-    // pi-emphasis 状态胶囊色调 (fg, bg)
     pub pill_success: (Color, Color),
     pub pill_error: (Color, Color),
     pub pill_warning: (Color, Color),
@@ -437,11 +421,9 @@ pub struct Theme {
     pub pill_owner: (Color, Color),
     pub pill_neutral: (Color, Color),
 
-    // 6 档思考深度光谱 (Off -> Max)
     pub effort_colors: [Color; 6],
 }
 
-/// 粗略探测当前终端是否支持 24-bit TrueColor。
 pub fn detect_truecolor_support() -> bool {
     if crate::terminal::is_linux_console() {
         return false;
@@ -464,7 +446,6 @@ pub fn detect_truecolor_support() -> bool {
     true
 }
 
-/// 从 `COLORFGBG` 环境变量做零阻塞初始亮暗启发（例如 `0;15` 为亮底）。
 pub fn env_prefers_light() -> Option<bool> {
     let raw = std::env::var("COLORFGBG").ok()?;
     let bg = raw.rsplit(';').next()?.trim().parse::<u8>().ok()?;
@@ -503,9 +484,8 @@ impl Theme {
         }
     }
 
-    /// 雾蓝深色（`dsh-TUI` Gentle Mist Blue Dark）。
     pub fn mist_dark() -> Self {
-        let accent = Rgb8::new(125, 161, 222); // #7da1de
+        let accent = Rgb8::new(125, 161, 222);
         Self {
             id: "mist-dark",
             is_light: false,
@@ -570,7 +550,6 @@ impl Theme {
         }
     }
 
-    /// 雾蓝浅色（`dsh-TUI` Gentle Mist Blue Light）。
     pub fn mist_light() -> Self {
         let accent = rgb(58, 102, 178);
         Self {
@@ -583,7 +562,7 @@ impl Theme {
             user_bg: rgb(228, 236, 249),
             selection_bg: rgb(184, 208, 244),
             selection_fg: rgb(24, 30, 42),
-            text: rgb(52, 57, 69), // #343945
+            text: rgb(52, 57, 69),
             text_muted: rgb(104, 114, 132),
             text_dim: rgb(148, 156, 172),
             accent,
@@ -637,7 +616,6 @@ impl Theme {
         }
     }
 
-    /// 樱粉深色（`dsh-TUI` Sakura Night）。
     pub fn sakura_dark() -> Self {
         let mut t = Self::mist_dark();
         t.id = "sakura-dark";
@@ -653,7 +631,6 @@ impl Theme {
         t
     }
 
-    /// 基于终端自身背景色和 16 色板在 OKHSL 空间动态合成对比度均衡的主题（借鉴 `pi`）。
     pub fn from_terminal_colors(probed: Option<&TerminalColors>) -> Self {
         let Some(colors) = probed else {
             return if env_prefers_light().unwrap_or(false) {
@@ -670,7 +647,6 @@ impl Theme {
         let is_light = bg.is_light();
         let (_, _, l_bg) = rgb_to_okhsl(bg);
 
-        // 从终端调色板抽取色相与饱和度（如果终端未返回色板则用中性基准色相）
         let hue_sat = |slot: usize, default_h: f64, default_s: f64| -> (f64, f64) {
             if let Some(pal) = colors.palette {
                 let (h, s, _) = rgb_to_okhsl(pal[slot]);
@@ -752,7 +728,6 @@ impl Theme {
         base
     }
 
-    /// 16 色降级调色板（兼容无 TrueColor 的终端/测试环境）。
     pub fn ansi16() -> Self {
         Self {
             id: "ansi16",

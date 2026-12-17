@@ -1,5 +1,3 @@
-//! MCP JSON-RPC 2.0 传输层：Stdio 子进程传输 + Streamable HTTP (JSON / SSE) 传输。
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;

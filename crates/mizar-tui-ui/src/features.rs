@@ -1,11 +1,5 @@
-//! TUI 插件化特性开关：由宿主的 `HostExtensionFlags` 派生，控制各前端交互与渲染通道的挂载。
-
 use mizar_client_core::HostExtensionFlags;
 
-/// 控制 `mizar-tui-ui` 可选前端扩展的运行时开关集合。
-///
-/// 所有字段默认全 `true`（全功能交互模式），关闭任一开关时对应的快捷键、斜杠命令、
-/// 鼠标命中与渲染分区都会安全跳过，不会影响主聊天输入与事件循环。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TuiFeatures {
     pub emphasis: bool,

@@ -1,10 +1,3 @@
-//! 跨平台系统剪贴板与 SSH 下 OSC 5522 终端剪贴板读取器。
-//!
-//! 优先级严格遵循 `files → image → text`：
-//! - macOS：`osascript -e 'clipboard info'` 探测 `«class furl»` → `«class PNGf»` / `«class TIFF»`（安全临时目录 `0700` + `0600` 文件，TIFF 经 `sips` 转 PNG）→ `pbpaste`
-//! - Linux：`wl-paste --list-types` → `xclip -selection clipboard -t TARGETS -o` → `xsel --clipboard --output`
-//! - SSH 远端（`SSH_CONNECTION` / `SSH_CLIENT` / `SSH_TTY`）：走 OSC 5522 协议（`.` 探针 + 分片 `DATA`/`DONE` 重组）
-
 use std::future::Future;
 use std::io::{self, Write};
 #[cfg(unix)]
@@ -62,7 +55,6 @@ fn now_nanos() -> u128 {
         .unwrap_or(0)
 }
 
-/// 判断是否处于原生剪贴板不可直接触达的 SSH 远端会话中。
 pub fn native_unreachable() -> bool {
     native_unreachable_with(has_non_empty_env)
 }
@@ -88,7 +80,6 @@ fn find_ci(types: &[&str], candidates: &[&str]) -> Option<String> {
         .map(|s| (*s).to_string())
 }
 
-/// 按 `files → image → text` 严格优先级从 MIME 列表选取目标类型。
 pub fn select_preferred_mime(types: &[String]) -> Option<MimeChoice> {
     let trimmed: Vec<&str> = types
         .iter()
@@ -99,7 +90,6 @@ pub fn select_preferred_mime(types: &[String]) -> Option<MimeChoice> {
         return None;
     }
 
-    // 1. 文件 URI 列表优先（复制图片/代码文件优先识别为文件）
     if let Some(m) = find_ci(
         &trimmed,
         &[
@@ -111,7 +101,6 @@ pub fn select_preferred_mime(types: &[String]) -> Option<MimeChoice> {
         return Some(MimeChoice::Files(m));
     }
 
-    // 2. 图片（优先直接无损 / 标准 Web 编码格式，避免优先拿到 BMP/TIFF 等包装）
     if let Some(m) = find_ci(
         &trimmed,
         &[
@@ -131,7 +120,6 @@ pub fn select_preferred_mime(types: &[String]) -> Option<MimeChoice> {
         return Some(MimeChoice::Image((*found).to_string()));
     }
 
-    // 3. 文本回退
     if let Some(m) = find_ci(
         &trimmed,
         &[
@@ -151,7 +139,6 @@ pub fn select_preferred_mime(types: &[String]) -> Option<MimeChoice> {
         .map(|found| MimeChoice::Text((*found).to_string()))
 }
 
-/// 解析 `text/uri-list` 或 `x-special/gnome-copied-files` 负载中的本地文件路径。
 pub fn decode_file_uri_list(raw: &str) -> Vec<PathBuf> {
     raw.lines()
         .map(str::trim)
@@ -176,7 +163,6 @@ fn parse_file_uri_or_path(s: &str) -> Option<PathBuf> {
     }
 }
 
-/// 快速排除普通文本。终端事件分派中不访问文件系统。
 pub(crate) fn looks_like_path(raw: &str) -> bool {
     if raw.len() > 8192 {
         return false;
@@ -185,7 +171,6 @@ pub(crate) fn looks_like_path(raw: &str) -> bool {
     start.starts_with('/') || start.starts_with("~/") || start.starts_with("file://")
 }
 
-/// 只做语法解析，保留原文供后台读取失败时整体回退。未转义的空格也可以是单个文件名的一部分。
 pub(crate) fn pasted_path_candidates(raw: &str) -> Option<Vec<PathBuf>> {
     if !looks_like_path(raw) {
         return None;
@@ -286,7 +271,6 @@ pub struct MacClipboardInfo {
     pub has_webp: bool,
 }
 
-/// 解析 `osascript -e 'clipboard info'` 的输出。
 pub fn parse_macos_clipboard_info(info: &str) -> MacClipboardInfo {
     MacClipboardInfo {
         has_files: info.contains("«class furl»") || info.contains("public.file-url"),
@@ -400,7 +384,6 @@ async fn read_native_macos() -> Result<ClipboardContent, ClipboardError> {
     };
     let probe = parse_macos_clipboard_info(&info_text);
 
-    // 1. 文件优先
     if probe.has_files {
         let jxa = r#"ObjC.import("AppKit");
 var pb = $.NSPasteboard.generalPasteboard;
@@ -440,7 +423,6 @@ out.join("\n");"#;
         }
     }
 
-    // 2. 图片（通过 0700 临时目录 + 0600 临时文件落盘导出）
     if probe.has_png || probe.has_tiff || probe.has_jpeg || probe.has_gif || probe.has_webp {
         let tmp_dir = TempClipboardDir::create("macos")?;
         if probe.has_png {
@@ -507,7 +489,6 @@ out.join("\n");"#;
         }
     }
 
-    // 3. 文本回退
     let mut pb = Command::new("pbpaste");
     pb.env("LANG", "en_US.UTF-8");
     let pb_out = run_cmd_with_timeout(pb, NATIVE_CMD_TIMEOUT)
@@ -616,7 +597,6 @@ async fn read_linux_mime_clipboard(
 async fn read_native_linux() -> Result<ClipboardContent, ClipboardError> {
     let mut probe_notes = Vec::new();
 
-    // 1. Wayland: wl-paste --list-types
     if let Some(content) = read_linux_mime_clipboard(
         "wl-paste",
         &["--list-types"],
@@ -630,7 +610,6 @@ async fn read_native_linux() -> Result<ClipboardContent, ClipboardError> {
         return Ok(content);
     }
 
-    // 2. X11: xclip -selection clipboard -t TARGETS -o
     let xclip_type = |mime: &str| {
         vec![
             "-selection".into(),
@@ -653,7 +632,6 @@ async fn read_native_linux() -> Result<ClipboardContent, ClipboardError> {
         return Ok(content);
     }
 
-    // 3. X11 文本兜底: xsel --clipboard --output
     let mut xsel = Command::new("xsel");
     xsel.args(["--clipboard", "--output"]);
     match run_cmd_with_timeout(xsel, NATIVE_CMD_TIMEOUT).await {
@@ -688,12 +666,10 @@ async fn read_native_clipboard() -> Result<ClipboardContent, ClipboardError> {
     }
 }
 
-/// 构造 Kitty OSC 5522 MIME 列表探测指令（不弹权限框，`.` base64 为 `Lg==`）。
 pub fn build_osc5522_probe_request() -> String {
     "\x1b]5522;type=read;Lg==\x1b\\".to_string()
 }
 
-/// 构造 Kitty OSC 5522 指定 MIME 的读取请求。
 pub fn build_osc5522_read_request(password: &str, app_name: &str, mime: &str) -> String {
     let pw_b64 = STANDARD.encode(password.as_bytes());
     let name_b64 = STANDARD.encode(app_name.as_bytes());
@@ -709,7 +685,6 @@ pub struct Osc5522Packet {
     pub payload_b64: String,
 }
 
-// `scanned` is relative to the unconsumed packet. Retain a final ESC for a split ST.
 fn extract_packets_from(buf: &mut Vec<u8>, scanned: &mut usize) -> Vec<Osc5522Packet> {
     const PREFIX: &[u8] = b"\x1b]5522;";
     let mut packets = Vec::new();
@@ -780,7 +755,6 @@ pub fn parse_osc5522_packet_body(body: &str) -> Option<Osc5522Packet> {
     })
 }
 
-/// 在 raw mode 暂停后台输入后，直接面向 `/dev/tty`（回退 `stdin`）执行 OSC 5522 会话。
 #[cfg(unix)]
 pub fn read_osc5522_from_tty() -> Result<ClipboardContent, ClipboardError> {
     let tty_file = std::fs::OpenOptions::new()
@@ -798,7 +772,6 @@ pub fn read_osc5522_from_tty() -> Result<ClipboardContent, ClipboardError> {
         Err(_) => (&mut stdout, stdin.as_fd()),
     };
 
-    // 第 1 步：以 `.` 探测当前可用 MIME 列表
     writer.write_all(build_osc5522_probe_request().as_bytes())?;
     writer.flush()?;
 
@@ -815,7 +788,6 @@ pub fn read_osc5522_from_tty() -> Result<ClipboardContent, ClipboardError> {
         MimeChoice::Files(m) | MimeChoice::Image(m) | MimeChoice::Text(m) => m.clone(),
     };
 
-    // 第 2 步：携带会话级一次性口令读取选定 MIME 内容
     let pw = format!("mizar-{}-{}", std::process::id(), now_nanos());
     let req = build_osc5522_read_request(&pw, "mizar", &target_mime);
     writer.write_all(req.as_bytes())?;
@@ -924,7 +896,6 @@ fn collect_osc5522_response(
     }
 }
 
-/// 统一读取剪贴板入口：本地会话走系统原生剪贴板；SSH 会话先走 `osc_hook`（OSC 5522）。
 pub async fn read_clipboard_with_osc5522_hook<F, Fut>(
     osc_hook: F,
 ) -> Result<ClipboardContent, ClipboardError>
@@ -937,7 +908,6 @@ where
             Ok(content) => Ok(content),
             Err(osc_err @ (ClipboardError::Osc5522Denied | ClipboardError::Empty)) => Err(osc_err),
             Err(osc_err) => {
-                // 若 SSH 同时启用了 X11 / Wayland 转发，回落尝试一次原生通道；否则明确汇报 OSC 5522 错误
                 let has_forwarded_display =
                     has_non_empty_env("DISPLAY") || has_non_empty_env("WAYLAND_DISPLAY");
                 if has_forwarded_display && let Ok(native) = read_native_clipboard().await {
