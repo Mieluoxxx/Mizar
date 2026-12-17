@@ -817,6 +817,9 @@ impl TextInput {
         if self.bash_mode().is_some() || !self.text.starts_with('/') {
             return None;
         }
+        if self.cursor == 0 {
+            return None;
+        }
         let up_to_cursor = &self.text[..self.cursor];
         if up_to_cursor.chars().any(char::is_whitespace) {
             return None;
