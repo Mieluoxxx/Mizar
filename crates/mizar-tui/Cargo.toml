@@ -31,6 +31,7 @@ mizar-agent-spine = { workspace = true }
 mizar-bridge = { workspace = true }
 mizar-client = { workspace = true }
 mizar-client-core = { workspace = true }
+mizar-codemode = { workspace = true }
 mizar-instructions = { workspace = true }
 mizar-llm = { workspace = true }
 mizar-llm-router = { workspace = true }
@@ -42,6 +43,7 @@ mizar-system-prompt = { workspace = true }
 mizar-tools = { workspace = true }
 mizar-jobs = { workspace = true }
 mizar-tools-coding = { workspace = true }
+mizar-tool-search = { workspace = true }
 mizar-trajectory = { workspace = true }
 mizar-tui-ui = { workspace = true }
 futures = { workspace = true }

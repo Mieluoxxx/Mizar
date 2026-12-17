@@ -1,0 +1,703 @@
+//! `/reload`：统一刷新配置、模型路由、MCP、技能、指令与人格提示。
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use mizar_agent_spine::host::{ResolvedToolSettings, approval_requested, resolve_tool_settings};
+use mizar_agent_spine::{
+    EnvLlmOverride, HandoffConfig, HandoffContextExt, LoadedMizarConfig, ModelPromptsContextExt,
+    SessionTitleConfig, SpinePluginsContextExt, UiSettings, load_mizar_config_isolated,
+    load_mizar_config_with_global, normalize_disabled_plugins,
+    normalize_session_title_thinking_level,
+};
+use mizar_client::events::LoopClientMsg;
+use mizar_client_core::{HostExtensionFlags, InteractionMode, ui_format, ui_text};
+use mizar_codemode::{CodemodeConfig, CodemodeRuntime, SERVICE_CODEMODE};
+use mizar_instructions::{AgentInstructions, InstructionsConfig};
+use mizar_jobs::{JobNotificationMode, JobsConfig};
+use mizar_llm::LlmContextExt;
+use mizar_llm_router::LlmRouter;
+use mizar_mcp::{McpConnectionState, McpManager};
+use mizar_session_title::{SessionTitleContextExt, parse_model_ref};
+use mizar_skills::{DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH, SkillProviderSettings, SkillRegistry};
+use mizar_system_prompt::SystemPromptContextExt;
+use mizar_tool_search::{SERVICE_TOOL_SEARCH, ToolSearchConfig, ToolSearchRuntime};
+use mizar_tools::ToolsContextExt;
+use mizar_tools_coding::{CodingToolsRuntime, SERVICE_CODING_TOOLS};
+use mizar_tui_ui::TuiFeatures;
+use mizar_tui_ui::app::{ApprovalMode, NoticeLevel, UiEvent};
+use mizar_tui_ui::terminal::is_linux_console;
+use mizar_tui_ui::theme::ThemePreset;
+
+use super::{ActionCtx, populate_tools_and_mcps, request_panel_refresh};
+
+impl ActionCtx<'_> {
+    pub(super) async fn reload_runtime(&mut self) {
+        if self.app.is_running_activity() || self.app.is_bash_running() || self.app.is_handing_off()
+        {
+            let msg = ui_text(
+                "当前有任务正在执行，请等待完成后再刷新",
+                "Wait for the active task to finish before reloading",
+            );
+            self.app.push_notice(NoticeLevel::Warn, msg);
+            self.app.set_flash(msg);
+            return;
+        }
+
+        let loaded = if self.config.isolated {
+            load_mizar_config_isolated(&self.config.workspace)
+        } else {
+            load_mizar_config_with_global(&self.config.workspace, self.config.global_dir.as_deref())
+        };
+        let mut errors = loaded.errors.clone();
+        let mut summary = Vec::new();
+        let mut module_changed = HashSet::new();
+
+        let settings_valid = !loaded.errors.iter().any(|e| e.contains("settings.json"));
+        if !settings_valid {
+            summary.push(
+                ui_text(
+                    "配置：解析失败，保留当前设置",
+                    "config: parse failed, kept current",
+                )
+                .to_string(),
+            );
+            summary.push(ui_text("人格：保持不变", "personality: kept current").to_string());
+        } else {
+            self.apply_settings_reload(&loaded, &mut summary, &mut errors, &mut module_changed)
+                .await;
+            self.apply_personality_reload(&loaded);
+            summary.push(ui_text("设置与人格", "settings and personality").to_string());
+        }
+
+        self.apply_router_reload(&loaded, &mut summary, &mut errors);
+        self.apply_skills_reload(&loaded, settings_valid, &mut summary);
+        self.apply_instructions_reload(&loaded, settings_valid, &mut summary, &mut errors);
+        self.apply_model_prompts_reload(&module_changed, &mut summary, &mut errors);
+        self.apply_mcp_reload(&module_changed, &mut summary, &mut errors);
+
+        self.app.revisions.bump_welcome();
+        let items = crate::runner::build_settings_entries(self.ctx, self.app);
+        self.app.overlay.refresh_settings(items);
+        if self.app.features.side_panel {
+            populate_tools_and_mcps(self.ctx, self.app);
+            request_panel_refresh(self.app);
+        }
+
+        let detail = summary.join(ui_text("、", ", "));
+        let headline = ui_format!("已刷新：{detail}", "Reloaded: {detail}");
+        self.app.set_flash(format!("✓ {headline}"));
+        let mut notice = format!("✓ {headline}");
+        for error in &errors {
+            notice.push_str(&format!("\n⚠ {error}"));
+        }
+        let level = if errors.is_empty() {
+            NoticeLevel::Info
+        } else {
+            NoticeLevel::Warn
+        };
+        self.app.push_notice(level, notice);
+    }
+
+    async fn apply_settings_reload(
+        &mut self,
+        loaded: &LoadedMizarConfig,
+        summary: &mut Vec<String>,
+        warnings: &mut Vec<String>,
+        module_changed: &mut HashSet<String>,
+    ) {
+        let settings = &loaded.settings;
+        let opts = self.config.host_options.clone();
+        let resolved = resolve_tool_settings(loaded, &opts);
+
+        let mut desired = self.config.host_disabled_plugins.clone();
+        desired.extend(settings.disabled_plugins.iter().cloned());
+        if resolved.read_only {
+            desired.push("local-bash".to_string());
+            desired.push("codemode".to_string());
+            if opts.only_mcp.is_empty() {
+                desired.push("mcp".to_string());
+            }
+        }
+        if approval_requested(&opts, settings.ui.as_ref()) {
+            desired.retain(|id| id != "approval-gate");
+        }
+        let desired = normalize_disabled_plugins(desired);
+        if let Ok(plugins) = self.ctx.spine_plugins() {
+            for module in plugins.optional_modules() {
+                let want = !desired.contains(&module.id);
+                if module.enabled == want {
+                    continue;
+                }
+                match plugins.set_enabled(&module.id, want).await {
+                    Ok(true) => {
+                        module_changed.insert(module.id.clone());
+                        let state = if want {
+                            ui_text("启用", "enabled")
+                        } else {
+                            ui_text("禁用", "disabled")
+                        };
+                        summary.push(ui_format!(
+                            "模块 {} {state}",
+                            "Module {} {state}",
+                            module.id
+                        ));
+                    }
+                    Ok(false) => {}
+                    Err(err) => warnings.push(ui_format!(
+                        "切换模块 {} 失败：{err}",
+                        "Could not toggle module {}: {err}",
+                        module.id
+                    )),
+                }
+            }
+        }
+
+        let flags = HostExtensionFlags::from_disabled_plugins(&desired);
+        let features = TuiFeatures::from(&flags);
+        let features_changed = features != self.app.features;
+        if features_changed {
+            self.app.set_features(features);
+        }
+        let restrict_to_workspace = settings.restrict_to_workspace.unwrap_or(false);
+        self.app.restrict_to_workspace = restrict_to_workspace;
+        let extension_changed = {
+            let host_ext = &mut *self.host_ext;
+            host_ext
+                .reconcile(
+                    self.app,
+                    crate::runner::HostExtensionReloadContext {
+                        flags,
+                        restrict_to_workspace,
+                        loop_tx: self.loop_tx,
+                        active_sid: self.active_sid,
+                        approval_snap: self.approval_snap,
+                    },
+                    warnings,
+                )
+                .await
+        };
+        if features_changed || extension_changed {
+            summary.push(ui_text("宿主扩展", "host extensions").to_string());
+        }
+
+        self.apply_ui_settings(settings.ui.as_ref(), warnings);
+        self.app.reasoning_effort = opts.llm.reasoning_effort.or(settings.reasoning_effort);
+        self.app.max_steps = opts.max_steps.or(settings
+            .max_steps
+            .and_then(|steps| (steps > 0).then_some(steps)));
+
+        if let Ok(hf) = self.ctx.handoff() {
+            let current = hf.config();
+            let mut next = HandoffConfig {
+                context_window_override: current.context_window_override,
+                ..HandoffConfig::default()
+            };
+            if let Some(hf_settings) = &settings.handoff {
+                if let Some(v) = hf_settings.enabled {
+                    next.enabled = v;
+                }
+                if let Some(v) = hf_settings.auto_handoff {
+                    next.auto_handoff = v;
+                }
+                if let Some(v) = hf_settings.default_context_window {
+                    next.default_context_window = v;
+                }
+                next.max_context_tokens = hf_settings.max_context_tokens;
+                if let Some(v) = hf_settings.soft_trigger_ratio {
+                    next.soft_trigger_ratio = v;
+                }
+                if let Some(v) = hf_settings.hard_trigger_ratio {
+                    next.hard_trigger_ratio = v;
+                }
+                if let Some(v) = hf_settings.supersede_reads {
+                    next.supersede_reads = v;
+                }
+                if let Some(v) = hf_settings.drop_useless {
+                    next.drop_useless = v;
+                }
+                if let Some(v) = hf_settings.idle_seal_minutes {
+                    next.idle_seal_ms = u128::from(v).saturating_mul(60_000);
+                }
+                if let Some(v) = hf_settings.idle_seal_min_tokens {
+                    next.idle_seal_min_tokens = v;
+                }
+            }
+            hf.update_config(|cfg| *cfg = next);
+            let cfg = hf.config();
+            self.app.context_window_override = cfg.context_window_override;
+            self.app.default_context_window = cfg.default_context_window;
+        }
+        if let Ok(st) = self.ctx.session_title() {
+            let mut next = SessionTitleConfig::default();
+            if let Some(st_settings) = &settings.session_title {
+                if let Some(v) = st_settings.enabled {
+                    next.enabled = v;
+                }
+                if let Some(raw) = &st_settings.model
+                    && let Some((provider, model)) = parse_model_ref(raw)
+                {
+                    next.provider = provider;
+                    next.model = Some(model);
+                }
+                next.reasoning_effort =
+                    normalize_session_title_thinking_level(st_settings.thinking_level.as_deref());
+            }
+            st.update_config(|cfg| *cfg = next);
+        }
+
+        self.apply_tool_runtime_settings(&resolved, loaded, summary, warnings)
+            .await;
+        if let Some(manager) = self.ctx.get::<McpManager>("mcp") {
+            manager.set_auto_enable_codemode(resolved.auto_enable_codemode);
+        }
+        *self.config.inherited_disabled_plugins.write().unwrap() =
+            loaded.inherited_disabled_plugins.clone();
+    }
+
+    async fn apply_tool_runtime_settings(
+        &mut self,
+        resolved: &ResolvedToolSettings,
+        loaded: &LoadedMizarConfig,
+        summary: &mut Vec<String>,
+        warnings: &mut Vec<String>,
+    ) {
+        let settings = &loaded.settings;
+        if let Ok(tools) = self.ctx.tools() {
+            tools.set_tool_selection(
+                resolved.include_tools.clone(),
+                resolved.exclude_tools.clone(),
+            );
+            for name in &resolved.enable_tools {
+                tools.set_global_active_override(name, true);
+            }
+        }
+        if let Some(runtime) = self.ctx.get::<CodingToolsRuntime>(SERVICE_CODING_TOOLS) {
+            let restrict = settings.restrict_to_workspace.unwrap_or(false);
+            match runtime.update_settings(resolved.preset, restrict).await {
+                Ok(true) => summary.push(ui_text("编程工具", "coding tools").to_string()),
+                Ok(false) => {}
+                Err(err) => warnings.push(ui_format!(
+                    "更新编程工具配置失败：{err}",
+                    "Could not update coding tools: {err}"
+                )),
+            }
+        }
+        let mut codemode = CodemodeConfig::default();
+        if let Some(cm) = &settings.codemode {
+            if let Some(v) = cm.enabled {
+                codemode.enabled = Some(v);
+            }
+            if let Some(v) = cm.only_mode {
+                codemode.only_mode = v;
+            }
+            if let Some(v) = cm.max_workers {
+                codemode.max_workers = v;
+            }
+            if let Some(v) = cm.timeout_ms {
+                codemode.timeout_ms = v;
+            }
+        }
+        if let Some(runtime) = self.ctx.get::<CodemodeRuntime>(SERVICE_CODEMODE) {
+            match runtime.update_config(codemode).await {
+                Ok(true) => summary.push(ui_text("Codemode", "Codemode").to_string()),
+                Ok(false) => {}
+                Err(err) => warnings.push(ui_format!(
+                    "更新 Codemode 配置失败：{err}",
+                    "Could not update Codemode config: {err}"
+                )),
+            }
+        }
+        let mut tool_search = ToolSearchConfig::default();
+        if let Some(ts) = &settings.tool_search {
+            if let Some(v) = ts.auto_enable {
+                tool_search.auto_enable = v;
+            }
+            if let Some(v) = ts.default_limit {
+                tool_search.default_limit = v;
+            }
+        }
+        if let Some(runtime) = self.ctx.get::<ToolSearchRuntime>(SERVICE_TOOL_SEARCH) {
+            match runtime.update_config(tool_search).await {
+                Ok(true) => summary.push(ui_text("工具检索", "tool search").to_string()),
+                Ok(false) => {}
+                Err(err) => warnings.push(ui_format!(
+                    "更新工具检索配置失败：{err}",
+                    "Could not update tool search config: {err}"
+                )),
+            }
+        }
+        let mut jobs = JobsConfig::default();
+        if let Some(js) = &settings.jobs {
+            if let Some(v) = js.enabled {
+                jobs.enabled = v;
+            }
+            if let Some(mode) = js.notify.as_deref().and_then(JobNotificationMode::parse) {
+                jobs.notify = mode;
+            }
+        }
+        jobs.enabled &= !resolved.read_only;
+        if let Ok(plugins) = self.ctx.spine_plugins() {
+            match plugins.update_jobs_config(jobs).await {
+                Ok(true) => summary.push(ui_text("后台任务", "jobs").to_string()),
+                Ok(false) => {}
+                Err(err) => warnings.push(ui_format!(
+                    "更新后台任务配置失败：{err}",
+                    "Could not update jobs config: {err}"
+                )),
+            }
+        }
+    }
+
+    fn apply_ui_settings(&mut self, ui: Option<&UiSettings>, warnings: &mut Vec<String>) {
+        let theme = if let Some(preset) = self.config.cli_theme {
+            preset
+        } else if let Some(name) = ui.and_then(|ui| ui.theme.as_deref()) {
+            match ThemePreset::parse(name) {
+                Some(preset) => preset,
+                None => {
+                    warnings.push(ui_format!(
+                        "未知主题 `{name}`，改用 auto",
+                        "Unknown theme `{name}`, using auto"
+                    ));
+                    ThemePreset::Auto
+                }
+            }
+        } else {
+            ThemePreset::Auto
+        };
+        self.app.set_theme_preset(theme);
+        let mode = ui
+            .and_then(|ui| ui.interaction_mode.as_deref())
+            .and_then(InteractionMode::parse)
+            .unwrap_or_default();
+        if self.app.interaction_mode != mode {
+            self.app.interaction_mode = mode;
+            self.app.selection.clear();
+            self.app.refresh_transcript_layout();
+        }
+        let show_thinking = ui.and_then(|ui| ui.show_thinking).unwrap_or(true);
+        if self.app.show_thinking != show_thinking {
+            self.app.show_thinking = show_thinking;
+            self.app.refresh_transcript_layout();
+        }
+        let verbose_expanded = ui.and_then(|ui| ui.verbose_expanded).unwrap_or(false);
+        if self.app.verbose_expanded != verbose_expanded {
+            self.app.verbose_expanded = verbose_expanded;
+            self.app.refresh_transcript_layout();
+        }
+        self.app.show_diagnostics = ui.and_then(|ui| ui.show_diagnostics).unwrap_or(false);
+        let side_panel_open =
+            ui.and_then(|ui| ui.side_panel_open).unwrap_or(false) && self.app.features.side_panel;
+        if self.app.side_panel.open != side_panel_open {
+            self.app.side_panel.open = side_panel_open;
+            self.app.selection.clear();
+            self.app.refresh_transcript_layout();
+        }
+        let approval_mode = match self.config.host_options.approve {
+            Some(true) => Some(ApprovalMode::Ask),
+            Some(false) => Some(ApprovalMode::Auto),
+            None => ui
+                .and_then(|ui| ui.approval_mode.as_deref())
+                .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+                    "ask" | "on" => Some(ApprovalMode::Ask),
+                    "auto" | "off" => Some(ApprovalMode::Auto),
+                    _ => {
+                        warnings.push(ui_format!(
+                            "未知审批模式 `{raw}`，改用 auto",
+                            "Unknown approval mode `{raw}`, using auto"
+                        ));
+                        None
+                    }
+                }),
+        };
+        self.app.approval_mode = approval_mode.unwrap_or(ApprovalMode::Auto);
+        let mouse_capture = ui.and_then(|ui| ui.mouse_capture).unwrap_or(true);
+        if !is_linux_console() && self.app.viewport.mouse_capture_enabled != mouse_capture {
+            self.set_mouse_capture(mouse_capture);
+        }
+    }
+
+    fn apply_personality_reload(&mut self, loaded: &LoadedMizarConfig) {
+        let personality = match &loaded.settings.personality {
+            Some(value) => Some(value.clone()),
+            None => loaded.soul.clone(),
+        };
+        if let Ok(prompt) = self.ctx.system_prompt() {
+            prompt.set_personality(personality);
+        }
+    }
+
+    fn apply_router_reload(
+        &mut self,
+        loaded: &LoadedMizarConfig,
+        summary: &mut Vec<String>,
+        warnings: &mut Vec<String>,
+    ) {
+        if loaded.errors.iter().any(|e| e.contains("models.json")) {
+            summary.push(
+                ui_text(
+                    "模型：配置解析失败，保留当前路由",
+                    "models: parse failed, kept current route",
+                )
+                .to_string(),
+            );
+            return;
+        }
+        if self.config.mock {
+            summary.push(ui_text("模型：mock（保持）", "models: mock (kept)").to_string());
+            return;
+        }
+        let router = match self.ctx.get::<LlmRouter>("llmRouter") {
+            Some(router) => router,
+            None => {
+                warnings.push(
+                    ui_text(
+                        "llmRouter 服务不可用，未刷新模型路由",
+                        "llmRouter unavailable; models not reloaded",
+                    )
+                    .to_string(),
+                );
+                return;
+            }
+        };
+        let env = match EnvLlmOverride::from_env(&self.config.llm_override) {
+            Ok(env) => env,
+            Err(err) => {
+                warnings.push(ui_format!(
+                    "解析模型路由环境失败：{err}",
+                    "Could not resolve model route env: {err}"
+                ));
+                return;
+            }
+        };
+        let mut resolved =
+            match loaded.resolve_llm_router_with_cli(env, self.config.llm_override.clone()) {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    warnings.push(ui_format!(
+                        "刷新模型路由失败：{err}",
+                        "Could not reload model routes: {err}"
+                    ));
+                    return;
+                }
+            };
+        if let Some(provider) = self.app.provider.as_deref()
+            && let Some(route) = resolved.router.providers.get(provider)
+        {
+            let current_model = self.app.model.as_deref().unwrap_or_default();
+            let keep_model = !current_model.is_empty()
+                && (route.model.as_deref() == Some(current_model)
+                    || route.models.iter().any(|m| m.id == current_model));
+            resolved.active_provider = provider.to_string();
+            resolved.active_model = if keep_model {
+                Some(current_model.to_string())
+            } else {
+                route.default_model_id()
+            };
+        }
+        let active_provider = resolved.active_provider.clone();
+        let active_model = resolved.active_model.clone();
+        if let Err(err) = router.apply_config(resolved.router) {
+            warnings.push(ui_format!(
+                "应用模型路由失败：{err}",
+                "Could not apply model routes: {err}"
+            ));
+            return;
+        }
+        if let Ok(llm) = self.ctx.llm() {
+            llm.set_default_provider(Some(active_provider.clone()));
+            self.app.providers = llm.provider_infos();
+        }
+        self.app.provider = Some(active_provider);
+        self.app.model = active_model;
+        self.app.revisions.bump_welcome();
+        summary.push(ui_format!(
+            "模型：{}",
+            "models: {}",
+            self.app.active_model_label()
+        ));
+    }
+
+    fn apply_skills_reload(
+        &mut self,
+        loaded: &LoadedMizarConfig,
+        settings_valid: bool,
+        summary: &mut Vec<String>,
+    ) {
+        self.app.revisions.skills = self.app.revisions.skills.wrapping_add(1);
+        if let Some(registry) = self.ctx.get::<SkillRegistry>("skills") {
+            if settings_valid {
+                let skills = loaded.settings.skills.as_ref();
+                registry.apply_provider_settings(&SkillProviderSettings {
+                    custom_skill_dirs: skills.map(|s| s.custom_dirs.clone()).unwrap_or_default(),
+                    bundled_skill_dir: skills.and_then(|s| s.bundled_dir.clone()),
+                });
+                registry.set_catalog_description_max_length(
+                    skills
+                        .and_then(|s| s.catalog_description_max_length)
+                        .unwrap_or(DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH),
+                );
+            }
+            registry.invalidate_cache();
+            summary.push(ui_text("技能", "skills").to_string());
+        } else {
+            summary.push(ui_text("技能：未启用", "skills: disabled").to_string());
+        }
+    }
+
+    fn apply_instructions_reload(
+        &mut self,
+        loaded: &LoadedMizarConfig,
+        settings_valid: bool,
+        summary: &mut Vec<String>,
+        warnings: &mut Vec<String>,
+    ) {
+        if let Some(instructions) = self.ctx.get::<AgentInstructions>("agentInstructions") {
+            let warnings_out = if settings_valid {
+                let mut config = InstructionsConfig::new(self.app.workspace.clone());
+                config.mizar_home = loaded.global_dir.clone();
+                config.include_default_global = !loaded.isolated;
+                if let Some(inst) = &loaded.settings.instructions {
+                    if let Some(v) = inst.enabled {
+                        config.enabled = v;
+                    }
+                    if let Some(v) = &inst.candidates {
+                        config.candidates.clone_from(v);
+                    }
+                    if let Some(v) = &inst.local_candidates {
+                        config.local_candidates.clone_from(v);
+                    }
+                    if let Some(v) = &inst.project_root_markers {
+                        config.project_root_markers.clone_from(v);
+                    }
+                    if let Some(v) = inst.max_bytes {
+                        config.max_bytes = v;
+                    }
+                    if let Some(v) = inst.max_source_bytes {
+                        config.max_source_bytes = v;
+                    }
+                }
+                instructions.reload_with_config(config)
+            } else {
+                instructions.reload()
+            };
+            for warning in warnings_out {
+                warnings.push(format!("instructions: {warning}"));
+            }
+            summary.push(ui_text("指令", "instructions").to_string());
+        } else {
+            summary.push(ui_text("指令：未启用", "instructions: disabled").to_string());
+        }
+    }
+
+    fn apply_model_prompts_reload(
+        &mut self,
+        module_changed: &HashSet<String>,
+        summary: &mut Vec<String>,
+        warnings: &mut Vec<String>,
+    ) {
+        if module_changed.contains("model-prompts") {
+            summary.push(
+                ui_text("模型提示词：模块已切换", "model prompts: module toggled").to_string(),
+            );
+            return;
+        }
+        match self.ctx.model_prompts() {
+            Ok(prompts) => {
+                for warning in prompts.reload() {
+                    warnings.push(format!("model-prompts: {warning}"));
+                }
+                summary.push(ui_text("模型提示词", "model prompts").to_string());
+            }
+            Err(_) => {
+                summary.push(ui_text("模型提示词：未启用", "model prompts: disabled").to_string());
+            }
+        }
+    }
+
+    fn apply_mcp_reload(
+        &mut self,
+        module_changed: &HashSet<String>,
+        summary: &mut Vec<String>,
+        _warnings: &mut Vec<String>,
+    ) {
+        if module_changed.contains("mcp") {
+            summary.push(ui_text("MCP：模块已切换", "MCP: module toggled").to_string());
+            return;
+        }
+        let Some(manager) = self.ctx.get::<McpManager>("mcp") else {
+            summary.push(ui_text("MCP：未启用", "MCP: disabled").to_string());
+            return;
+        };
+        if self
+            .config
+            .mcp_reload_in_flight
+            .swap(true, Ordering::SeqCst)
+        {
+            let msg = ui_text("MCP：正在重连，请稍候", "MCP: already reconnecting").to_string();
+            self.app.set_flash(format!("⏳ {msg}"));
+            summary.push(msg);
+            return;
+        }
+        let loading = ui_text("MCP：正在后台重连…", "MCP: reconnecting in background…").to_string();
+        self.app.set_flash(format!("⏳ {loading}"));
+        self.app
+            .push_notice(NoticeLevel::Info, format!("⏳ {loading}"));
+        summary.push(ui_text("MCP：重连中", "MCP: reconnecting").to_string());
+        let tx = self.loop_tx.clone();
+        let in_flight = Arc::clone(&self.config.mcp_reload_in_flight);
+        self.system_jobs.spawn(async move {
+            struct FlagGuard(Arc<AtomicBool>);
+            impl Drop for FlagGuard {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            let _guard = FlagGuard(in_flight);
+            let (level, notice, flash) = match manager.reload().await {
+                Ok(report) if !report.config_errors.is_empty() => {
+                    let mut text = ui_text(
+                        "MCP：配置解析失败，保留当前连接",
+                        "MCP: config parse failed, kept current connections",
+                    )
+                    .to_string();
+                    for error in &report.config_errors {
+                        text.push_str(&format!("\n⚠ mcp: {error}"));
+                    }
+                    (NoticeLevel::Warn, text.clone(), format!("⚠ {text}"))
+                }
+                Ok(report) => {
+                    let connected = report
+                        .statuses
+                        .iter()
+                        .filter(|s| matches!(s.state, McpConnectionState::Connected { .. }))
+                        .count();
+                    let failed = report
+                        .statuses
+                        .iter()
+                        .filter(|s| matches!(s.state, McpConnectionState::Failed(_)))
+                        .count();
+                    let text = ui_format!(
+                        "MCP：{connected} 已连接，{failed} 失败",
+                        "MCP: {connected} connected, {failed} failed"
+                    )
+                    .to_string();
+                    (NoticeLevel::Info, format!("✓ {text}"), format!("✓ {text}"))
+                }
+                Err(err) => {
+                    let text =
+                        ui_format!("MCP 刷新失败：{err}", "MCP reload failed: {err}").to_string();
+                    (NoticeLevel::Warn, format!("⚠ {text}"), format!("⚠ {text}"))
+                }
+            };
+            let _ = tx.send(LoopClientMsg::Bus(UiEvent::Notice {
+                level,
+                text: notice,
+            }));
+            let _ = tx.send(LoopClientMsg::Bus(UiEvent::Flash(flash)));
+            let _ = tx.send(LoopClientMsg::Bus(UiEvent::ToolsUpdated));
+        });
+    }
+}

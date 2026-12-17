@@ -55,7 +55,7 @@
 
 | 操作 | 可观测结果 |
 | --- | --- |
-| 查看 CLI 帮助、ACP `thought_level`、TUI `/effort`、Tab 轮换及 `/settings`。再向各入口和 Bridge `turn.run`、`llm.complete` 显式传入 `minimal`。 | 可选档位为 `off`、`low`、`medium`、`high`、`xhigh`、`max`，可按模型能力缩减。`minimal` 被拒绝。`--minimal` 仍可选择精简工具集。 |
+| 查看 CLI 帮助、ACP `thought_level`、TUI `/effort`、Shift+Tab 轮换及 `/settings`。再向各入口和 Bridge `turn.run`、`llm.complete` 显式传入 `minimal`。 | 可选档位为 `off`、`low`、`medium`、`high`、`xhigh`、`max`，可按模型能力缩减。`minimal` 被拒绝。`--minimal` 仍可选择精简工具集。 |
 | 用 `exec --provider second --model B --reasoning-effort off` 完成一轮，再分别用 `exec -s <id>`、`exec -c` 继续，带上 `--ndjson --trace-out <path>`。让 A 缺少凭据后重复恢复。 | 历史消息完整，`session` 事件、导出轨迹和实际请求均指向第二个供应商的 B。请求省略 `reasoning`。A 的凭据不影响恢复。 |
 | 用 `-s` 恢复时仅指定 `--reasoning-effort medium`，再用 `-c` 恢复并显式选 C 和 `off`。分别从 TUI 与 ACP 恢复该会话。 | 首次仍请求 B，发送 `medium`。随后请求 C，界面显示 `off`，实际发送 `low`。换到未声明 `off` 映射的 A 并选择 `off`，实际发送 `none`。 |
 | 让保存的供应商不可用，再次用 `exec -s <id>` 恢复。 | 返回启动错误，默认供应商未收到请求。显式传入可用的 `--provider` 与 `--model` 可以继续。 |
@@ -360,6 +360,12 @@
 | 全局禁用 tui-clipboard，项目禁用 skills。在 TUI 的 `/settings` 里关闭 trajectory，再重启。移走项目设置文件后重复。 | 面板先显示项目路径，项目仅新增 trajectory，全局原样保留。无项目文件时显示全局路径，写回仍保留宿主扩展 ID。 |
 | 项目内准备包含唯一文本的 `note.txt`，用 `mizar exec` 向本地回放端点发送含 `@note.txt` 的提示。再在项目设置中加入 `disabledPlugins: ["file-mentions"]` 重试。 | 首次请求包含文件内容，禁用后只保留原始引用，不再注入文件内容。 |
 | 本地回放分别发出合法编辑数组、顶层 oldText/newText 和空数组，再用 Codemode 连续两次调用 store/load。 | 只有合法编辑改变文件；两次脚本在同一会话共享已提交的值。 |
+
+### /reload 全量刷新（Computer Use + Agent）
+
+- **前置**：在临时工作区准备含 `AGENTS.md`、项目 `.agents/skills/<name>/SKILL.md`、`.mizar/mcp.json`、`settings.json` 的目录；Computer Use 在真实终端启动 `mizar --mock --isolated`，Agent 另用可控本地回放端点与正常路由启动一次。
+- **操作**：唤醒生成或本地 Bash 期间输入 `/reload`；空闲后修改指令正文、增删技能、切换 MCP 服务、改主题、`toolsPreset`、`restrictToWorkspace`、`codemode` / `toolSearch` / `jobs` 配置与 `disabledPlugins`，再运行 `/reload`，随后分别检查 `/instructions`、`/skills list`、`/mcp`、`/tools` 与主题显示；用 `--no-mentions` 或 `--read-only` 启动后编辑重叠的 `disabledPlugins` / 字段并删除字段；写入坏 `mcp.json`；正常路由下改 `models.json` 后再次 `/reload` 并切模型。
+- **可观测结果**：有任务执行时提示等待且不中断任务；空闲时立即提示 MCP 后台重连并出现「已刷新」摘要，期间界面仍可输入与重绘，完成后再报告连接结果；指令字节数、技能列表、工具限制、Codemode/工具检索/后台任务配置与模块开关立即反映磁盘修改；字段删除恢复默认值，CLI 启动参数不被 settings.json 覆盖；坏 JSON 保留旧的设置、路由或 MCP 连接并给出告警，不崩溃。
 
 ## Linux 文本控制台的全屏交互（Computer Use + Agent）
 

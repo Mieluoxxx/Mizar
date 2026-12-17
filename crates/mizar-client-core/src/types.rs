@@ -1,4 +1,4 @@
-//! 客户端核心共享契约类型（供 TUI 与桌面端 Merak 复用，零终端/异步运行时依赖）。
+//! 客户端核心共享契约类型（供 TUI 与外围嵌入式宿主复用，零终端/异步运行时依赖）。
 //!
 //! 迁移自 `mizar-tui-ui` 的 `app.rs` / `overlay.rs` / `side_panel.rs` 纯数据契约与辅助方法。
 
@@ -505,7 +505,7 @@ pub struct SidePanelData {
     pub findings: Vec<String>,
 }
 
-/// 由后端异步事件与宿主扩展投递给前端（TUI / Merak）的统一客户端事件。
+/// 由后端异步事件与宿主扩展投递给前端宿主的统一客户端事件。
 #[derive(Debug, Clone)]
 pub enum ClientEvent {
     Status(UiAgentStatus),

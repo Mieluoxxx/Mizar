@@ -1,6 +1,6 @@
 //! 客户端消息排队队列：入队、唯一 ID 出队、草稿交换撤回与选择器游标导航。
 //!
-//! 迁移自 `mizar-tui-ui/src/app.rs` 的排队与选择器语义，供 TUI 与 Merak 共用。
+//! 迁移自 `mizar-tui-ui/src/app.rs` 的排队与选择器语义，供前端无关宿主共用。
 
 use mizar_llm_types::ImageAttachment;
 

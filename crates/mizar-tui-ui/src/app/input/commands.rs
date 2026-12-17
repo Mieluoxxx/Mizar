@@ -203,6 +203,7 @@ impl AppState {
                 AppAction::None
             }
             "settings" | "config" => AppAction::OpenSettings(arg.map(ToString::to_string)),
+            "reload" => AppAction::ReloadRuntime,
             "tools" => AppAction::ShowTools,
             "mcp" => AppAction::ShowMcp,
             "skills" => match arg {

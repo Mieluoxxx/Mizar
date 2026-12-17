@@ -13,7 +13,7 @@ order: 10
 
 | 方式 | 传输协议 | 适用场景 | 核心能力 |
 | :--- | :--- | :--- | :--- |
-| **`mizar bridge` + `@mizar/sdk`** | Stdio NDJSON · JSON-RPC 2.0（`v1.0`） | 桌面端（如 Merak Desktop）、Web 后端、多会话编排 | 30 个正向 RPC、21 个推送事件、反向 `tool.invoke`、每会话目录与 `secretEnv` 隔离、动态路由热重载 |
+| **`mizar bridge` + `@mizar/sdk`** | Stdio NDJSON · JSON-RPC 2.0（`v1.0`） | 外围应用与机器人（如 megrez bot）、Web 后端、多会话编排 | 30 个正向 RPC、21 个推送事件、反向 `tool.invoke`、每会话目录与 `secretEnv` 隔离、动态路由热重载 |
 | **`mizar acp`** | Stdio JSON-RPC 2.0 · 原生 **ACP v2** | Zed、Neovim 等支持 ACP 的 IDE 与编辑器 | 标准会话生命周期、实时 `configOptions`、交互审批、`git_patch` diff、只读终端流、会话级 MCP 隔离 |
 | **`mizar exec`** | 单次进程 CLI（`text` / `json` / `ndjson`） | CI/CD 流水线、批处理脚本 | 分层退出码（`0`/`1`/`2`/`3`/`124`/`130`）与 `--trace-out` 轨迹导出 |
 

@@ -2031,6 +2031,7 @@ dependencies = [
  "mizar-tools",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -2112,6 +2113,7 @@ dependencies = [
  "mizar-bridge",
  "mizar-client",
  "mizar-client-core",
+ "mizar-codemode",
  "mizar-instructions",
  "mizar-jobs",
  "mizar-llm",
@@ -2121,6 +2123,7 @@ dependencies = [
  "mizar-session-title",
  "mizar-skills",
  "mizar-system-prompt",
+ "mizar-tool-search",
  "mizar-tools",
  "mizar-tools-coding",
  "mizar-trajectory",

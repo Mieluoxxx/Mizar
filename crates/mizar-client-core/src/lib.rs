@@ -1,4 +1,4 @@
-//! 跨终端与桌面（Merak）共享的纯客户端契约、排队队列、文件缓存与算法层。
+//! 前端无关的共享纯客户端契约、排队队列、文件缓存与算法层。
 //!
 //! 本 crate 严禁引入 `tokio`、`cordis`、`reqwest`、`rquickjs`、`ratatui` 或 `termina`。
 

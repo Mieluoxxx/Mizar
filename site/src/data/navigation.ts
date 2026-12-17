@@ -88,8 +88,8 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'Workbench',
         },
         description: {
-          zh: '全屏 TUI、Mermaid 6 类图表预览、中断恢复与步间 Steer、!/!! 本地 Bash、快捷键与全部 24 个斜杠命令。',
-          en: 'Fullscreen TUI, 6 Mermaid diagram previews, interrupted-turn resume & in-turn steer, !/!! local Bash, keybindings, and all 24 slash commands.',
+          zh: '全屏 TUI、Mermaid 6 类图表预览、中断恢复与步间 Steer、!/!! 本地 Bash、快捷键与全部 25 个斜杠命令。',
+          en: 'Fullscreen TUI, 6 Mermaid diagram previews, interrupted-turn resume & in-turn steer, !/!! local Bash, keybindings, and all 25 slash commands.',
         },
       },
     ],

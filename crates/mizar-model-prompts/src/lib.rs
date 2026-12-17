@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use cordis::{BoxFuture, Context, CordisError, Service};
 use mizar_system_prompt::{PromptSection, SystemPrompt};
@@ -70,13 +70,18 @@ pub struct ModelPromptEntry {
     pub rendered: String,
 }
 
-/// 启动期静态加载的模型特化提示词服务。
-pub struct ModelPrompts {
-    config: ModelPromptsConfig,
-    prompt_dir: Option<PathBuf>,
+#[derive(Default)]
+struct LoadedModelPrompts {
     /// 已按 `id.len()` 降序、`id` 字典序升序预排，首个命中即最长匹配。
     entries: Vec<ModelPromptEntry>,
     warnings: Vec<String>,
+}
+
+/// 运行期可重载的模型特化提示词服务，`/reload` 时重新扫描用户目录。
+pub struct ModelPrompts {
+    config: ModelPromptsConfig,
+    prompt_dir: Option<PathBuf>,
+    loaded: RwLock<LoadedModelPrompts>,
 }
 
 impl ModelPrompts {
@@ -88,20 +93,40 @@ impl ModelPrompts {
         self.prompt_dir.as_deref()
     }
 
-    pub fn entries(&self) -> &[ModelPromptEntry] {
-        &self.entries
+    pub fn entries(&self) -> Vec<ModelPromptEntry> {
+        self.loaded.read().unwrap().entries.clone()
     }
 
-    pub fn warnings(&self) -> &[String] {
-        &self.warnings
+    pub fn warnings(&self) -> Vec<String> {
+        self.loaded.read().unwrap().warnings.clone()
     }
 
     /// 按最长匹配覆盖策略查找命中指定模型 ID 的提示词条目。
-    pub fn match_model(&self, model: &str) -> Option<&ModelPromptEntry> {
+    pub fn match_model(&self, model: &str) -> Option<ModelPromptEntry> {
         let normalized = normalize_model_id(model)?;
-        self.entries
+        self.loaded
+            .read()
+            .unwrap()
+            .entries
             .iter()
             .find(|entry| matches_model_prefix(&entry.id, &normalized))
+            .cloned()
+    }
+
+    pub fn reload(&self) -> Vec<String> {
+        if !self.config.enabled {
+            return Vec::new();
+        }
+        let (entries, warnings) = load_prompt_entries(
+            self.config.include_builtins,
+            self.prompt_dir.as_deref(),
+            self.config.max_file_bytes,
+        );
+        *self.loaded.write().unwrap() = LoadedModelPrompts {
+            entries,
+            warnings: warnings.clone(),
+        };
+        warnings
     }
 }
 
@@ -121,8 +146,7 @@ impl Service for ModelPrompts {
             return Ok(Arc::new(Self {
                 config,
                 prompt_dir: None,
-                entries: Vec::new(),
-                warnings: Vec::new(),
+                loaded: RwLock::default(),
             }));
         }
 
@@ -143,15 +167,14 @@ impl Service for ModelPrompts {
         Ok(Arc::new(Self {
             config,
             prompt_dir,
-            entries,
-            warnings,
+            loaded: RwLock::new(LoadedModelPrompts { entries, warnings }),
         }))
     }
 
     fn init(self: Arc<Self>, ctx: &Context) -> BoxFuture<'static, Result<(), CordisError>> {
         let ctx_clone = ctx.clone();
         Box::pin(async move {
-            if !self.config.enabled || self.entries.is_empty() {
+            if !self.config.enabled {
                 return Ok(());
             }
 
@@ -167,7 +190,7 @@ impl Service for ModelPrompts {
                             move |render_ctx| {
                                 let svc = weak.upgrade()?;
                                 let model = render_ctx.model?;
-                                svc.match_model(model).map(|entry| entry.rendered.clone())
+                                svc.match_model(model).map(|entry| entry.rendered)
                             },
                         ))))
                     })?;

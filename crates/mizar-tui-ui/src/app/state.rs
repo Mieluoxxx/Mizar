@@ -108,6 +108,7 @@ pub enum AppAction {
     ShowInstructions,
     OpenSkillPicker,
     OpenSettings(Option<String>),
+    ReloadRuntime,
     ApplySetting {
         key: String,
         value: String,

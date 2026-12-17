@@ -61,6 +61,41 @@ pub struct HostConfig {
     pub diagnostics: Vec<HostDiagnostic>,
 }
 
+pub fn approval_requested(opts: &HostOptions, ui: Option<&crate::config::UiSettings>) -> bool {
+    opts.approve.unwrap_or_else(|| {
+        ui.and_then(|ui| ui.approval_mode.as_deref())
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("ask"))
+    })
+}
+
+pub fn cli_disabled_plugins(opts: &HostOptions) -> Vec<String> {
+    let mut out = Vec::new();
+    let read_only = opts.preset == Some(CodingToolsPreset::ReadOnly);
+    if read_only {
+        out.push("local-bash".to_string());
+        out.push("codemode".to_string());
+        if opts.only_mcp.is_empty() {
+            out.push("mcp".to_string());
+        }
+    }
+    if opts.no_mentions {
+        out.push("file-mentions".to_string());
+    }
+    if opts.no_mcp {
+        out.push("mcp".to_string());
+    }
+    if opts.no_codemode {
+        out.push("codemode".to_string());
+    }
+    if opts.no_skills {
+        out.push("skills".to_string());
+    }
+    if opts.no_instructions {
+        out.push("instructions".to_string());
+    }
+    crate::config::normalize_disabled_plugins(out)
+}
+
 pub fn assemble_host(
     workspace: &Path,
     profile: HostProfile,
@@ -96,7 +131,7 @@ pub fn assemble_host(
         if opts.isolated || opts.no_persist {
             spine.sessions_dir = None;
         }
-        apply_resources(&mut spine, opts);
+        apply_resources(&mut spine, &loaded, opts);
         spine.agent.max_steps = opts.max_steps.or(spine.agent.max_steps);
         spine.agent.max_tokens = opts.max_tokens.or(spine.agent.max_tokens);
         spine.agent.reasoning_effort = opts.llm.reasoning_effort.or(spine.agent.reasoning_effort);
@@ -106,15 +141,8 @@ pub fn assemble_host(
     if !matches!(profile, HostProfile::InteractiveTui | HostProfile::Acp) {
         spine.session_title = None;
     }
-    let ask = profile != HostProfile::Bridge
-        && opts.approve.unwrap_or_else(|| {
-            loaded
-                .settings
-                .ui
-                .as_ref()
-                .and_then(|ui| ui.approval_mode.as_deref())
-                .is_some_and(|s| s.trim().eq_ignore_ascii_case("ask"))
-        });
+    let ask =
+        profile != HostProfile::Bridge && approval_requested(opts, loaded.settings.ui.as_ref());
     if ask {
         spine.disabled_plugins.retain(|s| s != "approval-gate");
     }
@@ -155,17 +183,36 @@ pub fn assemble_host(
     })
 }
 
-fn apply_resources(spine: &mut AgentSpineConfig, opts: &HostOptions) {
-    let AgentToolsMode::Coding { coding, mcp, .. } = &mut spine.tools_mode else {
-        return;
-    };
-    if let Some(preset) = opts.preset {
-        coding.preset = preset;
+#[derive(Debug, Clone)]
+pub struct ResolvedToolSettings {
+    pub preset: CodingToolsPreset,
+    pub include_tools: Option<Vec<String>>,
+    pub exclude_tools: Vec<String>,
+    pub enable_tools: Vec<String>,
+    pub read_only: bool,
+    pub auto_enable_codemode: bool,
+}
+
+pub fn resolve_tool_settings(
+    loaded: &LoadedMizarConfig,
+    opts: &HostOptions,
+) -> ResolvedToolSettings {
+    let mut preset = CodingToolsPreset::default();
+    if let Some(raw) = loaded.settings.tools_preset.as_deref() {
+        preset = match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => CodingToolsPreset::All,
+            "minimal" | "minimal-coding" => CodingToolsPreset::MinimalCoding,
+            "read-only" | "readonly" => CodingToolsPreset::ReadOnly,
+            _ => preset,
+        };
     }
-    let read_only = coding.preset == CodingToolsPreset::ReadOnly;
-    if !opts.only_mcp.is_empty() {
-        mcp.only_servers = Some(opts.only_mcp.clone());
+    if let Some(cli_preset) = opts.preset {
+        preset = cli_preset;
     }
+    let read_only = preset == CodingToolsPreset::ReadOnly;
+    let mut include_tools = loaded.settings.tools.clone();
+    let mut exclude_tools = loaded.settings.exclude_tools.clone();
+    let mut enable_tools = Vec::new();
     if opts
         .tools
         .first()
@@ -174,19 +221,19 @@ fn apply_resources(spine: &mut AgentSpineConfig, opts: &HostOptions) {
         for modifier in &opts.tools {
             let name = &modifier[1..];
             if modifier.starts_with('+') {
-                spine.enable_tools.push(name.to_owned());
+                enable_tools.push(name.to_owned());
             } else {
-                spine.exclude_tools.push(name.to_owned());
+                exclude_tools.push(name.to_owned());
             }
         }
     } else if !opts.tools.is_empty() {
-        spine.include_tools = Some(opts.tools.clone());
+        include_tools = Some(opts.tools.clone());
     }
     if read_only {
         let mut allowed: Vec<_> = ["read", "grep", "find", "handoff"]
             .into_iter()
             .filter(|name| {
-                spine.include_tools.as_ref().is_none_or(|patterns| {
+                include_tools.as_ref().is_none_or(|patterns| {
                     patterns
                         .iter()
                         .any(|p| mizar_llm::wildcard_matches(p, name))
@@ -199,22 +246,53 @@ fn apply_resources(spine: &mut AgentSpineConfig, opts: &HostOptions) {
                 .iter()
                 .map(|s| format!("{}__*", mizar_mcp::config::mcp_namespace(s))),
         );
-        spine.include_tools = Some(allowed);
-        spine.disabled_plugins.push("local-bash".into());
+        include_tools = Some(allowed);
     }
-    spine
-        .exclude_tools
-        .extend(opts.exclude_tools.iter().cloned());
+    exclude_tools.extend(opts.exclude_tools.iter().cloned());
+    ResolvedToolSettings {
+        preset,
+        include_tools,
+        exclude_tools,
+        enable_tools,
+        read_only,
+        auto_enable_codemode: !(read_only || opts.no_codemode),
+    }
+}
+
+fn apply_resources(spine: &mut AgentSpineConfig, loaded: &LoadedMizarConfig, opts: &HostOptions) {
+    let resolved = resolve_tool_settings(loaded, opts);
+    {
+        let AgentToolsMode::Coding { coding, mcp, .. } = &mut spine.tools_mode else {
+            return;
+        };
+        if !opts.only_mcp.is_empty() {
+            mcp.only_servers = Some(opts.only_mcp.clone());
+        }
+        coding.preset = resolved.preset;
+        mcp.auto_enable_codemode = resolved.auto_enable_codemode;
+    }
+    spine.include_tools = resolved.include_tools;
+    spine.exclude_tools = resolved.exclude_tools;
+    for name in resolved.enable_tools {
+        if !spine.enable_tools.contains(&name) {
+            spine.enable_tools.push(name);
+        }
+    }
+    if resolved.read_only {
+        spine.disabled_plugins.push("local-bash".into());
+        if !opts.no_codemode {
+            spine.disabled_plugins.push("codemode".into());
+        }
+        if !opts.no_mcp && opts.only_mcp.is_empty() {
+            spine.disabled_plugins.push("mcp".into());
+        }
+    }
     if opts.no_mentions {
         spine.disabled_plugins.push("file-mentions".into());
     }
-    mcp.auto_enable_codemode &= !(read_only || opts.no_codemode);
     for (id, blocked) in [
-        (
-            "mcp",
-            opts.no_mcp || (read_only && opts.only_mcp.is_empty()),
-        ),
-        ("codemode", read_only || opts.no_codemode),
+        ("mcp", opts.no_mcp),
+        ("codemode", opts.no_codemode),
         ("skills", opts.no_skills),
         ("instructions", opts.no_instructions),
     ] {

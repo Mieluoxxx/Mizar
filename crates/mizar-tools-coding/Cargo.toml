@@ -23,7 +23,7 @@ memchr = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 similar = { workspace = true }
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "sync", "time"] }
 tokio-util = { workspace = true }
 unicode-normalization = { workspace = true }
 mizar-jobs = { workspace = true }

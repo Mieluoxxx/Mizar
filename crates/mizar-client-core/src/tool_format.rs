@@ -1,6 +1,6 @@
 //! 客户端纯展示格式化与摘要工具函数（参数/结果摘要、家目录缩写、Diff 统计、Token 格式化等）。
 //!
-//! 迁移自 `mizar-tui-ui/src/app.rs`，供 TUI 与 Merak 共用。
+//! 迁移自 `mizar-tui-ui/src/app.rs`，供前端无关宿主共用。
 
 use crate::{ui_format, ui_text};
 use std::fmt::Write as _;

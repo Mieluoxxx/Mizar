@@ -1,6 +1,6 @@
 //! 前端无关的 Mizar 客户端宿主运行时与官方扩展插件集。
 //!
-//! 供 `mizar-tui` 与桌面端（Merak）共同复用，严禁引入 `ratatui`、`termina` 或 `mizar-tui-ui`。
+//! 供 `mizar-tui` 与外围嵌入式宿主共同复用，严禁引入 `ratatui`、`termina` 或 `mizar-tui-ui`。
 
 pub mod approval;
 pub mod events;

@@ -5,13 +5,13 @@ use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
 use cordis::Context;
 
 use crate::frontmatter::{ParsedSkillFile, parse_skill_markdown};
-use crate::registry::{BoxFuture, SkillProvider, SkillProviderUpdate};
+use crate::registry::{BoxFuture, SkillProvider, SkillProviderSettings, SkillProviderUpdate};
 use crate::types::{
     BUNDLED_SKILL_RANK, SkillCandidate, SkillDefinition, SkillLookupOptions,
     SkillProviderObservation, SkillResourceBase, SkillSource, SkillSummary,
@@ -151,7 +151,8 @@ struct DiscoveredSkill {
 #[derive(Clone)]
 pub struct FilesystemSkillProvider {
     ctx: Context,
-    config: FilesystemSkillConfig,
+    provider_name: String,
+    config: Arc<RwLock<FilesystemSkillConfig>>,
     default_cwd: Option<PathBuf>,
     headers: Arc<Mutex<FileCache>>,
 }
@@ -160,13 +161,15 @@ impl FilesystemSkillProvider {
     pub fn new(ctx: Context, config: FilesystemSkillConfig, default_cwd: Option<PathBuf>) -> Self {
         Self {
             ctx,
-            config,
+            provider_name: config.provider_name.clone(),
+            config: Arc::new(RwLock::new(config)),
             default_cwd,
             headers: Arc::default(),
         }
     }
 
     fn resolve_roots(&self, cwd: Option<&Path>) -> Vec<SkillRoot> {
+        let config = self.config.read().unwrap();
         let mut roots = Vec::new();
         let mut seen_paths = HashSet::new();
         let mut push_root =
@@ -180,17 +183,14 @@ impl FilesystemSkillProvider {
                 }
             };
 
-        let agents_skills_dir = self
-            .config
+        let agents_skills_dir = config
             .include_default_roots
-            .then(|| {
-                resolve_agents_home(self.config.agents_home.as_deref()).map(|h| h.join("skills"))
-            })
+            .then(|| resolve_agents_home(config.agents_home.as_deref()).map(|h| h.join("skills")))
             .flatten();
         let user_agents_key = agents_skills_dir.as_deref().map(canonical_or_raw);
 
         let effective_cwd = cwd.or(self.default_cwd.as_deref());
-        if self.config.include_default_roots
+        if config.include_default_roots
             && let Some(dir) = effective_cwd
         {
             let abs_cwd = canonical_or_raw(dir);
@@ -210,18 +210,18 @@ impl FilesystemSkillProvider {
             }
         }
 
-        for dir in &self.config.custom_skill_dirs {
+        for dir in &config.custom_skill_dirs {
             push_root(dir.clone(), SkillSource::Custom, CUSTOM_RANK, None);
         }
 
-        if self.config.include_user_roots
+        if config.include_user_roots
             && let Some(path) = agents_skills_dir
         {
             push_root(path, SkillSource::UserAgents, USER_AGENTS_RANK, None);
         }
 
-        let bundled = self.config.bundled_skill_dir.clone().or_else(|| {
-            self.config
+        let bundled = config.bundled_skill_dir.clone().or_else(|| {
+            config
                 .include_default_roots
                 .then(|| std::env::var("MIZAR_BUNDLED_SKILL_DIR").ok())
                 .flatten()
@@ -248,7 +248,7 @@ impl FilesystemSkillProvider {
             when_to_use: parsed.when_to_use.clone(),
             invocation: parsed.invocation,
             source: locator.source.clone(),
-            provider: self.config.provider_name.clone(),
+            provider: self.provider_name.clone(),
             resource_base: Some(SkillResourceBase::Directory {
                 path: locator.directory.clone(),
             }),
@@ -500,7 +500,23 @@ where
 
 impl SkillProvider for FilesystemSkillProvider {
     fn name(&self) -> &str {
-        &self.config.provider_name
+        &self.provider_name
+    }
+
+    fn apply_settings(&self, settings: &SkillProviderSettings) -> bool {
+        let mut config = self.config.write().unwrap();
+        let changed = config.custom_skill_dirs != settings.custom_skill_dirs
+            || config.bundled_skill_dir != settings.bundled_skill_dir;
+        if changed {
+            config
+                .custom_skill_dirs
+                .clone_from(&settings.custom_skill_dirs);
+            config
+                .bundled_skill_dir
+                .clone_from(&settings.bundled_skill_dir);
+            self.headers.lock().unwrap().clear();
+        }
+        changed
     }
 
     fn fingerprint(

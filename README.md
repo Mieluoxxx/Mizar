@@ -108,7 +108,7 @@ cargo run -p mizar-tui --bin mizar -- --mock --read-only
 - **MCP & on-demand `codemode`**: Connect stdio and Streamable HTTP/SSE MCP servers (including resources) via `mcp.json`, discover lazily via BM25 `tool_search`, or chain/filter tools inside an isolated `rquickjs` sandbox (`api()`, `print()`, `console.log()`, transactional `store()`/`load()`, and structured failure receipts with archived logs).
 
 ### Terminal-Native Workbench & Built-In Profiler
-- Fullscreen TUI built on `ratatui` + sync `termina`, featuring virtualized Markdown, native `flowchart TD` Mermaid previews (`F3` toggle source/preview, `F4` copy source), paired OSC 8 clickable hyperlinks, pane-scoped mouse selection with bidirectional auto-scroll & `Shift+Click`, tabbed `?` / `/help` quick reference, `!` / `!!` local Bash, `@file` fuzzy mentions, 6 built-in themes, and 24 slash commands including `/jobs`.
+- Fullscreen TUI built on `ratatui` + sync `termina`, featuring virtualized Markdown, native `flowchart TD` Mermaid previews (`F3` toggle source/preview, `F4` copy source), paired OSC 8 clickable hyperlinks, pane-scoped mouse selection with bidirectional auto-scroll & `Shift+Click`, tabbed `?` / `/help` quick reference, `!` / `!!` local Bash, `@file` fuzzy mentions, 6 built-in themes, and 25 slash commands including `/jobs` and `/reload`.
 - Real-time calibrated TPS throughput ledger, `/tree` lossless session branching, and `/trace` (`Ctrl+T`) full-screen 3-lane profiler (WaveBand + Timeline/Hotspots + Inspector).
 
 ### Multi-Session Isolation, Persistence & Security

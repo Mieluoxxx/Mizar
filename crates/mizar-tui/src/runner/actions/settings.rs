@@ -98,6 +98,8 @@ impl ActionCtx<'_> {
                 && self
                     .config
                     .inherited_disabled_plugins
+                    .read()
+                    .unwrap()
                     .iter()
                     .any(|id| id == plugin_id)
             {

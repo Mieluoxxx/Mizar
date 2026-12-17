@@ -1,6 +1,6 @@
 //! 工作区文件与目录索引缓存（遵守 `.gitignore` 的后台非阻塞刷新与路径直列模式）。
 //!
-//! 迁移自 `mizar-tui-ui/src/overlay.rs`，供 TUI `@` 补全与 Merak 共用。
+//! 迁移自 `mizar-tui-ui/src/overlay.rs`，供 TUI `@` 补全与外围宿主共用。
 
 use std::cmp::Reverse;
 use std::fs::DirEntry;

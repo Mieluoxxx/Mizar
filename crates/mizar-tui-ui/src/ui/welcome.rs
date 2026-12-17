@@ -213,7 +213,7 @@ pub(super) fn build_welcome_section(app: &AppState, width: usize, height: usize)
     lines.push(RenderedLine::hard(Line::raw("")));
     let mut row1_items = vec![
         ("Enter", ui_text("发送/排队", "Send/queue")),
-        ("Tab", ui_text("思考", "Effort")),
+        ("Shift+Tab", ui_text("思考", "Effort")),
         ("Ctrl+L", ui_text("模型", "Model")),
     ];
     if app.features.side_panel {

@@ -440,13 +440,16 @@ fn read_session_uri(
     Ok(ToolOutput::text(output_text).with_details(meta_json))
 }
 
-pub fn create_read_tool(cwd: PathBuf, restrict_to_workspace: bool) -> ToolDefinition {
+pub fn create_read_tool(
+    cwd: PathBuf,
+    restrict_to_workspace: crate::RestrictFlag,
+) -> ToolDefinition {
     create_read_tool_with_sessions(cwd, restrict_to_workspace, None)
 }
 
 pub fn create_read_tool_with_sessions(
     cwd: PathBuf,
-    restrict_to_workspace: bool,
+    restrict_to_workspace: crate::RestrictFlag,
     sessions_slot: Option<SessionsSlot>,
 ) -> ToolDefinition {
     ToolDefinition::async_rich_tool(
@@ -470,6 +473,7 @@ pub fn create_read_tool_with_sessions(
         move |args, call_ctx| {
             let cwd = cwd.clone();
             let sessions_slot = sessions_slot.clone();
+            let restrict_to_workspace = restrict_to_workspace.load(crate::restrict_order());
             async move {
                 let raw_path = args
                     .get("path")

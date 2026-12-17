@@ -10,7 +10,8 @@ pub use schema::is_mcp_input_schema_declarable;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use cordis::{BoxError, BoxFuture, Cleanup, Context, CordisError, Inject, Logger, Service};
 use mizar_image::{
@@ -71,7 +72,7 @@ impl McpPluginConfig {
         }
     }
 
-    fn load_servers(&mut self) -> LoadedMcpConfig {
+    fn load_servers(&self) -> LoadedMcpConfig {
         let mut loaded = if self.load_config_files {
             let global = if self.skip_global_config {
                 None
@@ -93,9 +94,9 @@ impl McpPluginConfig {
             .retain(|entry| !self.servers.contains_key(&entry.name));
         loaded
             .entries
-            .extend(self.servers.drain().map(|(name, config)| LoadedMcpEntry {
-                name,
-                config,
+            .extend(self.servers.iter().map(|(name, config)| LoadedMcpEntry {
+                name: name.clone(),
+                config: config.clone(),
                 source: "programmatic".into(),
             }));
         if let Some(only) = &self.only_servers {
@@ -193,10 +194,18 @@ fn trimmed_non_empty(raw: Option<&str>) -> Option<String> {
         .map(ToString::to_string)
 }
 
+#[derive(Debug, Clone)]
+pub struct McpReloadReport {
+    pub statuses: Vec<McpServerStatus>,
+    pub config_errors: Vec<String>,
+}
+
 pub struct McpManager {
     ctx: Context,
-    config: LoadedMcpConfig,
-    publishers: HashMap<String, Arc<mizar_tools::NamespacePublisher>>,
+    config: Mutex<LoadedMcpConfig>,
+    plugin_config: McpPluginConfig,
+    auto_enable_codemode: AtomicBool,
+    publishers: Mutex<HashMap<String, Arc<mizar_tools::NamespacePublisher>>>,
     workspace: PathBuf,
     background_connect: bool,
     servers: Mutex<HashMap<String, ConnectedServer>>,
@@ -206,6 +215,7 @@ pub struct McpManager {
     connect_cancel: CancellationToken,
     phase: Mutex<McpManagerPhase>,
     ready_notify: Arc<tokio::sync::Notify>,
+    servers_section: Arc<RwLock<Option<String>>>,
 }
 
 impl McpManager {
@@ -236,7 +246,8 @@ impl McpManager {
             }
             let pending = {
                 let statuses = self.statuses.lock().unwrap();
-                self.config.entries.iter().any(|e| {
+                let config = self.config.lock().unwrap();
+                config.entries.iter().any(|e| {
                     e.config.enabled
                         && names.contains(&e.name)
                         && statuses
@@ -253,27 +264,29 @@ impl McpManager {
 
     /// 只阻塞直接声明；显式白名单也可将间接工具提升为直接声明。
     pub async fn wait_for_initial_catalog(&self, include: Option<&[String]>) {
-        let names = self
-            .config
-            .entries
-            .iter()
-            .filter(|e| {
-                if !e.config.enabled {
-                    return false;
-                }
-                let direct = e.config.uses_exposure(McpExposure::Direct);
-                let prefix = format!("{}__", mcp_namespace(&e.name));
-                include.map_or(direct, |patterns| {
-                    patterns.iter().any(|p| {
-                        let head = p.split('*').next().unwrap_or_default();
-                        (p.starts_with("mcp__")
-                            && (head.starts_with(&prefix) || prefix.starts_with(head)))
-                            || (direct && matches_global_mcp_pattern(p))
+        let names = {
+            let config = self.config.lock().unwrap();
+            config
+                .entries
+                .iter()
+                .filter(|e| {
+                    if !e.config.enabled {
+                        return false;
+                    }
+                    let direct = e.config.uses_exposure(McpExposure::Direct);
+                    let prefix = format!("{}__", mcp_namespace(&e.name));
+                    include.map_or(direct, |patterns| {
+                        patterns.iter().any(|p| {
+                            let head = p.split('*').next().unwrap_or_default();
+                            (p.starts_with("mcp__")
+                                && (head.starts_with(&prefix) || prefix.starts_with(head)))
+                                || (direct && matches_global_mcp_pattern(p))
+                        })
                     })
                 })
-            })
-            .map(|e| e.name.clone())
-            .collect::<Vec<_>>();
+                .map(|e| e.name.clone())
+                .collect::<Vec<_>>()
+        };
         if !names.is_empty() {
             self.wait_ready_for(&names).await;
         }
@@ -287,8 +300,11 @@ impl McpManager {
     }
 
     pub fn render_servers_section(&self) -> Option<String> {
-        let indirect: Vec<_> = self
-            .config
+        Self::render_servers_section_for(&self.config.lock().unwrap())
+    }
+
+    fn render_servers_section_for(config: &LoadedMcpConfig) -> Option<String> {
+        let indirect: Vec<_> = config
             .entries
             .iter()
             .filter(|s| {
@@ -370,12 +386,90 @@ impl McpManager {
             self.ready_notify.notify_waiters();
             return;
         }
-        let entries = &self.config.entries;
+        let entries = self.config.lock().unwrap().entries.clone();
+        self.connect_entries(entries).await;
+        {
+            let mut phase = self.phase.lock().unwrap();
+            if *phase == McpManagerPhase::Initializing {
+                *phase = McpManagerPhase::Ready;
+            }
+        }
+        self.ready_notify.notify_waiters();
+    }
 
+    pub fn set_auto_enable_codemode(&self, enabled: bool) {
+        self.auto_enable_codemode.store(enabled, Ordering::SeqCst);
+    }
+
+    pub async fn reload(&self) -> Result<McpReloadReport, String> {
+        let _guard = self.connect_lock.lock().await;
+        if self.is_closing_or_closed() {
+            return Err("MCP manager closed".to_string());
+        }
+        let mut plugin_config = self.plugin_config.clone();
+        plugin_config.auto_enable_codemode = self.auto_enable_codemode.load(Ordering::SeqCst);
+        let mut loaded = plugin_config.load_servers();
+        let config_errors = std::mem::take(&mut loaded.errors);
+        if !config_errors.is_empty() {
+            for err in &config_errors {
+                self.logger().warn(err.clone());
+            }
+            return Ok(McpReloadReport {
+                statuses: self.statuses(),
+                config_errors,
+            });
+        }
+        self.disconnect_all().await;
+        let old_publishers = std::mem::take(&mut *self.publishers.lock().unwrap());
+        if let Ok(tools) = self.ctx.tools() {
+            for (server, publisher) in &old_publishers {
+                tools.unpublish_namespace(&mcp_namespace(server), publisher);
+            }
+        }
+        {
+            let mut config = self.config.lock().unwrap();
+            let auto = loaded.auto_enable_codemode
+                && loaded
+                    .entries
+                    .iter()
+                    .any(|s| s.config.uses_exposure(McpExposure::Codemode));
+            *self.servers_section.write().unwrap() = Self::render_servers_section_for(&loaded);
+            let publishers = match self.ctx.tools() {
+                Ok(tools) => {
+                    tools.set_auto_default_active("codemode", auto.then_some(true));
+                    loaded
+                        .entries
+                        .iter()
+                        .filter(|e| {
+                            e.config.uses_exposure(McpExposure::Codemode)
+                                || e.config.uses_exposure(McpExposure::Deferred)
+                        })
+                        .map(|e| {
+                            (
+                                e.name.clone(),
+                                tools.pending_namespace(mcp_namespace(&e.name)),
+                            )
+                        })
+                        .collect()
+                }
+                Err(_) => HashMap::new(),
+            };
+            *config = loaded;
+            *self.publishers.lock().unwrap() = publishers;
+        }
+        let entries = self.config.lock().unwrap().entries.clone();
+        self.connect_entries(entries).await;
+        Ok(McpReloadReport {
+            statuses: self.statuses(),
+            config_errors,
+        })
+    }
+
+    async fn connect_entries(&self, entries: Vec<LoadedMcpEntry>) {
         {
             let mut st = self.statuses.lock().unwrap();
             st.clear();
-            for entry in entries {
+            for entry in &entries {
                 let state = if entry.config.enabled {
                     McpConnectionState::Connecting
                 } else {
@@ -397,7 +491,7 @@ impl McpManager {
         }
 
         let mut enabled: Vec<_> = entries
-            .iter()
+            .into_iter()
             .filter(|entry| entry.config.enabled)
             .collect();
         let mut pending = tokio::task::JoinSet::new();
@@ -439,12 +533,13 @@ impl McpManager {
                 Err(err) => (err.id(), Err(err.to_string())),
             };
             {
-                let entry = enabled[task_ids.remove(&id).unwrap()];
+                let entry = enabled[task_ids.remove(&id).unwrap()].clone();
                 let result = match result {
                     Ok((client, tools)) => self.publish_server(entry.clone(), client, tools).await,
                     Err(err) => Err(err),
                 };
-                if let Some(publisher) = self.publishers.get(&entry.name) {
+                let publisher = self.publishers.lock().unwrap().get(&entry.name).cloned();
+                if let Some(publisher) = publisher {
                     publisher.send_replace(Some(result.clone()));
                 }
                 if let Err(err) = result
@@ -463,13 +558,25 @@ impl McpManager {
         if !self.is_closing_or_closed() {
             self.sync_resource_tools();
         }
-        {
-            let mut phase = self.phase.lock().unwrap();
-            if *phase == McpManagerPhase::Initializing {
-                *phase = McpManagerPhase::Ready;
-            }
-        }
         self.ready_notify.notify_waiters();
+    }
+
+    async fn disconnect_all(&self) {
+        let res_cleanups: Vec<Cleanup> = self.resource_cleanups.lock().unwrap().drain(..).collect();
+        for c in res_cleanups {
+            run_cleanup(c).await;
+        }
+        let drained: Vec<ConnectedServer> = self
+            .servers
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        for srv in drained {
+            run_cleanup(srv.cleanup).await;
+            srv.client.close().await;
+        }
     }
 
     async fn publish_server(
@@ -608,35 +715,19 @@ impl McpManager {
             *phase = McpManagerPhase::Closing;
         }
         self.connect_cancel.cancel();
-        for publisher in self.publishers.values() {
+        let old_publishers = std::mem::take(&mut *self.publishers.lock().unwrap());
+        for publisher in old_publishers.values() {
             publisher.send_replace(Some(Err("MCP manager closed".into())));
         }
         if let Ok(tools) = self.ctx.tools() {
-            for (server, publisher) in &self.publishers {
+            for (server, publisher) in &old_publishers {
                 tools.unpublish_namespace(&mcp_namespace(server), publisher);
             }
             tools.set_auto_default_active("codemode", None);
         }
         self.ready_notify.notify_waiters();
         let _connect_guard = self.connect_lock.lock().await;
-
-        let res_cleanups: Vec<Cleanup> = self.resource_cleanups.lock().unwrap().drain(..).collect();
-        for c in res_cleanups {
-            run_cleanup(c).await;
-        }
-
-        let drained: Vec<ConnectedServer> = self
-            .servers
-            .lock()
-            .unwrap()
-            .drain()
-            .map(|(_, v)| v)
-            .collect();
-
-        for srv in drained {
-            run_cleanup(srv.cleanup).await;
-            srv.client.close().await;
-        }
+        self.disconnect_all().await;
 
         {
             let mut st = self.statuses.lock().unwrap();
@@ -1009,33 +1100,39 @@ impl Service for McpManager {
         Inject::from(["tools"])
     }
 
-    fn create(ctx: &Context, mut config: Self::Config) -> Result<Arc<Self>, CordisError> {
+    fn create(ctx: &Context, config: Self::Config) -> Result<Arc<Self>, CordisError> {
+        let workspace = config.workspace.clone();
+        let background_connect = config.background_connect;
         let mut loaded = config.load_servers();
         for error in loaded.errors.drain(..) {
             ctx.logger_named("mcp").warn(error);
         }
+        let servers_section = Arc::new(RwLock::new(Self::render_servers_section_for(&loaded)));
+        let publishers = {
+            let tools = ctx.tools()?;
+            loaded
+                .entries
+                .iter()
+                .filter(|e| {
+                    e.config.uses_exposure(McpExposure::Codemode)
+                        || e.config.uses_exposure(McpExposure::Deferred)
+                })
+                .map(|e| {
+                    (
+                        e.name.clone(),
+                        tools.pending_namespace(mcp_namespace(&e.name)),
+                    )
+                })
+                .collect()
+        };
         Ok(Arc::new(Self {
             ctx: ctx.clone(),
-            publishers: {
-                let tools = ctx.tools()?;
-                loaded
-                    .entries
-                    .iter()
-                    .filter(|e| {
-                        e.config.uses_exposure(McpExposure::Codemode)
-                            || e.config.uses_exposure(McpExposure::Deferred)
-                    })
-                    .map(|e| {
-                        (
-                            e.name.clone(),
-                            tools.pending_namespace(mcp_namespace(&e.name)),
-                        )
-                    })
-                    .collect()
-            },
-            config: loaded,
-            workspace: config.workspace,
-            background_connect: config.background_connect,
+            publishers: Mutex::new(publishers),
+            auto_enable_codemode: AtomicBool::new(config.auto_enable_codemode),
+            plugin_config: config,
+            config: Mutex::new(loaded),
+            workspace,
+            background_connect,
             servers: Mutex::new(HashMap::new()),
             statuses: Mutex::new(HashMap::new()),
             resource_cleanups: Mutex::new(Vec::new()),
@@ -1043,6 +1140,7 @@ impl Service for McpManager {
             connect_cancel: CancellationToken::new(),
             phase: Mutex::new(McpManagerPhase::Initializing),
             ready_notify: Arc::new(tokio::sync::Notify::new()),
+            servers_section,
         }))
     }
 
@@ -1058,33 +1156,37 @@ impl Service for McpManager {
                 })))
             })?;
 
-            let auto = self.config.auto_enable_codemode
-                && self
-                    .config
-                    .entries
-                    .iter()
-                    .any(|s| s.config.uses_exposure(McpExposure::Codemode));
+            let auto = {
+                let config = self.config.lock().unwrap();
+                config.auto_enable_codemode
+                    && config
+                        .entries
+                        .iter()
+                        .any(|s| s.config.uses_exposure(McpExposure::Codemode))
+            };
             ctx.tools()?
                 .set_auto_default_active("codemode", auto.then_some(true));
-            if let Some(summary) = self.render_servers_section() {
-                let section = format!("<mcp_servers>\n{summary}\n</mcp_servers>");
-                let fiber = ctx.try_inject(["systemPrompt"], move |c| {
-                    let section = section.clone();
-                    async move {
-                        let sp = c.service::<SystemPrompt>("systemPrompt")?;
-                        c.effect("mcp.servers-section", move || {
-                            Ok::<_, CordisError>(Some(sp.section(PromptSection::new(
-                                "mcp_servers",
-                                35,
-                                move || Some(section.clone()),
-                            ))))
-                        })?;
-                        Ok::<_, CordisError>(())
-                    }
-                })?;
-                if ctx.get::<SystemPrompt>("systemPrompt").is_some() {
-                    fiber.wait_settled().await?;
+            let section_state = Arc::clone(&self.servers_section);
+            let fiber = ctx.try_inject(["systemPrompt"], move |c| {
+                let section_state = Arc::clone(&section_state);
+                async move {
+                    let sp = c.service::<SystemPrompt>("systemPrompt")?;
+                    c.effect("mcp.servers-section", move || {
+                        Ok::<_, CordisError>(Some(sp.section(PromptSection::new(
+                            "mcp_servers",
+                            35,
+                            move || {
+                                section_state.read().unwrap().as_ref().map(|summary| {
+                                    format!("<mcp_servers>\n{summary}\n</mcp_servers>")
+                                })
+                            },
+                        ))))
+                    })?;
+                    Ok::<_, CordisError>(())
                 }
+            })?;
+            if ctx.get::<SystemPrompt>("systemPrompt").is_some() {
+                fiber.wait_settled().await?;
             }
             if mgr_connect.background_connect {
                 tokio::spawn(async move {

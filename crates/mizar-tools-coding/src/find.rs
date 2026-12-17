@@ -198,7 +198,7 @@ async fn run_ignore_walk(
 
 pub fn create_find_tool(
     cwd: PathBuf,
-    restrict_to_workspace: bool,
+    restrict_to_workspace: crate::RestrictFlag,
     managed: bool,
 ) -> ToolDefinition {
     ToolDefinition::async_rich_tool(
@@ -219,6 +219,7 @@ pub fn create_find_tool(
         }),
         move |args, call_ctx| {
             let cwd = cwd.clone();
+            let restrict_to_workspace = restrict_to_workspace.load(crate::restrict_order());
             async move {
                 let pattern = args
                     .get("pattern")

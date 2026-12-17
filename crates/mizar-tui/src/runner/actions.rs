@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use cordis::Context;
+use mizar_client::approval::ApprovalSnapshot;
 use mizar_client::events::{LoopClientMsg, RunController};
 use mizar_client::workspace::{
     WorkspacePanelSnapshot, collect_git_branch_status, collect_mcps_summary, collect_tools_summary,
@@ -20,6 +21,7 @@ use super::terminal_io::ManagedTerminal;
 mod inspect;
 mod paste;
 mod prompt;
+mod reload;
 mod session;
 mod settings;
 
@@ -37,8 +39,11 @@ pub(super) struct ActionCtx<'a> {
     pub(super) paste_jobs: &'a mut PasteJobs,
     pub(super) active_sid: &'a Arc<RwLock<String>>,
     pub(super) loop_tx: &'a mpsc::UnboundedSender<LoopClientMsg>,
+    pub(super) approval_snap: &'a Arc<RwLock<ApprovalSnapshot>>,
+    pub(super) host_ext: &'a mut crate::runner::HostExtensionsRuntime,
     pub(super) task_state: &'a mut RunController,
     pub(super) jobs: &'a mut tokio::task::JoinSet<()>,
+    pub(super) system_jobs: &'a mut tokio::task::JoinSet<()>,
 }
 
 pub(super) fn populate_tools_and_mcps(ctx: &Context, app: &mut AppState) {
@@ -152,6 +157,7 @@ impl ActionCtx<'_> {
             AppAction::OpenSkillPicker => self.open_skill_picker().await,
             AppAction::RefreshSidePanelData => request_panel_refresh(self.app),
             AppAction::OpenSettings(initial_query) => self.open_settings(initial_query),
+            AppAction::ReloadRuntime => self.reload_runtime().await,
             AppAction::ApplySetting { key, value } => self.apply_setting(key, value).await,
             AppAction::SetMouseCapture(enabled) => self.set_mouse_capture(enabled),
             AppAction::OpenUrl(raw_url) => settings::open_external_link(self.app, &raw_url),

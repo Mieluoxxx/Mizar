@@ -43,7 +43,7 @@ impl Default for SettingsViewSnapshot {
     }
 }
 
-/// 内置 Cordis 模块热切换的结构化执行结果，供各端（TUI / Merak）同步各自界面与提示。
+/// 内置 Cordis 模块热切换的结构化执行结果，供各宿主前端同步各自界面与提示。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleToggleOutcome {
     pub ok: bool,
@@ -280,8 +280,8 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
             ui_text("运行", "Run"),
             ui_text("默认思考强度", "Reasoning effort"),
             ui_text(
-                "控制推理模型的思考预算（default 使用模型默认；也可用 Tab 快速循环）",
-                "Use model default or cycle with Tab",
+                "控制推理模型的思考预算（default 使用模型默认；也可用 Shift+Tab 快速循环）",
+                "Use model default or cycle with Shift+Tab",
             ),
             &effort_options,
             current_effort,
