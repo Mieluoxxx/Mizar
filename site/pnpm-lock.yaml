@@ -12,8 +12,8 @@ importers:
         specifier: ^4.3.13
         version: 4.3.14(astro@5.18.2(rollup@4.68.5)(typescript@5.9.3)(yaml@2.9.1))
       '@fontsource/ibm-plex-mono':
-        specifier: ^5.2.8
-        version: 5.3.0
+        specifier: ^5.3.2
+        version: 5.3.2
       astro:
         specifier: ^5.17.1
         version: 5.18.2(rollup@4.68.5)(typescript@5.9.3)(yaml@2.9.1)
@@ -441,8 +441,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@fontsource/ibm-plex-mono@5.3.0':
-    resolution: {integrity: sha512-eTgnZjZEGk1QtD3ZstF+Vclo2HLAni8YMy34/DxllwZvyz1lR/1RF/xTiAquOBO7MvqBx8D2Ig2WCPMVfdZu7Q==}
+  '@fontsource/ibm-plex-mono@5.3.2':
+    resolution: {integrity: sha512-FTiS2Eikv25AeMo5qslJhEAV4VWzREQE37VzgXCd3ekccNCGaegEhJdj+rPTvAIxNbshImF1GzOcLFQR9d6T/w==}
 
   '@img/colour@1.1.0':
     resolution: {integrity: sha512-Td76q7j57o/tLVdgS746cYARfSyxk8iEfRxewL9h4OMzYhbW4TAcppl0mT4eyqXddh6L/jwoM75mo7ixa/pCeQ==}
@@ -2533,7 +2533,7 @@ snapshots:
   '@esbuild/win32-x64@0.27.7':
     optional: true
 
-  '@fontsource/ibm-plex-mono@5.3.0': {}
+  '@fontsource/ibm-plex-mono@5.3.2': {}
 
   '@img/colour@1.1.0':
     optional: true
