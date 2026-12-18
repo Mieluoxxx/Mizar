@@ -191,6 +191,8 @@ impl LlmError {
             LlmErrorCode::InvalidRequest
         } else if matches!(status, Some(408 | 504 | 524)) || contains(&["timeout", "timed out"]) {
             LlmErrorCode::Timeout
+        } else if is_interrupted_stream_message(&lower) {
+            LlmErrorCode::Transport
         } else if is_transient_server_status(status) || is_transient_server_message(&lower) {
             LlmErrorCode::Server
         } else if is_empty_response_error(&lower) {
@@ -343,6 +345,17 @@ fn is_transient_server_status(status: Option<u16>) -> bool {
     // codes such as 501/505/507/511 or unlabelled 500 responses must not be
     // retried blindly.
     matches!(status, Some(502 | 503 | 520 | 521 | 522 | 523 | 529))
+}
+
+fn is_interrupted_stream_message(lower: &str) -> bool {
+    const PATTERNS: &[&str] = &[
+        "ended before it was complete",
+        "stream ended before",
+        "stream ended unexpectedly",
+        "ended prematurely",
+        "unexpected eof",
+    ];
+    contains_any(lower, PATTERNS)
 }
 
 fn is_transient_server_message(lower: &str) -> bool {

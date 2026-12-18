@@ -1362,10 +1362,18 @@ fn annotate_retry_stop_reason(
     if !err.is_retryable() {
         return;
     }
-    let suffix = if progress.has_tool_calls {
+    let is_transport = err.code == LlmErrorCode::Transport;
+    let suffix = if !is_transport && progress.has_tool_calls {
         Some("interrupted after partial tool call; not retried".to_string())
-    } else if progress.has_visible_output {
+    } else if !is_transport && progress.has_visible_output {
         Some("interrupted after partial output; not retried".to_string())
+    } else if is_transport
+        && (progress.has_tool_calls || progress.has_visible_output)
+        && mid_thinking_retries >= max_mid_thinking_retries
+    {
+        Some(format!(
+            "interrupted stream retry limit reached ({mid_thinking_retries}/{max_mid_thinking_retries})"
+        ))
     } else if progress.saw_reasoning_delta && mid_thinking_retries >= max_mid_thinking_retries {
         Some(format!(
             "mid-thinking retry limit reached ({mid_thinking_retries}/{max_mid_thinking_retries})"
@@ -2867,10 +2875,19 @@ impl AgentLoop {
                             .with_http_hints(response_hints),
                     );
                 }
-                let can_replay = !cancel.is_cancelled()
-                    && !progress.has_visible_output
-                    && !progress.has_tool_calls
+                let has_partial_output = progress.has_visible_output || progress.has_tool_calls;
+                let interrupted_stream_retry = error
+                    .as_ref()
+                    .is_some_and(|err| err.code == LlmErrorCode::Transport);
+                let can_replay_overflow = !cancel.is_cancelled()
+                    && !has_partial_output
                     && (!progress.saw_reasoning_delta
+                        || mid_thinking_retries < retry.max_mid_thinking_retries);
+                // Replaying an uncommitted interrupted stream is safe because partial
+                // tool drafts never execute and partial text never persists.
+                let can_replay = !cancel.is_cancelled()
+                    && (!has_partial_output || interrupted_stream_retry)
+                    && (!(progress.saw_reasoning_delta || has_partial_output)
                         || mid_thinking_retries < retry.max_mid_thinking_retries);
                 let overflow_hints = match &error {
                     Some(err) if err.code == LlmErrorCode::ContextWindowExceeded => {
@@ -2886,7 +2903,7 @@ impl AgentLoop {
                     .map(|(_, ms)| Duration::from_millis(ms.unwrap_or(0)))
                     .filter(|delay| *delay <= retry.max_retry_after);
                 let mut give_up: Option<GiveUpReason> = None;
-                let next = if can_replay
+                let next = if can_replay_overflow
                     && !recovered_overflow
                     && overflow_recoveries_this_turn < 3
                     && let Some(delay) = overflow_delay
@@ -2936,7 +2953,7 @@ impl AgentLoop {
                 };
                 if let Some((delay, reason)) = next {
                     step_retries += 1;
-                    if progress.saw_reasoning_delta {
+                    if progress.saw_reasoning_delta || has_partial_output {
                         mid_thinking_retries += 1;
                     }
                     step_guard.retry(

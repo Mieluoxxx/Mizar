@@ -652,9 +652,20 @@ impl AppState {
         }
         self.user_items
             .truncate(self.user_items.partition_point(|&i| i < start));
-        self.items
-            .extract_if(start.., |item| matches!(item, ChatItem::Assistant { .. }))
-            .for_each(drop);
+        for item in self.items.extract_if(start.., |item| {
+            matches!(
+                item,
+                ChatItem::Assistant { .. }
+                    | ChatItem::ToolCall {
+                        status: ToolState::Drafting,
+                        ..
+                    }
+            )
+        }) {
+            if let ChatItem::ToolCall { id, .. } = item {
+                self.tool_extras.remove(&id);
+            }
+        }
         for idx in start..self.items.len() {
             self.index_item(idx);
         }

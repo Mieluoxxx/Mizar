@@ -490,9 +490,6 @@ impl AppState {
         reset_draft: bool,
         ts_ms: u128,
     ) {
-        if reset_draft {
-            self.fail_unfinished_tool_drafts();
-        }
         let ActivityState::Agent {
             streaming_assistant_open,
             retry_status,
