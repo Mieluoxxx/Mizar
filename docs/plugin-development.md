@@ -405,14 +405,16 @@ fn build_stats_tool(default_workspace: PathBuf, max_files: usize) -> ToolDefinit
 | `EVENT_TOOLS_RESULT` (`"tools/result"`) | `mizar-tools` | `emit` | `&ToolResultEvent` | 只读审计工具执行结果 |
 | `EVENT_AGENT_PREPARE_TURN` (`"agent/prepare-turn"`) | `mizar-agent-loop` | `serial` | `AgentPrepareTurnEvent` → `Option<()>` | 回合开始前预处理用户输入（如 `IdleSeal` 闲置自动封段、`/<skill>` 展开） |
 | `EVENT_AGENT_PRE_STEP` (`"agent/pre-step"`) | `mizar-agent-loop` | `serial` | `AgentPreStepEvent` → `Option<()>` | 每步发模型前注入上下文、去重清理、交接水位引导、`@` 提及展开 |
-| `EVENT_AGENT_REQUEST` (`"agent/request"`) | `mizar-agent-loop` | `serial` | `AgentRequestEvent` → `Option<()>` | 请求发往模型前追加上下文通知（如 `mizar-jobs` 注入后台任务终态摘要） |
+| `EVENT_AGENT_REQUEST` (`"agent/request"`) | `mizar-agent-loop` | `serial` | `AgentRequestEvent` → `Option<()>` | 请求发往模型前追加上下文。异步任务完成时通过信箱投递，详见[会话信箱](inbox-and-wakeup.md) |
 | `EVENT_AGENT_POST_TOOLS` (`"agent/post-tools"`) | `mizar-agent-loop` | `serial` | `AgentPostToolsEvent` → `Option<()>` | 单步工具批次落盘后的原子收口（`mizar-handoff` 封段交接、`RepeatToolGuardPlugin` 步级空转检测与提醒） |
-| `EVENT_AGENT_STEER` (`"agent/steer"`) | `mizar-agent-loop` | `emit` | `&AgentSteerEvent` | 监听回合进行中的用户插话（如 `mizar-jobs` 及时打断阻塞中的 `job.wait`） |
+| `EVENT_AGENT_INBOX_INSERTED` / `CLAIMED` / `DISCARDED` (`"agent/inbox-*"`) | `mizar-agent-loop` | `emit` | 对应 `AgentInbox*Event` | 追踪会话信箱投递、写入上下文与撤回/取消（如 `mizar-jobs` 打断 `job.wait` 并按用户消息重置唤醒预算） |
 | `EVENT_AGENT_CONTEXT_OVERFLOW` (`"agent/context-overflow"`) | `mizar-agent-loop` | `serial` | `AgentContextOverflowEvent` → `Option<bool>` | 捕获上下文溢出并尝试恢复（返回 `Some(true)` 触发本步重试） |
-| `EVENT_AGENT_TURN_INPUT` / `TURN_END` / `STEP_END` | `mizar-agent-loop` | `emit` | 对应 `*Event` | 异步生成标题、轨迹采集、统计埋点 |
+| `EVENT_SUBAGENT_CHANGED` / `EVENT_SCHEDULE_CHANGED` | `mizar-subagent` / `mizar-schedule` | `emit` | `String` | 父会话 ID。TUI 合并刷新信号，按当前会话读取任务快照。 |
+| `EVENT_JOB_STARTED` / `EVENT_JOB_FINISHED` | `mizar-jobs` | `emit` | `JobEventPayload` | 发布和结算快照。结算时 `cause` 标识结束原因，`awaited` 表示仍有直调等待者，实际交付由工具结果写入会话确认。 |
+| `EVENT_AGENT_TURN_START` / `TURN_INPUT` / `TURN_END` / `STEP_END` | `mizar-agent-loop` | `emit` | 对应 `*Event` | 起始事件含 `trigger`，用户输入触发标题生成，回合结束事件统一报告结果、用量、恢复状态与错误诊断 |
 | `EVENT_HANDOFF_START` / `PROGRESS` / `END` (`"handoff/*"`) | `mizar-handoff` | `emit` | 对应 `Handoff*Event` | 监听上下文分段交接进度与结果（TUI 状态栏、Bridge `handoff.*`、`exec` NDJSON） |
 | `EVENT_JOB_STARTED` / `FINISHED` (`"job/*"`) | `mizar-jobs` | `emit` | 对应 `Job*Event` | 监听会话后台任务启动与终态（Bridge `job.*`、宿主观测） |
-| `EVENT_SESSION_UNLOADED` (`"session/unloaded"`) | `mizar-session` | `emit` | `&SessionUnloadedPayload` | **释放按 `session_id` 持有的内存状态，防止长期驻留进程泄漏** |
+| `EVENT_SESSION_UNLOADED` (`"session/unloaded"`) | `mizar-session` | `emit` | `&SessionUnloadedPayload` | 释放已卸载实例的内存状态。载荷含 `session_id` 和原 `session`，支持区分同 ID 重载的实例 |
 | `EVENT_LLM_STREAM` (`"llm/stream"`) | `mizar-llm` | `waterfall` | `GenerateOptions` → `BoxChunkStream` | 拦截/包装模型流式请求与响应 |
 | `EVENT_ROUTER_HEADERS` (`"llm-router/request-headers"`) | `mizar-llm-router` | `waterfall` | `RouterHeaderInput` → `RouterHeaderInput` | 动态追加或改写上游 HTTP 请求头（如签名、Trace Header） |
 

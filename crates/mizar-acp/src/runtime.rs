@@ -83,6 +83,11 @@ pub async fn start_runtime(cfg: AcpCliConfig) -> Result<StartedAcpRuntime, Strin
     });
 
     let mut spine_cfg = host.spine;
+    if let Some(jobs) = spine_cfg.jobs.as_mut()
+        && jobs.notify == mizar_jobs::JobNotificationMode::Wakeup
+    {
+        jobs.notify = mizar_jobs::JobNotificationMode::Quiet;
+    }
     if cfg.isolated {
         spine_cfg.sessions_dir = None;
     } else if let Some(dir) = cfg.sessions_dir {

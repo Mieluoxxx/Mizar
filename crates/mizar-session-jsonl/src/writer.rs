@@ -164,6 +164,12 @@ impl WriterState {
             if existing.fork_seq.is_none() {
                 existing.fork_seq = header.fork_seq;
             }
+            if existing.owner_session_id.is_none() {
+                existing.owner_session_id = header.owner_session_id;
+            }
+            if existing.root_session_id.is_none() {
+                existing.root_session_id = header.root_session_id;
+            }
             existing.created_at_ms = existing.created_at_ms.min(header.created_at_ms);
             existing.updated_at_ms = existing.updated_at_ms.max(header.updated_at_ms);
             existing.sealed_up_to_seq = existing.sealed_up_to_seq.max(header.sealed_up_to_seq);

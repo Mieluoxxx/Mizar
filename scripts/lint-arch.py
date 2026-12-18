@@ -61,6 +61,8 @@ UPPER_CRATES = {
     "mizar-instructions",
     "mizar-model-prompts",
     "mizar-jobs",
+    "mizar-subagent",
+    "mizar-schedule",
     "mizar-tools-coding",
     "mizar-codemode",
     "mizar-tool-search",

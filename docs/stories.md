@@ -75,7 +75,7 @@
 
 前置：本地构建、空工作区和独立 MIZAR_HOME。执行以下操作并同时记录进程退出码、stdout 与 stderr。
 
-1. 核对 `--help`、`exec --help`、`bridge --protocol-version`。根不列出 exec 专属选项，桥接返回 1.0。非 TTY 裸启动、未知位置参数、非法主题、错误工作区、`update --version -f`、`install-tools --bad`、同时传 -c 和 -s、exec 传 -r 均退出 2；离线下 `update --version=1.2.3 --check` 进入更新逻辑而非解析失败。
+1. 核对 `--help`、`exec --help`、`bridge --protocol-version`。根不列出 exec 专属选项，桥接返回 2.0。非 TTY 裸启动、未知位置参数、非法主题、错误工作区、`update --version -f`、`install-tools --bad`、同时传 -c 和 -s、exec 传 -r 均退出 2；离线下 `update --version=1.2.3 --check` 进入更新逻辑而非解析失败。
 2. 运行 `mizar e --mock --output-format json hello`，再分别加入未知参数、缺失的 prompt 文件、无效路由。stdout 始终能整体 JSON.parse 成一个 result，exit_code 等于进程状态。换 --ndjson 后每行可单独解析且只有一个末行 result。
 3. 分别管道输入、强制 -、提示词叠加管道；核对 JSONL，叠加时只有管道部分带 stdin 标签，管道内技能手势不展开。非法 UTF-8 和超过 8 MiB 返回 2。保持管道未关闭，超时返回 124，分别发 HUP、INT、TERM 返回 129、130、143 且 trace 可读；第二次信号立即退出。提前关闭事件流读端，静默退出 141。
 
@@ -255,10 +255,10 @@
 
 | 操作 | 可观测结果 |
 | --- | --- |
-| 分别运行 `mizar bridge --protocol-version`、`mizar bridge --version` 与 `mizar bridge --help`。 | `--protocol-version` 仅向 stdout 输出 `1.0` 并以退出码 0 退出；`--version` 输出 `mizar <version>`；`--help` 列出桥接选项并退出 0。 |
-| 启动 `mizar bridge --isolated --mock --sessions-dir none`，检查首帧并依次调用 `runtime.info`、`session.create`、`prompt.set_section`、`tools.register`、`tools.list`。 | stdout 每行均为合法 JSON-RPC 2.0 帧（所有内部日志仅出现在 stderr）；首帧为 `bridge.ready` 通知，含 `protocolVersion == "1.0"`、`mockMode == true`、`activeProvider == "mock"`；首帧与 `runtime.info` 均含 `toolsMode == "none"`；`runtime.info` 同含 `protocolVersion == "1.0"`、`bridgeVersion` 与完整工具清单；注册的动态工具立即出现在 `tools.list` 中。 |
+| 分别运行 `mizar bridge --protocol-version`、`mizar bridge --version` 与 `mizar bridge --help`。 | `--protocol-version` 仅向 stdout 输出 `2.0` 并以退出码 0 退出；`--version` 输出 `mizar <version>`；`--help` 列出桥接选项并退出 0。 |
+| 启动 `mizar bridge --isolated --mock --sessions-dir none`，检查首帧并依次调用 `runtime.info`、`session.create`、`prompt.set_section`、`tools.register`、`tools.list`。 | stdout 每行均为合法 JSON-RPC 2.0 帧（所有内部日志仅出现在 stderr）；首帧为 `bridge.ready` 通知，含 `protocolVersion == "2.0"`、`mockMode == true`、`activeProvider == "mock"`；首帧与 `runtime.info` 均含 `toolsMode == "none"`；`runtime.info` 同含 `protocolVersion == "2.0"`、`bridgeVersion` 与完整工具清单；注册的动态工具立即出现在 `tools.list` 中。 |
 | 通过 TS SDK 连接提供模型元数据及用量的本地回放端点，读取 `runtime.info`、`llm.complete` 与 `tools.list` 的结果。 | 模型的 `contextWindow`、`maxTokens`、`reasoningEfforts` 和用量的 `inputTokens`、`outputTokens`、`totalTokens`、`cacheReadTokens`、`cacheWriteTokens`、`reasoningTokens` 与回放值一致。工具命名空间的 `description`、`instructions` 可为 `null`。 |
-| 通过 `tools.register` 注册一个宿主动态工具并启用 `tools.set_session_active`，向本地回放端点（或 mock 会话）发送 `turn.run` 触发该工具调用，在 `tool.invoke` 反向请求到达时由宿主返回工具结果，再中途测试一次 `turn.cancel`。 | 模型调用动态工具时 Mizar 经 stdout 发出 `tool.invoke` 反向 RPC 请求，收到宿主响应后继续推理并连续推送 `agent.*` 流式事件与最终 `turn.completed`；`turn.cancel` 命中在途回合返回 `cancelled: true` 并收敛终止。 |
+| 通过 `tools.register` 注册一个宿主动态工具并启用 `tools.set_session_active`，向本地回放端点（或 mock 会话）发送 `turn.run` 触发该工具调用，在 `tool.invoke` 反向请求到达时由宿主返回工具结果，再中途测试一次 `turn.cancel`。 | 模型调用动态工具时 Mizar 经 stdout 发出 `tool.invoke` 反向 RPC 请求，收到宿主响应后继续推理并连续推送 `agent.*` 流式事件与最终 `agent.turn_end`；`turn.cancel` 命中在途回合返回 `cancelled: true` 并收敛终止。 |
 | 在空闲态分别通过发送 `runtime.shutdown` RPC、关闭子进程 stdin（EOF）以及发送 `SIGTERM` 终止三个独立 `mizar bridge` 实例。 | `runtime.shutdown` 返回 `{"ok": true}` 后再退出，进程以退出码 0 干净结束；EOF 与 `SIGTERM` 均取消在途任务、释放 MCP/Cordis 资源并在数秒内优雅退出。 |
 | 使用 `@mizar/sdk`（`MizarClient` 与 `mizar-sdk` CLI）连接本地或缓存二进制，注册自定义工具并向带 `U+2028`/`U+2029` 的模型输出或常规会话发起 `runTurnAndWait`，再分别执行正常 `stop()` 与对子进程发送 `SIGKILL` 模拟崩溃。 | `MizarClient.start()` 校验 `protocolVersion` 主版本为 `1`；`agent.text_delta` 中含 `U+2028`/`U+2029` 时 NDJSON 帧不破碎；主动 `stop()` 退出不触发 `onUnexpectedExit`；`SIGKILL` 崩溃时立即触发 `onUnexpectedExit` 并使挂起的 `runTurnAndWait()` 及时 reject。 |
 
@@ -289,7 +289,7 @@
 
 | 操作 | 可观测结果 |
 | --- | --- |
-| 通过 `mizar bridge` 依次触发：(1) 未知 RPC 方法 / 畸形参数；(2) 模型调用畸形 JSON 参数工具、未激活工具与失败动态工具；(3) 上游 LLM 报错导致 `turn.completed(ok: false)`。 | 所有 RPC 报错的 `error.data` 均包含结构化 `ErrorDiagnostic`（`traceId`、`code`、`message`、`retryable`、`hint?`、`context?`），且同一 `traceId` 同步出现在 stderr `bridge.rpc` 日志中；模型侧工具报错 `content` 以 `[ERROR <code> \| trace=<traceId> \| retryable=<bool>]` 开头（框架可自愈错误按需附带 `Hint`），`agent.tool_result.errorDetail` 与 stderr `tools` 日志携带完全相同的 `traceId`；失败回合的 `turn.completed.errorDetail` 与 stderr `bridge.turn` 日志 `traceId` 一致。 |
+| 通过 `mizar bridge` 依次触发：(1) 未知 RPC 方法 / 畸形参数；(2) 模型调用畸形 JSON 参数工具、未激活工具与失败动态工具；(3) 上游 LLM 报错导致 `agent.turn_end(reason: "error")`。 | 所有 RPC 报错的 `error.data` 均包含结构化 `ErrorDiagnostic`（`traceId`、`code`、`message`、`retryable`、`hint?`、`context?`），且同一 `traceId` 同步出现在 stderr `bridge.rpc` 日志中；模型侧工具报错 `content` 以 `[ERROR <code> \| trace=<traceId> \| retryable=<bool>]` 开头（框架可自愈错误按需附带 `Hint`），`agent.tool_result.errorDetail` 与 stderr `tools` 日志携带完全相同的 `traceId`；失败回合的 `agent.turn_end.errorDetail` 与 stderr `bridge.turn` 日志 `traceId` 一致。 |
 | 运行 `mizar exec --json` 触发输入校验错误或上游模型失败（且环境变量含密钥）。 | stdout JSON 终帧同时输出 `error` 与脱敏后的 `error_detail`（含 `traceId`、`code`、`retryable`），stderr 报错行打印相同的 `[<code> \| trace=<traceId>]` 且不泄露密钥。 |
 | 两个并发 `mizar bridge` 进程指向同一 `--sessions-dir`，进程 A 对会话 `s1` 完成写入并保持活跃，进程 B 尝试向 `s1` 写入，随后关闭进程 A 再重试。 | 进程 A 持有 `<sessions_dir>/.locks/s1.lock` OS 内核独占锁期间，进程 B 写入显式报 `persistence.session_busy`（可重试、不毒化写入线程）；进程 A 退出释放内核锁后，进程 B 恢复正常写入。 |
 
@@ -459,10 +459,12 @@
   4. 发送带 `idempotencyKey` 的 `session/prompt`，等待 `state_update(idle)`，再以相同 `idempotencyKey` 重试一次。
   5. 发送 `session/list`、`session/close` 后重发 `session/prompt`；随后 `session/resume`（带 `replayFrom: { "type": "start" }`），最后 `session/delete`。
   6. 以 `--approval-mode ask` 启动，触发非只读工具，验证 `session/request_permission`（`bash` 携带 `command` subject）并在 `session/cancel` 时撤销。
+  7. 在慢回合中以独立 `idempotencyKey` 提交插话，领取前调用 `session/cancel`。等待空闲后用同一键重发两次。
 - **验收**：
   1. `--protocol-version` 输出 `2`；v1 握手返回 `-32022`；v2 握手返回 `protocolVersion: 2` 与完整对象式 `capabilities.session`。
   2. `session/prompt` 立即返回 `{ messageId }`，随后按序推送同 `messageId` 的 `user_message`、`state_update(running)`、流式内容/工具/终端更新及 `state_update(idle, stopReason: "end_turn")`；同 `idempotencyKey` 重试返回相同 `messageId` 且不触发第二轮执行。
   3. `session/resume(replayFrom: start)` 按序重放完整历史、发出 `replay_complete` 与当前 `state_update(idle)` 后返回响应；`session/close` 后向已关闭会话发 prompt 返回 `-32002`；`session/delete` 成功移除会话。
+  4. 尚未领取的插话请求返回 `-32800`，取消回合的历史不含这条插话。重发时两次响应的 `messageId` 一致，后续历史只新增一次对应输入。
 
 ## S32. Handoff 分段交接、`/compact` 底层交接与 `session://current` 回读（Agent）
 
@@ -550,7 +552,7 @@ if requested == ReasoningEffort::Off {
 ## S36. Bash 退出码语义与 allowFailure（Agent）
 
 - **前置**：本地构建的 `mizar`，连接可脚本化返回工具调用的本地 OpenAI 兼容端点，临时工作区。
-- **操作**：让模型依次直调 `bash`：`exit 7` 带 `allowFailure: true`、`exit 9` 默认、`kill -9 $$` 带 `allowFailure: true`、`timeoutMs: 300` 的 `sleep 5` 带 `allowFailure: true`，再通过 `codemode` 调用同样四种命令并观察 Promise 结果。
+- **操作**：关闭 `jobs.promoteOnTimeout`，让模型依次直调 `bash`：`exit 7` 带 `allowFailure: true`、`exit 9` 默认、`kill -9 $$` 带 `allowFailure: true`、`timeoutMs: 300` 的 `sleep 5` 带 `allowFailure: true`，再通过 `codemode` 调用同样四种命令并观察 Promise 结果。
 - **验收**：只有正常退出 7 的工具结果为 `is_error: false` 且保留原始 `exit_code` 与 `output`；退出 9、信号 9、超时均返回工具错误与诊断。Codemode 中仅放行项 resolve，其余 reject；取消中的调用不会变成成功。
 
 ### Bash 和 job.wait 的毫秒参数（独立 Agent）
@@ -569,13 +571,13 @@ if requested == ReasoningEffort::Off {
 
 - **前置**：同上；准备一条先输出半行 UTF-8 与分块敏感值、再输出就绪标记的长命令，并让脚本连续三次以阻塞等待超时。
 - **操作**：直调和 Codemode 分别运行短命令、超过 `yieldMs` 的命令、超过 `timeoutMs` 的命令与带 `match` 的命令；检查启动标记只写一次；触发日志淘汰后再次 `read` 与带 `match` 的 `wait`；让 `job.wait` 运行时 `steer` 入队插话。
-- **验收**：短命令与 `yieldMs` 内完成的命令直接返回普通 Bash 结果；超过 `yieldMs` 返回任务 ID 且命令继续；超过执行期限后任务变为 `timed_out` 且进程已停止。匹配可跨块并返回左闭右开字节区间，UTF-8 分块与敏感值分块均不出现乱码或明文泄露；淘汰区请求从 `earliest_offset` 开始并报告 `dropped_bytes`，匹配模式报告 `job.output_gap`。连续三次阻塞超时不再触发重复调用提醒；插话让等待返回 `interrupted` 且进程继续运行。
+- **验收**：短命令与 `yieldMs` 内完成的命令直接返回普通 Bash 结果；超过 `yieldMs` 返回任务 ID 且命令继续；显式后台任务超过执行期限后变为 `timed_out` 且进程已停止。默认配置下，普通前台命令达到 `timeoutMs` 后返回任务 ID，启动标记只出现一次，转交前后的输出都能从同一份日志读回。关闭 `promoteOnTimeout`、禁用 `job` 工具或耗尽后台名额时，前台超时终止进程。匹配可跨块并返回左闭右开字节区间，UTF-8 分块与敏感值分块均不出现乱码或明文泄露；淘汰区请求从 `earliest_offset` 开始并报告 `dropped_bytes`，匹配模式报告 `job.output_gap`。连续三次阻塞超时不再触发重复调用提醒；插话让等待返回 `interrupted` 且进程继续运行。
 
 ## S39. 后台任务通知、卸载与宿主（Agent + Computer Use）
 
 - **前置**：`mizar bridge --isolated --tools-mode coding`（或携带路由的 Bridge）与持久化 TUI 会话；临时工作区。
 - **操作**：在 Bridge 中启动与结束一项后台任务，核对 `job.started`/`job.finished` 各一次；卸载会话、重载同一会话 ID、断开 Bridge，确认进程被回收且旧 ID 返回 `job.not_found`。在 TUI 会话 A 启动编译，切到会话 B，等待编译结束后切回读取结果；再测试主动停止与退出 TUI。
-- **验收**：Bridge 事件带 `sessionId` 与任务快照且不逐块推送日志；卸载、重连或宿主退出后无残留进程，同 ID 重载不能操作旧任务；切走期间任务继续、切回可读日志，终态保留期后旧会话才按原流程卸载；空闲期间无新的模型请求，下一步正常请求前收到一次不超过 2 KiB 的简短摘要（`jobs.notify: "off"` 可关闭）。
+- **验收**：Bridge 事件带 `sessionId` 与任务快照且不逐块推送日志；卸载、重连或宿主退出后无残留进程，同 ID 重载不能操作旧任务；切走期间任务继续、切回可读日志，终态保留期后旧会话才按原流程卸载；默认 `wakeup` 在 Bridge 或 TUI 前台会话空闲时自动开启一轮，TUI 后台会话只显示待处理标记，切回后再唤醒。`quiet` 仅在下一步或下一次用户请求时交付，`off` 关闭通知。
 
 ### S39a. 输入框上方的后台任务计数与 `/jobs`（Computer Use）
 
@@ -583,7 +585,26 @@ if requested == ReasoningEffort::Off {
 
 - 输入 `/jobs` 验证空列表。连续两次提交 `background job`，按需批准。回合结束后输入框上方只显示旋转图标和任务数量，第二次启动后显示 `⠹ 2 个后台任务`。
 - 点击计数或输入 `/jobs`，用方向键选择任务，按 `Enter` 查看 `ready`。上滚后暂停跟随，按 `F` 或 `End` 恢复。按 `K` 再按 `N` 取消，任务仍运行。再次按 `K` 并按 `Y` 确认，只有所选任务停止，计数减为 1。剩余任务自然结束后计数行消失，列表仍能查看已结束的任务和退出码。
-- 在 S39 的持久化会话中切换 A、B，检查任务和日志不串会话。用持续输出中文的长任务拖选复制并检查软换行。日志超过 64 KiB 时显示尾部提示，暂停期间选区保持稳定，恢复跟随后显示最新输出。失败时显示短暂提示。
+- 在 S39 的持久化会话中切换 A、B，检查任务和日志不串会话。会话 A 的任务仍在运行时从 B 打开会话列表，等待任务结束。A 的行与状态栏均显示待处理数，切回 A 消费后清除。用持续输出中文的长任务拖选复制并检查软换行。日志超过 64 KiB 时显示尾部提示，暂停期间选区保持稳定，恢复跟随后显示最新输出。失败时显示短暂提示。
+
+### S39b. 多个后台任务完成通知（Agent）
+
+- **前置**：使用可编程模型端点和启用后台任务的持久化会话。
+- **操作**：在多个批次中启动后台任务，等待终态保留上限内的任务完成。随后连续发起模型请求，检查会话里的 `background-jobs` 通知及各任务 ID。
+- **验收**：保留中的任务各通知一次，后续请求不重复通知。用两批各 8 个任务在 Codemode 内等待，核对 16 个不同 ID。默认 2 KiB 仅限制每个任务的内联输出，超过上限仍有摘要和读取提示。
+
+### S39c. 信箱顺序、取消与恢复（Agent）
+
+- **前置**：启动带持久化的 Bridge，连接可延迟回复的本地模型端点，用 `session.create` 创建带标题的会话。
+- **操作**：对同一空闲会话并发提交两个 `turn.run`。在工具执行期间分别提交 `turn.followup` 和 `turn.steer`。另起一轮，排队后执行 `turn.cancel`，再发新指令。最后在后台任务唤醒回合中取消并执行 `turn.resume`。
+- **验收**：两个并发请求仅一个获得 `runId`，另一个报告会话忙。按 `messageId` 核对 `agent.inbox_inserted` 先于对应的 `agent.inbox_claimed` 或 `agent.inbox_discarded`，插话进入本轮下一步，排队输入开启下一轮。取消前发送两条未领取的插话。取消后应收到一次 `agent.inbox_deferred`，两个原 ID 按顺序移至下一轮队首。通过 `turn.remove_inbox` 撤回第二条，确认暂停期间没有新回合。显式恢复后第一条只领取一次。唤醒回合的 `trigger` 为 `wakeup`，取消时 `agent.turn_end.canResume` 为真，恢复沿用同一轮号且只保留一条任务通知。历史中的技能目录等普通上下文不能单独构成恢复入口。
+
+### S39d. 合并、防重与唤醒上限（Agent）
+
+- **前置**：沿用 S39c，启用编码工具并设 `jobs.maxConsecutiveWakes` 为 1。
+- **操作**：让两个任务在模型准备无工具收尾时完成，随后让空闲唤醒回合再启动一个延迟任务。分别尝试直调等待终态、插话打断等待、直调停止和嵌套脚本停止。再用 ACP 和 `mizar exec` 执行后台任务。
+- **验收**：忙时两个通知同轮同一步送达，不消耗预算。第一次空闲完成触发新回合，第二次静默等待，用户新输入后恢复预算。直调已交付终态或成功停止时不重复播报，等待被打断且未带回终态时仍通知，嵌套脚本不会吞掉通知。ACP 和单次执行不自主发起空闲回合。
+- **暂停与覆盖**。取消回合后让两个后台任务完成，确认两条通知均进入 `next_step`，直到用户恢复或重新输入才消费。全局配置上限为 1 时，项目省略该字段应继承限制，显式写 `null` 后连续两个空闲任务均可触发唤醒。在 TUI 中再用 `/reload` 验证覆盖规则。
 
 ## S40. 后台任务边界回归（Agent）
 
@@ -690,7 +711,8 @@ flowchart TD
   1. 触发 `Ctrl+Enter` 后，顶栏显示待注入插话计数，**正在执行的 `bash` 工具不被打断**并完整输出 `STEP1_TOOL_OK` 提交 `ToolResult`；
   2. 同一 `turn=1` 的第 2 步模型请求直接紧跟在 `ToolResult` 之后收到步间插话内容（不创建新 Turn），界面在真实注入位置展示该条用户消息；
   3. 普通 `Enter` 排队的消息不会在步间抢跑，直到 `turn=1` 完整 `Completed` 后才自动出队开启 `turn=2`；
-  4. 若步间插话尚未注入前回合因 `Esc` 或错误提前结束，未注入的插话自动退回待发队列队首，不静默丢弃。
+  4. 若步间插话尚未注入前回合因 `Esc` 或错误提前结束，未领取的插话保留在会话信箱，等待恢复或下一次用户输入。已写入历史的消息不会重新排队。
+  5. 在手动 `/compact` 或 `!sleep 2` 尚未结束时连续提交两条普通输入。确认维护期间没有并发模型请求、没有虚假的插话计数，完成后依次开启两轮。
 
 ## S48. 输入框 slash 触发边界防护（Computer Use）
 
@@ -701,3 +723,12 @@ flowchart TD
 - **可观测结果**：
   - 光标位于首个 `/` 之前时不触发 slash 命令补全，也不发生越界 panic 或退出。
   - 删除首个 `/` 后输入框内容正常更新；光标回到 `/` 之后时补全行为保持原样。
+
+## S51. TUI 信箱与并行任务概览（Computer Use / Agent）
+
+- 在 72 列和 115 列终端使用持久化会话。运行长命令，同时排队两条输入并插话，检查插话与下一轮预览、底栏快捷键、后台数量。按 ↑、Del、Alt+↑ 依次查看、删除和撤回编辑，确认历史只有实际领取的消息。对仍在排队的输入按 Ctrl+Enter，应在当前轮下一步只收到一次。
+- 在本地回放端点以 `/agents 读取 README` 启动代理，打开列表并按 Enter 查看工具进度和回答，用 M 追问。第二次请求保留子会话历史，父会话仅收到报告。检查子代理声明中无写入、Bash、handoff、递归代理或定时工具；子会话独立持久化为带 `ownerSessionId` 的 JSONL 且默认隐藏于用户会话列表，切走父会话时排队追问仍能完成，父会话卸载后子会话写锁随之释放。启动慢代理后按 K、Y，确认停止且无迟到报告。
+- 先排队一条消息，再用 Ctrl+Enter 插话，在领取前按 Esc。插话应移到“下一轮”首位，原排队消息紧随其后。确认没有重复条目，仍能撤回编辑。
+- 在父会话中用 `/resume <子会话 ID>` 尝试切入子会话，确认提示拒绝、父会话仍可收发消息。用同一 ID 启动 TUI、exec 或 ACP 恢复均应失败。重启后从父会话的 `/agents` 向已完成的子代理追问，确认历史保留。检查已取消、失败、没有结束记录的子会话分别显示已取消、失败、已中断。
+- 在 A 中设置 `/schedule 3s 检查结果` 并启动子代理，切到 B。B 不收到 A 的上下文，会话列表显示 A 的待领取数。切回后消费各一次。再用 `/schedule every 10s 整理进度`，按 Esc 中断当前生成，等待超过两个周期。暂停期间无新请求，空输入按 Enter 恢复原轮并领取一条提醒。取消计划后不再触发。
+- 在配置里禁用 `subagent`、`schedule` 并执行 `/reload`，确认旧任务已清理且无法启动新任务。恢复设置后重新加载，再用面板、命令和模型工具分别创建任务。退出后不再触发，重启不恢复计时器。

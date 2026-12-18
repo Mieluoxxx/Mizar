@@ -1,8 +1,8 @@
 use mizar_client_core::{ui_format, ui_text};
 use std::sync::Arc;
 
-use mizar_agent_loop::{AgentLoop, AgentLoopContextExt, RunOptions, SteerInput};
-use mizar_client::events::{ActiveTaskKind, LoopClientMsg, PendingPrompt};
+use mizar_agent_loop::{AgentLoop, AgentLoopContextExt, InboxMessage, RunOptions};
+use mizar_client::events::{ActiveTaskKind, LoopClientMsg};
 use mizar_client::local_bash::{execute_local_bash_for_session, next_local_bash_call_id};
 use mizar_client::mentions;
 use mizar_llm::ImageAttachment;
@@ -12,55 +12,115 @@ use mizar_tui_ui::overlay::ApprovalDecision;
 use super::ActionCtx;
 use crate::runner::terminal_io::create_terminal;
 
+fn image_placeholder_tokens(text: &str) -> Vec<String> {
+    const PREFIX: &str = "[Image #";
+    let mut tokens = Vec::new();
+    let mut offset = 0;
+    while let Some(rel) = text[offset..].find(PREFIX) {
+        let start = offset + rel;
+        let after_prefix = &text[start + PREFIX.len()..];
+        let digits = after_prefix.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            let tail = &after_prefix[digits..];
+            let tail_len = if tail.starts_with(']') {
+                Some(1)
+            } else if let Some(summary) = tail.strip_prefix(" · ") {
+                summary
+                    .find(']')
+                    .filter(|&end| !summary[..end].contains('\n'))
+                    .map(|end| " · ".len() + end + 1)
+            } else {
+                None
+            };
+            if let Some(tail_len) = tail_len {
+                let end = start + PREFIX.len() + digits + tail_len;
+                tokens.push(text[start..end].to_owned());
+                offset = end;
+                continue;
+            }
+        }
+        offset = start + PREFIX.len();
+    }
+    tokens
+}
+
 impl ActionCtx<'_> {
-    fn spawn_agent_run(&mut self, prompt: String, images: Vec<ImageAttachment>) {
-        let Ok(agent_loop) = self.ctx.agent_loop() else {
-            self.app.push_notice(
-                NoticeLevel::Error,
-                ui_text("agentLoop 服务未就绪", "Agent loop not ready"),
-            );
+    pub(super) fn recall_prompt(&mut self, id: &str) {
+        if !self.app.input.is_empty() || self.app.input.has_images() {
+            self.app.set_flash(ui_text(
+                "请先清空输入框再撤回",
+                "Clear the input before recalling",
+            ));
+            return;
+        }
+        let Some(msg) = self
+            .ctx
+            .agent_loop()
+            .ok()
+            .and_then(|agent| agent.take_inbox_message(&self.active_session.id, id))
+        else {
+            self.app
+                .set_flash(ui_text("消息已领取，无法撤回", "Already claimed"));
             return;
         };
-        let (run_id, cancel) = self
-            .task_state
-            .start(self.active_session.id.clone(), ActiveTaskKind::AgentRun);
-        self.app.can_resume_interrupted_turn = false;
-        self.app.set_busy_state(true);
-
-        self.active_session.record_selection(
-            self.app.provider.clone(),
-            self.app.model.clone(),
-            self.app.reasoning_effort,
-        );
-
-        let session = Arc::clone(self.active_session);
-        let task_session_id = session.id.clone();
-        let run_opts = RunOptions {
-            prepare_input: None,
-            provider: self.app.provider.clone(),
-            model: self.app.model.clone(),
-            max_steps: self.app.max_steps,
-            max_tokens: None,
-            temperature: None,
-            reasoning_effort: self.app.reasoning_effort,
-            images,
-            metadata: None,
-        };
-        let tx = self.loop_tx.clone();
-        self.jobs.spawn(async move {
-            let res = agent_loop
-                .run_with_options(Arc::clone(&session), prompt, cancel, run_opts)
-                .await
-                .map_err(|e| e.to_string());
-            let _ = session.flush_async().await;
-            let _ = tx.send(LoopClientMsg::Task {
-                run_id,
-                session_id: task_session_id,
-                event: UiEvent::RunFinished(res),
-            });
+        self.app.close_prompt_selector();
+        let tokens = image_placeholder_tokens(&msg.text);
+        let mut used_tokens = tokens.clone();
+        let mut text = msg.text;
+        let images = msg
+            .images
+            .into_iter()
+            .enumerate()
+            .map(|(i, img)| {
+                let token = tokens.get(i).cloned().unwrap_or_else(|| {
+                    let mut n = i + 1;
+                    let t = loop {
+                        let candidate = format!("[Image #{n}]");
+                        if !used_tokens.contains(&candidate) && !text.contains(&candidate) {
+                            break candidate;
+                        }
+                        n += 1;
+                    };
+                    if !text.is_empty() && !text.ends_with(char::is_whitespace) {
+                        text.push(' ');
+                    }
+                    text.push_str(&t);
+                    used_tokens.push(t.clone());
+                    t
+                });
+                (token, img)
+            })
+            .collect();
+        self.app.input.restore_queued_draft(text, images);
+        self.app.sync_input_completion_overlay();
+        self.app
+            .set_flash(ui_text("已撤回，可编辑后重新发送", "Recalled for editing"));
+    }
+    pub(super) fn discard_prompt(&mut self, id: &str) {
+        let ok = self
+            .ctx
+            .agent_loop()
+            .is_ok_and(|a| a.remove_inbox_message(&self.active_session.id, id));
+        self.app.set_flash(if ok {
+            ui_text("已丢弃待发消息", "Message discarded")
+        } else {
+            ui_text("消息已领取", "Already claimed")
         });
     }
-
+    pub(super) fn promote_prompt(&mut self, id: &str) {
+        let ok = self
+            .ctx
+            .agent_loop()
+            .is_ok_and(|a| a.promote_steer(&self.active_session.id, id));
+        self.app.set_flash(if ok {
+            ui_text("已改为插话", "Moved to current turn")
+        } else {
+            ui_text(
+                "现在无法插话，消息未修改",
+                "Cannot steer now. Message unchanged",
+            )
+        });
+    }
     pub(super) fn spawn_local_bash_run(&mut self, command: String, exclude_from_context: bool) {
         if !self.app.features.local_bash {
             self.app.set_flash(ui_text(
@@ -92,7 +152,14 @@ impl ActionCtx<'_> {
         }
 
         let call_id = next_local_bash_call_id();
-        let (run_id, cancel) = self
+        let Ok(agent_loop) = self.ctx.agent_loop() else {
+            self.app.push_notice(
+                NoticeLevel::Error,
+                ui_text("agentLoop 服务未就绪", "Agent loop not ready"),
+            );
+            return;
+        };
+        let (run_id, _) = self
             .task_state
             .start(self.active_session.id.clone(), ActiveTaskKind::LocalBash);
         self.app
@@ -106,12 +173,14 @@ impl ActionCtx<'_> {
         let tx = self.loop_tx.clone();
         let update_cid = call_id.clone();
         let update_tx = tx.clone();
-
-        self.jobs.spawn(async move {
-            let ev = execute_local_bash_for_session(
-                &session,
-                call_id,
-                command,
+        let run_session = Arc::clone(&session);
+        let run_call_id = call_id.clone();
+        let run_command = command.clone();
+        let maintenance = agent_loop.run_maintenance(&task_session_id, move |cancel| async move {
+            execute_local_bash_for_session(
+                &run_session,
+                run_call_id,
+                run_command,
                 (&cwd, managed_bins),
                 exclude_from_context,
                 cancel,
@@ -127,7 +196,18 @@ impl ActionCtx<'_> {
                     });
                 },
             )
-            .await;
+            .await
+        });
+        self.jobs.spawn(async move {
+            let ev = match maintenance.await {
+                Ok(ev) => ev,
+                Err(err) => UiEvent::LocalBashFinished {
+                    call_id,
+                    command,
+                    exclude_from_context,
+                    output: Err(err.to_string()),
+                },
+            };
             let _ = session.flush_async().await;
 
             let _ = tx.send(LoopClientMsg::Task {
@@ -139,58 +219,37 @@ impl ActionCtx<'_> {
     }
 
     fn dispatch_prompt(&mut self, text: String, images: Vec<ImageAttachment>, steer: bool) {
-        if steer
-            && self
-                .task_state
-                .active_task()
-                .is_some_and(|t| t.kind == ActiveTaskKind::AgentRun)
-        {
-            if let Ok(agent_loop) = self.ctx.agent_loop()
-                && agent_loop.steer(
-                    &self.active_session.id,
-                    SteerInput {
-                        input: text.clone(),
-                        images: images.clone(),
-                        metadata: None,
-                    },
-                )
-            {
-                self.app.pending_steers += 1;
-                return;
-            }
-            let pending = if images.is_empty() {
-                PendingPrompt::text(text)
-            } else {
-                PendingPrompt::with_images(text, images)
-            };
-            if let Some(prev) = self.task_state.defer_prompt_after_finish(pending) {
-                let labeled = prev
-                    .images
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, img)| (format!("[image #{}]", idx + 1), img))
-                    .collect();
-                self.app.queue.enqueue_front(prev.text, labeled);
-            }
+        let Ok(agent_loop) = self.ctx.agent_loop() else {
+            self.app.push_notice(
+                NoticeLevel::Error,
+                ui_text("agentLoop 服务未就绪", "Agent loop not ready"),
+            );
             return;
+        };
+        self.active_session.record_selection(
+            self.app.provider.clone(),
+            self.app.model.clone(),
+            self.app.reasoning_effort,
+        );
+        let run_opts = RunOptions {
+            provider: self.app.provider.clone(),
+            model: self.app.model.clone(),
+            max_steps: self.app.max_steps,
+            reasoning_effort: self.app.reasoning_effort,
+            ..RunOptions::default()
+        };
+        let message = InboxMessage::user(text, images).with_run_options(Some(run_opts));
+        let result = if steer {
+            agent_loop.steer(&self.active_session.id, message)
+        } else {
+            agent_loop.followup(&self.active_session.id, message)
+        };
+        if let Err(err) = result {
+            self.app.push_notice(
+                NoticeLevel::Error,
+                ui_format!("发送消息失败：{err}", "Could not send message: {err}"),
+            );
         }
-        if self.app.is_bash_running() || self.app.is_handing_off() {
-            let labeled = images
-                .into_iter()
-                .enumerate()
-                .map(|(idx, img)| (format!("[image #{}]", idx + 1), img))
-                .collect();
-            self.app.queue.enqueue(text, labeled);
-            self.app.set_flash(ui_text(
-                "当前操作进行中，消息已加入待发队列",
-                "Operation in progress; message queued",
-            ));
-            return;
-        }
-        if steer {
-            self.app.push_user_message(&text);
-        }
-        self.spawn_agent_run(text, images);
     }
 
     async fn reject_unhandled_image_mentions(&mut self, prompt: &str) -> bool {
@@ -293,6 +352,9 @@ impl ActionCtx<'_> {
         self.app
             .overlay
             .resolve_all_approvals(ApprovalDecision::Deny);
+        if let Ok(agent_loop) = self.ctx.agent_loop() {
+            agent_loop.cancel(&self.active_session.id, true);
+        }
         self.task_state.cancel_active();
     }
 

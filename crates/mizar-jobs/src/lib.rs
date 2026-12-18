@@ -12,28 +12,32 @@ use tokio_util::sync::CancellationToken;
 
 pub use log::{DEFAULT_LOG_CAPACITY, DEFAULT_PAGE_BYTES, LogPage, MAX_PAGE_BYTES, MIN_PAGE_BYTES};
 pub use registry::{
-    HOST_LOG_BUDGET, JobAction, JobEventPayload, JobRegistry, JobSettlement, JobSnapshot,
-    JobStatus, MAX_ACTIVE_HOST, MAX_ACTIVE_PER_SESSION, MAX_TERMINAL_HOST,
-    MAX_TERMINAL_PER_SESSION, OwnerToken, StopReason, TERMINAL_RETENTION, WaitOutcome, WaitReason,
-    is_read_only_job_action, parse_job_args,
+    ControllerGuard, DirectWaitGuard, ForegroundGuard, HOST_LOG_BUDGET, JobAction, JobEventPayload,
+    JobRegistry, JobSettlement, JobSnapshot, JobStatus, MAX_ACTIVE_HOST, MAX_ACTIVE_PER_SESSION,
+    MAX_TERMINAL_HOST, MAX_TERMINAL_PER_SESSION, OwnerToken, SettleCause, StopReason,
+    TERMINAL_RETENTION, WaitOutcome, WaitReason, is_read_only_job_action, parse_job_args,
 };
 pub use tool::{JOB_TOOL_NAME, create_job_tool};
 
 pub const SERVICE_JOBS: &str = "jobs";
 pub const EVENT_JOB_STARTED: &str = "job/started";
 pub const EVENT_JOB_FINISHED: &str = "job/finished";
+pub const DEFAULT_INLINE_OUTPUT_BYTES: usize = 2048;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum JobNotificationMode {
-    Quiet,
     Off,
+    Quiet,
+    #[default]
+    Wakeup,
 }
 
 impl JobNotificationMode {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "quiet" => Some(Self::Quiet),
             "off" => Some(Self::Off),
+            "quiet" => Some(Self::Quiet),
+            "wakeup" => Some(Self::Wakeup),
             _ => None,
         }
     }
@@ -43,6 +47,9 @@ impl JobNotificationMode {
 pub struct JobsConfig {
     pub enabled: bool,
     pub notify: JobNotificationMode,
+    pub max_consecutive_wakes: Option<usize>,
+    pub inline_output_bytes: usize,
+    pub promote_on_timeout: bool,
     pub max_active_per_session: usize,
 }
 
@@ -50,7 +57,10 @@ impl Default for JobsConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            notify: JobNotificationMode::Quiet,
+            notify: JobNotificationMode::Wakeup,
+            max_consecutive_wakes: None,
+            inline_output_bytes: DEFAULT_INLINE_OUTPUT_BYTES,
+            promote_on_timeout: true,
             max_active_per_session: MAX_ACTIVE_PER_SESSION,
         }
     }
@@ -102,9 +112,13 @@ impl JobsRuntime {
         self.config.lock().unwrap().clone()
     }
 
-    pub fn update_notify(&self, mode: JobNotificationMode) {
-        self.registry.set_notify_mode(mode);
-        self.config.lock().unwrap().notify = mode;
+    pub fn update_config(&self, config: &JobsConfig) {
+        self.registry.set_notification_config(
+            config.notify,
+            config.max_consecutive_wakes,
+            config.inline_output_bytes,
+        );
+        *self.config.lock().unwrap() = config.clone();
     }
 
     pub fn new_producer(&self) -> JobsProducer {
@@ -171,10 +185,13 @@ impl Plugin for JobsPlugin {
             ctx.provide(SERVICE_JOBS, Arc::clone(&runtime))?;
 
             let tool = create_job_tool(Arc::clone(&registry));
+            let controller_registry = Arc::clone(&registry);
             {
                 let tools = Arc::clone(&tools);
-                ctx.effect("jobs.tool", move || {
-                    Ok::<_, mizar_tools::ToolError>(Some(tools.register(tool)?))
+                ctx.effect("jobs.tool", move || tools.register(tool).map(Some))?;
+                ctx.effect("jobs.controller", move || {
+                    let controller = controller_registry.attach_controller(JOB_TOOL_NAME);
+                    Ok::<_, mizar_tools::ToolError>(Some(Cleanup::sync(move || drop(controller))))
                 })?;
             }
 
@@ -204,33 +221,49 @@ impl Plugin for JobsPlugin {
                 runtime.session_registered(&session);
             }
 
+            let finished = Arc::clone(&registry);
+            ctx.on(EVENT_JOB_FINISHED, move |ev: &JobEventPayload| {
+                if !ev.awaited && ev.cause != Some(SettleCause::Teardown) {
+                    finished.deliver_notice(&ev.job.id);
+                }
+            })?;
             let registry_steer = Arc::clone(&registry);
             ctx.on(
-                mizar_agent_loop::EVENT_AGENT_STEER,
-                move |ev: &mizar_agent_loop::AgentSteerEvent| {
-                    registry_steer.notify_steer(&ev.session_id);
+                mizar_agent_loop::EVENT_AGENT_INBOX_INSERTED,
+                move |ev: &mizar_agent_loop::AgentInboxInsertedEvent| {
+                    if ev.lane == mizar_agent_loop::InboxLane::NextStep
+                        && ev.source == mizar_agent_loop::MessageSource::User
+                    {
+                        registry_steer.notify_steer(&ev.session_id);
+                    }
                 },
             )?;
 
-            let notify_registry = Arc::clone(&registry);
-            ctx.on_with(
-                mizar_agent_loop::EVENT_AGENT_REQUEST,
-                move |ev: &mizar_agent_loop::AgentRequestEvent| {
-                    if !notify_registry.is_notify_enabled() {
-                        return;
-                    }
-                    let text = notify_registry.take_pending_notices(&ev.session);
-                    if !text.is_empty() {
-                        ev.session
-                            .append(mizar_session::SessionEvent::context_notice(
-                                "background-jobs",
-                                text,
-                            ));
-                    }
+            let claimed_registry = Arc::clone(&registry);
+            ctx.on(
+                mizar_agent_loop::EVENT_AGENT_INBOX_CLAIMED,
+                move |ev: &mizar_agent_loop::AgentInboxClaimedEvent| {
+                    claimed_registry.on_inbox_claimed(
+                        &ev.session_id,
+                        &ev.message_id,
+                        ev.source.is_user(),
+                    );
                 },
-                cordis::EventOptions {
-                    priority: 40,
-                    ..Default::default()
+            )?;
+
+            let discarded_registry = Arc::clone(&registry);
+            ctx.on(
+                mizar_agent_loop::EVENT_AGENT_INBOX_DISCARDED,
+                move |ev: &mizar_agent_loop::AgentInboxDiscardedEvent| {
+                    discarded_registry.on_inbox_discarded(&ev.session_id, &ev.message_ids);
+                },
+            )?;
+
+            let input_registry = Arc::clone(&registry);
+            ctx.on(
+                mizar_agent_loop::EVENT_AGENT_TURN_INPUT,
+                move |ev: &mizar_agent_loop::AgentTurnInputEvent| {
+                    input_registry.reset_wake_budget(&ev.session);
                 },
             )?;
 
@@ -301,13 +334,19 @@ pub async fn unload_session_with_jobs(
         return Ok(false);
     };
     let jobs = ctx.get::<JobsRuntime>(SERVICE_JOBS);
+    let agent_loop = ctx.get::<mizar_agent_loop::AgentLoop>("agentLoop");
+    if let Some(agent_loop) = &agent_loop {
+        agent_loop.close_session(&session.id);
+    }
     let sessions = Arc::clone(sessions);
     tokio::spawn(async move {
-        if let Some(rt) = &jobs {
-            rt.registry
-                .shutdown_session(&session)
-                .await
-                .map_err(mizar_session::PersistenceError::Backend)?;
+        if let Some(rt) = &jobs
+            && let Err(err) = rt.registry.shutdown_session(&session).await
+        {
+            if let Some(agent_loop) = &agent_loop {
+                agent_loop.reopen_session(&session.id);
+            }
+            return Err(mizar_session::PersistenceError::Backend(err));
         }
         let instance = Arc::clone(&session);
         let result = tokio::task::spawn_blocking(move || sessions.unload_instance(&instance))
@@ -317,6 +356,11 @@ pub async fn unload_session_with_jobs(
             && let Some(rt) = jobs
         {
             rt.registry.reopen(&session);
+        }
+        if !matches!(result, Ok(true))
+            && let Some(agent_loop) = &agent_loop
+        {
+            agent_loop.reopen_session(&session.id);
         }
         result
     })

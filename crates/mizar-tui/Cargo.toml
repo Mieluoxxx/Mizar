@@ -42,6 +42,8 @@ mizar-skills = { workspace = true }
 mizar-system-prompt = { workspace = true }
 mizar-tools = { workspace = true }
 mizar-jobs = { workspace = true }
+mizar-schedule = { workspace = true }
+mizar-subagent = { workspace = true }
 mizar-tools-coding = { workspace = true }
 mizar-tool-search = { workspace = true }
 mizar-trajectory = { workspace = true }

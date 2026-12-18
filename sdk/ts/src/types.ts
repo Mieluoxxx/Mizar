@@ -169,6 +169,9 @@ export interface SessionHeader {
   titleSource?: "auto" | "manual";
   parentId?: string;
   forkSeq?: number;
+  ownerSessionId?: string;
+  rootSessionId?: string;
+  lastTurnReason?: string;
   createdAtMs: number;
   updatedAtMs: number;
   eventCount: number;
@@ -452,28 +455,70 @@ export interface TurnSteerParams {
   metadata?: unknown;
 }
 
+export type TurnFollowupParams = TurnSteerParams;
+
 export interface TurnSteerResponse {
-  accepted: boolean;
-  reason?: "idle";
+  accepted: true;
+  messageId: string;
 }
+
+export type TurnFollowupResponse = TurnSteerResponse;
 
 export interface TurnRunAck {
   runId: string;
   sessionId: string;
 }
 
-export interface TurnCompletedEvent {
-  usage?: TokenUsage;
-  runId: string;
+export type TurnTrigger = "user" | "resume" | "wakeup";
+
+export type TurnEndReason =
+  | "completed"
+  | "yielded"
+  | "truncated"
+  | "max_steps"
+  | "cancelled"
+  | "error";
+
+export type StepOutcome =
+  | "completed"
+  | "tool_calls"
+  | "max_tokens"
+  | "cancelled"
+  | "error";
+
+export type InboxLane = "next_step" | "next_turn";
+
+export type InboxMessageSource =
+  | "user"
+  | { plugin: { kind: string; summary: string | null } };
+
+export type InboxDiscardReason = "removed" | "cancelled" | "session_closed";
+
+export interface AgentInboxInsertedEvent {
   sessionId: string;
-  ok: boolean;
-  text?: string;
-  reason?: string;
-  lastStepOutcome?: string | null;
-  steps?: number;
-  error?: string;
-  errorDetail?: ErrorDiagnostic;
-  canResume?: boolean;
+  messageId: string;
+  preview: string;
+  lane: InboxLane;
+  source: InboxMessageSource;
+}
+
+/** Move these existing messages to the front of next_turn in the given order. */
+export interface AgentInboxDeferredEvent {
+  sessionId: string;
+  messageIds: string[];
+}
+
+export interface AgentInboxClaimedEvent {
+  sessionId: string;
+  messageId: string;
+  source: InboxMessageSource;
+  turn: number;
+}
+
+export interface AgentInboxDiscardedEvent {
+  sessionId: string;
+  messageIds: string[];
+  reason: InboxDiscardReason;
 }
 
 export interface AgentTextDeltaEvent {
@@ -529,7 +574,7 @@ export interface AgentStepEndEvent {
   step: number;
   provider: string | null;
   model: string | null;
-  outcome: string;
+  outcome: StepOutcome;
   usage: TokenUsage | null;
   tsMs: number;
 }
@@ -537,6 +582,17 @@ export interface AgentStepEndEvent {
 export interface AgentTurnStartEvent {
   sessionId: string;
   turn: number;
+  trigger: TurnTrigger;
+  wakeSource: string | null;
+  runId: string | null;
+  tsMs: number;
+}
+
+export interface AgentTurnNoticeEvent {
+  sessionId: string;
+  turn: number;
+  severity: "info" | "warn" | "error";
+  text: string;
   tsMs: number;
 }
 
@@ -548,21 +604,17 @@ export interface AgentSteerAppliedEvent {
   tsMs: number;
 }
 
-export interface ReturnedSteerItem {
-  input: string;
-  images: ImageAttachment[];
-  metadata?: unknown;
-}
-
-export interface AgentSteerReturnedEvent {
-  sessionId: string;
-  items: ReturnedSteerItem[];
-}
-
 export interface AgentTurnEndEvent {
   sessionId: string;
   turn: number;
-  reason: string;
+  runId: string | null;
+  reason: TurnEndReason;
+  text: string;
+  steps: number;
+  usage: TokenUsage;
+  lastStepOutcome: StepOutcome | null;
+  canResume: boolean;
+  errorDetail: ErrorDiagnostic | null;
   tsMs: number;
 }
 
@@ -643,12 +695,12 @@ export interface BridgeEventMap {
   "bridge.ready": BridgeReadyEvent;
   "agent.turn_start": AgentTurnStartEvent;
   "agent.steer_applied": AgentSteerAppliedEvent;
-  "agent.steer_returned": AgentSteerReturnedEvent;
+  "agent.inbox_inserted": AgentInboxInsertedEvent;
+  "agent.inbox_deferred": AgentInboxDeferredEvent;
+  "agent.inbox_claimed": AgentInboxClaimedEvent;
+  "agent.inbox_discarded": AgentInboxDiscardedEvent;
   "agent.turn_end": AgentTurnEndEvent;
-  "agent.turn_notice": AgentTurnStartEvent & {
-    severity: "info" | "warn" | "error";
-    text: string;
-  };
+  "agent.turn_notice": AgentTurnNoticeEvent;
   "agent.step_start": AgentStepStartEvent;
   "agent.step_end": AgentStepEndEvent;
   "agent.text_delta": AgentTextDeltaEvent;
@@ -663,7 +715,6 @@ export interface BridgeEventMap {
   "handoff.start": HandoffStartEvent;
   "handoff.progress": HandoffProgressEvent;
   "handoff.end": HandoffEndEvent;
-  "turn.completed": TurnCompletedEvent;
 }
 
 export type BridgeEventName = keyof BridgeEventMap;

@@ -60,10 +60,22 @@ pub(super) fn list_window(count: usize, selected: usize, cap: usize) -> (usize, 
 
 pub fn format_session_picker_row(
     item: &SessionPickerItem,
+    pending: usize,
     title_col_w: usize,
     cwd_col_w: usize,
 ) -> (String, String) {
-    let title_col = pad_to_display_width(&item.title, title_col_w);
+    let title_col = if pending > 0 {
+        let badge = ui_format!("● {} 待处理", "● {} pending", pending);
+        let badge_w = display_width(&badge);
+        if badge_w + 1 < title_col_w {
+            let rest = pad_to_display_width(&item.title, title_col_w - badge_w - 1);
+            format!("{badge} {rest}")
+        } else {
+            pad_to_display_width(&badge, title_col_w)
+        }
+    } else {
+        pad_to_display_width(&item.title, title_col_w)
+    };
     let cwd_col = pad_to_display_width(&item.cwd_tail, cwd_col_w);
     let meta_col = format!(
         "{cwd_col} · {:>3} ev · {}",
@@ -77,6 +89,7 @@ pub fn render_overlay(
     full_area: Rect,
     input_area: Rect,
     state: &mut OverlayState,
+    pending_count: impl Fn(&str) -> usize,
     skill_names: &[String],
     theme: &Theme,
 ) {
@@ -89,6 +102,7 @@ pub fn render_overlay(
 
     let help = &mut state.help;
     let jobs = &mut state.jobs;
+    let tasks = &mut state.tasks;
     let state = geometry;
     match active {
         OverlayKind::SlashComplete {
@@ -276,7 +290,15 @@ pub fn render_overlay(
             selected,
         } => {
             render_session_picker(
-                frame, full_area, items, matches, query, *selected, theme, state,
+                frame,
+                full_area,
+                items,
+                matches,
+                query,
+                *selected,
+                theme,
+                state,
+                pending_count,
             );
         }
         OverlayKind::SessionTree {
@@ -316,6 +338,7 @@ pub fn render_overlay(
             );
         }
         OverlayKind::Jobs => jobs.render(frame, full_area, theme, state),
+        OverlayKind::Tasks(kind) => tasks.render(*kind, frame, full_area, theme, state),
         OverlayKind::HelpModal { scroll } => {
             help.render(frame, full_area, scroll, theme, state);
         }
@@ -394,6 +417,7 @@ fn render_session_picker(
     selected: usize,
     theme: &Theme,
     state: &mut OverlayGeometry,
+    pending_count: impl Fn(&str) -> usize,
 ) {
     let filtered = &matches.indices;
     let box_w = full_area.width.saturating_sub(4).clamp(50, 106);
@@ -426,7 +450,15 @@ fn render_session_picker(
         selected,
         theme,
         state,
-        |i| format_session_picker_row(&items[filtered[i]], title_col_w, cwd_col_w),
+        |i| {
+            let item = &items[filtered[i]];
+            format_session_picker_row(
+                item,
+                pending_count(&item.session_id),
+                title_col_w,
+                cwd_col_w,
+            )
+        },
     );
 }
 

@@ -92,6 +92,8 @@ const KNOWN_OPTIONAL_IDS: &[&str] = &[
 ];
 
 pub const KNOWN_HOST_EXTENSION_IDS: &[&str] = &[
+    "subagent",
+    "schedule",
     "file-mentions",
     "local-bash",
     "approval-gate",
@@ -504,7 +506,7 @@ impl SpinePlugins {
         enum Change {
             Unchanged,
             Disabled,
-            NotifyOnly,
+            LiveUpdate,
             Remount {
                 old_fibers: Vec<Fiber>,
                 spec: ModuleSpec,
@@ -522,14 +524,14 @@ impl SpinePlugins {
             if *old == config {
                 Change::Unchanged
             } else {
-                let notify_only = old.enabled == config.enabled
+                let live_update = old.enabled == config.enabled
                     && old.max_active_per_session == config.max_active_per_session;
                 let enabled = !slot.fibers.is_empty();
                 slot.spec = ModuleSpec::Jobs(config.clone());
                 if !enabled {
                     Change::Disabled
-                } else if notify_only {
-                    Change::NotifyOnly
+                } else if live_update {
+                    Change::LiveUpdate
                 } else {
                     Change::Remount {
                         old_fibers: std::mem::take(&mut slot.fibers),
@@ -542,12 +544,12 @@ impl SpinePlugins {
         match change {
             Change::Unchanged => Ok(false),
             Change::Disabled => Ok(false),
-            Change::NotifyOnly => {
+            Change::LiveUpdate => {
                 if let Some(runtime) = self
                     .ctx
                     .get::<mizar_jobs::JobsRuntime>(mizar_jobs::SERVICE_JOBS)
                 {
-                    runtime.update_notify(config.notify);
+                    runtime.update_config(&config);
                 }
                 Ok(true)
             }

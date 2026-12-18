@@ -605,7 +605,12 @@ impl HandoffRuntime {
 
     fn handle_prepare_turn(&self, ev: &AgentPrepareTurnEvent) {
         let cfg = self.config();
-        if !cfg.enabled || !cfg.auto_handoff || cfg.idle_seal_ms == 0 || ev.cancel.is_cancelled() {
+        if !cfg.enabled
+            || !cfg.auto_handoff
+            || cfg.idle_seal_ms == 0
+            || ev.cancel.is_cancelled()
+            || ev.session.header().is_subagent()
+        {
             return;
         }
         let Ok(_lock) = self.try_lock_session(&ev.session.id) else {
@@ -820,6 +825,21 @@ impl HandoffRuntime {
 
         let budget = self.compute_session_budget(ev.provider.as_deref(), ev.model.as_deref(), &cfg);
         let estimated = self.estimated_tokens(&ev.session);
+
+        if ev.session.header().is_subagent() {
+            // Subagent sessions omit the manual `handoff` tool, so bypass
+            // soft/forced tool reminders and seal directly at hard budget.
+            if estimated >= budget.hard_trigger_tokens {
+                self.seal_emergency_with_events(
+                    &ev.session,
+                    HandoffTrigger::Overflow,
+                    budget.context_window,
+                    estimated,
+                    "subagent context reached hard budget without manual handoff tool",
+                );
+            }
+            return;
+        }
 
         if estimated >= budget.hard_trigger_tokens {
             let attempts = {

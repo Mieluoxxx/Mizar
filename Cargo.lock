@@ -1650,6 +1650,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
  "tokio-util",
 ]
 
@@ -1960,6 +1961,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mizar-schedule"
+version = "0.3.8"
+dependencies = [
+ "cordis",
+ "mizar-agent-loop",
+ "mizar-session",
+ "mizar-tools",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "mizar-session"
 version = "0.3.8"
 dependencies = [
@@ -2014,6 +2030,21 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "mizar-subagent"
+version = "0.3.8"
+dependencies = [
+ "cordis",
+ "mizar-agent-loop",
+ "mizar-llm",
+ "mizar-session",
+ "mizar-tools",
+ "serde",
+ "serde_json",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]
@@ -2119,9 +2150,11 @@ dependencies = [
  "mizar-llm",
  "mizar-llm-router",
  "mizar-mcp",
+ "mizar-schedule",
  "mizar-session",
  "mizar-session-title",
  "mizar-skills",
+ "mizar-subagent",
  "mizar-system-prompt",
  "mizar-tool-search",
  "mizar-tools",

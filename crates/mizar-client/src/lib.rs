@@ -13,8 +13,8 @@ pub use approval::{
 };
 pub use events::{
     ActiveTask, ActiveTaskKind, LoopClientMsg, PendingPrompt, RunController, WaitServicesError,
-    subscribe_session_events, subscribe_session_events_into, to_ui_log_record, to_ui_status,
-    to_ui_step_outcome, to_ui_turn_end_reason, wait_for_services,
+    subscribe_inbox_events_into, subscribe_session_events, subscribe_session_events_into,
+    to_ui_log_record, to_ui_status, to_ui_step_outcome, to_ui_turn_end_reason, wait_for_services,
 };
 pub use images::{
     ImageProcessError, JPEG_QUALITY, MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_EDGE, MAX_IMAGE_PIXELS,

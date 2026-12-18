@@ -90,6 +90,10 @@ pub enum AppAction {
     },
     CancelRun,
     StopJob(String),
+    RecallPrompt(String),
+    DiscardPrompt(String),
+    PromotePrompt(String),
+    Task(crate::overlay::TaskCommand),
     CompactSession(Option<String>),
     NewSession,
     OpenSessionPicker,
@@ -123,6 +127,8 @@ pub enum AppAction {
 
 pub struct FrameGeometry {
     pub jobs_rect: Option<Rect>,
+    pub agents_rect: Option<Rect>,
+    pub schedule_rect: Option<Rect>,
     pub selection_geom: SelectionGeometry,
     pub(crate) diagram_hits: Vec<(Rect, usize, crate::markdown::DiagramHeader)>,
     pub launchpad_hit_rects: Vec<(LaunchpadQuickAction, Rect)>,
@@ -139,6 +145,8 @@ impl Default for FrameGeometry {
     fn default() -> Self {
         Self {
             jobs_rect: None,
+            agents_rect: None,
+            schedule_rect: None,
             selection_geom: SelectionGeometry::default(),
             launchpad_hit_rects: Vec::new(),
             diagram_hits: Vec::new(),
@@ -157,6 +165,8 @@ impl FrameGeometry {
     pub fn begin_frame(&mut self, width: u16) {
         self.last_frame_width = width;
         self.jobs_rect = None;
+        self.agents_rect = None;
+        self.schedule_rect = None;
         self.selection_geom.clear();
         self.launchpad_hit_rects.clear();
         self.diagram_hits.clear();

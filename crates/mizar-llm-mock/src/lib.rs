@@ -125,7 +125,13 @@ impl LlmAdapter for MockAdapter {
                             _ => None,
                         })
                         .unwrap_or_else(|| msg.text_content());
-                    if let Some(rule) = rules.clone().find(|rule| {
+                    // A completion notice contains the trigger phrase "background job".
+                    // Matching it as an instruction would start another job on every wake.
+                    if content.starts_with("[subagent ") {
+                        "已收到子代理报告。".to_owned()
+                    } else if content.starts_with("[background job] id=") {
+                        "已收到后台任务完成通知。".to_owned()
+                    } else if let Some(rule) = rules.clone().find(|rule| {
                         rule.keywords
                             .iter()
                             .any(|keyword| content.contains(keyword))
@@ -143,8 +149,7 @@ impl LlmAdapter for MockAdapter {
                             replay: None,
                         }));
                         return;
-                    }
-                    if image_count > 0 {
+                    } else if image_count > 0 {
                         format!(
                             "已收到 {image_count} 张图片（当前为离线假模型，无法真实识图；设置环境变量 API_KEY 后会改用真实模型）。"
                         )

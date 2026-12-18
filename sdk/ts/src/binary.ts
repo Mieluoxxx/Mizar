@@ -22,7 +22,7 @@ const require = createRequire(import.meta.url);
 const pkg = require("../package.json") as { version: string };
 
 export const MIZAR_SDK_VERSION: string = pkg.version;
-export const SUPPORTED_PROTOCOL_MAJOR = 1;
+export const SUPPORTED_PROTOCOL_MAJOR = 2;
 export const DEFAULT_RELEASE_BASE_URL = "https://github.com/Mieluoxxx/Mizar";
 
 export interface ResolveMizarBinaryOptions {

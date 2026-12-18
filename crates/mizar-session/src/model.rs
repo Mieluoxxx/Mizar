@@ -27,6 +27,8 @@ pub enum TraceSeverity {
 pub enum SessionTraceEvent {
     TurnStart {
         turn: u64,
+        #[serde(default)]
+        plugin: bool,
     },
     TurnEnd {
         turn: u64,
@@ -477,6 +479,12 @@ pub struct SessionHeader {
     pub parent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_reason: Option<String>,
     pub created_at_ms: u128,
     pub updated_at_ms: u128,
     #[serde(default)]
@@ -497,12 +505,34 @@ impl SessionHeader {
             title_source: None,
             parent_id: None,
             fork_seq: None,
+            owner_session_id: None,
+            root_session_id: None,
+            last_turn_reason: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
             event_count: 0,
             surface_count: 0,
             sealed_up_to_seq: None,
         }
+    }
+
+    /// A new turn invalidates the previous outcome even if the process exits before TurnEnd.
+    pub fn observe_turn(&mut self, event: &SessionEvent) -> bool {
+        let SessionEvent::Trace { detail } = event else {
+            return false;
+        };
+        match detail {
+            SessionTraceEvent::TurnStart { .. } => self.last_turn_reason = None,
+            SessionTraceEvent::TurnEnd { reason, .. } => {
+                self.last_turn_reason = Some(reason.clone())
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn is_subagent(&self) -> bool {
+        self.owner_session_id.is_some()
     }
 }
 
@@ -513,6 +543,8 @@ pub struct SessionCreateOptions {
     pub title: Option<String>,
     pub parent_id: Option<String>,
     pub fork_seq: Option<u64>,
+    pub owner_session_id: Option<String>,
+    pub root_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -548,6 +580,8 @@ pub struct HistoryPage {
 pub struct SessionListQuery {
     pub cwd: Option<String>,
     pub limit: Option<usize>,
+    pub include_subagents: bool,
+    pub owner_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]

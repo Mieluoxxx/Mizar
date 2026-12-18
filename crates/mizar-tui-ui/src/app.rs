@@ -82,6 +82,12 @@ pub(crate) struct ItemMeta {
     tool_bytes: usize,
 }
 
+#[derive(Default)]
+pub(crate) struct PendingInbox {
+    pub background: HashMap<String, (String, Option<String>)>,
+    prompts: PromptQueue,
+}
+
 pub struct AppState {
     pub workspace: PathBuf,
     pub restrict_to_workspace: bool,
@@ -101,7 +107,7 @@ pub struct AppState {
     pub item_cache: TranscriptRenderCache,
 
     pub input: TextInput,
-    pub queue: PromptQueue,
+    pub wake_source: Option<String>,
     pub activity: ActivityState,
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -147,11 +153,11 @@ pub struct AppState {
     last_ctrl_c_at: Option<Instant>,
     pub last_turn_end_reason: Option<UiTurnEndReason>,
     pub can_resume_interrupted_turn: bool,
-    pub pending_steers: usize,
     interrupted_draft_start: Option<usize>,
     failed_draft_tool_ids: HashSet<String>,
     pub last_step_outcome: Option<(usize, UiStepOutcome)>,
     pub last_program_status: Option<(ProgramStatusState, Option<String>)>,
+    pub(crate) inbox: HashMap<String, PendingInbox>,
 }
 
 impl AppState {
@@ -184,7 +190,7 @@ impl AppState {
             tool_extras: HashMap::new(),
             item_cache: TranscriptRenderCache::default(),
             input: TextInput::new(),
-            queue: PromptQueue::new(),
+            wake_source: None,
             activity: ActivityState::Idle,
             provider,
             model,
@@ -231,11 +237,41 @@ impl AppState {
             last_ctrl_c_at: None,
             last_turn_end_reason: None,
             can_resume_interrupted_turn: false,
-            pending_steers: 0,
             interrupted_draft_start: None,
             failed_draft_tool_ids: HashSet::new(),
             last_step_outcome: None,
             last_program_status: None,
+            inbox: HashMap::new(),
+        }
+    }
+
+    pub fn active_background_pending_count(&self) -> usize {
+        self.inbox
+            .get(&self.session_id)
+            .map_or(0, |p| p.background.len())
+    }
+
+    pub fn inactive_background_pending(&self) -> (usize, usize) {
+        self.inbox
+            .iter()
+            .filter(|(sid, pending)| {
+                sid.as_str() != self.session_id && !pending.background.is_empty()
+            })
+            .fold((0, 0), |(sessions, messages), (_, pending)| {
+                (sessions + 1, messages + pending.background.len())
+            })
+    }
+
+    fn remove_pending(&mut self, session_id: &str, message_ids: &[String]) {
+        let Some(pending) = self.inbox.get_mut(session_id) else {
+            return;
+        };
+        pending.prompts.removed(message_ids);
+        for id in message_ids {
+            pending.background.remove(id);
+        }
+        if pending.background.is_empty() && pending.prompts.is_empty() {
+            self.inbox.remove(session_id);
         }
     }
 

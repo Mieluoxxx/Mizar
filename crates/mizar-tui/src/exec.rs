@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cordis::{Context, LogLevel, Service};
-use mizar_agent_loop::{AgentError, AgentLoop, RunOptions, TurnEndReason, TurnRunReport};
+use mizar_agent_loop::{
+    AgentError, AgentLoop, AgentLoopContextExt, RunOptions, TurnEndReason, TurnRunReport,
+};
 use mizar_agent_spine::{
     AgentSpinePlugin, AgentToolsMode,
     host::{HostConfig, HostOptions, HostProfile, assemble_host},
@@ -241,7 +243,7 @@ fn resolve_exec_session(
             Err("use -s ID in non-interactive exec mode (code=invalid_request)".to_string())
         }
         Some(ResumeTarget::Id(target_id)) => sessions
-            .get(target_id)
+            .get_for_resume(target_id)
             .map(|found| (found, true))
             .ok_or_else(|| format!("session \"{target_id}\" not found (code=invalid_request)")),
         Some(ResumeTarget::LatestInWorkspace) => {
@@ -435,6 +437,11 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
             ));
         }
     };
+    if let Some(jobs) = spine_cfg.jobs.as_mut()
+        && jobs.notify == mizar_jobs::JobNotificationMode::Wakeup
+    {
+        jobs.notify = mizar_jobs::JobNotificationMode::Quiet;
+    }
     log_secrets.extend(
         loaded
             .router
@@ -739,6 +746,9 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
         resolved.active_model,
     );
     let cleanup = async {
+        if let Ok(agent_loop) = app.agent_loop() {
+            agent_loop.shutdown().await;
+        }
         if let Some(jobs) = app.get::<mizar_jobs::JobsRuntime>(mizar_jobs::SERVICE_JOBS) {
             jobs.shutdown().await;
         }

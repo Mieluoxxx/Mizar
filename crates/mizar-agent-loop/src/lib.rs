@@ -1,8 +1,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use cordis::{Context, CordisError, Inject, Service};
+use cordis::{Cleanup, Context, CordisError, Inject, Service};
 use futures::future::join_all;
 use mizar_llm::{
     BlockAssembler, ContentBlock, ContentBlockKind, ErrorDiagnostic, FinishReason, GenerateOptions,
@@ -11,8 +14,8 @@ use mizar_llm::{
 };
 use mizar_llm_retry::{RetryConfig, RetryDecision, collect_attempt, sleep_cancellable};
 use mizar_session::{
-    ENVIRONMENT_CONTEXT_SOURCE, PersistenceError, Session, SessionEvent, SessionTraceEvent,
-    TraceSeverity,
+    ENVIRONMENT_CONTEXT_SOURCE, PersistenceError, Session, SessionEvent, SessionStore,
+    SessionTraceEvent, TraceSeverity,
 };
 use mizar_system_prompt::SystemPromptContextExt;
 use mizar_tools::{
@@ -22,6 +25,7 @@ use mizar_tools::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 pub const EVENT_AGENT_STATUS: &str = "agent/status";
@@ -45,8 +49,10 @@ pub const EVENT_AGENT_TURN_END: &str = "agent/turn-end";
 pub const EVENT_AGENT_STEP_START: &str = "agent/step-start";
 pub const EVENT_AGENT_STEP_FIRST_TOKEN: &str = "agent/step-first-token";
 pub const EVENT_AGENT_STEP_END: &str = "agent/step-end";
-pub const EVENT_AGENT_STEER: &str = "agent/steer";
-pub const EVENT_AGENT_STEER_RETURNED: &str = "agent/steer-returned";
+pub const EVENT_AGENT_INBOX_INSERTED: &str = "agent/inbox-inserted";
+pub const EVENT_AGENT_INBOX_DEFERRED: &str = "agent/inbox-deferred";
+pub const EVENT_AGENT_INBOX_CLAIMED: &str = "agent/inbox-claimed";
+pub const EVENT_AGENT_INBOX_DISCARDED: &str = "agent/inbox-discarded";
 
 fn ensure_environment_context(session: &Arc<Session>) {
     if session.has_visible_context_notice(ENVIRONMENT_CONTEXT_SOURCE) {
@@ -245,15 +251,161 @@ pub struct AgentToolUpdateEvent {
     pub details: Option<Value>,
 }
 
-#[derive(Clone)]
-pub struct AgentSteerEvent {
-    pub session_id: String,
+pub type InboxMessageId = String;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxLane {
+    NextStep,
+    NextTurn,
+}
+
+impl InboxLane {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NextStep => "next_step",
+            Self::NextTurn => "next_turn",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageSource {
+    User,
+    Plugin {
+        kind: String,
+        summary: Option<String>,
+    },
+}
+
+impl MessageSource {
+    pub fn is_user(&self) -> bool {
+        matches!(self, Self::User)
+    }
+
+    pub fn kind(&self) -> &str {
+        match self {
+            Self::User => "user",
+            Self::Plugin { kind, .. } => kind,
+        }
+    }
+}
+
+pub type WakePolicy = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub struct InboxMessage {
+    pub id: InboxMessageId,
+    pub source: MessageSource,
+    pub text: String,
+    pub images: Vec<ImageAttachment>,
+    pub metadata: Option<Value>,
+    pub run_options: Option<RunOptions>,
+}
+
+impl InboxMessage {
+    pub fn user(text: impl Into<String>, images: Vec<ImageAttachment>) -> Self {
+        Self {
+            id: next_inbox_message_id(),
+            source: MessageSource::User,
+            text: text.into(),
+            images,
+            metadata: None,
+            run_options: None,
+        }
+    }
+
+    pub fn plugin(
+        kind: impl Into<String>,
+        summary: Option<String>,
+        text: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: next_inbox_message_id(),
+            source: MessageSource::Plugin {
+                kind: kind.into(),
+                summary,
+            },
+            text: text.into(),
+            images: Vec::new(),
+            metadata: None,
+            run_options: None,
+        }
+    }
+
+    pub fn with_metadata(mut self, metadata: Option<Value>) -> Self {
+        self.metadata = metadata;
+        self
+    }
+
+    pub fn with_run_options(mut self, run_options: Option<RunOptions>) -> Self {
+        self.run_options = run_options;
+        self
+    }
+}
+
+fn next_inbox_message_id() -> InboxMessageId {
+    static NEXT_INBOX_MESSAGE_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_INBOX_MESSAGE_ID.fetch_add(1, Ordering::Relaxed);
+    format!("inbox-{id}")
 }
 
 #[derive(Clone)]
-pub struct AgentSteerReturnedEvent {
-    pub session: Arc<Session>,
-    pub steers: Vec<SteerInput>,
+pub struct AgentInboxInsertedEvent {
+    pub session_id: String,
+    pub message_id: InboxMessageId,
+    pub preview: String,
+    pub lane: InboxLane,
+    pub source: MessageSource,
+}
+
+/// Unconsumed user steers moved to the front of next_turn, in execution order.
+#[derive(Clone)]
+pub struct AgentInboxDeferredEvent {
+    pub session_id: String,
+    pub message_ids: Vec<InboxMessageId>,
+}
+
+#[derive(Clone)]
+pub struct AgentInboxClaimedEvent {
+    pub session_id: String,
+    pub message_id: InboxMessageId,
+    pub source: MessageSource,
+    pub turn: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxDiscardReason {
+    Removed,
+    Cancelled,
+    SessionClosed,
+}
+
+impl InboxDiscardReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Removed => "removed",
+            Self::Cancelled => "cancelled",
+            Self::SessionClosed => "session_closed",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AgentInboxDiscardedEvent {
+    pub session_id: String,
+    pub message_ids: Vec<InboxMessageId>,
+    pub reason: InboxDiscardReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryOutcome {
+    Injected,
+    Woke,
+    QueuedQuiet,
 }
 
 #[derive(Clone)]
@@ -287,10 +439,30 @@ pub struct AgentUsageEvent {
     pub usage: TokenUsage,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnTrigger {
+    User,
+    Resume,
+    Wakeup,
+}
+
+impl TurnTrigger {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Resume => "resume",
+            Self::Wakeup => "wakeup",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AgentTurnStartEvent {
     pub session: Arc<Session>,
     pub turn: u64,
+    pub wake_source: Option<String>,
+    pub trigger: TurnTrigger,
     pub ts_ms: u128,
 }
 
@@ -312,6 +484,12 @@ pub struct AgentTurnEndEvent {
     pub session: Arc<Session>,
     pub turn: u64,
     pub reason: TurnEndReason,
+    pub text: String,
+    pub steps: usize,
+    pub usage: TokenUsage,
+    pub last_step_outcome: Option<StepOutcome>,
+    pub can_resume: bool,
+    pub error_detail: Option<ErrorDiagnostic>,
     pub ts_ms: u128,
 }
 
@@ -348,7 +526,7 @@ pub struct AgentStepEndEvent {
     pub ts_ms: u128,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AgentLoopConfig {
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -357,6 +535,22 @@ pub struct AgentLoopConfig {
     pub temperature: Option<f32>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub retry: RetryConfig,
+    pub wake_policy: Option<WakePolicy>,
+}
+
+impl fmt::Debug for AgentLoopConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentLoopConfig")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("max_steps", &self.max_steps)
+            .field("max_tokens", &self.max_tokens)
+            .field("temperature", &self.temperature)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("retry", &self.retry)
+            .field("wake_policy", &self.wake_policy.is_some())
+            .finish()
+    }
 }
 
 impl Default for AgentLoopConfig {
@@ -369,6 +563,7 @@ impl Default for AgentLoopConfig {
             temperature: None,
             reasoning_effort: None,
             retry: RetryConfig::from_env(),
+            wake_policy: None,
         }
     }
 }
@@ -382,13 +577,6 @@ pub struct RunOptions {
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub reasoning_effort: Option<ReasoningEffort>,
-    pub images: Vec<ImageAttachment>,
-    pub metadata: Option<Value>,
-}
-
-#[derive(Debug, Clone)]
-pub struct SteerInput {
-    pub input: String,
     pub images: Vec<ImageAttachment>,
     pub metadata: Option<Value>,
 }
@@ -421,6 +609,11 @@ pub enum AgentError {
     Llm(#[from] LlmError),
     #[error("session \"{session_id}\" is already running")]
     SessionBusy {
+        session_id: String,
+        trace_id: String,
+    },
+    #[error("session \"{session_id}\" is closed")]
+    SessionClosed {
         session_id: String,
         trace_id: String,
     },
@@ -470,6 +663,13 @@ impl AgentError {
         }
     }
 
+    pub fn session_closed(session_id: impl Into<String>) -> Self {
+        Self::SessionClosed {
+            session_id: session_id.into(),
+            trace_id: next_error_trace_id(),
+        }
+    }
+
     pub fn is_cancelled(&self) -> bool {
         matches!(self, Self::Llm(err) if err.code == LlmErrorCode::Cancelled)
     }
@@ -492,6 +692,14 @@ impl ToDiagnostic for AgentError {
                 .with_hint(
                     "Wait for the active turn on this session to complete or cancel it first.",
                 ),
+            Self::SessionClosed {
+                session_id,
+                trace_id,
+            } => ErrorDiagnostic::new("agent.session_closed", self.to_string())
+                .with_trace_id(trace_id.clone())
+                .with_retryable(false)
+                .with_ctx("sessionId", session_id.clone())
+                .with_hint("The session has been closed; new messages are not accepted."),
             Self::NotRecoverable {
                 session_id,
                 trace_id,
@@ -509,64 +717,197 @@ impl ToDiagnostic for AgentError {
     }
 }
 
-struct ActiveSessionState {
-    accepting_steer: bool,
-    steers: VecDeque<SteerInput>,
+enum InboxEvent {
+    Inserted(AgentInboxInsertedEvent),
+    Deferred(AgentInboxDeferredEvent),
+    Claimed(AgentInboxClaimedEvent),
+    Discarded(AgentInboxDiscardedEvent),
 }
 
-struct SessionLockGuard {
-    active_sessions: Arc<Mutex<HashMap<String, ActiveSessionState>>>,
+struct TurnControl {
+    cancel: CancellationToken,
+    accepting_step: bool,
+    aborting: bool,
+}
+
+enum SlotPhase {
+    Idle,
+    Running(TurnControl),
+    Maintenance { cancel: CancellationToken },
+    Closed,
+}
+
+impl SlotPhase {
+    fn cancel_token(&self) -> Option<CancellationToken> {
+        match self {
+            Self::Running(control) => Some(control.cancel.clone()),
+            Self::Maintenance { cancel } => Some(cancel.clone()),
+            Self::Idle | Self::Closed => None,
+        }
+    }
+}
+
+struct SessionSlot {
+    generation: u64,
+    session: Option<Weak<Session>>,
+    phase: SlotPhase,
+    next_step: VecDeque<InboxMessage>,
+    next_turn: VecDeque<InboxMessage>,
+    events: VecDeque<InboxEvent>,
+    emitting: bool,
+    wake_user: bool,
+    paused: bool,
+}
+
+impl SessionSlot {
+    fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            session: None,
+            phase: SlotPhase::Idle,
+            next_step: VecDeque::new(),
+            next_turn: VecDeque::new(),
+            events: VecDeque::new(),
+            emitting: false,
+            wake_user: false,
+            paused: false,
+        }
+    }
+
+    fn accepts_step(&self) -> bool {
+        matches!(&self.phase, SlotPhase::Running(c) if c.accepting_step && !c.aborting && !c.cancel.is_cancelled())
+    }
+
+    fn push(&mut self, session_id: &str, msg: InboxMessage, lane: InboxLane) {
+        self.events
+            .push_back(InboxEvent::Inserted(AgentInboxInsertedEvent {
+                session_id: session_id.to_owned(),
+                message_id: msg.id.clone(),
+                preview: if msg.source.is_user() {
+                    msg.text.chars().take(180).collect()
+                } else {
+                    String::new()
+                },
+                lane,
+                source: msg.source.clone(),
+            }));
+        match lane {
+            InboxLane::NextStep => self.next_step.push_back(msg),
+            InboxLane::NextTurn => {
+                if msg.source.is_user() {
+                    self.paused = false;
+                    self.wake_user = true;
+                }
+                self.next_turn.push_back(msg);
+            }
+        }
+    }
+
+    fn discard(
+        &mut self,
+        session_id: &str,
+        message_ids: Vec<InboxMessageId>,
+        reason: InboxDiscardReason,
+    ) {
+        if !message_ids.is_empty() {
+            self.events
+                .push_back(InboxEvent::Discarded(AgentInboxDiscardedEvent {
+                    session_id: session_id.to_owned(),
+                    message_ids,
+                    reason,
+                }));
+        }
+    }
+
+    fn discard_all(&mut self, session_id: &str, reason: InboxDiscardReason) {
+        self.wake_user = false;
+        let ids = self
+            .next_step
+            .drain(..)
+            .chain(self.next_turn.drain(..))
+            .map(|msg| msg.id)
+            .collect();
+        self.discard(session_id, ids, reason);
+    }
+
+    fn has_pending_messages(&self) -> bool {
+        !self.next_step.is_empty() || !self.next_turn.is_empty()
+    }
+}
+
+struct SlotLease {
+    slot: Arc<Mutex<SessionSlot>>,
+    generation: u64,
+}
+
+impl SlotLease {
+    // The last empty drain must close the window atomically with the check.
+    fn take_step(&self, close_if_empty: bool) -> Vec<InboxMessage> {
+        let mut guard = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.generation != self.generation || !guard.accepts_step() {
+            return Vec::new();
+        }
+        if close_if_empty
+            && guard.next_step.is_empty()
+            && let SlotPhase::Running(control) = &mut guard.phase
+        {
+            control.accepting_step = false;
+        }
+        guard.next_step.drain(..).collect()
+    }
+
+    fn close_step_window(&self) {
+        let mut guard = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.generation == self.generation
+            && let SlotPhase::Running(control) = &mut guard.phase
+        {
+            control.accepting_step = false;
+        }
+    }
+}
+
+impl Drop for SlotLease {
+    fn drop(&mut self) {
+        let token = {
+            let mut guard = self
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.generation != self.generation {
+                return;
+            }
+            let Some(token) = guard.phase.cancel_token() else {
+                return;
+            };
+            guard.phase = SlotPhase::Idle;
+            guard.paused = true;
+            token
+        };
+        token.cancel();
+    }
+}
+
+struct DriverStart {
+    slot: Arc<Mutex<SessionSlot>>,
+    generation: u64,
     session_id: String,
 }
 
-impl SessionLockGuard {
-    fn drain_steers(&self) -> Vec<SteerInput> {
-        let mut active = self.active_sessions.lock().unwrap();
-        active
-            .get_mut(&self.session_id)
-            .map(|st| st.steers.drain(..).collect())
-            .unwrap_or_default()
-    }
-
-    fn try_finish_or_drain(&self) -> Option<Vec<SteerInput>> {
-        let mut active = self.active_sessions.lock().unwrap();
-        if let Some(st) = active.get_mut(&self.session_id) {
-            if !st.steers.is_empty() {
-                return Some(st.steers.drain(..).collect());
-            }
-            st.accepting_steer = false;
-        }
-        None
-    }
-
-    fn stop_accepting_steer(&self) {
-        if let Some(st) = self
-            .active_sessions
-            .lock()
-            .unwrap()
-            .get_mut(&self.session_id)
-        {
-            st.accepting_steer = false;
-        }
-    }
-
-    fn stop_accepting_and_drain_steers(&self) -> Vec<SteerInput> {
-        let mut active = self.active_sessions.lock().unwrap();
-        let Some(st) = active.get_mut(&self.session_id) else {
-            return Vec::new();
-        };
-        st.accepting_steer = false;
-        st.steers.drain(..).collect()
-    }
-}
-
-impl Drop for SessionLockGuard {
-    fn drop(&mut self) {
-        self.active_sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.session_id);
-    }
+enum TurnMode {
+    New {
+        text: String,
+    },
+    Inbox {
+        entry: Box<InboxMessage>,
+        backlog: Vec<InboxMessage>,
+    },
+    Resume,
 }
 
 fn flush_interrupted_assistant(
@@ -608,14 +949,89 @@ fn partition_tool_batches(tools: &ToolRuntime, calls: Vec<ToolCall>) -> Vec<Vec<
 
 struct TurnGuard {
     ctx: Context,
+    recorded: bool,
     session: Arc<Session>,
     turn: u64,
     reason: TurnEndReason,
+    text: String,
+    steps: usize,
+    usage: TokenUsage,
+    last_step_outcome: Option<StepOutcome>,
+    error_detail: Option<ErrorDiagnostic>,
 }
 
 impl TurnGuard {
+    fn new(ctx: &Context, session: &Arc<Session>, turn: u64) -> Self {
+        Self {
+            ctx: ctx.clone(),
+            session: Arc::clone(session),
+            turn,
+            reason: TurnEndReason::Cancelled,
+            text: String::new(),
+            recorded: false,
+            steps: 0,
+            usage: TokenUsage::default(),
+            last_step_outcome: None,
+            error_detail: None,
+        }
+    }
+
     fn set_reason(&mut self, reason: TurnEndReason) {
         self.reason = reason;
+    }
+
+    fn set_progress(
+        &mut self,
+        text: &str,
+        steps: usize,
+        usage: TokenUsage,
+        last_step_outcome: Option<StepOutcome>,
+    ) {
+        self.text = text.to_owned();
+        self.steps = steps;
+        self.usage = usage;
+        self.last_step_outcome = last_step_outcome;
+    }
+
+    fn set_report(&mut self, report: &TurnRunReport) {
+        self.set_reason(report.reason.clone());
+        self.text.clone_from(&report.text);
+        self.steps = report.steps;
+        self.usage = report.usage;
+        self.last_step_outcome.clone_from(&report.last_step_outcome);
+        self.error_detail = None;
+    }
+
+    fn set_error(&mut self, err: &AgentError) {
+        if err.is_cancelled() {
+            self.reason = TurnEndReason::Cancelled;
+        } else {
+            self.reason = TurnEndReason::Error {
+                message: err.to_string(),
+            };
+        }
+        let mut diag = err
+            .to_diagnostic()
+            .with_ctx("sessionId", self.session.id.clone())
+            .sanitized(&mizar_llm::env_secret_values());
+        if let Ok(tools) = self.ctx.tools()
+            && let Some(cfg) = tools.session_config(&self.session.id)
+        {
+            mizar_tools::redact_secrets_in_diagnostic(&mut diag, &cfg.redaction_pairs());
+        }
+        self.error_detail = Some(diag);
+    }
+
+    fn record_end(&mut self) {
+        if self.recorded {
+            return;
+        }
+        self.recorded = true;
+
+        self.session.append_trace(SessionTraceEvent::TurnEnd {
+            turn: self.turn,
+            reason: self.reason.as_str().to_string(),
+        });
     }
 }
 
@@ -624,16 +1040,19 @@ impl Drop for TurnGuard {
         if std::thread::panicking() {
             return;
         }
-        self.session.append_trace(SessionTraceEvent::TurnEnd {
-            turn: self.turn,
-            reason: self.reason.as_str().to_string(),
-        });
+        self.record_end();
         self.ctx.emit(
             EVENT_AGENT_TURN_END,
             AgentTurnEndEvent {
                 session: Arc::clone(&self.session),
                 turn: self.turn,
                 reason: self.reason.clone(),
+                text: self.text.clone(),
+                steps: self.steps,
+                usage: self.usage,
+                last_step_outcome: self.last_step_outcome.clone(),
+                can_resume: AgentLoop::inspect_recoverable_turn(&self.session).is_some(),
+                error_detail: self.error_detail.clone(),
                 ts_ms: now_millis(),
             },
         );
@@ -644,6 +1063,14 @@ impl Drop for TurnGuard {
                 status: AgentStatus::Idle,
             },
         );
+    }
+}
+
+struct AbortTask(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortTask {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -941,64 +1368,622 @@ fn tool_call_diagnostic(
         .with_ctx("callId", call.id.clone())
 }
 
-enum TurnMode {
-    New(String),
-    Resume,
-}
-
 const RESUME_INTERRUPTED_REMINDER: &str = "<system-reminder>当前回合因意外中断已由运行时恢复，沿用原 turn 与已提交的工具结果；中断时尚未完成的内容未写入上下文。请直接从现有进度继续完成原任务，避免重复执行有副作用的操作（如写入/修改文件、变更命令、外部请求等）；若无法确认某项操作在中断前是否已生效，请先通过只读方式核实当前状态，再决定是否重试。</system-reminder>";
 
 pub struct AgentLoop {
     ctx: Context,
     config: AgentLoopConfig,
-    active_sessions: Arc<Mutex<HashMap<String, ActiveSessionState>>>,
+    sessions: Arc<mizar_session::SessionStore>,
+    slots: Arc<Mutex<HashMap<String, Arc<Mutex<SessionSlot>>>>>,
+    next_slot_generation: AtomicU64,
+    wake_policy: Arc<Mutex<Option<WakePolicy>>>,
+    shutdown: CancellationToken,
+    shutting_down: AtomicBool,
+    drivers: Arc<Mutex<JoinSet<()>>>,
+    shutdown_lock: tokio::sync::Mutex<()>,
     active_tool_cancels: Arc<Mutex<HashMap<(String, String), CancellationToken>>>,
     short_cutoffs_by_session: Arc<Mutex<HashMap<String, usize>>>,
+    self_weak: OnceLock<Weak<AgentLoop>>,
 }
 
 impl AgentLoop {
-    fn lock_session(&self, session_id: &str) -> Result<SessionLockGuard, AgentError> {
-        let mut active = self.active_sessions.lock().unwrap();
-        if active.contains_key(session_id) {
-            return Err(AgentError::session_busy(session_id));
+    fn slot_for(&self, session_id: &str) -> Arc<Mutex<SessionSlot>> {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(slot) = slots.get(session_id) {
+            return Arc::clone(slot);
         }
-        active.insert(
-            session_id.to_string(),
-            ActiveSessionState {
-                accepting_steer: true,
-                steers: VecDeque::new(),
+        let generation = self.next_slot_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut new_slot = SessionSlot::new(generation);
+        if self.shutting_down.load(Ordering::Acquire) {
+            new_slot.phase = SlotPhase::Closed;
+        }
+        if let Some(session) = self.sessions.get_loaded(session_id) {
+            new_slot.session = Some(Arc::downgrade(&session));
+        }
+        let slot = Arc::new(Mutex::new(new_slot));
+        slots.insert(session_id.to_owned(), Arc::clone(&slot));
+        slot
+    }
+
+    fn slot_existing(&self, session_id: &str) -> Option<Arc<Mutex<SessionSlot>>> {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .cloned()
+    }
+
+    // Record each event in the same critical section as the queue change.
+    // Cordis handlers can reenter the inbox, so one caller drains it unlocked.
+    fn emit_inbox_events(&self, slot: &Mutex<SessionSlot>) {
+        let mut guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.emitting {
+            return;
+        }
+        guard.emitting = true;
+        while let Some(event) = guard.events.pop_front() {
+            drop(guard);
+            match event {
+                InboxEvent::Inserted(ev) => self.ctx.emit(EVENT_AGENT_INBOX_INSERTED, ev),
+                InboxEvent::Deferred(ev) => self.ctx.emit(EVENT_AGENT_INBOX_DEFERRED, ev),
+                InboxEvent::Claimed(ev) => self.ctx.emit(EVENT_AGENT_INBOX_CLAIMED, ev),
+                InboxEvent::Discarded(ev) => self.ctx.emit(EVENT_AGENT_INBOX_DISCARDED, ev),
+            }
+            guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        guard.emitting = false;
+    }
+
+    fn ensure_session_tool_cwd(&self, session: &Session) {
+        let Some(header_cwd) = session.header().cwd else {
+            return;
+        };
+        let Ok(tools) = self.ctx.tools() else {
+            return;
+        };
+        let needs_cwd = tools
+            .session_config(&session.id)
+            .is_none_or(|cfg| cfg.cwd.is_none());
+        if needs_cwd {
+            tools.update_session_config(&session.id, |cfg| {
+                if cfg.cwd.is_none() {
+                    cfg.cwd = Some(PathBuf::from(&header_cwd));
+                }
+            });
+        }
+    }
+
+    fn can_wake(&self, session_id: &str) -> bool {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return false;
+        }
+        let policy = self
+            .wake_policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        policy.is_some_and(|policy| policy(session_id))
+    }
+
+    pub fn set_wake_policy(&self, policy: Option<WakePolicy>) {
+        *self
+            .wake_policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    fn prepare_driver_start(
+        &self,
+        session_id: &str,
+        slot: &Arc<Mutex<SessionSlot>>,
+    ) -> Option<(Arc<AgentLoop>, DriverStart)> {
+        if self.shutting_down.load(Ordering::Acquire) || !self.can_wake(session_id) {
+            return None;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return None;
+        }
+        let service = self.self_weak.get().and_then(Weak::upgrade)?;
+        let session = self.sessions.get_loaded(session_id)?;
+        let cancel = self.shutdown.child_token();
+        let generation = {
+            let mut guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !matches!(guard.phase, SlotPhase::Idle) || guard.next_turn.is_empty() || guard.paused
+            {
+                return None;
+            }
+            if !guard.wake_user && Self::inspect_recoverable_turn(&session).is_some() {
+                guard.paused = true;
+                return None;
+            }
+            guard.generation = self.next_slot_generation.fetch_add(1, Ordering::Relaxed) + 1;
+            guard.session = Some(Arc::downgrade(&session));
+            guard.phase = SlotPhase::Running(TurnControl {
+                cancel: cancel.clone(),
+                accepting_step: true,
+                aborting: false,
+            });
+            guard.generation
+        };
+        Some((
+            service,
+            DriverStart {
+                slot: Arc::clone(slot),
+                generation,
+                session_id: session_id.to_owned(),
             },
-        );
-        Ok(SessionLockGuard {
-            active_sessions: Arc::clone(&self.active_sessions),
-            session_id: session_id.to_string(),
+        ))
+    }
+
+    fn spawn_driver_start(&self, service: Arc<AgentLoop>, start: DriverStart) {
+        let mut drivers = self
+            .drivers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        while drivers.try_join_next().is_some() {}
+        drivers.spawn(async move {
+            service.drive_session(start).await;
+        });
+    }
+
+    fn maybe_spawn_driver(&self, session_id: &str, slot: &Arc<Mutex<SessionSlot>>) -> bool {
+        let Some((service, start)) = self.prepare_driver_start(session_id, slot) else {
+            return false;
+        };
+        self.spawn_driver_start(service, start);
+        true
+    }
+
+    fn deliver(
+        &self,
+        session_id: &str,
+        msg: InboxMessage,
+        route: impl FnOnce(&SessionSlot) -> Option<DeliveryOutcome>,
+    ) -> Result<(InboxMessageId, DeliveryOutcome), AgentError> {
+        let slot = self.slot_for(session_id);
+        let id = msg.id.clone();
+        let (outcome, schedule) = {
+            let mut guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(guard.phase, SlotPhase::Closed) {
+                return Err(AgentError::session_closed(session_id));
+            }
+            let outcome = route(&guard).ok_or_else(|| AgentError::session_closed(session_id))?;
+            let lane = match outcome {
+                DeliveryOutcome::Woke => InboxLane::NextTurn,
+                DeliveryOutcome::Injected | DeliveryOutcome::QueuedQuiet => InboxLane::NextStep,
+            };
+            guard.push(session_id, msg, lane);
+            (
+                outcome,
+                lane == InboxLane::NextTurn && matches!(guard.phase, SlotPhase::Idle),
+            )
+        };
+        self.emit_inbox_events(&slot);
+        if schedule {
+            self.maybe_spawn_driver(session_id, &slot);
+        }
+        Ok((id, outcome))
+    }
+
+    pub fn inject(
+        &self,
+        session_id: &str,
+        msg: InboxMessage,
+    ) -> Result<InboxMessageId, AgentError> {
+        self.deliver(session_id, msg, |_| Some(DeliveryOutcome::Injected))
+            .map(|(id, _)| id)
+    }
+
+    /// Request-driven hosts handle a missed step window themselves.
+    pub fn try_inject_step(&self, session_id: &str, msg: InboxMessage) -> bool {
+        let Some(slot) = self.slot_existing(session_id) else {
+            return false;
+        };
+        {
+            let mut guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !guard.accepts_step() {
+                return false;
+            }
+            guard.push(session_id, msg, InboxLane::NextStep);
+        }
+        self.emit_inbox_events(&slot);
+        true
+    }
+
+    pub fn steer(&self, session_id: &str, msg: InboxMessage) -> Result<InboxMessageId, AgentError> {
+        self.deliver(session_id, msg, |slot| {
+            Some(if slot.accepts_step() {
+                DeliveryOutcome::Injected
+            } else {
+                DeliveryOutcome::Woke
+            })
+        })
+        .map(|(id, _)| id)
+    }
+
+    pub fn followup(
+        &self,
+        session_id: &str,
+        msg: InboxMessage,
+    ) -> Result<InboxMessageId, AgentError> {
+        self.deliver(session_id, msg, |_| Some(DeliveryOutcome::Woke))
+            .map(|(id, _)| id)
+    }
+
+    pub fn inject_or_followup(
+        &self,
+        session_id: &str,
+        msg: InboxMessage,
+        try_claim_wake: impl FnOnce() -> bool,
+    ) -> Result<(InboxMessageId, DeliveryOutcome), AgentError> {
+        let user = msg.source.is_user();
+        self.deliver(session_id, msg, |slot| {
+            Some(if slot.accepts_step() {
+                DeliveryOutcome::Injected
+            } else if (user || !slot.paused) && try_claim_wake() {
+                DeliveryOutcome::Woke
+            } else {
+                DeliveryOutcome::QueuedQuiet
+            })
+        })
+    }
+
+    /// Check both instance identity and cancellation under the same lock as delivery.
+    pub fn deliver_notification(
+        &self,
+        owner: &Arc<Session>,
+        msg: InboxMessage,
+        stop: &CancellationToken,
+    ) -> Result<InboxMessageId, AgentError> {
+        self.deliver(&owner.id, msg, |slot| {
+            if stop.is_cancelled()
+                || !self
+                    .sessions
+                    .get_loaded(&owner.id)
+                    .is_some_and(|s| Arc::ptr_eq(&s, owner))
+            {
+                return None;
+            }
+            Some(if slot.accepts_step() {
+                DeliveryOutcome::Injected
+            } else if slot.paused {
+                DeliveryOutcome::QueuedQuiet
+            } else {
+                DeliveryOutcome::Woke
+            })
+        })
+        .map(|(id, _)| id)
+    }
+
+    pub fn try_wake(&self, session_id: &str) -> bool {
+        let Some(slot) = self.slot_existing(session_id) else {
+            return false;
+        };
+        self.maybe_spawn_driver(session_id, &slot)
+    }
+
+    pub fn remove_inbox_message(&self, session_id: &str, message_id: &str) -> bool {
+        self.take_inbox_message(session_id, message_id).is_some()
+    }
+
+    /// Only return a draft when withdrawal won the race with the consumer.
+    pub fn take_inbox_message(&self, session_id: &str, message_id: &str) -> Option<InboxMessage> {
+        let slot = self.slot_existing(session_id)?;
+        let removed = {
+            let mut guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let SessionSlot {
+                next_step,
+                next_turn,
+                ..
+            } = &mut *guard;
+            let removed = [next_step, next_turn].into_iter().find_map(|queue| {
+                let idx = queue.iter().position(|msg| msg.id == message_id)?;
+                queue.remove(idx)
+            })?;
+            if removed.source.is_user() && !guard.next_turn.iter().any(|msg| msg.source.is_user()) {
+                guard.wake_user = false;
+            }
+            guard.discard(
+                session_id,
+                vec![removed.id.clone()],
+                InboxDiscardReason::Removed,
+            );
+            removed
+        };
+        self.emit_inbox_events(&slot);
+        Some(removed)
+    }
+
+    pub fn promote_steer(&self, session_id: &str, message_id: &str) -> bool {
+        let Some(slot) = self.slot_existing(session_id) else {
+            return false;
+        };
+        {
+            let mut guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !guard.accepts_step() {
+                return false;
+            }
+            let Some(index) = guard
+                .next_turn
+                .iter()
+                .position(|m| m.id == message_id && m.source.is_user())
+            else {
+                return false;
+            };
+            let Some(mut msg) = guard.next_turn.remove(index) else {
+                return false;
+            };
+            guard.discard(session_id, vec![msg.id], InboxDiscardReason::Removed);
+            msg.id = next_inbox_message_id();
+            guard.push(session_id, msg, InboxLane::NextStep);
+        }
+        self.emit_inbox_events(&slot);
+        true
+    }
+
+    pub fn cancel(&self, session_id: &str, keep_inbox: bool) -> bool {
+        let Some(slot) = self.slot_existing(session_id) else {
+            return false;
+        };
+        let token = {
+            let mut guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let token = guard.phase.cancel_token();
+            let active = match &mut guard.phase {
+                SlotPhase::Closed => return false,
+                SlotPhase::Running(control) => {
+                    control.accepting_step = false;
+                    control.aborting = true;
+                    true
+                }
+                SlotPhase::Maintenance { .. } => true,
+                SlotPhase::Idle => false,
+            };
+            let had_pending = guard.has_pending_messages();
+            if !active && !had_pending {
+                return false;
+            }
+            guard.paused = true;
+            guard.wake_user = false;
+            if !keep_inbox {
+                guard.discard_all(session_id, InboxDiscardReason::Cancelled);
+            }
+            token
+        };
+        if let Some(token) = token {
+            token.cancel();
+        }
+        self.emit_inbox_events(&slot);
+        true
+    }
+
+    pub fn close_session(&self, session_id: &str) -> bool {
+        self.close_slot(session_id, &self.slot_for(session_id), None)
+    }
+
+    fn close_slot(
+        &self,
+        session_id: &str,
+        slot: &Mutex<SessionSlot>,
+        instance: Option<&Arc<Session>>,
+    ) -> bool {
+        let token = {
+            let mut guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(session) = instance
+                && let Some(bound) = guard.session.as_ref().and_then(Weak::upgrade)
+                && !Arc::ptr_eq(&bound, session)
+            {
+                return false;
+            }
+            if matches!(guard.phase, SlotPhase::Closed) {
+                return instance.is_some();
+            }
+            let token = guard.phase.cancel_token();
+            guard.discard_all(session_id, InboxDiscardReason::SessionClosed);
+            guard.phase = SlotPhase::Closed;
+            guard.generation = self.next_slot_generation.fetch_add(1, Ordering::Relaxed) + 1;
+            token
+        };
+        if let Some(token) = token {
+            token.cancel();
+        }
+        self.emit_inbox_events(slot);
+        true
+    }
+
+    pub fn reopen_session(&self, session_id: &str) -> bool {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(slot) = self.slot_existing(session_id) else {
+            return false;
+        };
+        let mut guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(guard.phase, SlotPhase::Closed) {
+            return false;
+        }
+        guard.phase = SlotPhase::Idle;
+        guard.paused = false;
+        guard.wake_user = false;
+        true
+    }
+
+    pub fn is_busy(&self, session_id: &str) -> bool {
+        self.slot_existing(session_id).is_some_and(|slot| {
+            matches!(
+                slot.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .phase,
+                SlotPhase::Running(_) | SlotPhase::Maintenance { .. }
+            )
+        })
+    }
+
+    /// In-memory messages and active work must survive a host view switch.
+    pub fn needs_residency(&self, session_id: &str) -> bool {
+        self.slot_existing(session_id).is_some_and(|slot| {
+            let guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.has_pending_messages()
+                || matches!(
+                    guard.phase,
+                    SlotPhase::Running(_) | SlotPhase::Maintenance { .. }
+                )
         })
     }
 
     pub fn has_pending_steer(&self, session_id: &str) -> bool {
-        self.active_sessions
-            .lock()
-            .unwrap()
-            .get(session_id)
-            .is_some_and(|s| !s.steers.is_empty())
+        self.slot_existing(session_id).is_some_and(|slot| {
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .next_step
+                .iter()
+                .any(|queued| queued.source.is_user())
+        })
     }
 
-    pub fn steer(&self, session_id: &str, msg: SteerInput) -> bool {
-        let mut active = self.active_sessions.lock().unwrap();
-        let Some(state) = active.get_mut(session_id) else {
+    fn reserve_maintenance(
+        &self,
+        session_id: &str,
+    ) -> Result<(SlotLease, CancellationToken), AgentError> {
+        let slot = self.slot_for(session_id);
+        let (generation, cancel) = {
+            let mut guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &guard.phase {
+                SlotPhase::Closed => return Err(AgentError::session_closed(session_id)),
+                SlotPhase::Idle => {}
+                SlotPhase::Running(_) | SlotPhase::Maintenance { .. } => {
+                    return Err(AgentError::session_busy(session_id));
+                }
+            }
+            if let Some(session) = self.sessions.get_loaded(session_id) {
+                guard.session = Some(Arc::downgrade(&session));
+            }
+            let cancel = self.shutdown.child_token();
+            guard.generation = self.next_slot_generation.fetch_add(1, Ordering::Relaxed) + 1;
+            guard.phase = SlotPhase::Maintenance {
+                cancel: cancel.clone(),
+            };
+            (guard.generation, cancel)
+        };
+        Ok((SlotLease { slot, generation }, cancel))
+    }
+
+    // Reserve synchronously so input submitted before the host polls the task
+    // queues behind this operation. Dropping the future releases the lease.
+    pub fn run_maintenance<F, Fut, T>(
+        self: &Arc<Self>,
+        session_id: &str,
+        run: F,
+    ) -> impl Future<Output = Result<T, AgentError>> + Send + use<F, Fut, T>
+    where
+        F: FnOnce(CancellationToken) -> Fut + Send,
+        Fut: Future<Output = T> + Send,
+        T: Send,
+    {
+        let reservation = self.reserve_maintenance(session_id);
+        let service = Arc::clone(self);
+        let session_id = session_id.to_owned();
+        async move {
+            let (lease, cancel) = reservation?;
+            let output = run(cancel).await;
+            {
+                let mut guard = lease
+                    .slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.generation != lease.generation
+                    || !matches!(guard.phase, SlotPhase::Maintenance { .. })
+                {
+                    return Ok(output);
+                }
+                guard.phase = SlotPhase::Idle;
+            }
+            service.maybe_spawn_driver(&session_id, &lease.slot);
+            Ok(output)
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        let _shutdown_guard = self.shutdown_lock.lock().await;
+        self.shutting_down.store(true, Ordering::Release);
+        self.shutdown.cancel();
+        let slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for (session_id, slot) in slots {
+            self.close_slot(&session_id, &slot, None);
+        }
+        let mut drivers = {
+            let mut set = self
+                .drivers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *set)
+        };
+        let drained = tokio::time::timeout(Duration::from_secs(5), async {
+            while drivers.join_next().await.is_some() {}
+        })
+        .await;
+        if drained.is_err() {
+            drivers.abort_all();
+            while drivers.join_next().await.is_some() {}
+        }
+    }
+
+    fn handle_session_unloaded(&self, ev: &mizar_session::SessionUnloadedPayload) -> bool {
+        let Some(slot) = self.slot_existing(&ev.session_id) else {
             return false;
         };
-        if !state.accepting_steer {
+        if !self.close_slot(&ev.session_id, &slot, Some(&ev.session)) {
             return false;
         }
-        state.steers.push_back(msg);
-        drop(active);
-        self.ctx.emit(
-            EVENT_AGENT_STEER,
-            AgentSteerEvent {
-                session_id: session_id.to_string(),
-            },
-        );
+        {
+            let mut slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slots
+                .get(&ev.session_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &slot))
+            {
+                slots.remove(&ev.session_id);
+            }
+        }
+        self.short_cutoffs_by_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&ev.session_id);
         true
     }
 
@@ -1013,24 +1998,29 @@ impl AgentLoop {
 
     pub fn inspect_recoverable_turn(session: &Session) -> Option<RecoverableTurn> {
         session.with_visible_projection(|log, visible_indices, _, _, _| {
-            let mut last_turn_start: Option<(usize, u64)> = None;
+            let mut last_turn_start = None;
             for (idx, entry) in log.iter().enumerate() {
                 if let SessionEvent::Trace {
-                    detail: SessionTraceEvent::TurnStart { turn },
+                    detail: SessionTraceEvent::TurnStart { turn, plugin },
                 } = &entry.event
                 {
-                    last_turn_start = Some((idx, *turn));
+                    last_turn_start = Some((idx, *turn, *plugin));
                 }
             }
-            let (start_idx, turn) = last_turn_start?;
+            let (start_idx, turn, plugin) = last_turn_start?;
 
             let mut last_turn_end_reason: Option<&str> = None;
             let mut last_step = 0usize;
-            let mut has_turn_user_input = false;
+            let mut has_turn_input = false;
             for entry in &log[start_idx + 1..] {
                 match &entry.event {
                     SessionEvent::User { .. } => {
-                        has_turn_user_input = true;
+                        has_turn_input = true;
+                    }
+                    SessionEvent::ContextNotice { source, .. }
+                        if plugin && source != ENVIRONMENT_CONTEXT_SOURCE =>
+                    {
+                        has_turn_input = true;
                     }
                     SessionEvent::Trace {
                         detail: SessionTraceEvent::TurnEnd { turn: t, reason },
@@ -1046,7 +2036,7 @@ impl AgentLoop {
                 }
             }
 
-            if !has_turn_user_input {
+            if !has_turn_input {
                 return None;
             }
             if let Some(reason) = last_turn_end_reason
@@ -1059,6 +2049,9 @@ impl AgentLoop {
             let mut last_dialog_is_plain_assistant = false;
             let mut saw_dialog_entry = false;
             for &idx in visible_indices {
+                if idx <= start_idx {
+                    continue;
+                }
                 match &log[idx].event {
                     SessionEvent::User { .. }
                     | SessionEvent::ContextNotice { .. }
@@ -1136,7 +2129,7 @@ impl AgentLoop {
         cancel: CancellationToken,
         options: RunOptions,
     ) -> Result<TurnRunReport, AgentError> {
-        self.execute_turn(session, TurnMode::New(input.into()), cancel, options)
+        self.prepare_explicit_turn(session, Some(input.into()), cancel, options)?
             .await
     }
 
@@ -1157,7 +2150,92 @@ impl AgentLoop {
         cancel: CancellationToken,
         options: RunOptions,
     ) -> Result<TurnRunReport, AgentError> {
-        self.execute_turn(session, TurnMode::Resume, cancel, options)
+        self.prepare_explicit_turn(session, None, cancel, options)?
+            .await
+    }
+
+    pub fn prepare_explicit_turn(
+        &self,
+        session: Arc<Session>,
+        input: Option<String>,
+        cancel: CancellationToken,
+        options: RunOptions,
+    ) -> Result<
+        impl Future<Output = Result<TurnRunReport, AgentError>> + Send + 'static + use<>,
+        AgentError,
+    > {
+        let service = self
+            .self_weak
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| AgentError::session_closed(&session.id))?;
+        let slot = self.slot_for(&session.id);
+        let (generation, slot_cancel) = {
+            let mut guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.shutting_down.load(Ordering::Acquire) {
+                return Err(AgentError::session_closed(&session.id));
+            }
+            if !matches!(guard.phase, SlotPhase::Idle) {
+                return Err(AgentError::session_busy(&session.id));
+            }
+            if input.is_none() && Self::inspect_recoverable_turn(&session).is_none() {
+                return Err(AgentError::not_recoverable(&session.id));
+            }
+            guard.generation = self.next_slot_generation.fetch_add(1, Ordering::Relaxed) + 1;
+            let slot_cancel = self.shutdown.child_token();
+            guard.session = Some(Arc::downgrade(&session));
+            guard.paused = false;
+            guard.wake_user = false;
+            guard.phase = SlotPhase::Running(TurnControl {
+                cancel: slot_cancel.clone(),
+                accepting_step: true,
+                aborting: false,
+            });
+            (guard.generation, slot_cancel)
+        };
+        let lease = SlotLease { slot, generation };
+        Ok(async move {
+            let mode = input.map_or(TurnMode::Resume, |text| TurnMode::New { text });
+            service
+                .execute_reserved_turn(session, mode, cancel, options, lease, slot_cancel)
+                .await
+        })
+    }
+
+    async fn execute_reserved_turn(
+        &self,
+        session: Arc<Session>,
+        mode: TurnMode,
+        cancel: CancellationToken,
+        options: RunOptions,
+        lease: SlotLease,
+        slot_cancel: CancellationToken,
+    ) -> Result<TurnRunReport, AgentError> {
+        let slot = Arc::clone(&lease.slot);
+        let generation = lease.generation;
+        let forward_cancel = slot_cancel.clone();
+        let forward_slot = Arc::clone(&slot);
+        let _cancel_forwarder = AbortTask(tokio::spawn(async move {
+            cancel.cancelled().await;
+            {
+                let mut guard = forward_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.generation == generation
+                    && let SlotPhase::Running(control) = &mut guard.phase
+                    && !control.aborting
+                {
+                    control.accepting_step = false;
+                    control.aborting = true;
+                    guard.paused = true;
+                    guard.wake_user = false;
+                }
+            }
+            forward_cancel.cancel();
+        }));
+        self.execute_turn(session, mode, slot_cancel, options, &lease)
             .await
     }
 
@@ -1167,39 +2245,170 @@ impl AgentLoop {
         mode: TurnMode,
         cancel: CancellationToken,
         options: RunOptions,
+        lease: &SlotLease,
     ) -> Result<TurnRunReport, AgentError> {
-        let session_lock = self.lock_session(&session.id)?;
-        let res = self
-            .run_turn_locked(Arc::clone(&session), mode, cancel, options, &session_lock)
+        let mut guard = None;
+        let result = self
+            .run_turn_locked(
+                Arc::clone(&session),
+                mode,
+                cancel,
+                options,
+                lease,
+                &mut guard,
+            )
             .await;
-        let returned_steers = session_lock.stop_accepting_and_drain_steers();
-        if !returned_steers.is_empty() {
-            self.ctx.emit(
-                EVENT_AGENT_STEER_RETURNED,
-                AgentSteerReturnedEvent {
-                    session: Arc::clone(&session),
-                    steers: returned_steers,
-                },
-            );
-        }
-        let flush_res = session.flush_async().await;
-        let final_res = match (res, flush_res) {
-            (Ok(report), Ok(())) => Ok(report),
-            (Ok(_), Err(err)) => Err(AgentError::from(err)),
-            (Err(err), _) => Err(err),
+        lease.close_step_window();
+        let Some(mut guard) = guard else {
+            return result;
         };
-        if let Err(ref err) = final_res {
-            let diag = err
-                .to_diagnostic()
-                .with_ctx("sessionId", session.id.clone());
+        // Persist the end trace with the last step. Observers can act on the
+        // outcome once persistence and the slot transition have both finished.
+        match &result {
+            Ok(report) => guard.set_report(report),
+            Err(err) => guard.set_error(err),
+        }
+        guard.record_end();
+        let result = match (result, session.flush_async().await) {
+            (Ok(_), Err(err)) => {
+                let err = AgentError::from(err);
+                guard.set_error(&err);
+                Err(err)
+            }
+            (result, _) => result,
+        };
+        if let Some(diag) = &guard.error_detail {
             let logger = self.ctx.logger_named("agent-loop");
-            if err.is_cancelled() {
+            if matches!(guard.reason, TurnEndReason::Cancelled) {
                 logger.debug(diag.format_for_log());
             } else {
                 logger.error(diag.format_for_log());
             }
         }
-        final_res
+        let next = self.finish_turn(lease, &session.id, &guard.reason);
+        drop(guard);
+        if let Some((service, start)) = next {
+            self.spawn_driver_start(service, start);
+        }
+        result
+    }
+
+    fn finish_turn(
+        &self,
+        lease: &SlotLease,
+        session_id: &str,
+        reason: &TurnEndReason,
+    ) -> Option<(Arc<AgentLoop>, DriverStart)> {
+        let should_start = {
+            let mut guard = lease
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.generation != lease.generation || !matches!(guard.phase, SlotPhase::Running(_))
+            {
+                return None;
+            }
+            guard.phase = SlotPhase::Idle;
+            // Any user steer that entered next_step before the window closed must not be stranded.
+            let mut promoted = Vec::new();
+            let mut retained = VecDeque::new();
+            while let Some(msg) = guard.next_step.pop_front() {
+                if msg.source.is_user() {
+                    promoted.push(msg);
+                } else {
+                    retained.push_back(msg);
+                }
+            }
+            guard.next_step = retained;
+            if !promoted.is_empty() {
+                if matches!(reason, TurnEndReason::Completed) && !guard.paused {
+                    guard.wake_user = true;
+                }
+                guard
+                    .events
+                    .push_back(InboxEvent::Deferred(AgentInboxDeferredEvent {
+                        session_id: session_id.to_owned(),
+                        message_ids: promoted.iter().map(|msg| msg.id.clone()).collect(),
+                    }));
+                for msg in promoted.into_iter().rev() {
+                    guard.next_turn.push_front(msg);
+                }
+            }
+            let user_restart = matches!(reason, TurnEndReason::Cancelled) && guard.wake_user;
+            if !matches!(reason, TurnEndReason::Completed) && !user_restart {
+                guard.paused = true;
+                guard.wake_user = false;
+            }
+            !guard.paused && !guard.next_turn.is_empty()
+        };
+        let next = if should_start {
+            self.prepare_driver_start(session_id, &lease.slot)
+        } else {
+            None
+        };
+        self.emit_inbox_events(&lease.slot);
+        next
+    }
+
+    async fn drive_session(self: Arc<Self>, start: DriverStart) {
+        let DriverStart {
+            slot,
+            generation,
+            session_id,
+        } = start;
+        let lease = SlotLease { slot, generation };
+        let session = self.sessions.get_loaded(&session_id);
+        let can_wake = self.can_wake(&session_id);
+        let (session, entry, backlog, cancel) = {
+            let mut guard = lease
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.generation != generation {
+                return;
+            }
+            let SlotPhase::Running(control) = &guard.phase else {
+                return;
+            };
+            let cancel = control.cancel.clone();
+            if guard.paused || control.aborting || cancel.is_cancelled() {
+                guard.phase = SlotPhase::Idle;
+                drop(guard);
+                // Cancellation can race a new user command before the driver starts.
+                self.maybe_spawn_driver(&session_id, &lease.slot);
+                return;
+            }
+            let Some(session) = session.filter(|_| can_wake) else {
+                guard.phase = SlotPhase::Idle;
+                return;
+            };
+            // If the wakeup was withdrawn, only a user steer may replace it.
+            let Some(entry) = guard.next_turn.pop_front().or_else(|| {
+                let index = guard
+                    .next_step
+                    .iter()
+                    .position(|msg| msg.source.is_user())?;
+                guard.next_step.remove(index)
+            }) else {
+                guard.phase = SlotPhase::Idle;
+                return;
+            };
+            guard.wake_user = false;
+            (session, entry, guard.next_step.drain(..).collect(), cancel)
+        };
+        let options = entry.run_options.clone().unwrap_or_default();
+        let _ = self
+            .execute_turn(
+                session,
+                TurnMode::Inbox {
+                    entry: Box::new(entry),
+                    backlog,
+                },
+                cancel,
+                options,
+                &lease,
+            )
+            .await;
     }
 
     async fn run_turn_locked(
@@ -1208,41 +2417,64 @@ impl AgentLoop {
         mode: TurnMode,
         cancel: CancellationToken,
         options: RunOptions,
-        session_lock: &SessionLockGuard,
+        lease: &SlotLease,
+        active: &mut Option<TurnGuard>,
     ) -> Result<TurnRunReport, AgentError> {
-        let llm = self.ctx.llm()?;
-        let tools = self.ctx.tools()?;
-        let system_prompt = self.ctx.system_prompt()?;
+        self.ensure_session_tool_cwd(&session);
+        let RunOptions {
+            prepare_input,
+            provider: option_provider,
+            model: option_model,
+            max_steps: option_max_steps,
+            max_tokens: option_max_tokens,
+            temperature: option_temperature,
+            reasoning_effort: option_reasoning_effort,
+            images: option_images,
+            metadata: option_metadata,
+        } = options;
+        let selection = session.latest_selection().unwrap_or_default();
+        let provider = option_provider
+            .or(selection.provider)
+            .or_else(|| self.config.provider.clone());
+        let model = option_model
+            .or(selection.model)
+            .or_else(|| self.config.model.clone());
+        let max_steps = option_max_steps.or(self.config.max_steps).map(|n| n.max(1));
+        let max_tokens = option_max_tokens.or(self.config.max_tokens);
+        let temperature = option_temperature.or(self.config.temperature);
+        let reasoning_effort = option_reasoning_effort
+            .or(selection.reasoning_effort)
+            .or(self.config.reasoning_effort);
 
-        let provider = options.provider.or_else(|| self.config.provider.clone());
-        let model = options.model.or_else(|| self.config.model.clone());
-        let max_steps = options
-            .max_steps
-            .or(self.config.max_steps)
-            .map(|n| n.max(1));
-        let max_tokens = options.max_tokens.or(self.config.max_tokens);
-        let temperature = options.temperature.or(self.config.temperature);
-        let reasoning_effort = options.reasoning_effort.or(self.config.reasoning_effort);
-
-        let (turn, base_step, is_resume, mut turn_guard) = match mode {
-            TurnMode::New(input_text) => {
+        let (turn, base_step, is_resume, turn_guard) = match mode {
+            TurnMode::New { text: input_text } => {
+                let recovery = Self::inspect_recoverable_turn(&session);
                 let turn = session.next_turn();
-                session.append_trace(SessionTraceEvent::TurnStart { turn });
+                session.append_trace(SessionTraceEvent::TurnStart {
+                    turn,
+                    plugin: false,
+                });
                 self.ctx.emit(
                     EVENT_AGENT_TURN_START,
                     AgentTurnStartEvent {
                         session: Arc::clone(&session),
                         turn,
+                        wake_source: None,
+                        trigger: TurnTrigger::User,
                         ts_ms: now_millis(),
                     },
                 );
-                let turn_guard = TurnGuard {
-                    ctx: self.ctx.clone(),
-                    session: Arc::clone(&session),
-                    turn,
-                    reason: TurnEndReason::Cancelled,
-                };
+                let turn_guard = active.insert(TurnGuard::new(&self.ctx, &session, turn));
                 ensure_environment_context(&session);
+                if let Some(recovery) = recovery {
+                    self.record_interrupted_tool_calls(&session, &recovery.unconfirmed_tool_calls);
+                }
+                if cancel.is_cancelled() {
+                    let err = AgentError::Llm(LlmError::cancelled());
+                    return Err(err);
+                }
+                let backlog = lease.take_step(false);
+                self.append_inbox_messages(lease, &session, turn, &provider, &model, backlog, true);
                 let _ = self
                     .ctx
                     .serial::<AgentPrepareTurnEvent, ()>(
@@ -1250,65 +2482,121 @@ impl AgentLoop {
                         AgentPrepareTurnEvent {
                             session: Arc::clone(&session),
                             turn,
-                            input: options.prepare_input.unwrap_or_else(|| input_text.clone()),
+                            input: prepare_input.unwrap_or_else(|| input_text.clone()),
                             cancel: cancel.clone(),
                         },
                     )
                     .await;
                 if cancel.is_cancelled() {
-                    return Err(AgentError::Llm(LlmError::cancelled()));
+                    let err = AgentError::Llm(LlmError::cancelled());
+                    return Err(err);
                 }
-                self.record_turn_input(
+                self.record_user_input(
                     &session,
                     turn,
                     &provider,
                     &model,
-                    SteerInput {
-                        input: input_text,
-                        images: options.images,
-                        metadata: options.metadata,
-                    },
+                    input_text,
+                    option_images,
+                    option_metadata,
                     false,
                 );
+                (turn, 0usize, false, turn_guard)
+            }
+            TurnMode::Inbox { entry, backlog } => {
+                let plugin = !entry.source.is_user();
+                let trigger = if plugin {
+                    TurnTrigger::Wakeup
+                } else {
+                    TurnTrigger::User
+                };
+                let recovery = Self::inspect_recoverable_turn(&session);
+                let turn = session.next_turn();
+                session.append_trace(SessionTraceEvent::TurnStart { turn, plugin });
+                self.ctx.emit(
+                    EVENT_AGENT_TURN_START,
+                    AgentTurnStartEvent {
+                        session: Arc::clone(&session),
+                        turn,
+                        wake_source: match &entry.source {
+                            MessageSource::Plugin { kind, .. } => Some(kind.clone()),
+                            MessageSource::User => None,
+                        },
+                        trigger,
+                        ts_ms: now_millis(),
+                    },
+                );
+                let turn_guard = active.insert(TurnGuard::new(&self.ctx, &session, turn));
+                ensure_environment_context(&session);
+                if let Some(recovery) = recovery {
+                    self.record_interrupted_tool_calls(&session, &recovery.unconfirmed_tool_calls);
+                }
+                if entry.source.is_user() {
+                    self.append_inbox_messages(
+                        lease, &session, turn, &provider, &model, backlog, true,
+                    );
+                    let input = entry
+                        .run_options
+                        .as_ref()
+                        .and_then(|options| options.prepare_input.clone())
+                        .unwrap_or_else(|| entry.text.clone());
+                    let _ = self
+                        .ctx
+                        .serial::<AgentPrepareTurnEvent, ()>(
+                            EVENT_AGENT_PREPARE_TURN,
+                            AgentPrepareTurnEvent {
+                                session: Arc::clone(&session),
+                                turn,
+                                input,
+                                cancel: cancel.clone(),
+                            },
+                        )
+                        .await;
+                    self.append_inbox_message(
+                        lease, &session, turn, &provider, &model, *entry, false,
+                    );
+                } else {
+                    self.append_inbox_message(
+                        lease, &session, turn, &provider, &model, *entry, false,
+                    );
+                    self.append_inbox_messages(
+                        lease, &session, turn, &provider, &model, backlog, true,
+                    );
+                }
+                if cancel.is_cancelled() {
+                    lease.close_step_window();
+                    let err = AgentError::Llm(LlmError::cancelled());
+                    return Err(err);
+                }
                 (turn, 0usize, false, turn_guard)
             }
             TurnMode::Resume => {
                 let recovery = Self::inspect_recoverable_turn(&session)
                     .ok_or_else(|| AgentError::not_recoverable(&session.id))?;
                 let turn = recovery.turn;
-                let turn_guard = TurnGuard {
-                    ctx: self.ctx.clone(),
-                    session: Arc::clone(&session),
-                    turn,
-                    reason: TurnEndReason::Cancelled,
-                };
+                self.ctx.emit(
+                    EVENT_AGENT_TURN_START,
+                    AgentTurnStartEvent {
+                        session: Arc::clone(&session),
+                        turn,
+                        wake_source: None,
+                        trigger: TurnTrigger::Resume,
+                        ts_ms: now_millis(),
+                    },
+                );
+                let turn_guard = active.insert(TurnGuard::new(&self.ctx, &session, turn));
                 if cancel.is_cancelled() {
-                    return Err(AgentError::Llm(LlmError::cancelled()));
+                    let err = AgentError::Llm(LlmError::cancelled());
+                    return Err(err);
                 }
                 ensure_environment_context(&session);
-                for pending in &recovery.unconfirmed_tool_calls {
-                    let diag = tool_call_diagnostic(
-                        "tool.interrupted_unconfirmed",
-                        format!(
-                            "Tool '{}' was interrupted before a result was committed; its side effects are unconfirmed",
-                            pending.name
-                        ),
-                        &session.id,
-                        pending,
-                    )
-                    .with_hint(
-                        "Do not blindly repeat side-effecting operations. Verify current state with read-only inspection first before deciding whether to retry.",
-                    );
-                    self.record_tool_result(
-                        &session,
-                        pending,
-                        ToolResult::from_diagnostic(diag),
-                        None,
-                    );
-                }
+                self.record_interrupted_tool_calls(&session, &recovery.unconfirmed_tool_calls);
                 (turn, recovery.last_step, true, turn_guard)
             }
         };
+        let llm = self.ctx.llm()?;
+        let tools = self.ctx.tools()?;
+        let system_prompt = self.ctx.system_prompt()?;
         self.ctx.emit(
             EVENT_AGENT_STATUS,
             AgentStatusEvent {
@@ -1349,9 +2637,21 @@ impl AgentLoop {
         let final_text = loop {
             let step = base_step + steps_executed + 1;
             if cancel.is_cancelled() {
-                turn_guard.set_reason(TurnEndReason::Cancelled);
-                return Err(AgentError::Llm(LlmError::cancelled()));
+                lease.close_step_window();
+                let err = AgentError::Llm(LlmError::cancelled());
+                turn_guard.set_progress("", steps_executed, turn_usage, None);
+                return Err(err);
             }
+            let step_messages = lease.take_step(false);
+            self.append_inbox_messages(
+                lease,
+                &session,
+                turn,
+                &provider,
+                &model,
+                step_messages,
+                true,
+            );
             let step_directives = Arc::new(Mutex::new(StepDirectives::default()));
             let _ = self
                 .ctx
@@ -1370,8 +2670,10 @@ impl AgentLoop {
                 .await;
             let step_directives = step_directives.lock().unwrap().clone();
             if cancel.is_cancelled() {
-                turn_guard.set_reason(TurnEndReason::Cancelled);
-                return Err(AgentError::Llm(LlmError::cancelled()));
+                lease.close_step_window();
+                let err = AgentError::Llm(LlmError::cancelled());
+                turn_guard.set_progress("", steps_executed, turn_usage, None);
+                return Err(err);
             }
             ensure_environment_context(&session);
             steps_executed += 1;
@@ -1429,6 +2731,9 @@ impl AgentLoop {
             let (usage, finish_reason, blocks, replay, text, calls) = 'attempt: loop {
                 requests += 1;
                 let landing = requests >= 2 && max_steps == Some(requests);
+                if max_steps == Some(requests) {
+                    lease.close_step_window();
+                }
                 let final_attempt =
                     step_retries == retry.max_retries || max_steps == Some(requests);
                 let mut messages = Vec::with_capacity(history.messages().len() + 1);
@@ -1588,7 +2893,12 @@ impl AgentLoop {
                         reason,
                         progress.saw_reasoning_delta,
                     );
-                    sleep_cancellable(delay, &cancel).await?;
+                    if let Err(err) = sleep_cancellable(delay, &cancel).await {
+                        let err = AgentError::from(err);
+                        lease.close_step_window();
+                        turn_guard.set_progress("", steps_executed, turn_usage, None);
+                        return Err(err);
+                    }
                     continue 'attempt;
                 }
                 if cancel.is_cancelled() {
@@ -1608,7 +2918,10 @@ impl AgentLoop {
                         );
                         turn_guard.set_reason(TurnEndReason::Error { message });
                     }
-                    return Err(err.into());
+                    let err = AgentError::from(err);
+                    lease.close_step_window();
+                    turn_guard.set_progress("", steps_executed, turn_usage, None);
+                    return Err(err);
                 }
                 consecutive_short_cutoffs = if short_cutoff {
                     consecutive_short_cutoffs + 1
@@ -1653,10 +2966,16 @@ impl AgentLoop {
             }
 
             if calls.is_empty() {
-                if let Some(steers) = session_lock.try_finish_or_drain() {
-                    for steer in steers {
-                        self.record_turn_input(&session, turn, &provider, &model, steer, true);
-                    }
+                let messages = if exhausted {
+                    lease.close_step_window();
+                    Vec::new()
+                } else {
+                    lease.take_step(true)
+                };
+                if !messages.is_empty() {
+                    self.append_inbox_messages(
+                        lease, &session, turn, &provider, &model, messages, true,
+                    );
                     let _ = self
                         .ctx
                         .serial::<AgentPostToolsEvent, ()>(
@@ -1672,9 +2991,6 @@ impl AgentLoop {
                         )
                         .await;
 
-                    if exhausted {
-                        break text;
-                    }
                     continue;
                 }
                 let reason = if is_truncated {
@@ -1682,14 +2998,14 @@ impl AgentLoop {
                 } else {
                     TurnEndReason::Completed
                 };
-                turn_guard.set_reason(reason.clone());
-                return Ok(TurnRunReport {
+                let report = TurnRunReport {
                     text,
                     reason,
                     last_step_outcome,
                     steps: steps_executed,
                     usage: turn_usage,
-                });
+                };
+                return Ok(report);
             }
 
             let mut yielded = false;
@@ -1698,8 +3014,15 @@ impl AgentLoop {
             for (batch_idx, batch) in batches.iter().enumerate() {
                 if cancel.is_cancelled() {
                     self.cancel_pending_tool_calls(&session, &batches[batch_idx..]);
-                    turn_guard.set_reason(TurnEndReason::Cancelled);
-                    return Err(AgentError::Llm(LlmError::cancelled()));
+                    lease.close_step_window();
+                    let err = AgentError::Llm(LlmError::cancelled());
+                    turn_guard.set_progress(
+                        &text,
+                        steps_executed,
+                        turn_usage,
+                        last_step_outcome.clone(),
+                    );
+                    return Err(err);
                 }
                 let (batch_yielded, batch_outcomes) = self
                     .execute_tool_batch(
@@ -1732,27 +3055,26 @@ impl AgentLoop {
                 .await;
 
             if exhausted {
+                lease.close_step_window();
                 break text;
             }
             if yielded {
-                session_lock.stop_accepting_steer();
-                turn_guard.set_reason(TurnEndReason::Yielded);
-                return Ok(TurnRunReport {
+                lease.close_step_window();
+                let report = TurnRunReport {
                     text,
                     reason: TurnEndReason::Yielded,
                     last_step_outcome,
                     steps: steps_executed,
                     usage: turn_usage,
-                });
+                };
+                return Ok(report);
             }
 
-            for steer in session_lock.drain_steers() {
-                self.record_turn_input(&session, turn, &provider, &model, steer, true);
-            }
+            let messages = lease.take_step(false);
+            self.append_inbox_messages(lease, &session, turn, &provider, &model, messages, true);
         };
 
-        session_lock.stop_accepting_steer();
-        turn_guard.set_reason(TurnEndReason::MaxSteps);
+        lease.close_step_window();
         let msg = format!(
             "（已达到 max_steps={} 上限并停止，当前进度已保留，发送「继续」可获得新一轮预算继续推进）",
             max_steps.unwrap_or(steps_executed)
@@ -1762,13 +3084,94 @@ impl AgentLoop {
             severity: TraceSeverity::Warn,
             text: msg,
         });
-        Ok(TurnRunReport {
+        let report = TurnRunReport {
             text: final_text,
             reason: TurnEndReason::MaxSteps,
             last_step_outcome,
             steps: steps_executed,
             usage: turn_usage,
-        })
+        };
+        Ok(report)
+    }
+
+    fn record_interrupted_tool_calls(&self, session: &Arc<Session>, pending_calls: &[ToolCall]) {
+        for pending in pending_calls {
+            let diag = tool_call_diagnostic(
+                "tool.interrupted_unconfirmed",
+                format!(
+                    "Tool '{}' was interrupted before a result was committed; its side effects are unconfirmed",
+                    pending.name
+                ),
+                &session.id,
+                pending,
+            )
+            .with_hint(
+                "Do not blindly repeat side-effecting operations. Verify current state with read-only inspection first before deciding whether to retry.",
+            );
+            self.record_tool_result(session, pending, ToolResult::from_diagnostic(diag), None);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_inbox_message(
+        &self,
+        lease: &SlotLease,
+        session: &Arc<Session>,
+        turn: u64,
+        provider: &Option<String>,
+        model: &Option<String>,
+        msg: InboxMessage,
+        is_steer: bool,
+    ) {
+        let id = msg.id.clone();
+        let source = msg.source.clone();
+        match &source {
+            MessageSource::User => self.record_user_input(
+                session,
+                turn,
+                provider,
+                model,
+                msg.text,
+                msg.images,
+                msg.metadata,
+                is_steer,
+            ),
+            MessageSource::Plugin { kind, .. } => {
+                session.append(SessionEvent::ContextNotice {
+                    source: kind.clone(),
+                    text: msg.text,
+                    images: msg.images,
+                });
+            }
+        }
+        lease
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .events
+            .push_back(InboxEvent::Claimed(AgentInboxClaimedEvent {
+                session_id: session.id.clone(),
+                message_id: id,
+                source,
+                turn,
+            }));
+        self.emit_inbox_events(&lease.slot);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_inbox_messages(
+        &self,
+        lease: &SlotLease,
+        session: &Arc<Session>,
+        turn: u64,
+        provider: &Option<String>,
+        model: &Option<String>,
+        messages: Vec<InboxMessage>,
+        is_steer: bool,
+    ) {
+        for msg in messages {
+            self.append_inbox_message(lease, session, turn, provider, model, msg, is_steer);
+        }
     }
 
     fn set_short_cutoffs(&self, session_id: &str, count: usize) {
@@ -1780,22 +3183,22 @@ impl AgentLoop {
         }
     }
 
-    fn record_turn_input(
+    #[allow(clippy::too_many_arguments)]
+    fn record_user_input(
         &self,
         session: &Arc<Session>,
         turn: u64,
         provider: &Option<String>,
         model: &Option<String>,
-        input: SteerInput,
+        input: String,
+        images: Vec<ImageAttachment>,
+        metadata: Option<Value>,
         is_steer: bool,
     ) {
-        let metadata = input.metadata.clone();
-        let text = input.input.clone();
-        let seq = session.append_returning_seq(SessionEvent::user_with_metadata(
-            input.input,
-            input.images,
-            input.metadata,
-        ));
+        let event_metadata = metadata.clone();
+        let text = input.clone();
+        let seq =
+            session.append_returning_seq(SessionEvent::user_with_metadata(input, images, metadata));
         self.ctx.emit(
             EVENT_AGENT_TURN_INPUT,
             AgentTurnInputEvent {
@@ -1804,7 +3207,7 @@ impl AgentLoop {
                 seq,
                 text,
                 is_steer,
-                metadata,
+                metadata: event_metadata,
                 provider: provider.clone(),
                 model: model.clone(),
                 ts_ms: now_millis(),
@@ -1847,6 +3250,12 @@ impl AgentLoop {
             images: result.images,
             is_error: result.is_error,
         });
+        if !result.is_error
+            && !result.blocked
+            && let Some(delivery) = result.delivery
+        {
+            delivery.confirm();
+        }
         for note in result.additional_contexts {
             session.append(SessionEvent::context_notice(note.source, note.text));
         }
@@ -2020,22 +3429,44 @@ impl Service for AgentLoop {
     }
 
     fn create(ctx: &Context, config: Self::Config) -> Result<Arc<Self>, CordisError> {
-        let cutoffs = Arc::new(Mutex::new(HashMap::new()));
-        let cleanup = Arc::clone(&cutoffs);
+        let sessions = ctx.service::<SessionStore>("sessions")?;
+        let wake_policy = Arc::new(Mutex::new(config.wake_policy.clone()));
+        let service = Arc::new(Self {
+            ctx: ctx.clone(),
+            config,
+            sessions,
+            slots: Arc::new(Mutex::new(HashMap::new())),
+            next_slot_generation: AtomicU64::new(0),
+            wake_policy,
+            shutdown: CancellationToken::new(),
+            shutting_down: AtomicBool::new(false),
+            drivers: Arc::new(Mutex::new(JoinSet::new())),
+            shutdown_lock: tokio::sync::Mutex::new(()),
+            active_tool_cancels: Arc::new(Mutex::new(HashMap::new())),
+            short_cutoffs_by_session: Arc::new(Mutex::new(HashMap::new())),
+            self_weak: OnceLock::new(),
+        });
+        let _ = service.self_weak.set(Arc::downgrade(&service));
+        let unload_service = Arc::downgrade(&service);
         ctx.on(
             mizar_session::EVENT_SESSION_UNLOADED,
             move |ev: &mizar_session::SessionUnloadedPayload| {
-                let sid = &ev.session_id;
-                cleanup.lock().unwrap().remove(sid);
+                if let Some(service) = unload_service.upgrade() {
+                    service.handle_session_unloaded(ev);
+                }
             },
         )?;
-        Ok(Arc::new(Self {
-            ctx: ctx.clone(),
-            config,
-            active_sessions: Arc::new(Mutex::new(HashMap::new())),
-            active_tool_cancels: Arc::new(Mutex::new(HashMap::new())),
-            short_cutoffs_by_session: cutoffs,
-        }))
+        let disposed = Arc::clone(&service);
+        ctx.effect("agent-loop.drivers", move || {
+            let disposed = Arc::clone(&disposed);
+            Ok::<_, CordisError>(Some(Cleanup::async_fn(move || {
+                let disposed = Arc::clone(&disposed);
+                async move {
+                    disposed.shutdown().await;
+                }
+            })))
+        })?;
+        Ok(service)
     }
 }
 

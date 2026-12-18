@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use cordis::Service;
 use futures::StreamExt;
-use mizar_agent_loop::{AgentLoop, AgentLoopContextExt, RunOptions, SteerInput};
+use mizar_agent_loop::{AgentLoop, AgentLoopContextExt, InboxMessage, RunOptions};
 use mizar_handoff::{HandoffRuntime, ManualHandoffOptions};
 use mizar_llm::{
     BlockAssembler, GenerateOptions, LlmContextExt, Message, ProviderInfo, ToDiagnostic,
@@ -25,11 +25,10 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use crate::bridge_plugin::{
-    ActiveRoute, ActiveRun, ActiveRunGuard, BridgeState, DynamicSectionEntry, RegisterToolParams,
-    SectionContent, register_dynamic_tool, run_cleanup, serialize_tool_info,
-    unregister_dynamic_tool,
+    ActiveRoute, BridgeState, DynamicSectionEntry, RegisterToolParams, SectionContent,
+    register_dynamic_tool, run_cleanup, serialize_tool_info, unregister_dynamic_tool,
 };
-use crate::rpc::{RpcError, rpc_params};
+use crate::rpc::RpcError;
 use crate::{BRIDGE_PROTOCOL_VERSION, bridge_version};
 
 pub async fn dispatch_rpc(
@@ -40,10 +39,14 @@ pub async fn dispatch_rpc(
     let logger = state.ctx.logger_named("bridge.rpc");
     let lifecycle = state.session_lifecycle.clone();
     let (_write, _read) = match method.as_str() {
-        "session.unload" => (Some(lifecycle.write().await), None),
-        "turn.run" | "turn.resume" | "tools.set_session_active" | "prompt.set_section" => {
-            (None, Some(lifecycle.read().await))
-        }
+        "session.unload" | "session.create" => (Some(lifecycle.write().await), None),
+        "turn.run"
+        | "turn.resume"
+        | "turn.followup"
+        | "turn.steer"
+        | "turn.remove_inbox"
+        | "tools.set_session_active"
+        | "prompt.set_section" => (None, Some(lifecycle.read().await)),
         name if name.starts_with("session.") => (None, Some(lifecycle.read().await)),
         _ => (None, None),
     };
@@ -87,6 +90,8 @@ pub async fn dispatch_rpc(
         "turn.run" => handle_turn_run(state, params).await,
         "turn.resume" => handle_turn_resume(state, params).await,
         "turn.steer" => handle_turn_steer(state, params).await,
+        "turn.followup" => handle_turn_followup(state, params).await,
+        "turn.remove_inbox" => handle_turn_remove_inbox(state, params).await,
         "turn.cancel" => handle_turn_cancel(state, params).await,
         _ => Err(RpcError::method_not_found(&method)),
     };
@@ -445,12 +450,21 @@ struct SessionCreateParams {
 async fn handle_session_create(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
     let p: SessionCreateParams = parse_params(params)?;
     let sessions = sessions_service(&state)?;
+    if let Some(id) = &p.id
+        && sessions.contains_in_memory(id)
+    {
+        return Err(RpcError::app(
+            -32006,
+            format!("session {id} already loaded"),
+        ));
+    }
     let session = sessions.create_with(SessionCreateOptions {
         id: p.id,
         cwd: p.cwd.clone(),
         title: p.title,
         parent_id: None,
         fork_seq: None,
+        ..Default::default()
     });
     let has_tool_cfg = p.cwd.is_some()
         || p.restrict_to_workspace.is_some()
@@ -567,6 +581,10 @@ struct SessionListParams {
     cwd: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    include_subagents: bool,
+    #[serde(default)]
+    owner_session_id: Option<String>,
 }
 
 async fn read_session_data(
@@ -590,6 +608,8 @@ async fn handle_session_list(state: Arc<BridgeState>, params: Value) -> Result<V
             .list_headers(&SessionListQuery {
                 cwd: p.cwd,
                 limit: p.limit,
+                include_subagents: p.include_subagents,
+                owner_session_id: p.owner_session_id,
             })
             .map_err(persistence_rpc_error)?;
         Ok(json!({ "sessions": headers }))
@@ -686,6 +706,7 @@ async fn handle_session_fork(state: Arc<BridgeState>, params: Value) -> Result<V
                 title: p.title,
                 parent_id: None,
                 fork_seq: None,
+                ..Default::default()
             },
         )
         .map_err(persistence_rpc_error)?;
@@ -712,18 +733,20 @@ async fn handle_session_compact(state: Arc<BridgeState>, params: Value) -> Resul
     let sessions = sessions_service(&state)?;
     let session = require_session(&sessions, &p.session_id)?;
     let handoff = handoff_service(&state)?;
+    let agent_loop = agent_loop_service(&state)?;
     let (provider, model) = state.resolve_route(p.provider, p.model);
-    let report = handoff
-        .handoff_now(
-            session,
-            ManualHandoffOptions {
-                provider: Some(provider),
-                model,
-                focus: p.focus,
-            },
-            state.stop_runs.child_token(),
-        )
+    let options = ManualHandoffOptions {
+        provider: Some(provider),
+        model,
+        focus: p.focus,
+    };
+    let report = agent_loop
+        .run_maintenance(&p.session_id, move |cancel| {
+            let session = Arc::clone(&session);
+            async move { handoff.handoff_now(session, options, cancel).await }
+        })
         .await
+        .map_err(|err| RpcError::app(-32006, err.to_string()))?
         .map_err(|e| RpcError::from_diagnostic(-32603, e.to_diagnostic()))?;
     Ok(json!({
         "outcome": report.outcome.as_str(),
@@ -963,12 +986,8 @@ async fn handle_session_set_tool_policy(
 
 async fn handle_session_unload(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
     let p: SessionIdParams = parse_params(params)?;
-    if state
-        .active_runs
-        .lock()
-        .unwrap()
-        .contains_key(&p.session_id)
-    {
+    let agent_loop = agent_loop_service(&state)?;
+    if agent_loop.is_busy(&p.session_id) {
         return Err(RpcError::app(
             -32006,
             format!(
@@ -1294,9 +1313,8 @@ struct TurnResumeParams {
     reasoning_effort: Option<ReasoningEffort>,
 }
 
-enum BridgeTurnRequest {
-    New { input: String },
-    Resume,
+tokio::task_local! {
+    pub(crate) static RUN_ID: String;
 }
 
 async fn handle_turn_run(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
@@ -1313,13 +1331,7 @@ async fn handle_turn_run(state: Arc<BridgeState>, params: Value) -> Result<Value
         images: p.images,
         metadata: p.metadata,
     };
-    spawn_bridge_turn(
-        state,
-        p.session_id,
-        BridgeTurnRequest::New { input: p.input },
-        opts,
-    )
-    .await
+    spawn_bridge_turn(state, p.session_id, Some(p.input), opts).await
 }
 
 async fn handle_turn_resume(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
@@ -1336,13 +1348,13 @@ async fn handle_turn_resume(state: Arc<BridgeState>, params: Value) -> Result<Va
         images: Vec::new(),
         metadata: None,
     };
-    spawn_bridge_turn(state, p.session_id, BridgeTurnRequest::Resume, opts).await
+    spawn_bridge_turn(state, p.session_id, None, opts).await
 }
 
 async fn spawn_bridge_turn(
     state: Arc<BridgeState>,
     session_id: String,
-    request: BridgeTurnRequest,
+    input: Option<String>,
     opts: RunOptions,
 ) -> Result<Value, RpcError> {
     if state.stop_runs.is_cancelled() {
@@ -1351,17 +1363,7 @@ async fn spawn_bridge_turn(
     let agent_loop = agent_loop_service(&state)?;
     let sessions = sessions_service(&state)?;
     let session = sessions.get_or_create(Some(session_id));
-    if matches!(request, BridgeTurnRequest::Resume)
-        && AgentLoop::inspect_recoverable_turn(&session).is_none()
-    {
-        return Err(RpcError::app(
-            -32006,
-            format!(
-                "session \"{}\" has no recoverable interrupted turn",
-                session.id
-            ),
-        ));
-    }
+
     if let Some(header_cwd) = session.header().cwd
         && let Ok(tools) = state.ctx.tools()
         && tools.session_config(&session.id).is_none()
@@ -1376,29 +1378,9 @@ async fn spawn_bridge_turn(
     let run_id = uuid::Uuid::new_v4().to_string();
     let cancel = state.stop_runs.child_token();
 
-    {
-        let mut runs = state.active_runs.lock().unwrap();
-        if runs.contains_key(&session.id) {
-            return Err(RpcError::app(
-                -32006,
-                format!("session \"{}\" already has an active turn", session.id),
-            ));
-        }
-        runs.insert(
-            session.id.clone(),
-            ActiveRun {
-                run_id: run_id.clone(),
-                cancel: cancel.clone(),
-            },
-        );
-    }
-
-    let run_guard = ActiveRunGuard {
-        state: state.clone(),
-        session_id: session.id.clone(),
-        run_id: run_id.clone(),
-    };
-
+    let turn = agent_loop
+        .prepare_explicit_turn(Arc::clone(&session), input, cancel, opts)
+        .map_err(|err| RpcError::app(-32006, err.to_string()))?;
     let run_id_ret = run_id.clone();
     let session_id_ret = session.id.clone();
     let state_task = Arc::clone(&state);
@@ -1406,70 +1388,26 @@ async fn spawn_bridge_turn(
     while tasks.try_join_next().is_some() {}
     tasks.spawn(async move {
         let sid = session.id.clone();
-        let res = match request {
-            BridgeTurnRequest::New { input } => {
-                state_task
-                    .peer
-                    .produce(agent_loop.run_with_report(Arc::clone(&session), input, cancel, opts))
-                    .await
+        let res = RUN_ID
+            .scope(run_id.clone(), state_task.peer.produce(turn))
+            .await;
+        if let Err(err) = res {
+            let mut diag: ErrorDiagnostic = err
+                .to_diagnostic()
+                .with_ctx("sessionId", &sid)
+                .with_ctx("runId", &run_id)
+                .sanitized(&env_secret_values());
+            if let Ok(tools) = state_task.ctx.tools()
+                && let Some(cfg) = tools.session_config(&sid)
+            {
+                let pairs = cfg.redaction_pairs();
+                mizar_tools::redact_secrets_in_diagnostic(&mut diag, &pairs);
             }
-            BridgeTurnRequest::Resume => {
-                state_task
-                    .peer
-                    .produce(agent_loop.resume_turn_with_report(Arc::clone(&session), cancel, opts))
-                    .await
-            }
-        };
-        let can_resume = AgentLoop::inspect_recoverable_turn(&session).is_some();
-
-        drop(run_guard);
-
-        match res {
-            Ok(report) => {
-                state_task.peer.notify_params(
-                    "turn.completed",
-                    rpc_params! {
-                        run_id: &run_id,
-                        session_id: &sid,
-                        ok: true,
-                        text: &report.text,
-                        reason: report.reason.as_str(),
-                        last_step_outcome: report.last_step_outcome.map(|o| o.as_str()),
-                        steps: report.steps,
-                        usage: &report.usage,
-                        can_resume: can_resume,
-                    },
-                );
-            }
-            Err(err) => {
-                let mut diag: ErrorDiagnostic = err
-                    .to_diagnostic()
-                    .with_ctx("sessionId", &sid)
-                    .with_ctx("runId", &run_id)
-                    .sanitized(&env_secret_values());
-                if let Ok(tools) = state_task.ctx.tools()
-                    && let Some(cfg) = tools.session_config(&sid)
-                {
-                    let pairs = cfg.redaction_pairs();
-                    mizar_tools::redact_secrets_in_diagnostic(&mut diag, &pairs);
-                }
-                let logger = state_task.ctx.logger_named("bridge.turn");
-                if err.is_cancelled() {
-                    logger.debug(diag.format_for_log());
-                } else {
-                    logger.error(diag.format_for_log());
-                }
-                state_task.peer.notify_params(
-                    "turn.completed",
-                    rpc_params! {
-                        run_id: &run_id,
-                        session_id: &sid,
-                        ok: false,
-                        error: &diag.message,
-                        error_detail: &diag,
-                        can_resume: can_resume,
-                    },
-                );
+            let logger = state_task.ctx.logger_named("bridge.turn");
+            if err.is_cancelled() {
+                logger.debug(diag.format_for_log());
+            } else {
+                logger.error(diag.format_for_log());
             }
         }
     });
@@ -1492,35 +1430,69 @@ struct TurnSteerParams {
 }
 
 async fn handle_turn_steer(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
+    if state.stop_runs.is_cancelled() {
+        return Err(RpcError::app(-32006, "bridge is shutting down"));
+    }
     let p: TurnSteerParams = parse_params(params)?;
     let agent_loop = agent_loop_service(&state)?;
-    let accepted = agent_loop.steer(
-        &p.session_id,
-        SteerInput {
-            input: p.input,
-            images: p.images,
-            metadata: p.metadata,
-        },
-    );
-    if accepted {
-        Ok(json!({ "accepted": true }))
-    } else {
-        Ok(json!({ "accepted": false, "reason": "idle" }))
+    let sessions = sessions_service(&state)?;
+    let _ = sessions.get_or_create(Some(p.session_id.clone()));
+    let (provider, model) = state.resolve_route(None, None);
+    let options = RunOptions {
+        provider: Some(provider),
+        model,
+        ..RunOptions::default()
+    };
+    let message = InboxMessage::user(p.input, p.images)
+        .with_metadata(p.metadata)
+        .with_run_options(Some(options));
+    let message_id = agent_loop
+        .steer(&p.session_id, message)
+        .map_err(|err| RpcError::app(-32006, err.to_string()))?;
+    Ok(json!({ "accepted": true, "messageId": message_id }))
+}
+
+async fn handle_turn_followup(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
+    if state.stop_runs.is_cancelled() {
+        return Err(RpcError::app(-32006, "bridge is shutting down"));
     }
+    let p: TurnSteerParams = parse_params(params)?;
+    let agent_loop = agent_loop_service(&state)?;
+    let sessions = sessions_service(&state)?;
+    let _ = sessions.get_or_create(Some(p.session_id.clone()));
+    let (provider, model) = state.resolve_route(None, None);
+    let options = RunOptions {
+        provider: Some(provider),
+        model,
+        ..RunOptions::default()
+    };
+    let message = InboxMessage::user(p.input, p.images)
+        .with_metadata(p.metadata)
+        .with_run_options(Some(options));
+    let message_id = agent_loop
+        .followup(&p.session_id, message)
+        .map_err(|err| RpcError::app(-32006, err.to_string()))?;
+    Ok(json!({ "accepted": true, "messageId": message_id }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TurnRemoveInboxParams {
+    session_id: String,
+    message_id: String,
+}
+
+async fn handle_turn_remove_inbox(
+    state: Arc<BridgeState>,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let p: TurnRemoveInboxParams = parse_params(params)?;
+    let agent_loop = agent_loop_service(&state)?;
+    Ok(json!({ "removed": agent_loop.remove_inbox_message(&p.session_id, &p.message_id) }))
 }
 
 async fn handle_turn_cancel(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
     let p: SessionIdParams = parse_params(params)?;
-    let cancel = state
-        .active_runs
-        .lock()
-        .unwrap()
-        .get(&p.session_id)
-        .map(|r| r.cancel.clone());
-    if let Some(token) = cancel {
-        token.cancel();
-        Ok(json!({ "cancelled": true }))
-    } else {
-        Ok(json!({ "cancelled": false }))
-    }
+    let agent_loop = agent_loop_service(&state)?;
+    Ok(json!({ "cancelled": agent_loop.cancel(&p.session_id, true) }))
 }

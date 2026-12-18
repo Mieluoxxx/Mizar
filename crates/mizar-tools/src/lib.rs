@@ -138,6 +138,42 @@ pub struct ToolContextNote {
     pub text: String,
 }
 
+type DeliveryCallback = Box<dyn FnOnce() + Send>;
+
+#[derive(Clone)]
+pub struct ToolDelivery(Arc<Mutex<Option<DeliveryCallback>>>);
+
+impl ToolDelivery {
+    pub fn new(callback: impl FnOnce() + Send + 'static) -> Self {
+        Self(Arc::new(Mutex::new(Some(Box::new(callback)))))
+    }
+
+    pub fn confirm(self) {
+        let callback = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+}
+
+impl std::fmt::Debug for ToolDelivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ToolDelivery")
+    }
+}
+
+impl PartialEq for ToolDelivery {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ToolDelivery {}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolResult {
     pub content: String,
@@ -160,6 +196,8 @@ pub struct ToolResult {
     pub yield_turn: bool,
     #[serde(skip)]
     pub skip_repeat_count: bool,
+    #[serde(skip)]
+    pub delivery: Option<ToolDelivery>,
 }
 
 impl ToolResult {
@@ -176,6 +214,7 @@ impl ToolResult {
             error: None,
             yield_turn: false,
             skip_repeat_count: false,
+            delivery: None,
         }
     }
 
@@ -223,6 +262,7 @@ impl ToolResult {
             error: output.error,
             yield_turn: output.yield_turn,
             skip_repeat_count: output.skip_repeat_count,
+            delivery: output.delivery,
         }
     }
 
@@ -277,6 +317,8 @@ pub struct ToolOutput {
     pub yield_turn: bool,
     #[serde(skip)]
     pub skip_repeat_count: bool,
+    #[serde(skip)]
+    pub delivery: Option<ToolDelivery>,
 }
 
 impl ToolOutput {

@@ -13,7 +13,7 @@ use mizar_client::events::LoopClientMsg;
 use mizar_client_core::{HostExtensionFlags, InteractionMode, ui_format, ui_text};
 use mizar_codemode::{CodemodeConfig, CodemodeRuntime, SERVICE_CODEMODE};
 use mizar_instructions::{AgentInstructions, InstructionsConfig};
-use mizar_jobs::{JobNotificationMode, JobsConfig};
+use mizar_jobs::JobsConfig;
 use mizar_llm::LlmContextExt;
 use mizar_llm_router::LlmRouter;
 use mizar_mcp::{McpConnectionState, McpManager};
@@ -328,12 +328,7 @@ impl ActionCtx<'_> {
         }
         let mut jobs = JobsConfig::default();
         if let Some(js) = &settings.jobs {
-            if let Some(v) = js.enabled {
-                jobs.enabled = v;
-            }
-            if let Some(mode) = js.notify.as_deref().and_then(JobNotificationMode::parse) {
-                jobs.notify = mode;
-            }
+            js.apply_to(&mut jobs);
         }
         jobs.enabled &= !resolved.read_only;
         if let Ok(plugins) = self.ctx.spine_plugins() {

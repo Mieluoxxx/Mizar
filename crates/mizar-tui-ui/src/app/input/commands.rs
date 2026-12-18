@@ -1,7 +1,7 @@
 use mizar_client_core::{ui_format, ui_text};
 use std::path::PathBuf;
 
-use mizar_llm_types::{ImageAttachment, MAX_IMAGES_PER_MESSAGE, ReasoningEffort};
+use mizar_llm_types::{MAX_IMAGES_PER_MESSAGE, ReasoningEffort};
 
 use crate::app::{ActivityState, AppAction, AppState, ApprovalMode, NoticeLevel};
 use crate::theme::ThemePreset;
@@ -23,7 +23,7 @@ impl AppState {
         let preview = self.input.text().trim();
         if preview.is_empty() {
             self.input.take();
-            if self.queue.selected_id().is_some() {
+            if self.selected_prompt().is_some() {
                 return AppAction::None;
             }
             if !immediate
@@ -35,13 +35,12 @@ impl AppState {
             {
                 return AppAction::ResumeInterruptedTurn;
             }
-            if !self.queue.is_empty() {
-                if immediate {
-                    return self.steer_queue_head();
-                }
-                if !self.is_running_activity() {
-                    return self.submit_queue_head();
-                }
+            if immediate
+                && let Some(item) = self
+                    .prompts()
+                    .and_then(|q| q.items().iter().find(|m| !m.next_step))
+            {
+                return AppAction::PromotePrompt(item.id.clone());
             }
             return AppAction::None;
         }
@@ -99,31 +98,31 @@ impl AppState {
             };
         }
 
-        if self.is_bash_running() || matches!(self.activity, ActivityState::HandingOff { .. }) {
-            let is_safe_slash = preview
-                .strip_prefix('/')
-                .and_then(|s| s.split_whitespace().next())
-                .is_some_and(|c| {
-                    matches!(
-                        c.to_ascii_lowercase().as_str(),
-                        "exit" | "quit" | "q" | "help" | "h" | "mouse" | "session" | "jobs"
-                    )
-                });
-            if !is_safe_slash {
-                let hint = if self.is_bash_running() {
-                    ui_text(
-                        "Bash 命令正在运行，请等待完成或按 Esc 取消后再发送",
-                        "Wait for Bash or press Esc before sending",
-                    )
-                } else {
-                    ui_text(
-                        "上下文正在交接中，请等待完成或按 Esc 取消后再发送",
-                        "Wait for handoff or press Esc before sending",
-                    )
-                };
-                self.set_flash(hint);
-                return AppAction::None;
-            }
+        if (self.is_bash_running() || matches!(self.activity, ActivityState::HandingOff { .. }))
+            && let Some(cmd) = builtin_command(preview)
+            && !matches!(
+                cmd.split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "exit"
+                    | "quit"
+                    | "q"
+                    | "help"
+                    | "h"
+                    | "mouse"
+                    | "session"
+                    | "jobs"
+                    | "agents"
+                    | "schedule"
+            )
+        {
+            self.set_flash(ui_text(
+                "请等待当前操作结束后再执行命令",
+                "Wait for the current operation before running a command",
+            ));
+            return AppAction::None;
         }
 
         let image_count = self.input.image_count();
@@ -157,21 +156,14 @@ impl AppState {
             return self.handle_slash_command(cmd_line);
         }
 
-        if self.is_busy() && !immediate {
-            self.enqueue_prompt_with_images(trimmed.to_string(), images);
-            return AppAction::None;
+        let steer = immediate && self.is_busy();
+        if steer {
+            self.set_flash(ui_text("已提交插话", "Steer submitted"));
+        } else if self.is_running_activity() {
+            self.set_flash(ui_text("已加入下一轮排队", "Queued for the next turn"));
         }
-        let raw_images: Vec<ImageAttachment> = images.into_iter().map(|(_, img)| img).collect();
-        if self.is_busy() {
-            self.set_flash(ui_text(
-                "⚡ 已提交步间插话，将在当前步骤完成后注入…",
-                "Steer queued; will inject after the current step...",
-            ));
-            return Self::prompt_action(trimmed.to_string(), raw_images, true);
-        }
-
-        self.push_user_message(trimmed);
-        Self::prompt_action(trimmed.to_string(), raw_images, false)
+        let raw_images = images.into_iter().map(|(_, img)| img).collect();
+        Self::prompt_action(trimmed.to_string(), raw_images, steer)
     }
 
     pub(super) fn handle_slash_command(&mut self, cmd_line: &str) -> AppAction {
@@ -188,6 +180,20 @@ impl AppState {
                 self.selection.clear();
                 self.overlay.open_jobs();
                 AppAction::None
+            }
+            "agents" | "schedule" => {
+                use crate::overlay::{TaskCommand, TaskKind};
+                let kind = if cmd == "agents" {
+                    TaskKind::Agents
+                } else {
+                    TaskKind::Schedule
+                };
+                if let Some(text) = arg {
+                    AppAction::Task(TaskCommand::Create(kind, text.to_owned()))
+                } else {
+                    self.overlay.open_tasks(kind);
+                    AppAction::None
+                }
             }
             "help" | "h" => {
                 self.overlay.open_help();
@@ -388,12 +394,15 @@ fn is_builtin_slash_cmd(cmd: &str) -> bool {
             | "quit"
             | "q"
             | "jobs"
+            | "agents"
+            | "schedule"
             | "help"
             | "h"
             | "resume"
             | "rename"
             | "settings"
             | "config"
+            | "reload"
             | "tools"
             | "mcp"
             | "skills"

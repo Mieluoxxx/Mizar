@@ -101,6 +101,21 @@ pub struct UiSettings {
 pub struct JobsSettings {
     pub enabled: Option<bool>,
     pub notify: Option<String>,
+    // Absence inherits the previous layer; explicit null clears its limit.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_wake_limit",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_consecutive_wakes: Option<Option<usize>>,
+    pub inline_output_bytes: Option<usize>,
+    pub promote_on_timeout: Option<bool>,
+}
+
+fn deserialize_wake_limit<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<usize>>, D::Error> {
+    Option::<usize>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -226,6 +241,9 @@ impl SettingsConfig {
                 overlay_opt(&mut dst.enabled, jobs.enabled);
             }
             overlay_opt(&mut dst.notify, jobs.notify);
+            overlay_opt(&mut dst.max_consecutive_wakes, jobs.max_consecutive_wakes);
+            overlay_opt(&mut dst.inline_output_bytes, jobs.inline_output_bytes);
+            overlay_opt(&mut dst.promote_on_timeout, jobs.promote_on_timeout);
         });
         overlay_nested(&mut self.handoff, other.handoff, |dst, hf| {
             overlay_opt(&mut dst.enabled, hf.enabled);

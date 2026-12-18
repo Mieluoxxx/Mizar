@@ -137,6 +137,14 @@ impl LogRing {
         self.data.len()
     }
 
+    pub fn inline_output(&self, limit: usize) -> Option<String> {
+        if limit == 0 || self.total_len > limit || self.dropped > 0 {
+            return None;
+        }
+        let bytes: Vec<u8> = self.data.iter().copied().collect();
+        String::from_utf8(bytes).ok()
+    }
+
     pub fn read(
         &self,
         offset: Option<usize>,

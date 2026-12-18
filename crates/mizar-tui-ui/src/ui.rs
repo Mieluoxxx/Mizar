@@ -82,16 +82,17 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
 
     let status_h = 1u16;
     let avail_h = chat_area.height.saturating_sub(status_h);
-    let queued_h = if app.queue.is_empty() {
-        0
-    } else if app.queue.selected_id().is_some() {
-        (app.queue.len().min(3) as u16) + 1
-    } else {
-        1
-    }
-    .min(avail_h.saturating_sub(3));
-    let n = app.overlay.jobs.running();
-    let jobs_h = u16::from(n > 0 && avail_h >= queued_h + 5);
+    let queued_h = app
+        .prompts()
+        .map_or(0, |q| q.rows())
+        .min(avail_h.saturating_sub(4));
+    let jobs_h = u16::from(
+        (app.overlay.jobs.running() > 0
+            || app.overlay.tasks.running() > 0
+            || !app.overlay.tasks.schedules.is_empty()
+            || app.active_background_pending_count() > 0)
+            && avail_h >= queued_h + 5,
+    );
     let max_input_h = avail_h
         .saturating_sub(queued_h + jobs_h + 1)
         .max(3)
@@ -145,20 +146,10 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
     }
 
     if jobs_h > 0 {
-        let rect = Rect::new(chat_area.x, queued_area.bottom(), chat_area.width, 1);
-        app.frame.jobs_rect = Some(rect);
-        let spinner = BRAILLE_SPINNER[app.metrics.spinner_tick % BRAILLE_SPINNER.len()];
-        let label = if n == 1 {
-            mizar_client_core::ui_text("1 个后台任务", "1 background job").to_owned()
-        } else {
-            mizar_client_core::ui_format!("{n} 个后台任务", "{n} background jobs")
-        };
-        frame.render_widget(
-            ratatui::text::Line::styled(
-                format!(" {spinner} {label}"),
-                Style::default().fg(app.theme.text_muted),
-            ),
-            rect,
+        chrome::render_tasks(
+            frame,
+            Rect::new(chat_area.x, queued_area.bottom(), chat_area.width, 1),
+            app,
         );
     }
 
@@ -183,6 +174,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
         area,
         input_area,
         &mut app.overlay,
+        |sid| app.inbox.get(sid).map_or(0, |p| p.background.len()),
         &app.user_skill_names,
         &app.theme,
     );

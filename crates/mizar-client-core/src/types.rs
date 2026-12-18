@@ -2,7 +2,7 @@ use crate::ui_text;
 use std::sync::{Arc, Mutex};
 
 use futures::channel::oneshot;
-use mizar_llm_types::{ContentBlock, ImageAttachment, ReasoningEffort, TokenUsage, ToolCall};
+use mizar_llm_types::{ContentBlock, ReasoningEffort, TokenUsage, ToolCall};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -225,9 +225,18 @@ pub struct SessionSelection {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedPrompt {
-    pub id: u64,
+    pub id: String,
     pub text: String,
-    pub images: Vec<(String, ImageAttachment)>,
+    pub next_step: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum InboxSource {
+    User(String),
+    Plugin {
+        kind: String,
+        summary: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -476,17 +485,42 @@ pub struct SidePanelData {
 #[derive(Debug, Clone)]
 pub enum ClientEvent {
     Status(UiAgentStatus),
+    InboxInserted {
+        session_id: String,
+        message_id: String,
+        source: InboxSource,
+        next_step: bool,
+    },
+    InboxDeferred {
+        session_id: String,
+        message_ids: Vec<String>,
+    },
+    InboxClaimed {
+        session_id: String,
+        message_id: String,
+    },
+    InboxDiscarded {
+        session_id: String,
+        message_ids: Vec<String>,
+    },
+    SessionUnloaded {
+        session_id: String,
+    },
     TurnStart {
         turn: u64,
+        wake_source: Option<String>,
     },
-    SteerApplied {
+    UserInput {
         text: String,
+        is_steer: bool,
     },
-    SteerReturned {
-        items: Vec<(String, Vec<ImageAttachment>)>,
+    ContextNotice {
+        source: String,
+        text: String,
     },
     TurnEnd {
         reason: UiTurnEndReason,
+        can_resume: bool,
     },
     StepStart {
         provider: Option<String>,

@@ -178,7 +178,7 @@ fn project_entry(session_id: &str, entry: &SessionEntry) -> Option<ProjectedEntr
         | SessionEvent::ActiveTools { .. }
         | SessionEvent::Selection { .. } => return None,
         SessionEvent::Trace { detail } => match detail {
-            SessionTraceEvent::TurnStart { turn } => TraceEventKind::TurnStart { turn: *turn },
+            SessionTraceEvent::TurnStart { turn, .. } => TraceEventKind::TurnStart { turn: *turn },
             SessionTraceEvent::TurnEnd { turn, reason } => TraceEventKind::TurnEnd {
                 turn: *turn,
                 reason: reason.clone(),
@@ -749,6 +749,7 @@ impl TrajectoryRuntime {
             && let Ok(headers) = backend.list_sessions(&SessionListQuery {
                 cwd: None,
                 limit: Some(50),
+                ..Default::default()
             })
         {
             for h in headers {

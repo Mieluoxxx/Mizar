@@ -93,6 +93,7 @@ pub fn latest_workspace_selection(
         .list_headers(&SessionListQuery {
             cwd: Some(workspace.display().to_string()),
             limit: Some(1),
+            ..Default::default()
         })
         .ok()?
         .into_iter()
@@ -889,6 +890,7 @@ pub fn collect_session_picker_items(sessions: &SessionStore) -> Vec<SessionPicke
         .list_headers(&SessionListQuery {
             cwd: None,
             limit: Some(100),
+            ..Default::default()
         })
         .unwrap_or_default()
         .into_iter()

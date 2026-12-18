@@ -191,7 +191,10 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `jobs.enabled` | `boolean` | `true` | 是否在可写编码模式下启用 `"jobs"` 服务与 `job` 后台任务管理工具（`--read-only` 下不装配） |
-| `jobs.notify` | `string` | `"quiet"` | 任务终态通知模式：`"quiet"`（下次正常请求前附加简短摘要） \| `"off"`（关闭模型摘要通知） |
+| `jobs.notify` | `string` | `"wakeup"` | 任务终态通知模式：`"wakeup"`（忙时注入当前回合，空闲时唤醒会话；宿主禁止唤醒时自动降级为静默） \| `"quiet"`（不主动唤醒，等待下一次外部输入） \| `"off"`（关闭模型通知） |
+| `jobs.maxConsecutiveWakes` | `number \| null` | `null` | 单会话连续唤醒上限，用户输入后重置。项目中省略时继承全局值，显式 `null` 清除上限 |
+| `jobs.inlineOutputBytes` | `number` | `2048` | 终态输出不超过该字节数时直接内联到通知正文；`0` 表示不内联，仅提示使用 `job.read` |
+| `jobs.promoteOnTimeout` | `boolean` | `true` | 普通前台 `bash` 超时后是否原地转后台；缺少 `jobs` 服务/管理器或任务名额已满时仍按原超时终止 |
 
 ### `sessionTitle` 与 `ui`
 
@@ -225,7 +228,8 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
     "dropUseless": true
   },
   "jobs": {
-    "notify": "quiet"
+    "notify": "wakeup",
+    "inlineOutputBytes": 2048
   },
   "ui": {
     "theme": "auto",

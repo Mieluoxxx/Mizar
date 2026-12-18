@@ -5,14 +5,15 @@ use std::time::Duration;
 
 use cordis::{BoxError, BoxFuture, Cleanup, Context, CordisError, Fiber, Inject, Plugin};
 use mizar_agent_loop::{
-    AgentLoop, AgentReasoningDeltaEvent, AgentRetryEvent, AgentSteerReturnedEvent,
+    AgentInboxClaimedEvent, AgentInboxDeferredEvent, AgentInboxDiscardedEvent,
+    AgentInboxInsertedEvent, AgentLoop, AgentReasoningDeltaEvent, AgentRetryEvent,
     AgentStepEndEvent, AgentStepStartEvent, AgentTextDeltaEvent, AgentToolCallEvent,
     AgentToolResultEvent, AgentToolUpdateEvent, AgentTurnEndEvent, AgentTurnInputEvent,
-    AgentTurnStartEvent, AgentUsageEvent, EVENT_AGENT_REASONING_DELTA, EVENT_AGENT_RETRY,
-    EVENT_AGENT_STEER_RETURNED, EVENT_AGENT_STEP_END, EVENT_AGENT_STEP_START,
-    EVENT_AGENT_TEXT_DELTA, EVENT_AGENT_TOOL_CALL, EVENT_AGENT_TOOL_RESULT,
-    EVENT_AGENT_TOOL_UPDATE, EVENT_AGENT_TURN_END, EVENT_AGENT_TURN_INPUT, EVENT_AGENT_TURN_START,
-    EVENT_AGENT_USAGE,
+    AgentTurnStartEvent, AgentUsageEvent, EVENT_AGENT_INBOX_CLAIMED, EVENT_AGENT_INBOX_DEFERRED,
+    EVENT_AGENT_INBOX_DISCARDED, EVENT_AGENT_INBOX_INSERTED, EVENT_AGENT_REASONING_DELTA,
+    EVENT_AGENT_RETRY, EVENT_AGENT_STEP_END, EVENT_AGENT_STEP_START, EVENT_AGENT_TEXT_DELTA,
+    EVENT_AGENT_TOOL_CALL, EVENT_AGENT_TOOL_RESULT, EVENT_AGENT_TOOL_UPDATE, EVENT_AGENT_TURN_END,
+    EVENT_AGENT_TURN_INPUT, EVENT_AGENT_TURN_START, EVENT_AGENT_USAGE,
 };
 use mizar_handoff::{
     EVENT_HANDOFF_END, EVENT_HANDOFF_PROGRESS, EVENT_HANDOFF_START, HandoffEndEvent,
@@ -59,11 +60,6 @@ pub struct DynamicSectionEntry {
     pub cleanup: Cleanup,
 }
 
-pub struct ActiveRun {
-    pub run_id: String,
-    pub cancel: CancellationToken,
-}
-
 struct HistoryVersion {
     session: Weak<Session>,
     header: SessionHeader,
@@ -104,7 +100,6 @@ pub(crate) struct BridgeState {
     pub dynamic_tools: Mutex<HashMap<String, Cleanup>>,
     pub prompt_sections: Mutex<HashMap<String, DynamicSectionEntry>>,
     pub active_tool_calls: Mutex<HashMap<String, ToolCallContext>>,
-    pub active_runs: Mutex<HashMap<String, ActiveRun>>,
     pub(crate) run_tasks: Mutex<tokio::task::JoinSet<()>>,
     pub(crate) stop_runs: CancellationToken,
     history_versions: Mutex<HashMap<String, HistoryVersion>>,
@@ -136,7 +131,6 @@ impl BridgeState {
             dynamic_tools: Mutex::new(HashMap::new()),
             prompt_sections: Mutex::new(HashMap::new()),
             active_tool_calls: Mutex::new(HashMap::new()),
-            active_runs: Mutex::new(HashMap::new()),
             run_tasks: Mutex::default(),
             stop_runs: CancellationToken::new(),
             history_versions: Mutex::default(),
@@ -250,27 +244,6 @@ struct ToolInvokeResponse {
     details: Option<Value>,
     #[serde(default)]
     yield_turn: bool,
-}
-
-pub(crate) struct ActiveRunGuard {
-    pub state: Arc<BridgeState>,
-    pub session_id: String,
-    pub run_id: String,
-}
-impl Drop for ActiveRunGuard {
-    fn drop(&mut self) {
-        let mut runs = self
-            .state
-            .active_runs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if runs
-            .get(&self.session_id)
-            .is_some_and(|r| r.run_id == self.run_id)
-        {
-            runs.remove(&self.session_id);
-        }
-    }
 }
 
 struct ActiveToolCallGuard {
@@ -489,6 +462,9 @@ fn subscribe_events(ctx: &Context, state: Arc<BridgeState>) -> Result<(), Cordis
             rpc_params! {
                 session_id: &ev.session.id,
                 turn: ev.turn,
+                trigger: ev.trigger.as_str(),
+                wake_source: &ev.wake_source,
+                run_id: crate::handlers::RUN_ID.try_with(Clone::clone).ok(),
                 ts_ms: ev.ts_ms,
             },
         );
@@ -508,24 +484,55 @@ fn subscribe_events(ctx: &Context, state: Arc<BridgeState>) -> Result<(), Cordis
         }
     })?;
     fwd.on(
-        EVENT_AGENT_STEER_RETURNED,
-        |peer, ev: &AgentSteerReturnedEvent| {
-            let items: Vec<Value> = ev
-                .steers
-                .iter()
-                .map(|s| {
-                    json!({
-                        "input": s.input,
-                        "images": s.images,
-                        "metadata": s.metadata,
-                    })
-                })
-                .collect();
+        EVENT_AGENT_INBOX_INSERTED,
+        |peer, ev: &AgentInboxInsertedEvent| {
             peer.notify_params(
-                "agent.steer_returned",
+                "agent.inbox_inserted",
                 rpc_params! {
-                    session_id: &ev.session.id,
-                    items: items,
+                    session_id: &ev.session_id,
+                    message_id: &ev.message_id,
+                    preview: &ev.preview,
+                    lane: ev.lane.as_str(),
+                    source: &ev.source,
+                },
+            );
+        },
+    )?;
+    fwd.on(
+        EVENT_AGENT_INBOX_DEFERRED,
+        |peer, ev: &AgentInboxDeferredEvent| {
+            peer.notify_params(
+                "agent.inbox_deferred",
+                rpc_params! {
+                    session_id: &ev.session_id,
+                    message_ids: &ev.message_ids,
+                },
+            );
+        },
+    )?;
+    fwd.on(
+        EVENT_AGENT_INBOX_CLAIMED,
+        |peer, ev: &AgentInboxClaimedEvent| {
+            peer.notify_params(
+                "agent.inbox_claimed",
+                rpc_params! {
+                    session_id: &ev.session_id,
+                    message_id: &ev.message_id,
+                    source: &ev.source,
+                    turn: ev.turn,
+                },
+            );
+        },
+    )?;
+    fwd.on(
+        EVENT_AGENT_INBOX_DISCARDED,
+        |peer, ev: &AgentInboxDiscardedEvent| {
+            peer.notify_params(
+                "agent.inbox_discarded",
+                rpc_params! {
+                    session_id: &ev.session_id,
+                    message_ids: &ev.message_ids,
+                    reason: ev.reason.as_str(),
                 },
             );
         },
@@ -537,6 +544,13 @@ fn subscribe_events(ctx: &Context, state: Arc<BridgeState>) -> Result<(), Cordis
                 session_id: &ev.session.id,
                 turn: ev.turn,
                 reason: ev.reason.as_str(),
+                text: &ev.text,
+                steps: ev.steps,
+                usage: &ev.usage,
+                last_step_outcome: ev.last_step_outcome.as_ref().map(|o| o.as_str()),
+                can_resume: ev.can_resume,
+                run_id: crate::handlers::RUN_ID.try_with(Clone::clone).ok(),
+                error_detail: &ev.error_detail,
                 ts_ms: ev.ts_ms,
             },
         );

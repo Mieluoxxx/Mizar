@@ -49,6 +49,7 @@ pub struct SessionLoadedPayload {
 #[derive(Clone)]
 pub struct SessionUnloadedPayload {
     pub session_id: String,
+    pub session: Arc<Session>,
 }
 
 #[derive(Clone)]
@@ -103,6 +104,7 @@ impl SessionInner {
     }
 
     fn push(&mut self, entry: SessionEntry) {
+        self.header.observe_turn(&entry.event);
         let idx = self.log.len();
         if let SessionEvent::Handoff { first_kept_seq, .. } = entry.event {
             self.handoff_indices.push(idx);
@@ -183,6 +185,7 @@ impl TurnHistory {
 
 pub struct Session {
     pub id: String,
+    ephemeral: bool,
     inner: Mutex<SessionInner>,
     turn_counter: AtomicU64,
     ctx: Context,
@@ -206,7 +209,7 @@ fn infer_turn_counter(entries: &[SessionEntry]) -> u64 {
         match &entry.event {
             SessionEvent::Trace {
                 detail:
-                    SessionTraceEvent::TurnStart { turn } | SessionTraceEvent::TurnEnd { turn, .. },
+                    SessionTraceEvent::TurnStart { turn, .. } | SessionTraceEvent::TurnEnd { turn, .. },
             } => {
                 max_turn = max_turn.max(*turn);
             }
@@ -530,8 +533,21 @@ impl Session {
         Self {
             id,
             inner: Mutex::new(inner),
+            ephemeral: false,
             turn_counter: AtomicU64::new(turn_init),
             ctx,
+        }
+    }
+
+    pub fn is_ephemeral(&self) -> bool {
+        self.ephemeral
+    }
+
+    fn persistence(&self) -> Option<Arc<SessionPersistenceHandle>> {
+        if self.ephemeral {
+            None
+        } else {
+            self.ctx.session_persistence()
         }
     }
 
@@ -578,7 +594,7 @@ impl Session {
     }
 
     pub fn append_returning_seq(self: &Arc<Self>, event: SessionEvent) -> u64 {
-        let persistence = self.ctx.session_persistence();
+        let persistence = self.persistence();
         let (entry, emitted_title) = {
             let mut inner = self.inner.lock().unwrap();
             let seq = inner.next_seq();
@@ -656,7 +672,7 @@ impl Session {
     }
 
     pub fn set_cwd(self: &Arc<Self>, cwd: Option<String>) -> bool {
-        let persistence = self.ctx.session_persistence();
+        let persistence = self.persistence();
         let ts = now_millis();
         let mut inner = self.inner.lock().unwrap();
         if inner.header.cwd == cwd {
@@ -693,7 +709,7 @@ impl Session {
         if cleaned.is_empty() {
             return false;
         }
-        let persistence = self.ctx.session_persistence();
+        let persistence = self.persistence();
         let ts = now_millis();
         let changed = {
             let mut inner = self.inner.lock().unwrap();
@@ -735,7 +751,7 @@ impl Session {
         if cleaned.is_empty() {
             return Err(self.header().title);
         }
-        let persistence = self.ctx.session_persistence();
+        let persistence = self.persistence();
         let ts = now_millis();
         enum CasOutcome {
             Skipped(Option<String>),
@@ -781,7 +797,7 @@ impl Session {
     }
 
     pub fn clear_title(self: &Arc<Self>) -> bool {
-        let persistence = self.ctx.session_persistence();
+        let persistence = self.persistence();
         let ts = now_millis();
         let changed = {
             let mut inner = self.inner.lock().unwrap();
@@ -962,7 +978,7 @@ impl Session {
     }
 
     pub fn flush(&self) -> PersistenceResult<()> {
-        if let Some(backend) = self.ctx.session_persistence() {
+        if let Some(backend) = self.persistence() {
             backend.flush(Some(&self.id))
         } else {
             Ok(())
@@ -970,7 +986,7 @@ impl Session {
     }
 
     pub async fn flush_async(&self) -> PersistenceResult<()> {
-        if let Some(backend) = self.ctx.session_persistence() {
+        if let Some(backend) = self.persistence() {
             backend.flush_async(Some(self.id.clone())).await
         } else {
             Ok(())
@@ -1598,6 +1614,15 @@ impl SessionStore {
     }
 
     pub fn create_with(&self, opts: SessionCreateOptions) -> Arc<Session> {
+        self.create_session(opts, false)
+    }
+
+    /// Transient workers need a loaded session for tools and events, but no archive or writer lease.
+    pub fn create_ephemeral(&self, opts: SessionCreateOptions) -> Arc<Session> {
+        self.create_session(opts, true)
+    }
+
+    fn create_session(&self, opts: SessionCreateOptions, ephemeral: bool) -> Arc<Session> {
         let id = opts.id.unwrap_or_else(|| Uuid::new_v4().to_string());
         let now = now_millis();
         let mut header = SessionHeader::new(id.clone(), now);
@@ -1606,18 +1631,18 @@ impl SessionStore {
         header.title_source = header.title.as_ref().map(|_| TitleSource::Manual);
         header.parent_id = opts.parent_id;
         header.fork_seq = opts.fork_seq;
+        header.owner_session_id = opts.owner_session_id;
+        header.root_session_id = opts.root_session_id;
 
-        let session = Arc::new(Session::from_parts(
-            self.ctx.clone(),
-            header.clone(),
-            Vec::new(),
-        ));
+        let mut session = Session::from_parts(self.ctx.clone(), header.clone(), Vec::new());
+        session.ephemeral = ephemeral;
+        let session = Arc::new(session);
         self.sessions
             .lock()
             .unwrap()
             .insert(id, Arc::clone(&session));
 
-        if let Some(backend) = self.ctx.session_persistence()
+        if let Some(backend) = session.persistence()
             && let Err(err) = backend.create_session(&header)
         {
             self.ctx.logger_named("session").error(format!(
@@ -1669,7 +1694,7 @@ impl SessionStore {
             inner.retired = true;
         }
         let release = session.flush().and_then(|()| {
-            if let Some(backend) = self.ctx.session_persistence() {
+            if let Some(backend) = session.persistence() {
                 backend.release_session_lock(id)?;
             }
             Ok(())
@@ -1690,6 +1715,7 @@ impl SessionStore {
             EVENT_SESSION_UNLOADED,
             SessionUnloadedPayload {
                 session_id: id.to_owned(),
+                session: Arc::clone(session),
             },
         );
         Ok(true)
@@ -1768,12 +1794,24 @@ impl SessionStore {
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<Session>> {
-        if let Some(existing) = self.sessions.lock().unwrap().get(id).cloned() {
-            return Some(existing);
+        self.get_inner(id, false)
+    }
+
+    /// Children are driven by their owner. Reject them before replay or crash repair.
+    pub fn get_for_resume(&self, id: &str) -> Option<Arc<Session>> {
+        self.get_inner(id, true)
+    }
+
+    fn get_inner(&self, id: &str, user_resume: bool) -> Option<Arc<Session>> {
+        if let Some(existing) = self.get_loaded(id) {
+            return (!user_resume
+                || (!existing.is_ephemeral() && !existing.header().is_subagent()))
+            .then_some(existing);
         }
 
         let backend = self.ctx.session_persistence()?;
         match backend.load_session(id) {
+            Ok(Some(loaded)) if user_resume && loaded.header.is_subagent() => None,
             Ok(Some(mut loaded)) => {
                 if loaded.skipped_events > 0 {
                     self.ctx.logger_named("session").warn(format!(
@@ -1936,8 +1974,16 @@ impl SessionStore {
             .lock()
             .unwrap()
             .values()
+            .filter(|s| !s.is_ephemeral())
             .map(|s| s.header())
             .filter(|h| {
+                if let Some(owner_id) = query.owner_session_id.as_deref() {
+                    if h.owner_session_id.as_deref() != Some(owner_id) {
+                        return false;
+                    }
+                } else if !query.include_subagents && h.is_subagent() {
+                    return false;
+                }
                 query
                     .cwd
                     .as_ref()

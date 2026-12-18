@@ -5,13 +5,15 @@ mod runtime;
 
 use std::sync::{Arc, OnceLock};
 
+use mizar_agent_loop::AgentLoopContextExt;
+
 use crate::bridge_plugin::BridgeState;
 use crate::handlers::dispatch_rpc;
 use crate::rpc::{RpcError, RpcPeer, rpc_params};
 use crate::runtime::start_runtime;
 pub use crate::runtime::{BridgeCliConfig, BridgeToolsMode};
 
-pub const BRIDGE_PROTOCOL_VERSION: &str = "1.0";
+pub const BRIDGE_PROTOCOL_VERSION: &str = "2.0";
 
 pub fn bridge_version() -> &'static str {
     option_env!("MIZAR_VERSION")
@@ -99,6 +101,9 @@ pub async fn run_bridge(cfg: BridgeCliConfig) -> Result<(), String> {
         Some(result) => result,
         None => reader_handle.await,
     };
+    if let Ok(agent_loop) = started.state.ctx.agent_loop() {
+        agent_loop.shutdown().await;
+    }
     let mut runs = std::mem::take(&mut *started.state.run_tasks.lock().unwrap());
     while runs.join_next().await.is_some() {}
     if let Some(jobs) = started

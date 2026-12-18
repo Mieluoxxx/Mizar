@@ -2,6 +2,7 @@ use mizar_client_core::{ui_format, ui_text};
 use std::sync::{Arc, RwLock};
 
 use cordis::Context;
+use mizar_agent_loop::AgentLoopContextExt;
 use mizar_agent_spine::{HandoffContextExt, HandoffError, ManualHandoffOptions};
 use mizar_client::events::{ActiveTaskKind, LoopClientMsg};
 use mizar_client::session_view::{
@@ -31,12 +32,12 @@ pub async fn resume_session_into_app(
         );
         return false;
     };
-    let Some(next) = sessions.get(target_id) else {
+    let Some(next) = sessions.get_for_resume(target_id) else {
         app.push_notice(
             NoticeLevel::Warn,
             ui_format!(
-                "未找到历史会话 `{target_id}`",
-                "Session not found: `{target_id}`"
+                "无法恢复会话 `{target_id}`。请在父会话中用 /agents 追问子代理。",
+                "Cannot resume session `{target_id}`. Use /agents in the parent session for subagents."
             ),
         );
         return false;
@@ -48,7 +49,11 @@ pub async fn resume_session_into_app(
     app.revisions.bump_welcome();
 
     app.restore_session_view(project_resume_view(&next));
+    let next_id = next.id.clone();
     *active_session = next;
+    if let Ok(agent_loop) = ctx.agent_loop() {
+        agent_loop.try_wake(&next_id);
+    }
     request_panel_refresh(app);
     app.set_flash(ui_format!(
         "✓ 已恢复会话 ({})",
@@ -63,6 +68,11 @@ impl ActionCtx<'_> {
         self.app
             .overlay
             .resolve_all_approvals(ApprovalDecision::Deny);
+        if let Ok(agent_loop) = self.ctx.agent_loop()
+            && agent_loop.is_busy(&self.active_session.id)
+        {
+            agent_loop.cancel(&self.active_session.id, true);
+        }
         self.task_state.abort_for_session_switch();
         super::drain_session_jobs(self.jobs).await;
         if self.app.is_running_activity() {
@@ -106,7 +116,14 @@ impl ActionCtx<'_> {
             );
             return;
         }
-        let (run_id, cancel) = self.task_state.start(
+        let Ok(agent_loop) = self.ctx.agent_loop() else {
+            self.app.push_notice(
+                NoticeLevel::Error,
+                ui_text("agentLoop 服务未就绪", "Agent loop not ready"),
+            );
+            return;
+        };
+        let (run_id, _) = self.task_state.start(
             self.active_session.id.clone(),
             ActiveTaskKind::ManualHandoff,
         );
@@ -121,13 +138,22 @@ impl ActionCtx<'_> {
             focus,
         };
         let tx = self.loop_tx.clone();
+        let flush_session = Arc::clone(&session);
+        let maintenance = agent_loop.run_maintenance(&task_session_id, move |cancel| async move {
+            handoff.handoff_now(session, opts, cancel).await
+        });
         self.jobs.spawn(async move {
-            match handoff
-                .handoff_now(Arc::clone(&session), opts, cancel)
-                .await
-            {
-                Ok(_) | Err(HandoffError::Llm(_)) => {}
-                Err(err @ (HandoffError::AlreadyRunning(_) | HandoffError::Cordis(_))) => {
+            let maintenance = maintenance.await;
+            let _ = flush_session.flush_async().await;
+            let failure = match maintenance {
+                Ok(Ok(_) | Err(HandoffError::Llm(_))) => None,
+                Ok(Err(err @ (HandoffError::AlreadyRunning(_) | HandoffError::Cordis(_)))) => {
+                    Some(err.to_string())
+                }
+                Err(err) => Some(err.to_string()),
+            };
+            if let Some(message) = failure {
+                {
                     let _ = tx.send(LoopClientMsg::Task {
                         run_id,
                         session_id: task_session_id,
@@ -140,13 +166,12 @@ impl ActionCtx<'_> {
                             tokens_after: None,
                             first_kept_seq: None,
                             summary_preview: None,
-                            message: Some(err.to_string()),
+                            message: Some(message),
                             is_manual: true,
                         },
                     });
                 }
             }
-            let _ = session.flush_async().await;
         });
     }
 
@@ -162,7 +187,11 @@ impl ActionCtx<'_> {
             let title = next.header().title;
             *self.active_sid.write().unwrap() = next.id.clone();
             self.app.reset_for_new_session(next.id.clone(), title);
+            let next_id = next.id.clone();
             *self.active_session = next;
+            if let Ok(agent_loop) = self.ctx.agent_loop() {
+                agent_loop.try_wake(&next_id);
+            }
             request_panel_refresh(self.app);
         }
     }
@@ -296,7 +325,11 @@ impl ActionCtx<'_> {
                     *self.active_sid.write().unwrap() = next.id.clone();
                     self.app
                         .restore_session_view(project_fork_view(&next, target_seq));
+                    let next_id = next.id.clone();
                     *self.active_session = next;
+                    if let Ok(agent_loop) = self.ctx.agent_loop() {
+                        agent_loop.try_wake(&next_id);
+                    }
                     request_panel_refresh(self.app);
                 }
                 Err(err) => {

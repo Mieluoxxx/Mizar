@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cordis::{Context, Fiber, Service};
+use mizar_agent_loop::AgentLoopContextExt;
 use mizar_agent_spine::{
     AgentSpinePlugin,
     host::{HostOptions, HostProfile, assemble_host},
@@ -194,6 +195,14 @@ pub(crate) async fn start_runtime(
         .map_err(|_| "timed out waiting for core services".to_string())?
         .map_err(|e| format!("core services failed to become ready: {e}"))?;
         app.wait_all_settled().await;
+        if let Ok(agent_loop) = app.agent_loop() {
+            agent_loop.set_wake_policy(Some(Arc::new(|_| true)));
+            if let Some(sessions) = app.get::<mizar_session::SessionStore>("sessions") {
+                for session in sessions.list() {
+                    agent_loop.try_wake(&session.id);
+                }
+            }
+        }
 
         if let Some(ref dir) = sessions_dir
             && app
