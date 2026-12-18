@@ -167,7 +167,7 @@
 | 操作 | 可观测结果 |
 | --- | --- |
 | 空配置启动，记录首个模型请求。依次改用 `toolsPreset: "all"`、`--tools read,bash,grep`、`--read-only` 和 `--tools codemode`。 | 默认声明的编码工具只有 `read`、`bash`、`edit`、`write`，声明和系统提示均无 `codemode`。引导允许用 bash 执行 `ls`、`rg`、`find`。`all` 增加两个独立搜索工具，显式名单只声明所选项，只读预设提供 `read`、`grep`、`find`。提供独立搜索工具时仍允许 shell 管道。显式选中沙箱后，模型可传 `code` 执行 JavaScript。 |
-| 配置一个默认 `codemode` 服务，另一个服务仅用 `toolExposure` 将某个工具设为 `codemode`。等待模型首个请求再让这两个服务完成握手，第二步用沙箱检索并调用新工具。分别设置 `codemode.enabled: false`、`disabledPlugins: ["codemode"]`、`autoEnableCodemode: false` 再启动。 | 无须等待握手，首个请求已声明 `codemode`。连接前后，该工具完整 JSON 声明和按配置名排序的 `<mcp_servers>` 段落逐字节相同。第二步可取得远端结果。三种显式关闭配置下，MCP 均未自动激活沙箱。单独开启 `onlyMode` 后，直连声明隐藏，沙箱说明不变。系统提示按会话可调用范围展示常用本地工具，`await api()` 仍可发现完整目录。 |
+| 配置一个默认 `codemode` 服务，另一个服务仅用 `toolExposure` 将某个工具设为 `codemode`。等待模型首个请求再让这两个服务完成握手，第二步用沙箱检索并调用新工具。分别设置 `codemode.enabled: false`、`disabledPlugins: ["codemode"]`、`autoEnableCodemode: false` 再启动。 | 无须等待握手，首个请求已声明 `codemode`。连接前后，该工具完整 JSON 声明和按配置名排序的 `<mcp_servers>` 段落逐字节相同。第二步可取得远端结果。三种显式关闭配置下，MCP 均未自动激活沙箱。单独开启 `onlyMode` 后，除启用状态的 `handoff` 外，其余直连声明隐藏，沙箱说明不变。系统提示按会话可调用范围展示常用本地工具，`await api()` 仍可发现完整目录。 |
 | 直接和通过 `codemode` 分别调用 `bash`，生成含首中尾标记的多行输出、超长单行、非 UTF-8 字节（≤ 64 KiB 但触发展示截断）、跨过 1 MiB 边界的 UTF-8 字符以及被信号终止的命令（如 `kill -9 $$`）；另让模型直调未在当前步声明的工具。 | 模型直读保留首尾和省略提示，显示预算为 20 KiB、400 行、每行 768 字节。脚本能取到显示中省略的文字和原始末尾换行，最多 1,048,576 字节，边界上的半个字符被舍弃。落盘文件（含 ≤ 64 KiB 截断场景）与完整命令输出逐字节一致；信号终止时 `exit_code` 为 `128 + sig`、`is_error` 为真且显示信号提示。未声明的直调工具直接返回错误而不执行，不影响 `codemode` 内部嵌套调用。 |
 | 让视觉模型在一批调用里读取无扩展名 PNG、文本文件并调用返回图片的 MCP 工具。分别使用 Messages、Responses 和 Chat Completions，并换成目录未登记的模型。 | Messages 的 `tool_result.content` 依次为文本块和 base64 图块，Responses 的 `function_call_output.output` 依次为 `input_text` 和 `input_image`。Completions 按调用顺序先写完所有 `tool` 字符串回执，有图的回执结尾为 `(see attached image)`。紧接的一条合成 `user` 按相同顺序携带全部图像。三种协议的纯文本回执均为字符串，未知模型也收到图片。 |
 | 读取旋转 JPEG、动图和长边超过 2048 像素的图片，再读超 32 MiB、超 1 亿像素和非图片二进制文件。让 MCP 返回损坏图片、超过 20 张不同图片，再由沙箱并行调用读图工具。 | 方向、首帧、原始和最终尺寸可核对。超限或非图片二进制返回错误。MCP 损坏块变为简短说明，多图只保留前 20 张并提示截断。沙箱读到文本或元数据，模型在外层回执中收到相应附件，脚本结果和工具说明中均无图片 base64。 |
@@ -423,8 +423,8 @@
 
 | 操作 | 可观测结果 |
 |---|---|
-| 启用 codemode、bash、read、write、edit、job、handoff、grep、find，再排除 write、edit 重试。 | 直连工具保持隐藏。系统提示按固定顺序展示可调用核心工具的输入签名、读写规则、独立读取的并发示例和扩展工具的单行用途。find 保留 `.gitignore`。排除工具的签名和指南一并消失。关闭 onlyMode 后没有额外的沙箱签名。 |
-| 配置包含 Codemode 和 Deferred 工具的 MCP 服务，使用 `-t '*'` 显式激活所有工具。比较握手前后、沙箱查询后和直接请求 `tool_search` 后的请求。 | 顶层只有 `codemode`，工具声明和系统提示逐字节相同。未声明的搜索调用被拒绝，提示通过沙箱发现工具。系统提示含 JS 计算与尽早渲染、截图迭代的指南。 |
+| 启用 codemode、bash、read、write、edit、job、handoff、grep、find，再排除 write、edit 重试。 | 除 `handoff` 外其余直连工具保持隐藏。系统提示按固定顺序展示可调用核心工具的输入签名、读写规则、独立读取的并发示例和扩展工具的单行用途。find 保留 `.gitignore`。排除工具的签名和指南一并消失。关闭 onlyMode 后没有额外的沙箱签名。 |
+| 配置包含 Codemode 和 Deferred 工具的 MCP 服务，使用 `-t '*'` 显式激活所有工具。比较握手前后、沙箱查询后和直接请求 `tool_search` 后的请求。 | 顶层只有 `codemode` 与启用状态的 `handoff`，工具声明和系统提示逐字节相同。未声明的搜索调用被拒绝，提示通过沙箱发现工具。系统提示含 JS 计算与尽早渲染、截图迭代的指南。 |
 | 依次用 `await api()`、命名空间和工具名查询，再查询不存在的名称、歧义别名和连接失败的服务。 | 成功返回字符串，失败可捕获 `Error`。在沙箱内查找 MCP 工具不改变顶层声明。 |
 | 关闭 onlyMode，撤销显式激活。在 MCP 服务 demo 就绪后，用 `tool_search` 搜索 `mcp__demo__nonexistent`，再按确切的工具名搜索。 | 只有命名空间命中时，下一次请求保留 `No matching tools found.` 且无新增声明。精确命中只加载同名工具。 |
 | 同一脚本两次向内置 bash 传入未声明的 cwd，运行 pwd。 | 两次均返回会话工作目录，回执只出现一次忽略 cwd 的提示。 |
@@ -494,6 +494,16 @@
 - **前置** 采用本地构建的 `mizar`、临时会话目录和可控制响应的模型端点，先完成一轮可封存对话。
 - **操作** 对手动 `/compact` 的摘要请求分别注入 HTML 响应、认证错误、连接错误、上下文超限与模型服务不可用，并另行取消一次请求。
 - **验收** 请求失败时在本地生成 `kind: "emergency"` 的交接段，交接说明包含回退原因，保留原始历史与 digest，正常推送成功的 `handoff.end`；用户取消时不生成应急交接段。
+
+### S32c. Codemode onlyMode 保留 handoff 声明与具名 tool_choice 发前校验（独立 Agent）
+
+- **前置**：使用本地构建的 `mizar exec`、临时会话目录与可记录请求 JSON 并回放工具调用的本地 HTTP 端点，配置较小上下文窗口与 `codemode.onlyMode: true`。
+- **操作**：
+  1. 在正常启用 `handoff` 时运行多步对话直至触发 90% 强制交接水位，同时在沙箱脚本中调用 `await api()` 与 `await tools.handoff(...)` 验证嵌套入口；
+  2. 保持 `codemode.onlyMode: true` 与 `autoHandoff: true`，通过 `excludeTools: ["handoff"]` 排除 `handoff` 工具后再次触发 90% 强制交接水位。
+- **验收**：
+  1. `onlyMode` 常规请求与强制交接请求的 `tools` 均保留 `codemode` 与 `handoff`（其余沙箱可调用工具与 `tool_search` 保持隐藏）；达到 90% 水位时请求携带 `tool_choice: Named("handoff")` 且可正常执行并完成封存，封存后后续请求维持同样声明，`await api()` 仍可发现 `tools.handoff`；
+  2. 排除 `handoff` 工具后触发强制交接时，本地发前校验在发出上游 HTTP 请求前直接返回明确的 `invalid_request` 错误，零上游请求且不触发重试。
 
 ## S33. Unix 作业控制挂起恢复与子进程控制终端隔离（Agent + Computer Use）
 

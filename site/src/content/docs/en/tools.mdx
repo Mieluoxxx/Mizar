@@ -84,7 +84,7 @@ return { readme, status };
 - **Discovery helpers**: Call `await api()` to list namespaces and tools, `await api("tools.job")` for concise parameter/return signatures, or `await describeTool("job")` for the raw JSON Schema.
 - **Output & logs**: `return` supplies the main result while `print(...)` / `console.log(...)` append logs. Inline output is capped at `2000` lines / `8 KiB` (larger outputs archive to a temporary file), and image attachments pass through to vision-capable models.
 - **Transactional state**: `store(key, value)` / `load(key)` provide session-scoped scratch storage (`256` keys / `4 MiB` cap) that commits only on clean completion; errors, timeouts, or cancellations discard uncommitted writes and surface a concise failure summary at the top of the result.
-- **Sandbox limits**: Embedded QuickJS enforces `256 MiB` memory, `1 MiB` stack, `2` workers, and a `120000 ms` default timeout (overridable via `codemode.timeoutMs` or a leading `// @options` comment), with **no Node, filesystem, or network APIs**. Setting `codemode.onlyMode: true` hides top-level declarations for sandbox-callable tools so orchestration stays inside `codemode`.
+- **Sandbox limits**: Embedded QuickJS enforces `256 MiB` memory, `1 MiB` stack, `2` workers, and a `120000 ms` default timeout (overridable via `codemode.timeoutMs` or a leading `// @options` comment), with **no Node, filesystem, or network APIs**. Setting `codemode.onlyMode: true` hides top-level declarations for sandbox-callable tools (except builtin `handoff`) so orchestration stays inside `codemode` while keeping direct handoff available.
 
 ## Execution Pipeline & Guardrails
 

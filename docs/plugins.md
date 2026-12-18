@@ -72,7 +72,7 @@ HTTP 传输实现收敛在 `mizar-llm-http`，其余协议与路由插件运行�
 | `Deferred` | 激活后可声明 | ✓ | 通过 `api()` / `searchTools()` 发现 | MCP 工具可选项 |
 | `Hidden` | ✗ | ✗ | ✗ | 显式屏蔽（`exclude_tools`） |
 
-激活与排除的优先级依次为（`mizar-tools` 的 `is_default_active`）：**`global_active_overrides`** > **`include_tools` 通配白名单** > **`auto_default_active`**（MCP 按配置激活 `codemode`，`tool_search` 随可搜索工具激活） > 工具的 `default_active`；任何情况下 `ToolExposure::Hidden` 与命中 `exclude_tools` 的工具都不可激活。混合模式下显式激活的工具会在下一次请求中参与声明。`onlyMode` 下 `codemode` 隐藏所有沙箱可调用工具和 `tool_search` 的顶层声明。两种模式下脚本都可以发现并调用未激活的 `Codemode` / `Deferred` 工具。
+激活与排除的优先级依次为（`mizar-tools` 的 `is_default_active`）：**`global_active_overrides`** > **`include_tools` 通配白名单** > **`auto_default_active`**（MCP 按配置激活 `codemode`，`tool_search` 随可搜索工具激活） > 工具的 `default_active`；任何情况下 `ToolExposure::Hidden` 与命中 `exclude_tools` 的工具都不可激活。混合模式下显式激活的工具会在下一次请求中参与声明。`onlyMode` 下 `codemode` 隐藏除内置 `handoff` 外的沙箱可调用工具和 `tool_search` 的顶层声明（保留 `codemode` 与启用状态的 `handoff` 直接声明，同时保留 `tools.handoff()` 沙箱调用能力）。两种模式下脚本都可以发现并调用未激活的 `Codemode` / `Deferred` 工具。
 
 <a id="tool-migration"></a>
 
