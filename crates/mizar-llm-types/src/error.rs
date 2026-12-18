@@ -52,7 +52,7 @@ impl LlmErrorCode {
     pub fn is_retryable(self) -> bool {
         matches!(
             self,
-            Self::RateLimit | Self::Server | Self::Timeout | Self::Transport
+            Self::RateLimit | Self::Server | Self::Timeout | Self::Transport | Self::EmptyResponse
         )
     }
 }
@@ -132,6 +132,10 @@ impl LlmError {
         Self::new(LlmErrorCode::InvalidRequest, detail)
     }
 
+    pub fn empty_response(detail: impl Into<String>) -> Self {
+        Self::new(LlmErrorCode::EmptyResponse, detail)
+    }
+
     pub fn is_retryable(&self) -> bool {
         match self.should_retry {
             Some(false) => false,
@@ -175,33 +179,22 @@ impl LlmError {
             ])
         {
             LlmErrorCode::RateLimit
-        } else if matches!(status, Some(408 | 504 | 524)) || contains(&["timeout", "timed out"]) {
-            LlmErrorCode::Timeout
-        } else if matches!(status, Some(500..=599))
-            || contains(&[
-                "server_busy",
-                "overloaded",
-                "internal_error",
-                "service_unavailable",
-                "at capacity",
-                "temporarily unavailable",
-                "bad record mac",
-                "stream error",
-                "server_error",
-                "api_error",
-            ])
-        {
-            LlmErrorCode::Server
         } else if is_context_window_exceeded(&lower) {
             LlmErrorCode::ContextWindowExceeded
         } else if contains(&["refusal", "content_filter", "content_policy_violation"]) {
             LlmErrorCode::ContentRefused
-        } else if matches!(status, Some(400 | 404 | 405 | 422))
-            || (status != Some(413) && lower.contains("invalid_request"))
-        {
-            LlmErrorCode::InvalidRequest
         } else if status == Some(413) {
             LlmErrorCode::PayloadTooLarge
+        } else if matches!(status, Some(400 | 404 | 405 | 422 | 501 | 505))
+            || is_invalid_request_or_unsupported(&lower)
+        {
+            LlmErrorCode::InvalidRequest
+        } else if matches!(status, Some(408 | 504 | 524)) || contains(&["timeout", "timed out"]) {
+            LlmErrorCode::Timeout
+        } else if is_interrupted_stream_message(&lower) {
+            LlmErrorCode::Transport
+        } else if is_transient_server_status(status) || is_transient_server_message(&lower) {
+            LlmErrorCode::Server
         } else if is_empty_response_error(&lower) {
             LlmErrorCode::EmptyResponse
         } else {
@@ -347,6 +340,64 @@ fn contains_any(text: &str, patterns: &[&str]) -> bool {
     patterns.iter().any(|pattern| text.contains(pattern))
 }
 
+fn is_transient_server_status(status: Option<u16>) -> bool {
+    // Only retry well-known transient upstream/gateway 5xx codes; non-transient
+    // codes such as 501/505/507/511 or unlabelled 500 responses must not be
+    // retried blindly.
+    matches!(status, Some(502 | 503 | 520 | 521 | 522 | 523 | 529))
+}
+
+fn is_interrupted_stream_message(lower: &str) -> bool {
+    const PATTERNS: &[&str] = &[
+        "ended before it was complete",
+        "stream ended before",
+        "stream ended unexpectedly",
+        "ended prematurely",
+        "unexpected eof",
+    ];
+    contains_any(lower, PATTERNS)
+}
+
+fn is_transient_server_message(lower: &str) -> bool {
+    const PATTERNS: &[&str] = &[
+        "server_busy",
+        "overloaded",
+        "internal_error",
+        "internal server error",
+        "service_unavailable",
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "at capacity",
+        "temporarily unavailable",
+        "bad record mac",
+        "stream error",
+        "server_error",
+        "api_error",
+    ];
+    contains_any(lower, PATTERNS)
+}
+
+fn is_invalid_request_or_unsupported(lower: &str) -> bool {
+    const PATTERNS: &[&str] = &[
+        "invalid_request",
+        "invalid request",
+        "model_not_found",
+        "unsupported_model",
+        "unsupported model",
+        "model is not supported",
+        "not supported by this model",
+        "not supported for this model",
+        "model does not exist",
+        "does not exist or you do not have access",
+        "unknown model",
+        "invalid model",
+        "unsupported_parameter",
+        "invalid_parameter",
+    ];
+    contains_any(lower, PATTERNS)
+}
+
 pub fn is_empty_response_error(lower: &str) -> bool {
     const PATTERNS: &[&str] = &[
         "cannot both be empty",
@@ -424,9 +475,11 @@ impl crate::diagnostic::ToDiagnostic for LlmError {
             LlmErrorCode::Timeout | LlmErrorCode::Transport | LlmErrorCode::Server => {
                 Some("Transient upstream failure; retry the request.")
             }
+            LlmErrorCode::EmptyResponse => {
+                Some("Model returned an empty response; retry the request.")
+            }
             LlmErrorCode::Cancelled => Some("Request was cancelled by the caller."),
             LlmErrorCode::ContentRefused
-            | LlmErrorCode::EmptyResponse
             | LlmErrorCode::MalformedResponse
             | LlmErrorCode::DuplicateProvider
             | LlmErrorCode::Unknown => None,

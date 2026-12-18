@@ -12,7 +12,9 @@ use mizar_llm::{
     ImageAttachment, LlmContextExt, LlmError, LlmErrorCode, Message, ReasoningEffort, StreamChunk,
     ToDiagnostic, TokenUsage, ToolCall, cordis_error_diagnostic, next_error_trace_id, now_millis,
 };
-use mizar_llm_retry::{RetryConfig, RetryDecision, collect_attempt, sleep_cancellable};
+use mizar_llm_retry::{
+    GiveUpReason, RetryConfig, RetryDecision, collect_attempt, sleep_cancellable,
+};
 use mizar_session::{
     ENVIRONMENT_CONTEXT_SOURCE, PersistenceError, Session, SessionEvent, SessionStore,
     SessionTraceEvent, TraceSeverity,
@@ -1089,10 +1091,17 @@ struct StepGuard {
 #[derive(Default)]
 struct AttemptProgress {
     saw_reasoning_delta: bool,
+    saw_text_delta: bool,
     has_visible_output: bool,
     has_tool_calls: bool,
     first_token_emitted: bool,
     tool_drafts: BTreeMap<usize, ToolDraft>,
+}
+
+impl AttemptProgress {
+    fn has_draft_output(&self) -> bool {
+        self.saw_reasoning_delta || self.saw_text_delta || self.has_tool_calls
+    }
 }
 
 #[derive(Default)]
@@ -1135,7 +1144,10 @@ impl StepGuard {
     fn observe_chunk(&self, chunk: &StreamChunk, progress: &mut AttemptProgress) {
         match chunk {
             StreamChunk::TextDelta { text, .. } if !text.is_empty() => {
-                progress.has_visible_output = true
+                progress.saw_text_delta = true;
+                if !text.trim().is_empty() {
+                    progress.has_visible_output = true;
+                }
             }
             StreamChunk::ReasoningDelta { text, .. }
             | StreamChunk::ReasoningSummaryDelta { text, .. }
@@ -1146,7 +1158,12 @@ impl StepGuard {
             StreamChunk::BlockEnd {
                 block: ContentBlock::Text { text },
                 ..
-            } if !text.is_empty() => progress.has_visible_output = true,
+            } if !text.is_empty() => {
+                progress.saw_text_delta = true;
+                if !text.trim().is_empty() {
+                    progress.has_visible_output = true;
+                }
+            }
             StreamChunk::BlockEnd {
                 block: ContentBlock::Reasoning { text },
                 ..
@@ -1331,6 +1348,59 @@ impl Drop for StepGuard {
                 ts_ms: now_millis(),
             },
         );
+    }
+}
+
+fn annotate_retry_stop_reason(
+    err: &mut LlmError,
+    progress: &AttemptProgress,
+    give_up: Option<GiveUpReason>,
+    step_retries: usize,
+    mid_thinking_retries: usize,
+    max_mid_thinking_retries: usize,
+) {
+    if !err.is_retryable() {
+        return;
+    }
+    let is_transport = err.code == LlmErrorCode::Transport;
+    let suffix = if !is_transport && progress.has_tool_calls {
+        Some("interrupted after partial tool call; not retried".to_string())
+    } else if !is_transport && progress.has_visible_output {
+        Some("interrupted after partial output; not retried".to_string())
+    } else if is_transport
+        && (progress.has_tool_calls || progress.has_visible_output)
+        && mid_thinking_retries >= max_mid_thinking_retries
+    {
+        Some(format!(
+            "interrupted stream retry limit reached ({mid_thinking_retries}/{max_mid_thinking_retries})"
+        ))
+    } else if progress.saw_reasoning_delta && mid_thinking_retries >= max_mid_thinking_retries {
+        Some(format!(
+            "mid-thinking retry limit reached ({mid_thinking_retries}/{max_mid_thinking_retries})"
+        ))
+    } else {
+        match give_up {
+            Some(GiveUpReason::Exhausted) if step_retries > 0 => {
+                Some(format!("exhausted {step_retries} retries"))
+            }
+            Some(GiveUpReason::BudgetExhausted {
+                elapsed_ms,
+                max_total_ms,
+                ..
+            }) => Some(format!(
+                "retry time budget exhausted ({elapsed_ms}ms/{max_total_ms}ms after {step_retries} retries)"
+            )),
+            Some(GiveUpReason::RetryAfterExceedsMax {
+                retry_after_ms,
+                max_ms,
+            }) => Some(format!(
+                "Retry-After {retry_after_ms}ms exceeds limit {max_ms}ms"
+            )),
+            _ => None,
+        }
+    };
+    if let Some(suffix) = suffix {
+        err.message.push_str(&format!(" ({suffix})"));
     }
 }
 
@@ -2728,22 +2798,19 @@ impl AgentLoop {
             let mut step_retries = 0;
             let mut mid_thinking_retries = 0;
             let mut recovered_overflow = false;
+            let step_started = Instant::now();
+            // Count logical steps rather than retry attempts so transient retries
+            // never consume max_steps budget or trigger premature landing prompts.
+            requests += 1;
+            let landing = requests >= 2 && max_steps == Some(requests);
+            if max_steps == Some(requests) {
+                lease.close_step_window();
+            }
             let (usage, finish_reason, blocks, replay, text, calls) = 'attempt: loop {
-                requests += 1;
-                let landing = requests >= 2 && max_steps == Some(requests);
-                if max_steps == Some(requests) {
-                    lease.close_step_window();
-                }
-                let final_attempt =
-                    step_retries == retry.max_retries || max_steps == Some(requests);
                 let mut messages = Vec::with_capacity(history.messages().len() + 1);
                 messages.push(
                     Message::System {
-                        content: if final_attempt {
-                            std::mem::take(&mut prompt_text)
-                        } else {
-                            prompt_text.clone()
-                        },
+                        content: prompt_text.clone(),
                     }
                     .into(),
                 );
@@ -2769,11 +2836,7 @@ impl AgentLoop {
                 let request = GenerateOptions {
                     tool_choice: effective_tool_choice,
                     messages,
-                    tools: if final_attempt {
-                        std::mem::take(&mut tool_list)
-                    } else {
-                        tool_list.clone()
-                    },
+                    tools: tool_list.clone(),
                     model: model.clone(),
                     provider: provider.clone(),
                     system: None,
@@ -2808,20 +2871,23 @@ impl AgentLoop {
                     short_cutoff && (blocks.is_empty() || consecutive_short_cutoffs > 0);
                 if error.is_none() && !is_cutoff && calls.is_empty() && text.trim().is_empty() {
                     error = Some(
-                        LlmError::transport("model returned empty response")
+                        LlmError::empty_response("model returned empty response")
                             .with_http_hints(response_hints),
                     );
                 }
-                if let Some(err) = &mut error
-                    && err.code == LlmErrorCode::EmptyResponse
-                {
-                    err.code = LlmErrorCode::Transport;
-                }
-                let can_replay = !cancel.is_cancelled()
-                    && !progress.has_visible_output
-                    && !progress.has_tool_calls
-                    && !final_attempt
+                let has_partial_output = progress.has_visible_output || progress.has_tool_calls;
+                let interrupted_stream_retry = error
+                    .as_ref()
+                    .is_some_and(|err| err.code == LlmErrorCode::Transport);
+                let can_replay_overflow = !cancel.is_cancelled()
+                    && !has_partial_output
                     && (!progress.saw_reasoning_delta
+                        || mid_thinking_retries < retry.max_mid_thinking_retries);
+                // Replaying an uncommitted interrupted stream is safe because partial
+                // tool drafts never execute and partial text never persists.
+                let can_replay = !cancel.is_cancelled()
+                    && (!has_partial_output || interrupted_stream_retry)
+                    && (!(progress.saw_reasoning_delta || has_partial_output)
                         || mid_thinking_retries < retry.max_mid_thinking_retries);
                 let overflow_hints = match &error {
                     Some(err) if err.code == LlmErrorCode::ContextWindowExceeded => {
@@ -2836,7 +2902,8 @@ impl AgentLoop {
                     .filter(|(allowed, _)| *allowed != Some(false))
                     .map(|(_, ms)| Duration::from_millis(ms.unwrap_or(0)))
                     .filter(|delay| *delay <= retry.max_retry_after);
-                let next = if can_replay
+                let mut give_up: Option<GiveUpReason> = None;
+                let next = if can_replay_overflow
                     && !recovered_overflow
                     && overflow_recoveries_this_turn < 3
                     && let Some(delay) = overflow_delay
@@ -2873,17 +2940,20 @@ impl AgentLoop {
                     tool_list = tools.list_declared(Some(&session.id));
                     declared_names = tool_list.iter().map(|t| t.name.clone()).collect();
                     Some((Duration::ZERO, "context_window_exceeded"))
-                } else if can_replay
-                    && let Some(err) = &error
-                    && let RetryDecision::Wait(delay) = retry.decide(err, step_retries)
-                {
-                    Some((delay, err.code.as_str()))
+                } else if can_replay && let Some(err) = &error {
+                    match retry.decide(err, step_retries, step_started.elapsed()) {
+                        RetryDecision::Wait(delay) => Some((delay, err.code.as_str())),
+                        RetryDecision::GiveUp(reason) => {
+                            give_up = Some(reason);
+                            None
+                        }
+                    }
                 } else {
                     None
                 };
                 if let Some((delay, reason)) = next {
                     step_retries += 1;
-                    if progress.saw_reasoning_delta {
+                    if progress.saw_reasoning_delta || has_partial_output {
                         mid_thinking_retries += 1;
                     }
                     step_guard.retry(
@@ -2891,7 +2961,7 @@ impl AgentLoop {
                         retry.max_retries,
                         delay,
                         reason,
-                        progress.saw_reasoning_delta,
+                        progress.has_draft_output(),
                     );
                     if let Err(err) = sleep_cancellable(delay, &cancel).await {
                         let err = AgentError::from(err);
@@ -2904,11 +2974,19 @@ impl AgentLoop {
                 if cancel.is_cancelled() {
                     error = Some(LlmError::cancelled());
                 }
-                if let Some(err) = error {
+                if let Some(mut err) = error {
                     if err.code == LlmErrorCode::Cancelled {
                         step_guard.finish(StepOutcome::Cancelled, usage);
                         turn_guard.set_reason(TurnEndReason::Cancelled);
                     } else {
+                        annotate_retry_stop_reason(
+                            &mut err,
+                            &progress,
+                            give_up,
+                            step_retries,
+                            mid_thinking_retries,
+                            retry.max_mid_thinking_retries,
+                        );
                         let message = err.to_string();
                         step_guard.finish(
                             StepOutcome::Error {

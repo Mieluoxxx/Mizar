@@ -2,7 +2,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use mizar_llm::{BlockAssembler, GenerateOptions, LlmError, LlmRuntime, StreamChunk};
@@ -15,6 +15,7 @@ pub struct RetryConfig {
     pub initial_delay: Duration,
     pub max_delay: Duration,
     pub max_retry_after: Duration,
+    pub max_total_duration: Duration,
     pub jitter_ratio: f64,
 }
 
@@ -26,6 +27,7 @@ impl Default for RetryConfig {
             initial_delay: Duration::from_secs(1),
             max_delay: Duration::from_secs(25),
             max_retry_after: Duration::from_secs(60),
+            max_total_duration: Duration::from_secs(90),
             jitter_ratio: 0.25,
         }
     }
@@ -41,7 +43,15 @@ pub enum RetryDecision {
 pub enum GiveUpReason {
     NonRetryable,
     Exhausted,
-    RetryAfterExceedsMax { retry_after_ms: u64, max_ms: u64 },
+    RetryAfterExceedsMax {
+        retry_after_ms: u64,
+        max_ms: u64,
+    },
+    BudgetExhausted {
+        elapsed_ms: u64,
+        delay_ms: u64,
+        max_total_ms: u64,
+    },
 }
 
 impl RetryConfig {
@@ -63,41 +73,55 @@ impl RetryConfig {
             max_retry_after: read("MIZAR_RETRY_MAX_RETRY_AFTER_MS")
                 .map(Duration::from_millis)
                 .unwrap_or(defaults.max_retry_after),
+            max_total_duration: read("MIZAR_RETRY_MAX_TOTAL_MS")
+                .map(Duration::from_millis)
+                .unwrap_or(defaults.max_total_duration),
             ..defaults
         }
     }
 
-    pub fn decide(&self, err: &LlmError, retries: usize) -> RetryDecision {
+    pub fn decide(&self, err: &LlmError, retries: usize, elapsed: Duration) -> RetryDecision {
         if !err.is_retryable() {
             return RetryDecision::GiveUp(GiveUpReason::NonRetryable);
         }
         if retries >= self.max_retries {
             return RetryDecision::GiveUp(GiveUpReason::Exhausted);
         }
-        if let Some(ms) = err.retry_after_ms {
+        let delay = if let Some(ms) = err.retry_after_ms {
             let delay = Duration::from_millis(ms);
-            return if delay <= self.max_retry_after {
-                RetryDecision::Wait(delay)
-            } else {
-                RetryDecision::GiveUp(GiveUpReason::RetryAfterExceedsMax {
+            if delay > self.max_retry_after {
+                return RetryDecision::GiveUp(GiveUpReason::RetryAfterExceedsMax {
                     retry_after_ms: ms,
                     max_ms: self.max_retry_after.as_millis() as u64,
-                })
-            };
+                });
+            }
+            delay
+        } else {
+            static SEED: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+            static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+            let factor = 1u64.checked_shl(retries.min(64) as u32).unwrap_or(u64::MAX);
+            let ms = self
+                .initial_delay
+                .as_millis()
+                .saturating_mul(u128::from(factor))
+                .min(self.max_delay.as_millis())
+                .min(u128::from(u64::MAX)) as u64;
+            let random =
+                SEED.hash_one(SEQUENCE.fetch_add(1, Ordering::Relaxed)) as f64 / u64::MAX as f64;
+            let reduction = (ms as f64 * self.jitter_ratio.clamp(0.0, 1.0) * random) as u64;
+            Duration::from_millis(ms.saturating_sub(reduction))
+        };
+        if elapsed.saturating_add(delay) > self.max_total_duration {
+            return RetryDecision::GiveUp(GiveUpReason::BudgetExhausted {
+                elapsed_ms: elapsed.as_millis().min(u128::from(u64::MAX)) as u64,
+                delay_ms: delay.as_millis().min(u128::from(u64::MAX)) as u64,
+                max_total_ms: self
+                    .max_total_duration
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64,
+            });
         }
-        static SEED: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-        let factor = 1u64.checked_shl(retries.min(64) as u32).unwrap_or(u64::MAX);
-        let ms = self
-            .initial_delay
-            .as_millis()
-            .saturating_mul(u128::from(factor))
-            .min(self.max_delay.as_millis())
-            .min(u128::from(u64::MAX)) as u64;
-        let random =
-            SEED.hash_one(SEQUENCE.fetch_add(1, Ordering::Relaxed)) as f64 / u64::MAX as f64;
-        let reduction = (ms as f64 * self.jitter_ratio.clamp(0.0, 1.0) * random) as u64;
-        RetryDecision::Wait(Duration::from_millis(ms.saturating_sub(reduction)))
+        RetryDecision::Wait(delay)
     }
 }
 
@@ -144,6 +168,7 @@ pub async fn collect_with_retry(
     retries_used: &mut usize,
     mut on_text_progress: impl FnMut(usize),
 ) -> Result<BlockAssembler, LlmError> {
+    let started = Instant::now();
     loop {
         let mut assembler = BlockAssembler::new();
         let mut chars_seen = 0;
@@ -158,7 +183,7 @@ pub async fn collect_with_retry(
         .await;
         match result {
             Ok(()) => return Ok(assembler),
-            Err(err) => match config.decide(&err, *retries_used) {
+            Err(err) => match config.decide(&err, *retries_used, started.elapsed()) {
                 RetryDecision::GiveUp(_) => return Err(err),
                 RetryDecision::Wait(delay) => {
                     *retries_used += 1;
