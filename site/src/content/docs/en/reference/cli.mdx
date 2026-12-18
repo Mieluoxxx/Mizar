@@ -15,7 +15,7 @@ The single `mizar` binary exposes six entry points backed by the same configurat
 | :--- | :--- | :--- |
 | `mizar [OPTIONS]` | Launch the fullscreen TUI workbench | Switches automatically to headless single-turn mode when `-p`, `--prompt`, or `--prompt-file` is passed |
 | `mizar exec [OPTIONS] [<prompt>]` | Headless single-turn execution (alias `e`) | Reads positional prompt, `-p`, `--prompt-file`, or piped `stdin`; built for CI/CD and scripts |
-| `mizar bridge [OPTIONS]` | Long-lived stdio JSON-RPC 2.0 bridge (`v1.0`) | Strict `\n`-delimited NDJSON on `stdout`, logs on `stderr` (see [Bridge, SDK & ACP](/en/integrations/)) |
+| `mizar bridge [OPTIONS]` | Long-lived stdio JSON-RPC 2.0 bridge (`v2.0`) | Strict `\n`-delimited NDJSON on `stdout`, logs on `stderr` (see [Bridge, SDK & ACP](/en/integrations/)) |
 | `mizar acp [OPTIONS]` | Native ACP v2 host (`protocolVersion: 2`) | Stdio host for ACP-compatible editors like Zed (see [Bridge, SDK & ACP](/en/integrations/)) |
 | `mizar update [FLAGS]` | Self-update or switch release versions | Supports `-v/--version <ver>`, `-f/--force`, `--check` with SHA-256 verification |
 | `mizar install-tools [--force] [rg\|fd ...]` | Install or verify managed `rg` / `fd` | Stored in `$MIZAR_HOME/bin` with automatic mirror fallback |
@@ -36,7 +36,7 @@ The single `mizar` binary exposes six entry points backed by the same configurat
 | `--protocol <kind>` | `completions` \| `responses` \| `messages` | Override wire protocol (accepts full names `openai-completions`, `openai-responses`, `anthropic-messages`) |
 | `--base-url <url>` | URL | Override API base URL |
 | `--reasoning-effort <level>` | `off` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` | Override reasoning/thinking effort |
-| `--max-steps <n>` | Positive integer | Maximum model requests per turn (including retries and wrap-up) |
+| `--max-steps <n>` | Positive integer | Maximum logical steps per turn (transient retries do not consume step budget; final step wraps up when `>= 2`) |
 | `--max-tokens <n>` | Positive integer | Maximum output tokens per response |
 | `--context-window <tokens>` | Positive integer (`>= 1`) | Override context window size (beats `MIZAR_CONTEXT_WINDOW` and catalog) |
 | `--mock` | Flag | Explicitly enable keyless offline mock routing |
@@ -181,7 +181,7 @@ See [Bridge, SDK & ACP](/en/integrations/) for RPC catalogs, push events, and `@
 | `MIZAR_CONTEXT_WINDOW` | Override context window size (below `--context-window`, above catalog) |
 | `MIZAR_CACHE_RETENTION` | Override default cache retention (`none` / `short` / `long`) |
 | `MIZAR_LLM_IDLE_TIMEOUT_SECS` | Override HTTP / SSE stream idle timeout in seconds |
-| `MIZAR_RETRY_*` | Retry tuning: `MAX_RETRIES`, `MAX_MID_THINKING`, `INITIAL_DELAY_MS`, `MAX_DELAY_MS`, `MAX_RETRY_AFTER_MS` |
+| `MIZAR_RETRY_*` | Transient-error backoff tuning: `MAX_RETRIES` (`5`), `MAX_MID_THINKING` (`2`, covers mid-thinking and interrupted-stream retries), `INITIAL_DELAY_MS` (`1000`), `MAX_DELAY_MS` (`25000`), `MAX_RETRY_AFTER_MS` (`60000`), `MAX_TOTAL_MS` (`90000`, per-step total retry time budget) |
 | `MIZAR_CODEMODE_MAX_WORKERS` | Override max concurrent QuickJS sandbox workers (default `2`) |
 | `MIZAR_BUNDLED_SKILL_DIR` | Override bundled skills directory (below `skills.bundledDir`) |
 | `MIZAR_TRACE_OUT` | Default output path for `exec` `TrajectoryExport` JSON |

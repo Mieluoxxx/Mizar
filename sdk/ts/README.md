@@ -4,10 +4,10 @@ Official zero-runtime-dependency TypeScript SDK for driving the Mizar long-lived
 
 ## Installation
 
-Install directly from a Mizar GitHub Release tarball (for example `v0.3.8`):
+Install directly from a Mizar GitHub Release tarball (for example `v0.4.0`):
 
 ```sh
-pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.3.8/mizar-sdk-v0.3.8.tgz
+pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.4.0/mizar-sdk-v0.4.0.tgz
 ```
 
 Prebuilt downloads support Apple Silicon with native arm64 Node.js and Linux on x64 or arm64. For a local source build, set `MIZAR_BIN` to the executable path.

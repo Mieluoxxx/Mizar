@@ -7,12 +7,12 @@
 工作站配置了 SSH 别名 `mini` 后，在仓库根目录运行下列命令。它们只构建和取回文件，不修改 GitHub Release。
 
 ```sh
-scripts/mini/collect.sh v0.3.8
+scripts/mini/collect.sh v0.4.0
 cd target/mini
-shasum -a 256 -c mizar-v0.3.8-aarch64-apple-darwin.tar.gz.sha256
+shasum -a 256 -c mizar-v0.4.0-aarch64-apple-darwin.tar.gz.sha256
 ```
 
-也可以直接运行 `ssh mini '~/Builds/mizar/bin/build-macos.sh v0.3.8'`。安装包和校验文件位于 Mini 的 `~/Builds/mizar/dist/`。
+也可以直接运行 `ssh mini '~/Builds/mizar/bin/build-macos.sh v0.4.0'`。安装包和校验文件位于 Mini 的 `~/Builds/mizar/dist/`。
 
 ## GitHub Actions 发版
 

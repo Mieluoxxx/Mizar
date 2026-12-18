@@ -33,7 +33,8 @@ When using gateways or local servers (OneAPI, LiteLLM, vLLM, Ollama), tune `prov
 | Unrecognized `max_completion_tokens` or `max_output_tokens` | Set `"maxTokensField": "max_tokens"` and `"supportsMaxOutputTokens": false` |
 | Reasoning model rejects `temperature` or `reasoning_effort` | Set `"supportsTemperature": false` or `"supportsReasoningEffort": false` as needed |
 | `exec` exits with `code=max_tokens` (exit code `3`) | Output hit the per-step cap; raise `--max-tokens` or `maxTokens` in `models.json` |
-| Turn interrupted by network drop or accidental `Esc` | Press `Enter` on an empty TUI prompt (or call `turn.resume` in Bridge) to continue on the original turn ID, reusing committed tool results |
+| Upstream `502`/`503`/`504`/`429`, empty responses, or mid-stream drops | Mizar automatically retries with jittered exponential backoff (or `Retry-After`) without consuming `max_steps`, discarding uncommitted partial drafts on mid-stream transport drops; tune `MIZAR_RETRY_MAX_RETRIES`, `MIZAR_RETRY_MAX_TOTAL_MS`, or `MIZAR_RETRY_MAX_MID_THINKING` as needed |
+| Turn interrupted past retry limits or by accidental `Esc` | Press `Enter` on an empty TUI prompt (or call `turn.resume` in Bridge) to continue on the original turn ID, reusing committed tool results |
 | Repeated `repeat-tool-guard` warnings | Open `Ctrl+T` → Hotspots / Inspector to check for validation errors, missing paths, or malformed gateway tool responses |
 
 </div>
@@ -55,8 +56,8 @@ When using gateways or local servers (OneAPI, LiteLLM, vLLM, Ollama), tune `prov
 ## 4. MCP, `codemode`, Instructions & Model Prompts
 
 - **MCP tools missing from Turn-0 declarations**: `MinimalCoding` is the default preset and MCP tools default to `Codemode` lazy exposure. Check `/mcp` and `/tools`, or mark frequent tools `"exposure": "direct"` in `mcp.json`.
-- **`codemode` 120s timeout**: long builds or test suites ran inside a script. Run long-running commands via `bash` (up to `600s` foreground, or backgrounded and monitored via `job`), increase `codemode.timeoutMs`, or disable `"codemode"` in `disabledPlugins`.
-- **Edits to `AGENTS.md` or `~/.mizar/prompt/<id>.md` not taking effect live**: both `mizar-instructions` and `mizar-model-prompts` load once at startup with no hot reload to preserve KV Cache stability. Start a new session and run `/instructions` to verify loaded files.
+- **`codemode` 120s timeout**: long builds or test suites ran inside a script. Run long-running commands via `bash` (up to `600s` foreground, auto-promoted to background on timeout by default and monitored via `job`), increase `codemode.timeoutMs`, or disable `"codemode"` in `disabledPlugins`.
+- **Edits to `AGENTS.md`, `~/.mizar/prompt/<id>.md`, or settings not reflected yet**: Mizar avoids per-step filesystem polling to preserve KV Cache stability. Run `/reload` in the TUI to refresh settings, routes, MCP, skills, `AGENTS.md`, model prompts, and `subagent`/`schedule` toggles on demand (or restart in headless mode), and inspect `/instructions` to verify loaded files.
 
 ## 5. Terminal Display, Selection & Config JSON
 

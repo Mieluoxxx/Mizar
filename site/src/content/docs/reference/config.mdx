@@ -282,11 +282,11 @@ EOF
 
 > 提示：`mizar-model-prompts` 内置官方默认模型提示词（如 `deepseek.md`，随 `mizar update` 更新），并叠加读取 `$MIZAR_HOME/prompt/<id>.md`（同名非空文件覆写内置、空文件屏蔽内置；启动期静态加载不热刷新，按边界前缀最长匹配覆盖注入到 `order = 10`）；详见 [静态提示词与指令发现](/context/)。
 
-### 2. 官方宿主 / TUI 扩展 ID（10 个 `KNOWN_HOST_EXTENSION_IDS`）
+### 2. 官方宿主 / TUI 扩展 ID（12 个 `KNOWN_HOST_EXTENSION_IDS`）
 
-由 `mizar-client` 与 `mizar-tui` 读取控制宿主及工作台特性开关（加入 `"tui"` 将级联禁用所有 `tui-*` 特性并拒绝进入终端交互模式）：
+由 `mizar-client` 与 `mizar-tui` 读取控制宿主及工作台特性开关（加入 `"tui"` 将级联禁用所有 `tui-*` 特性并拒绝进入终端交互模式；加入 `"subagent"` 或 `"schedule"` 可在启动期或 `/reload` 时停用只读子代理或定时提醒插件）：
 
-`file-mentions`、`local-bash`、`approval-gate`、`tui`、`tui-emphasis`、`tui-side-panel`、`tui-timeline-rail`、`tui-trajectory-view`、`tui-selection`、`tui-clipboard`
+`subagent`、`schedule`、`file-mentions`、`local-bash`、`approval-gate`、`tui`、`tui-emphasis`、`tui-side-panel`、`tui-timeline-rail`、`tui-trajectory-view`、`tui-selection`、`tui-clipboard`
 
 ### 3. 受 Gate 2 自保护的核心服务（6 个，严禁禁用）
 

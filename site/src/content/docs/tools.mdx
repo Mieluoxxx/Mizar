@@ -22,13 +22,20 @@ Mizar 默认只向模型暴露最精简的核心工具，以降低上下文占�
 | `read` | 可并发 | 分页读取文本（单次上限 `2000` 行 / `50 KB`）、读取图片（`32 MiB` 上限）及回读 `session://current` 封存章节 |
 | `edit` | 同路径串行 | 原子替换单个或多个片段（支持 `edits[]` 与 `replaceAll`），保留原文件 BOM 与换行符 |
 | `write` | 同路径串行 | 新建或覆写文件并自动创建父目录（覆写未读或交接前的既有大文件会触发先读校验） |
-| `bash` | 可并发 | 执行 Shell 命令，超时参数为 `timeoutMs`（默认 `120000` ms，上限 `600000` ms）；内联返回上限 `400` 行 / `20 KB`（完整日志落盘）；支持 `allowFailure`、`background: true` 或 `yieldMs`（`0..=30000`）转为后台任务 |
-| `job` | 串行 | 管理本会话后台任务：`list` / `status` / `read`（脱敏日志分页） / `wait`（`timeoutMs` 范围 `0..=60000`，默认 `30000`，支持 `match` 关键词与步间插话唤醒） / `kill` |
+| `bash` | 可并发 | 执行 Shell 命令，超时参数为 `timeoutMs`（默认 `120000` ms，上限 `600000` ms，超时后默认按 `jobs.promoteOnTimeout` 原地转为后台任务）；内联返回上限 `400` 行 / `20 KB`（完整日志落盘）；支持 `allowFailure`、`background: true` 或 `yieldMs`（`0..=30000`）转为后台任务 |
+| `job` | 串行 | 管理本会话后台任务：`list` / `status` / `read`（脱敏日志分页） / `wait`（`timeoutMs` 范围 `0..=60000`，默认 `30000`，支持 `match` 关键词与步间插话唤醒） / `kill`；终态默认按 `jobs.notify: "wakeup"` 主动唤醒并内联短输出（`jobs.inlineOutputBytes`） |
 | `handoff` | 串行 | 主动封存阶段工作段（记录 `title`、`tags`、`summary` 与 `next_step`），并保留 `session://current` 供后续回读 |
 | `grep` | 可并发（默认休眠） | 基于 `rg` 的正则代码搜索（遵守 `.gitignore`，上限 `100` 条 / `50 KB`），在 `all` / `--read-only` 下启用 |
 | `find` | 可并发（默认休眠） | 基于 `fd` / 内置遍历的文件查找（上限 `1000` 条 / `50 KB`），在 `all` / `--read-only` 下启用 |
 
 </div>
+
+### 交互式工作台编排工具（`subagent` 与 `schedule`）
+
+交互式 TUI 会额外挂载两个基于会话信箱与按需唤醒的编排插件（可通过 `disabledPlugins: ["subagent", "schedule"]` 在启动期或 `/reload` 时启停，受会话工具策略与审批闸门约束）：
+
+- **`subagent`**（`spawn` / `send` / `list` / `status` / `stop` / `models`）：派生独立持久化的只读子会话（不继承父历史，仅开放父会话可用的内置只读文件工具 `read`/`grep`/`find`/`ls`，禁止写工具、Bash、递归子代理与手动 `handoff`），支持 `spawn` 指定 `<provider>/<model>` 与 `reasoningEffort`，完成后将报告回写父会话信箱；`list` / `status` / `models` 为只读操作。
+- **`schedule`**（`create` / `list` / `cancel`）：为当前会话创建单次或周期提醒（`1s`–`366d`，单会话最多 `32` 条，重复周期合并去重、不跨进程恢复），到期后投递至会话信箱按需唤醒；`list` 为只读操作。
 
 ## 外部工具扩展
 

@@ -15,7 +15,7 @@ order: 7
 | :--- | :--- | :--- |
 | `mizar [OPTIONS]` | 启动全屏 TUI 工作台 | 传入 `-p` / `--prompt` / `--prompt-file` 时自动转为单轮无头执行 |
 | `mizar exec [OPTIONS] [<prompt>]` | 无头单轮执行（别名 `e`） | 接受位置参数、`-p`、`--prompt-file` 或管道 stdin，适配 CI/CD 与脚本 |
-| `mizar bridge [OPTIONS]` | 长驻 stdio JSON-RPC 2.0 桥接（`v1.0`） | `stdout` 独占 `\n` 切分 NDJSON 帧，日志走 `stderr`（详见 [Bridge、SDK 与 ACP](/integrations/)） |
+| `mizar bridge [OPTIONS]` | 长驻 stdio JSON-RPC 2.0 桥接（`v2.0`） | `stdout` 独占 `\n` 切分 NDJSON 帧，日志走 `stderr`（详见 [Bridge、SDK 与 ACP](/integrations/)） |
 | `mizar acp [OPTIONS]` | 原生 ACP v2 宿主（`protocolVersion: 2`） | 供 Zed 等支持 ACP 的编辑器通过 stdio 接入（详见 [Bridge、SDK 与 ACP](/integrations/)） |
 | `mizar update [FLAGS]` | 自更新或切换版本 | 支持 `-v/--version <ver>`、`-f/--force`、`--check`，自动校验 SHA-256 |
 | `mizar install-tools [--force] [rg\|fd ...]` | 安装或校验托管 `rg` / `fd` | 存入 `$MIZAR_HOME/bin`，网络慢时自动回退镜像 |
@@ -36,7 +36,7 @@ order: 7
 | `--protocol <kind>` | `completions` \| `responses` \| `messages` | 覆盖协议适配器（兼容完整名 `openai-completions` / `openai-responses` / `anthropic-messages`） |
 | `--base-url <url>` | URL | 覆盖 API 基地址 |
 | `--reasoning-effort <level>` | `off` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` | 覆盖推理思考强度 |
-| `--max-steps <n>` | 正整数 | 单轮最大模型步数（含重试与收尾） |
+| `--max-steps <n>` | 正整数 | 单轮最大逻辑步数（瞬时错误重试不消耗步数预算；`>= 2` 时最后一步用于收尾） |
 | `--max-tokens <n>` | 正整数 | 单次模型响应最大输出 Token 数 |
 | `--context-window <tokens>` | 正整数（`>= 1`） | 覆盖上下文总窗口大小（优先于 `MIZAR_CONTEXT_WINDOW` 与模型目录） |
 | `--mock` | 开关 | 显式启用离线演示路由 |
@@ -181,7 +181,7 @@ order: 7
 | `MIZAR_CONTEXT_WINDOW` | 覆盖模型上下文总窗口（低于 `--context-window`，高于模型目录） |
 | `MIZAR_CACHE_RETENTION` | 覆盖默认缓存保留策略（`none` / `short` / `long`） |
 | `MIZAR_LLM_IDLE_TIMEOUT_SECS` | 覆盖 HTTP / SSE 无进展空闲超时秒数 |
-| `MIZAR_RETRY_*` | 重试调优：`MAX_RETRIES`、`MAX_MID_THINKING`、`INITIAL_DELAY_MS`、`MAX_DELAY_MS`、`MAX_RETRY_AFTER_MS` |
+| `MIZAR_RETRY_*` | 同源瞬时错误自动退避重试调优：`MAX_RETRIES`（默认 `5`）、`MAX_MID_THINKING`（默认 `2`，覆盖思考中或中途断流重试）、`INITIAL_DELAY_MS`（`1000`）、`MAX_DELAY_MS`（`25000`）、`MAX_RETRY_AFTER_MS`（`60000`）、`MAX_TOTAL_MS`（默认 `90000`，单步总重试时间预算） |
 | `MIZAR_CODEMODE_MAX_WORKERS` | 覆盖 QuickJS 沙箱最大并发 Worker 数（默认 `2`） |
 | `MIZAR_BUNDLED_SKILL_DIR` | 指定内置技能目录路径（低于 `skills.bundledDir`） |
 | `MIZAR_TRACE_OUT` | `exec` 退出时默认导出的 `TrajectoryExport` JSON 路径 |
