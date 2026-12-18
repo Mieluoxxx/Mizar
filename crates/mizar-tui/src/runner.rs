@@ -7,7 +7,7 @@ use cordis::{
     BoxError, BoxFuture, Cleanup, Context, CordisError, DisposableHandle, Fiber, Inject, LogLevel,
     LogSink, Plugin,
 };
-use mizar_agent_loop::AgentLoop;
+use mizar_agent_loop::{AgentLoop, AgentLoopContextExt};
 use mizar_agent_spine::host::HostOptions;
 use mizar_agent_spine::{CliLlmOverride, HandoffContextExt, SpinePluginsContextExt};
 use mizar_client::approval::{ApprovalSnapshot, register_approval_hook_with};
@@ -23,7 +23,7 @@ use mizar_tools::EVENT_TOOLS_CHANGE;
 use mizar_tools_coding::EnsureBinFn;
 use mizar_tui_ui::TuiFeatures;
 use mizar_tui_ui::app::{
-    AppAction, AppState, ApprovalMode, NoticeLevel, SessionSelection, UiEvent, UiTurnEndReason,
+    AppAction, AppState, ApprovalMode, NoticeLevel, SessionSelection, UiEvent,
 };
 use mizar_tui_ui::emphasis::{EmphasisConfig, reply_guidance_prompt};
 use mizar_tui_ui::overlay::{ApprovalDecision, SessionPickerItem, SettingEntry};
@@ -37,13 +37,14 @@ mod background_jobs;
 mod event_loop;
 mod hyperlink_backend;
 mod job_control;
+mod tasks;
 mod terminal_io;
 
 pub use actions::resume_session_into_app;
 pub use mizar_client::events::{
-    ActiveTask, ActiveTaskKind, LoopClientMsg, PendingPrompt, RunController, WaitServicesError,
-    subscribe_session_events, subscribe_session_events_into, to_ui_log_record, to_ui_status,
-    to_ui_step_outcome, to_ui_turn_end_reason, wait_for_services,
+    ActiveTask, ActiveTaskKind, LoopClientMsg, RunController, WaitServicesError,
+    subscribe_inbox_events_into, subscribe_session_events, subscribe_session_events_into,
+    to_ui_log_record, to_ui_status, to_ui_step_outcome, to_ui_turn_end_reason, wait_for_services,
 };
 pub use mizar_client::session_view::{
     SelectionSources, collect_session_picker_items, find_model_in_provider,
@@ -73,11 +74,12 @@ pub(crate) fn latest_session_in_workspace(
         .list_headers(&SessionListQuery {
             cwd: Some(workspace.display().to_string()),
             limit: Some(1),
+            ..Default::default()
         })
         .ok()
         .and_then(|mut list| list.drain(..).next())
         .map(|h| h.id)?;
-    sessions.get(&latest_id)
+    sessions.get_for_resume(&latest_id)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,6 +250,8 @@ pub(crate) struct HostExtensionsRuntime {
     workspace: PathBuf,
     restrict_to_workspace: bool,
     emphasis: Option<Fiber>,
+    agents: Option<Fiber>,
+    schedule: Option<Fiber>,
     file_mentions: Option<Fiber>,
     approval_gate: Option<DisposableHandle>,
 }
@@ -259,6 +263,8 @@ impl HostExtensionsRuntime {
             workspace,
             restrict_to_workspace,
             emphasis: None,
+            agents: None,
+            schedule: None,
             file_mentions: None,
             approval_gate: None,
         }
@@ -279,6 +285,49 @@ impl HostExtensionsRuntime {
         } = context;
         let mut changed = false;
 
+        for (handle, wanted, name) in [
+            (
+                &mut self.agents,
+                flags.tui && flags.subagent,
+                mizar_subagent::SERVICE_SUBAGENT,
+            ),
+            (
+                &mut self.schedule,
+                flags.tui && flags.schedule,
+                mizar_schedule::SERVICE_SCHEDULE,
+            ),
+        ] {
+            if wanted == handle.is_some() {
+                continue;
+            }
+            if let Some(fiber) = handle.take() {
+                fiber.dispose().await;
+            }
+            if wanted {
+                let result = if name == mizar_subagent::SERVICE_SUBAGENT {
+                    self.scope_ctx
+                        .try_plugin(mizar_subagent::SubagentPlugin, ())
+                } else {
+                    self.scope_ctx
+                        .try_plugin(mizar_schedule::SchedulePlugin, ())
+                };
+                match result {
+                    Ok(fiber) => {
+                        if let Err(err) = fiber.wait_settled().await {
+                            warnings.push(format!("{name}: {err}"));
+                            fiber.dispose().await;
+                        } else {
+                            *handle = Some(fiber);
+                        }
+                    }
+                    Err(err) => warnings.push(format!("{name}: {err}")),
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            tasks::refresh(&self.scope_ctx, &app.session_id.clone(), app);
+        }
         let emphasis_wanted =
             flags.tui && flags.tui_emphasis && self.scope_ctx.system_prompt().is_ok();
         if emphasis_wanted != self.emphasis.is_some() {
@@ -491,17 +540,6 @@ pub fn build_settings_entries(ctx: &Context, app: &AppState) -> Vec<SettingEntry
     entries
 }
 
-fn pending_prompt_into_action(prompt: PendingPrompt) -> AppAction {
-    if prompt.images.is_empty() {
-        AppAction::SubmitPrompt(prompt.text)
-    } else {
-        AppAction::SubmitPromptWithImages {
-            text: prompt.text,
-            images: prompt.images,
-        }
-    }
-}
-
 pub(super) fn process_loop_ui_msg(
     app: &mut AppState,
     active_session: &Session,
@@ -561,7 +599,7 @@ pub(super) fn process_loop_ui_msg(
     }
 
     if let UiEvent::RunFinished(ref res) = event {
-        let Some(mut finished_task) = task_state.finish_if_current(
+        let Some(finished_task) = task_state.finish_if_current(
             run_id,
             msg_session_id.as_deref(),
             &app.session_id,
@@ -569,56 +607,10 @@ pub(super) fn process_loop_ui_msg(
         ) else {
             return AppAction::None;
         };
-        let was_aborted = finished_task.user_cancelled
-            || res.as_ref().is_err_and(|e| e.contains("request aborted"))
-            || matches!(app.last_turn_end_reason, Some(UiTurnEndReason::Cancelled));
-        let is_ok = res.is_ok();
-        let turn_completed = is_ok
-            && matches!(
-                app.last_turn_end_reason,
-                None | Some(UiTurnEndReason::Completed)
-            );
+        let _ = (finished_task, res);
         app.apply_ui_event(event);
-        app.pending_steers = 0;
         app.can_resume_interrupted_turn =
             AgentLoop::inspect_recoverable_turn(active_session).is_some();
-
-        if let Some(deferred) = finished_task.deferred_prompt.take() {
-            if !was_aborted && turn_completed {
-                app.push_user_message(&deferred.text);
-                return pending_prompt_into_action(deferred);
-            }
-            let labeled = deferred
-                .images
-                .into_iter()
-                .enumerate()
-                .map(|(idx, img)| (format!("[image #{}]", idx + 1), img))
-                .collect();
-            app.queue.enqueue_front(deferred.text, labeled);
-        }
-        if !was_aborted
-            && turn_completed
-            && let Some(next) = app.dequeue_next()
-        {
-            if !next.images.is_empty() && !app.active_model_supports_images() {
-                app.input.restore_queued_draft(next.text, next.images);
-                app.reject_unsupported_images_notice();
-                return AppAction::RefreshSidePanelData;
-            }
-            app.push_user_message(&next.text);
-            let images = next.images.into_iter().map(|(_, img)| img).collect();
-            return pending_prompt_into_action(PendingPrompt::with_images(next.text, images));
-        }
-        if !was_aborted && !turn_completed && !app.queue.is_empty() {
-            app.push_notice(
-                NoticeLevel::Warn,
-                ui_format!(
-                    "上一轮未正常结束，已保留 {} 条排队消息",
-                    "Last turn incomplete. Kept {} queued messages.",
-                    app.queue.len()
-                ),
-            );
-        }
         return AppAction::RefreshSidePanelData;
     }
 
@@ -737,10 +729,10 @@ async fn bootstrap_tui_session(
             (sessions.create(None), false)
         }
         Some(ResumeTarget::Id(target_id)) => (
-            sessions.get(target_id).ok_or_else(|| {
+            sessions.get_for_resume(target_id).ok_or_else(|| {
                 ui_format!(
-                    "未找到历史会话 {target_id}",
-                    "Session not found: {target_id}"
+                    "无法恢复会话 {target_id}。请在父会话中用 /agents 追问子代理。",
+                    "Cannot resume session {target_id}. Use /agents in the parent session for subagents."
                 )
             })?,
             true,
@@ -782,6 +774,26 @@ async fn bootstrap_tui_session(
         let _ = subscribe_session_events_into(scope_ctx, Arc::clone(&active_sid), move |ev| {
             let _ = bus_tx.send(LoopClientMsg::Bus(ev));
         })?;
+        let bus_tx = loop_tx.clone();
+        let _ = subscribe_inbox_events_into(scope_ctx, move |ev| {
+            let _ = bus_tx.send(LoopClientMsg::Bus(ev));
+        })?;
+    }
+    if let Ok(agent_loop) = ctx.agent_loop() {
+        let active = Arc::clone(&active_sid);
+        let sessions_for_wake = Arc::clone(&sessions);
+        agent_loop.set_wake_policy(Some(Arc::new(move |session_id: &str| {
+            let active_id = active.read().unwrap().clone();
+            if active_id == session_id {
+                return true;
+            }
+            // Subagent children finish queued work independently while parent sessions stay foreground-gated.
+            sessions_for_wake
+                .get_loaded(session_id)
+                .is_some_and(|s| s.header().is_subagent())
+        })));
+        let initial = active_sid.read().unwrap().clone();
+        let _ = agent_loop.try_wake(&initial);
     }
 
     let mut app = AppState::new(
@@ -837,6 +849,15 @@ async fn bootstrap_tui_session(
     }
 
     let (job_tx, job_changes) = mpsc::channel(1);
+    for event in [
+        mizar_subagent::EVENT_SUBAGENT_CHANGED,
+        mizar_schedule::EVENT_SCHEDULE_CHANGED,
+    ] {
+        let tx = job_tx.clone();
+        scope_ctx.on(event, move |_: &String| {
+            let _ = tx.try_send(());
+        })?;
+    }
     for event in [
         mizar_jobs::EVENT_JOB_STARTED,
         mizar_jobs::EVENT_JOB_FINISHED,
@@ -1031,6 +1052,22 @@ pub async fn run_tui_with_summary(
         .resolve_all_approvals(ApprovalDecision::Deny);
     emit_program_status(ProgramStatusState::Idle, None, None);
     task_state.abort_for_session_switch();
+    if let Some(schedule) =
+        ctx.get::<mizar_schedule::ScheduleRuntime>(mizar_schedule::SERVICE_SCHEDULE)
+    {
+        schedule.shutdown();
+    }
+    if let Some(agents) =
+        ctx.get::<mizar_subagent::SubagentRuntime>(mizar_subagent::SERVICE_SUBAGENT)
+    {
+        agents.shutdown().await;
+    }
+    if let Ok(agent_loop) = ctx.agent_loop() {
+        agent_loop.shutdown().await;
+    }
+    if let Some(jobs) = ctx.get::<mizar_jobs::JobsRuntime>(mizar_jobs::SERVICE_JOBS) {
+        jobs.shutdown().await;
+    }
     tui_scope.dispose().await;
     loop_res?;
 

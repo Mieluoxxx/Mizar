@@ -8,7 +8,7 @@ use std::sync::{
 use agent_client_protocol::v2::{ConnectionTo, Responder, schema};
 use agent_client_protocol::{Agent, Client, Error, RequestCancellation, Result, Stdio};
 use cordis::{Context, Fiber};
-use mizar_agent_loop::{AgentLoop, AgentLoopContextExt, RunOptions, SteerInput};
+use mizar_agent_loop::{AgentLoop, AgentLoopContextExt, InboxMessage, RunOptions};
 use mizar_handoff::{HandoffRuntime, ManualHandoffOptions};
 use mizar_llm_router::LlmRouter;
 use mizar_session::{
@@ -106,7 +106,6 @@ impl AcpAgent {
             insertion_waiters: InsertionWaiters::default(),
             approval_registry: Arc::new(Mutex::new(HashMap::new())),
         };
-
         register_approval_hook(
             &agent.scope_ctx,
             connection,
@@ -394,6 +393,7 @@ impl AcpAgent {
         let query = SessionListQuery {
             cwd: request.cwd.as_ref().map(|p| p.0.display().to_string()),
             limit: None,
+            ..Default::default()
         };
         let mut headers = store
             .list_headers(&query)
@@ -461,7 +461,7 @@ impl AcpAgent {
         let sid_str = request.session_id.0.to_string();
         let store = self.session_store()?;
         let session = store
-            .get(&sid_str)
+            .get_for_resume(&sid_str)
             .ok_or_else(|| session_not_found(&request.session_id))?;
 
         let old_mcp = {
@@ -713,6 +713,9 @@ impl AcpAgent {
         if let Some(cancel) = turn_cancel {
             cancel.cancel();
         }
+        if let Ok(agent_loop) = self.agent_loop() {
+            agent_loop.cancel(sid_str, true);
+        }
         self.state_changed.notify_waiters();
     }
 
@@ -877,7 +880,6 @@ impl AcpAgent {
             let Some(active) = guard.get_mut(&sid_str) else {
                 return responder.respond_with_error(session_not_found(&session_id));
             };
-            active.prompt_keys.mark_inserted(&message_id);
             let cancel = CancellationToken::new();
             active.turn_cancel = Some(cancel.clone());
             (active.options.clone(), active.foreground.clone(), cancel)
@@ -891,6 +893,9 @@ impl AcpAgent {
                 Vec::new(),
                 Some(meta),
             ));
+            if let Some(active) = self.sessions.lock().unwrap().get_mut(&sid_str) {
+                active.prompt_keys.mark_inserted(&message_id);
+            }
             responder.respond(schema::PromptResponse::new(message_id.clone()))?;
             self.send_update(
                 &session_id,
@@ -911,7 +916,9 @@ impl AcpAgent {
         }
 
         let msg_id_str = message_id.0.to_string();
-        let insert_rx = self.insertion_waiters.register(msg_id_str.clone());
+        let insert_rx = self
+            .insertion_waiters
+            .register(&sid_str, msg_id_str.clone(), None);
         let run_opts = RunOptions {
             provider: Some(options.provider.clone()),
             model: Some(options.model.clone()),
@@ -936,10 +943,13 @@ impl AcpAgent {
 
             let loop_cancel = turn_cancel.clone();
             let loop_session = Arc::clone(&session);
+            let waiters = agent.insertion_waiters.clone();
             let turn_handle = tokio::spawn(async move {
-                agent_loop
-                    .run_with_report(loop_session, input_text, loop_cancel, run_opts)
-                    .await
+                let result = agent_loop
+                    .run_with_report(Arc::clone(&loop_session), input_text, loop_cancel, run_opts)
+                    .await;
+                waiters.finish_turn(&loop_session.id, &agent_loop);
+                result
             });
 
             let inserted = insert_rx.await.is_ok();
@@ -957,6 +967,9 @@ impl AcpAgent {
                 return responder.respond_with_error(err);
             }
 
+            if let Some(active) = agent.sessions.lock().unwrap().get_mut(&sid_str) {
+                active.prompt_keys.mark_inserted(&message_id);
+            }
             let _ = responder.respond(schema::PromptResponse::new(message_id.clone()));
             agent.send_update(
                 &session_id,
@@ -1000,20 +1013,38 @@ impl AcpAgent {
                     .error(schema::Error::internal_error().data("handoff service is not enabled")),
             );
         };
-        match handoff
-            .handoff_now(
-                Arc::clone(session),
-                ManualHandoffOptions {
-                    provider: Some(options.provider.clone()),
-                    model: Some(options.model.clone()),
-                    focus,
-                },
-                cancel.clone(),
-            )
-            .await
-        {
-            Ok(_) => schema::StopReason::EndTurn,
-            Err(_) if cancel.is_cancelled() => schema::StopReason::Cancelled,
+        let agent_loop = match self.agent_loop() {
+            Ok(agent_loop) => agent_loop,
+            Err(err) => {
+                return schema::StopReason::Error(
+                    schema::ErrorStopReason::new()
+                        .error(schema::Error::internal_error().data(err.to_string())),
+                );
+            }
+        };
+        let options = ManualHandoffOptions {
+            provider: Some(options.provider.clone()),
+            model: Some(options.model.clone()),
+            focus,
+        };
+        let result = agent_loop
+            .run_maintenance(&session.id, move |maintenance_cancel| {
+                let session = Arc::clone(session);
+                async move {
+                    handoff
+                        .handoff_now(session, options, maintenance_cancel)
+                        .await
+                }
+            })
+            .await;
+        match result {
+            Ok(Ok(_)) => schema::StopReason::EndTurn,
+            Ok(Err(_)) | Err(_) if cancel.is_cancelled() => schema::StopReason::Cancelled,
+            Ok(Err(err)) => schema::StopReason::Error(
+                schema::ErrorStopReason::new()
+                    .error(schema::Error::internal_error().data(err.to_string())),
+            ),
+            Err(err) if err.is_cancelled() => schema::StopReason::Cancelled,
             Err(err) => schema::StopReason::Error(
                 schema::ErrorStopReason::new()
                     .error(schema::Error::internal_error().data(err.to_string())),
@@ -1329,57 +1360,45 @@ pub async fn run_acp(cfg: AcpCliConfig) -> std::result::Result<(), String> {
                         Ok(PromptAdmission::SteerNow { message_id }) => {
                             let sid_str = request.session_id.0.to_string();
                             let msg_id_str = message_id.0.to_string();
-                            let steer_rx = agent.insertion_waiters.register(msg_id_str.clone());
-                            let steered = agent.agent_loop().is_ok_and(|l| {
-                                l.steer(
-                                    &sid_str,
-                                    SteerInput {
-                                        input: parsed.text.clone(),
-                                        images: parsed.images.clone(),
-                                        metadata: Some(serde_json::json!({
-                                            ACP_MESSAGE_ID_META_KEY: msg_id_str
-                                        })),
-                                    },
-                                )
-                            });
+                            let message = InboxMessage::user(parsed.text.clone(), parsed.images.clone())
+                                .with_metadata(Some(serde_json::json!({ ACP_MESSAGE_ID_META_KEY: msg_id_str })));
+                            let inbox_id = message.id.clone();
+                            let mut steer_rx = agent.insertion_waiters.register(&sid_str, msg_id_str.clone(), Some(inbox_id.clone()));
+                            let steered = agent.agent_loop().is_ok_and(|agent_loop| agent_loop.try_inject_step(&sid_str, message));
                             if steered {
                                 let echo_blocks = parsed.echo_blocks;
                                 let sid = request.session_id.clone();
                                 let req_cancel = responder.cancellation();
-                                let conn_clone = connection.clone();
                                 return connection.spawn(async move {
-                                    tokio::select! {
-                                        res = steer_rx => {
-                                            if res.is_ok() {
-                                                if let Some(active) = agent.sessions.lock().unwrap().get_mut(&sid_str) {
-                                                    active.prompt_keys.mark_inserted(&message_id);
-                                                }
-                                                let _ = responder.respond(schema::PromptResponse::new(message_id.clone()));
-                                                agent.send_update(
-                                                    &sid,
-                                                    schema::SessionUpdate::UserMessage(
-                                                        schema::UserMessage::new(message_id).content(echo_blocks),
-                                                    ),
-                                                );
-                                                Ok(())
+                                    let inserted = tokio::select! {
+                                        res = &mut steer_rx => res.is_ok(),
+                                        () = req_cancel.cancelled() => {
+                                            if agent.agent_loop().is_ok_and(|l| l.remove_inbox_message(&sid_str, &inbox_id)) {
+                                                agent.insertion_waiters.cancel_waiter(&msg_id_str);
+                                                false
                                             } else {
-                                                agent.withdraw_prompt_key(&sid_str, &message_id);
-                                                responder.respond_with_error(
-                                                    Error::request_cancelled().data("steered prompt was not inserted"),
-                                                )
+                                                // The loop already claimed the message. Its insertion decides the reply.
+                                                steer_rx.await.is_ok()
                                             }
                                         }
-                                        () = req_cancel.cancelled() => {
-                                            agent.insertion_waiters.cancel_waiter(&msg_id_str);
-                                            agent.withdraw_prompt_key(&sid_str, &message_id);
-                                            responder.respond_with_error(
-                                                Error::request_cancelled().data("steered prompt cancelled"),
-                                            )
-                                        }
+                                    };
+                                    if !inserted {
+                                        agent.withdraw_prompt_key(&sid_str, &message_id);
+                                        return responder.respond_with_error(
+                                            Error::request_cancelled().data("steered prompt was not inserted"),
+                                        );
                                     }
-                                    .map(|()| {
-                                        let _ = &conn_clone;
-                                    })
+                                    if let Some(active) = agent.sessions.lock().unwrap().get_mut(&sid_str) {
+                                        active.prompt_keys.mark_inserted(&message_id);
+                                    }
+                                    let _ = responder.respond(schema::PromptResponse::new(message_id.clone()));
+                                    agent.send_update(
+                                        &sid,
+                                        schema::SessionUpdate::UserMessage(
+                                            schema::UserMessage::new(message_id).content(echo_blocks),
+                                        ),
+                                    );
+                                    Ok(())
                                 });
                             }
 
@@ -1473,6 +1492,15 @@ pub async fn run_acp(cfg: AcpCliConfig) -> std::result::Result<(), String> {
     let agent_to_dispose = holder.lock().unwrap().clone();
     if let Some(agent) = agent_to_dispose {
         agent.dispose_all().await;
+    }
+    if let Ok(agent_loop) = runtime_arc.app.agent_loop() {
+        agent_loop.shutdown().await;
+    }
+    if let Some(jobs) = runtime_arc
+        .app
+        .get::<mizar_jobs::JobsRuntime>(mizar_jobs::SERVICE_JOBS)
+    {
+        jobs.shutdown().await;
     }
     runtime_arc.connection_scope.dispose().await;
     runtime_arc.app.fiber().dispose().await;

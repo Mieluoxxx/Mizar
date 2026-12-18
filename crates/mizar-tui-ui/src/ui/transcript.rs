@@ -717,6 +717,11 @@ fn build_notice_lines(
     emphasis: &EmphasisConfig,
 ) -> Vec<RenderedLine> {
     let (prefix, color) = match level {
+        NoticeLevel::Info if text.starts_with("✓ ") => ("", theme.success),
+        NoticeLevel::Info if text.starts_with("✗ ") => ("", theme.error),
+        NoticeLevel::Info if text.starts_with("◷ ") || text.starts_with("■ ") => {
+            ("", theme.info)
+        }
         NoticeLevel::Info => ("! ", theme.info),
         NoticeLevel::Warn => ("⚠ ", theme.warning),
         NoticeLevel::Error => ("✗ ", theme.error),

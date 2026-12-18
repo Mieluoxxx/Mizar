@@ -22,6 +22,20 @@ impl AppState {
 
         let col = mouse.column;
         let row = mouse.row;
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) && !self.overlay.is_open()
+        {
+            use crate::overlay::TaskKind;
+            for (rect, kind) in [
+                (self.frame.agents_rect, TaskKind::Agents),
+                (self.frame.schedule_rect, TaskKind::Schedule),
+            ] {
+                if rect.is_some_and(|r| rect_contains(r, col, row)) {
+                    self.selection.clear();
+                    self.overlay.open_tasks(kind);
+                    return AppAction::None;
+                }
+            }
+        }
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
             && !self.overlay.is_open()
             && self

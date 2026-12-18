@@ -3,16 +3,18 @@ use std::time::Duration;
 
 use cordis::{Context, CordisError, DisposableHandle, LogLevel, LogRecord};
 use mizar_agent_loop::{
-    AgentReasoningDeltaEvent, AgentRetryEvent, AgentStatus, AgentStatusEvent,
-    AgentSteerReturnedEvent, AgentStepEndEvent, AgentStepFirstTokenEvent, AgentStepStartEvent,
+    AgentInboxClaimedEvent, AgentInboxDeferredEvent, AgentInboxDiscardedEvent,
+    AgentInboxInsertedEvent, AgentReasoningDeltaEvent, AgentRetryEvent, AgentStatus,
+    AgentStatusEvent, AgentStepEndEvent, AgentStepFirstTokenEvent, AgentStepStartEvent,
     AgentTextDeltaEvent, AgentToolCallDraftEvent, AgentToolCallDraftIdEvent, AgentToolCallEvent,
     AgentToolResultEvent, AgentToolUpdateEvent, AgentTurnEndEvent, AgentTurnInputEvent,
-    AgentTurnStartEvent, AgentUsageEvent, EVENT_AGENT_REASONING_DELTA, EVENT_AGENT_RETRY,
-    EVENT_AGENT_STATUS, EVENT_AGENT_STEER_RETURNED, EVENT_AGENT_STEP_END,
-    EVENT_AGENT_STEP_FIRST_TOKEN, EVENT_AGENT_STEP_START, EVENT_AGENT_TEXT_DELTA,
-    EVENT_AGENT_TOOL_CALL, EVENT_AGENT_TOOL_CALL_DRAFT, EVENT_AGENT_TOOL_CALL_DRAFT_ID,
-    EVENT_AGENT_TOOL_RESULT, EVENT_AGENT_TOOL_UPDATE, EVENT_AGENT_TURN_END, EVENT_AGENT_TURN_INPUT,
-    EVENT_AGENT_TURN_START, EVENT_AGENT_USAGE, StepOutcome, TurnEndReason,
+    AgentTurnStartEvent, AgentUsageEvent, EVENT_AGENT_INBOX_CLAIMED, EVENT_AGENT_INBOX_DEFERRED,
+    EVENT_AGENT_INBOX_DISCARDED, EVENT_AGENT_INBOX_INSERTED, EVENT_AGENT_REASONING_DELTA,
+    EVENT_AGENT_RETRY, EVENT_AGENT_STATUS, EVENT_AGENT_STEP_END, EVENT_AGENT_STEP_FIRST_TOKEN,
+    EVENT_AGENT_STEP_START, EVENT_AGENT_TEXT_DELTA, EVENT_AGENT_TOOL_CALL,
+    EVENT_AGENT_TOOL_CALL_DRAFT, EVENT_AGENT_TOOL_CALL_DRAFT_ID, EVENT_AGENT_TOOL_RESULT,
+    EVENT_AGENT_TOOL_UPDATE, EVENT_AGENT_TURN_END, EVENT_AGENT_TURN_INPUT, EVENT_AGENT_TURN_START,
+    EVENT_AGENT_USAGE, StepOutcome, TurnEndReason,
 };
 use mizar_agent_spine::{
     EVENT_HANDOFF_END, EVENT_HANDOFF_PROGRESS, EVENT_HANDOFF_START, HandoffEndEvent,
@@ -22,7 +24,11 @@ use mizar_client_core::{
     ClientEvent, UiAgentStatus, UiLogLevel, UiLogRecord, UiStepOutcome, UiTurnEndReason,
 };
 use mizar_llm::ImageAttachment;
-use mizar_session::{EVENT_SESSION_TITLE_UPDATED, SessionTitleUpdatedPayload};
+use mizar_session::{
+    ENVIRONMENT_CONTEXT_SOURCE, EVENT_SESSION_EVENT, EVENT_SESSION_TITLE_UPDATED,
+    EVENT_SESSION_UNLOADED, SessionEvent, SessionEventPayload, SessionTitleUpdatedPayload,
+    SessionUnloadedPayload,
+};
 use mizar_trajectory::{EVENT_TRAJECTORY_ANOMALY, TrajectoryAnomalyEvent};
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -128,7 +134,6 @@ pub struct ActiveTask {
     pub session_id: String,
     pub kind: ActiveTaskKind,
     pub cancel: CancellationToken,
-    pub deferred_prompt: Option<PendingPrompt>,
     pub user_cancelled: bool,
 }
 
@@ -153,7 +158,6 @@ impl RunController {
             session_id,
             kind,
             cancel: cancel.clone(),
-            deferred_prompt: None,
             user_cancelled: false,
         });
         (run_id, cancel)
@@ -164,11 +168,6 @@ impl RunController {
             task.user_cancelled = true;
             task.cancel.cancel();
         }
-    }
-
-    pub fn defer_prompt_after_finish(&mut self, prompt: PendingPrompt) -> Option<PendingPrompt> {
-        let task = self.active.as_mut()?;
-        task.deferred_prompt.replace(prompt)
     }
 
     pub fn abort_for_session_switch(&mut self) {
@@ -206,7 +205,6 @@ impl RunController {
                 session_id: current_session_id.to_string(),
                 kind: expected_kind,
                 cancel: CancellationToken::new(),
-                deferred_prompt: None,
                 user_cancelled: false,
             });
         };
@@ -228,6 +226,83 @@ pub fn subscribe_session_events(
     subscribe_session_events_into(ctx, session_id_rx, move |ev| {
         let _ = tx.send(ev);
     })
+}
+
+pub fn subscribe_inbox_events_into<F>(
+    ctx: &Context,
+    send: F,
+) -> Result<Vec<DisposableHandle>, CordisError>
+where
+    F: Fn(ClientEvent) + Clone + Send + Sync + 'static,
+{
+    let mut handles = Vec::with_capacity(5);
+
+    let s = send.clone();
+    handles.push(ctx.on(
+        EVENT_AGENT_INBOX_INSERTED,
+        move |ev: &AgentInboxInsertedEvent| {
+            s(ClientEvent::InboxInserted {
+                session_id: ev.session_id.clone(),
+                message_id: ev.message_id.clone(),
+                source: match &ev.source {
+                    mizar_agent_loop::MessageSource::User => {
+                        mizar_client_core::types::InboxSource::User(ev.preview.clone())
+                    }
+                    mizar_agent_loop::MessageSource::Plugin { kind, summary } => {
+                        mizar_client_core::types::InboxSource::Plugin {
+                            kind: kind.clone(),
+                            summary: summary.clone(),
+                        }
+                    }
+                },
+                next_step: ev.lane == mizar_agent_loop::InboxLane::NextStep,
+            });
+        },
+    )?);
+
+    let s = send.clone();
+    handles.push(ctx.on(
+        EVENT_AGENT_INBOX_DEFERRED,
+        move |ev: &AgentInboxDeferredEvent| {
+            s(ClientEvent::InboxDeferred {
+                session_id: ev.session_id.clone(),
+                message_ids: ev.message_ids.clone(),
+            });
+        },
+    )?);
+
+    let s = send.clone();
+    handles.push(ctx.on(
+        EVENT_AGENT_INBOX_CLAIMED,
+        move |ev: &AgentInboxClaimedEvent| {
+            s(ClientEvent::InboxClaimed {
+                session_id: ev.session_id.clone(),
+                message_id: ev.message_id.clone(),
+            });
+        },
+    )?);
+
+    let s = send.clone();
+    handles.push(ctx.on(
+        EVENT_AGENT_INBOX_DISCARDED,
+        move |ev: &AgentInboxDiscardedEvent| {
+            s(ClientEvent::InboxDiscarded {
+                session_id: ev.session_id.clone(),
+                message_ids: ev.message_ids.clone(),
+            });
+        },
+    )?);
+
+    handles.push(ctx.on(
+        EVENT_SESSION_UNLOADED,
+        move |ev: &SessionUnloadedPayload| {
+            send(ClientEvent::SessionUnloaded {
+                session_id: ev.session_id.clone(),
+            });
+        },
+    )?);
+
+    Ok(handles)
 }
 
 struct SessionForwarder<'a, F> {
@@ -296,32 +371,39 @@ where
     sub.on(
         EVENT_AGENT_TURN_START,
         |ev: &AgentTurnStartEvent| &ev.session.id,
-        |ev| ClientEvent::TurnStart { turn: ev.turn },
-    )?;
-    sub.on_some(
-        EVENT_AGENT_TURN_INPUT,
-        |ev: &AgentTurnInputEvent| &ev.session.id,
-        |ev| {
-            ev.is_steer.then(|| ClientEvent::SteerApplied {
-                text: ev.text.clone(),
-            })
+        |ev| ClientEvent::TurnStart {
+            turn: ev.turn,
+            wake_source: ev.wake_source.clone(),
         },
     )?;
     sub.on(
-        EVENT_AGENT_STEER_RETURNED,
-        |ev: &AgentSteerReturnedEvent| &ev.session.id,
-        |ev| ClientEvent::SteerReturned {
-            items: ev
-                .steers
-                .iter()
-                .map(|s| (s.input.clone(), s.images.clone()))
-                .collect(),
+        EVENT_AGENT_TURN_INPUT,
+        |ev: &AgentTurnInputEvent| &ev.session.id,
+        |ev| ClientEvent::UserInput {
+            text: ev.text.clone(),
+            is_steer: ev.is_steer,
+        },
+    )?;
+    sub.on_some(
+        EVENT_SESSION_EVENT,
+        |ev: &SessionEventPayload| &ev.session.id,
+        |ev| match &ev.entry.event {
+            SessionEvent::ContextNotice { source, text, .. }
+                if source != ENVIRONMENT_CONTEXT_SOURCE =>
+            {
+                Some(ClientEvent::ContextNotice {
+                    source: source.clone(),
+                    text: text.clone(),
+                })
+            }
+            _ => None,
         },
     )?;
     sub.on(
         EVENT_AGENT_TURN_END,
         |ev: &AgentTurnEndEvent| &ev.session.id,
         |ev| ClientEvent::TurnEnd {
+            can_resume: ev.can_resume,
             reason: to_ui_turn_end_reason(ev.reason.clone()),
         },
     )?;

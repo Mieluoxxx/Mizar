@@ -13,7 +13,9 @@ use crate::theme::ThemePreset;
 mod help;
 mod input;
 mod jobs;
+mod tasks;
 pub use jobs::{JobRow, JobsPanel};
+pub use tasks::{TaskCommand, TaskKind, TaskPanel, TaskRow};
 mod list;
 mod render;
 mod render_modals;
@@ -27,6 +29,7 @@ pub use render::{format_session_picker_row, render_overlay};
 
 pub enum OverlayKind {
     Jobs,
+    Tasks(TaskKind),
     SlashComplete {
         token_start: usize,
         query: String,
@@ -88,6 +91,7 @@ pub enum OverlayKind {
 
 pub enum OverlayAction {
     StopJob(String),
+    Task(TaskCommand),
     None,
     Close,
     CompleteSlash {
@@ -137,6 +141,7 @@ pub struct OverlayState {
     pub active: Option<OverlayKind>,
     pub approval_queue: std::collections::VecDeque<PendingApproval>,
     pub jobs: JobsPanel,
+    pub tasks: TaskPanel,
     geometry: OverlayGeometry,
     help: help::HelpView,
 }
@@ -296,6 +301,15 @@ impl OverlayState {
             selected,
             pan_x: 0,
         });
+    }
+
+    pub fn open_tasks(&mut self, kind: TaskKind) {
+        self.tasks.reset();
+        self.active = Some(OverlayKind::Tasks(kind));
+    }
+
+    pub fn tasks_open(&self) -> bool {
+        matches!(self.active, Some(OverlayKind::Tasks(_)))
     }
 
     pub fn open_jobs(&mut self) {

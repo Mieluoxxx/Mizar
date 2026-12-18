@@ -143,8 +143,8 @@ impl AppState {
         }
 
         if matches!(key.code, KeyCode::Char('c')) && ctrl && !shift {
-            if self.queue.selected_id().is_some() {
-                self.queue.clear_selection();
+            if self.selected_prompt().is_some() {
+                self.close_prompt_selector();
                 return AppAction::None;
             }
             if self.overlay.is_modal() {
@@ -187,7 +187,7 @@ impl AppState {
             return self.apply_overlay_action(action);
         }
 
-        if self.queue.selected_id().is_some()
+        if self.selected_prompt().is_some()
             && let Some(action) = self.handle_queue_selector_key(key, ctrl, alt, shift)
         {
             return action;
@@ -311,7 +311,7 @@ impl AppState {
             }
             KeyCode::Enter if ctrl && !alt && !shift => return self.prepare_submit(true),
             KeyCode::Enter if alt && !ctrl && !shift => {
-                if self.input.is_empty() && !self.queue.is_empty() {
+                if self.input.is_empty() && self.prompts().is_some_and(|q| !q.is_empty()) {
                     return self.prepare_submit(true);
                 }
                 self.input.insert_char('\n');
@@ -333,19 +333,18 @@ impl AppState {
             KeyCode::Left => return self.edit_input(TextInput::move_left),
             KeyCode::Right => return self.edit_input(TextInput::move_right),
             KeyCode::Up if alt && !ctrl && !shift => {
-                if let Some(last) = self.queue.items().last().map(|item| item.id)
-                    && !self.is_bash_running()
-                {
-                    self.retract_queued(last);
-                    return AppAction::None;
+                if let Some(last) = self.prompts().and_then(|q| q.items().last()) {
+                    return self.edit_prompt(last.id.clone());
                 }
                 return self.edit_input(TextInput::move_up);
             }
             KeyCode::Up => {
                 if self.input.is_empty()
                     && !self.overlay.is_open()
-                    && !self.is_bash_running()
-                    && self.queue.open_selector_at_tail()
+                    && self
+                        .inbox
+                        .get_mut(&self.session_id)
+                        .is_some_and(|p| p.prompts.open_selector_at_tail())
                 {
                     return AppAction::None;
                 }
@@ -372,6 +371,10 @@ impl AppState {
     }
 
     pub fn handle_paste(&mut self, data: &str) {
+        if self.overlay.tasks_open() {
+            self.overlay.tasks.paste(data);
+            return;
+        }
         self.input.insert_paste(data);
         self.sync_input_completion_overlay();
     }
@@ -383,54 +386,25 @@ impl AppState {
         alt: bool,
         shift: bool,
     ) -> Option<AppAction> {
-        let selected = self.queue.selected_id()?;
+        let selected = self.selected_prompt()?.to_owned();
         match key.code {
-            KeyCode::Up if !ctrl && !alt && !shift => {
-                if !self.queue.move_selection_up() {
-                    self.input.move_up();
-                    self.sync_input_completion_overlay();
-                }
+            KeyCode::Up | KeyCode::Down if !ctrl && !alt && !shift => {
+                self.inbox
+                    .get_mut(&self.session_id)?
+                    .prompts
+                    .move_selection(if key.code == KeyCode::Up { -1 } else { 1 });
                 Some(AppAction::None)
             }
-            KeyCode::Down if !ctrl && !alt && !shift => {
-                if !self.queue.move_selection_down() {
-                    self.input.move_down();
-                    self.sync_input_completion_overlay();
-                }
-                Some(AppAction::None)
-            }
-            KeyCode::Enter if ctrl || alt => {
-                let item = self.dequeue_prompt(selected)?;
-                if !item.images.is_empty() && !self.active_model_supports_images() {
-                    self.queue.clear_selection();
-                }
-                Some(self.dispatch_queued_item(
-                    item,
-                    true,
-                    Some(ui_text(
-                        "⚡ 已将选中队列项提交为步间插话…",
-                        "Steering with selected queued message...",
-                    )),
-                ))
-            }
-            KeyCode::Enter if !shift => {
-                self.retract_queued(selected);
-                Some(AppAction::None)
-            }
-            KeyCode::Delete if !ctrl && !alt => {
-                self.discard_queued(selected);
-                Some(AppAction::None)
-            }
-            KeyCode::Char('x') if ctrl => {
-                self.discard_queued(selected);
-                Some(AppAction::None)
-            }
+            KeyCode::Enter if ctrl || alt => Some(AppAction::PromotePrompt(selected)),
+            KeyCode::Enter if !shift => Some(self.edit_prompt(selected)),
+            KeyCode::Delete if !ctrl && !alt => Some(AppAction::DiscardPrompt(selected)),
+            KeyCode::Char('x') if ctrl => Some(AppAction::DiscardPrompt(selected)),
             KeyCode::Escape => {
-                self.queue.clear_selection();
+                self.close_prompt_selector();
                 Some(AppAction::None)
             }
             _ => {
-                self.queue.clear_selection();
+                self.close_prompt_selector();
                 None
             }
         }

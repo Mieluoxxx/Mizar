@@ -1,0 +1,212 @@
+use cordis::Context;
+use mizar_client_core::{truncate_display, ui_format, ui_text};
+use mizar_schedule::{SERVICE_SCHEDULE, ScheduleRuntime};
+use mizar_subagent::{AgentState, SERVICE_SUBAGENT, SubagentRuntime};
+use mizar_tui_ui::{
+    AppState, NoticeLevel,
+    overlay::{TaskCommand, TaskKind, TaskRow},
+};
+use std::time::Duration;
+
+pub(super) fn has_pending(ctx: &Context, sid: &str) -> bool {
+    ctx.get::<ScheduleRuntime>(SERVICE_SCHEDULE)
+        .is_some_and(|r| r.has_pending(sid))
+        || ctx
+            .get::<SubagentRuntime>(SERVICE_SUBAGENT)
+            .is_some_and(|r| r.has_pending(sid))
+}
+
+pub(super) fn refresh(ctx: &Context, sid: &str, app: &mut AppState) {
+    let tasks = &mut app.overlay.tasks;
+    tasks.agents = ctx
+        .get::<SubagentRuntime>(SERVICE_SUBAGENT)
+        .map(|r| r.list(sid))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|w| {
+            let state = match w.status {
+                AgentState::Running => ui_text("⠿ 运行中", "⠿ Running"),
+                AgentState::Completed => ui_text("✓ 已完成", "✓ Done"),
+                AgentState::Interrupted => ui_text("■ 已中断", "■ Interrupted"),
+                AgentState::Cancelled => ui_text("■ 已取消", "■ Cancelled"),
+                AgentState::Failed => ui_text("✗ 失败", "✗ Failed"),
+            };
+            let secs = w.elapsed_ms / 1000;
+            let tokens = if w.tokens == 0 {
+                "—".to_owned()
+            } else {
+                w.tokens.to_string()
+            };
+            let status = format!(
+                "{state} {}  {tokens} tok  {:02}:{:02}",
+                w.action,
+                secs / 60,
+                secs % 60
+            );
+            TaskRow {
+                title: truncate_display(&w.task, 120),
+                status,
+                active: w.status == AgentState::Running,
+                failed: w.status == AgentState::Failed,
+                can_send: w.status != AgentState::Cancelled,
+                detail: format!("{} · {}\n\n{}", w.model, w.id, w.detail),
+                id: w.id,
+            }
+        })
+        .collect();
+    tasks.schedules = ctx
+        .get::<ScheduleRuntime>(SERVICE_SCHEDULE)
+        .map(|r| r.list(sid))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| {
+            let when = chrono::DateTime::from_timestamp_millis(s.next_at_ms as i64)
+                .map(|t| {
+                    t.with_timezone(&chrono::Local)
+                        .format("%m-%d %H:%M:%S")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            let freq = match s.interval_ms {
+                Some(ms) => ui_format!("每 {}s", "Every {}s", ms / 1000),
+                None => ui_text("单次", "Once").to_owned(),
+            };
+            let status = if s.pending {
+                ui_text("● 待领取", "● Pending").to_owned()
+            } else {
+                format!("{freq} · {when}")
+            };
+            TaskRow {
+                id: s.id,
+                title: truncate_display(&s.text, 120),
+                status,
+                detail: format!(
+                    "{}\n\n{}",
+                    s.text,
+                    ui_text(
+                        "仅在当前 Mizar 进程内有效。重复提醒在领取前会合并。",
+                        "Runs while Mizar is open. Unclaimed repeats are coalesced."
+                    )
+                ),
+                active: true,
+                failed: false,
+                can_send: false,
+            }
+        })
+        .collect();
+}
+
+fn reminder(input: &str) -> Result<(String, Duration, Option<Duration>), String> {
+    let input = input.trim();
+    let repeated = input.strip_prefix("every ");
+    let help = ui_text(
+        "格式：5m 提醒内容 或 every 1h 提醒内容",
+        "Use 5m prompt or every 1h prompt",
+    );
+    let (time, text) = repeated
+        .unwrap_or(input)
+        .trim_start()
+        .split_once(char::is_whitespace)
+        .ok_or(help)?;
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(ui_text("请输入提醒内容", "Reminder text is required").into());
+    }
+    if text.len() > 8192 {
+        return Err(ui_text(
+            "提醒内容不能超过 8192 字节",
+            "Reminder text must be at most 8192 bytes",
+        )
+        .into());
+    }
+    let factor = match time.as_bytes().last() {
+        Some(b's') => 1,
+        Some(b'm') => 60,
+        Some(b'h') => 3600,
+        Some(b'd') => 86400,
+        _ => return Err(help.into()),
+    };
+    let seconds = time[..time.len() - 1]
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(factor))
+        .ok_or(help)?;
+    let delay = Duration::from_secs(seconds);
+    let max = Duration::from_secs(366 * 86400);
+    let interval = repeated.map(|_| delay);
+    if let Some(d) = interval {
+        if d < Duration::from_secs(10) || d > max {
+            return Err(ui_text(
+                "重复间隔须在 10s–366d 之间",
+                "Repeat interval must be between 10s and 366d",
+            )
+            .into());
+        }
+    } else if delay < Duration::from_secs(1) || delay > max {
+        return Err(ui_text("延时须在 1s–366d 之间", "Delay must be between 1s and 366d").into());
+    }
+    Ok((text.to_owned(), delay, interval))
+}
+
+pub(super) fn execute(ctx: &Context, sid: &str, app: &mut AppState, cmd: TaskCommand) {
+    let agent = || {
+        ctx.get::<SubagentRuntime>(SERVICE_SUBAGENT)
+            .ok_or_else(|| ui_text("子代理未启用", "Agents unavailable").to_owned())
+    };
+    let timer = || {
+        ctx.get::<ScheduleRuntime>(SERVICE_SCHEDULE)
+            .ok_or_else(|| ui_text("定时提醒未启用", "Schedule unavailable").to_owned())
+    };
+    let result = (|| -> Result<&'static str, String> {
+        match cmd {
+            TaskCommand::Create(TaskKind::Agents, text) => {
+                agent()?.spawn(sid, text)?;
+                Ok(ui_text(
+                    "已启动只读子代理 · /agents",
+                    "Agent started · /agents",
+                ))
+            }
+            TaskCommand::Create(TaskKind::Schedule, input) => {
+                let (text, delay, interval) = reminder(&input)?;
+                timer()?.create(sid, text, delay, interval)?;
+                Ok(ui_text(
+                    "已安排提醒，退出后失效 · /schedule",
+                    "Scheduled until exit · /schedule",
+                ))
+            }
+            TaskCommand::Send(id, text) => {
+                agent()?.send(sid, &id, text)?;
+                Ok(ui_text("已发送给子代理", "Sent to agent"))
+            }
+            TaskCommand::Stop(kind, id) => {
+                let (stopped, done_msg) = match kind {
+                    TaskKind::Agents => (
+                        agent()?.stop(sid, &id),
+                        ui_text("已请求停止", "Stop requested"),
+                    ),
+                    TaskKind::Schedule => (
+                        timer()?.cancel(sid, &id),
+                        ui_text("已取消提醒", "Reminder cancelled"),
+                    ),
+                };
+                if !stopped {
+                    return Err(ui_text(
+                        "任务已结束或不可用",
+                        "Task already finished or unavailable",
+                    )
+                    .into());
+                }
+                Ok(done_msg)
+            }
+        }
+    })();
+    match result {
+        Ok(msg) => {
+            app.overlay.tasks.reset();
+            app.set_flash(msg);
+        }
+        Err(err) if app.overlay.tasks_open() => app.overlay.tasks.error = Some(err),
+        Err(err) => app.push_notice(NoticeLevel::Warn, err),
+    }
+    refresh(ctx, sid, app);
+}

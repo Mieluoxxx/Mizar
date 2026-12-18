@@ -171,6 +171,20 @@ fn commands() -> Vec<Row> {
         Action("/export", ui_text("导出会话轨迹", "Export trace")),
         Section(ui_text("工具与任务", "Tools and tasks")),
         Action("/jobs", ui_text("查看后台任务和日志", "View jobs and logs")),
+        Action(
+            "/agents",
+            ui_text(
+                "只读子代理 · N 新建 / M 追问 / K 停止",
+                "Read-only agents · N New / M Message / K Stop",
+            ),
+        ),
+        Action(
+            "/schedule",
+            ui_text(
+                "定时提醒 · 5m 内容 / every 1h 内容",
+                "Reminders · 5m prompt / every 1h prompt",
+            ),
+        ),
         Action("/tools", ui_text("查看可用工具", "List tools")),
         Action("/mcp", ui_text("查看 MCP 连接", "MCP connections")),
         Action("/skills", ui_text("选择技能", "Choose skill")),

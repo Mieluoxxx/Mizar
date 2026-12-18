@@ -1,14 +1,15 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mizar_agent_loop::{AgentLoop, InboxMessage};
 use mizar_session::Session;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::JobNotificationMode;
 use crate::log::{LogPage, LogRing};
 
 pub const MAX_ACTIVE_PER_SESSION: usize = 8;
@@ -66,6 +67,27 @@ pub enum StopReason {
     TimedOut,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettleCause {
+    #[default]
+    Producer,
+    Killed,
+    TimedOut,
+    Teardown,
+}
+
+impl SettleCause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Producer => "producer",
+            Self::Killed => "killed",
+            Self::TimedOut => "timed_out",
+            Self::Teardown => "teardown",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct JobSettlement {
     pub exit_code: Option<i32>,
@@ -73,6 +95,7 @@ pub struct JobSettlement {
     pub output_incomplete: bool,
     pub orphaned: bool,
     pub stop_reason: Option<StopReason>,
+    pub cause: SettleCause,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +187,18 @@ pub struct OwnerToken {
     pub producer: u64,
 }
 
+enum NoticePhase {
+    Pending(JobSnapshot),
+    Sending,
+    Done,
+}
+
+impl NoticePhase {
+    fn retains_job(&self) -> bool {
+        matches!(self, Self::Pending(_) | Self::Sending)
+    }
+}
+
 struct JobEntry {
     id: String,
     owner: OwnerToken,
@@ -184,8 +219,11 @@ struct JobEntry {
     log: LogRing,
     published: bool,
     exited: bool,
-    notice_pending: bool,
     silenced: bool,
+    teardown: bool,
+    killed_by_model: bool,
+    direct_waiters: usize,
+    notice: NoticePhase,
 }
 
 impl JobEntry {
@@ -230,12 +268,44 @@ impl JobEntry {
 #[derive(Default)]
 struct RegistryState {
     jobs: HashMap<String, JobEntry>,
+    foreground: HashMap<uuid::Uuid, (OwnerToken, CancellationToken)>,
     sessions: HashMap<String, SessionState>,
     producers: HashSet<u64>,
+    controllers: HashSet<u64>,
+    next_controller_id: u64,
+    notify_mode: JobNotificationMode,
+    max_consecutive_wakes: Option<usize>,
+    inline_output_bytes: usize,
+    pending_notices: HashMap<String, PendingNotice>,
+    notice_for_job: HashMap<String, String>,
+
     closing: bool,
     next_generation: u64,
     sort_seq: u64,
     retained_bytes: usize,
+}
+
+pub struct ForegroundGuard {
+    registry: Arc<JobRegistry>,
+    id: uuid::Uuid,
+}
+
+impl Drop for ForegroundGuard {
+    fn drop(&mut self) {
+        self.registry
+            .state
+            .lock()
+            .unwrap()
+            .foreground
+            .remove(&self.id);
+        self.registry.change.notify_waiters();
+    }
+}
+
+struct PendingNotice {
+    session_id: String,
+    job_id: String,
+    wake_claimed: bool,
 }
 
 struct SessionState {
@@ -243,6 +313,7 @@ struct SessionState {
     generation: u64,
     closing: bool,
     steer_seq: u64,
+    spent_wakes: usize,
 }
 
 impl RegistryState {
@@ -298,34 +369,102 @@ pub struct WaitOutcome {
 pub struct JobEventPayload {
     pub session_id: String,
     pub job: JobSnapshot,
+    pub cause: Option<SettleCause>,
+    pub awaited: bool,
+}
+
+pub struct ControllerGuard {
+    registry: Arc<JobRegistry>,
+    id: u64,
+}
+
+impl Drop for ControllerGuard {
+    fn drop(&mut self) {
+        self.registry
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .controllers
+            .remove(&self.id);
+    }
+}
+
+pub struct DirectWaitGuard {
+    registry: Arc<JobRegistry>,
+    job_id: String,
+}
+
+impl Drop for DirectWaitGuard {
+    fn drop(&mut self) {
+        let deliver = {
+            let mut state = self.registry.state.lock().unwrap();
+            let Some(job) = state.jobs.get_mut(&self.job_id) else {
+                return;
+            };
+            job.direct_waiters -= 1;
+            job.direct_waiters == 0 && matches!(job.notice, NoticePhase::Pending(_))
+        };
+        if deliver {
+            self.registry.deliver_notice(&self.job_id);
+        }
+    }
 }
 
 pub struct JobRegistry {
     state: Mutex<RegistryState>,
     change: Notify,
+    notice_gate: Mutex<()>,
     ctx: cordis::Context,
     capacity: usize,
-    notify: AtomicBool,
 }
 
 impl JobRegistry {
     pub(crate) fn new(ctx: cordis::Context, config: &crate::JobsConfig) -> Self {
         Self {
-            state: Mutex::new(RegistryState::default()),
+            state: Mutex::new(RegistryState {
+                notify_mode: config.notify,
+                max_consecutive_wakes: config.max_consecutive_wakes,
+                inline_output_bytes: config.inline_output_bytes,
+                ..Default::default()
+            }),
             change: Notify::new(),
+            notice_gate: Mutex::new(()),
             ctx,
             capacity: config.max_active_per_session.min(MAX_ACTIVE_PER_SESSION),
-            notify: AtomicBool::new(config.notify == crate::JobNotificationMode::Quiet),
         }
     }
 
-    pub fn set_notify_mode(&self, mode: crate::JobNotificationMode) {
-        self.notify
-            .store(mode == crate::JobNotificationMode::Quiet, Ordering::SeqCst);
+    pub fn set_notification_config(
+        &self,
+        mode: JobNotificationMode,
+        max_consecutive_wakes: Option<usize>,
+        inline_output_bytes: usize,
+    ) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.notify_mode = mode;
+        st.max_consecutive_wakes = max_consecutive_wakes;
+        st.inline_output_bytes = inline_output_bytes;
     }
 
-    pub fn is_notify_enabled(&self) -> bool {
-        self.notify.load(Ordering::SeqCst)
+    pub fn attach_controller(self: &Arc<Self>, name: &str) -> ControllerGuard {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.next_controller_id += 1;
+        let id = st.next_controller_id;
+        st.controllers.insert(id);
+        drop(st);
+        self.ctx
+            .logger_named("jobs")
+            .debug(format!("attached job controller {name}"));
+        ControllerGuard {
+            registry: Arc::clone(self),
+            id,
+        }
     }
 
     pub(crate) fn register_session(&self, session: &Arc<Session>) {
@@ -348,6 +487,8 @@ impl JobRegistry {
             return;
         }
         if let Some(old) = st.sessions.remove(&session.id) {
+            let _ =
+                Self::suppress_session_notices_locked(&mut st, &session.id, Some(old.generation));
             Self::retire_locked(&mut st, old.generation);
         }
         st.next_generation += 1;
@@ -359,6 +500,7 @@ impl JobRegistry {
                 generation,
                 closing: false,
                 steer_seq: 0,
+                spent_wakes: 0,
             },
         );
     }
@@ -384,6 +526,25 @@ impl JobRegistry {
         self.state.lock().unwrap().producers.insert(id);
     }
 
+    /// Join teardown before spawning a process, without reserving background capacity.
+    pub fn track_foreground(
+        self: &Arc<Self>,
+        owner: &OwnerToken,
+        stop: CancellationToken,
+    ) -> Result<ForegroundGuard, String> {
+        let mut st = self.state.lock().unwrap();
+        st.validate(owner)?;
+        if !st.producers.contains(&owner.producer) {
+            return Err("job.unavailable".into());
+        }
+        let id = uuid::Uuid::new_v4();
+        st.foreground.insert(id, (owner.clone(), stop));
+        Ok(ForegroundGuard {
+            registry: Arc::clone(self),
+            id,
+        })
+    }
+
     pub fn register(
         &self,
         owner: &OwnerToken,
@@ -392,7 +553,7 @@ impl JobRegistry {
     ) -> Result<(String, CancellationToken), String> {
         let mut st = self.state.lock().unwrap();
         st.validate(owner)?;
-        if !st.producers.contains(&owner.producer) {
+        if !st.producers.contains(&owner.producer) || st.controllers.is_empty() {
             return Err("job.unavailable".into());
         }
         let active = st.jobs.values().filter(|j| j.occupies_capacity());
@@ -427,8 +588,11 @@ impl JobRegistry {
             log: LogRing::new(crate::DEFAULT_LOG_CAPACITY),
             published: false,
             exited: false,
-            notice_pending: false,
             silenced: false,
+            teardown: false,
+            killed_by_model: false,
+            direct_waiters: 0,
+            notice: NoticePhase::Done,
         };
         st.jobs.insert(id.clone(), entry);
         Ok((id, stop_cancel))
@@ -466,6 +630,8 @@ impl JobRegistry {
             crate::EVENT_JOB_STARTED,
             JobEventPayload {
                 session_id,
+                cause: None,
+                awaited: false,
                 job: snapshot.clone(),
             },
         );
@@ -475,6 +641,7 @@ impl JobRegistry {
     pub fn release_reservation(&self, id: &str) {
         let mut st = self.state.lock().unwrap();
         st.jobs.remove(id);
+
         Self::purge_locked(&mut st);
         drop(st);
         self.change.notify_waiters();
@@ -520,6 +687,25 @@ impl JobRegistry {
         id: &str,
         reason: StopReason,
     ) -> Result<(JobSnapshot, bool), String> {
+        self.request_stop_inner(owner, id, reason, false)
+    }
+
+    pub fn request_stop_by_model(
+        &self,
+        owner: &OwnerToken,
+        id: &str,
+        reason: StopReason,
+    ) -> Result<(JobSnapshot, bool), String> {
+        self.request_stop_inner(owner, id, reason, true)
+    }
+
+    fn request_stop_inner(
+        &self,
+        owner: &OwnerToken,
+        id: &str,
+        reason: StopReason,
+        by_model: bool,
+    ) -> Result<(JobSnapshot, bool), String> {
         let mut st = self.state.lock().unwrap();
         st.validate(owner)?;
         let j = st
@@ -528,6 +714,9 @@ impl JobRegistry {
             .filter(|j| j.visible_to(owner))
             .ok_or("job.not_found")?;
         let requested = j.stop(reason);
+        if requested {
+            j.killed_by_model = by_model;
+        }
         Ok((j.snapshot(), requested))
     }
 
@@ -550,10 +739,13 @@ impl JobRegistry {
     pub fn settle(&self, id: &str, result: JobSettlement) {
         let event = {
             let mut st = self.state.lock().unwrap();
+
+            let notify_off = st.notify_mode == JobNotificationMode::Off;
             let Some(j) = st.jobs.get_mut(id) else { return };
             if j.status.is_terminal() {
                 return;
             }
+
             j.output_incomplete = result.output_incomplete;
             j.exit_code = result.exit_code;
             j.signal = result.signal;
@@ -567,10 +759,27 @@ impl JobRegistry {
                 None if j.exit_code == Some(0) => JobStatus::Completed,
                 None => JobStatus::Failed,
             };
-            j.notice_pending = self.is_notify_enabled() && j.published && !j.silenced;
+            let cause = if j.teardown {
+                SettleCause::Teardown
+            } else {
+                result.cause
+            };
+            let skip_notice = cause == SettleCause::Teardown
+                || notify_off
+                || !j.published
+                || j.silenced
+                || (j.killed_by_model && cause == SettleCause::Killed);
+            let snapshot = j.snapshot();
+            j.notice = if skip_notice {
+                NoticePhase::Done
+            } else {
+                NoticePhase::Pending(snapshot.clone())
+            };
             let event = j.published.then(|| JobEventPayload {
                 session_id: j.owner.session_id.clone(),
-                job: j.snapshot(),
+                job: snapshot,
+                cause: Some(cause),
+                awaited: j.direct_waiters != 0,
             });
             if (!j.published || j.silenced) && !result.orphaned {
                 st.jobs.remove(id);
@@ -615,6 +824,25 @@ impl JobRegistry {
         Ok((j.snapshot(), page))
     }
 
+    pub fn begin_direct_wait(
+        self: &Arc<Self>,
+        owner: &OwnerToken,
+        id: &str,
+    ) -> Result<DirectWaitGuard, String> {
+        let mut st = self.state.lock().unwrap();
+        st.validate(owner)?;
+        let job = st
+            .jobs
+            .get_mut(id)
+            .filter(|job| job.visible_to(owner))
+            .ok_or("job.not_found")?;
+        job.direct_waiters += 1;
+        Ok(DirectWaitGuard {
+            registry: Arc::clone(self),
+            job_id: id.to_owned(),
+        })
+    }
+
     pub async fn wait(
         &self,
         owner: &OwnerToken,
@@ -638,7 +866,7 @@ impl JobRegistry {
             let pending = agent
                 .as_ref()
                 .is_some_and(|a| a.has_pending_steer(&owner.session_id));
-            {
+            let done = {
                 let st = self.state.lock().unwrap();
                 let j = st.visible(owner, id)?;
                 let term = j.status.is_terminal();
@@ -662,19 +890,22 @@ impl JobRegistry {
                 } else {
                     None
                 };
-                if let Some(reason) = reason {
+                reason.map(|reason| {
                     let page = j
                         .log
                         .read(offset, limit, term)
                         .map_err(|e| format!("job.{e}"))?;
-                    return Ok(WaitOutcome {
+                    Ok::<_, String>(WaitOutcome {
                         snapshot: j.snapshot(),
                         page,
                         reason,
                         hit,
                         blocked,
-                    });
-                }
+                    })
+                })
+            };
+            if let Some(outcome) = done {
+                return outcome;
             }
             blocked = true;
             let _ = tokio::time::timeout_at(deadline, notified).await;
@@ -688,43 +919,204 @@ impl JobRegistry {
         self.change.notify_waiters();
     }
 
-    pub fn take_pending_notices(&self, session: &Arc<Session>) -> String {
-        let mut st = self.state.lock().unwrap();
-        let Some(s) = st
-            .sessions
-            .get(&session.id)
-            .filter(|s| !s.closing && s.session.ptr_eq(&Arc::downgrade(session)))
-        else {
-            return String::new();
+    pub fn acknowledge_terminal(&self, owner: &OwnerToken, id: &str) {
+        let _gate = self
+            .notice_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let message = {
+            let mut st = self.state.lock().unwrap();
+            if let Some(job) = st.jobs.get_mut(id) {
+                if !job.visible_to(owner) || !job.status.is_terminal() {
+                    return;
+                }
+                if matches!(job.notice, NoticePhase::Pending(_)) {
+                    job.notice = NoticePhase::Done;
+                }
+            }
+            pending_message_for_job(&st, id)
         };
-        let generation = s.generation;
-        let mut notes = Vec::new();
-        for j in st
-            .jobs
-            .values_mut()
-            .filter(|j| j.owner.generation == generation && j.notice_pending)
+        if let Some((sid, message_id)) = message
+            && let Some(agent_loop) = self.ctx.get::<AgentLoop>("agentLoop")
         {
-            notes.push((j.sort_seq, format_notice(&j.snapshot())));
-            j.notice_pending = false;
-        }
-        notes.sort_by_key(|(seq, _)| *seq);
-        let mut text = String::new();
-        for (_, line) in notes {
-            if text.len() + line.len() + 1 > 2048 {
-                break;
-            }
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(&line);
-        }
-        text
-    }
-    pub fn mark_delivered(&self, id: &str) {
-        if let Some(j) = self.state.lock().unwrap().jobs.get_mut(id) {
-            j.notice_pending = false;
+            agent_loop.remove_inbox_message(&sid, &message_id);
         }
     }
+
+    pub fn on_inbox_claimed(&self, session_id: &str, message_id: &str, is_user: bool) {
+        let mut st = self.state.lock().unwrap();
+        if is_user && let Some(session) = st.sessions.get_mut(session_id) {
+            session.spent_wakes = 0;
+        }
+        if let Some(notice) = st.pending_notices.remove(message_id) {
+            st.notice_for_job.remove(&notice.job_id);
+        }
+    }
+
+    pub fn on_inbox_discarded(&self, _session_id: &str, message_ids: &[String]) {
+        let mut st = self.state.lock().unwrap();
+        for message_id in message_ids {
+            let Some(notice) = st.pending_notices.remove(message_id) else {
+                continue;
+            };
+            st.notice_for_job.remove(&notice.job_id);
+            if notice.wake_claimed
+                && let Some(session) = st.sessions.get_mut(&notice.session_id)
+            {
+                session.spent_wakes = session.spent_wakes.saturating_sub(1);
+            }
+        }
+    }
+
+    pub fn reset_wake_budget(&self, session: &Arc<Session>) {
+        let weak = Arc::downgrade(session);
+        let mut st = self.state.lock().unwrap();
+        if let Some(state) = st.sessions.get_mut(&session.id)
+            && state.session.ptr_eq(&weak)
+        {
+            state.spent_wakes = 0;
+        }
+    }
+
+    fn claim_wake_for_message(&self, session_id: &str, job_id: &str) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if st.closing || st.notify_mode != JobNotificationMode::Wakeup {
+            return false;
+        }
+        let max_consecutive_wakes = st.max_consecutive_wakes;
+        let claimed = {
+            let Some(session) = st.sessions.get_mut(session_id) else {
+                return false;
+            };
+            if session.closing
+                || session.session.strong_count() == 0
+                || max_consecutive_wakes.is_some_and(|max| session.spent_wakes >= max)
+            {
+                false
+            } else {
+                session.spent_wakes = session.spent_wakes.saturating_add(1);
+                true
+            }
+        };
+        if claimed
+            && let Some(message_id) = st.notice_for_job.get(job_id).cloned()
+            && let Some(notice) = st.pending_notices.get_mut(&message_id)
+        {
+            notice.wake_claimed = true;
+        }
+        claimed
+    }
+
+    pub(crate) fn deliver_notice(&self, job_id: &str) {
+        let _gate = self
+            .notice_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let (message, message_id, session_id) = {
+            let mut st = self.state.lock().unwrap();
+            let Some(job) = st.jobs.get(job_id) else {
+                return;
+            };
+            let allowed =
+                st.notify_mode != JobNotificationMode::Off && st.validate(&job.owner).is_ok();
+            let inline_output_bytes = st.inline_output_bytes;
+            let Some(job) = st.jobs.get_mut(job_id) else {
+                return;
+            };
+            if !allowed {
+                job.notice = NoticePhase::Done;
+                return;
+            }
+            let NoticePhase::Pending(snapshot) = &job.notice else {
+                return;
+            };
+            if job.direct_waiters != 0 {
+                return;
+            }
+            let output = job.log.inline_output(inline_output_bytes);
+            let text = format_notice(snapshot, output.as_deref());
+            let message = InboxMessage::plugin(
+                "background-jobs",
+                Some(format!("job {} {}", snapshot.id, snapshot.status.as_str())),
+                text,
+            );
+            let message_id = message.id.clone();
+            let session_id = job.owner.session_id.clone();
+            job.notice = NoticePhase::Sending;
+            st.notice_for_job
+                .insert(job_id.to_owned(), message_id.clone());
+            st.pending_notices.insert(
+                message_id.clone(),
+                PendingNotice {
+                    session_id: session_id.clone(),
+                    job_id: job_id.to_owned(),
+                    wake_claimed: false,
+                },
+            );
+            (message, message_id, session_id)
+        };
+        let result = self
+            .ctx
+            .get::<AgentLoop>("agentLoop")
+            .ok_or_else(|| "agentLoop unavailable".to_owned())
+            .and_then(|agent_loop| {
+                agent_loop
+                    .inject_or_followup(&session_id, message, || {
+                        self.claim_wake_for_message(&session_id, job_id)
+                    })
+                    .map_err(|err| err.to_string())
+            });
+        // Once handed off, pending_notices owns the delivery until claim or discard.
+        let mut st = self.state.lock().unwrap();
+        if let Some(job) = st.jobs.get_mut(job_id) {
+            job.notice = NoticePhase::Done;
+        }
+        if let Err(err) = result {
+            st.notice_for_job.remove(job_id);
+            st.pending_notices.remove(&message_id);
+            drop(st);
+            self.ctx
+                .logger_named("jobs")
+                .debug(format!("job {job_id}: notification not delivered: {err}"));
+        }
+    }
+
+    fn suppress_session_notices_locked(
+        st: &mut RegistryState,
+        session_id: &str,
+        generation: Option<u64>,
+    ) -> Vec<(String, String)> {
+        let mut removed = Vec::new();
+        let message_ids: Vec<String> = st
+            .pending_notices
+            .iter()
+            .filter(|(_, notice)| {
+                notice.session_id == session_id
+                    && generation.is_none_or(|generation| {
+                        st.jobs
+                            .get(&notice.job_id)
+                            .is_none_or(|job| job.owner.generation == generation)
+                    })
+            })
+            .map(|(message_id, _)| message_id.clone())
+            .collect();
+        for message_id in message_ids {
+            if let Some(notice) = st.pending_notices.remove(&message_id) {
+                st.notice_for_job.remove(&notice.job_id);
+
+                removed.push((notice.session_id, message_id));
+            }
+        }
+        for job in st.jobs.values_mut().filter(|job| {
+            job.owner.session_id == session_id
+                && generation.is_none_or(|generation| job.owner.generation == generation)
+        }) {
+            job.notice = NoticePhase::Done;
+        }
+        removed
+    }
+
     pub fn purge_expired(&self) {
         Self::purge_locked(&mut self.state.lock().unwrap());
     }
@@ -733,6 +1125,8 @@ impl JobRegistry {
         st.jobs.retain(|_, j| {
             j.status == JobStatus::Orphaned
                 || !j.status.is_terminal()
+                || j.notice.retains_job()
+                || j.direct_waiters != 0
                 || j.finished_instant
                     .is_none_or(|t| now.saturating_duration_since(t) < TERMINAL_RETENTION)
         });
@@ -756,13 +1150,23 @@ impl JobRegistry {
         for (id, _, key) in terminal.iter().rev() {
             let count = per_session.entry(key.clone()).or_default();
             *count += 1;
-            if *count > MAX_TERMINAL_PER_SESSION {
+            let protected = st
+                .jobs
+                .get(id)
+                .is_some_and(|j| j.notice.retains_job() || j.direct_waiters != 0);
+            if *count > MAX_TERMINAL_PER_SESSION && !protected {
                 remove.insert(id.clone());
             }
         }
         if terminal.len() > MAX_TERMINAL_HOST {
             for (id, _, _) in &terminal[..terminal.len() - MAX_TERMINAL_HOST] {
-                remove.insert(id.clone());
+                let protected = st
+                    .jobs
+                    .get(id)
+                    .is_some_and(|j| j.notice.retains_job() || j.direct_waiters != 0);
+                if !protected {
+                    remove.insert(id.clone());
+                }
             }
         }
         let total: usize = st.jobs.values().map(|j| j.log.retained_bytes()).sum();
@@ -773,6 +1177,9 @@ impl JobRegistry {
                     break;
                 }
                 if let Some(j) = st.jobs.get(id) {
+                    if j.notice.retains_job() || j.direct_waiters != 0 {
+                        continue;
+                    }
                     remaining = remaining.saturating_sub(j.log.retained_bytes());
                     remove.insert(id.clone());
                 }
@@ -785,11 +1192,18 @@ impl JobRegistry {
     }
 
     fn retire_locked(st: &mut RegistryState, generation: u64) {
+        for (owner, stop) in st.foreground.values() {
+            if owner.generation == generation {
+                stop.cancel();
+            }
+        }
         st.jobs.retain(|_, j| {
             if j.owner.generation != generation {
                 return true;
             }
             j.silenced = true;
+            j.teardown = true;
+            j.notice = NoticePhase::Done;
             j.stop(StopReason::Killed);
             j.occupies_capacity()
         });
@@ -797,6 +1211,11 @@ impl JobRegistry {
     }
 
     pub fn retire_session(&self, sid: &str, store: &mizar_session::SessionStore) {
+        let _gate = self
+            .notice_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut removed_messages = Vec::new();
         let mut st = self.state.lock().unwrap();
         if let Some(current) = st.sessions.get(sid)
             && store
@@ -806,14 +1225,25 @@ impl JobRegistry {
             return;
         }
         if let Some(old) = st.sessions.remove(sid) {
+            removed_messages =
+                Self::suppress_session_notices_locked(&mut st, sid, Some(old.generation));
             Self::retire_locked(&mut st, old.generation);
         }
         drop(st);
+        for (session_id, message_id) in removed_messages {
+            if let Some(agent_loop) = self.ctx.get::<AgentLoop>("agentLoop") {
+                let _ = agent_loop.remove_inbox_message(&session_id, &message_id);
+            }
+        }
         self.change.notify_waiters();
     }
 
     pub(crate) async fn shutdown_session(&self, session: &Arc<Session>) -> Result<(), String> {
-        let generation = {
+        let gate = self
+            .notice_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (generation, removed_messages) = {
             let mut st = self.state.lock().unwrap();
             let state = st
                 .sessions
@@ -827,12 +1257,22 @@ impl JobRegistry {
                 .values_mut()
                 .filter(|j| j.owner.generation == generation)
             {
+                j.teardown = true;
+                j.notice = NoticePhase::Done;
                 j.stop(StopReason::Killed);
             }
-            generation
+            let removed_messages =
+                Self::suppress_session_notices_locked(&mut st, &session.id, Some(generation));
+            (generation, removed_messages)
         };
+        if let Some(agent_loop) = self.ctx.get::<AgentLoop>("agentLoop") {
+            for (session_id, message_id) in removed_messages {
+                let _ = agent_loop.remove_inbox_message(&session_id, &message_id);
+            }
+        }
+        drop(gate);
         self.change.notify_waiters();
-        let result = self.drain(|j| j.owner.generation == generation).await;
+        let result = self.drain(|owner| owner.generation == generation).await;
         if result.is_err() {
             self.reopen(session);
         }
@@ -855,45 +1295,74 @@ impl JobRegistry {
             let mut st = self.state.lock().unwrap();
             st.producers.remove(&id);
             for j in st.jobs.values_mut().filter(|j| j.owner.producer == id) {
+                j.teardown = true;
                 j.stop(StopReason::Killed);
             }
         }
-        let _ = self.drain(|j| j.owner.producer == id).await;
+        let _ = self.drain(|owner| owner.producer == id).await;
     }
 
     pub(crate) async fn shutdown(&self) {
-        {
+        let gate = self
+            .notice_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let removed_messages = {
             let mut st = self.state.lock().unwrap();
             st.closing = true;
             for j in st.jobs.values_mut() {
+                j.teardown = true;
+                j.notice = NoticePhase::Done;
                 j.stop(StopReason::Killed);
             }
+            let messages: Vec<(String, String)> = st
+                .pending_notices
+                .drain()
+                .map(|(message_id, notice)| (notice.session_id, message_id))
+                .collect();
+            st.notice_for_job.clear();
+            messages
+        };
+        if let Some(agent_loop) = self.ctx.get::<AgentLoop>("agentLoop") {
+            for (session_id, message_id) in removed_messages {
+                let _ = agent_loop.remove_inbox_message(&session_id, &message_id);
+            }
         }
+        drop(gate);
         let _ = self.drain(|_| true).await;
     }
 
-    async fn drain(&self, belongs: impl Fn(&JobEntry) -> bool) -> Result<(), String> {
+    async fn drain(&self, belongs: impl Fn(&OwnerToken) -> bool) -> Result<(), String> {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(2450);
         loop {
             let notified = self.change.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let remaining: Vec<_> = self
-                .state
-                .lock()
-                .unwrap()
-                .jobs
-                .values()
-                .filter(|j| belongs(j) && j.occupies_capacity())
-                .map(|j| (j.id.clone(), j.status))
-                .collect();
-            if remaining.is_empty() {
+            let (remaining, foreground) = {
+                let st = self.state.lock().unwrap();
+                let remaining: Vec<_> = st
+                    .jobs
+                    .values()
+                    .filter(|j| belongs(&j.owner) && j.occupies_capacity())
+                    .map(|j| (j.id.clone(), j.status))
+                    .collect();
+                let mut foreground = 0;
+                for (owner, stop) in st.foreground.values() {
+                    if belongs(owner) {
+                        stop.cancel();
+                        foreground += 1;
+                    }
+                }
+                (remaining, foreground)
+            };
+            if remaining.is_empty() && foreground == 0 {
                 return Ok(());
             }
             if tokio::time::Instant::now() >= deadline
-                || remaining.iter().all(|(_, s)| *s == JobStatus::Orphaned)
+                || (foreground == 0 && remaining.iter().all(|(_, s)| *s == JobStatus::Orphaned))
             {
-                let msg = format!("job cleanup unconfirmed: {remaining:?}");
+                let msg =
+                    format!("job cleanup unconfirmed: {remaining:?}, foreground={foreground}");
                 self.ctx.logger().warn(&msg);
                 return Err(msg);
             }
@@ -901,19 +1370,50 @@ impl JobRegistry {
         }
     }
 }
-fn format_notice(snapshot: &JobSnapshot) -> String {
+
+fn pending_message_for_job(st: &RegistryState, job_id: &str) -> Option<(String, String)> {
+    let message_id = st.notice_for_job.get(job_id)?;
+    let notice = st.pending_notices.get(message_id)?;
+    Some((notice.session_id.clone(), message_id.clone()))
+}
+
+fn format_notice(snapshot: &JobSnapshot, output: Option<&str>) -> String {
     let result = match (&snapshot.signal, snapshot.exit_code) {
         (Some(sig), _) => format!("signal={sig}"),
         (None, Some(code)) => format!("exit={code}"),
         (None, None) => "exit=unknown".to_string(),
     };
-    format!(
-        "[job] {} {} {} dur={}ms",
+    let mut text = format!(
+        "[background job] id={} kind={} label={} status={} {} duration_ms={} output_bytes={}",
         snapshot.id,
+        snapshot.kind,
+        snapshot.label,
         snapshot.status.as_str(),
         result,
-        snapshot.duration_ms
-    )
+        snapshot.duration_ms,
+        snapshot.output_bytes,
+    );
+    if snapshot.output_incomplete {
+        text.push_str(" output_incomplete=true");
+    }
+    if snapshot.earliest_offset > 0 {
+        text.push_str(&format!(" earliest_offset={}", snapshot.earliest_offset));
+    }
+    match output {
+        Some(output) if !output.is_empty() && !snapshot.output_incomplete => {
+            text.push_str("\noutput:\n");
+            text.push_str(output);
+        }
+        Some(output) if output.is_empty() && !snapshot.output_incomplete => {}
+        _ if snapshot.output_bytes > 0
+            || snapshot.output_incomplete
+            || snapshot.earliest_offset > 0 =>
+        {
+            text.push_str("\nUse job.read to inspect output.");
+        }
+        _ => {}
+    }
+    text
 }
 
 fn now_unix_ms() -> u64 {

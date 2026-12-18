@@ -63,10 +63,15 @@ struct Bucket {
 
 impl Bucket {
     fn read_sidecar(path: &Path) -> HashMap<String, IndexedFile> {
-        fs::read(path)
+        let mut files: HashMap<String, IndexedFile> = fs::read(path)
             .ok()
             .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Earlier sidecars omitted turn outcomes. Rebuild only the affected child summaries.
+        files.retain(|_, file| {
+            !file.summary.header.is_subagent() || file.summary.last_turn_seq != 0
+        });
+        files
     }
 
     fn refresh_sidecar(&mut self, dir: &Path) {
@@ -398,6 +403,13 @@ impl DirectoryIndex {
                 by_id.insert(h.id.clone(), h.clone());
             }
         })?;
+        by_id.retain(|_, h| {
+            if let Some(owner_id) = query.owner_session_id.as_deref() {
+                h.owner_session_id.as_deref() == Some(owner_id)
+            } else {
+                query.include_subagents || !h.is_subagent()
+            }
+        });
         if let Some(cwd) = query.cwd.as_deref().map(str::trim) {
             let canon = canonicalize_cwd(cwd);
             let mut matches = HashMap::new();

@@ -132,6 +132,17 @@ impl ActionCtx<'_> {
             AppAction::StopJob(id) => {
                 super::background_jobs::stop(self.ctx, self.active_session, self.app, &id)
             }
+            AppAction::RecallPrompt(id) => self.recall_prompt(&id),
+            AppAction::DiscardPrompt(id) => self.discard_prompt(&id),
+            AppAction::PromotePrompt(id) => self.promote_prompt(&id),
+            AppAction::Task(cmd) => {
+                self.active_session.record_selection(
+                    self.app.provider.clone(),
+                    self.app.model.clone(),
+                    self.app.reasoning_effort,
+                );
+                super::tasks::execute(self.ctx, &self.active_session.id, self.app, cmd);
+            }
             AppAction::CancelRun => self.cancel_run(),
             AppAction::OpenExternalEditor => self.open_external_editor().await,
             AppAction::CompactSession(focus) => self.compact_session(focus),

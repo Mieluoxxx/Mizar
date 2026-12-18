@@ -42,6 +42,8 @@ pub use workspace_cache::{
 };
 
 pub const PLUGIN_FILE_MENTIONS: &str = "file-mentions";
+pub const PLUGIN_SUBAGENT: &str = "subagent";
+pub const PLUGIN_SCHEDULE: &str = "schedule";
 pub const PLUGIN_LOCAL_BASH: &str = "local-bash";
 pub const PLUGIN_APPROVAL_GATE: &str = "approval-gate";
 pub const PLUGIN_TUI: &str = "tui";
@@ -57,6 +59,8 @@ pub const PLUGIN_TUI_CLIPBOARD: &str = "tui-clipboard";
 pub struct HostExtensionFlags {
     pub file_mentions: bool,
     pub local_bash: bool,
+    pub subagent: bool,
+    pub schedule: bool,
     pub approval_gate: bool,
     pub tui: bool,
     pub tui_emphasis: bool,
@@ -72,6 +76,8 @@ impl Default for HostExtensionFlags {
         Self {
             file_mentions: true,
             local_bash: true,
+            subagent: true,
+            schedule: true,
             approval_gate: true,
             tui: true,
             tui_emphasis: true,
@@ -91,9 +97,13 @@ impl HostExtensionFlags {
             match raw.trim() {
                 PLUGIN_FILE_MENTIONS => flags.file_mentions = false,
                 PLUGIN_LOCAL_BASH => flags.local_bash = false,
+                PLUGIN_SUBAGENT => flags.subagent = false,
+                PLUGIN_SCHEDULE => flags.schedule = false,
                 PLUGIN_APPROVAL_GATE => flags.approval_gate = false,
                 PLUGIN_TUI => {
                     flags.tui = false;
+                    flags.subagent = false;
+                    flags.schedule = false;
                     flags.tui_emphasis = false;
                     flags.tui_side_panel = false;
                     flags.tui_timeline_rail = false;

@@ -36,6 +36,7 @@ pub(super) fn stop(ctx: &Context, session: &Arc<Session>, app: &mut AppState, id
 }
 
 pub(super) fn refresh(ctx: &Context, session: &Arc<Session>, app: &mut AppState) {
+    super::tasks::refresh(ctx, &session.id, app);
     let Some((registry, owner)) = access(ctx, session) else {
         app.overlay.jobs = Default::default();
         return;

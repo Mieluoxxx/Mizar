@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -204,30 +204,60 @@ pub fn map_turn_end_reason(reason: &TurnEndReason) -> schema::StopReason {
     }
 }
 
+struct PendingInsertion {
+    session_id: String,
+    inbox_id: Option<String>,
+    inserted: tokio::sync::oneshot::Sender<u64>,
+}
+
 #[derive(Default, Clone)]
 pub struct InsertionWaiters {
-    inner: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<u64>>>>,
-    inserted_ids: Arc<Mutex<HashSet<String>>>,
+    inner: Arc<Mutex<HashMap<String, PendingInsertion>>>,
 }
 
 impl InsertionWaiters {
-    pub fn register(&self, message_id: String) -> tokio::sync::oneshot::Receiver<u64> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.inner.lock().unwrap().insert(message_id, tx);
+    pub fn register(
+        &self,
+        session_id: &str,
+        message_id: String,
+        inbox_id: Option<String>,
+    ) -> tokio::sync::oneshot::Receiver<u64> {
+        let (inserted, rx) = tokio::sync::oneshot::channel();
+        self.inner.lock().unwrap().insert(
+            message_id,
+            PendingInsertion {
+                session_id: session_id.to_owned(),
+                inbox_id,
+                inserted,
+            },
+        );
         rx
     }
 
     pub fn notify_inserted(&self, message_id: &str, seq: u64) {
-        self.inserted_ids
-            .lock()
-            .unwrap()
-            .insert(message_id.to_owned());
-        if let Some(tx) = self.inner.lock().unwrap().remove(message_id) {
-            let _ = tx.send(seq);
+        if let Some(waiter) = self.inner.lock().unwrap().remove(message_id) {
+            let _ = waiter.inserted.send(seq);
         }
     }
 
     pub fn cancel_waiter(&self, message_id: &str) {
         self.inner.lock().unwrap().remove(message_id);
+    }
+
+    // ACP prompts awaiting insertion belong to this request. A failed turn must
+    // release their responders and cannot replay them in a later explicit prompt.
+    pub fn finish_turn(&self, session_id: &str, agent_loop: &mizar_agent_loop::AgentLoop) {
+        let pending: Vec<_> = self
+            .inner
+            .lock()
+            .unwrap()
+            .extract_if(|_, waiter| waiter.session_id == session_id)
+            .map(|(_, waiter)| waiter)
+            .collect();
+        for waiter in pending {
+            if let Some(id) = waiter.inbox_id {
+                agent_loop.remove_inbox_message(session_id, &id);
+            }
+        }
     }
 }

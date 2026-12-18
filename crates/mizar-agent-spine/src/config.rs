@@ -198,22 +198,29 @@ fn apply_if_some<T>(dst: &mut T, src: Option<T>) {
     }
 }
 
+#[cfg(feature = "coding")]
+impl JobsSettings {
+    pub fn apply_to(&self, dst: &mut mizar_jobs::JobsConfig) {
+        apply_if_some(&mut dst.enabled, self.enabled);
+        apply_if_some(
+            &mut dst.notify,
+            self.notify
+                .as_deref()
+                .and_then(mizar_jobs::JobNotificationMode::parse),
+        );
+        apply_if_some(&mut dst.promote_on_timeout, self.promote_on_timeout);
+        apply_if_some(&mut dst.max_consecutive_wakes, self.max_consecutive_wakes);
+        apply_if_some(&mut dst.inline_output_bytes, self.inline_output_bytes);
+    }
+}
+
 impl LoadedMizarConfig {
     #[cfg(feature = "coding")]
     pub(crate) fn apply_jobs(&self, spine: &mut AgentSpineConfig) {
         if let Some(jobs) = &self.settings.jobs
             && let Some(dst) = spine.jobs.as_mut()
         {
-            if let Some(enabled) = jobs.enabled {
-                dst.enabled = enabled;
-            }
-            if let Some(mode) = jobs
-                .notify
-                .as_deref()
-                .and_then(mizar_jobs::JobNotificationMode::parse)
-            {
-                dst.notify = mode;
-            }
+            jobs.apply_to(dst);
         }
     }
 

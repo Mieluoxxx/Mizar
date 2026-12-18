@@ -98,7 +98,9 @@ impl AppState {
         self.touched_files.clear();
         self.anomalies.clear();
         self.overlay.jobs = Default::default();
-        self.queue.clear();
+        self.wake_source = None;
+        self.close_prompt_selector();
+        self.overlay.tasks = Default::default();
         self.activity = ActivityState::Idle;
         self.always_allowed_tools.clear();
         self.selection.clear();
@@ -107,7 +109,6 @@ impl AppState {
         self.dismissed_mention = None;
         self.last_turn_end_reason = None;
         self.can_resume_interrupted_turn = false;
-        self.pending_steers = 0;
         self.interrupted_draft_start = None;
         self.failed_draft_tool_ids.clear();
         self.last_step_outcome = None;
@@ -309,7 +310,49 @@ impl AppState {
     }
 }
 
-fn summarize_context_notice_for_replay(source: &str, text: &str) -> String {
+pub(crate) fn summarize_context_notice_for_replay(source: &str, text: &str) -> String {
+    if source == "background-jobs" {
+        let header = text.split("\noutput:").next().unwrap_or(text);
+        if let Some((prefix, rest)) = header.rsplit_once(" status=") {
+            let label = prefix.split_once(" label=").map_or("bash", |(_, cmd)| cmd);
+            let label =
+                truncate_display(&label.split_whitespace().collect::<Vec<_>>().join(" "), 64);
+            let mut fields = rest.split_whitespace();
+            let status = fields.next().unwrap_or("");
+            let exit = fields.next().unwrap_or("");
+            let ms = fields
+                .next()
+                .and_then(|v| v.strip_prefix("duration_ms="))
+                .and_then(|n| n.parse::<f64>().ok())
+                .unwrap_or_default();
+            let state = match status {
+                "completed" => ui_text("✓ 后台任务完成", "✓ Job finished"),
+                "killed" => ui_text("■ 后台任务已停止", "■ Job stopped"),
+                "timed_out" => ui_text("后台任务超时", "Job timed out"),
+                _ => ui_text("✗ 后台任务失败", "✗ Job failed"),
+            };
+            return format!("{state} · {label} · {:.1}s · {exit}", ms / 1000.0);
+        }
+    }
+    if source == "schedule" || source == "subagent" {
+        let label = match source {
+            "schedule" => ui_text("◷ 定时提醒", "◷ Reminder"),
+            _ if text.starts_with("[subagent failed]") => ui_text("✗ 子代理失败", "✗ Agent failed"),
+            _ => ui_text("✓ 子代理报告", "✓ Agent report"),
+        };
+        let header = text.lines().next().unwrap_or("");
+        let title = header.split_once("] ").map_or(header, |(_, s)| s);
+        if source == "subagent"
+            && let Some(report) = text.lines().skip(2).find(|line| !line.trim().is_empty())
+        {
+            return format!(
+                "{label} · {}\n{}",
+                truncate_display(title, 74),
+                truncate_display(report.trim(), 96)
+            );
+        }
+        return format!("{label} · {}", truncate_display(title, 90));
+    }
     if source == "skill-catalog" {
         return ui_text(
             "[skill-catalog] 已加载可用技能目录",

@@ -3,6 +3,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use cordis::Context;
+use mizar_agent_loop::AgentLoopContextExt;
 use mizar_client::approval::ApprovalSnapshot;
 use mizar_client::events::{LoopClientMsg, RunController};
 use mizar_client::workspace::collect_user_skill_names;
@@ -209,7 +210,9 @@ pub(super) async fn run_event_loop(
                             if id == active_session.id || !sessions.get_loaded(&id).is_some_and(|s| weak.ptr_eq(&Arc::downgrade(&s))) {
                                 continue;
                             }
-                            if runtime.as_ref().is_some_and(|rt| rt.has_jobs(&id)) {
+                            if super::tasks::has_pending(ctx,&id) || runtime.as_ref().is_some_and(|rt| rt.has_jobs(&id))
+                                || ctx.agent_loop().is_ok_and(|agent| agent.needs_residency(&id))
+                            {
                                 deferred.insert(id, weak);
                             } else if let Err(err) = mizar_jobs::unload_session_with_jobs(ctx, &sessions, &id).await {
                                 app.push_notice(NoticeLevel::Error, ui_format!(
@@ -290,7 +293,7 @@ pub(super) async fn run_event_loop(
                     super::background_jobs::refresh(ctx, active_session, app);
                     (AppAction::None, true)
                 }
-                _ = job_tick.tick(), if !terminal_suspended && app.overlay.jobs_open() => {
+                _ = job_tick.tick(), if !terminal_suspended && (app.overlay.jobs_open() || app.overlay.tasks_open()) => {
                     super::background_jobs::refresh(ctx, active_session, app);
                     (AppAction::None, true)
                 }
@@ -334,7 +337,7 @@ pub(super) async fn run_event_loop(
                     let ticked = app.metrics.reveal.tick();
                     (AppAction::None, ticked || app.metrics.effort_ignition_at.is_some())
                 }
-                _ = spinner_tick.tick(), if !terminal_suspended && (app.is_running_activity() || app.overlay.jobs.running() > 0 || (!app.terminal_focused && (app.metrics.reveal.has_pending() || app.metrics.effort_ignition_at.is_some()))) => {
+                _ = spinner_tick.tick(), if !terminal_suspended && (app.is_running_activity() || app.overlay.jobs.running() > 0 || app.overlay.tasks.running()>0 || (!app.terminal_focused && (app.metrics.reveal.has_pending() || app.metrics.effort_ignition_at.is_some()))) => {
                     let mut dirty = false;
                     if app.is_running_activity() || app.overlay.jobs.running() > 0 {
                         app.metrics.spinner_tick = app.metrics.spinner_tick.wrapping_add(1);
@@ -386,8 +389,9 @@ pub(super) async fn run_event_loop(
                 let has_jobs = ctx
                     .get::<mizar_jobs::JobsRuntime>(mizar_jobs::SERVICE_JOBS)
                     .is_some_and(|rt| rt.has_jobs(&id));
+                let keep_loaded = has_jobs || super::tasks::has_pending(ctx,&id) || ctx.agent_loop().is_ok_and(|agent| agent.needs_residency(&id));
                 deferred.remove(&active_session.id);
-                if has_jobs {
+                if keep_loaded {
                     if let Some(old)=sessions.get_loaded(&id) {
                         deferred.insert(id, Arc::downgrade(&old));
                     }

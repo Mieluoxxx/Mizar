@@ -18,81 +18,174 @@ use crate::theme::{Theme, mix_oklab};
 use crate::app::IGNITION_DURATION;
 
 pub(super) fn render_queued_strip(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let Some(queue) = app.prompts() else { return };
+    let items = queue.items();
     let theme = &app.theme;
-    let items = app.queue.items();
-    let count = items.len();
-    let selected = app.queue.selected_id();
-
-    let mut lines: Vec<Line<'_>> = Vec::with_capacity(area.height as usize);
-    if selected.is_none() {
-        let hint = truncate_display(&items[0].text, avail_of(area, 16));
-        lines.push(Line::from(vec![
-            Span::styled(
-                ui_format!(" ↳ 队列({count}) ", " Queue ({count}) "),
-                Style::default()
-                    .fg(theme.warning)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
+    let selected = queue
+        .selected_id()
+        .and_then(|id| items.iter().position(|m| m.id == id));
+    let width = area.width as usize;
+    let mut lines = Vec::new();
+    if let Some(index) = selected {
+        if area.height > 1 {
+            lines.push(Line::styled(
                 ui_format!(
-                    "{hint}  ↑ 选择 · Alt+↑ 直接撤回",
-                    "{hint}  Up: select · Alt+Up: recall"
+                    " 待发送消息  {} / {}",
+                    " Pending messages  {} / {}",
+                    index + 1,
+                    items.len()
                 ),
                 Style::default().fg(theme.text_muted),
-            ),
-        ]));
-    } else {
-        let marker = ui_format!(" ↳ 队列({count}) ", " Queue ({count}) ");
-        let help = ui_text(
-            " ↑↓ 选择 · ⏎ 编辑 · Alt+↑ 直接撤 · Del 丢弃 · Esc 关闭 ",
-            " Up/Down: select · Enter: edit · Alt+Up: recall · Del: drop · Esc: close ",
-        );
-        let mut header = vec![Span::styled(
-            marker.clone(),
-            Style::default()
-                .fg(theme.warning)
-                .add_modifier(Modifier::BOLD),
-        )];
-        if area.width as usize > marker.chars().count() + help.chars().count() {
-            header.push(Span::styled(help, Style::default().fg(theme.text_dim)));
+            ));
         }
-        lines.push(Line::from(header));
-
-        let visible = area.height.saturating_sub(1).min(3) as usize;
-        let sel_index = items
-            .iter()
-            .position(|item| Some(item.id) == selected)
-            .unwrap_or(0);
-        let start = sel_index.saturating_sub(visible.saturating_sub(1));
-        let end = (start + visible).min(count);
-        for (offset, item) in items[start..end].iter().enumerate() {
-            let index = start + offset;
-            let is_current = Some(item.id) == selected;
-            let marker = if is_current { " ❯ " } else { "   " };
-            let prefix = format!("{marker}{}. ", index + 1);
-            let body = truncate_display(&item.text, avail_of(area, prefix.chars().count() + 1));
-            let style = if is_current {
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD)
+        let limit = area.height as usize - lines.len();
+        let start = index
+            .saturating_sub(1)
+            .min(items.len().saturating_sub(limit))
+            .max((index + 1).saturating_sub(limit));
+        for (i, item) in items.iter().enumerate().skip(start).take(limit) {
+            let marker = if item.next_step { "⚡" } else { "↳ " };
+            let label = format!(
+                " {} {marker}  {}",
+                if i == index { "❯" } else { " " },
+                truncate_display(&item.text, width.saturating_sub(7))
+            );
+            lines.push(Line::styled(
+                label,
+                if i == index {
+                    Style::default()
+                        .fg(theme.text)
+                        .bg(theme.selection_bg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.text_muted)
+                },
+            ));
+        }
+    } else {
+        for step in [true, false] {
+            let mut lane = items.iter().filter(|m| m.next_step == step);
+            let Some(first) = lane.next() else { continue };
+            let count = 1 + lane.count();
+            let (label, fg) = if step {
+                (ui_text("⚡ 插话", "⚡ Steer"), theme.accent)
             } else {
-                Style::default().fg(theme.text_muted)
+                (ui_text("↳ 下一轮", "↳ Next"), theme.warning)
             };
+            let prefix = format!(" {label} {count}   ");
+            let hint = if width >= 42 && lines.is_empty() {
+                ui_text("↑ 查看 ", "↑ View ")
+            } else {
+                ""
+            };
+            let remaining = width.saturating_sub(display_width(&prefix) + display_width(hint));
+            let text = truncate_display(&first.text, remaining);
+            let pad = " ".repeat(remaining.saturating_sub(display_width(&text)));
             lines.push(Line::from(vec![
-                Span::styled(prefix, style),
-                Span::styled(body, style),
+                Span::styled(prefix, Style::default().fg(fg)),
+                Span::styled(text, Style::default().fg(theme.text_muted)),
+                Span::raw(pad),
+                Span::styled(hint, Style::default().fg(theme.text_dim)),
             ]));
         }
     }
-
-    let buf = frame.buffer_mut();
-    for (row, line) in lines.iter().enumerate().take(area.height as usize) {
-        buf.set_line(area.x, area.y + row as u16, line, area.width);
+    for (i, line) in lines.iter().take(area.height as usize).enumerate() {
+        frame
+            .buffer_mut()
+            .set_line(area.x, area.y + i as u16, line, area.width);
     }
 }
 
-fn avail_of(area: Rect, reserved: usize) -> usize {
-    (area.width as usize).saturating_sub(reserved)
+pub(super) fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &mut AppState) {
+    let spinner = BRAILLE_SPINNER[app.metrics.spinner_tick % BRAILLE_SPINNER.len()];
+    let agents = app.overlay.tasks.running();
+    let jobs = app.overlay.jobs.running();
+    let timers = app.overlay.tasks.schedules.len();
+    let results = app.active_background_pending_count();
+    let pending_kind = app.inbox.get(&app.session_id).and_then(|inbox| {
+        let mut sources = inbox.background.values().map(|(k, _)| k.as_str());
+        let first = sources.next()?;
+        sources.all(|s| s == first).then_some(first)
+    });
+    let pending_label = match pending_kind {
+        Some("schedule") => ui_text("条提醒待处理", "reminders pending"),
+        Some("subagent") => ui_text("份报告待处理", "reports pending"),
+        _ => ui_text("条结果待处理", "pending"),
+    };
+    let compact = area.width < 76;
+    let mut x = area.x;
+    for (index, (count, long, short, icon)) in [
+        (
+            agents,
+            ui_text("个子代理", if agents == 1 { "agent" } else { "agents" }),
+            ui_text("代理", "agents"),
+            spinner,
+        ),
+        (
+            jobs,
+            ui_text("个后台任务", if jobs == 1 { "job" } else { "jobs" }),
+            ui_text("后台", "jobs"),
+            spinner,
+        ),
+        (
+            timers,
+            ui_text(
+                "个定时提醒",
+                if timers == 1 { "reminder" } else { "reminders" },
+            ),
+            ui_text("定时", "timers"),
+            "◷",
+        ),
+        (results, pending_label, ui_text("待处理", "pending"), "●"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if count == 0 {
+            continue;
+        }
+        let separator = if x == area.x {
+            " "
+        } else if compact {
+            " · "
+        } else {
+            "  ·  "
+        };
+        let label = if area.width < 40 {
+            format!("{separator}{short} {count}")
+        } else if compact {
+            format!("{separator}{icon} {short} {count}")
+        } else {
+            format!("{separator}{icon} {count} {long}")
+        };
+        let w = area
+            .right()
+            .saturating_sub(x)
+            .min(display_width(&label) as u16);
+        if w == 0 {
+            break;
+        }
+        let rect = Rect::new(x, area.y, w, 1);
+        match index {
+            0 => app.frame.agents_rect = Some(rect),
+            1 => app.frame.jobs_rect = Some(rect),
+            2 => app.frame.schedule_rect = Some(rect),
+            3 if pending_kind == Some("subagent") && agents == 0 => {
+                app.frame.agents_rect = Some(rect)
+            }
+            3 if pending_kind == Some("background-jobs") && jobs == 0 => {
+                app.frame.jobs_rect = Some(rect)
+            }
+            _ => {}
+        }
+        let color = match index {
+            0 => app.theme.accent,
+            3 => app.theme.warning,
+            _ => app.theme.text_muted,
+        };
+        frame.render_widget(Line::styled(label, Style::default().fg(color)), rect);
+        x += w;
+    }
 }
 
 pub(super) fn render_input_box(
@@ -172,10 +265,7 @@ pub(super) fn render_input_box(
                 format!(" {spinner} {detail}"),
                 Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
             ));
-            left_spans.push(Span::styled(
-                ui_text(" (Esc 取消) ", " (Esc: cancel) "),
-                Style::default().fg(theme.text_dim),
-            ));
+            left_spans.push(Span::raw(" "));
         }
         None if app.is_bash_running() => {
             left_spans.push(Span::styled(
@@ -184,23 +274,31 @@ pub(super) fn render_input_box(
                     .fg(theme.warning)
                     .add_modifier(Modifier::BOLD),
             ));
-            left_spans.push(Span::styled(
-                ui_text(" (Esc 取消) ", " (Esc: cancel) "),
-                Style::default().fg(theme.text_dim),
-            ));
+            left_spans.push(Span::raw(" "));
         }
         None => match &app.activity {
             ActivityState::Agent { retry_status, .. } => {
-                let detail = retry_status
-                    .as_deref()
-                    .unwrap_or(ui_text("生成中", "Generating"));
+                let detail =
+                    retry_status
+                        .as_deref()
+                        .unwrap_or_else(|| match app.wake_source.as_deref() {
+                            Some("background-jobs") => {
+                                ui_text("处理后台结果", "Processing job results")
+                            }
+                            Some("subagent") => ui_text("汇总子代理报告", "Reviewing agent report"),
+                            Some("schedule") => ui_text("处理定时提醒", "Handling reminder"),
+                            Some(_) => ui_text("处理通知", "Processing notification"),
+                            None => ui_text("生成中", "Generating"),
+                        });
                 left_spans.push(Span::styled(
                     format!(" {spinner} {detail}"),
                     Style::default()
                         .fg(theme.warning)
                         .add_modifier(Modifier::BOLD),
                 ));
-                if let Some(tps) = app.metrics.tps.rate() {
+                if area.width >= 76
+                    && let Some(tps) = app.metrics.tps.rate()
+                {
                     let prefix = if app.metrics.tps.is_estimated() {
                         "≈"
                     } else {
@@ -211,29 +309,7 @@ pub(super) fn render_input_box(
                         Style::default().fg(theme.info),
                     ));
                 }
-                if app.pending_steers > 0 {
-                    left_spans.push(Span::styled(
-                        ui_format!(
-                            " · {} 条插话待注入",
-                            " · {} steer pending",
-                            app.pending_steers
-                        ),
-                        Style::default()
-                            .fg(theme.accent)
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                }
-                if area.width >= 104 {
-                    left_spans.push(Span::styled(
-                        ui_text(
-                            " (Enter 排队 · Ctrl+Enter 步间插话 · Esc 暂停) ",
-                            " (Enter: queue, Ctrl+Enter: steer, Esc: stop) ",
-                        ),
-                        Style::default().fg(theme.text_dim),
-                    ));
-                } else {
-                    left_spans.push(Span::raw(" "));
-                }
+                left_spans.push(Span::raw(" "));
             }
             _ => {
                 let (status_text, status_color) = match &app.last_turn_end_reason {
@@ -265,6 +341,19 @@ pub(super) fn render_input_box(
                         .fg(status_color)
                         .add_modifier(Modifier::BOLD),
                 ));
+                if app.overlay.tasks.running() > 0
+                    && !app.can_resume_interrupted_turn
+                    && area.width >= 64
+                    && matches!(
+                        app.last_turn_end_reason,
+                        None | Some(UiTurnEndReason::Completed)
+                    )
+                {
+                    left_spans.push(Span::styled(
+                        ui_text(" · 等待子代理结果", " · Waiting for agents"),
+                        Style::default().fg(theme.text_muted),
+                    ));
+                }
                 if app.can_resume_interrupted_turn
                     && app.input.text().trim().is_empty()
                     && !app.input.has_images()
@@ -392,6 +481,8 @@ pub(super) fn render_input_box(
     let is_overlay_modal = app.overlay.is_modal();
     let is_empty = app.input.is_empty();
     let show_resume_placeholder = app.can_resume_interrupted_turn && !app.is_running_activity();
+    let maintenance =
+        app.is_bash_running() || matches!(app.activity, ActivityState::HandingOff { .. });
     let theme = &app.theme;
     let selection_geom = &mut app.frame.selection_geom;
     let layout = app.input.layout_cached(inner_w);
@@ -405,6 +496,11 @@ pub(super) fn render_input_box(
             ui_text(
                 "按 Enter 恢复中断回合，或输入新消息…",
                 "Press Enter to resume, or type a message...",
+            )
+        } else if maintenance {
+            ui_text(
+                "输入消息，将在当前操作结束后发送…",
+                "Queue a message for after this operation...",
             )
         } else {
             ui_text(
@@ -614,7 +710,51 @@ pub(super) fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &mut App
     let theme = app.theme.clone();
     let avail = area.width as usize;
 
-    let right_parts: Vec<&'static str> = if avail >= 86 {
+    let (other_sessions, _) = app.inactive_background_pending();
+    let context_keys = if app.prompts().is_some_and(|q| q.selected_id().is_some()) {
+        Some(if avail >= 66 {
+            ui_text(
+                "↑↓ 选择 · Enter 编辑 · Ctrl+Enter 插话 · Del 丢弃 · Esc 关闭",
+                "↑↓ Select · Enter Edit · Ctrl+Enter Steer · Del Drop · Esc Close",
+            )
+        } else {
+            ui_text(
+                "Enter 编辑 · Del 丢弃 · Esc 关闭",
+                "Enter Edit · Del Drop · Esc Close",
+            )
+        })
+    } else if app.is_busy() {
+        Some(if avail >= 52 {
+            ui_text(
+                "Enter 排队 · Ctrl+Enter 插话 · Esc 暂停",
+                "Enter Queue · Ctrl+Enter Steer · Esc Pause",
+            )
+        } else {
+            ui_text(
+                "Enter 排队 · Ctrl+⏎ 插话 · Esc 暂停",
+                "Enter Queue · Ctrl+⏎ Steer · Esc Stop",
+            )
+        })
+    } else if app.is_running_activity() {
+        Some(ui_text("Enter 排队 · Esc 取消", "Enter Queue · Esc Cancel"))
+    } else if app.overlay.tasks.running() > 0 {
+        Some(ui_text(
+            "/agents 查看子代理 · ? 帮助",
+            "/agents View agents · ? Help",
+        ))
+    } else if !app.overlay.tasks.schedules.is_empty() {
+        Some(ui_text(
+            "/schedule 查看提醒 · ? 帮助",
+            "/schedule Reminders · ? Help",
+        ))
+    } else {
+        None
+    };
+    let right_parts: Vec<&'static str> = if let Some(keys) = context_keys {
+        vec![keys]
+    } else if other_sessions > 0 {
+        vec![]
+    } else if avail >= 86 {
         if app.features.side_panel {
             vec![
                 ui_text("Ctrl+O 思考", "Ctrl+O Reasoning"),
@@ -638,12 +778,23 @@ pub(super) fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &mut App
         Vec::new()
     };
 
-    let right_spans: Vec<Span<'static>> = if right_parts.is_empty() {
+    let right_spans: Vec<Span<'static>> = if other_sessions > 0 && context_keys.is_none() {
+        vec![Span::styled(
+            ui_format!(
+                "● {other_sessions} 个会话待处理 · /resume ",
+                "● {other_sessions} sessions pending · /resume "
+            ),
+            Style::default().fg(theme.accent),
+        )]
+    } else if right_parts.is_empty() {
         Vec::new()
     } else {
         vec![Span::styled(
-            format!("{} ", right_parts.join(" · ")),
-            Style::default().fg(theme.text_dim),
+            truncate_display(
+                &format!("{} ", right_parts.join(" · ")),
+                avail.saturating_add(1),
+            ),
+            Style::default().fg(theme.text_muted),
         )]
     };
     let right_w = spans_display_width(&right_spans);

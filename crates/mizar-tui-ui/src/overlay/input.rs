@@ -143,6 +143,7 @@ impl OverlayState {
                 ..
             } => handle_settings_key(key, items, query, selected),
             OverlayKind::Jobs => Some(self.jobs.key(key.code)),
+            OverlayKind::Tasks(kind) => Some(self.tasks.key(*kind, key)),
             OverlayKind::Approval(ap) => handle_approval_key(key, ap),
         }
     }
@@ -153,6 +154,9 @@ impl OverlayState {
         skill_names: &[String],
     ) -> Option<OverlayAction> {
         let active = self.active.as_mut()?;
+        if let OverlayKind::Tasks(kind) = active {
+            return Some(self.tasks.mouse(*kind, mouse, &self.geometry));
+        }
         if matches!(active, OverlayKind::Jobs) {
             return Some(self.jobs.mouse(mouse, &self.geometry));
         }
@@ -255,7 +259,7 @@ impl OverlayState {
                     *selected = idx;
                     Some(activate_setting(&mut items[item_idx]))
                 }
-                OverlayKind::Jobs => None,
+                OverlayKind::Jobs | OverlayKind::Tasks(_) => None,
                 OverlayKind::HelpModal { scroll } => {
                     self.help.select_tab(idx, scroll);
                     Some(OverlayAction::None)

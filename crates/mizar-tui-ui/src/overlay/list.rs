@@ -10,12 +10,28 @@ pub struct SlashEntry {
     pub takes_arg: bool,
 }
 
-static BUILTIN_SLASH_COMMANDS: std::sync::LazyLock<[(&str, &str, bool); 25]> =
+static BUILTIN_SLASH_COMMANDS: std::sync::LazyLock<[(&str, &str, bool); 27]> =
     std::sync::LazyLock::new(|| {
         [
             (
                 "help",
                 ui_text("打开快捷键与命令帮助面板", "Show shortcuts and commands"),
+                false,
+            ),
+            (
+                "agents",
+                ui_text(
+                    "查看子代理或输入任务启动",
+                    "View agents or enter a task to start",
+                ),
+                false,
+            ),
+            (
+                "schedule",
+                ui_text(
+                    "定时提醒 · 5m 内容 / every 1h 内容",
+                    "Reminders · 5m prompt / every 1h prompt",
+                ),
                 false,
             ),
             (

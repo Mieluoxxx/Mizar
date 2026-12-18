@@ -226,6 +226,10 @@ struct SessionLineOut<'a> {
     parent_id: &'a Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fork_seq: &'a Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_session_id: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_session_id: &'a Option<String>,
     created_at_ms: u128,
     updated_at_ms: u128,
     event_count: u64,
@@ -246,6 +250,8 @@ struct SessionLineIn {
     title_source: Option<TitleSource>,
     parent_id: Option<String>,
     fork_seq: Option<u64>,
+    owner_session_id: Option<String>,
+    root_session_id: Option<String>,
     created_at_ms: u128,
     updated_at_ms: u128,
     event_count: u64,
@@ -301,6 +307,8 @@ fn session_header_line(header: &SessionHeader) -> SessionLineOut<'_> {
         title_source: &header.title_source,
         parent_id: &header.parent_id,
         fork_seq: &header.fork_seq,
+        owner_session_id: &header.owner_session_id,
+        root_session_id: &header.root_session_id,
         created_at_ms: header.created_at_ms,
         updated_at_ms: header.updated_at_ms,
         event_count: 0,
@@ -472,6 +480,8 @@ pub fn read_session_seqs(path: &Path) -> PersistenceResult<HashSet<u64>> {
 pub(crate) struct FileSummary {
     pub header: SessionHeader,
     pub latest_selection: Option<(u64, SessionSelection)>,
+    #[serde(default)]
+    pub last_turn_seq: u64,
     counted_events: u64,
     counted_surface: u64,
 }
@@ -480,15 +490,20 @@ impl FileSummary {
     pub fn new(mut header: SessionHeader) -> Self {
         header.event_count = 0;
         header.surface_count = 0;
+        header.last_turn_reason = None;
         Self {
             header,
             latest_selection: None,
+            last_turn_seq: 0,
             counted_events: 0,
             counted_surface: 0,
         }
     }
 
     pub fn append(&mut self, entry: &SessionEntry) {
+        if entry.seq > self.last_turn_seq && self.header.observe_turn(&entry.event) {
+            self.last_turn_seq = entry.seq;
+        }
         self.counted_events += 1;
         self.counted_surface += u64::from(entry.is_surface());
         self.header.event_count = self.header.event_count.max(self.counted_events);
@@ -534,6 +549,7 @@ pub(crate) fn scan_with_offsets(
 
     let mut blob_cache = HashMap::new();
     let mut latest_selection = None;
+    let mut last_turn_seq = 0;
     let mut header: Option<SessionHeader> = None;
     let mut patches: Vec<HeaderPatchLineIn> = Vec::new();
     let mut entries = Vec::new();
@@ -578,6 +594,9 @@ pub(crate) fn scan_with_offsets(
                         title_source: rec.title_source,
                         parent_id: rec.parent_id,
                         fork_seq: rec.fork_seq,
+                        owner_session_id: rec.owner_session_id,
+                        root_session_id: rec.root_session_id,
+                        last_turn_reason: None,
                         created_at_ms: rec.created_at_ms,
                         updated_at_ms: rec.updated_at_ms,
                         event_count: rec.event_count,
@@ -611,6 +630,12 @@ pub(crate) fn scan_with_offsets(
                         }
                         if let SessionEvent::Handoff { first_kept_seq, .. } = &event {
                             observed_compacted = observed_compacted.max(Some(*first_kept_seq));
+                        }
+                        if seq > last_turn_seq
+                            && let Some(header) = &mut header
+                            && header.observe_turn(&event)
+                        {
+                            last_turn_seq = seq;
                         }
                         if let Some(selection) = event.as_selection()
                             && latest_selection
@@ -678,6 +703,7 @@ pub(crate) fn scan_with_offsets(
     let summary = FileSummary {
         header: header.clone(),
         latest_selection,
+        last_turn_seq,
         counted_events,
         counted_surface,
     };

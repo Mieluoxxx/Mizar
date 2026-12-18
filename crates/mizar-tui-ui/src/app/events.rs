@@ -6,6 +6,8 @@ use crate::reveal::RevealSlot;
 use crate::terminal::{ProgramStatusState, emit_terminal_progress};
 use mizar_client_core::{ui_format, ui_text};
 
+use super::session::summarize_context_notice_for_replay;
+
 mod runtime;
 
 impl AppState {
@@ -51,33 +53,67 @@ impl AppState {
             UiEvent::Status(status) => {
                 self.set_busy_state(matches!(status, UiAgentStatus::Busy));
             }
-            UiEvent::TurnStart { .. } => self.begin_turn(),
-            UiEvent::SteerApplied { text } => {
-                self.pending_steers = self.pending_steers.saturating_sub(1);
-                self.push_user_message(&text);
-            }
-            UiEvent::SteerReturned { items } => {
-                self.pending_steers = 0;
-                if !items.is_empty() {
-                    let count = items.len();
-                    for (text, images) in items.into_iter().rev() {
-                        let labeled = images
-                            .into_iter()
-                            .enumerate()
-                            .map(|(idx, img)| (format!("[image #{}]", idx + 1), img))
-                            .collect();
-                        self.queue.enqueue_front(text, labeled);
+            UiEvent::InboxInserted {
+                session_id,
+                message_id,
+                source,
+                next_step,
+            } => {
+                use mizar_client_core::types::InboxSource;
+                let pending = self.inbox.entry(session_id).or_default();
+                match source {
+                    InboxSource::User(text) => {
+                        pending.prompts.inserted(mizar_client_core::QueuedPrompt {
+                            id: message_id,
+                            text,
+                            next_step,
+                        })
                     }
-                    self.push_notice(
-                        NoticeLevel::Warn,
-                        ui_format!(
-                            "当前回合已结束，{count} 条未注入的步间插话已移入待发队列",
-                            "Turn ended before injecting {count} steer message(s); moved to queue"
-                        ),
-                    );
+                    InboxSource::Plugin { kind, summary } => {
+                        pending.background.insert(message_id, (kind, summary));
+                    }
                 }
             }
-            UiEvent::TurnEnd { reason } => self.finish_turn(reason),
+            UiEvent::InboxDeferred {
+                session_id,
+                message_ids,
+            } => {
+                if let Some(pending) = self.inbox.get_mut(&session_id) {
+                    pending.prompts.deferred(&message_ids);
+                }
+            }
+            UiEvent::InboxClaimed {
+                session_id,
+                message_id,
+            } => {
+                self.remove_pending(&session_id, std::slice::from_ref(&message_id));
+            }
+            UiEvent::InboxDiscarded {
+                session_id,
+                message_ids,
+            } => {
+                self.remove_pending(&session_id, &message_ids);
+            }
+            UiEvent::SessionUnloaded { session_id } => {
+                self.inbox.remove(&session_id);
+            }
+            UiEvent::TurnStart { wake_source, .. } => {
+                self.wake_source = wake_source;
+                self.begin_turn();
+            }
+            UiEvent::UserInput { text, .. } => self.push_user_message(&text),
+            UiEvent::ContextNotice { source, text } => {
+                self.push_item(ChatItem::Notice {
+                    level: NoticeLevel::Info,
+                    text: summarize_context_notice_for_replay(&source, &text),
+                });
+                self.scroll_to_bottom();
+            }
+            UiEvent::TurnEnd { reason, can_resume } => {
+                self.finish_turn(reason);
+                self.wake_source = None;
+                self.can_resume_interrupted_turn = can_resume;
+            }
             UiEvent::StepStart {
                 provider,
                 model,
@@ -393,7 +429,6 @@ impl AppState {
     fn finish_turn(&mut self, reason: UiTurnEndReason) {
         self.fail_unfinished_tool_drafts();
         self.draft = Default::default();
-        self.pending_steers = 0;
         self.metrics.last_step_start_ms = None;
         self.activity = ActivityState::Idle;
         self.metrics.reveal.snap_all();

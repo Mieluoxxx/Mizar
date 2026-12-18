@@ -191,7 +191,10 @@ All JSON keys use **camelCase**:
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `jobs.enabled` | `boolean` | `true` | Enable `"jobs"` runtime and `job` tool in writable coding sessions (omitted in `--read-only`) |
-| `jobs.notify` | `string` | `"quiet"` | Terminal job summary mode: `"quiet"` (appends brief notice before next model request) \| `"off"` |
+| `jobs.notify` | `string` | `"wakeup"` | Terminal job notice mode: `"wakeup"` (injects into a busy turn or wakes an idle session; degrades to quiet when the host forbids wakeups) \| `"quiet"` (waits for the next external input) \| `"off"` |
+| `jobs.maxConsecutiveWakes` | `number \| null` | `null` | Maximum consecutive job-triggered wakes per session. User input resets the count. Omit to inherit the global limit or set `null` to remove it. |
+| `jobs.inlineOutputBytes` | `number` | `2048` | Inline final output in the notice when it fits within this many bytes; `0` never inlines and only points to `job.read` |
+| `jobs.promoteOnTimeout` | `boolean` | `true` | Promote an ordinary foreground `bash` command to a background job when it times out; falls back to the original timeout termination when `jobs` or its controller is unavailable or capacity is full |
 
 ### `sessionTitle` & `ui`
 
@@ -225,7 +228,8 @@ All JSON keys use **camelCase**:
     "dropUseless": true
   },
   "jobs": {
-    "notify": "quiet"
+    "notify": "wakeup",
+    "inlineOutputBytes": 2048
   },
   "ui": {
     "theme": "auto",

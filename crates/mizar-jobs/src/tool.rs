@@ -45,6 +45,7 @@ pub fn create_job_tool(registry: Arc<JobRegistry>) -> ToolDefinition {
     .with_overloads(&JOB_ACTIONS)
     .with_prompt_snippet("Manage background bash jobs (list, status, read, wait, kill)")
     .with_prompt_guidelines(vec![
+        "Background jobs notify this session when they finish; do not busy-poll or sleep waiting for them. Advance independent work and call job.wait only when truly blocked on the result. Collect or terminate jobs you no longer need before your final answer.".into(),
         "Use job.read/wait with the returned next_offset to follow background command output; the shared log is never consumed by reads.".into(),
     ])
 }
@@ -65,7 +66,8 @@ async fn execute_job(
         .ok_or("job.not_found")?;
     let owner = registry.owner_for(&session, 0)?;
     let mut terminal_job: Option<String> = None;
-    let out = match action {
+    let mut terminal_waiter = None;
+    let mut out = match action {
         JobAction::List => {
             let jobs = registry.list(&owner).map_err(cordis::BoxError::from)?;
             let snapshots: Vec<Value> = jobs.iter().map(JobSnapshot::to_json).collect();
@@ -101,29 +103,42 @@ async fn execute_job(
             limit,
             matcher,
         } => {
-            let wait_fut = registry.wait(
-                &owner,
-                &id,
-                Duration::from_secs_f64(timeout),
-                offset,
-                limit,
-                matcher.as_deref(),
-            );
-            tokio::pin!(wait_fut);
+            let waiter = if call_ctx.exec.nested {
+                None
+            } else {
+                Some(
+                    registry
+                        .begin_direct_wait(&owner, &id)
+                        .map_err(cordis::BoxError::from)?,
+                )
+            };
+            let outcome = {
+                let wait_fut = registry.wait(
+                    &owner,
+                    &id,
+                    Duration::from_secs_f64(timeout),
+                    offset,
+                    limit,
+                    matcher.as_deref(),
+                );
+                tokio::pin!(wait_fut);
+                tokio::select! {
+                    biased;
+                    _ = call_ctx.cancel.cancelled() => {
+                        return Err("Operation aborted".into());
+                    }
+                    res = &mut wait_fut => res.map_err(cordis::BoxError::from)?,
+                }
+            };
             let WaitOutcome {
                 snapshot,
                 page,
                 reason,
                 hit,
                 blocked,
-            } = tokio::select! {
-                biased;
-                _ = call_ctx.cancel.cancelled() => {
-                    return Err("Operation aborted".into());
-                }
-                res = &mut wait_fut => res.map_err(cordis::BoxError::from)?,
-            };
+            } = outcome;
             if snapshot.status.is_terminal() {
+                terminal_waiter = waiter;
                 terminal_job = Some(id.clone());
             }
             let structured = page_json(&snapshot, &page, Some((reason, hit)));
@@ -143,9 +158,12 @@ async fn execute_job(
             }
         }
         JobAction::Kill { id } => {
-            let (snapshot, requested) = registry
-                .request_stop(&owner, &id, StopReason::Killed)
-                .map_err(cordis::BoxError::from)?;
+            let (snapshot, requested) = if call_ctx.exec.nested {
+                registry.request_stop(&owner, &id, StopReason::Killed)
+            } else {
+                registry.request_stop_by_model(&owner, &id, StopReason::Killed)
+            }
+            .map_err(cordis::BoxError::from)?;
             if snapshot.status.is_terminal() {
                 terminal_job = Some(id.clone());
             }
@@ -159,7 +177,10 @@ async fn execute_job(
     if !call_ctx.exec.nested
         && let Some(id) = terminal_job
     {
-        registry.mark_delivered(&id);
+        out.delivery = Some(mizar_tools::ToolDelivery::new(move || {
+            registry.acknowledge_terminal(&owner, &id);
+            drop(terminal_waiter);
+        }));
     }
     Ok(out)
 }

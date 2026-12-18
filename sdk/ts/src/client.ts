@@ -9,6 +9,7 @@ import {
 } from "./binary.js";
 import { attachNdjsonReader } from "./ndjson.js";
 import type {
+  AgentTurnEndEvent,
   BridgeEventMap,
   BridgeEventName,
   BridgeReadyEvent,
@@ -48,7 +49,8 @@ import type {
   ToolInvokeHandler,
   ToolInvokeRequest,
   ToolRuntimeInfo,
-  TurnCompletedEvent,
+  TurnFollowupParams,
+  TurnFollowupResponse,
   TurnResumeParams,
   TurnRunAck,
   TurnRunParams,
@@ -516,6 +518,8 @@ export class MizarClient {
   listSessions(params?: {
     cwd?: string;
     limit?: number;
+    includeSubagents?: boolean;
+    ownerSessionId?: string;
   }): Promise<{ sessions: SessionHeader[] }> {
     return this.call("session.list", params ?? {});
   }
@@ -641,30 +645,41 @@ export class MizarClient {
     return this.call("turn.steer", params);
   }
 
-  private waitForTurnStart(
+  followupTurn(params: TurnFollowupParams): Promise<TurnFollowupResponse> {
+    return this.call("turn.followup", params);
+  }
+
+  removeInboxMessage(sessionId: string, messageId: string): Promise<{ removed: boolean }> {
+    return this.call("turn.remove_inbox", { sessionId, messageId });
+  }
+
+  private waitForRunEnd(
     sessionId: string,
     starter: () => Promise<TurnRunAck>,
-  ): Promise<TurnCompletedEvent> {
+  ): Promise<AgentTurnEndEvent> {
     let ack: TurnRunAck | null = null;
-    const buffered: TurnCompletedEvent[] = [];
+    const buffered: AgentTurnEndEvent[] = [];
 
-    return new Promise<TurnCompletedEvent>((resolve, reject) => {
-      let offCompleted: () => void = () => {};
+    return new Promise<AgentTurnEndEvent>((resolve, reject) => {
+      let offEnd: () => void = () => {};
       let offExit: () => void = () => {};
 
       const cleanup = (): void => {
-        offCompleted();
+        offEnd();
         offExit();
       };
 
-      offCompleted = this.on("turn.completed", (ev) => {
+      offEnd = this.on("agent.turn_end", (ev) => {
+        if (ev.runId === null) {
+          return;
+        }
         if (!ack) {
           if (ev.sessionId === sessionId) {
             buffered.push(ev);
           }
           return;
         }
-        if (ev.runId === ack.runId) {
+        if (ev.sessionId === sessionId && ev.runId === ack.runId) {
           cleanup();
           resolve(ev);
         }
@@ -682,7 +697,9 @@ export class MizarClient {
       starter()
         .then((res) => {
           ack = res;
-          const match = buffered.find((e) => e.runId === res.runId);
+          const match = buffered.find(
+            (e) => e.sessionId === sessionId && e.runId === res.runId,
+          );
           if (match) {
             cleanup();
             resolve(match);
@@ -695,12 +712,12 @@ export class MizarClient {
     });
   }
 
-  runTurnAndWait(params: TurnRunParams): Promise<TurnCompletedEvent> {
-    return this.waitForTurnStart(params.sessionId, () => this.runTurn(params));
+  runTurnAndWait(params: TurnRunParams): Promise<AgentTurnEndEvent> {
+    return this.waitForRunEnd(params.sessionId, () => this.runTurn(params));
   }
 
-  resumeTurnAndWait(params: TurnResumeParams): Promise<TurnCompletedEvent> {
-    return this.waitForTurnStart(params.sessionId, () => this.resumeTurn(params));
+  resumeTurnAndWait(params: TurnResumeParams): Promise<AgentTurnEndEvent> {
+    return this.waitForRunEnd(params.sessionId, () => this.resumeTurn(params));
   }
 
   cancelTurn(sessionId: string): Promise<{ cancelled: boolean }> {

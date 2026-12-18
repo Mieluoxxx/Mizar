@@ -241,6 +241,10 @@ pub(super) fn handle_term_event_dirty(
             (app.handle_mouse(mouse), true)
         }
         TermEvent::Paste(data) => {
+            if app.overlay.tasks_open() {
+                app.overlay.tasks.paste(&data);
+                return (AppAction::None, true);
+            }
             if (app.features.trajectory_view && app.trajectory_scene.open) || app.overlay.is_modal()
             {
                 return (AppAction::None, false);

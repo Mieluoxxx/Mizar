@@ -363,7 +363,6 @@ impl RpcPeer {
         let immediate = matches!(
             method,
             "bridge.ready"
-                | "turn.completed"
                 | "agent.turn_end"
                 | "agent.step_end"
                 | "agent.tool_result"

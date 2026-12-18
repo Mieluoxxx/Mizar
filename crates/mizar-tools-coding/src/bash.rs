@@ -297,6 +297,15 @@ impl OutputCollector {
     }
 }
 
+impl Drop for OutputCollector {
+    fn drop(&mut self) {
+        if let Some((path, file)) = self.spill.take() {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 fn format_spilled_head_tail(
     head_buf: &[u8],
     tail_buf: &[u8],
@@ -405,7 +414,7 @@ where
     F: FnMut(&str) + Send + 'static,
 {
     let mut on_preview = on_preview;
-    run_bash(
+    match run_bash_controlled(
         command,
         cwd,
         timeout_secs,
@@ -416,8 +425,13 @@ where
             extra_env: &[],
             redaction_pairs: &[],
         },
+        None,
     )
-    .await
+    .await?
+    {
+        BackgroundStart::Completed(result) => Ok(result),
+        BackgroundStart::Published { .. } => Err("Local bash unexpectedly detached".into()),
+    }
 }
 
 struct BashEnvironment<'a> {
@@ -426,7 +440,7 @@ struct BashEnvironment<'a> {
     redaction_pairs: &'a [(String, String)],
 }
 
-async fn run_bash<F: FnMut(&str, &[u8]) + Send>(
+async fn run_bash_controlled<F: FnMut(&str, &[u8]) + Send + 'static>(
     command: &str,
     cwd: &Path,
     timeout_secs: Option<f64>,
@@ -437,22 +451,50 @@ async fn run_bash<F: FnMut(&str, &[u8]) + Send>(
         extra_env,
         redaction_pairs,
     }: BashEnvironment<'_>,
-) -> Result<LocalBashResult, String> {
+    promotion: Option<PromotionContext>,
+) -> Result<BackgroundStart, String> {
     let timeout = checked_timeout(timeout_secs)?;
     if cancel.is_cancelled() {
         return Err("Command aborted".into());
     }
+    let supervisor_cancel = cancel.child_token();
+    let lease = promotion
+        .as_ref()
+        .map(|p| {
+            p.registry
+                .track_foreground(&p.owner, supervisor_cancel.clone())
+        })
+        .transpose()?;
     let process = spawn_shell(command, cwd, managed, extra_env)?;
-    supervise(
+    let redactions = redaction_pairs.to_vec();
+    let Some(promotion) = promotion else {
+        let result = supervise(process, timeout, cancel, on_preview, redactions, None, None)
+            .await?
+            .ok_or_else(|| "Foreground process unexpectedly detached".to_string())?;
+        return Ok(BackgroundStart::Completed(result));
+    };
+
+    let _cancel_on_drop = supervisor_cancel.clone().drop_guard();
+    let (receipt, outcome) = tokio::sync::oneshot::channel();
+    // 工具调用只等回执；监督任务始终持有同一个子进程，超时转后台时不重启进程。
+    let task = tokio::spawn(supervise(
         process,
         timeout,
-        cancel,
+        supervisor_cancel,
         on_preview,
-        redaction_pairs.to_vec(),
+        redactions,
         None,
-    )
-    .await?
-    .ok_or_else(|| "Foreground process unexpectedly detached".into())
+        Some(ForegroundControl {
+            _lease: lease,
+            promotion,
+            receipt,
+        }),
+    ));
+    if let Ok((receipt, guard)) = outcome.await {
+        guard.disarm();
+        return Ok(receipt);
+    }
+    completed_start(task).await
 }
 
 fn checked_timeout(seconds: Option<f64>) -> Result<Option<Duration>, String> {
@@ -473,6 +515,7 @@ struct RunningJob {
     receipt: Option<tokio::sync::oneshot::Sender<BackgroundStart>>,
     stop: CancellationToken,
     settled: bool,
+    published: bool,
 }
 
 impl Drop for RunningJob {
@@ -486,6 +529,52 @@ impl Drop for RunningJob {
                     ..Default::default()
                 },
             );
+        }
+    }
+}
+
+struct PromotionContext {
+    ctx: cordis::Context,
+    registry: Arc<JobRegistry>,
+    owner: OwnerToken,
+    label: String,
+}
+
+struct ForegroundControl {
+    _lease: Option<mizar_jobs::ForegroundGuard>,
+    promotion: PromotionContext,
+    receipt: tokio::sync::oneshot::Sender<(BackgroundStart, tokio_util::sync::DropGuard)>,
+}
+
+enum PromotionFailure {
+    Exited(std::process::ExitStatus),
+    Stop(StopReason),
+}
+
+struct ReservationGuard {
+    registry: Arc<JobRegistry>,
+    id: String,
+    armed: bool,
+}
+
+impl ReservationGuard {
+    fn new(registry: Arc<JobRegistry>, id: String) -> Self {
+        Self {
+            registry,
+            id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReservationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.registry.release_reservation(&self.id);
         }
     }
 }
@@ -534,15 +623,12 @@ impl<F: FnMut(&str, &[u8])> Capture<F> {
             }
         }
     }
-    async fn detach(&mut self) {
+}
+impl<F> Capture<F> {
+    fn detach(&mut self) {
         self.preview = None;
         self.pending.clear();
-        if let Some(mut collector) = self.collector.take()
-            && let Some((path, file)) = collector.spill.take()
-        {
-            drop(file);
-            let _ = tokio::fs::remove_file(path).await;
-        }
+        self.collector = None;
     }
 }
 
@@ -553,6 +639,7 @@ async fn supervise<F: FnMut(&str, &[u8]) + Send>(
     on_preview: Option<F>,
     redactions: Vec<(String, String)>,
     mut job: Option<RunningJob>,
+    mut foreground: Option<ForegroundControl>,
 ) -> Result<Option<LocalBashResult>, String> {
     let SharedProcess {
         child,
@@ -562,7 +649,6 @@ async fn supervise<F: FnMut(&str, &[u8]) + Send>(
         child_pid,
     } = proc;
     let mut guard = ProcessGroupGuard(child);
-    let child = &mut guard.0;
     let mut capture = Capture {
         redact: !redactions.is_empty(),
         decoder: mizar_jobs::log::OutputDecoder::new(redactions),
@@ -581,16 +667,15 @@ async fn supervise<F: FnMut(&str, &[u8]) + Send>(
     let mut drain = None;
     let mut escalation = None;
     let mut reap_limit = None;
-    let mut published = false;
     let mut handoff = job
         .as_ref()
         .map(|j| started + Duration::from_millis(j.yield_ms));
-    let deadline = timeout.map(|d| started.checked_add(d).unwrap_or(started));
-    let stop = job.as_ref().map(|j| j.stop.clone()).unwrap_or_default();
+    let mut deadline = timeout.map(|d| started.checked_add(d).unwrap_or(started));
     if let Some(j) = &job {
         j.registry.mark_running(&j.id, started);
     }
     while !wait_done || stdout.is_some() || stderr.is_some() {
+        let stop = job.as_ref().map(|j| j.stop.clone()).unwrap_or_default();
         if let Some(j) = &mut job
             && !wait_done
             && reason.is_none()
@@ -601,7 +686,7 @@ async fn supervise<F: FnMut(&str, &[u8]) + Send>(
         {
             handoff = None;
             if j.yield_ms > 0
-                && let Ok(Some(status)) = child.try_wait()
+                && let Ok(Some(status)) = guard.0.try_wait()
             {
                 wait_done = true;
                 exit_status = Some(status);
@@ -610,7 +695,7 @@ async fn supervise<F: FnMut(&str, &[u8]) + Send>(
                 continue;
             }
             if let Ok((snapshot, page)) = j.registry.publish(&j.id, &cancel) {
-                published = true;
+                j.published = true;
                 if let Some(tx) = j.receipt.take() {
                     let _ = tx.send(BackgroundStart::Published {
                         job_id: j.id.clone(),
@@ -618,21 +703,22 @@ async fn supervise<F: FnMut(&str, &[u8]) + Send>(
                         page,
                     });
                 }
-                capture.detach().await;
+                capture.detach();
             } else {
                 stop.cancel();
             }
             continue;
         }
         let running = !wait_done && reason.is_none();
+        let caller_can_cancel = job.as_ref().is_none_or(|j| !j.published);
         let stop_request = tokio::select! {
-            _ = cancel.cancelled(), if running && !published => Some(StopReason::Killed),
+            _ = cancel.cancelled(), if running && caller_can_cancel => Some(StopReason::Killed),
             _ = stop.cancelled(), if running => Some(StopReason::Killed),
             _ = until(deadline), if running => Some(StopReason::TimedOut),
             _ = until(handoff), if running => continue,
             _ = until(escalation) => {
                 escalation = None;
-                orphaned |= !force_stop(child);
+                orphaned |= !force_stop(&mut guard.0);
                 reap_limit = Some(Instant::now() + Duration::from_secs(1));
                 continue;
             }
@@ -645,7 +731,7 @@ async fn supervise<F: FnMut(&str, &[u8]) + Send>(
                 output_incomplete = true;
                 break;
             }
-            result = child.wait(), if !wait_done && escalation.is_none() => {
+            result = guard.0.wait(), if !wait_done && escalation.is_none() => {
                 exit_status = result.ok();
                 orphaned |= exit_status.is_none();
                 None
@@ -667,8 +753,41 @@ async fn supervise<F: FnMut(&str, &[u8]) + Send>(
                 continue;
             }
         };
-        if let Some(request) = stop_request {
-            if let Ok(Some(status)) = child.try_wait() {
+        if let Some(mut request) = stop_request {
+            if request == StopReason::TimedOut
+                && job.is_none()
+                && let Some(control) = foreground.as_ref()
+            {
+                match try_promote_foreground(
+                    &mut guard.0,
+                    &mut capture,
+                    started,
+                    &cancel,
+                    &control.promotion,
+                )
+                .await
+                {
+                    Ok((new_job, receipt)) => {
+                        let guard = new_job.stop.clone().drop_guard();
+                        job = Some(new_job);
+                        deadline = None;
+                        handoff = None;
+                        if let Some(control) = foreground.take() {
+                            let _ = control.receipt.send((receipt, guard));
+                        }
+                        continue;
+                    }
+                    Err(PromotionFailure::Exited(status)) => {
+                        exit_status = Some(status);
+                        wait_done = true;
+                        drain = Some(Instant::now() + POST_EXIT_DRAIN_GRACE);
+                        deadline = None;
+                        continue;
+                    }
+                    Err(PromotionFailure::Stop(reason)) => request = reason,
+                }
+            }
+            if let Ok(Some(status)) = guard.0.try_wait() {
                 exit_status = Some(status);
             } else {
                 reason = Some(
@@ -677,7 +796,8 @@ async fn supervise<F: FnMut(&str, &[u8]) + Send>(
                 );
                 #[cfg(unix)]
                 if job.is_some()
-                    && let Some(pid) = child
+                    && let Some(pid) = guard
+                        .0
                         .id()
                         .and_then(|p| libc::pid_t::try_from(p).ok())
                         .filter(|p| *p > 1)
@@ -688,7 +808,7 @@ async fn supervise<F: FnMut(&str, &[u8]) + Send>(
                         continue;
                     }
                 }
-                orphaned |= !force_stop(child);
+                orphaned |= !force_stop(&mut guard.0);
                 reap_limit = Some(Instant::now() + Duration::from_secs(1));
                 continue;
             }
@@ -754,6 +874,11 @@ async fn supervise<F: FnMut(&str, &[u8]) + Send>(
                 output_incomplete,
                 orphaned,
                 stop_reason: reason,
+                cause: match reason {
+                    Some(StopReason::Killed) => mizar_jobs::SettleCause::Killed,
+                    Some(StopReason::TimedOut) => mizar_jobs::SettleCause::TimedOut,
+                    None => mizar_jobs::SettleCause::Producer,
+                },
             },
         );
         j.settled = true;
@@ -764,7 +889,7 @@ async fn supervise<F: FnMut(&str, &[u8]) + Send>(
     if orphaned {
         return Err("Bash process cleanup unconfirmed".into());
     }
-    if let Some(error) = collector.spill_error {
+    if let Some(error) = collector.spill_error.take() {
         return Err(format!("Failed to save full bash output: {error}"));
     }
     let (
@@ -879,7 +1004,7 @@ async fn supervise<F: FnMut(&str, &[u8]) + Send>(
         display.push_str(&format!("\n\nCommand exited with code {code}"));
     }
 
-    Ok(Some(LocalBashResult {
+    let result = LocalBashResult {
         display,
         structured_output,
         truncated_output,
@@ -892,7 +1017,167 @@ async fn supervise<F: FnMut(&str, &[u8]) + Send>(
         duration_ms,
         truncated,
         full_output_path,
-    }))
+    };
+
+    Ok(Some(result))
+}
+
+fn jobs_tool_available(ctx: &cordis::Context, session_id: &str) -> bool {
+    ctx.get::<mizar_tools::ToolRuntime>("tools")
+        .is_some_and(|runtime| {
+            runtime
+                .list_callable(Some(session_id))
+                .iter()
+                .any(|tool| tool.name == mizar_jobs::JOB_TOOL_NAME)
+        })
+}
+
+fn prepare_promotion(promotion: &PromotionContext) -> Option<()> {
+    let runtime = promotion
+        .ctx
+        .get::<mizar_jobs::JobsRuntime>(mizar_jobs::SERVICE_JOBS)?;
+    if !runtime.config().promote_on_timeout {
+        return None;
+    }
+    let session = promotion.owner.session.upgrade()?;
+    if !Arc::ptr_eq(runtime.registry(), &promotion.registry)
+        || !jobs_tool_available(&promotion.ctx, &session.id)
+    {
+        return None;
+    }
+    let current = promotion
+        .ctx
+        .get::<mizar_session::SessionStore>("sessions")?
+        .get_loaded(&session.id)?;
+    Arc::ptr_eq(&current, &session).then_some(())
+}
+
+async fn replay_foreground_output<F>(
+    capture: &mut Capture<F>,
+    registry: &JobRegistry,
+    id: &str,
+    cancel: &CancellationToken,
+    stop: &CancellationToken,
+) -> Result<(), String> {
+    let Capture {
+        decoder,
+        redact,
+        collector,
+        ..
+    } = capture;
+    let redact = *redact;
+    let Some(collector) = collector.as_mut() else {
+        return Err("Foreground output collector is unavailable".into());
+    };
+    if collector.spill_error.is_some() {
+        return Err("Foreground output collection is incomplete".into());
+    }
+    // Redacted bytes already passed through the live decoder. Only the scratch
+    // decoder may be flushed here, since more output can follow the transfer.
+    let mut utf8 = mizar_jobs::log::OutputDecoder::new(Vec::new());
+    let replay = if redact { &mut utf8 } else { decoder };
+    let mut push = |bytes: &[u8], flush| {
+        let text = replay.decode(bytes, flush);
+        if !text.is_empty() {
+            registry.append_output(id, &text);
+        }
+    };
+    if let Some((path, file)) = collector.spill.as_mut() {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("Command aborted".into()),
+            _ = stop.cancelled() => return Err("Job stopped".into()),
+            result = file.flush() => result.map_err(|e| e.to_string())?,
+        }
+        let path = path.clone();
+        let mut file = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("Command aborted".into()),
+            _ = stop.cancelled() => return Err("Job stopped".into()),
+            result = tokio::fs::File::open(&path) => result.map_err(|e| e.to_string())?,
+        };
+        let mut bytes = vec![0u8; 64 * 1024];
+        loop {
+            let read = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("Command aborted".into()),
+                _ = stop.cancelled() => return Err("Job stopped".into()),
+                result = file.read(&mut bytes) => result.map_err(|e| e.to_string())?,
+            };
+            if read == 0 {
+                break;
+            }
+            push(&bytes[..read], false);
+        }
+    } else {
+        push(&collector.in_mem, false);
+    }
+    if redact {
+        push(&[], true);
+    }
+    Ok(())
+}
+
+async fn try_promote_foreground<F>(
+    child: &mut tokio::process::Child,
+    capture: &mut Capture<F>,
+    started: Instant,
+    cancel: &CancellationToken,
+    promotion: &PromotionContext,
+) -> Result<(RunningJob, BackgroundStart), PromotionFailure> {
+    use PromotionFailure::{Exited, Stop};
+    let timed_out = || Stop(StopReason::TimedOut);
+    let mut check_exit = || match child.try_wait() {
+        Ok(Some(status)) => Err(Exited(status)),
+        Ok(None) => Ok(()),
+        Err(_) => Err(timed_out()),
+    };
+    check_exit()?;
+    if cancel.is_cancelled() {
+        return Err(Stop(StopReason::Killed));
+    }
+    prepare_promotion(promotion).ok_or_else(timed_out)?;
+    let registry = Arc::clone(&promotion.registry);
+    let (id, stop) = registry
+        .register(&promotion.owner, "bash", &promotion.label)
+        .map_err(|_| timed_out())?;
+    let mut reservation = ReservationGuard::new(Arc::clone(&registry), id.clone());
+    registry.mark_running(&id, started);
+    let cancelled = || cancel.is_cancelled() || stop.is_cancelled();
+    let fallback = |_| {
+        if cancelled() {
+            Stop(StopReason::Killed)
+        } else {
+            timed_out()
+        }
+    };
+    replay_foreground_output(capture, &registry, &id, cancel, &stop)
+        .await
+        .map_err(fallback)?;
+    check_exit()?;
+    if cancelled() {
+        return Err(Stop(StopReason::Killed));
+    }
+    let (snapshot, page) = registry.publish(&id, cancel).map_err(fallback)?;
+    reservation.disarm();
+    capture.detach();
+    let job = RunningJob {
+        registry,
+        id: id.clone(),
+        yield_ms: 0,
+        receipt: None,
+        stop,
+        settled: false,
+        published: true,
+    };
+    Ok((
+        job,
+        BackgroundStart::Published {
+            job_id: id,
+            snapshot,
+            page,
+        },
+    ))
 }
 
 struct BackgroundRequest {
@@ -980,17 +1265,12 @@ async fn run_bash_background<F: FnMut(&str, &[u8]) + Send + 'static>(
     let timeout = checked_timeout(req.timeout_secs)
         .map_err(|_| "timeoutMs must be a positive representable duration")?;
     let (id, stop) = req.registry.register(&req.owner, "bash", &req.label)?;
+    let mut reservation = ReservationGuard::new(Arc::clone(&req.registry), id.clone());
     if stop.is_cancelled() || cancel.is_cancelled() {
-        req.registry.release_reservation(&id);
         return Err("Command aborted".into());
     }
-    let proc = match spawn_shell(command, cwd, env.managed, env.extra_env) {
-        Ok(proc) => proc,
-        Err(e) => {
-            req.registry.release_reservation(&id);
-            return Err(e);
-        }
-    };
+    let proc = spawn_shell(command, cwd, env.managed, env.extra_env)?;
+    reservation.disarm();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let job = RunningJob {
         registry: req.registry,
@@ -999,6 +1279,7 @@ async fn run_bash_background<F: FnMut(&str, &[u8]) + Send + 'static>(
         receipt: Some(tx),
         stop,
         settled: false,
+        published: false,
     };
     let cancel = cancel.child_token();
     let _cancel_on_drop = cancel.clone().drop_guard();
@@ -1009,10 +1290,17 @@ async fn run_bash_background<F: FnMut(&str, &[u8]) + Send + 'static>(
         preview,
         env.redaction_pairs.to_vec(),
         Some(job),
+        None,
     ));
     if let Ok(receipt) = rx.await {
         return Ok(receipt);
     }
+    completed_start(task).await
+}
+
+async fn completed_start(
+    task: tokio::task::JoinHandle<Result<Option<LocalBashResult>, String>>,
+) -> Result<BackgroundStart, String> {
     task.await
         .map_err(|e| format!("Bash supervisor failed: {e}"))??
         .map(BackgroundStart::Completed)
@@ -1056,8 +1344,13 @@ pub(crate) fn create_bash_with_jobs(
             "required": ["command"]
         }),
         move |args, call_ctx| {
-            let producer = producers.lock().unwrap().clone();
-            execute_bash_tool(args, call_ctx, cwd.clone(), managed, producer)
+            execute_bash_tool(
+                args,
+                call_ctx,
+                cwd.clone(),
+                managed,
+                Arc::clone(&producers),
+            )
         },
     )
     .with_execution_mode(ToolExecutionMode::Parallel)
@@ -1087,7 +1380,7 @@ async fn execute_bash_tool(
     call_ctx: mizar_tools::ToolCallContext,
     cwd: PathBuf,
     managed: bool,
-    producer: Option<mizar_jobs::JobsProducer>,
+    producers: ProducerSlot,
 ) -> Result<ToolOutput, cordis::BoxError> {
     let command = args
         .get("command")
@@ -1151,23 +1444,19 @@ async fn execute_bash_tool(
         extra_env: &extra_env,
         redaction_pairs: &redaction_pairs,
     };
+    let label = redact_label(&command, &redaction_pairs);
     if background_capable {
-        let producer = producer
+        let producer = producers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
             .filter(|p| p.is_open())
             .ok_or("job.unavailable: background jobs are not enabled")?;
         let registry = producer.registry();
         let Some(session_id) = call_ctx.session_id().map(str::to_string) else {
             return Err("job.not_found: background jobs require an active session".into());
         };
-        let jobs_tool_available = call_ctx
-            .ctx
-            .get::<mizar_tools::ToolRuntime>("tools")
-            .is_some_and(|rt| {
-                rt.list_callable(Some(&session_id))
-                    .iter()
-                    .any(|t| t.name == mizar_jobs::JOB_TOOL_NAME)
-            });
-        if !jobs_tool_available {
+        if !jobs_tool_available(&call_ctx.ctx, &session_id) {
             return Err("job.unavailable: the job tool is not available in this session".into());
         }
         let session = call_ctx
@@ -1180,7 +1469,7 @@ async fn execute_bash_tool(
             timeout_secs,
             registry,
             owner: producer.owner_for(&session)?,
-            label: redact_label(&command, &redaction_pairs),
+            label,
         };
         let started = run_bash_background(
             &command,
@@ -1191,63 +1480,95 @@ async fn execute_bash_tool(
             preview,
         )
         .await?;
-        return match started {
-            BackgroundStart::Completed(res) => {
-                finish_bash_output(res, allow_failure, &eff_cwd, &redaction_pairs)
-            }
-            BackgroundStart::Published {
-                job_id,
-                page,
-                snapshot,
-            } => {
-                let mut header = format!(
-                    "Started background job {job_id} (status={}, offset={}, next_offset={}, has_more={}, eof={}",
-                    snapshot.status.as_str(),
-                    page.offset,
-                    page.next_offset,
-                    page.has_more,
-                    page.eof
-                );
-                if let Some(code) = snapshot.exit_code {
-                    header.push_str(&format!(", exit_code={code}"));
-                }
-                if let Some(sig) = &snapshot.signal {
-                    header.push_str(&format!(", signal={sig}"));
-                }
-                if page.dropped_bytes > 0 {
-                    header.push_str(&format!(", dropped_bytes={}", page.dropped_bytes));
-                }
-                header.push(')');
-                let content = format!("{header}\n{}", page.output);
-                let structured = mizar_jobs::tool::page_json(&snapshot, &page, None);
-                let details = json!({
-                    "cwd": eff_cwd.display().to_string(),
-                    "job_id": job_id,
-                    "status": snapshot.status.as_str(),
-                });
-                Ok(ToolOutput {
-                    content,
-                    is_error: false,
-                    structured_content: Some(structured),
-                    details: Some(details),
-                    ..ToolOutput::default()
-                })
-            }
-        };
+        return finish_background_start(started, allow_failure, &eff_cwd, &redaction_pairs, false);
     }
 
     let effective_timeout =
         clamp_tool_timeout(timeout_secs).map_err(|e| -> cordis::BoxError { e.into() })?;
-    let res = run_bash(
+    let producer = producers.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let promotion = if let (Some(producer), Some(id)) = (producer, call_ctx.session_id()) {
+        let session = call_ctx
+            .ctx
+            .get::<mizar_session::SessionStore>("sessions")
+            .and_then(|store| store.get_loaded(id))
+            .ok_or("job.not_found")?;
+        Some(PromotionContext {
+            ctx: call_ctx.ctx.clone(),
+            registry: producer.registry(),
+            owner: producer.owner_for(&session)?,
+            label,
+        })
+    } else {
+        None
+    };
+    let result = run_bash_controlled(
         &command,
         &eff_cwd,
         Some(effective_timeout),
         call_ctx.cancel.clone(),
         preview,
         env,
+        promotion,
     )
     .await?;
-    finish_bash_output(res, allow_failure, &eff_cwd, &redaction_pairs)
+    finish_background_start(result, allow_failure, &eff_cwd, &redaction_pairs, true)
+}
+
+fn finish_background_start(
+    started: BackgroundStart,
+    allow_failure: bool,
+    eff_cwd: &Path,
+    redaction_pairs: &[(String, String)],
+    promoted: bool,
+) -> Result<ToolOutput, cordis::BoxError> {
+    match started {
+        BackgroundStart::Completed(res) => {
+            finish_bash_output(res, allow_failure, eff_cwd, redaction_pairs)
+        }
+        BackgroundStart::Published {
+            job_id,
+            page,
+            snapshot,
+        } => {
+            let prefix = if promoted {
+                "Foreground timeout; continuing as background job"
+            } else {
+                "Started background job"
+            };
+            let mut header = format!(
+                "{prefix} {job_id} (status={}, offset={}, next_offset={}, has_more={}, eof={}",
+                snapshot.status.as_str(),
+                page.offset,
+                page.next_offset,
+                page.has_more,
+                page.eof
+            );
+            if let Some(code) = snapshot.exit_code {
+                header.push_str(&format!(", exit_code={code}"));
+            }
+            if let Some(sig) = &snapshot.signal {
+                header.push_str(&format!(", signal={sig}"));
+            }
+            if page.dropped_bytes > 0 {
+                header.push_str(&format!(", dropped_bytes={}", page.dropped_bytes));
+            }
+            header.push(')');
+            let content = format!("{header}\n{}", page.output);
+            let structured = mizar_jobs::tool::page_json(&snapshot, &page, None);
+            let details = json!({
+                "cwd": eff_cwd.display().to_string(),
+                "job_id": job_id,
+                "status": snapshot.status.as_str(),
+            });
+            Ok(ToolOutput {
+                content,
+                is_error: false,
+                structured_content: Some(structured),
+                details: Some(details),
+                ..ToolOutput::default()
+            })
+        }
+    }
 }
 
 fn finish_bash_output(

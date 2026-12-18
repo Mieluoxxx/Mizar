@@ -219,11 +219,15 @@ impl AppState {
     }
 
     pub(super) fn finish_run(&mut self, res: Result<String, String>) {
-        if matches!(self.activity, ActivityState::Agent { .. }) {
-            self.activity = ActivityState::Idle;
+        let fresh_turn_started = matches!(self.activity, ActivityState::Agent { .. })
+            && self.last_turn_end_reason.is_none();
+        if !fresh_turn_started {
+            if matches!(self.activity, ActivityState::Agent { .. }) {
+                self.activity = ActivityState::Idle;
+            }
+            self.metrics.reveal.snap_all();
+            emit_terminal_progress(false);
         }
-        self.metrics.reveal.snap_all();
-        emit_terminal_progress(false);
         if let Err(err) = res
             && !err.contains("request aborted")
         {

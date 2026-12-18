@@ -62,6 +62,8 @@ mizar-instructions = { path = "crates/mizar-instructions" }
 mizar-model-prompts = { path = "crates/mizar-model-prompts" }
 mizar-handoff = { path = "crates/mizar-handoff" }
 mizar-jobs = { path = "crates/mizar-jobs" }
+mizar-schedule = { path = "crates/mizar-schedule" }
+mizar-subagent = { path = "crates/mizar-subagent" }
 mizar-system-prompt = { path = "crates/mizar-system-prompt" }
 mizar-agent-loop = { path = "crates/mizar-agent-loop" }
 mizar-agent-spine = { path = "crates/mizar-agent-spine" }

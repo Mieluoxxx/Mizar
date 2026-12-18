@@ -39,6 +39,8 @@ sequenceDiagram
 
 首版不为普通调用设置隐式 `yieldMs`。`yieldMs` 为 0 到 30,000 的整数。`background: true` 与正数 `yieldMs` 互斥。请求后台能力时，显式 `timeoutMs` 必须为有限、可表示的正数，允许超过 600000 毫秒。两种计时都从成功启动时开始，审批耗时单独计算，转后台不会重置期限。宿主退出、会话卸载仍会终止任务。
 
+普通前台调用达到 `timeoutMs` 时，若 `jobs` 服务与 `job` 工具均可用、`jobs.promoteOnTimeout` 为 `true` 且当前会话仍有任务名额，则不终止已启动的进程，而是把同一子进程与管道原地转交给后台任务监督循环，返回任务 ID、当前快照和截至超时时的输出预览。转交只发生一次并保留已采集的输出；此后由任务取消令牌、`job.kill` 和会话清理负责停止，前台 `timeoutMs` 不再生效。配置关闭、服务或控制器缺失、名额已满时仍按原前台超时逻辑终止进程。显式 `background: true` 与 `yieldMs` 保持原有语义，不经过这条路径。
+
 `yieldMs` 只影响本次 Bash 调用。保持 `ToolOutput.yield_turn = false`，[现有 Agent Loop](../crates/mizar-agent-loop/src/lib.rs) 会在该标志为真时结束整个回合。调用者无需等待的情况下直接使用 `background: true`，启动后通过 `job` 控制进程，不在命令尾部追加 `&`。
 
 ### 退出码与 `allowFailure`
@@ -49,7 +51,7 @@ sequenceDiagram
 | --- | --- | --- |
 | Shell 正常退出且退出码为 0 | 返回结果 | 返回结果 |
 | Shell 正常退出且退出码非零，例如 `rg` 无匹配 | 工具错误 | 返回原始 `exit_code` 和 `output` |
-| 显式信号终止、超时、取消、启动或回收失败、审批拒绝 | 工具错误 | 工具错误 |
+| 显式信号终止、超时且无法转后台、取消、启动或回收失败、审批拒绝 | 工具错误 | 工具错误 |
 
 依据真实的退出状态和信号字段判断。Shell 显式 `exit 137` 与被 `SIGKILL` 终止可能产生相同的数字。缺失退出状态与内部哨兵值也不能视为正常退出。错误继续走工具现有路径，Codemode 收到拒绝的 Promise。
 
@@ -138,7 +140,7 @@ return { status: page.status, exit: page.exit_code, output: page.output,
 无法确认进程归属或最终清理结果 → orphaned
 ```
 
-- **启动**时，后台请求先完成策略检查、审批和原子名额预留，再启动 Shell。`starting` 记录仅内部可见。启动失败释放名额并返回工具错误。仅允许有活跃会话且具备同一套管理工具的调用创建任务。名额不足时在启动前返回 `job.capacity`，保留已有任务。普通前台调用不占用后台配额。
+- **启动**时，后台请求先完成策略检查、审批和原子名额预留，再启动 Shell。`starting` 记录仅内部可见。启动失败释放名额并返回工具错误。仅允许有活跃会话且具备同一套管理工具的调用创建任务。名额不足时在启动前返回 `job.capacity`，保留已有任务。启用 jobs 时，普通前台调用在启动前登记取消令牌并参与会话、生产者及宿主卸载时的排空。登记对列表不可见，不占用后台配额。仅当达到超时并成功原地转后台时，才在该时点原子预留名额，预留失败则回退原超时终止逻辑。
 - **发布 ID** 前后，子进程和管道始终由同一个执行者持有。若在正数等待窗口内完成，直接释放预留名额，不发布 ID、事件或通知。等待窗口内由当前调用负责取消。成功发布 ID 后，改由会话持有独立取消令牌。发布前取消要停止并回收，发布后取消脚本或结束回合不停止已交给会话的任务。切换所有权与取消在同一把状态锁下裁决，锁内不进行 I/O。
 - **结束**时，正常退出 0 为 `completed`，非零退出为 `failed`，外部信号为 `signaled`。停止请求先检查真实退出状态，已退出则保留原结果。否则首个停止原因决定 `killed` 或 `timed_out`。Unix 对仍由执行者持有的独立进程组先请求正常终止，1 秒后升级为强制终止。其他平台明确报告可用的清理范围。禁止凭客户端传入的 PID 或已回收的历史 PID 操作进程。
 - **排空输出**和进程退出是两个独立条件。执行者等待两者完成，沿用 [Bash](../crates/mizar-tools-coding/src/bash.rs) 的 200 ms 退出后宽限。超时关闭残留管道并标记 `output_incomplete`。最终结果只结算一次，随后唤醒等待者并发送终态事件。`orphaned` 表示无法确认清理，保留诊断和容量占用，直到确认回收或宿主关闭。
@@ -156,7 +158,7 @@ return { status: page.status, exit: page.exit_code, output: page.output,
 
 任务归属于本次加载的会话实例，登记时持有弱引用和唯一代次。`job` 只接受不透明、不可复用的 ID，并以当前调用的会话实例校验。跨会话、已过期和不存在的 ID 统一返回 `job.not_found`。需要任务时只检查已加载会话，避免查询触发归档恢复。
 
-[会话卸载](../crates/mizar-session/src/lib.rs) 为同步执行，`session/unloaded` 在释放写租约后才广播，且载荷只有 ID。各宿主统一通过共用的异步卸载入口 `unload_session_with_jobs`，在活动回合检查之后、同步卸载之前完成任务排空。事件用于兜底清理已经退休的实例，不按字符串 ID 清空新实例。若刷盘失败，重新开放仍驻留实例的准入，已终止任务不会重启。[TUI 会话切换](../crates/mizar-tui/src/runner/event_loop.rs) 的延迟卸载同样经过该入口。
+[会话卸载](../crates/mizar-session/src/lib.rs) 为同步执行，`session/unloaded` 在释放写租约后才广播，载荷含 `session_id` 和被卸载的 `session` 实例。各宿主统一通过共用的异步卸载入口 `unload_session_with_jobs`，在活动回合检查之后、同步卸载之前完成任务排空。事件用于兜底清理已经退休的实例，不按字符串 ID 清空新实例。若刷盘失败，重新开放仍驻留实例的准入，已终止任务不会重启。[TUI 会话切换](../crates/mizar-tui/src/runner/event_loop.rs) 的延迟卸载同样经过该入口。
 
 ### 资源预算
 
@@ -172,7 +174,7 @@ return { status: page.status, exit: page.exit_code, output: page.output,
 | --- | --- |
 | `JobsPlugin` | 注入 `sessions` 和 `tools`，提供 `jobs` 服务与 `JobsContextExt`。同一 Fiber 登记管理工具、事件订阅和异步清理，按注册令牌撤销 |
 | `CodingToolsPlugin` | 通过 `try_inject(["jobs"])` 绑定可选服务，持有本代生产者令牌。服务缺席时保留前台 Bash。解绑时关闭该代准入并回收所属任务 |
-| `mizar-tools-coding` | 从 `run_bash` 抽出共享的启动、管道采集和回收逻辑。前台继续使用现有显示、溢写与结构化输出。可转后台的调用从启动就维护日志环，转交时停止前台预览回调并关闭、删除未交付的临时文件 |
+| `mizar-tools-coding` | 从 `run_bash` 抽出共享的启动、管道采集和回收逻辑。前台继续使用现有显示、溢写与结构化输出。超时转后台时先将已采集输出按任务日志的脱敏规则补入日志环，再把同一子进程、管道与监督循环交给后台任务，停止前台预览回调并删除未交付的临时文件 |
 | `mizar-agent-spine` | 仅在 `coding` feature 的可写编码模式装配可选模块 `jobs`，保留 `--no-default-features`。工具和服务可用性跟随插件实际状态 |
 | `mizar-bridge` | [Bridge 的 coding 模式](../crates/mizar-bridge/src/runtime.rs) 单独挂载编码工具，并在其中显式挂载一次 `JobsPlugin`。`none` 模式不增加工具。转发带会话标识的 `job.started` 和 `job.finished`，不逐块推送完整日志 |
 | `mizar-client` / `mizar-tui` / `mizar-acp` | 接入审批、卸载和用户取消。纯 UI 只消费轻量状态数据，保持原有依赖边界 |
@@ -193,9 +195,15 @@ return { status: page.status, exit: page.exit_code, output: page.output,
 
 ### 完成通知
 
-默认采用 `quiet`。项目或全局 `.mizar/settings.json` 可配置 `{"jobs":{"enabled":true,"notify":"off"}}`。终态事件立即发给宿主，模型在下一次正常请求前收到一次简短摘要。可用 `off` 关闭模型通知。首版不唤醒空闲 Agent，不额外扣模型请求预算。
+默认采用 `wakeup`。项目或全局 `.mizar/settings.json` 可配置 `{"jobs":{"enabled":true,"notify":"wakeup","maxConsecutiveWakes":null,"inlineOutputBytes":2048,"promoteOnTimeout":true}}`，`notify` 也可设为 `quiet` 或 `off`。
 
-在 `agent/request` 阶段、刷新请求历史之前，由订阅者按会话追加已有的 `context_notice`，避免在尚未配对的工具调用与结果之间插入消息。按任务代次去重，单次合并不超过 2 KiB，只含 ID、结果、退出码和耗时。重试复用同一条记录。已经通过直调工具结果送达模型的终态可撤销待发通知。嵌套脚本读取不代表结果已送达模型，不能提前消费通知。卸载清理引起的终态不再通知已释放的会话。
+- **忙时注入**：当前回合仍可接收步间消息时，终态通知进入 `next_step`，在工具批次结束或收尾前与同批任务合并消费，不额外唤醒。
+- **空闲唤醒**：会话空闲且宿主 `WakePolicy` 允许时，通知进入 `next_turn` 并拉起 follow-up 回合；TUI 后台会话锁存唤醒，切回后由宿主重放。ACP 与 `mizar exec` 将 `wakeup` 降为 `quiet`，保留 `off`。`quiet` 允许忙时注入，空闲时等待下一轮显式输入。
+- **内联与摘要**：输出不超过 `inlineOutputBytes` 且完整保留时直接内联；否则仅附状态、退出码、耗时和字节数并提示使用 `job.read`。`0` 表示从不内联。
+- **防重与预算**：模式为 `off`、卸载清理（`teardown`）、直调 `job.kill` 停掉、以及直调工具已把终态返回模型的任务不再播报。直调 `job.wait` 拿到终态后，等待者随 `ToolDelivery` 保留至工具结果写入会话才确认送达；插话打断、超时不返回终态或工具调用被取消时，通知会自动补发。嵌套脚本读取和停止不计为直调送达。`maxConsecutiveWakes` 限制单会话连续由任务唤醒的回合数，用户新输入后清零。项目未设置时继承全局值，显式 `null` 清除上限。暂停期间完成的任务静默进入 `next_step`，不扣预算。
+- **撤回**：直调 `job.read` / `job.status` / `job.wait` / `job.kill` 的终态快照写入会话时，撤回仍留在信箱中的对应待领通知；已经进入会话历史的消息不重复补发。
+
+通知通过 `AgentLoop::inject_or_followup` 投递为 `background-jobs` 的插件 `ContextNotice`，不走用户输入预处理。卸载会话先关闭 `AgentLoop` 会话槽阻断唤醒，再排空任务，最后释放会话；排空失败时重新开放准入。
 
 ## 5. 实施与验收顺序
 
@@ -203,7 +211,7 @@ return { status: page.status, exit: page.exit_code, output: page.output,
 | --- | --- |
 | A · 退出码 | Agent 通过真实 CLI 直调和 Codemode 运行无匹配的搜索、显式非零退出、超时及取消。只有正常非零退出可由 `allowFailure` 放行 |
 | B · 显式后台 | Agent 在临时工作区启动长命令，读取文件后再查询、分页、重读和终止。两个会话互不可见，启动失败和容量耗尽无额外进程。脚本抛错后可从 `list` 找回任务，旧游标可重用。同步接入卸载和审批 |
-| C · 有限等待 | Agent 分别运行短命令、超过 `yieldMs` 的命令和超过执行期限的命令。检查同一命令只写一次启动标记，等待超时仍在运行，执行超时确实停止。分别检查跨块匹配、UTF-8 字符和脱敏值分块、日志淘汰、取消与退出竞争。连续三次真正阻塞的等待不触发重复提醒，用户插话能打断等待并保留进程 |
-| D · 通知与宿主 | Agent 用 Bridge 核对事件次数、同 ID 重载、断连和卸载。Computer Use 在 TUI 验证切换会话后编译继续、切回能读结果、主动停止和退出无残留。空闲期间无新模型请求，下一步收到一次摘要 |
+| C · 有限等待 | Agent 分别运行短命令、超过 `yieldMs` 的命令和超过执行期限的命令。检查同一命令只写一次启动标记，等待超时仍在运行，显式后台命令到达执行期限后停止。普通前台超时默认转交原进程，另验证关闭转交时的终止路径。分别检查跨块匹配、UTF-8 字符和脱敏值分块、日志淘汰、取消与退出竞争。连续三次真正阻塞的等待不触发重复提醒，用户插话能打断等待并保留进程 |
+| D · 通知与宿主 | Agent 用 Bridge 核对事件次数、同 ID 重载、断连和卸载。Computer Use 在 TUI 验证切换会话后编译继续、切回能读结果、主动停止和退出无残留。默认空闲自动唤醒，`quiet` 等待下一步，`off` 不发送摘要 |
 
-每阶段实施时更新对应的[用户故事](stories.md)和[插件清单](plugins.md)，执行仓库静态门禁。首版不做 PTY、stdin、跨宿主保活、服务重启、主动唤醒、自动将普通命令转后台或 `proc://` 协议。
+每阶段实施时更新对应的[用户故事](stories.md)和[插件清单](plugins.md)，执行仓库静态门禁。首版不做 PTY、stdin、跨宿主保活、服务重启或 `proc://` 协议。
