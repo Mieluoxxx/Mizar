@@ -395,6 +395,16 @@ impl AppState {
                 }
                 AppAction::None
             }
+            OverlayAction::ResolveProviderSwitch { decision } => {
+                if let Some(OverlayKind::ProviderSwitch(ps)) = self.overlay.active.take() {
+                    AppAction::ResolveProviderSwitch {
+                        decision,
+                        pending: ps.pending,
+                    }
+                } else {
+                    AppAction::None
+                }
+            }
         };
         if matches!(out, AppAction::None) && self.overlay.active.is_none() {
             let _ = self.promote_next_approval();

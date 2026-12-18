@@ -5,7 +5,7 @@ use super::list::{
     ListNavOutcome, SessionMatches, all_efforts, edit_query_key, filter_models,
     filter_setting_indices, filter_skills, filter_slash, handle_searchable_list_key, move_sel_down,
 };
-use super::{OverlayAction, OverlayKind, OverlayState};
+use super::{OverlayAction, OverlayKind, OverlayState, ProviderSwitchDecision};
 use crate::selection::rect_contains;
 use crate::theme::ThemePreset;
 
@@ -144,6 +144,7 @@ impl OverlayState {
             } => handle_settings_key(key, items, query, selected),
             OverlayKind::Jobs => Some(self.jobs.key(key.code)),
             OverlayKind::Approval(ap) => handle_approval_key(key, ap),
+            OverlayKind::ProviderSwitch(_) => handle_provider_switch_key(key),
         }
     }
 
@@ -244,6 +245,13 @@ impl OverlayState {
                         decision: ApprovalDecision::Deny,
                     }),
                 },
+                OverlayKind::ProviderSwitch(_) => Some(OverlayAction::ResolveProviderSwitch {
+                    decision: match idx {
+                        0 => ProviderSwitchDecision::LocalHandoffFirst,
+                        1 => ProviderSwitchDecision::KeepFullContext,
+                        _ => ProviderSwitchDecision::Cancel,
+                    },
+                }),
                 OverlayKind::SettingsModal {
                     items,
                     query,
@@ -267,6 +275,11 @@ impl OverlayState {
         {
             if let OverlayKind::ThemePicker { original, .. } = active {
                 return Some(OverlayAction::RevertTheme(*original));
+            }
+            if matches!(active, OverlayKind::ProviderSwitch(_)) {
+                return Some(OverlayAction::ResolveProviderSwitch {
+                    decision: ProviderSwitchDecision::Cancel,
+                });
             }
             if !matches!(active, OverlayKind::Approval(_)) {
                 return Some(OverlayAction::Close);
@@ -505,6 +518,21 @@ fn handle_approval_key(key: KeyEvent, ap: &mut super::PendingApproval) -> Option
             }),
             _ => Some(OverlayAction::None),
         }
+    }
+}
+
+fn handle_provider_switch_key(key: KeyEvent) -> Option<OverlayAction> {
+    match key.code {
+        KeyCode::Char('h') | KeyCode::Enter => Some(OverlayAction::ResolveProviderSwitch {
+            decision: ProviderSwitchDecision::LocalHandoffFirst,
+        }),
+        KeyCode::Char('k') => Some(OverlayAction::ResolveProviderSwitch {
+            decision: ProviderSwitchDecision::KeepFullContext,
+        }),
+        KeyCode::Char('c' | 'q') | KeyCode::Escape => Some(OverlayAction::ResolveProviderSwitch {
+            decision: ProviderSwitchDecision::Cancel,
+        }),
+        _ => Some(OverlayAction::None),
     }
 }
 

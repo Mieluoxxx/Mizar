@@ -5,7 +5,7 @@ pub use mizar_client_core::{
     SessionPickerItem, SessionTreeEntry, SettingEntry, SettingItemKind, SkillPickerItem,
     WorkspaceFileCache,
 };
-use mizar_llm_types::{ProviderInfo, ReasoningEffort};
+use mizar_llm_types::{ImageAttachment, ProviderInfo, ReasoningEffort};
 use ratatui::layout::Rect;
 
 use crate::theme::ThemePreset;
@@ -24,6 +24,33 @@ pub use list::{
     filter_session_picker_indices,
 };
 pub use render::{format_session_picker_row, render_overlay};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingColdStartSubmit {
+    Prompt {
+        text: String,
+        images: Vec<ImageAttachment>,
+        steer: bool,
+        had_user_bubble: bool,
+    },
+    ResumeInterruptedTurn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingProviderSwitch {
+    pub from_provider: String,
+    pub to_provider: String,
+    pub target_model: String,
+    pub estimated_tokens: u64,
+    pub pending: PendingColdStartSubmit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderSwitchDecision {
+    LocalHandoffFirst,
+    KeepFullContext,
+    Cancel,
+}
 
 pub enum OverlayKind {
     Jobs,
@@ -84,6 +111,7 @@ pub enum OverlayKind {
         save_path_hint: String,
     },
     Approval(PendingApproval),
+    ProviderSwitch(PendingProviderSwitch),
 }
 
 pub enum OverlayAction {
@@ -123,6 +151,9 @@ pub enum OverlayAction {
     },
     ResolveApproval {
         decision: ApprovalDecision,
+    },
+    ResolveProviderSwitch {
+        decision: ProviderSwitchDecision,
     },
 }
 
@@ -381,5 +412,9 @@ impl OverlayState {
             self.active = Some(OverlayKind::Approval(req));
             true
         }
+    }
+
+    pub fn open_provider_switch(&mut self, req: PendingProviderSwitch) {
+        self.active = Some(OverlayKind::ProviderSwitch(req));
     }
 }

@@ -2,12 +2,15 @@ use mizar_client_core::{ui_format, ui_text};
 use std::sync::Arc;
 
 use mizar_agent_loop::{AgentLoop, AgentLoopContextExt, RunOptions, SteerInput};
+use mizar_agent_spine::{HandoffContextExt, HandoffTrigger};
 use mizar_client::events::{ActiveTaskKind, LoopClientMsg, PendingPrompt};
 use mizar_client::local_bash::{execute_local_bash_for_session, next_local_bash_call_id};
 use mizar_client::mentions;
 use mizar_llm::ImageAttachment;
 use mizar_tui_ui::app::{NoticeLevel, UiEvent};
-use mizar_tui_ui::overlay::ApprovalDecision;
+use mizar_tui_ui::overlay::{
+    ApprovalDecision, PendingColdStartSubmit, PendingProviderSwitch, ProviderSwitchDecision,
+};
 
 use super::ActionCtx;
 use crate::runner::terminal_io::create_terminal;
@@ -212,10 +215,128 @@ impl ActionCtx<'_> {
         false
     }
 
-    pub(super) async fn submit_text(&mut self, text: String, steer: bool) {
-        if !self.reject_unhandled_image_mentions(&text).await {
-            self.dispatch_prompt(text, Vec::new(), steer);
+    fn maybe_prompt_provider_switch(&mut self, mut pending: PendingColdStartSubmit) -> bool {
+        if self.app.overlay.is_open()
+            || self.app.is_running_activity()
+            || self.app.is_bash_running()
+            || self.app.is_handing_off()
+        {
+            return false;
         }
+        let Ok(handoff) = self.ctx.handoff() else {
+            return false;
+        };
+        let Some(cold_start) = handoff
+            .detect_provider_switch_cold_start(self.active_session, self.app.provider.as_deref())
+        else {
+            return false;
+        };
+        if let PendingColdStartSubmit::Prompt {
+            text,
+            had_user_bubble,
+            ..
+        } = &mut pending
+        {
+            // Retract the optimistic user bubble pushed on Enter so cancelling or
+            // sealing first keeps chat history clean and chronologically ordered.
+            *had_user_bubble = self.app.pop_trailing_user_message(text);
+        }
+        self.app
+            .overlay
+            .open_provider_switch(PendingProviderSwitch {
+                from_provider: cold_start.from_provider,
+                to_provider: cold_start.to_provider,
+                target_model: self.app.model.clone().unwrap_or_default(),
+                estimated_tokens: cold_start.estimated_tokens,
+                pending,
+            });
+        true
+    }
+
+    fn restore_cancelled_prompt(&mut self, pending: PendingColdStartSubmit) {
+        if let PendingColdStartSubmit::Prompt { text, images, .. } = pending
+            && self.app.input.is_empty()
+        {
+            self.app.input.set_text_end(&text);
+            for image in images {
+                let _ = self.app.input.insert_image(None, image);
+            }
+        }
+    }
+
+    fn execute_cold_start_submit(&mut self, pending: PendingColdStartSubmit) {
+        match pending {
+            PendingColdStartSubmit::Prompt {
+                text,
+                images,
+                steer,
+                had_user_bubble,
+            } => {
+                if had_user_bubble && !steer {
+                    self.app.push_user_message(&text);
+                }
+                self.dispatch_prompt(text, images, steer);
+            }
+            PendingColdStartSubmit::ResumeInterruptedTurn => self.execute_resume_interrupted_turn(),
+        }
+    }
+
+    pub(super) async fn resolve_provider_switch(
+        &mut self,
+        decision: ProviderSwitchDecision,
+        pending: PendingColdStartSubmit,
+    ) {
+        match decision {
+            ProviderSwitchDecision::Cancel => {
+                self.restore_cancelled_prompt(pending);
+                self.app.set_flash(ui_text("已取消发送", "Cancelled"));
+            }
+            ProviderSwitchDecision::KeepFullContext => {
+                self.execute_cold_start_submit(pending);
+            }
+            ProviderSwitchDecision::LocalHandoffFirst => {
+                let Ok(handoff) = self.ctx.handoff() else {
+                    self.execute_cold_start_submit(pending);
+                    return;
+                };
+                let res = handoff.seal_local_now(
+                    Arc::clone(self.active_session),
+                    HandoffTrigger::ProviderSwitch,
+                    self.app.provider.as_deref(),
+                    self.app.model.as_deref(),
+                    "mechanical local handoff before provider switch cold start",
+                );
+                let _ = self.active_session.flush_async().await;
+                match res {
+                    Ok(_) => self.execute_cold_start_submit(pending),
+                    Err(err) => {
+                        self.restore_cancelled_prompt(pending);
+                        self.app.push_notice(
+                            NoticeLevel::Warn,
+                            ui_format!(
+                                "本地压缩失败，已取消发送：{err}",
+                                "Local compact failed, cancelled: {err}"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) async fn submit_text(&mut self, text: String, steer: bool) {
+        if self.reject_unhandled_image_mentions(&text).await {
+            return;
+        }
+        if self.maybe_prompt_provider_switch(PendingColdStartSubmit::Prompt {
+            text: text.clone(),
+            images: Vec::new(),
+            steer,
+            had_user_bubble: false,
+        }) {
+            return;
+        }
+        self.dispatch_prompt(text, Vec::new(), steer);
     }
 
     pub(super) fn submit_images(
@@ -224,14 +345,40 @@ impl ActionCtx<'_> {
         images: Vec<ImageAttachment>,
         steer: bool,
     ) {
-        if self.app.active_model_supports_images() {
-            self.dispatch_prompt(text, images, steer);
-        } else {
+        if !self.app.active_model_supports_images() {
             self.app.reject_unsupported_images_notice();
+            return;
         }
+        if self.maybe_prompt_provider_switch(PendingColdStartSubmit::Prompt {
+            text: text.clone(),
+            images: images.clone(),
+            steer,
+            had_user_bubble: false,
+        }) {
+            return;
+        }
+        self.dispatch_prompt(text, images, steer);
     }
 
     pub(super) fn resume_interrupted_turn(&mut self) {
+        if self.task_state.cancel_token().is_some()
+            || self.app.is_running_activity()
+            || self.app.is_bash_running()
+            || self.app.is_handing_off()
+        {
+            return;
+        }
+        if AgentLoop::inspect_recoverable_turn(self.active_session).is_none() {
+            self.app.can_resume_interrupted_turn = false;
+            return;
+        }
+        if self.maybe_prompt_provider_switch(PendingColdStartSubmit::ResumeInterruptedTurn) {
+            return;
+        }
+        self.execute_resume_interrupted_turn();
+    }
+
+    fn execute_resume_interrupted_turn(&mut self) {
         if self.task_state.cancel_token().is_some()
             || self.app.is_running_activity()
             || self.app.is_bash_running()

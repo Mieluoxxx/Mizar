@@ -6,7 +6,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use super::list::{all_efforts, filter_models, filter_skills, filter_slash};
-use super::render_modals::{render_approval_modal, render_settings_modal};
+use super::render_modals::{
+    render_approval_modal, render_provider_switch_modal, render_settings_modal,
+};
 use super::{OverlayGeometry, OverlayKind, OverlayState, SessionMatches, SessionPickerItem};
 use crate::editor::{display_width, truncate_left_display, truncate_right_display};
 use crate::theme::{Theme, ThemePreset};
@@ -348,6 +350,22 @@ pub fn render_overlay(
                 &args_preview,
                 editing_reason,
                 &deny_reason,
+                theme,
+                state,
+            );
+        }
+        OverlayKind::ProviderSwitch(ps) => {
+            let from_provider = ps.from_provider.clone();
+            let to_provider = ps.to_provider.clone();
+            let target_model = ps.target_model.clone();
+            let estimated_tokens = ps.estimated_tokens;
+            render_provider_switch_modal(
+                frame,
+                full_area,
+                &from_provider,
+                &to_provider,
+                &target_model,
+                estimated_tokens,
                 theme,
                 state,
             );

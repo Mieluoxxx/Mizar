@@ -40,9 +40,10 @@ use crate::tool::{
     HANDOFF_TOOL_NAME, create_handoff_tool, handoff_tool_schema, parse_handoff_args,
 };
 use crate::{
-    ContextPressureReport, EVENT_HANDOFF_END, EVENT_HANDOFF_PROGRESS, EVENT_HANDOFF_START,
-    HandoffConfig, HandoffEndEvent, HandoffError, HandoffOutcome, HandoffProgressEvent,
-    HandoffReport, HandoffStartEvent, HandoffTrigger, ManualHandoffOptions,
+    ContextPressureReport, DEFAULT_PROVIDER_SWITCH_CONFIRM_TOKENS, EVENT_HANDOFF_END,
+    EVENT_HANDOFF_PROGRESS, EVENT_HANDOFF_START, HandoffConfig, HandoffEndEvent, HandoffError,
+    HandoffOutcome, HandoffProgressEvent, HandoffReport, HandoffStartEvent, HandoffTrigger,
+    ManualHandoffOptions, ProviderSwitchColdStart,
 };
 
 const HANDOFF_REMINDER_SOURCE: &str = "handoff-reminder";
@@ -258,6 +259,75 @@ impl HandoffRuntime {
             ratio,
             sealed_up_to_seq: session.header().sealed_up_to_seq,
         }
+    }
+
+    pub fn detect_provider_switch_cold_start(
+        &self,
+        session: &Session,
+        target_provider: Option<&str>,
+    ) -> Option<ProviderSwitchColdStart> {
+        let cfg = self.config();
+        if !cfg.enabled {
+            return None;
+        }
+        let to_provider = target_provider
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| self.ctx.llm().ok().and_then(|llm| llm.default_provider()))?;
+        let from_provider = session.with_visible_and_pruned(|log, visible, _| {
+            visible.iter().rev().find_map(|&idx| match &log[idx].event {
+                SessionEvent::Assistant {
+                    replay: Some(r), ..
+                } if !r.provider.is_empty() => Some(r.provider.clone()),
+                _ => None,
+            })
+        })?;
+        if from_provider == to_provider {
+            return None;
+        }
+        let estimated_tokens = self.estimated_tokens(session);
+        if estimated_tokens < DEFAULT_PROVIDER_SWITCH_CONFIRM_TOKENS {
+            return None;
+        }
+        Some(ProviderSwitchColdStart {
+            from_provider,
+            to_provider,
+            estimated_tokens,
+        })
+    }
+
+    pub fn seal_local_now(
+        &self,
+        session: Arc<Session>,
+        trigger: HandoffTrigger,
+        provider: Option<&str>,
+        model: Option<&str>,
+        reason: &str,
+    ) -> Result<HandoffReport, HandoffError> {
+        let cfg = self.config();
+        if !cfg.enabled {
+            return Ok(HandoffReport::skipped("handoff is disabled"));
+        }
+        let _lock = self.try_lock_session(&session.id)?;
+        let budget = self.compute_session_budget(provider, model, &cfg);
+        let tokens_before = self.estimated_tokens(&session);
+        let report = self.seal_emergency_with_events(
+            &session,
+            trigger,
+            budget.context_window,
+            tokens_before,
+            reason,
+        );
+        if report.outcome == HandoffOutcome::Sealed {
+            let mut meta_map = self.sessions_meta.lock().unwrap();
+            if let Some(st) = meta_map.get_mut(&session.id) {
+                st.forced_attempts = 0;
+                st.pending_trigger = None;
+                st.staged = None;
+            }
+        }
+        Ok(report)
     }
 
     pub(crate) fn stage_model_handoff(

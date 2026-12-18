@@ -267,3 +267,122 @@ pub(super) fn render_approval_modal(
     }
     frame.render_widget(Paragraph::new(lines), inner);
 }
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_provider_switch_modal(
+    frame: &mut Frame<'_>,
+    full_area: Rect,
+    from_provider: &str,
+    to_provider: &str,
+    target_model: &str,
+    estimated_tokens: u64,
+    theme: &Theme,
+    state: &mut OverlayGeometry,
+) {
+    let box_w = full_area.width.saturating_sub(6).clamp(50, 86);
+    let box_h = 11u16.min(full_area.height.saturating_sub(2).max(7));
+    let rect = centered_rect(full_area, box_w, box_h);
+    let inner = render_modal_frame(
+        frame,
+        rect,
+        ui_text(
+            " ⚠ 跨提供方冷启动确认 (Provider Switch) ",
+            " Provider switch cold start ",
+        ),
+        theme.warning,
+        theme.warning,
+        theme,
+        state,
+    );
+
+    let tok_label = format_compact_tokens(estimated_tokens);
+    let target_route = if target_model.is_empty() {
+        to_provider.to_string()
+    } else {
+        format!("{to_provider}/{target_model}")
+    };
+    let buttons = [
+        (
+            ui_text(
+                " [h / Enter] 本地机械压缩后继续 ",
+                " [h/Enter] Local compact (no LLM) ",
+            ),
+            theme.success,
+        ),
+        (
+            ui_text(" [k] 保留完整上下文继续 ", " [k] Keep full context "),
+            theme.warning,
+        ),
+        (ui_text(" [Esc] 取消 ", " [Esc] Cancel "), theme.text_muted),
+    ];
+    let mut btn_spans = Vec::with_capacity(buttons.len() * 2);
+    for (idx, &(label, color)) in buttons.iter().enumerate() {
+        if idx > 0 {
+            btn_spans.push(Span::raw(" "));
+        }
+        btn_spans.push(Span::styled(
+            label,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(
+                ui_text("路由切换：", "Route: "),
+                Style::default().fg(theme.text_muted),
+            ),
+            Span::styled(
+                format!("{from_provider} → {target_route}"),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(Span::styled(
+            ui_format!(
+                "当前上下文约 ~{tok_label} tokens，切到 {to_provider} 首跳将无缓存全量重算。",
+                "Context is ~{tok_label} tokens; first request to {to_provider} will cold-start uncached."
+            ),
+            Style::default().fg(theme.text),
+        )),
+        Line::from(Span::styled(
+            ui_text(
+                "本地机械压缩不调用 LLM（零额外费用），仅保留结构化摘要与近期输入。",
+                "Local mechanical compact uses no LLM call (zero extra cost), keeping structured digest and recent inputs.",
+            ),
+            Style::default().fg(theme.text_muted),
+        )),
+        Line::default(),
+        Line::from(btn_spans),
+    ];
+
+    if inner.height >= 5 {
+        let row = inner.y + 4;
+        let mut x_cursor = inner.x;
+        let max_end = inner.x + inner.width;
+        for (idx, &(label, _)) in buttons.iter().enumerate() {
+            let w = display_width(label) as u16;
+            if x_cursor < max_end {
+                let clipped_w = w.min(max_end - x_cursor);
+                if clipped_w > 0 {
+                    state
+                        .item_rects
+                        .push((idx, Rect::new(x_cursor, row, clipped_w, 1)));
+                }
+            }
+            x_cursor = x_cursor.saturating_add(w + 1);
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{}k", (tokens + 500) / 1_000)
+    } else {
+        tokens.to_string()
+    }
+}

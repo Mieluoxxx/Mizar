@@ -690,6 +690,23 @@ impl AppState {
         self.scroll_to_bottom();
     }
 
+    pub fn pop_trailing_user_message(&mut self, expected: &str) -> bool {
+        if !matches!(self.items.last(), Some(ChatItem::User { text }) if text == expected) {
+            return false;
+        }
+        let idx = self.items.len() - 1;
+        self.items.pop();
+        self.item_cache.truncate(idx);
+        self.item_meta.truncate(idx);
+        self.metrics.reveal.remove_item(idx);
+        self.context_bytes.user = self.context_bytes.user.saturating_sub(expected.len());
+        if self.user_items.last() == Some(&idx) {
+            self.user_items.pop();
+        }
+        self.refresh_context_breakdown();
+        true
+    }
+
     pub fn start_local_bash(
         &mut self,
         call_id: impl Into<String>,
