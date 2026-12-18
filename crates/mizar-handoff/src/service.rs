@@ -436,7 +436,21 @@ impl HandoffRuntime {
         }
         messages.push(Message::user(directive).into());
 
-        let llm = self.ctx.llm()?;
+        let llm = match self.ctx.llm() {
+            Ok(llm) => llm,
+            Err(err) => {
+                let report = self.commit_emergency_entry(
+                    &session,
+                    HandoffTrigger::Manual,
+                    tokens_before,
+                    &format!(
+                        "manual /compact fell back to deterministic seal because the LLM service was unavailable: {err}"
+                    ),
+                );
+                trace.report = report.clone();
+                return Ok(report);
+            }
+        };
         let request = GenerateOptions {
             messages,
             tool_choice: Some(ToolChoice::Named(HANDOFF_TOOL_NAME.to_owned())),
@@ -501,7 +515,7 @@ impl HandoffRuntime {
         })
         .await;
 
-        let parsed_input = match attempt {
+        let (parsed_input, fallback_reason) = match attempt {
             Ok(()) => {
                 if let Some(mut usage) = assembler.usage() {
                     session.measure_cache(&mut usage, None);
@@ -514,13 +528,25 @@ impl HandoffRuntime {
                     );
                 }
                 let (blocks, _) = assembler.into_parts();
-                extract_handoff_from_blocks(&blocks, session.header().title.as_deref())
+                (
+                    extract_handoff_from_blocks(&blocks, session.header().title.as_deref()),
+                    "manual /compact fell back to deterministic seal".to_owned(),
+                )
             }
             Err(err) if err.code == LlmErrorCode::Cancelled => {
                 return Err(HandoffError::Llm(err));
             }
-            Err(err) if err.code == LlmErrorCode::ContextWindowExceeded => None,
-            Err(err) => return Err(HandoffError::Llm(err)),
+            Err(err) if err.code == LlmErrorCode::ContextWindowExceeded => (
+                None,
+                "manual /compact fell back to deterministic seal after context window exceeded"
+                    .to_owned(),
+            ),
+            Err(err) => (
+                None,
+                format!(
+                    "manual /compact fell back to deterministic seal after LLM request failed: {err}"
+                ),
+            ),
         };
 
         let report = match parsed_input {
@@ -535,7 +561,7 @@ impl HandoffRuntime {
                 &session,
                 HandoffTrigger::Manual,
                 tokens_before,
-                "manual /compact fell back to deterministic seal",
+                &fallback_reason,
             ),
         };
 

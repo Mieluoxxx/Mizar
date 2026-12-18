@@ -487,6 +487,12 @@
   2. 读取落盘后的 `Handoff` 条目与随后的模型可见投影（`session.history` 或下一轮请求体），并尝试 `read("session://current#<segment-id>")` 回读封存段。
 - **验收**：并发追加的表面事件仍出现在最新 Handoff 之后的可见投影中（其 `seq >= first_kept_seq`），既不被 `sealed_up_to_seq` 隐藏，也不依赖落入已封存分段范围；`segment.seq_end` 不包含该并发事件；同批并发工具与既有封存分段行为保持原样。
 
+### S32b. 手动压缩在模型请求失败后自动机械封存（独立 Agent）
+
+- **前置** 采用本地构建的 `mizar`、临时会话目录和可控制响应的模型端点，先完成一轮可封存对话。
+- **操作** 对手动 `/compact` 的摘要请求分别注入 HTML 响应、认证错误、连接错误、上下文超限与模型服务不可用，并另行取消一次请求。
+- **验收** 请求失败时在本地生成 `kind: "emergency"` 的交接段，交接说明包含回退原因，保留原始历史与 digest，正常推送成功的 `handoff.end`；用户取消时不生成应急交接段。
+
 ## S33. Unix 作业控制挂起恢复与子进程控制终端隔离（Agent + Computer Use）
 
 - **前置**：在支持 Kitty Keyboard Protocol、SGR 鼠标追踪与备用屏幕的真实终端（含 macOS / Linux PTY 及交互式 Shell `zsh`/`bash`）中启动启用 mock 或真实模型的 `mizar`；另由独立 Agent 在受控 PTY 中操作同一构建（可配置 `MIZAR_JOB_CONTROL_LOG=<path>` 采样诊断事件）。
