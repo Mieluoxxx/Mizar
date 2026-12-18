@@ -350,6 +350,7 @@ impl SessionTitleRuntime {
         let mut retry = RetryConfig::from_env();
         retry.max_retries = retry.max_retries.min(1);
         retry.max_retry_after = retry.max_retry_after.min(Duration::from_secs(15));
+        retry.max_total_duration = retry.max_total_duration.min(Duration::from_secs(30));
         let mut retries_used = 0;
         let assembler = collect_with_retry(&llm, opts, &retry, &mut retries_used, |_| {}).await?;
 
