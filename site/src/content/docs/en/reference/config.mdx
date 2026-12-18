@@ -140,7 +140,7 @@ All JSON keys use **camelCase**:
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `codemode.enabled` | `boolean` | `null` (on-demand) | Explicit opt-in (`true`) or opt-out (`false`); defaults to `onlyMode` or static MCP config |
-| `codemode.onlyMode` | `boolean` | `false` | Hide `tool_search` and all sandbox-callable tools from top-level declarations, including activated MCP tools |
+| `codemode.onlyMode` | `boolean` | `false` | Hide `tool_search` and sandbox-callable tools (except builtin `handoff`) from top-level declarations, including activated MCP tools |
 | `codemode.maxWorkers` | `number` | `2` | Process-wide QuickJS concurrency cap; `MIZAR_CODEMODE_MAX_WORKERS` takes precedence. |
 | `codemode.timeoutMs` | `number` | `120000` | QuickJS execution timeout in milliseconds |
 
