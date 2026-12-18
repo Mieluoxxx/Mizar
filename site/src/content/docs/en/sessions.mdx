@@ -26,6 +26,7 @@ Sessions are stored by `mizar-session-jsonl` in workspace-bucketed files under `
 | **Single-writer OS lock** | Active `.jsonl` files hold a non-blocking exclusive OS lock (`flock` / `LockFileEx`), rejecting concurrent cross-process writes with `persistence.session_busy`; Bridge hosts can flush and release idle locks via `session.unload` |
 | **Non-silent storage errors** | Startup, runtime, or shutdown flush failures surface immediately in the TUI and cause `mizar exec` to exit with code `1` (`reason="storage"`) rather than dropping data silently |
 | **Crash repair & resume** | Resuming or forking automatically synthesizes placeholder results for orphaned trailing `tool_call` entries; interrupted or `Esc`-cancelled turns can be resumed on the original turn ID by pressing `Enter` on an empty prompt |
+| **Subagent child sessions** | Read-only child sessions spawned via `/agents` persist to separate JSONL files tagged with `ownerSessionId` / `rootSessionId`, stay hidden from normal session pickers, reject direct `/resume` / `--session` / ACP entry, and continue only via the parent's `/agents` panel or `subagent.send` |
 
 </div>
 
@@ -61,9 +62,9 @@ Context window size resolves in order: `--context-window` → `MIZAR_CONTEXT_WIN
 | Trigger | Behavior |
 | :--- | :--- |
 | **Model-initiated handoff** | The model calls the resident `handoff` tool at milestone boundaries with title, tags, summary, and next step |
-| **Watermark guidance & forced seal** | Injects a soft reminder at `75%` usage and forces a single-step `handoff` call at `90%` (disabling thinking for that step to stay 100% on the warm prefix). `/compact [focus]` uses the same warm-prefix path |
+| **Watermark guidance & forced seal** | Injects a soft reminder at `75%` usage and forces a single-step `handoff` call at `90%` (disabling thinking for that step to stay 100% on the warm prefix). `/compact [focus]` uses the same warm-prefix path and falls back to a local `emergency` seal if the request fails (except on user cancellation) |
 | **0-LLM idle sealing (`IdleSeal`)** | After `handoff.idleSealMinutes` idle time (default `60`, `0` to disable) with at least `handoff.idleSealMinTokens` unsealed tokens (default `20,000`), seals old history before the next turn with zero LLM calls |
-| **Overflow emergency (`Emergency`)** | On HTTP 400 context overflow or endpoints ignoring forced tool choice, generates a deterministic local handoff immediately with zero LLM calls |
+| **Overflow emergency (`Emergency`)** | On HTTP 400 context overflow, endpoints ignoring forced tool choice, or failed manual `/compact` requests, generates a deterministic local handoff immediately with zero LLM calls |
 
 </div>
 

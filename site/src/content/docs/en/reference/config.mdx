@@ -280,11 +280,11 @@ Can be toggled at startup via `settings.json` or live in `/settings`:
 
 > Note: `mizar-model-prompts` bundles official defaults (e.g. `deepseek.md`, updated via `mizar update`) and overlays `$MIZAR_HOME/prompt/<id>.md` (non-empty same-name files override built-ins; empty files mask them; loaded once at startup with no hot reload, injected at `order = 10` via boundary-prefix longest-match override). See [Static Prompts & Instructions](/en/context/).
 
-### 2. Official Host & TUI Extension IDs (10 `KNOWN_HOST_EXTENSION_IDS`)
+### 2. Official Host & TUI Extension IDs (12 `KNOWN_HOST_EXTENSION_IDS`)
 
-Controlled by `mizar-client` and `mizar-tui` (`"tui"` cascades to all `tui-*` UI features and refuses to enter terminal raw mode):
+Controlled by `mizar-client` and `mizar-tui` (`"tui"` cascades to all `tui-*` UI features and refuses to enter terminal raw mode; `"subagent"` and `"schedule"` toggle the interactive read-only subagent and reminder plugins at startup or via `/reload`):
 
-`file-mentions`, `local-bash`, `approval-gate`, `tui`, `tui-emphasis`, `tui-side-panel`, `tui-timeline-rail`, `tui-trajectory-view`, `tui-selection`, `tui-clipboard`
+`subagent`, `schedule`, `file-mentions`, `local-bash`, `approval-gate`, `tui`, `tui-emphasis`, `tui-side-panel`, `tui-timeline-rail`, `tui-trajectory-view`, `tui-selection`, `tui-clipboard`
 
 ### 3. Protected Core Services (6 IDs — Cannot Be Disabled)
 

@@ -1,26 +1,26 @@
 ---
 title: Architecture & Dev
-description: Cordis microkernel internals, 35-crate layered topology, compile-time isolation walls, plugin and tool waterfall rules, Cargo features, and CI gates.
+description: Cordis microkernel internals, 37-crate layered topology, compile-time isolation walls, plugin and tool waterfall rules, Cargo features, and CI gates.
 group: ops-internals
 order: 11
 ---
 
-Mizar runs on the `cordis` microkernel, splitting capabilities across **35 orthogonal crates** in a Virtual Workspace (**30 runtime/plugin crates + 5 pure core crates**, pinned to Rust `1.98.0` / Edition 2024). Plugins assemble deterministically via `inject` / `provide` service dependencies and five event dispatch modes (`emit`, `parallel`, `serial`, `bail`, `waterfall`).
+Mizar runs on the `cordis` microkernel, splitting capabilities across **37 orthogonal crates** in a Virtual Workspace (**32 runtime/plugin crates + 5 pure core crates**, pinned to Rust `1.98.0` / Edition 2024). Plugins assemble deterministically via `inject` / `provide` service dependencies and five event dispatch modes (`emit`, `parallel`, `serial`, `bail`, `waterfall`).
 
 <DiagramEmbed
   id="cordis-architecture"
-  caption="Cordis 35-crate layered architecture and compile-time dependency boundaries: 30 runtime/host crates on the left, 5 pure core crates on the right."
+  caption="Cordis 37-crate layered architecture and compile-time dependency boundaries: 32 runtime/host crates on the left, 5 pure core crates on the right."
 />
 
-## 35-Crate Layered Topology
+## 37-Crate Layered Topology
 
 <div data-table-nowrap="first-column">
 
 | Layer | Crates (Count) | Responsibilities & Boundaries |
 | :--- | :--- | :--- |
 | **L1 Hosts, Bridge, ACP & Spine** (5) | `mizar-tui`, `mizar-bridge`, `mizar-acp`, `mizar-client`, `mizar-agent-spine` | Single `mizar` binary (`exec` / `bridge` / `acp`), zero-TUI Bridge and ACP v2 hosts, shared host runtime, and the `"spinePlugins"` controller for 12 optional modules |
-| **L2 Orchestration, Tracing & Storage** (4) | `mizar-agent-loop`, `mizar-trajectory`, `mizar-session-jsonl`, `mizar-session-title` | `"agentLoop"` core loop, trajectory profiling and repeat-tool guard, tolerant `cwd`-bucketed JSONL + SHA-256 blob persistence, background title generation |
-| **L3 Tool & Extension Plugins** (9) | `mizar-tools-coding`, `mizar-jobs`, `mizar-tool-search`, `mizar-codemode`, `mizar-mcp`, `mizar-skills`, `mizar-instructions`, `mizar-model-prompts`, `mizar-handoff` | Toggleable feature plugins: `mizar-instructions` and `mizar-model-prompts` inject only `"systemPrompt"` without registering tools; `mizar-skills` attaches skill catalogs on demand; `mizar-handoff` registers resident `handoff` and manages segments |
+| **L2 Orchestration, Tracing & Storage** (4) | `mizar-agent-loop`, `mizar-trajectory`, `mizar-session-jsonl`, `mizar-session-title` | `"agentLoop"` core loop (unified session inbox & on-demand wakeup), trajectory profiling and repeat-tool guard, tolerant `cwd`-bucketed JSONL + SHA-256 blob persistence, background title generation |
+| **L3 Tool & Extension Plugins** (11) | `mizar-tools-coding`, `mizar-jobs`, `mizar-subagent`, `mizar-schedule`, `mizar-tool-search`, `mizar-codemode`, `mizar-mcp`, `mizar-skills`, `mizar-instructions`, `mizar-model-prompts`, `mizar-handoff` | Toggleable feature plugins: `mizar-subagent` and `mizar-schedule` mount in interactive TUI and deliver results to the session inbox; `mizar-instructions` and `mizar-model-prompts` inject only `"systemPrompt"` without registering tools; `mizar-skills` attaches skill catalogs on demand; `mizar-handoff` registers resident `handoff` and manages segments |
 | **L4 Core Services & LLM Stack** (11) | Services (4): `mizar-llm`, `mizar-session`, `mizar-system-prompt`, `mizar-tools`; Transport & Adapters (7): `mizar-llm-http`, `mizar-llm-retry`, `mizar-llm-router`, `mizar-llm-completions`, `mizar-llm-responses`, `mizar-llm-messages`, `mizar-llm-mock` | Abstract services stay HTTP-free; all `reqwest` TLS/SSE transport lives in `mizar-llm-http`, and protocol adapters inject `"llm"` |
 | **L5 Microkernel** (1) | `cordis` | `Context` tree, `Fiber` lifecycle state machine, LIFO `ctx.effect` cleanup, service container, and event channels |
 | **Pure Core Islands** (5) | `mizar-client-core`, `mizar-tui-ui`, `mizar-trajectory-core`, `mizar-image`, `mizar-llm-types` | Zero async/network runtime dependencies; pure state machines, TUI rendering, trajectory modeling, image encoding, and wire types |
@@ -54,7 +54,7 @@ impl Plugin for ExamplePlugin {
 ```
 
 - **Formal invariants**: `cordis` enforces the dynamic composability invariants from [`arXiv:2608.25512`](https://arxiv.org/abs/2608.25512) (`O-Retire` / `O-Remove` separation, `L-Unload` unload barrier, `L-Divert` mid-activation handoff, `reg_id` commutativity witnesses, and `isolate` realms); see `docs/cordis-paradigm.md`.
-- **Built-in services**: protected core services are `llm`, `tools`, `sessions`, `systemPrompt`, `agentLoop`, and `spinePlugins`; extension services include `sessionPersistence`, `llmRouter`, `handoff`, `jobs`, `mcp`, `skills`, `agentInstructions`, `modelPrompts`, `sessionTitle`, and `trajectory`.
+- **Built-in services**: protected core services are `llm`, `tools`, `sessions`, `systemPrompt`, `agentLoop`, and `spinePlugins`; extension services include `sessionPersistence`, `llmRouter`, `handoff`, `jobs`, `subagent`, `schedule`, `mcp`, `skills`, `agentInstructions`, `modelPrompts`, `sessionTitle`, and `trajectory`.
 - **Always declare `inject()`**: reading an undeclared service does not panic — it returns `MissingInject` and marks the Fiber `FAILED`, causing capabilities to disappear silently.
 - **Three-stage Tool Waterfall**: `tools/pre-execute` (pre-write file guard, approval gate) → `tools/execute` (tool execution with per-path write serialization) → `tools/post-execute` (repeat-tool guard and result recording).
 
@@ -73,9 +73,10 @@ impl Plugin for ExamplePlugin {
 
 ## Verification Strategy & CI Gates
 
-The workspace **forbids test code** (no `tests/`, no `#[cfg(test)]`, no `[dev-dependencies]`): structural, type, feature-combination, and lint checks are enforced by `rustc` and `clippy -D warnings`, while runtime behavior is verified black-box against real binaries using the user story checklist (`docs/stories.md`). Run all static gates before merging:
+The workspace **forbids test code** (no `tests/`, no `#[cfg(test)]`, no `[dev-dependencies]`): structural, type, feature-combination, and lint checks are enforced by `scripts/lint-arch.py`, `rustc`, and `clippy -D warnings`, while runtime behavior is verified black-box against real binaries using the user story checklist (`docs/stories.md`). Run all static gates before merging:
 
 ```sh title="Local & CI static gates" kind="terminal"
+python3 scripts/lint-arch.py                                             # Dependency graph, isolation & structure gate
 cargo check -p mizar-tui-ui                                              # Fast pure-UI loop
 cargo check --locked -p mizar-agent-spine --no-default-features --all-targets
 cargo fmt --all -- --check

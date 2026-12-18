@@ -1,26 +1,26 @@
 ---
 title: 架构与开发
-description: Cordis 微内核机制、35 个 Crate 分层拓扑、两条编译隔离红线、插件与三段工具管线规则、Cargo Feature 裁剪与 CI 门禁。
+description: Cordis 微内核机制、37 个 Crate 分层拓扑、两条编译隔离红线、插件与三段工具管线规则、Cargo Feature 裁剪与 CI 门禁。
 group: ops-internals
 order: 11
 ---
 
-Mizar 由自研 `cordis` 微内核驱动，将全部能力拆分为 **35 个职责正交的 Virtual Workspace Crate**（**30 个运行时/插件 Crate + 5 个纯核心 Crate**，固定 Rust `1.98.0` / Edition 2024），通过 `inject` / `provide` 服务容器与五种事件分发模式（`emit`、`parallel`、`serial`、`bail`、`waterfall`）装配为确定性 Agent 运行时。
+Mizar 由自研 `cordis` 微内核驱动，将全部能力拆分为 **37 个职责正交的 Virtual Workspace Crate**（**32 个运行时/插件 Crate + 5 个纯核心 Crate**，固定 Rust `1.98.0` / Edition 2024），通过 `inject` / `provide` 服务容器与五种事件分发模式（`emit`、`parallel`、`serial`、`bail`、`waterfall`）装配为确定性 Agent 运行时。
 
 <DiagramEmbed
   id="cordis-architecture"
-  caption="Cordis 35-Crate 分层架构与编译隔离边界：左侧为 30 个运行时与宿主 Crate，右侧为受依赖防火墙保护的 5 个纯核心 Crate。"
+  caption="Cordis 37-Crate 分层架构与编译隔离边界：左侧为 32 个运行时与宿主 Crate，右侧为受依赖防火墙保护的 5 个纯核心 Crate。"
 />
 
-## 35-Crate 分层拓扑
+## 37-Crate 分层拓扑
 
 <div data-table-nowrap="first-column">
 
 | 层级 | Crate 清单（数量） | 职责与边界 |
 | :--- | :--- | :--- |
 | **L1 宿主、桥接、ACP 与装配**（5） | `mizar-tui`、`mizar-bridge`、`mizar-acp`、`mizar-client`、`mizar-agent-spine` | 唯一可执行入口 `mizar`（含 `exec` / `bridge` / `acp`）、零终端依赖的 Bridge 与 ACP v2 宿主、跨端客户端运行时，以及管理 12 个可选模块的 `"spinePlugins"` 控制器 |
-| **L2 编排、观测与存储**（4） | `mizar-agent-loop`、`mizar-trajectory`、`mizar-session-jsonl`、`mizar-session-title` | `"agentLoop"` 主循环、轨迹采集与重复调用守卫、按 `cwd` 分桶与 SHA-256 Blob 外置的宽容 JSONL 存储、后台标题总结 |
-| **L3 工具与扩展插件**（9） | `mizar-tools-coding`、`mizar-jobs`、`mizar-tool-search`、`mizar-codemode`、`mizar-mcp`、`mizar-skills`、`mizar-instructions`、`mizar-model-prompts`、`mizar-handoff` | 可按配置启停的功能插件：`mizar-instructions` 与 `mizar-model-prompts` 仅注入 `"systemPrompt"` 不注册工具；`mizar-skills` 仅按需注入技能目录；`mizar-handoff` 注册常驻 `handoff` 工具并管理分段交接 |
+| **L2 编排、观测与存储**（4） | `mizar-agent-loop`、`mizar-trajectory`、`mizar-session-jsonl`、`mizar-session-title` | `"agentLoop"` 主循环（含统一会话信箱与按需唤醒）、轨迹采集与重复调用守卫、按 `cwd` 分桶与 SHA-256 Blob 外置的宽容 JSONL 存储、后台标题总结 |
+| **L3 工具与扩展插件**（11） | `mizar-tools-coding`、`mizar-jobs`、`mizar-subagent`、`mizar-schedule`、`mizar-tool-search`、`mizar-codemode`、`mizar-mcp`、`mizar-skills`、`mizar-instructions`、`mizar-model-prompts`、`mizar-handoff` | 可按配置启停的功能插件：`mizar-subagent` 与 `mizar-schedule` 由交互式 TUI 挂载并向会话信箱投递结果；`mizar-instructions` 与 `mizar-model-prompts` 仅注入 `"systemPrompt"` 不注册工具；`mizar-skills` 仅按需注入技能目录；`mizar-handoff` 注册常驻 `handoff` 工具并管理分段交接 |
 | **L4 基础服务与 LLM 协议栈**（11） | 核心服务（4）：`mizar-llm`、`mizar-session`、`mizar-system-prompt`、`mizar-tools`；传输与协议（7）：`mizar-llm-http`、`mizar-llm-retry`、`mizar-llm-router`、`mizar-llm-completions`、`mizar-llm-responses`、`mizar-llm-messages`、`mizar-llm-mock` | 核心抽象层零 HTTP 依赖；全部 `reqwest` TLS/SSE 传输统一收口在 `mizar-llm-http`，协议适配器均注入 `"llm"` |
 | **L5 微内核底座**（1） | `cordis` | 上下文树 `Context`、`Fiber` 生命周期状态机、`ctx.effect` 倒序清理、服务注入与事件分发 |
 | **纯核心孤岛**（5） | `mizar-client-core`、`mizar-tui-ui`、`mizar-trajectory-core`、`mizar-image`、`mizar-llm-types` | 零异步/网络重运行时依赖，负责纯状态机、TUI 前端渲染、轨迹建模、图片处理与协议类型 |
@@ -54,7 +54,7 @@ impl Plugin for ExamplePlugin {
 ```
 
 - **形式化不变量**：`cordis` 对齐论文 [`arXiv:2608.25512`](https://arxiv.org/abs/2608.25512) 的动态时空可组合不变量（`O-Retire`/`O-Remove` 两阶段分离、`L-Unload` 卸载屏障、`L-Divert` 激活期视图切换、`reg_id` 可交换性见证及 `isolate` 隔离域），详见仓库 `docs/cordis-paradigm.md`。
-- **内置服务名**：核心受保护服务为 `llm`、`tools`、`sessions`、`systemPrompt`、`agentLoop`、`spinePlugins`；扩展服务包括 `sessionPersistence`、`llmRouter`、`handoff`、`jobs`、`mcp`、`skills`、`agentInstructions`、`modelPrompts`、`sessionTitle`、`trajectory`。
+- **内置服务名**：核心受保护服务为 `llm`、`tools`、`sessions`、`systemPrompt`、`agentLoop`、`spinePlugins`；扩展服务包括 `sessionPersistence`、`llmRouter`、`handoff`、`jobs`、`subagent`、`schedule`、`mcp`、`skills`、`agentInstructions`、`modelPrompts`、`sessionTitle`、`trajectory`。
 - **务必在 `inject()` 声明依赖**：未声明却读取服务不会 panic，而是返回 `MissingInject` 并将该 Fiber 置为 `FAILED`，导致功能静默缺失。
 - **三段 Tool Waterfall 管线**：`tools/pre-execute`（写前文件护栏、审批闸门） → `tools/execute`（执行工具，同路径写操作串行排队） → `tools/post-execute`（重复调用守卫与结果归档）。
 
@@ -73,9 +73,10 @@ impl Plugin for ExamplePlugin {
 
 ## 验证策略与 CI 门禁
 
-仓库**不编写任何测试代码**（无 `tests/`、无 `#[cfg(test)]`、无 `[dev-dependencies]`）：结构、类型、feature 组合与 lint 由 `rustc` 与 `clippy -D warnings` 兜底，运行时行为全部通过真实二进制的用户故事清单（`docs/stories.md`）黑盒验收。合入前必须通过全部静态门禁：
+仓库**不编写任何测试代码**（无 `tests/`、无 `#[cfg(test)]`、无 `[dev-dependencies]`）：结构、类型、feature 组合与 lint 由 `scripts/lint-arch.py`、`rustc` 与 `clippy -D warnings` 兜底，运行时行为全部通过真实二进制的用户故事清单（`docs/stories.md`）黑盒验收。合入前必须通过全部静态门禁：
 
 ```sh title="本地与 CI 静态门禁命令" kind="terminal"
+python3 scripts/lint-arch.py                                             # 依赖图、编译隔离与源码结构门禁
 cargo check -p mizar-tui-ui                                              # 纯 UI 改动快速回路
 cargo check --locked -p mizar-agent-spine --no-default-features --all-targets
 cargo fmt --all -- --check

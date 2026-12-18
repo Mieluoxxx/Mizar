@@ -1,6 +1,6 @@
 ---
 title: Workbench
-description: Fullscreen TUI reading and Mermaid previews, queue/steer/resume controls, local Bash, background jobs, keybindings, and all 25 slash commands.
+description: Fullscreen TUI reading and Mermaid previews, session inbox/steer/resume controls, local Bash, background jobs, /agents read-only subagents, /schedule reminders, keybindings, and all 27 slash commands.
 group: getting-started
 order: 3
 ---
@@ -72,13 +72,14 @@ Mizar separates queuing, mid-turn steering, hard interruption, and recovery into
   - `! <command>`: Runs locally and feeds stdout/stderr into the next model turn.
   - `!! <command>`: Runs locally and renders output at zero token cost (excluded from model context).
 
-## Background Jobs
+## Background Jobs, Read-Only Subagents & Reminders
 
-While background tasks are running, a counter appears above the composer. Click it or run `/jobs` to inspect running and finished jobs:
+Mizar coordinates concurrent background work through a unified **session inbox and on-demand wakeup** mechanism. Above the composer, Mizar shows pending steers, next-turn queue previews, and a parallel-task summary strip (click job, agent, or reminder counters to open their modals). Switching to another session keeps active tasks running and surfaces pending-notice badges in the session picker.
 
-- Use arrow keys and press `Enter` to view the latest 64 KiB of redacted live logs.
-- Scroll up to pause auto-follow, drag to copy, press `F` or `End` to resume following, and `Esc` to go back.
-- Press `K` then `Y` to stop a running job; closing the panel leaves jobs running.
+- **Background jobs (`/jobs`)**: Select a job with arrow keys, press `Enter` for the latest 64 KiB of redacted live logs (scroll up to pause follow, drag to copy, `F`/`End` to resume following, `Esc` to go back), and press `K` then `Y` to stop it. Timed-out foreground `bash` commands auto-promote to background jobs by default (`jobs.promoteOnTimeout`), and finished jobs wake the active session with inline short output (`jobs.notify: "wakeup"`).
+- **Persistent read-only subagents (`/agents`)**: Run `/agents <task>` to spawn an independently persisted read-only child session (no inherited parent history; restricted to built-in read-only file tools `read`/`grep`/`find`/`ls`; up to 4 concurrent runs per parent; the model `subagent` tool also supports `<provider>/<model>` and `reasoningEffort`). In `/agents`, press `N` to spawn, `Enter` to inspect progress/output, `M` to send follow-ups (preserving history across restarts), and `K` then `Y` to stop.
+- **One-shot & recurring reminders (`/schedule`)**: Run `/schedule 5m check build` or `/schedule every 1h summarize progress` (supports `s`/`m`/`h`/`d`; `1s` min delay, `10s` min repeat interval, `366d` max, up to `32` per session, coalescing missed ticks, not restored across restarts). In `/schedule`, press `N` to create, `Enter` to inspect, and `K` then `Y` to cancel.
+- **Transient retry status**: On `502`/`503`/`504`/`429`, empty responses, or mid-stream drops, the composer header displays `Retry X/Y (Zs)... · <reason>` while backing off automatically (press `Esc` to cancel immediately) without consuming `max_steps` budget.
 
 ## Global Keybindings
 
@@ -117,7 +118,7 @@ While background tasks are running, a counter appears above the composer. Click 
 | `Alt+←/→` / `Ctrl+←/→` | Move cursor by word | — |
 | `↑` (empty draft) / `Alt+↑` | Open queue selector / recall last queued message | — |
 
-## Built-in Slash Commands (25)
+## Built-in Slash Commands (27)
 
 Typing `/` opens interactive completion. Any loaded skill is also invocable via `/<skill-name>`:
 
@@ -125,15 +126,17 @@ Typing `/` opens interactive completion. Any loaded skill is also invocable via 
 | :--- | :--- | :--- | :--- |
 | `/help` | `/h` | — | Open categorized shortcuts & commands modal |
 | `/settings` | `/config` | — | Edit settings and module toggles live (saved to `settings.json`) |
-| `/reload` | — | — | Reload config, model routes, MCP, skills, instructions and prompts (MCP reconnects in background) |
+| `/reload` | — | — | Reload config, model routes, MCP, skills, instructions, prompts, and `subagent`/`schedule` toggles (MCP reconnects in background) |
 | `/model` | — | `[spec]` | Open provider/model picker or switch directly |
 | `/effort` | — | `[level]` | Set reasoning effort: `off` / `low` / `medium` / `high` / `xhigh` / `max` |
-| `/resume` | — | `[id]` | Resume a previous session (opens picker if omitted) |
+| `/resume` | — | `[id]` | Resume a previous session (opens picker if omitted; rejects subagent child IDs) |
 | `/rename` | — | `[title]` | Rename current session; leave blank to auto-regenerate |
 | `/tree` | — | — | Browse timeline and fork a new session at any point |
-| `/compact` | — | `[focus]` | Trigger manual segment handoff with optional focus hint |
+| `/compact` | — | `[focus]` | Trigger manual segment handoff (falls back to local emergency seal if the summary request fails) |
 | `/session` | — | — | Inspect session ID, JSONL path, context window, and events |
 | `/jobs` | — | — | Inspect background jobs, live logs, or stop tasks |
+| `/agents` | — | `[task]` | Open read-only subagent panel (`N` New / `M` Message / `K` Stop) or spawn a new subagent directly |
+| `/schedule` | — | `[when prompt]` | Open reminders panel or schedule a one-shot (`5m prompt`) / recurring (`every 1h prompt`) reminder |
 | `/trace` | — | — | Open fullscreen 3-lane trajectory profiler |
 | `/panel` | — | — | Toggle right diagnostic side panel |
 | `/stats` | — | — | View token usage, throughput, and latency stats |

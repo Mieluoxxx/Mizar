@@ -22,13 +22,20 @@ Select the built-in toolset via `toolsPreset` in `settings.json` or CLI flags:
 | `read` | Parallel | Paginated text reads (`2000` lines / `50 KB`), image reads (`32 MiB` cap), and `session://current` sealed chapter recall |
 | `edit` | Serial per path | Atomic single or batched (`edits[]`, `replaceAll`) text replacement preserving BOM and line endings |
 | `write` | Serial per path | Create or overwrite files with automatic parent directory creation (guards unread or pre-handoff overwrites) |
-| `bash` | Parallel | Shell execution with `timeoutMs` (default `120000` ms, max `600000` ms); inline summary up to `400` lines / `20 KB` with full log archived; supports `allowFailure`, `background: true`, and `yieldMs` (`0..=30000`) |
-| `job` | Serial | Session-scoped background job control: `list`, `status`, `read` (redacted log pagination), `wait` (`timeoutMs` `0..=60000`, default `30000`, literal `match` and steer wakeups), `kill` |
+| `bash` | Parallel | Shell execution with `timeoutMs` (default `120000` ms, max `600000` ms; auto-promoted to a background job on timeout when `jobs.promoteOnTimeout` is enabled); inline summary up to `400` lines / `20 KB` with full log archived; supports `allowFailure`, `background: true`, and `yieldMs` (`0..=30000`) |
+| `job` | Serial | Session-scoped background job control: `list`, `status`, `read` (redacted log pagination), `wait` (`timeoutMs` `0..=60000`, default `30000`, literal `match` and steer wakeups), `kill`; settles via `jobs.notify: "wakeup"` with inline short output (`jobs.inlineOutputBytes`) by default |
 | `handoff` | Serial | Seal a completed work segment (`title`, `tags`, `summary`, `next_step`) while keeping `session://current` readable |
 | `grep` | Parallel (dormant by default) | Regex search backed by `rg` (`.gitignore`-aware, up to `100` matches / `50 KB`); enabled under `all` or `--read-only` |
 | `find` | Parallel (dormant by default) | File discovery backed by `fd` / built-in walker (up to `1000` entries / `50 KB`); enabled under `all` or `--read-only` |
 
 </div>
+
+### Interactive Workbench Orchestration Tools (`subagent` & `schedule`)
+
+Interactive TUI sessions mount two additional plugins built on the unified session inbox and on-demand wakeup (toggleable via `disabledPlugins: ["subagent", "schedule"]` at startup or via `/reload`, and subject to session tool policy and approval gates):
+
+- **`subagent`** (`spawn` / `send` / `list` / `status` / `stop` / `models`): Spawns independently persisted read-only child sessions (no inherited parent history; restricted to built-in read-only file tools `read`/`grep`/`find`/`ls` available in the parent — no writes, Bash, recursive subagents, or manual `handoff`), supports optional `<provider>/<model>` and `reasoningEffort` on `spawn`, and reports results back into the parent session inbox; `list` / `status` / `models` are read-only.
+- **`schedule`** (`create` / `list` / `cancel`): Schedules one-shot or recurring reminders inside the current session (`1s`–`366d`, up to `32` per session, coalescing missed ticks, non-persistent across restarts) and delivers due prompts into the session inbox; `list` is read-only.
 
 ## External Tool Extensions
 

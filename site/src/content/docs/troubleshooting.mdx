@@ -33,7 +33,8 @@ order: 10
 | 报错 `max_completion_tokens` 或 `max_output_tokens` 未识别 | 设置 `"maxTokensField": "max_tokens"` 及 `"supportsMaxOutputTokens": false` |
 | 推理模型拒绝 `temperature` 或 `reasoning_effort` | 按需设置 `"supportsTemperature": false` 或 `"supportsReasoningEffort": false` |
 | `exec` 返回 `code=max_tokens`（退出码 `3`） | 单步输出撞到上限被截断，调大 `--max-tokens` 或 `models.json` 中的 `maxTokens` |
-| 网络闪断或误按 `Esc` 中断回合 | 在 TUI 空输入框直接按 `Enter`（或 Bridge 调用 `turn.resume`）即可沿原回合继续，复用已提交的工具结果 |
+| 上游频繁返回 `502`/`503`/`504`/`429`、空白响应或中途断流 | Mizar 默认按指数退避加抖动（或 `Retry-After`）自动重试且不消耗 `max_steps` 预算，中途断流默认丢弃未落盘草稿并重试；可按需调整 `MIZAR_RETRY_MAX_RETRIES`、`MIZAR_RETRY_MAX_TOTAL_MS` 或 `MIZAR_RETRY_MAX_MID_THINKING` |
+| 网络闪断超过重试上限或误按 `Esc` 中断回合 | 在 TUI 空输入框直接按 `Enter`（或 Bridge 调用 `turn.resume`）即可沿原回合继续，复用已提交的工具结果 |
 | 频繁触发重复调用守卫（`repeat-tool-guard`） | 按 `Ctrl+T` 打开 Hotspots / Inspector 检查是参数校验错误、路径缺失还是网关未正确回传工具结果 |
 
 </div>
@@ -55,8 +56,8 @@ order: 10
 ## 4. MCP、`codemode`、指令与模型提示词
 
 - **MCP 工具未出现在首轮工具列表**：默认预设为 `MinimalCoding`，外部 MCP 工具默认走 `Codemode` 懒加载。可用 `/mcp` 与 `/tools` 确认实时状态，或在 `mcp.json` 将高频工具设为 `"exposure": "direct"`。
-- **`codemode` 沙箱 120s 超时**：脚本内嵌套运行了过长的构建或测试命令。耗时任务请改用独立 `bash`（前台上限 `600s`，或转后台配合 `job` 分页查看），也可调大 `codemode.timeoutMs` 或在 `disabledPlugins` 中禁用 `"codemode"`。
-- **修改 `AGENTS.md` 或 `~/.mizar/prompt/<id>.md` 未立即生效**：为保住 KV Cache 前缀稳定，`mizar-instructions` 与 `mizar-model-prompts` 均仅在启动期加载一次、不做热刷新；重启会话即可生效，可用 `/instructions` 查看已注入的指令文件列表。
+- **`codemode` 沙箱 120s 超时**：脚本内嵌套运行了过长的构建或测试命令。耗时任务请改用独立 `bash`（前台上限 `600s`，超时默认自动转后台并可用 `job` 查看），也可调大 `codemode.timeoutMs` 或在 `disabledPlugins` 中禁用 `"codemode"`。
+- **修改 `AGENTS.md`、`~/.mizar/prompt/<id>.md` 或配置未立即生效**：为保住 KV Cache 前缀稳定，运行期间不做每步磁盘轮询；在 TUI 内执行 `/reload` 可一键刷新配置、路由、MCP、技能、`AGENTS.md`、模型提示词以及 `subagent`/`schedule` 开关（无头模式重启进程生效），并可用 `/instructions` 查看已注入的指令列表。
 
 ## 5. 终端显示、划词复制与配置文件
 
