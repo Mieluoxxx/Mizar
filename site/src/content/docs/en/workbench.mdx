@@ -13,18 +13,18 @@ Linux virtual consoles (`TERM=linux` or `/dev/ttyN`) default to English with ANS
 
 ### Native Mermaid Diagram Previews
 
-Once a `mermaid` code fence closes, the workbench renders it directly as an adaptive Unicode diagram:
+Once a `mermaid` code fence closes, the workbench renders it via `merman-core` + `merman-ascii` as an adaptive Unicode diagram (matching the active theme in truecolor terminals):
 
 | Diagram Type | Supported Features |
 | :--- | :--- |
-| `flowchart` / `graph` | `TD` / `TB` / `BT` / `LR` / `RL` (defaults to `TD`), `subgraph`, YAML frontmatter, `<br/>` breaks, 6+ node shapes, pipe/inline labels, skip/return lanes, `classDef`/`class` |
-| `sequenceDiagram` | `autonumber`, `actor`/`participant ... as`, bold `activate`/`deactivate` lifelines, `alt`/`else`/`opt`/`loop`/`par`/`Note`, self-calls |
-| `stateDiagram-v2` / `stateDiagram` | Start/end `[*]` circles, aliases, composite `{ ... }` states, labeled return edges |
-| `classDiagram` / `erDiagram` | Multi-column card grids (`<<stereotype>>`, fields, methods) and relation lists |
-| `pie` | `showData`, `title`, and colored horizontal percentage bars |
+| `flowchart` / `graph` | Directions, nested `subgraph`, YAML frontmatter, node shapes, orthogonal routing, skip/return edges |
+| `sequenceDiagram` | `autonumber`, `actor`/`participant ... as`, `activate`/`deactivate`, control frames, `Note`, self-calls |
+| `stateDiagram-v2` / `stateDiagram` | Start/end `[*]` circles, aliases, nested composite `{ ... }` states, labeled return edges |
+| `classDiagram` / `erDiagram` | Connected class/ER topology with inheritance and crow's-foot markers |
+| `pie` / `gantt` / `gitGraph` / `mindmap` / `timeline` / `xychart` / `kanban` | Percentage bars, Gantt timelines, Git branch/merge graphs, mindmaps, timelines, XY charts, Kanban |
 
 - **Toggle & copy**: Click the fence header actions, or press `F3` to toggle source/preview and `F4` to copy raw Mermaid source.
-- **Graceful fallback**: Unclosed streaming fences, unsupported diagram types (such as `gantt`), or malformed statements fall back cleanly to copyable raw source.
+- **Graceful fallback**: Unclosed streaming fences, diagram types outside the enabled set (such as `c4` or `radar`), or malformed statements fall back cleanly to copyable raw source.
 
 ### 4-State Tool Cards & Status Bar
 

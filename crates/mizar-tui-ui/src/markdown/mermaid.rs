@@ -1,18 +1,28 @@
-mod cards;
-mod layout;
-mod parse;
-mod pie;
-mod sequence;
-
 use std::ops::Range;
+use std::sync::LazyLock;
 
+use merman_ascii::{
+    AsciiCapability, AsciiColorMode, AsciiColorTheme, AsciiGraphPresentation, AsciiLayoutProfile,
+    AsciiOutputEncoding, AsciiRenderOptions, AsciiRenderer, AsciiResourcePolicy, AsciiRgb,
+    AsciiTerminalPalette, AsciiTrimPolicy, AsciiViewportPolicy, OverflowPolicy,
+    TerminalWidthProfile, ascii_capabilities,
+};
+use merman_core::semantic::SemanticParser;
+use merman_model::OperationControl;
+use merman_model::runtime::{OperationContext, RuntimePolicy};
+use merman_model::semantic::{ParsedSemanticDiagram, SemanticDiagramModel};
 use mizar_client_core::ui_text;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::{MarkdownView, RenderedLine, streaming::Fence};
+use super::{MarkdownView, RenderedLine, streaming::Fence, wrap_styled_spans_rich};
 use crate::editor::display_width;
 use crate::theme::Theme;
+
+const MAX_SOURCE_BYTES: usize = 64 * 1024;
+
+static PARSER: LazyLock<SemanticParser> = LazyLock::new(SemanticParser::new);
+static CAPABILITIES: LazyLock<&'static [AsciiCapability]> = LazyLock::new(ascii_capabilities);
 
 #[derive(Clone, Debug)]
 pub(crate) struct DiagramHeader {
@@ -23,42 +33,231 @@ pub(crate) struct DiagramHeader {
     pub copy: Range<usize>,
 }
 
-enum Diagram<'a> {
-    Flow(parse::Graph<'a>),
-    Sequence(sequence::SequenceDiagram<'a>),
-    Cards(cards::CardDiagram),
-    Pie(pie::PieDiagram<'a>),
+struct Diagram {
+    parsed: ParsedSemanticDiagram,
 }
 
-impl<'a> Diagram<'a> {
-    fn parse(source: &'a str) -> Option<Self> {
-        if let Some(g) = parse::Graph::parse(source) {
-            return Some(Self::Flow(g));
+impl Diagram {
+    fn parse(source: &str) -> Option<Self> {
+        if source.len() > MAX_SOURCE_BYTES {
+            return None;
         }
-        if let Some(g) = parse::Graph::parse_state_diagram(source) {
-            return Some(Self::Flow(g));
+        let parsed = PARSER.parse_diagram_sync(source).ok()?;
+        if matches!(parsed.model, SemanticDiagramModel::Error(_)) {
+            return None;
         }
-        if let Some(s) = sequence::SequenceDiagram::parse(source) {
-            return Some(Self::Sequence(s));
-        }
-        if let Some(c) = cards::CardDiagram::parse_class_diagram(source) {
-            return Some(Self::Cards(c));
-        }
-        if let Some(c) = cards::CardDiagram::parse_er_diagram(source) {
-            return Some(Self::Cards(c));
-        }
-        if let Some(p) = pie::PieDiagram::parse(source) {
-            return Some(Self::Pie(p));
-        }
-        None
+        let cap = capability_for(&parsed.metadata.diagram_type)?;
+        cap.semantic_coverage?;
+        Some(Self { parsed })
     }
 
-    fn render(&self, width: usize, theme: &Theme) -> Vec<RenderedLine> {
-        match self {
-            Self::Flow(g) => layout::render(g, width, theme),
-            Self::Sequence(s) => sequence::render(s, width, theme),
-            Self::Cards(c) => cards::render(c, width, theme),
-            Self::Pie(p) => pie::render(p, width, theme),
+    fn render(&self, width: usize, theme: &Theme) -> Option<Vec<RenderedLine>> {
+        let cap = capability_for(&self.parsed.metadata.diagram_type)?;
+        let width = width.max(4);
+        let control = OperationControl::new();
+        let ctx = RuntimePolicy::deterministic().begin_operation().ok()?;
+
+        // TrueColor produces theme-matched SGR spans; fall back to Plain when the
+        // terminal is not truecolor or when the graphical layout exceeds `width`,
+        // because merman-ascii only allows Adaptive/Fallback in Plain mode.
+        if theme.truecolor
+            && let Some(palette) = terminal_palette(theme)
+            && let Some(text) = try_render(&self.parsed, cap, width, Some(palette), &control, &ctx)
+        {
+            return Some(parse_ansi_lines(&text, theme.text));
+        }
+
+        let text = try_render(&self.parsed, cap, width, None, &control, &ctx)?;
+        let style = Style::default().fg(theme.text);
+        let mut rows = Vec::new();
+        for line in text.lines() {
+            if display_width(line) > width {
+                rows.extend(wrap_styled_spans_rich(
+                    vec![Span::styled(line.to_owned(), style)],
+                    None,
+                    None,
+                    width,
+                ));
+            } else {
+                rows.push(RenderedLine::hard(Line::from(Span::styled(
+                    line.to_owned(),
+                    style,
+                ))));
+            }
+        }
+        Some(rows)
+    }
+}
+
+fn capability_for(diagram_type: &str) -> Option<&'static AsciiCapability> {
+    let canonical = match diagram_type {
+        "flowchart-v2" | "flowchart-elk" | "graph" => "flowchart",
+        "stateDiagram" | "stateDiagram-v2" => "state",
+        "classDiagram" | "classDiagram-v2" => "class",
+        "erDiagram" => "er",
+        // merman-core metadata reports camelCase names; merman-ascii registers lowercase.
+        "gitGraph" => "gitgraph",
+        other => other,
+    };
+    CAPABILITIES.iter().find(|c| {
+        c.diagram_type.eq_ignore_ascii_case(diagram_type)
+            || c.diagram_type.eq_ignore_ascii_case(canonical)
+    })
+}
+
+fn try_render(
+    parsed: &ParsedSemanticDiagram,
+    cap: &AsciiCapability,
+    width: usize,
+    palette: Option<AsciiTerminalPalette>,
+    control: &OperationControl,
+    ctx: &OperationContext,
+) -> Option<String> {
+    let color_mode = if palette.is_some() {
+        AsciiColorMode::TrueColor
+    } else {
+        AsciiColorMode::Plain
+    };
+    let mut opts = AsciiRenderOptions::default()
+        .with_color_mode(color_mode)
+        .with_terminal_width_profile(TerminalWidthProfile::Unicode);
+    if let Some(p) = palette {
+        opts = opts.with_color_theme(AsciiColorTheme::from_terminal_palette(p));
+    }
+    if cap.layout_profiles.contains(&AsciiLayoutProfile::Auto) {
+        opts = opts.with_layout_profile(AsciiLayoutProfile::Auto);
+    }
+
+    let overflow = if palette.is_some() {
+        OverflowPolicy::Error
+    } else {
+        if cap
+            .graph_presentations
+            .contains(&AsciiGraphPresentation::Adaptive)
+        {
+            opts = opts.with_graph_presentation(AsciiGraphPresentation::Adaptive);
+        }
+        let enc = AsciiOutputEncoding::from_color_mode(color_mode);
+        if cap.structured_text_fallback && cap.fallback_encodings.contains(&enc) {
+            OverflowPolicy::Fallback
+        } else {
+            OverflowPolicy::Allow
+        }
+    };
+
+    let renderer = AsciiRenderer::new(opts).ok()?;
+    let viewport = AsciiViewportPolicy::with_max_width(width)
+        .overflow(overflow)
+        .trim(AsciiTrimPolicy::TrimTrailingSpaces);
+    let output = renderer
+        .render_parsed_report(
+            parsed,
+            viewport,
+            control,
+            ctx,
+            AsciiResourcePolicy::default(),
+        )
+        .ok()?;
+    Some(output.into_text())
+}
+
+fn color_to_rgb(color: Color) -> Option<AsciiRgb> {
+    match color {
+        Color::Rgb(r, g, b) => Some(AsciiRgb::new(r, g, b)),
+        _ => None,
+    }
+}
+
+fn terminal_palette(theme: &Theme) -> Option<AsciiTerminalPalette> {
+    let fg = color_to_rgb(theme.text)?;
+    let bg = color_to_rgb(theme.panel_bg)?;
+    let mut palette = AsciiTerminalPalette::new(fg, bg);
+    if let Some(accent) = color_to_rgb(theme.accent) {
+        palette = palette
+            .with_accent(accent)
+            .with_line(accent)
+            .with_border(accent);
+    }
+    if let Some(muted) = color_to_rgb(theme.text_dim) {
+        palette = palette.with_muted(muted);
+    }
+    if let Some(surface) = color_to_rgb(theme.card_bg) {
+        palette = palette.with_surface(surface);
+    }
+    Some(palette)
+}
+
+fn parse_ansi_lines(text: &str, default_fg: Color) -> Vec<RenderedLine> {
+    let base = Style::default().fg(default_fg);
+    let mut style = base;
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let mut spans = Vec::new();
+        let mut buf = String::new();
+        let mut chars = raw_line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                let mut params = String::new();
+                for c in chars.by_ref() {
+                    if c == 'm' {
+                        break;
+                    }
+                    params.push(c);
+                }
+                if !buf.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut buf), style));
+                }
+                apply_sgr(&mut style, base, &params);
+            } else {
+                buf.push(ch);
+            }
+        }
+        if !buf.is_empty() {
+            spans.push(Span::styled(buf, style));
+        }
+        out.push(RenderedLine::hard(Line::from(spans)));
+    }
+    out
+}
+
+fn apply_sgr(style: &mut Style, base: Style, params: &str) {
+    if params.is_empty() {
+        *style = base;
+        return;
+    }
+    let mut iter = params.split(';').filter_map(|p| p.parse::<u16>().ok());
+    while let Some(code) = iter.next() {
+        match code {
+            0 => *style = base,
+            1 => *style = style.add_modifier(Modifier::BOLD),
+            2 => *style = style.add_modifier(Modifier::DIM),
+            3 => *style = style.add_modifier(Modifier::ITALIC),
+            4 => *style = style.add_modifier(Modifier::UNDERLINED),
+            22 => {
+                *style = style
+                    .remove_modifier(Modifier::BOLD)
+                    .remove_modifier(Modifier::DIM);
+            }
+            23 => *style = style.remove_modifier(Modifier::ITALIC),
+            24 => *style = style.remove_modifier(Modifier::UNDERLINED),
+            39 => style.fg = base.fg,
+            49 => style.bg = None,
+            38 | 48 => {
+                if iter.next() == Some(2)
+                    && let (Some(r), Some(g), Some(b)) = (iter.next(), iter.next(), iter.next())
+                    && let (Ok(r), Ok(g), Ok(b)) =
+                        (u8::try_from(r), u8::try_from(g), u8::try_from(b))
+                {
+                    let c = Color::Rgb(r, g, b);
+                    if code == 38 {
+                        style.fg = Some(c);
+                    } else {
+                        style.bg = Some(c);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -78,13 +277,17 @@ impl Fence {
             .or_else(|| raw.strip_suffix('\n'))
             .unwrap_or(raw);
         let diagram = Diagram::parse(source);
-        let preview = diagram
-            .as_ref()
-            .filter(|_| !view.show_source.contains(&(view.thinking, range.start)));
+        let show_source = view.show_source.contains(&(view.thinking, range.start));
+        let preview = if show_source {
+            None
+        } else {
+            diagram.as_ref().and_then(|d| d.render(width, theme))
+        };
+        let can_toggle = preview.is_some() || (show_source && diagram.is_some());
         let mut header = DiagramHeader {
             source: range.start..range.start + source.len(),
             thinking: view.thinking,
-            can_toggle: diagram.is_some(),
+            can_toggle,
             toggle: 0..0,
             copy: 0..0,
         };
@@ -92,7 +295,7 @@ impl Fence {
         let action = Style::default()
             .fg(theme.link)
             .add_modifier(Modifier::UNDERLINED);
-        let toggle = if diagram.is_none() {
+        let toggle = if !can_toggle {
             ""
         } else if preview.is_some() {
             ui_text("源码", "Source")
@@ -145,8 +348,8 @@ impl Fence {
         row.diagram = Some(Box::new(header));
         rows.push(row);
         self.mark_chrome(&mut rows);
-        if let Some(diagram) = preview {
-            rows.extend(diagram.render(width, theme));
+        if let Some(preview_rows) = preview {
+            rows.extend(preview_rows);
         } else {
             for line in raw.lines() {
                 let offset = line.as_ptr() as usize - text.as_ptr() as usize;

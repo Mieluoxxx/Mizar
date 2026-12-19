@@ -13,18 +13,18 @@ Linux 文本控制台（`TERM=linux` 或 `/dev/ttyN`）默认使用英文与 ANS
 
 ### 原生 Mermaid 图表预览
 
-模型输出闭合的 `mermaid` 代码块后，工作台会自动渲染为终端 Unicode 字符图，并按窗口宽度自适应降级：
+模型输出闭合的 `mermaid` 代码块后，工作台会通过 `merman-core` + `merman-ascii` 自动渲染为终端 Unicode 字符图（真彩终端跟随当前主题配色），并按窗口宽度自适应降级：
 
 | 图表类型 | 支持能力 |
 | :--- | :--- |
-| `flowchart` / `graph` | `TD` / `TB` / `BT` / `LR` / `RL`（省略方向默认 `TD`）、`subgraph`、YAML frontmatter、`<br/>` 换行、6+ 节点形状、管道/内联边标签、跳层边与回路、`classDef`/`class` 忽略 |
-| `sequenceDiagram` | `autonumber`、`actor`/`participant ... as`、`activate`/`deactivate` 加粗激活条、`alt`/`else`/`opt`/`loop`/`par`/`Note` 与自调用 |
-| `stateDiagram-v2` / `stateDiagram` | 起止圆点 `[*]`、状态别名、复合状态 `{ ... }` 与带标签回边 |
-| `classDiagram` / `erDiagram` | 多列分栏卡片（`<<stereotype>>`、字段与方法）与关系列表 |
-| `pie` | `showData`、`title` 与彩色水平占比条 |
+| `flowchart` / `graph` | 方向、嵌套 `subgraph`、YAML frontmatter、节点形状、正交路由、跳层边与多回边 |
+| `sequenceDiagram` | `autonumber`、`actor`/`participant ... as`、`activate`/`deactivate`、控制框、`Note` 与自调用 |
+| `stateDiagram-v2` / `stateDiagram` | 起止圆点 `[*]`、状态别名、复合状态嵌套框与带标签回边 |
+| `classDiagram` / `erDiagram` | 带继承/乌鸦脚关系连线的拓扑图与成员字段 |
+| `pie` / `gantt` / `gitGraph` / `mindmap` / `timeline` / `xychart` / `kanban` | 占比条、时间轴甘特图、分支合并图、思维导图、时间线、XY 图与看板 |
 
 - **切换与复制**：点击代码块顶栏按钮，或按 `F3` 切换源码/预览、`F4` 复制原始 Mermaid 源码。
-- **自动降级**：尚未闭合的流式代码块、不支持的图表类型（如 `gantt`）或未知语法会自动回退为普通可复制源码，不显示半张残图。
+- **自动降级**：尚未闭合的流式代码块、超出已启用类型集合的图表（如 `c4`、`radar`）或未知语法会自动回退为普通可复制源码，不显示半张残图。
 
 ### 四态工具卡片与底部状态栏
 
