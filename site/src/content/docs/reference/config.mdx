@@ -140,7 +140,7 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `codemode.enabled` | `boolean` | `null`（按需） | 显式开启（`true`）或关闭（`false`）；省略时由 `onlyMode` 与 MCP 静态配置按需决定 |
-| `codemode.onlyMode` | `boolean` | `false` | 隐藏 `tool_search` 和沙箱可调用工具的顶层声明，包括已激活的 MCP 工具 |
+| `codemode.onlyMode` | `boolean` | `false` | 隐藏 `tool_search` 和除内置 `handoff` 外所有沙箱可调用工具的顶层声明，包括已激活的 MCP 工具 |
 | `codemode.maxWorkers` | `number` | `2` | 全进程共享 QuickJS 并发上限，环境变量 `MIZAR_CODEMODE_MAX_WORKERS` 优先。 |
 | `codemode.timeoutMs` | `number` | `120000` | 单段 QuickJS 沙箱脚本的执行超时毫秒数 |
 
