@@ -333,6 +333,10 @@ impl AppState {
                     "overflow" => ui_text("溢出紧急交接中…", "Emergency handoff after overflow..."),
                     "auto-forced" => ui_text("水位强制交接中…", "Handing off at context limit..."),
                     "auto-idle" => ui_text("闲置自动分段中…", "Sealing idle segment..."),
+                    "provider-switch" => ui_text(
+                        "跨提供方本地封存中…",
+                        "Sealing context before provider switch...",
+                    ),
                     _ => ui_text("上下文交接中…", "Handing off context..."),
                 };
                 self.set_handoff_state(label);

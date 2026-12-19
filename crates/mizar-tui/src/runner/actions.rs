@@ -125,6 +125,9 @@ impl ActionCtx<'_> {
                 self.submit_images(text, images, true)
             }
             AppAction::ResumeInterruptedTurn => self.resume_interrupted_turn(),
+            AppAction::ResolveProviderSwitch { decision, pending } => {
+                self.resolve_provider_switch(decision, pending).await
+            }
             AppAction::RunLocalBash {
                 command,
                 exclude_from_context,
