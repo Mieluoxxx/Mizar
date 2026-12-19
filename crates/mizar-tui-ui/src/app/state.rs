@@ -84,6 +84,10 @@ pub enum AppAction {
         images: Vec<ImageAttachment>,
     },
     ResumeInterruptedTurn,
+    ResolveProviderSwitch {
+        decision: crate::overlay::ProviderSwitchDecision,
+        pending: crate::overlay::PendingColdStartSubmit,
+    },
     RunLocalBash {
         command: String,
         exclude_from_context: bool,
