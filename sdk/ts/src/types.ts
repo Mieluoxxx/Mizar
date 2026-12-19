@@ -299,9 +299,7 @@ export interface ContextPressureReport {
 export type HandoffKind = "model" | "manual" | "emergency" | "idle";
 
 export type HandoffTrigger =
-  | "model-tool"
-  | "auto-soft"
-  | "auto-forced"
+  | "auto-budget"
   | "auto-idle"
   | "manual"
   | "overflow";

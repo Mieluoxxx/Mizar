@@ -227,7 +227,7 @@ pub fn resolve_tool_settings(
         include_tools = Some(opts.tools.clone());
     }
     if read_only {
-        let mut allowed: Vec<_> = ["read", "grep", "find", "handoff"]
+        let mut allowed: Vec<_> = ["read", "grep", "find"]
             .into_iter()
             .filter(|name| {
                 include_tools.as_ref().is_none_or(|patterns| {
