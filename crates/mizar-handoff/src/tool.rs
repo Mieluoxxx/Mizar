@@ -1,17 +1,14 @@
-use std::sync::Arc;
-
-use mizar_tools::{ToolAnnotations, ToolDefinition, ToolExecutionMode, ToolOutput};
 use serde_json::{Value, json};
 
-use crate::service::{HandoffRuntime, StagedHandoffInput};
+use crate::service::HandoffInput;
 
-pub const HANDOFF_TOOL_NAME: &str = "handoff";
+pub(crate) const HANDOFF_TOOL_NAME: &str = "handoff";
 
 const MAX_TAGS: usize = 6;
 const MAX_TAG_LEN: usize = 32;
 const MAX_TITLE_CHARS: usize = 120;
 
-pub(crate) fn parse_handoff_args(args: &Value) -> Result<StagedHandoffInput, String> {
+pub(crate) fn parse_handoff_args(args: &Value) -> Result<HandoffInput, String> {
     let title = args
         .get("title")
         .and_then(Value::as_str)
@@ -53,7 +50,7 @@ pub(crate) fn parse_handoff_args(args: &Value) -> Result<StagedHandoffInput, Str
         }
     }
 
-    Ok(StagedHandoffInput {
+    Ok(HandoffInput {
         title,
         tags,
         summary,
@@ -91,7 +88,7 @@ pub(crate) fn handoff_tool_schema() -> mizar_llm::ToolSchema {
     }
 }
 
-const HANDOFF_TOOL_DESCRIPTION: &str = "Seal the current work segment into a named, tagged handoff checkpoint and start a fresh context window. Use when finishing a distinct task phase or when reminded about context budget. Earlier details remain readable via read(\"session://current#<id>\").";
+const HANDOFF_TOOL_DESCRIPTION: &str = "Seal the current work segment into a named, tagged handoff checkpoint and start a fresh context window. Earlier details remain readable via read(\"session://current#<id>\").";
 
 fn handoff_tool_parameters() -> Value {
     json!({
@@ -117,38 +114,5 @@ fn handoff_tool_parameters() -> Value {
             }
         },
         "required": ["title", "summary"]
-    })
-}
-
-pub(crate) fn create_handoff_tool(runtime: Arc<HandoffRuntime>) -> ToolDefinition {
-    ToolDefinition::async_rich_tool(
-        HANDOFF_TOOL_NAME,
-        HANDOFF_TOOL_DESCRIPTION,
-        handoff_tool_parameters(),
-        move |args, call_ctx| {
-            let runtime = Arc::clone(&runtime);
-            async move {
-                let input = parse_handoff_args(&args)?;
-                let session_id = call_ctx
-                    .session_id()
-                    .ok_or("handoff requires an active session context")?;
-                let result = runtime.stage_model_handoff(session_id, input)?;
-                let meta = json!({
-                    "segment_id": result.segment_id,
-                    "title": result.title,
-                    "tags": result.tags,
-                });
-                Ok(ToolOutput::text(result.message)
-                    .with_structured(meta.clone())
-                    .with_details(meta))
-            }
-        },
-    )
-    .with_execution_mode(ToolExecutionMode::Sequential)
-    .with_annotations(ToolAnnotations {
-        read_only: true,
-        destructive: false,
-        idempotent: false,
-        open_world: false,
     })
 }

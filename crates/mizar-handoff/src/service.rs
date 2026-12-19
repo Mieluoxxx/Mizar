@@ -3,10 +3,9 @@ use std::sync::{Arc, Mutex};
 
 use cordis::{BoxFuture, Cleanup, Context, CordisError, Inject, Next, Service};
 use mizar_agent_loop::{
-    AgentContextOverflowEvent, AgentPostToolsEvent, AgentPreStepEvent, AgentPrepareTurnEvent,
-    AgentStepEndEvent, AgentUsageEvent, EVENT_AGENT_CONTEXT_OVERFLOW, EVENT_AGENT_POST_TOOLS,
-    EVENT_AGENT_PRE_STEP, EVENT_AGENT_PREPARE_TURN, EVENT_AGENT_STEP_END, EVENT_AGENT_USAGE,
-    StepOutcome,
+    AgentContextOverflowEvent, AgentPreStepEvent, AgentPrepareTurnEvent, AgentStepEndEvent,
+    AgentUsageEvent, EVENT_AGENT_CONTEXT_OVERFLOW, EVENT_AGENT_PRE_STEP, EVENT_AGENT_PREPARE_TURN,
+    EVENT_AGENT_STEP_END, EVENT_AGENT_USAGE, StepOutcome,
 };
 use mizar_llm::{
     BlockAssembler, CacheRetention, GenerateOptions, LlmContextExt, LlmError, LlmErrorCode,
@@ -36,9 +35,7 @@ use crate::guards::FileGuardTracker;
 use crate::pruning::{
     TailPruneOptions, TailPruneReport, last_activity_point, prune_session_tail_cancellable,
 };
-use crate::tool::{
-    HANDOFF_TOOL_NAME, create_handoff_tool, handoff_tool_schema, parse_handoff_args,
-};
+use crate::tool::{HANDOFF_TOOL_NAME, handoff_tool_schema, parse_handoff_args};
 use crate::{
     ContextPressureReport, DEFAULT_PROVIDER_SWITCH_CONFIRM_TOKENS, EVENT_HANDOFF_END,
     EVENT_HANDOFF_PROGRESS, EVENT_HANDOFF_START, HandoffConfig, HandoffEndEvent, HandoffError,
@@ -46,38 +43,17 @@ use crate::{
     ManualHandoffOptions, ProviderSwitchColdStart,
 };
 
-const HANDOFF_REMINDER_SOURCE: &str = "handoff-reminder";
-const HANDOFF_REQUIRED_SOURCE: &str = "handoff-required";
-const MAX_FORCED_ATTEMPTS_BEFORE_EMERGENCY: u8 = 2;
-
 #[derive(Debug, Clone)]
-pub(crate) struct StagedHandoffInput {
+pub(crate) struct HandoffInput {
     pub title: String,
     pub tags: Vec<String>,
     pub summary: String,
     pub next_step: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct StagedHandoffResult {
-    pub segment_id: String,
-    pub title: String,
-    pub tags: Vec<String>,
-    pub message: String,
-}
-
-#[derive(Debug, Clone)]
-struct StagedHandoff {
-    input: StagedHandoffInput,
-    trigger: HandoffTrigger,
-}
-
 #[derive(Default)]
 struct SessionHandoffMeta {
     last_answered_route: Option<(Option<String>, Option<String>)>,
-    forced_attempts: u8,
-    pending_trigger: Option<HandoffTrigger>,
-    staged: Option<StagedHandoff>,
 }
 
 struct InFlightGuard {
@@ -127,19 +103,8 @@ impl HandoffRuntime {
     }
 
     pub fn update_config(&self, f: impl FnOnce(&mut HandoffConfig)) {
-        let enabled = {
-            let mut guard = self.config.lock().unwrap();
-            f(&mut guard);
-            guard.enabled
-        };
-        if !enabled {
-            let mut meta = self.sessions_meta.lock().unwrap();
-            for entry in meta.values_mut() {
-                entry.staged = None;
-                entry.pending_trigger = None;
-                entry.forced_attempts = 0;
-            }
-        }
+        let mut guard = self.config.lock().unwrap();
+        f(&mut guard);
     }
 
     fn try_lock_session(&self, session_id: &str) -> Result<InFlightGuard, HandoffError> {
@@ -319,78 +284,7 @@ impl HandoffRuntime {
             tokens_before,
             reason,
         );
-        if report.outcome == HandoffOutcome::Sealed {
-            let mut meta_map = self.sessions_meta.lock().unwrap();
-            if let Some(st) = meta_map.get_mut(&session.id) {
-                st.forced_attempts = 0;
-                st.pending_trigger = None;
-                st.staged = None;
-            }
-        }
         Ok(report)
-    }
-
-    pub(crate) fn stage_model_handoff(
-        &self,
-        session_id: &str,
-        input: StagedHandoffInput,
-    ) -> Result<StagedHandoffResult, String> {
-        if !self.config().enabled {
-            return Err("Handoff is disabled for this runtime.".to_owned());
-        }
-        let sessions = self
-            .ctx
-            .sessions()
-            .map_err(|err| format!("session service unavailable: {err}"))?;
-        let session = sessions
-            .get(session_id)
-            .ok_or_else(|| format!("active session '{session_id}' not found"))?;
-
-        let (trigger, forced) = {
-            let meta = self.sessions_meta.lock().unwrap();
-            let pending = meta.get(session_id).and_then(|m| m.pending_trigger);
-            match pending {
-                Some(HandoffTrigger::AutoForced) => (HandoffTrigger::AutoForced, true),
-                Some(HandoffTrigger::AutoSoft) => (HandoffTrigger::AutoSoft, false),
-                _ => (HandoffTrigger::ModelTool, false),
-            }
-        };
-
-        if !forced {
-            let non_handoff_surface = session.with_visible_entries(|entries| {
-                entries
-                    .iter()
-                    .filter(|e| !matches!(e.event, SessionEvent::Handoff { .. }))
-                    .count()
-            });
-            if non_handoff_surface < 2 {
-                return Err(
-                    "Too soon to handoff: no substantial work has accumulated since the last handoff."
-                        .to_owned(),
-                );
-            }
-        }
-
-        let segment_id = session.next_segment_id();
-        let title = input.title.clone();
-        let tags = input.tags.clone();
-
-        {
-            let mut meta = self.sessions_meta.lock().unwrap();
-            let entry = meta.entry(session_id.to_owned()).or_default();
-            entry.staged = Some(StagedHandoff { input, trigger });
-            entry.forced_attempts = 0;
-            entry.pending_trigger = None;
-        }
-
-        Ok(StagedHandoffResult {
-            segment_id: segment_id.clone(),
-            title,
-            tags,
-            message: format!(
-                "Handoff staged as {segment_id} (will seal cleanly after this step finishes). Continue with your next step."
-            ),
-        })
     }
 
     pub async fn handoff_now(
@@ -430,6 +324,31 @@ impl HandoffRuntime {
             let _ = self.prune_tail(&session, &prune_opts, &cancel);
         }
 
+        self.run_llm_handoff(
+            &session,
+            HandoffTrigger::Manual,
+            HandoffKind::Manual,
+            resolved_provider,
+            resolved_model,
+            opts.focus,
+            budget,
+            &cancel,
+        )
+        .await
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    async fn run_llm_handoff(
+        &self,
+        session: &Arc<Session>,
+        trigger: HandoffTrigger,
+        kind: HandoffKind,
+        resolved_provider: Option<String>,
+        resolved_model: Option<String>,
+        focus: Option<String>,
+        budget: ContextBudget,
+        cancel: &CancellationToken,
+    ) -> Result<HandoffReport, HandoffError> {
         let visible = session.visible_log();
         let has_sealable = visible
             .iter()
@@ -440,15 +359,15 @@ impl HandoffRuntime {
             ));
         }
 
-        let tokens_before = self.estimated_tokens(&session);
+        let tokens_before = self.estimated_tokens(session);
         session.append_trace(SessionTraceEvent::HandoffStart {
-            trigger: HandoffTrigger::Manual.as_str().to_owned(),
+            trigger: trigger.as_str().to_owned(),
         });
         self.ctx.emit(
             EVENT_HANDOFF_START,
             HandoffStartEvent {
                 session_id: session.id.clone(),
-                trigger: HandoffTrigger::Manual,
+                trigger,
                 tokens_before,
                 context_window: budget.context_window,
             },
@@ -456,10 +375,10 @@ impl HandoffRuntime {
 
         let mut trace = HandoffTraceGuard {
             runtime: self,
-            session: Arc::clone(&session),
+            session: Arc::clone(session),
             report: HandoffReport {
                 outcome: HandoffOutcome::Failed,
-                trigger: HandoffTrigger::Manual,
+                trigger,
                 segment_id: None,
                 title: None,
                 tags: Vec::new(),
@@ -492,15 +411,21 @@ impl HandoffRuntime {
         for msg in session.derive_messages() {
             messages.push(msg.into());
         }
-        let mut directive = String::from(
-            "<system-reminder>Manual /compact requested. Call the `handoff` tool now to seal the current work segment with a concise title, retrieval tags, concrete summary, and next_step.</system-reminder>",
-        );
-        if let Some(focus) = opts
-            .focus
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        let reason_label = match trigger {
+            HandoffTrigger::Manual => "manual /compact",
+            HandoffTrigger::AutoBudget => "automatic context-budget handoff",
+            _ => "handoff",
+        };
+        let mut directive = match trigger {
+            HandoffTrigger::Manual => String::from(
+                "<system-reminder>Manual /compact requested. Call the `handoff` tool now to seal the current work segment with a concise title, retrieval tags, concrete summary, and next_step.</system-reminder>",
+            ),
+            _ => format!(
+                "<system-reminder>Context budget reached ({tokens_before}/{} tokens). Call the `handoff` tool now to seal the current work segment with a concise title, retrieval tags, concrete summary, and next_step so work can continue in a fresh context window.</system-reminder>",
+                budget.effective_window
+            ),
+        };
+        if let Some(focus) = focus.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             directive.push_str("\nAdditional focus requested by the user: ");
             directive.push_str(focus);
         }
@@ -510,11 +435,11 @@ impl HandoffRuntime {
             Ok(llm) => llm,
             Err(err) => {
                 let report = self.commit_emergency_entry(
-                    &session,
-                    HandoffTrigger::Manual,
+                    session,
+                    trigger,
                     tokens_before,
                     &format!(
-                        "manual /compact fell back to deterministic seal because the LLM service was unavailable: {err}"
+                        "{reason_label} fell back to deterministic seal because the LLM service was unavailable: {err}"
                     ),
                 );
                 trace.report = report.clone();
@@ -525,8 +450,8 @@ impl HandoffRuntime {
             messages,
             tool_choice: Some(ToolChoice::Named(HANDOFF_TOOL_NAME.to_owned())),
             tools,
-            model: resolved_model.clone(),
-            provider: resolved_provider.clone(),
+            model: resolved_model,
+            provider: resolved_provider,
             system: None,
             supports_images: None,
             max_tokens: Some(4_096),
@@ -592,7 +517,7 @@ impl HandoffRuntime {
                     self.ctx.emit(
                         EVENT_AGENT_USAGE,
                         AgentUsageEvent {
-                            session: Arc::clone(&session),
+                            session: Arc::clone(session),
                             usage,
                         },
                     );
@@ -600,7 +525,7 @@ impl HandoffRuntime {
                 let (blocks, _) = assembler.into_parts();
                 (
                     extract_handoff_from_blocks(&blocks, session.header().title.as_deref()),
-                    "manual /compact fell back to deterministic seal".to_owned(),
+                    format!("{reason_label} fell back to deterministic seal"),
                 )
             }
             Err(err) if err.code == LlmErrorCode::Cancelled => {
@@ -608,31 +533,21 @@ impl HandoffRuntime {
             }
             Err(err) if err.code == LlmErrorCode::ContextWindowExceeded => (
                 None,
-                "manual /compact fell back to deterministic seal after context window exceeded"
-                    .to_owned(),
+                format!(
+                    "{reason_label} fell back to deterministic seal after context window exceeded"
+                ),
             ),
             Err(err) => (
                 None,
                 format!(
-                    "manual /compact fell back to deterministic seal after LLM request failed: {err}"
+                    "{reason_label} fell back to deterministic seal after LLM request failed: {err}"
                 ),
             ),
         };
 
         let report = match parsed_input {
-            Some(input) => self.commit_handoff_entry(
-                &session,
-                HandoffKind::Manual,
-                HandoffTrigger::Manual,
-                input,
-                tokens_before,
-            ),
-            None => self.commit_emergency_entry(
-                &session,
-                HandoffTrigger::Manual,
-                tokens_before,
-                &fallback_reason,
-            ),
+            Some(input) => self.commit_handoff_entry(session, kind, trigger, input, tokens_before),
+            None => self.commit_emergency_entry(session, trigger, tokens_before, &fallback_reason),
         };
 
         trace.report = report.clone();
@@ -830,15 +745,6 @@ impl HandoffRuntime {
             digest,
         );
 
-        {
-            let mut meta_map = self.sessions_meta.lock().unwrap();
-            if let Some(st) = meta_map.get_mut(&ev.session.id) {
-                st.forced_attempts = 0;
-                st.pending_trigger = None;
-                st.staged = None;
-            }
-        }
-
         let preview: String = summary.chars().take(240).collect();
         let report = HandoffReport {
             outcome: HandoffOutcome::Sealed,
@@ -897,136 +803,53 @@ impl HandoffRuntime {
         let estimated = self.estimated_tokens(&ev.session);
 
         if ev.session.header().is_subagent() {
-            // Subagent sessions omit the manual `handoff` tool, so bypass
-            // soft/forced tool reminders and seal directly at hard budget.
             if estimated >= budget.hard_trigger_tokens {
                 self.seal_emergency_with_events(
                     &ev.session,
                     HandoffTrigger::Overflow,
                     budget.context_window,
                     estimated,
-                    "subagent context reached hard budget without manual handoff tool",
+                    "subagent context reached hard budget",
                 );
             }
             return;
         }
 
-        if estimated >= budget.hard_trigger_tokens {
-            let attempts = {
-                let mut meta = self.sessions_meta.lock().unwrap();
-                let entry = meta.entry(ev.session.id.clone()).or_default();
-                let current = entry.forced_attempts;
-                if current < MAX_FORCED_ATTEMPTS_BEFORE_EMERGENCY {
-                    entry.forced_attempts = current + 1;
-                    entry.pending_trigger = Some(HandoffTrigger::AutoForced);
-                } else {
-                    entry.forced_attempts = 0;
-                    entry.pending_trigger = None;
-                }
-                current
-            };
-
-            if attempts >= MAX_FORCED_ATTEMPTS_BEFORE_EMERGENCY {
-                self.seal_emergency_with_events(
-                    &ev.session,
-                    HandoffTrigger::Overflow,
-                    budget.context_window,
-                    estimated,
-                    "forced handoff tool was ignored twice at >=90% context budget",
-                );
-                return;
-            }
-
-            if !ev
-                .session
-                .has_visible_context_notice(HANDOFF_REQUIRED_SOURCE)
-            {
-                let pct = ((estimated as f64) * 100.0 / (budget.effective_window.max(1) as f64))
-                    .round() as u64;
-                ev.session.append(SessionEvent::ContextNotice {
-                    source: HANDOFF_REQUIRED_SOURCE.to_owned(),
-                    text: format!(
-                        "<system-reminder>Context budget reached ~{pct}% ({estimated}/{} tokens). You MUST call the `handoff` tool right now with a concise title, retrieval tags, concrete summary, and next_step before continuing.</system-reminder>",
-                        budget.effective_window
-                    ),
-                    images: Vec::new(),
-                });
-            }
-
-            let mut directives = ev.directives.lock().unwrap();
-            directives.tool_choice = Some(ToolChoice::Named(HANDOFF_TOOL_NAME.to_owned()));
-            directives.disable_reasoning = true;
+        if estimated < budget.trigger_tokens {
             return;
         }
 
-        if estimated >= budget.trigger_tokens {
-            if !ev
-                .session
-                .has_visible_context_notice(HANDOFF_REMINDER_SOURCE)
-            {
-                let pct = ((estimated as f64) * 100.0 / (budget.effective_window.max(1) as f64))
-                    .round() as u64;
-                ev.session.append(SessionEvent::ContextNotice {
-                    source: HANDOFF_REMINDER_SOURCE.to_owned(),
-                    text: format!(
-                        "<system-reminder>Context usage is ~{pct}% ({estimated}/{} tokens). Finish your current sub-step cleanly, then call the `handoff` tool (with title, tags, summary, and next_step) to start a fresh working window.</system-reminder>",
-                        budget.effective_window
-                    ),
-                    images: Vec::new(),
-                });
-            }
-            let mut meta = self.sessions_meta.lock().unwrap();
-            let entry = meta.entry(ev.session.id.clone()).or_default();
-            if entry.pending_trigger.is_none() {
-                entry.pending_trigger = Some(HandoffTrigger::AutoSoft);
-            }
-        }
-    }
-
-    fn handle_post_tools(&self, ev: &AgentPostToolsEvent) {
-        let staged = {
-            let mut meta = self.sessions_meta.lock().unwrap();
-            meta.get_mut(&ev.session.id).and_then(|m| m.staged.take())
-        };
-        let Some(staged) = staged else {
-            return;
-        };
-
-        let cfg = self.config();
-        if !cfg.enabled {
-            return;
-        }
-        let budget = self.compute_session_budget(ev.provider.as_deref(), ev.model.as_deref(), &cfg);
-        let tokens_before = self.estimated_tokens(&ev.session);
-
-        ev.session.append_trace(SessionTraceEvent::HandoffStart {
-            trigger: staged.trigger.as_str().to_owned(),
+        // Skip when nothing conversational has accumulated since the last handoff so
+        // oversized prompts or re-injected context notices cannot re-seal in a loop.
+        let has_unsealed_work = ev.session.with_visible_entries(|entries| {
+            entries.iter().any(|e| {
+                matches!(
+                    e.event,
+                    SessionEvent::User { .. }
+                        | SessionEvent::Assistant { .. }
+                        | SessionEvent::ToolResult { .. }
+                        | SessionEvent::BashExecution { .. }
+                )
+            })
         });
-        self.ctx.emit(
-            EVENT_HANDOFF_START,
-            HandoffStartEvent {
-                session_id: ev.session.id.clone(),
-                trigger: staged.trigger,
-                tokens_before,
-                context_window: budget.context_window,
-            },
-        );
+        if !has_unsealed_work {
+            return;
+        }
 
-        let report = self.commit_handoff_entry(
-            &ev.session,
-            HandoffKind::Model,
-            staged.trigger,
-            staged.input,
-            tokens_before,
-        );
-        ev.session.append_trace(SessionTraceEvent::HandoffEnd {
-            status: report.outcome.as_str().to_owned(),
-            segment_id: report.segment_id.clone(),
-            first_kept_seq: report.first_kept_seq,
-            tokens_before: Some(report.tokens_before),
-            tokens_after: Some(report.tokens_after),
-        });
-        self.emit_end_event(&ev.session.id, &report);
+        let (resolved_provider, resolved_model) =
+            self.resolve_route(&ev.session, ev.provider.clone(), ev.model.clone());
+        let _ = self
+            .run_llm_handoff(
+                &ev.session,
+                HandoffTrigger::AutoBudget,
+                HandoffKind::Model,
+                resolved_provider,
+                resolved_model,
+                None,
+                budget,
+                &ev.cancel,
+            )
+            .await;
     }
 
     async fn handle_overflow(&self, ev: &AgentContextOverflowEvent) -> bool {
@@ -1106,7 +929,7 @@ impl HandoffRuntime {
         session: &Arc<Session>,
         kind: HandoffKind,
         trigger: HandoffTrigger,
-        input: StagedHandoffInput,
+        input: HandoffInput,
         tokens_before: u64,
     ) -> HandoffReport {
         let (previous_digest, sealed_entries, seq_start, seq_end, first_kept_seq) =
@@ -1142,15 +965,6 @@ impl HandoffRuntime {
             Some(tokens_after),
             digest,
         );
-
-        {
-            let mut meta_map = self.sessions_meta.lock().unwrap();
-            if let Some(st) = meta_map.get_mut(&session.id) {
-                st.forced_attempts = 0;
-                st.pending_trigger = None;
-                st.staged = None;
-            }
-        }
 
         let preview: String = input.summary.chars().take(240).collect();
         HandoffReport {
@@ -1262,7 +1076,7 @@ impl HandoffRuntime {
 fn extract_handoff_from_blocks(
     blocks: &[mizar_llm::ContentBlock],
     session_title: Option<&str>,
-) -> Option<StagedHandoffInput> {
+) -> Option<HandoffInput> {
     for block in blocks {
         if let mizar_llm::ContentBlock::ToolCall {
             name, arguments, ..
@@ -1296,7 +1110,7 @@ fn extract_handoff_from_blocks(
                 .take(80)
                 .collect()
         });
-    Some(StagedHandoffInput {
+    Some(HandoffInput {
         title,
         tags: vec!["manual".to_owned()],
         summary: trimmed.to_owned(),
@@ -1346,16 +1160,6 @@ impl Service for HandoffRuntime {
     fn init(self: Arc<Self>, ctx: &Context) -> BoxFuture<'static, Result<(), CordisError>> {
         let ctx = ctx.clone();
         Box::pin(async move {
-            if let Ok(tools) = ctx.tools() {
-                let tool = create_handoff_tool(Arc::clone(&self));
-                ctx.effect("handoff.tool", move || {
-                    let cleanup = tools
-                        .register(tool)
-                        .map_err(|err| CordisError::from_box(Box::new(err)))?;
-                    Ok::<_, CordisError>(Some(cleanup))
-                })?;
-            }
-
             let guards = Arc::clone(&self.file_guards);
             let meta = Arc::clone(&self.sessions_meta);
             ctx.on(
@@ -1399,20 +1203,6 @@ impl Service for HandoffRuntime {
                     cordis::EventOptions {
                         priority: -20,
                         ..Default::default()
-                    },
-                )
-            })?;
-
-            let rt = Arc::clone(&self);
-            register_effect(&ctx, "handoff.post-tools", || {
-                ctx.on_serial::<AgentPostToolsEvent, (), _, _>(
-                    EVENT_AGENT_POST_TOOLS,
-                    move |ev: AgentPostToolsEvent| {
-                        let rt = Arc::clone(&rt);
-                        async move {
-                            rt.handle_post_tools(&ev);
-                            None
-                        }
                     },
                 )
             })?;

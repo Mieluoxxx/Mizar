@@ -38,4 +38,15 @@ pnpm --dir sdk/ts typecheck
 pnpm --dir sdk/ts build
 ```
 
-提交信息 `Verified:` 只列实际跑过的命令，不加 AI 署名。
+### 提交、PR 与 Issue 规范（`scripts/lint-meta.py` 门禁）
+
+- **Commit**：标题遵循 `type(scope): summary`（`feat` / `fix` / `docs` / `chore` / `refactor` / `perf` / `test` / `ci` / `build` / `style` / `revert`，支持多 scope 如 `fix(a,b)` 与破坏性标记 `!`，≤ 100 字符）；正文必须含非空 `Verified:` 段，仅列实际跑过的命令与结果（未测写 `Not tested` 或 `- Not run: ...`）；禁止 AI 署名。可选启用本地钩子：`git config core.hooksPath .githooks`。
+- **PR**：标题同 Commit 规则；正文必须含非空 `## What`、`## Why`、`## Verified` 三段（去 HTML 注释后校验）；一个 PR 只做一件事；禁止 AI 署名。关联 issue 用 `Fixes #123`。
+- **Issue**：使用 `.github/ISSUE_TEMPLATE/{bug,feature}.yml`，标题 ≥ 5 字符、正文（去 HTML 注释后）≥ 10 字符，贴日志前脱敏。
+- 本地校验：
+
+```sh
+python3 scripts/lint-meta.py commit --range origin/main..HEAD
+python3 scripts/lint-meta.py pr --title "<title>" --body-file <file>
+python3 scripts/lint-meta.py issue --title "<title>" --body-file <file>
+```

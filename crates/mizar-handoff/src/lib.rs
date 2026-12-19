@@ -23,7 +23,6 @@ pub use pruning::{
     last_activity_ts, plan_tail_pruning, prune_session_tail,
 };
 pub use service::{HandoffContextExt, HandoffRuntime};
-pub use tool::HANDOFF_TOOL_NAME;
 
 pub const EVENT_HANDOFF_START: &str = "handoff/start";
 pub const EVENT_HANDOFF_PROGRESS: &str = "handoff/progress";
@@ -61,9 +60,7 @@ impl mizar_llm::ToDiagnostic for HandoffError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HandoffTrigger {
-    ModelTool,
-    AutoSoft,
-    AutoForced,
+    AutoBudget,
     AutoIdle,
     Manual,
     Overflow,
@@ -73,9 +70,7 @@ pub enum HandoffTrigger {
 impl HandoffTrigger {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::ModelTool => "model-tool",
-            Self::AutoSoft => "auto-soft",
-            Self::AutoForced => "auto-forced",
+            Self::AutoBudget => "auto-budget",
             Self::AutoIdle => "auto-idle",
             Self::Manual => "manual",
             Self::Overflow => "overflow",

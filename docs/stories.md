@@ -471,15 +471,15 @@
 - **前置**：使用本地构建的 `mizar`、临时工作区、专用 JSONL 会话目录，以及支持记录请求与回放工具调用/400 溢出的本地模型端点（或 `--mock`）。
 - **操作**：
   1. 启动 `mizar bridge --mock`（或 `mizar acp --mock`），创建会话并完成一轮对话后调用 `session.compact`（底层走 `handoff` 强制工具调用）。
-  2. 在 `mizar exec --json` 中配置较小窗口使上下文依次触达 75%（软提醒）与 90%（`ToolChoice::Named("handoff")` + 关闭当步 thinking/reasoning），验证模型同批调用 `[read, handoff]` 后在 `agent/post-tools` 原子封存段，随后继续下一轮并用 `read("session://current#index")`、`read("session://current#seg-001")` 与 `read("session://current#seg-001?detail=full")` 回读历史；同时尝试 `read("session://other-id#seg-001")` 与触发一次物理 400 溢出。
+  2. 在 `mizar exec --json` 中配置较小窗口使主会话上下文触达 `softTriggerRatio`（75%），验证步前钩子自动发起带外单次 `handoff` 请求（`trigger: "auto-budget"`，主对话 `tools` 不包含 `handoff` 工具）并原子落盘 `Handoff`，随后继续下一轮并用 `read("session://current#index")`、`read("session://current#seg-001")` 与 `read("session://current#seg-001?detail=full")` 回读历史；同时尝试 `read("session://other-id#seg-001")` 与触发一次物理 400 溢出。
   3. 构造闲置 ≥ 60 分钟且可封存旧段 ≥ 20K tokens 的 JSONL 会话（含恢复前追加未发给模型的本地 `!git status` `BashExecution`），并设置对照组：闲置 < 60 分钟、可封存旧段 < 20K tokens（含工作区加入长 `AGENTS.md` 使整请求估算 > 20K 的场景），以及单轮长耗时工具进入 `step >= 2`；恢复后发送带 `/skill` 的新消息，核查落盘 JSONL 顺序、首个 LLM 请求体、`handoff.end` 事件字段与 `read("session://current#seg-001")` 回读输出。
-  4. 在 `mizar bridge --mock` 与本地 Anthropic Messages 模拟端点中对包含两段交接（如先 IdleSeal `seg-001`、再 `session.compact` 生成 `seg-002`，且 `seg-001` 内含一条 `!!` 本地命令 `exclude_from_context: true`、一条普通 `!` 命令与一个带外置图片引用的用户消息）的会话验证：`handoff.start` / `handoff.progress` / `handoff.end` 推送顺序（含 Anthropic 非流式 `content_block_start` 直出完整 `tool_use.input` 而无 `input_json_delta` 路径）、扩展后的 `handoff.set_config` 参数（含 `enabled: false` 时模型主动调 `handoff` 工具被拒绝且不封段）、驻留态与 `session.unload` 后冷读态下的 `session.history`、`session.list_segments` 与 `session.read_segment`（`default` / `tools` / `full`）。
+  4. 在 `mizar bridge --mock` 与本地 Anthropic Messages 模拟端点中对包含两段交接（如先 IdleSeal `seg-001`、再 `session.compact` 生成 `seg-002`，且 `seg-001` 内含一条 `!!` 本地命令 `exclude_from_context: true`、一条普通 `!` 命令与一个带外置图片引用的用户消息）的会话验证：`handoff.start` / `handoff.progress` / `handoff.end` 推送顺序（含 Anthropic 非流式 `content_block_start` 直出完整 `tool_use.input` 而无 `input_json_delta` 路径）、扩展后的 `handoff.set_config` 参数（含 `enabled: false` 时停用自动/手动交接且主对话本身不暴露 `handoff` 工具）、驻留态与 `session.unload` 后冷读态下的 `session.history`、`session.list_segments` 与 `session.read_segment`（`default` / `tools` / `full`）。
 - **验收**：
   1. `session.compact` 复刻热缓存前缀并发送强制 `handoff` 工具选择，落盘 `SessionEvent::Handoff`（含 `seg-001`、标题、标签与 `HandoffDigest`）并按序推送 `handoff.start` / `handoff.progress` / `handoff.end`（即使 Anthropic Messages 端点在 `content_block_start` 直出完整 `tool_use.input` 且未发 `input_json_delta` 时仍准确上报 `handoff.progress`）。
-  2. 75% 仅追加一次 `handoff-reminder`；90% 请求携带强制 `handoff` 工具选择且 Anthropic 不带 `thinking` 块；同批并发工具全部写完后才落盘 `Handoff`，下步上下文包含 `<mizar-segments>` 目录且无悬空 `tool_call`。
+  2. 主会话 `tools` 列表不包含 `handoff`（`codemode` 的 `onlyMode` 下也不保留 `handoff`），模型无法主动误调 `handoff`；上下文触达 `softTriggerRatio`（75%）且存在未封存对话条目时，步前直接发起带外 `handoff` 请求（`trigger: "auto-budget"`），落盘 `Handoff` 后下步上下文包含 `<mizar-segments>` 目录且无悬空 `tool_call`。
   3. `read("session://current#index")` 与 `#seg-001` 绕过 `sealed_up_to_seq` 返回完整章节内容且不污染 `FileGuardTracker`，且在 `default` / `tools` / `full` 三个级别下均不泄露 `!!`（`exclude_from_context: true`）本地命令与输出（普通 `!` 命令仍正常可见）；跨会话 URI 被拒绝；HTTP 400 溢出时 0-LLM 立即生成 `emergency` 交接单并重试成功。
   4. 闲置 ≥ 60 分钟且剪枝后可封存旧段 ≥ 20K tokens 时，在新用户输入落盘前按最近真实模型/工具活动边界自动 0-LLM 封存为 `seg-001`（`kind: "idle"`、`trigger: "auto-idle"`），首个 LLM 请求零冷 prefill 旧历史，只含 `<mizar-handoff kind="idle">`（无旧 `pinned_inputs`、含 `<mizar-digest>` 与末条助手结论）、尚未发给模型的尾部本地 `!` 命令输出（通过 `first_kept_seq` 保留在可见窗口且不计入封存 `seq_end` / digest）、本轮 `<available_skills>` / `/skill`、新 `User` 与 `<environment_context>`，`read("session://current#seg-001")` 可完整回读原段；闲置 < 60 分钟、可封存旧段 < 20K tokens（即使工作区长 `AGENTS.md` 或系统提示使整请求 > 20K）或进入 `step >= 2` 的长耗时工具均不触发自动封段。
-  5. `session.unload` 后冷读 `session.history` 仍完整保留 `seg-001` 与 `seg-002` 两段 `<mizar-segments>` 目录，且 `Handoff` 消息的 `metadata` 同时携带结构化 `handoff`（`SegmentMeta`）与 `digest`（`HandoffDigest`）；无论会话驻留或卸载后，`session.list_segments` 复用索引返回目录、`session.read_segment` 按章节范围只读回读且跳过图片 blob 解码，不重新占用写锁；`handoff.set_config` 支持 `enabled`、`maxContextTokens` 与剪枝策略读写，且 `enabled: false` 时不仅停用自动/手动交接，也拒绝模型主动调用 `handoff` 工具并清理遗留暂存状态。
+  5. `session.unload` 后冷读 `session.history` 仍完整保留 `seg-001` 与 `seg-002` 两段 `<mizar-segments>` 目录，且 `Handoff` 消息的 `metadata` 同时携带结构化 `handoff`（`SegmentMeta`）与 `digest`（`HandoffDigest`）；无论会话驻留或卸载后，`session.list_segments` 复用索引返回目录、`session.read_segment` 按章节范围只读回读且跳过图片 blob 解码，不重新占用写锁；`handoff.set_config` 支持 `enabled`、`maxContextTokens` 与剪枝策略读写，且 `enabled: false` 时停用自动/手动交接。
 
 ### S32a. 封存快照与边界同锁，并发追加不静默丢失（独立 Agent）
 
@@ -642,9 +642,9 @@ flowchart TD
 | 在 96 列终端观察生成过程，结束后重新打开会话。 | 未闭合时显示源码，闭合后显示一张字符图。中文边框对齐，“是”指向“进入审核”，“否”指向“补充资料”。回路箭头指向“提交申请”，虚线指向“发送通知”。图前后正文完整且只出现一次。 |
 | 缩至 30 列，再将条件改成长中文短句。 | 空间不足时按起点分组列出连线，节点和条件折行可读，实线、虚线及箭头方向可辨。放宽后重新排版。 |
 | 在同一消息放两张图。单击其中一张的“源码”和“预览”，在两种视图分别单击“复制源码”。滚动到目标图的操作栏是屏幕上最后一条可见的 Mermaid 操作栏，按 `F3` 切换、`F4` 复制。 | 另一张图保持原状。粘贴结果与围栏内的 Mermaid 文本一致，保留缩进和空行，没有围栏、边框、软换行或控制序列。 |
-| 依次回放 `gantt`、包含未知语句的流程图、未闭合的 Mermaid 围栏及普通 Rust 代码块。 | 不支持的图整块显示源码，可复制且没有预览入口。未闭合围栏不生成半张图。普通代码块保留原有样式。 |
-| 分别在 120 列与 70 列终端回放含 `flowchart LR`、多个 `subgraph ... end`（含中文 ID 与引号标题）、`{...}` 判断节点与 `((...))` 圆形节点的流程图。 | 120 列下横向渲染为多列 Unicode 流程图，顶部带对齐的子图分组标头，分支标签、判断 `◇` 与圆形 `◎` 形态清晰；缩至 70 列放不下横向时自动降级为纵向分层图（保留子图分组分隔栏），继续缩至 30 列时降级为紧凑列表视图。 |
-| 依次回放 `sequenceDiagram`（含 `autonumber`、`actor`/`participant ... as`、`activate`/`deactivate`、自调用与 `alt`/`else`/`end`）、`stateDiagram-v2`（含 `[*]` 与复合状态 `{ ... }`）、`classDiagram`、`erDiagram` 与 `pie showData`。 | `sequenceDiagram` 渲染多列生命线、加粗激活条 `┃`、带编号箭头、自调用环回与 `[alt]`/`[else]` 逻辑框（窄终端降级为缩进步骤列表）；`stateDiagram-v2` 渲染带起止圆点与复合分组的状态流图；`classDiagram` 与 `erDiagram` 渲染分栏卡片与关系列表；`pie` 渲染水平百分比占比条。每张图标题栏均显示“源码”与“复制源码”。 |
+| 依次回放包含未知语句的流程图、未闭合的 Mermaid 围栏、超出已启用类型集合的图表（如 `c4` / `radar`）及普通 Rust 代码块。 | 不支持或解析失败的图整块显示源码，可复制且没有预览入口。未闭合围栏不生成半张图。普通代码块保留原有样式。 |
+| 分别在 120 列与 70 列终端回放含 `flowchart LR`、多个 `subgraph ... end`（含中文 ID 与引号标题）、`{...}` 判断节点与 `((...))` 圆形节点的流程图。 | 120 列下横向渲染为多列 Unicode 流程图，带子图分组框、分支标签、判断与圆形节点；放不下时自动降级为 `Plain` / 结构化文本（折行可读）。 |
+| 依次回放 `sequenceDiagram`（含 `autonumber`、`actor`/`participant ... as`、`activate`/`deactivate`、自调用与 `alt`/`else`/`end`）、`stateDiagram-v2`（含 `[*]` 与复合状态 `{ ... }`）、`classDiagram`、`erDiagram`、`pie showData`、`gantt`、`gitGraph`。 | 由 `merman-core` + `merman-ascii` 渲染对应 Unicode 字符图（真彩终端跟随主题配色，超宽自动降级 `Plain` 结构化文本）。每张图标题栏均显示“源码”与“复制源码”。 |
 
 ## S42. 步级空转守卫与批后提醒（Agent）
 

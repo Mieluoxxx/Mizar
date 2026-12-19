@@ -19,10 +19,9 @@ pub use config::{LlmRouteError, ResolvedLlmRouter};
 #[cfg(feature = "handoff")]
 pub use mizar_handoff::{
     ContextPressureReport, DEFAULT_PROVIDER_SWITCH_CONFIRM_TOKENS, EVENT_HANDOFF_END,
-    EVENT_HANDOFF_PROGRESS, EVENT_HANDOFF_START, HANDOFF_TOOL_NAME, HandoffConfig,
-    HandoffContextExt, HandoffEndEvent, HandoffError, HandoffOutcome, HandoffProgressEvent,
-    HandoffReport, HandoffRuntime, HandoffStartEvent, HandoffTrigger, ManualHandoffOptions,
-    ProviderSwitchColdStart,
+    EVENT_HANDOFF_PROGRESS, EVENT_HANDOFF_START, HandoffConfig, HandoffContextExt, HandoffEndEvent,
+    HandoffError, HandoffOutcome, HandoffProgressEvent, HandoffReport, HandoffRuntime,
+    HandoffStartEvent, HandoffTrigger, ManualHandoffOptions, ProviderSwitchColdStart,
 };
 #[cfg(feature = "coding")]
 pub use mizar_instructions::{

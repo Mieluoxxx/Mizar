@@ -617,8 +617,8 @@ Cordis 的核心价值之一是**可插拔替换**：只要摸清原组件的**�
 
 | 耦合层 | 具体契约 | 消费方 | 替换要求 |
 | :--- | :--- | :--- | :--- |
-| **主循环事件契约（完全解耦）** | `EVENT_AGENT_PREPARE_TURN`（`serial`, `priority: -50`，用于 0-LLM 闲置封段 `IdleSeal`）、`EVENT_AGENT_PRE_STEP`（`serial`, `priority: -20`，去重清理与水位引导）、`EVENT_AGENT_POST_TOOLS`（`serial`，工具批次结束后原子提交交接）、`EVENT_AGENT_CONTEXT_OVERFLOW`（`serial -> Option<bool>`，溢出恢复）与 `Session::handoff_at(...)` | `mizar-agent-loop`、`mizar-session` | **按需实现**；主循环不直接依赖 `mizar-handoff` 类型 |
-| **工具与守卫契约（可选复用）** | `handoff` 常驻工具、`tools/pre-execute` / `tools/post-execute` 写前读守卫（拦截图面外/封存后 `>50` 行整文件 `write`）与 `EVENT_SESSION_UNLOADED` 清理 | `mizar-tools`、`mizar-session` | 若希望保留封存后防误写保护，需在自研插件中自行挂回守卫 |
+| **主循环事件契约（完全解耦）** | `EVENT_AGENT_PREPARE_TURN`（`serial`, `priority: -50`，用于 0-LLM 闲置封段 `IdleSeal`）、`EVENT_AGENT_PRE_STEP`（`serial`, `priority: -20`，去重清理与达阈值自动带外交接）、`EVENT_AGENT_CONTEXT_OVERFLOW`（`serial -> Option<bool>`，溢出恢复）与 `Session::handoff_at(...)` | `mizar-agent-loop`、`mizar-session` | **按需实现**；主循环不直接依赖 `mizar-handoff` 类型 |
+| **守卫契约（可选复用）** | `tools/pre-execute` / `tools/post-execute` 写前读守卫（拦截图面外/封存后 `>50` 行整文件 `write`）与 `EVENT_SESSION_UNLOADED` 清理 | `mizar-tools`、`mizar-session` | 若希望保留封存后防误写保护，需在自研插件中自行挂回守卫 |
 | **可观测事件契约（可选对齐）** | `EVENT_HANDOFF_START` / `EVENT_HANDOFF_PROGRESS` / `EVENT_HANDOFF_END` | `mizar-tui`（状态栏、`exec --json`）、`mizar-bridge`（`handoff.*`）、`mizar-acp`（`compaction_update`） | 复用这组事件即可保留宿主进度展示与事件流输出 |
 | **强类型服务契约（`"handoff"`）** | `ctx.service::<HandoffRuntime>("handoff")` | `mizar-tui`（`/compact`、`/settings`）、`mizar-bridge`（`session.compact`、`session.context_pressure`、`handoff.set_config`）、`mizar-acp`（`/compact`） | **按具体 Rust 类型查找**；外部新结构体若注册为 `"handoff"`，旧调用方 downcast 会失败 |
 
@@ -715,7 +715,7 @@ impl Service for CustomHandoffService {
                             svc.seal_emergency(
                                 &pre_ctx,
                                 &ev.session,
-                                HandoffTrigger::AutoForced,
+                                HandoffTrigger::AutoBudget,
                                 tokens,
                                 "threshold-reached",
                             );
@@ -828,7 +828,7 @@ impl CustomHandoffService {
 }
 ```
 
-> 完整的双阶段交接实现（含 `handoff` 工具声明、`agent/prepare-turn` 的 0-LLM 闲置封段 `IdleSeal`、`agent/post-tools` 原子提交、cache-aware 去重清理以及 `write` 写前读守卫）可直接参考 `crates/mizar-handoff/src/service.rs`。
+> 完整的被动交接实现（含 `agent/prepare-turn` 的 0-LLM 闲置封段 `IdleSeal`、`agent/pre-step` 达阈值带外 `handoff` 请求、cache-aware 去重清理以及 `write` 写前读守卫）可直接参考 `crates/mizar-handoff/src/service.rs`。
 
 ### 8.3 两种挂载与切换方式
 

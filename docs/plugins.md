@@ -60,7 +60,7 @@ HTTP 传输实现收敛在 `mizar-llm-http`，其余协议与路由插件运行�
 
 ## 四、工具插件
 
-以下插件中，4.1–4.4 与 4.8 向 `"tools"` 运行时注册可执行工具并注入 `"tools"` 服务；**4.5 `mizar-skills`、4.6 `mizar-instructions` 与 4.7 `mizar-model-prompts` 是例外**：`mizar-skills` 不注册工具（按会话可用的读取方式注入 `<available_skills>` 与展开 `/<name>` 手势），`mizar-instructions` 向 `"systemPrompt"` 注入可重载动态段落（TUI `/reload` 重新发现磁盘指令），`mizar-model-prompts` 向 `"systemPrompt"` 注入可重载动态段落（TUI `/reload` 重新扫描模型提示词目录），`mizar-handoff` 提供 `"handoff"` 服务、注册常驻 `handoff` 工具并通过步前/工具后与工具管线执行缓存感知去重清理、75%/90% 水位交接引导、60 分钟闲置 0-LLM 自动封段（`IdleSeal`）、0-LLM 溢出紧急交接与写前读守卫。TUI `/reload` 统一刷新 `settings.json`、`models.json`、`SOUL.md`、MCP 配置、技能目录、指令文件、工具/codemode/toolSearch/jobs 配置与模块启用状态；MCP 在后台重连并在完成时报告结果，新配置解析失败时保留现有连接；字段从 `settings.json` 删除会恢复默认值，CLI 显式参数仍优先于配置。
+以下插件中，4.1–4.4 与 4.8 向 `"tools"` 运行时注册可执行工具并注入 `"tools"` 服务；**4.5 `mizar-skills`、4.6 `mizar-instructions` 与 4.7 `mizar-model-prompts` 是例外**：`mizar-skills` 不注册工具（按会话可用的读取方式注入 `<available_skills>` 与展开 `/<name>` 手势），`mizar-instructions` 向 `"systemPrompt"` 注入可重载动态段落（TUI `/reload` 重新发现磁盘指令），`mizar-model-prompts` 向 `"systemPrompt"` 注入可重载动态段落（TUI `/reload` 重新扫描模型提示词目录），`mizar-handoff` 提供 `"handoff"` 服务（不向主对话注册常驻工具），全部通过步前/轮前/溢出事件钩子执行缓存感知去重清理、达阈值自动带外交接（`auto-budget`）、60 分钟闲置 0-LLM 自动封段（`IdleSeal`）、0-LLM 溢出紧急交接与写前读守卫。TUI `/reload` 统一刷新 `settings.json`、`models.json`、`SOUL.md`、MCP 配置、技能目录、指令文件、工具/codemode/toolSearch/jobs 配置与模块启用状态；MCP 在后台重连并在完成时报告结果，新配置解析失败时保留现有连接；字段从 `settings.json` 删除会恢复默认值，CLI 显式参数仍优先于配置。
 
 工具的可达性由 `mizar-tools` 的 **`ToolExposure`** 统一控制：
 
@@ -150,7 +150,7 @@ ToolRuntime 通过代次绑定的 watch 发布命名空间，MCP 每个服务独
 
 | Crate | 服务 / 插件结构体 | 提供服务名 / 插件名 | 注册工具 | `inject` | 作用 | 内部 Crate 依赖 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`mizar-handoff`** | `HandoffRuntime` | `"handoff"` / `"HandoffRuntime"` | `handoff`（常驻只读工具，稳定 Prompt Cache，`--read-only` 可用） | `["llm", "sessions", "tools", "systemPrompt"]` | 以 `handoff` 分段交接彻底取代旁路摘要压缩：轮前（`agent/prepare-turn`，`priority = -50`）对闲置 ≥ 60 分钟且未封存旧历史 ≥ 20k tokens 的会话执行 0-LLM 原地自动封段（`kind: "idle"`，`handoff.idleSealMinutes` / `handoff.idleSealMinTokens` 可配）；步前先做 cache-aware 去重清理（重复 `read` 与零命中搜索，保护 `SKILL.md` 与 `session://`）；上下文达到 `softTriggerRatio`（默认 75%）注入软提醒，达到 `hardTriggerRatio`（默认 90%）通过 `ToolChoice::Named("handoff")` 强制当步交接并自动关闭当步 reasoning/thinking（防 Anthropic 400）；工具批次全部落盘后在 `agent/post-tools` 原子写入 `SessionEvent::Handoff`（带 `SegmentMeta` 编号/标题/标签与确定性 `HandoffDigest`），历史原文继续保留并通过 `read("session://current#index" \| "session://current#<id>[?detail=tools\|full]")` 按需回读；`/compact [focus]` 底层复刻当前热缓存上下文触发一次受控 `handoff`；物理溢出（HTTP 400）或弱端点连续两次无视强制工具时 0-LLM 紧急交接兜底；保留 `tools/pre-execute` 写前读护栏 | `cordis`、`mizar-agent-loop`、`mizar-llm`、`mizar-llm-retry`、`mizar-session`、`mizar-system-prompt`、`mizar-tools` |
+| **`mizar-handoff`** | `HandoffRuntime` | `"handoff"` / `"HandoffRuntime"` | 无（纯被动机制触发，不向主对话暴露 `handoff` 工具） | `["llm", "sessions", "tools", "systemPrompt"]` | 以被动式框架分段交接彻底取代旁路摘要压缩与模型工具：轮前（`agent/prepare-turn`，`priority = -50`）对闲置 ≥ 60 分钟且未封存旧历史 ≥ 20k tokens 的会话执行 0-LLM 原地自动封段（`kind: "idle"`，`handoff.idleSealMinutes` / `handoff.idleSealMinTokens` 可配）；步前先做 cache-aware 去重清理（重复 `read` 与零命中搜索，保护 `SKILL.md` 与 `session://`）；主会话上下文达到 `softTriggerRatio`（默认 75%）且存在未封存对话条目时，在步前直接发起带外单次 LLM 交接请求（私有 `handoff` schema + `ToolChoice::Named("handoff")`，`trigger: "auto-budget"`），避免模型在主对话误调 `handoff` 并保持工具列表稳定；subagent 达到 `hardTriggerRatio`（默认 90%）或带外请求失败/物理溢出（HTTP 400）时直接 0-LLM 紧急交接兜底；`/compact [focus]` 共用同一条带外通道（`trigger: "manual"`）；历史原文继续保留并通过 `read("session://current#index" \| "session://current#<id>[?detail=tools\|full]")` 按需回读；保留 `tools/pre-execute` 写前读护栏 | `cordis`、`mizar-agent-loop`、`mizar-llm`、`mizar-llm-retry`、`mizar-session`、`mizar-system-prompt`、`mizar-tools` |
 
 ---
 
@@ -205,7 +205,7 @@ ToolRuntime 通过代次绑定的 watch 发布命名空间，MCP 每个服务独
 ### CLI、宿主策略与预算
 
 - 只有 `mizar-tui/src/cli.rs` 解析命令树（clap 4）。Bridge 库只接受 `BridgeCliConfig` / `BridgeToolsMode`，由 `run_bridge` 执行；协议探测仍是 `mizar bridge --protocol-version`。三个宿主共用 `mizar-agent-spine::host::assemble_host`，按 `HostProfile` 返回配置和带来源的诊断。InteractiveTui 投递启动通知，HeadlessExec 在配置错误时退出，Bridge 只继承路由，不套用个人工具、人格、步数或会话目录。
-- 项目不能把全局 ask 降为 auto、解除工作区限制或放宽全局工具白名单。审批参数 `--approve` / `--no-approve` 只覆盖本次运行。无头 ask 在 `tools/pre-execute` 拒绝非只读调用，不能靠禁用审批插件绕过。全局工具过滤也作用于恢复的会话策略和嵌套调用。只读模式封闭到 `read`、`grep`、`find`、`handoff`，不装配 codemode、MCP 和本地 Bash；显式 `--only-mcp` 才另放行指定命名空间。服务器白名单先于连接；禁用 MCP 不等待首轮目录。
+- 项目不能把全局 ask 降为 auto、解除工作区限制或放宽全局工具白名单。审批参数 `--approve` / `--no-approve` 只覆盖本次运行。无头 ask 在 `tools/pre-execute` 拒绝非只读调用，不能靠禁用审批插件绕过。全局工具过滤也作用于恢复的会话策略和嵌套调用。只读模式封闭到 `read`、`grep`、`find`，不装配 codemode、MCP 和本地 Bash；显式 `--only-mcp` 才另放行指定命名空间。服务器白名单先于连接；禁用 MCP 不等待首轮目录。
 - `--isolated` 不加载用户配置、指令、技能与托管二进制，不持久化，即便项目设置了 sessionsDir。项目配置仍生效。资源可独立关闭：`--no-mcp`、`--no-codemode`、`--no-skills`、`--no-mentions`、`--no-instructions`、`--no-persist`。恢复提示使用 `-s ID` 并携带启动限制。
 - `CompletionRequest<C>` 由无运行时依赖的类型层定义，`GenerateOptions` 绑定取消令牌。Agent Loop 在固定系统段声明请求预算（含重试），倒数第二次（预算至少 3）临时提醒，最后一次（至少 2）保留工具列表并要求 `ToolChoice::None`。Completions / Responses 发送字符串 none，Messages 发送类型对象。两条临时消息都不入历史；收尾拒绝执行工具，保留模型总结并写入 TurnNotice，返回 MaxSteps。预算 1 的首步仍能执行工具，之后绝不补发请求。
 - exec 退出码：成功 0、运行或启动错误 1、用法或输入路径错误 2、MaxSteps / Truncated 3、超时 124、HUP 129、INT 130、断管 141、TERM 143。超时包含 stdin；首次信号取消并刷新结果和轨迹，第二次立即退出。
