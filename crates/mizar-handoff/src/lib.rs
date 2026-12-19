@@ -31,6 +31,7 @@ pub const EVENT_HANDOFF_END: &str = "handoff/end";
 
 pub const DEFAULT_IDLE_SEAL_MS: u128 = 60 * 60 * 1_000;
 pub const DEFAULT_IDLE_SEAL_MIN_TOKENS: u64 = 20_000;
+pub const DEFAULT_PROVIDER_SWITCH_CONFIRM_TOKENS: u64 = 100_000;
 
 #[derive(Debug, Error)]
 pub enum HandoffError {
@@ -66,6 +67,7 @@ pub enum HandoffTrigger {
     AutoIdle,
     Manual,
     Overflow,
+    ProviderSwitch,
 }
 
 impl HandoffTrigger {
@@ -77,8 +79,16 @@ impl HandoffTrigger {
             Self::AutoIdle => "auto-idle",
             Self::Manual => "manual",
             Self::Overflow => "overflow",
+            Self::ProviderSwitch => "provider-switch",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderSwitchColdStart {
+    pub from_provider: String,
+    pub to_provider: String,
+    pub estimated_tokens: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

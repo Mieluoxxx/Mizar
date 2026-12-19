@@ -5,7 +5,7 @@ use termina::event::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
 
 use super::{AppAction, AppState};
 use crate::editor::TextInput;
-use crate::overlay::{ApprovalDecision, OverlayAction, OverlayKind};
+use crate::overlay::{ApprovalDecision, OverlayAction, OverlayKind, ProviderSwitchDecision};
 use crate::selection::{SelectionPane, copy_to_clipboard, extract_selected_text};
 use crate::side_panel::extract_side_panel_selection;
 use crate::trajectory_scene::TrajectoryKeyOutcome;
@@ -151,6 +151,11 @@ impl AppState {
                 if let Some(OverlayKind::Approval(_)) = self.overlay.active {
                     return self.apply_overlay_action(OverlayAction::ResolveApproval {
                         decision: ApprovalDecision::Deny,
+                    });
+                }
+                if let Some(OverlayKind::ProviderSwitch(_)) = self.overlay.active {
+                    return self.apply_overlay_action(OverlayAction::ResolveProviderSwitch {
+                        decision: ProviderSwitchDecision::Cancel,
                     });
                 }
                 if let Some(OverlayKind::ThemePicker { original, .. }) = self.overlay.active {
