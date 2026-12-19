@@ -7,7 +7,7 @@ use cordis::{BoxFuture, Cleanup, Context, CordisError, Service};
 use futures::Stream;
 
 use crate::types::{CacheRetention, GenerateOptions, ModelInfo, ProviderInfo, StreamChunk};
-use mizar_llm_types::LlmError;
+use mizar_llm_types::{LlmError, ToolChoice};
 
 pub const EVENT_ADAPTERS_UPDATED: &str = "llm/adapters-updated";
 pub const EVENT_LLM_STREAM: &str = "llm/stream";
@@ -365,6 +365,7 @@ impl LlmRuntime {
     }
 
     pub fn stream_direct(&self, mut options: GenerateOptions) -> Result<BoxChunkStream, LlmError> {
+        validate_request_options(&options)?;
         let adapter = self.resolve_stream_adapter(&mut options)?;
         Ok(adapter.stream(options))
     }
@@ -374,8 +375,24 @@ impl LlmRuntime {
 
         Ok(self
             .ctx
-            .waterfall(EVENT_LLM_STREAM, options, move |opts| adapter.stream(opts)))
+            .waterfall(EVENT_LLM_STREAM, options, move |opts| -> BoxChunkStream {
+                if let Err(err) = validate_request_options(&opts) {
+                    return Box::pin(futures::stream::once(async move { Err(err) }));
+                }
+                adapter.stream(opts)
+            }))
     }
+}
+
+fn validate_request_options(options: &GenerateOptions) -> Result<(), LlmError> {
+    if let Some(ToolChoice::Named(name)) = &options.tool_choice
+        && !options.tools.iter().any(|tool| tool.name == *name)
+    {
+        return Err(LlmError::invalid_request(format!(
+            "tool_choice requires tool \"{name}\", which is not declared in this request"
+        )));
+    }
+    Ok(())
 }
 
 impl Service for LlmRuntime {

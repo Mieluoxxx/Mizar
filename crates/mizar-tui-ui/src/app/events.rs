@@ -129,10 +129,11 @@ impl AppState {
                 attempt,
                 max_attempts,
                 delay_ms,
+                reason,
                 reset_draft,
                 ts_ms,
                 ..
-            } => self.retry_step(attempt, max_attempts, delay_ms, reset_draft, ts_ms),
+            } => self.retry_step(attempt, max_attempts, delay_ms, &reason, reset_draft, ts_ms),
             UiEvent::StepEnd {
                 step,
                 ts_ms,
@@ -332,6 +333,10 @@ impl AppState {
                     "overflow" => ui_text("溢出紧急交接中…", "Emergency handoff after overflow..."),
                     "auto-forced" => ui_text("水位强制交接中…", "Handing off at context limit..."),
                     "auto-idle" => ui_text("闲置自动分段中…", "Sealing idle segment..."),
+                    "provider-switch" => ui_text(
+                        "跨提供方本地封存中…",
+                        "Sealing context before provider switch...",
+                    ),
                     _ => ui_text("上下文交接中…", "Handing off context..."),
                 };
                 self.set_handoff_state(label);
@@ -485,6 +490,7 @@ impl AppState {
         attempt: usize,
         max_attempts: usize,
         delay_ms: u64,
+        reason: &str,
         reset_draft: bool,
         ts_ms: u128,
     ) {
@@ -500,10 +506,23 @@ impl AppState {
             return;
         };
         let seconds = delay_ms.div_ceil(1_000);
-        *retry_status = Some(ui_format!(
+        let label = match reason {
+            "rate_limit" => Some(ui_text("限流", "rate limit")),
+            "server" => Some(ui_text("上游故障", "upstream")),
+            "timeout" => Some(ui_text("超时", "timeout")),
+            "transport" => Some(ui_text("网络中断", "network")),
+            "empty_response" => Some(ui_text("空白响应", "empty")),
+            "context_window_exceeded" => Some(ui_text("压缩恢复", "compact")),
+            _ => None,
+        };
+        let base = ui_format!(
             "重试 {attempt}/{max_attempts} ({seconds}s)…",
             "Retry {attempt}/{max_attempts} ({seconds}s)..."
-        ));
+        );
+        *retry_status = Some(match label {
+            Some(label) => format!("{base} · {label}"),
+            None => base,
+        });
         if reset_draft {
             *streaming_assistant_open = false;
             let draft = std::mem::take(&mut self.draft);
