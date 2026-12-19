@@ -178,3 +178,43 @@ jobs:
       - name: Build TypeScript SDK
         working-directory: sdk/ts
         run: pnpm build
+
+  ci-gate:
+    needs: [changes, rust-static, clippy, sdk-ts]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify CI job outcomes
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUST_CHANGED: ${{ needs.changes.outputs.rust }}
+          SDK_TS_CHANGED: ${{ needs.changes.outputs.sdk_ts }}
+          RUST_STATIC_RESULT: ${{ needs.rust-static.result }}
+          CLIPPY_RESULT: ${{ needs.clippy.result }}
+          SDK_TS_RESULT: ${{ needs.sdk-ts.result }}
+        run: |
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "changes job did not succeed: $CHANGES_RESULT" >&2
+            exit 1
+          fi
+          check_job() {
+            name="$1"
+            required="$2"
+            result="$3"
+            if [ "$required" = "true" ]; then
+              if [ "$result" != "success" ]; then
+                echo "required job $name did not succeed: $result" >&2
+                exit 1
+              fi
+            else
+              if [ "$result" != "success" ] && [ "$result" != "skipped" ]; then
+                echo "job $name unexpected result: $result" >&2
+                exit 1
+              fi
+            fi
+          }
+          check_job rust-static "$RUST_CHANGED" "$RUST_STATIC_RESULT"
+          check_job clippy "$RUST_CHANGED" "$CLIPPY_RESULT"
+          check_job sdk-ts "$SDK_TS_CHANGED" "$SDK_TS_RESULT"
