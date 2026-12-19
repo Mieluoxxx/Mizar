@@ -16,7 +16,97 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  lint-and-check:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      sdk_ts: ${{ steps.filter.outputs.sdk_ts }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed areas
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          rust=false
+          sdk_ts=false
+          zero="0000000000000000000000000000000000000000"
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ]; then
+            files="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}")"
+          elif [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "$zero" ]; then
+            files="$(git diff --name-only "${BEFORE_SHA}..${HEAD_SHA}")"
+          else
+            rust=true
+            sdk_ts=true
+            files=""
+          fi
+          if [ -n "$files" ]; then
+            while IFS= read -r f; do
+              case "$f" in
+                Cargo.toml|Cargo.lock|rust-toolchain.toml|clippy.toml|crates/*|scripts/lint-arch.py|.github/workflows/ci.yml)
+                  rust=true
+                  ;;
+              esac
+              case "$f" in
+                sdk/ts/*|.github/workflows/ci.yml)
+                  sdk_ts=true
+                  ;;
+              esac
+            done <<< "$files"
+          fi
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "sdk_ts=$sdk_ts" >> "$GITHUB_OUTPUT"
+
+  rust-static:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read Rust toolchain version
+        id: rust-version
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml | head -n 1)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust-version.outputs.channel }}
+          components: rustfmt
+
+      - name: Configure sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Set build optimization env
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Architecture lint
+        run: python3 scripts/lint-arch.py
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Check agent spine without default features
+        run: cargo check --locked -p mizar-agent-spine --no-default-features --all-targets
+
+  clippy:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -35,15 +125,11 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ steps.rust-version.outputs.channel }}
-          components: rustfmt, clippy
+          components: clippy
 
-      - name: Install Linux fast linker (mold) and ripgrep
+      - name: Install Linux fast linker (mold)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y mold clang ripgrep
-
-      - name: Install macOS ripgrep
-        if: runner.os == 'macOS'
-        run: command -v rg >/dev/null 2>&1 || brew install ripgrep
+        run: sudo apt-get update && sudo apt-get install -y mold clang
 
       - name: Configure sccache
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -60,19 +146,12 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Architecture lint
-        run: python3 scripts/lint-arch.py
-
-      - name: Format check
-        run: cargo fmt --all -- --check
-
-      - name: Check agent spine without default features
-        run: cargo check --locked -p mizar-agent-spine --no-default-features --all-targets
-
       - name: Clippy check
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   sdk-ts:
+    needs: changes
+    if: needs.changes.outputs.sdk_ts == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

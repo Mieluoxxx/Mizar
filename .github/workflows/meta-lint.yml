@@ -1,0 +1,40 @@
+name: Meta Lint
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+  issues:
+    types: [opened, edited]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: meta-lint-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  meta-lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: ${{ github.event_name == 'push' && 0 || 1 }}
+
+      - name: Lint pull request title and body
+        if: github.event_name == 'pull_request'
+        run: python3 scripts/lint-meta.py pr --event "$GITHUB_EVENT_PATH"
+
+      - name: Lint issue title and body
+        if: github.event_name == 'issues'
+        run: python3 scripts/lint-meta.py issue --event "$GITHUB_EVENT_PATH"
+
+      - name: Lint pushed commits
+        if: github.event_name == 'push'
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: python3 scripts/lint-meta.py commit --range "${BEFORE_SHA}..${AFTER_SHA}"
