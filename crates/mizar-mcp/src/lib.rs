@@ -7,7 +7,7 @@ pub use schema::is_mcp_input_schema_declarable;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use cordis::{BoxError, BoxFuture, Cleanup, Context, CordisError, Inject, Logger, Service};
@@ -31,7 +31,8 @@ use tokio_util::sync::CancellationToken;
 
 use client::{McpClient, McpRemoteTool};
 use config::{
-    LoadedMcpConfig, McpExposure, load_mcp_config_with_global, mcp_namespace, mcp_tool_name,
+    LoadedMcpConfig, McpExposure, disambiguated_mcp_namespace, load_mcp_config_with_global,
+    mcp_namespace, sanitize_mcp_identifier,
 };
 pub use config::{LoadedMcpEntry, McpConfigOrigin, McpProtocol, McpServerConfig, load_mcp_file};
 
@@ -205,6 +206,10 @@ pub struct McpManager {
     background_connect: bool,
     servers: Mutex<HashMap<String, ConnectedServer>>,
     source_servers: Mutex<HashMap<String, Vec<String>>>,
+    source_entries: Mutex<HashMap<String, Vec<LoadedMcpEntry>>>,
+    source_pending: Mutex<HashMap<String, u64>>,
+    next_source_gen: AtomicU64,
+    assigned_namespaces: Mutex<HashMap<String, String>>,
     source_cancels: Mutex<HashMap<String, CancellationToken>>,
     statuses: Mutex<HashMap<String, McpServerStatus>>,
     resource_cleanups: Mutex<Vec<Cleanup>>,
@@ -215,9 +220,47 @@ pub struct McpManager {
     servers_section: Arc<RwLock<Option<String>>>,
 }
 
+fn assign_namespaces_in(
+    map: &mut HashMap<String, String>,
+    entries: &[LoadedMcpEntry],
+    logger: &Logger,
+) {
+    // Prefer exact identifier matches for the bare namespace so adding `foo.bar` does not rename `foo_bar`.
+    let mut names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    names.sort_by_key(|name| (sanitize_mcp_identifier(name) != *name, *name));
+    for name in names {
+        if map.contains_key(name) {
+            continue;
+        }
+        let base = mcp_namespace(name);
+        let collides = map
+            .iter()
+            .any(|(other, ns)| other.as_str() != name && ns == &base);
+        let chosen = if collides {
+            let disambig = disambiguated_mcp_namespace(name);
+            logger.warn(format!(
+                "MCP server `{name}` namespace `{base}` collides with another server; using `{disambig}`"
+            ));
+            disambig
+        } else {
+            base
+        };
+        map.insert(name.to_string(), chosen);
+    }
+}
+
 impl McpManager {
     fn logger(&self) -> Logger {
         self.ctx.logger_named("mcp")
+    }
+
+    fn namespace_for(&self, name: &str) -> String {
+        self.assigned_namespaces
+            .lock()
+            .unwrap()
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| mcp_namespace(name))
     }
 
     fn is_closing_or_closed(&self) -> bool {
@@ -237,19 +280,39 @@ impl McpManager {
     pub async fn wait_ready_for(&self, names: &[String]) {
         loop {
             let notified = self.ready_notify.notified();
-            if *self.phase.lock().unwrap() != McpManagerPhase::Initializing {
+            if self.is_closing_or_closed() {
                 return;
             }
             let pending = {
+                let initializing = *self.phase.lock().unwrap() == McpManagerPhase::Initializing;
                 let statuses = self.statuses.lock().unwrap();
-                let config = self.config.lock().unwrap();
-                config.entries.iter().any(|e| {
-                    e.config.enabled
-                        && names.contains(&e.name)
-                        && statuses
-                            .get(&e.name)
-                            .is_none_or(|s| matches!(s.state, McpConnectionState::Connecting))
-                })
+                let config_pending = initializing && {
+                    let config = self.config.lock().unwrap();
+                    config.entries.iter().any(|e| {
+                        e.config.enabled
+                            && names.contains(&e.name)
+                            && statuses
+                                .get(&e.name)
+                                .is_none_or(|s| matches!(s.state, McpConnectionState::Connecting))
+                    })
+                };
+                if config_pending {
+                    true
+                } else {
+                    let source_entries = self.source_entries.lock().unwrap();
+                    let pending_sources = self.source_pending.lock().unwrap();
+                    source_entries.iter().any(|(sid, entries)| {
+                        let sid_pending = pending_sources.contains_key(sid);
+                        entries.iter().any(|e| {
+                            e.config.enabled
+                                && names.contains(&e.name)
+                                && match statuses.get(&e.name) {
+                                    None => sid_pending,
+                                    Some(s) => matches!(s.state, McpConnectionState::Connecting),
+                                }
+                        })
+                    })
+                }
             };
             if !pending {
                 return;
@@ -260,25 +323,33 @@ impl McpManager {
 
     pub async fn wait_for_initial_catalog(&self, include: Option<&[String]>) {
         let names = {
+            let matches_entry = |e: &LoadedMcpEntry, assigned: &HashMap<String, String>| -> bool {
+                if !e.config.enabled {
+                    return false;
+                }
+                let direct = e.config.uses_exposure(McpExposure::Direct);
+                let ns = assigned
+                    .get(&e.name)
+                    .map(String::as_str)
+                    .map_or_else(|| mcp_namespace(&e.name), str::to_string);
+                let prefix = format!("{ns}__");
+                include.map_or(direct, |patterns| {
+                    patterns.iter().any(|p| {
+                        let head = p.split('*').next().unwrap_or_default();
+                        (p.starts_with("mcp__")
+                            && (head.starts_with(&prefix) || prefix.starts_with(head)))
+                            || (direct && matches_global_mcp_pattern(p))
+                    })
+                })
+            };
             let config = self.config.lock().unwrap();
+            let source_entries = self.source_entries.lock().unwrap();
+            let assigned = self.assigned_namespaces.lock().unwrap();
             config
                 .entries
                 .iter()
-                .filter(|e| {
-                    if !e.config.enabled {
-                        return false;
-                    }
-                    let direct = e.config.uses_exposure(McpExposure::Direct);
-                    let prefix = format!("{}__", mcp_namespace(&e.name));
-                    include.map_or(direct, |patterns| {
-                        patterns.iter().any(|p| {
-                            let head = p.split('*').next().unwrap_or_default();
-                            (p.starts_with("mcp__")
-                                && (head.starts_with(&prefix) || prefix.starts_with(head)))
-                                || (direct && matches_global_mcp_pattern(p))
-                        })
-                    })
-                })
+                .chain(source_entries.values().flat_map(|v| v.iter()))
+                .filter(|e| matches_entry(e, &assigned))
                 .map(|e| e.name.clone())
                 .collect::<Vec<_>>()
         };
@@ -295,10 +366,15 @@ impl McpManager {
     }
 
     pub fn render_servers_section(&self) -> Option<String> {
-        Self::render_servers_section_for(&self.config.lock().unwrap())
+        let config = self.config.lock().unwrap();
+        let assigned = self.assigned_namespaces.lock().unwrap();
+        Self::render_servers_section_for(&config, &assigned)
     }
 
-    fn render_servers_section_for(config: &LoadedMcpConfig) -> Option<String> {
+    fn render_servers_section_for(
+        config: &LoadedMcpConfig,
+        assigned: &HashMap<String, String>,
+    ) -> Option<String> {
         let indirect: Vec<_> = config
             .entries
             .iter()
@@ -314,7 +390,13 @@ impl McpManager {
         let intro = "Configured MCP namespaces with indirect tools:";
         let heads: Vec<_> = indirect
             .iter()
-            .map(|s| format!("- {}", mcp_namespace(&s.name)))
+            .map(|s| {
+                let ns = assigned
+                    .get(&s.name)
+                    .cloned()
+                    .unwrap_or_else(|| mcp_namespace(&s.name));
+                format!("- {ns}")
+            })
             .collect();
 
         let omitted = |count: usize| -> Option<String> {
@@ -405,6 +487,12 @@ impl McpManager {
         let mgr = Arc::clone(self);
         let sid = source_id.to_string();
         let cancel = self.connect_cancel.child_token();
+        let source_gen = self.next_source_gen.fetch_add(1, Ordering::SeqCst);
+        let logger = self.logger();
+        {
+            let mut assigned = self.assigned_namespaces.lock().unwrap();
+            assign_namespaces_in(&mut assigned, &entries, &logger);
+        }
         let old_names: Vec<String> = self
             .source_servers
             .lock()
@@ -414,6 +502,37 @@ impl McpManager {
                 entries.iter().map(|e| e.name.clone()).collect(),
             )
             .unwrap_or_default();
+        self.source_entries
+            .lock()
+            .unwrap()
+            .insert(sid.clone(), entries.clone());
+        self.source_pending
+            .lock()
+            .unwrap()
+            .insert(sid.clone(), source_gen);
+        if let Ok(tools) = self.ctx.tools() {
+            let assigned = self.assigned_namespaces.lock().unwrap();
+            let servers = self.servers.lock().unwrap();
+            let mut pubs = self.publishers.lock().unwrap();
+            for e in &entries {
+                if !e.config.enabled {
+                    continue;
+                }
+                if servers.get(&e.name).is_some_and(|s| s.source_id != sid) {
+                    continue;
+                }
+                if e.config.uses_exposure(McpExposure::Codemode)
+                    || e.config.uses_exposure(McpExposure::Deferred)
+                {
+                    let ns = assigned
+                        .get(&e.name)
+                        .cloned()
+                        .unwrap_or_else(|| mcp_namespace(&e.name));
+                    pubs.entry(e.name.clone())
+                        .or_insert_with(|| tools.pending_namespace(ns));
+                }
+            }
+        }
         if let Some(prev_cancel) = self
             .source_cancels
             .lock()
@@ -428,6 +547,12 @@ impl McpManager {
         tokio::spawn(async move {
             let _guard = mgr_for_connect.connect_lock.lock().await;
             if mgr_for_connect.is_closing_or_closed() || cancel.is_cancelled() {
+                let mut pending = mgr_for_connect.source_pending.lock().unwrap();
+                if pending.get(&sid_for_connect) == Some(&source_gen) {
+                    pending.remove(&sid_for_connect);
+                }
+                drop(pending);
+                mgr_for_connect.ready_notify.notify_waiters();
                 return;
             }
             if !old_names.is_empty() {
@@ -438,6 +563,13 @@ impl McpManager {
             mgr_for_connect
                 .connect_entries(&sid_for_connect, entries, false)
                 .await;
+            {
+                let mut pending = mgr_for_connect.source_pending.lock().unwrap();
+                if pending.get(&sid_for_connect) == Some(&source_gen) {
+                    pending.remove(&sid_for_connect);
+                }
+            }
+            mgr_for_connect.ready_notify.notify_waiters();
         });
         Ok(Cleanup::async_fn(move || async move {
             mgr.unregister_source(&names_for_cleanup).await;
@@ -449,6 +581,9 @@ impl McpManager {
             token.cancel();
         }
         let names = self.source_servers.lock().unwrap().remove(source_id);
+        self.source_entries.lock().unwrap().remove(source_id);
+        self.source_pending.lock().unwrap().remove(source_id);
+        self.ready_notify.notify_waiters();
         let _guard = self.connect_lock.lock().await;
         self.disconnect_source(source_id, names.as_deref()).await;
     }
@@ -490,13 +625,20 @@ impl McpManager {
         self.disconnect_source(PRIMARY_MCP_SOURCE, old_primary.as_deref())
             .await;
         {
+            let logger = self.logger();
+            let assigned_snapshot = {
+                let mut assigned = self.assigned_namespaces.lock().unwrap();
+                assign_namespaces_in(&mut assigned, &loaded.entries, &logger);
+                assigned.clone()
+            };
             let mut config = self.config.lock().unwrap();
             let auto = loaded.auto_enable_codemode
                 && loaded
                     .entries
                     .iter()
                     .any(|s| s.config.uses_exposure(McpExposure::Codemode));
-            *self.servers_section.write().unwrap() = Self::render_servers_section_for(&loaded);
+            *self.servers_section.write().unwrap() =
+                Self::render_servers_section_for(&loaded, &assigned_snapshot);
             if let Ok(tools) = self.ctx.tools() {
                 tools.set_auto_default_active("codemode", auto.then_some(true));
                 let mut pubs = self.publishers.lock().unwrap();
@@ -504,10 +646,11 @@ impl McpManager {
                     if e.config.uses_exposure(McpExposure::Codemode)
                         || e.config.uses_exposure(McpExposure::Deferred)
                     {
-                        pubs.insert(
-                            e.name.clone(),
-                            tools.pending_namespace(mcp_namespace(&e.name)),
-                        );
+                        let ns = assigned_snapshot
+                            .get(&e.name)
+                            .cloned()
+                            .unwrap_or_else(|| mcp_namespace(&e.name));
+                        pubs.insert(e.name.clone(), tools.pending_namespace(ns));
                     }
                 }
             }
@@ -728,7 +871,7 @@ impl McpManager {
             let mut pubs = self.publishers.lock().unwrap();
             for name in &remove_names {
                 if let Some(publisher) = pubs.remove(name) {
-                    tools.unpublish_namespace(&mcp_namespace(name), &publisher);
+                    tools.unpublish_namespace(&self.namespace_for(name), &publisher);
                 }
             }
         }
@@ -736,6 +879,22 @@ impl McpManager {
             let mut st = self.statuses.lock().unwrap();
             for name in &remove_names {
                 st.remove(name);
+            }
+        }
+        {
+            let active_source_names: std::collections::HashSet<String> = self
+                .source_entries
+                .lock()
+                .unwrap()
+                .values()
+                .flatten()
+                .map(|e| e.name.clone())
+                .collect();
+            let mut assigned = self.assigned_namespaces.lock().unwrap();
+            for name in &remove_names {
+                if !active_source_names.contains(name) {
+                    assigned.remove(name);
+                }
             }
         }
         for srv in drained {
@@ -756,6 +915,10 @@ impl McpManager {
             c.cancel();
         }
         self.source_servers.lock().unwrap().clear();
+        self.source_entries.lock().unwrap().clear();
+        self.source_pending.lock().unwrap().clear();
+        self.assigned_namespaces.lock().unwrap().clear();
+        self.ready_notify.notify_waiters();
         let res_cleanups: Vec<Cleanup> = self.resource_cleanups.lock().unwrap().drain(..).collect();
         for c in res_cleanups {
             run_cleanup(c).await;
@@ -793,11 +956,11 @@ impl McpManager {
                 return Err(e.to_string());
             }
         };
-        let ns_name = mcp_namespace(&entry.name);
+        let ns_name = self.namespace_for(&entry.name);
         let ns_desc = trimmed_non_empty(entry.config.description.as_deref());
         let ns_instructions = trimmed_non_empty(client.instructions.as_deref());
         let namespace = ToolNamespace {
-            name: ns_name,
+            name: ns_name.clone(),
             aliases: vec![entry.name.clone()],
             description: ns_desc.clone(),
             instructions: ns_instructions.clone(),
@@ -809,7 +972,7 @@ impl McpManager {
         let mut names = Vec::with_capacity(tools_count);
         let mut defs = Vec::with_capacity(tools_count);
         for remote in remote_tools {
-            let full_name = mcp_tool_name(&entry.name, &remote.name);
+            let full_name = format!("{ns_name}__{}", remote.name);
             let mut exposure = entry.config.resolve_tool_exposure(&remote.name).into();
             let declarable = remote.input_schema.as_ref().is_none_or(|s| {
                 s.is_object()
@@ -918,7 +1081,7 @@ impl McpManager {
         }
         if let Ok(tools) = self.ctx.tools() {
             for (server, publisher) in &old_publishers {
-                tools.unpublish_namespace(&mcp_namespace(server), publisher);
+                tools.unpublish_namespace(&self.namespace_for(server), publisher);
             }
             tools.set_auto_default_active("codemode", None);
         }
@@ -1321,7 +1484,13 @@ impl Service for McpManager {
         for error in loaded.errors.drain(..) {
             ctx.logger_named("mcp").warn(error);
         }
-        let servers_section = Arc::new(RwLock::new(Self::render_servers_section_for(&loaded)));
+        let logger = ctx.logger_named("mcp");
+        let mut assigned_namespaces = HashMap::new();
+        assign_namespaces_in(&mut assigned_namespaces, &loaded.entries, &logger);
+        let servers_section = Arc::new(RwLock::new(Self::render_servers_section_for(
+            &loaded,
+            &assigned_namespaces,
+        )));
         let publishers = {
             let tools = ctx.tools()?;
             loaded
@@ -1332,10 +1501,11 @@ impl Service for McpManager {
                         || e.config.uses_exposure(McpExposure::Deferred)
                 })
                 .map(|e| {
-                    (
-                        e.name.clone(),
-                        tools.pending_namespace(mcp_namespace(&e.name)),
-                    )
+                    let ns = assigned_namespaces
+                        .get(&e.name)
+                        .cloned()
+                        .unwrap_or_else(|| mcp_namespace(&e.name));
+                    (e.name.clone(), tools.pending_namespace(ns))
                 })
                 .collect()
         };
@@ -1349,6 +1519,10 @@ impl Service for McpManager {
             background_connect,
             servers: Mutex::new(HashMap::new()),
             source_servers: Mutex::new(HashMap::new()),
+            source_entries: Mutex::new(HashMap::new()),
+            source_pending: Mutex::new(HashMap::new()),
+            next_source_gen: AtomicU64::new(0),
+            assigned_namespaces: Mutex::new(assigned_namespaces),
             source_cancels: Mutex::new(HashMap::new()),
             statuses: Mutex::new(HashMap::new()),
             resource_cleanups: Mutex::new(Vec::new()),

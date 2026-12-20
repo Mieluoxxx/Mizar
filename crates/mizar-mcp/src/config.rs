@@ -206,13 +206,16 @@ pub fn sanitize_mcp_identifier(raw: &str) -> String {
 }
 
 pub fn mcp_namespace(server_name: &str) -> String {
-    let sanitized = sanitize_mcp_identifier(server_name);
-    if sanitized == server_name {
-        format!("mcp__{sanitized}")
-    } else {
-        let digest = mizar_tools::sha256_hex(server_name.as_bytes());
-        format!("mcp__{sanitized}_{}", &digest[..6])
-    }
+    format!("mcp__{}", sanitize_mcp_identifier(server_name))
+}
+
+pub fn disambiguated_mcp_namespace(server_name: &str) -> String {
+    let digest = mizar_tools::sha256_hex(server_name.as_bytes());
+    format!(
+        "mcp__{}_{}",
+        sanitize_mcp_identifier(server_name),
+        &digest[..6]
+    )
 }
 
 pub fn mcp_tool_name(server_name: &str, tool_name: &str) -> String {

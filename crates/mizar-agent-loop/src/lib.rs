@@ -441,6 +441,7 @@ pub enum InboxDiscardReason {
     Removed,
     Cancelled,
     SessionClosed,
+    HookDenied,
 }
 
 impl InboxDiscardReason {
@@ -449,6 +450,7 @@ impl InboxDiscardReason {
             Self::Removed => "removed",
             Self::Cancelled => "cancelled",
             Self::SessionClosed => "session_closed",
+            Self::HookDenied => "hook_denied",
         }
     }
 }
@@ -2392,11 +2394,42 @@ impl AgentLoop {
             .await;
         lease.close_step_window();
         let Some(mut guard) = guard else {
-            if matches!(result, Err(AgentError::PromptDenied { .. })) {
-                // Keep the slot unpaused and promote any queued user steers when a prompt hook rejects before TurnStart.
-                if let Some((service, start)) =
-                    self.finish_turn(lease, &session.id, &TurnEndReason::Completed)
+            if let Err(ref err @ AgentError::PromptDenied { ref reason, .. }) = result {
+                // Keep the slot unpaused and emit an explicit terminal turn-end event without writing an empty turn trace.
+                let next = self.finish_turn(lease, &session.id, &TurnEndReason::Completed);
+                let mut diag = err
+                    .to_diagnostic()
+                    .sanitized(&mizar_llm::env_secret_values());
+                if let Ok(tools) = self.ctx.tools()
+                    && let Some(cfg) = tools.session_config(&session.id)
                 {
+                    mizar_tools::redact_secrets_in_diagnostic(&mut diag, &cfg.redaction_pairs());
+                }
+                self.ctx.emit(
+                    EVENT_AGENT_TURN_END,
+                    AgentTurnEndEvent {
+                        session: Arc::clone(&session),
+                        turn: 0,
+                        reason: TurnEndReason::Error {
+                            message: reason.clone(),
+                        },
+                        text: String::new(),
+                        steps: 0,
+                        usage: TokenUsage::default(),
+                        last_step_outcome: None,
+                        can_resume: Self::inspect_recoverable_turn(&session).is_some(),
+                        error_detail: Some(diag),
+                        ts_ms: now_millis(),
+                    },
+                );
+                self.ctx.emit(
+                    EVENT_AGENT_STATUS,
+                    AgentStatusEvent {
+                        session: Arc::clone(&session),
+                        status: AgentStatus::Idle,
+                    },
+                );
+                if let Some((service, start)) = next {
                     self.spawn_driver_start(service, start);
                 }
             }
@@ -2623,8 +2656,6 @@ impl AgentLoop {
                     let err = AgentError::Llm(LlmError::cancelled());
                     return Err(err);
                 }
-                let backlog = lease.take_step(false);
-                self.append_inbox_messages(lease, &session, turn, &provider, &model, backlog, true);
                 let _ = self
                     .ctx
                     .serial::<AgentPrepareTurnEvent, ()>(
@@ -2651,6 +2682,8 @@ impl AgentLoop {
                     option_metadata,
                     false,
                 );
+                let backlog = lease.take_step(false);
+                self.append_inbox_messages(lease, &session, turn, &provider, &model, backlog, true);
                 (turn, 0usize, false, turn_guard)
             }
             TurnMode::Inbox { entry } => {
@@ -2659,6 +2692,18 @@ impl AgentLoop {
                         .run_user_prompt_submit(&session, &entry.text, &cancel)
                         .await;
                     if let Some(reason) = decision.denied_reason {
+                        {
+                            let mut slot = lease
+                                .slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            slot.discard(
+                                &session.id,
+                                vec![entry.id],
+                                InboxDiscardReason::HookDenied,
+                            );
+                        }
+                        self.emit_inbox_events(&lease.slot);
                         return Err(AgentError::PromptDenied {
                             reason,
                             trace_id: next_error_trace_id(),
@@ -2720,12 +2765,13 @@ impl AgentLoop {
                         return Err(AgentError::Llm(LlmError::cancelled()));
                     }
                     // Drain only after cancellation checks so finish_turn preserves unpersisted steers.
+                    // Persist the initiating entry before any steer that arrived during pre-turn hooks.
+                    self.append_inbox_message(
+                        lease, &session, turn, &provider, &model, *entry, false,
+                    );
                     let backlog = lease.take_step(false);
                     self.append_inbox_messages(
                         lease, &session, turn, &provider, &model, backlog, true,
-                    );
-                    self.append_inbox_message(
-                        lease, &session, turn, &provider, &model, *entry, false,
                     );
                 } else {
                     let backlog = lease.take_step(false);

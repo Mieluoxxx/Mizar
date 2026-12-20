@@ -71,9 +71,9 @@ async fn read_bounded<R: AsyncRead + Unpin>(
     Ok((buf, truncated))
 }
 
-fn kill_child_tree(child: &mut Child) {
+fn kill_child_tree(child: &mut Child, #[cfg(unix)] pgid: Option<u32>) {
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
+    if let Some(pid) = pgid.or_else(|| child.id()) {
         // SAFETY: killpg targets the dedicated process group created via setsid/setpgid in pre_exec.
         unsafe {
             let _ = libc::killpg(pid as libc::pid_t, libc::SIGKILL);
@@ -172,26 +172,37 @@ pub async fn run_hook(
     let input_bytes = serde_json::to_vec(payload)
         .map_err(|e| HookRunError::Io(handler.command.clone(), e.to_string()))?;
 
-    let write_task = tokio::spawn(async move {
+    #[cfg(unix)]
+    let pgid = child.id();
+
+    let mut write_task = tokio::spawn(async move {
         let _ = stdin.write_all(&input_bytes).await;
         let _ = stdin.shutdown().await;
     });
-    let stdout_task = tokio::spawn(read_bounded(stdout, max_stdout_bytes));
-    let stderr_task = tokio::spawn(read_bounded(stderr, max_stderr_bytes));
+    let mut stdout_task = tokio::spawn(read_bounded(stdout, max_stdout_bytes));
+    let mut stderr_task = tokio::spawn(read_bounded(stderr, max_stderr_bytes));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
 
     let wait_status = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
+            #[cfg(unix)]
+            kill_child_tree(&mut child, pgid);
+            #[cfg(not(unix))]
             kill_child_tree(&mut child);
-            let _ = child.wait().await;
+            let _ = tokio::time::timeout(Duration::from_millis(50), child.wait()).await;
             write_task.abort();
             stdout_task.abort();
             stderr_task.abort();
             return Err(HookRunError::Cancelled(handler.command.clone()));
         }
-        _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => {
+        _ = tokio::time::sleep_until(deadline) => {
+            #[cfg(unix)]
+            kill_child_tree(&mut child, pgid);
+            #[cfg(not(unix))]
             kill_child_tree(&mut child);
-            let _ = child.wait().await;
+            let _ = tokio::time::timeout(Duration::from_millis(50), child.wait()).await;
             write_task.abort();
             stdout_task.abort();
             stderr_task.abort();
@@ -200,13 +211,41 @@ pub async fn run_hook(
         status = child.wait() => status.map_err(|e| HookRunError::Io(handler.command.clone(), e.to_string()))?,
     };
 
-    let _ = write_task.await;
-    let (stdout_bytes, stdout_truncated) = stdout_task
-        .await
+    // Wait for inherited pipes under the same deadline so background grandchildren cannot stall the turn.
+    let (stdout_res, stderr_res) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            #[cfg(unix)]
+            kill_child_tree(&mut child, pgid);
+            #[cfg(not(unix))]
+            kill_child_tree(&mut child);
+            write_task.abort();
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(HookRunError::Cancelled(handler.command.clone()));
+        }
+        _ = tokio::time::sleep_until(deadline) => {
+            #[cfg(unix)]
+            kill_child_tree(&mut child, pgid);
+            #[cfg(not(unix))]
+            kill_child_tree(&mut child);
+            write_task.abort();
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(HookRunError::Timeout(handler.command.clone(), timeout_ms));
+        }
+        joined = async {
+            let _ = (&mut write_task).await;
+            let out = (&mut stdout_task).await;
+            let err = (&mut stderr_task).await;
+            (out, err)
+        } => joined,
+    };
+
+    let (stdout_bytes, stdout_truncated) = stdout_res
         .map_err(|e| HookRunError::Io(handler.command.clone(), e.to_string()))?
         .map_err(|e| HookRunError::Io(handler.command.clone(), e.to_string()))?;
-    let (stderr_bytes, _) = stderr_task
-        .await
+    let (stderr_bytes, _) = stderr_res
         .map_err(|e| HookRunError::Io(handler.command.clone(), e.to_string()))?
         .map_err(|e| HookRunError::Io(handler.command.clone(), e.to_string()))?;
 
