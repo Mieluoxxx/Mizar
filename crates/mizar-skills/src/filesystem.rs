@@ -29,6 +29,8 @@ pub struct FilesystemSkillConfig {
     pub include_user_roots: bool,
     pub agents_home: Option<PathBuf>,
     pub custom_skill_dirs: Vec<PathBuf>,
+    pub custom_rank: Option<u32>,
+    pub custom_source: Option<SkillSource>,
     pub bundled_skill_dir: Option<PathBuf>,
 }
 
@@ -40,6 +42,8 @@ impl Default for FilesystemSkillConfig {
             include_user_roots: true,
             agents_home: None,
             custom_skill_dirs: Vec::new(),
+            custom_rank: None,
+            custom_source: None,
             bundled_skill_dir: None,
         }
     }
@@ -208,8 +212,10 @@ impl FilesystemSkillProvider {
             }
         }
 
+        let custom_source = config.custom_source.clone().unwrap_or(SkillSource::Custom);
+        let custom_rank = config.custom_rank.unwrap_or(CUSTOM_RANK);
         for dir in &config.custom_skill_dirs {
-            push_root(dir.clone(), SkillSource::Custom, CUSTOM_RANK, None);
+            push_root(dir.clone(), custom_source.clone(), custom_rank, None);
         }
 
         if config.include_user_roots

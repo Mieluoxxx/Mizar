@@ -505,6 +505,8 @@ impl Plugin for SkillsPlugin {
                     include_user_roots: config.include_user_roots,
                     agents_home: config.agents_home.clone(),
                     custom_skill_dirs: config.custom_skill_dirs.clone(),
+                    custom_rank: None,
+                    custom_source: None,
                     bundled_skill_dir: config.bundled_skill_dir.clone(),
                 },
                 Some(config.workspace.clone()),

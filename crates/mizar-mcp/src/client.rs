@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{McpProtocol, McpServerConfig};
+use crate::config::{McpConfigOrigin, McpProtocol, McpServerConfig};
 use crate::transport::{McpError, McpTransport};
 
 pub(crate) const STATELESS: &str = "2026-07-28";
@@ -67,12 +67,14 @@ impl McpClient {
     pub async fn connect(
         server_name: &str,
         config: &McpServerConfig,
+        origin: McpConfigOrigin,
         workspace: &Path,
         logger: Logger,
         cancel: &CancellationToken,
     ) -> Result<Self, McpError> {
         let timeout = Duration::from_millis(config.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
-        let transport = McpTransport::connect(server_name, config, workspace, logger).await?;
+        let transport =
+            McpTransport::connect(server_name, config, origin, workspace, logger).await?;
 
         let negotiated = async {
             if config.protocol == McpProtocol::Auto {

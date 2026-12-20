@@ -1,0 +1,174 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub const DEFAULT_HOOK_TIMEOUT_MS: u64 = 15_000;
+pub const DEFAULT_MAX_STDOUT_BYTES: usize = 256 * 1024;
+pub const DEFAULT_MAX_STDERR_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum HookEvent {
+    SessionStart,
+    UserPromptSubmit,
+    PreToolUse,
+    PostToolUse,
+    Stop,
+}
+
+impl HookEvent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SessionStart => "SessionStart",
+            Self::UserPromptSubmit => "UserPromptSubmit",
+            Self::PreToolUse => "PreToolUse",
+            Self::PostToolUse => "PostToolUse",
+            Self::Stop => "Stop",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HookHandlerConfig {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub extensions: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HooksManifest {
+    #[serde(rename = "$schema", default)]
+    pub schema: Option<String>,
+    #[serde(default)]
+    pub hooks: BTreeMap<HookEvent, Vec<HookHandlerConfig>>,
+    #[serde(default)]
+    pub extensions: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HookSource {
+    pub plugin_id: String,
+    pub plugin_root: PathBuf,
+    pub plugin_data: PathBuf,
+    pub manifest: HooksManifest,
+    pub trusted: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct HooksConfig {
+    pub enabled: bool,
+    pub timeout_ms: u64,
+    pub max_stdout_bytes: usize,
+    pub max_stderr_bytes: usize,
+    pub run_nested_tool_calls: bool,
+}
+
+impl Default for HooksConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            timeout_ms: DEFAULT_HOOK_TIMEOUT_MS,
+            max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
+            max_stderr_bytes: DEFAULT_MAX_STDERR_BYTES,
+            run_nested_tool_calls: false,
+        }
+    }
+}
+
+pub fn is_valid_plugin_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('.')
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub fn resolve_plugin_data_dir(plugin_id: &str) -> Result<PathBuf, String> {
+    if !is_valid_plugin_id(plugin_id) {
+        return Err(format!("invalid plugin id `{plugin_id}` for PLUGIN_DATA"));
+    }
+    let base = mizar_tools::config::resolve_global_config_dir()
+        .ok_or_else(|| "cannot resolve global config directory for PLUGIN_DATA".to_string())?;
+    Ok(base.join("plugin-data").join(plugin_id))
+}
+
+pub fn parse_hooks_manifest(path: &Path) -> Result<HooksManifest, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let no_bom = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+    let manifest: HooksManifest =
+        serde_json::from_str(no_bom).map_err(|e| format!("{}: {e}", path.display()))?;
+    for (event, handlers) in &manifest.hooks {
+        for (idx, handler) in handlers.iter().enumerate() {
+            if handler.command.trim().is_empty() {
+                return Err(format!(
+                    "{}: hook {}[{idx}] has empty command",
+                    path.display(),
+                    event.as_str()
+                ));
+            }
+        }
+    }
+    Ok(manifest)
+}
+
+/// Expands `${PLUGIN_ROOT}` and `${PLUGIN_DATA}` in a single non-recursive pass.
+pub fn expand_hook_arg(raw: &str, plugin_root: &Path, plugin_data: &Path) -> String {
+    let root = plugin_root.to_string_lossy();
+    let data = plugin_data.to_string_lossy();
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(idx) = rest.find("${") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx..];
+        if let Some(tail) = after.strip_prefix("${PLUGIN_ROOT}") {
+            out.push_str(&root);
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("${PLUGIN_DATA}") {
+            out.push_str(&data);
+            rest = tail;
+        } else {
+            out.push_str("${");
+            rest = &after[2..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Collects local executable/script paths referenced by a hooks manifest for trust fingerprinting.
+pub fn referenced_hook_files(plugin_root: &Path, manifest: &HooksManifest) -> Vec<PathBuf> {
+    let data_placeholder = Path::new("");
+    let mut files = Vec::new();
+    for handlers in manifest.hooks.values() {
+        for handler in handlers {
+            let cmd_path = Path::new(&handler.command);
+            if cmd_path.is_absolute() && cmd_path.is_file() {
+                files.push(cmd_path.to_path_buf());
+            } else {
+                let rel = plugin_root.join(cmd_path);
+                if rel.is_file() {
+                    files.push(rel);
+                }
+            }
+            for arg in &handler.args {
+                if arg.contains("${PLUGIN_ROOT}") {
+                    let expanded = expand_hook_arg(arg, plugin_root, data_placeholder);
+                    let candidate = PathBuf::from(expanded);
+                    if candidate.is_file() {
+                        files.push(candidate);
+                    }
+                }
+            }
+        }
+    }
+    files.sort();
+    files.dedup();
+    files
+}

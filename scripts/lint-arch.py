@@ -67,6 +67,8 @@ UPPER_CRATES = {
     "mizar-codemode",
     "mizar-tool-search",
     "mizar-mcp",
+    "mizar-hooks",
+    "mizar-plugins",
     "mizar-session-jsonl",
     "mizar-session-title",
     "mizar-trajectory",

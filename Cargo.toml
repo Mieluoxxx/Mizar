@@ -60,6 +60,8 @@ mizar-tools-coding = { path = "crates/mizar-tools-coding" }
 mizar-codemode = { path = "crates/mizar-codemode" }
 mizar-tool-search = { path = "crates/mizar-tool-search" }
 mizar-mcp = { path = "crates/mizar-mcp" }
+mizar-hooks = { path = "crates/mizar-hooks" }
+mizar-plugins = { path = "crates/mizar-plugins" }
 mizar-skills = { path = "crates/mizar-skills" }
 mizar-instructions = { path = "crates/mizar-instructions" }
 mizar-model-prompts = { path = "crates/mizar-model-prompts" }

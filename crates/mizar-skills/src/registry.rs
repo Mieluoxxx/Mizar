@@ -216,6 +216,13 @@ struct CachedCollect {
     summaries: Arc<[SkillSummary]>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowedSkill {
+    pub name: String,
+    pub winner_source: String,
+    pub shadowed_source: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SkillRegistryConfig {
     pub collect_cache_max_entries: Option<usize>,
@@ -225,6 +232,7 @@ pub struct SkillRegistry {
     ctx: Context,
     next_id: AtomicU64,
     catalog_description_max_length: AtomicUsize,
+    shadowed: Mutex<Vec<ShadowedSkill>>,
     catalog:
         VersionedCatalog<RegisteredProvider, RuntimeEntry, Option<PathBuf>, Arc<CachedCollect>>,
 }
@@ -347,6 +355,13 @@ impl SkillRegistry {
         self.catalog_description_max_length.load(Ordering::Acquire)
     }
 
+    pub fn shadowed_skills(&self) -> Vec<ShadowedSkill> {
+        self.shadowed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     pub fn apply_provider_settings(&self, settings: &SkillProviderSettings) -> bool {
         let providers = self.catalog.snapshot_providers();
         let mut changed = false;
@@ -454,18 +469,29 @@ impl SkillRegistry {
                     .then_with(|| a.local_order.cmp(&b.local_order))
             });
 
-            let mut winners = HashMap::new();
+            let mut winners: HashMap<String, IndexedCandidate> = HashMap::new();
+            let mut shadowed = Vec::new();
             for entry in all_candidates {
                 let name = entry.candidate.summary.name.clone();
-                if winners.contains_key(&name) {
-                    self.ctx.logger_named("skills").debug(format!(
-                        "skill \"{name}\" from {} ignored because a higher-priority skill already exists",
-                        entry.candidate.summary.source.as_str()
+                if let Some(winner) = winners.get(&name) {
+                    let winner_source = winner.candidate.summary.source.as_str().to_string();
+                    let shadowed_source = entry.candidate.summary.source.as_str().to_string();
+                    self.ctx.logger_named("skills").warn(format!(
+                        "skill \"{name}\" from {shadowed_source} ignored because {winner_source} has higher priority"
                     ));
+                    shadowed.push(ShadowedSkill {
+                        name,
+                        winner_source,
+                        shadowed_source,
+                    });
                     continue;
                 }
                 winners.insert(name, entry);
             }
+            *self
+                .shadowed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = shadowed;
 
             let mut summaries: Vec<_> = winners
                 .values()
@@ -570,6 +596,7 @@ impl Service for SkillRegistry {
             catalog_description_max_length: AtomicUsize::new(
                 crate::plugin::DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH,
             ),
+            shadowed: Mutex::new(Vec::new()),
             catalog: VersionedCatalog::new(cache_max),
         }))
     }

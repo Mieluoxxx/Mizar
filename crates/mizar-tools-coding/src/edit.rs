@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 
 use mizar_tools::mutation_queue::with_file_mutation_queue;
-use mizar_tools::{ToolAnnotations, ToolDefinition, ToolExecutionMode, ToolOutput};
+use mizar_tools::{
+    FileModifyOp, ToolAnnotations, ToolDefinition, ToolExecutionMode, ToolOutput, ToolProfile,
+    file_modify_result_projection, normalize_lexical,
+};
 use serde_json::{Value, json};
 
 use crate::edit_diff::{
@@ -31,6 +34,7 @@ pub fn create_edit_tool(
     cwd: PathBuf,
     restrict_to_workspace: crate::RestrictFlag,
 ) -> ToolDefinition {
+    let profile_cwd = cwd.clone();
     ToolDefinition::async_rich_tool(
         "edit",
         "Edit a single file using exact text replacement. Supports multiple disjoint edits in one atomic call via edits[]. Every edits[].oldText is matched against the original file and must be unique unless replaceAll=true.",
@@ -163,6 +167,18 @@ pub fn create_edit_tool(
         idempotent: false,
         open_world: false,
     })
+    .with_profile_projector(move |args| {
+        let raw = args.get("path").and_then(Value::as_str)?;
+        let abs = if std::path::Path::new(raw).is_absolute() {
+            normalize_lexical(std::path::Path::new(raw))
+        } else {
+            normalize_lexical(&profile_cwd.join(raw))
+        };
+        Some(ToolProfile::file_modify(vec![FileModifyOp::Edit {
+            path: abs.to_string_lossy().to_string(),
+        }]))
+    })
+    .with_profile_result_projector(file_modify_result_projection)
     .with_prompt_snippet("Make precise file edits with exact text replacement, including multiple disjoint edits in one call")
     .with_prompt_guidelines(vec![
         "Use edit for targeted changes. Batch changes to one file in a single call.".into(),

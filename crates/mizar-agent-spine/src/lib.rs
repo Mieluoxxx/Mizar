@@ -23,6 +23,8 @@ pub use mizar_handoff::{
     HandoffError, HandoffOutcome, HandoffProgressEvent, HandoffReport, HandoffRuntime,
     HandoffStartEvent, HandoffTrigger, ManualHandoffOptions, ProviderSwitchColdStart,
 };
+#[cfg(feature = "hooks")]
+pub use mizar_hooks::{HooksBroker, HooksConfig, HooksContextExt, SERVICE_HOOKS};
 #[cfg(feature = "coding")]
 pub use mizar_instructions::{
     AGENT_INSTRUCTIONS_SECTION_ID, AgentInstructions, InstructionScopeKind, InstructionScopeStatus,
@@ -34,6 +36,12 @@ pub use mizar_model_prompts::{
     MODEL_PROMPTS_SECTION_ID, MODEL_PROMPTS_SECTION_ORDER, ModelPromptEntry, ModelPromptSource,
     ModelPrompts, ModelPromptsConfig, ModelPromptsContextExt, PLUGIN_MODEL_PROMPTS,
     SERVICE_MODEL_PROMPTS,
+};
+#[cfg(feature = "plugins")]
+pub use mizar_plugins::{
+    PluginComponentFilter, PluginEntryStatus, PluginManager, PluginOrigin, PluginSnapshot,
+    PluginsConfig, PluginsContextExt, SERVICE_PLUGINS, ShadowedSkillReport,
+    collect_workspace_trust_files, discover_plugin_dirs, load_bundle,
 };
 #[cfg(feature = "session-title")]
 pub use mizar_session_title::{
@@ -108,14 +116,19 @@ pub struct AgentSpineConfig {
     pub sessions_dir: Option<PathBuf>,
     #[cfg(feature = "coding")]
     pub jobs: Option<mizar_jobs::JobsConfig>,
+    #[cfg(feature = "hooks")]
+    pub hooks: Option<HooksConfig>,
+    #[cfg(feature = "plugins")]
+    pub plugins: Option<PluginsConfig>,
     pub disabled_plugins: Vec<String>,
     pub blocked_modules: Vec<&'static str>,
 }
 
 impl AgentSpineConfig {
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
+        let workspace = workspace.into();
         Self {
-            workspace: workspace.into(),
+            workspace: workspace.clone(),
             identity: None,
             personality: None,
             agent: AgentLoopConfig::default(),
@@ -136,6 +149,16 @@ impl AgentSpineConfig {
             sessions_dir: None,
             #[cfg(feature = "coding")]
             jobs: Some(mizar_jobs::JobsConfig::default()),
+            #[cfg(feature = "hooks")]
+            hooks: Some(HooksConfig::default()),
+            #[cfg(feature = "plugins")]
+            plugins: Some(PluginsConfig {
+                workspace,
+                enabled: true,
+                include_project_plugins: true,
+                include_global_plugins: true,
+                ..Default::default()
+            }),
             disabled_plugins: Vec::new(),
             blocked_modules: Vec::new(),
         }
@@ -325,6 +348,16 @@ impl Plugin for AgentSpinePlugin {
                     ModuleSpec::Skills(skills),
                     ModuleSpec::Instructions(instructions),
                 ]);
+            }
+
+            #[cfg(feature = "hooks")]
+            if let Some(hooks_cfg) = config.hooks {
+                specs.push(ModuleSpec::Hooks(hooks_cfg));
+            }
+
+            #[cfg(feature = "plugins")]
+            if let Some(plugins_cfg) = config.plugins {
+                specs.push(ModuleSpec::Plugins(plugins_cfg));
             }
 
             #[cfg(feature = "session-title")]

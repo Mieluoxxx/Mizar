@@ -1360,6 +1360,18 @@ pub(crate) fn create_bash_with_jobs(
         idempotent: false,
         open_world: true,
     })
+    .with_profile_projector(|args| {
+        if args
+            .get("background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let command = args.get("command").and_then(Value::as_str)?;
+        Some(mizar_tools::ToolProfile::shell(command))
+    })
+    .with_profile_result_projector(mizar_tools::shell_result_projection)
     .with_output_schema(json!({"oneOf":[{
         "type":"object",
         "required":["output","exit_code","timed_out","cancelled","full_output_path"],

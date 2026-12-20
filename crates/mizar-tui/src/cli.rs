@@ -49,6 +49,23 @@ pub enum Command {
         #[arg(value_parser=["rg", "fd"])]
         names: Vec<String>,
     },
+    Trust {
+        #[arg(value_enum, default_value = "status")]
+        action: TrustAction,
+        #[arg(short = 'C', long)]
+        workspace: Option<PathBuf>,
+    },
+    Plugins {
+        #[arg(short = 'C', long)]
+        workspace: Option<PathBuf>,
+    },
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrustAction {
+    Status,
+    Approve,
+    Revoke,
 }
 
 #[derive(Args, Default)]

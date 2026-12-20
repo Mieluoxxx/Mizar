@@ -130,9 +130,27 @@ struct RawMcpEntry {
     timeout_ms: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpConfigOrigin {
+    Global,
+    Project,
+    #[default]
+    Programmatic,
+}
+
 impl RawMcpEntry {
-    fn is_override_only(&self) -> bool {
-        self.command.is_none() && self.url.is_none()
+    fn has_non_disable_fields(&self) -> bool {
+        self.protocol.is_some()
+            || self.command.is_some()
+            || self.args.is_some()
+            || self.env.is_some()
+            || self.cwd.is_some()
+            || self.url.is_some()
+            || self.headers.is_some()
+            || self.exposure.is_some()
+            || self.tool_exposure.is_some()
+            || self.description.is_some()
+            || self.timeout_ms.is_some()
     }
 
     fn into_full_config(self) -> McpServerConfig {
@@ -151,29 +169,6 @@ impl RawMcpEntry {
             timeout_ms: self.timeout_ms,
         }
     }
-
-    fn apply_override_onto(&self, target: &mut McpServerConfig) {
-        if let Some(protocol) = self.protocol {
-            target.protocol = protocol;
-        }
-        if let Some(enabled) = self.enabled {
-            target.enabled = enabled;
-        }
-        if let Some(exposure) = self.exposure {
-            target.exposure = exposure;
-        }
-        if let Some(tool_exp) = &self.tool_exposure {
-            for (k, v) in tool_exp {
-                target.tool_exposure.insert(k.clone(), *v);
-            }
-        }
-        if let Some(desc) = &self.description {
-            target.description = Some(desc.clone());
-        }
-        if let Some(t) = self.timeout_ms {
-            target.timeout_ms = Some(t);
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -181,6 +176,7 @@ pub struct LoadedMcpEntry {
     pub name: String,
     pub config: McpServerConfig,
     pub source: String,
+    pub origin: McpConfigOrigin,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -188,6 +184,7 @@ pub struct LoadedMcpConfig {
     pub entries: Vec<LoadedMcpEntry>,
     pub auto_enable_codemode: bool,
     pub errors: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 pub fn sanitize_mcp_identifier(raw: &str) -> String {
@@ -209,7 +206,13 @@ pub fn sanitize_mcp_identifier(raw: &str) -> String {
 }
 
 pub fn mcp_namespace(server_name: &str) -> String {
-    format!("mcp__{}", sanitize_mcp_identifier(server_name))
+    let sanitized = sanitize_mcp_identifier(server_name);
+    if sanitized == server_name {
+        format!("mcp__{sanitized}")
+    } else {
+        let digest = mizar_tools::sha256_hex(server_name.as_bytes());
+        format!("mcp__{sanitized}_{}", &digest[..6])
+    }
 }
 
 pub fn mcp_tool_name(server_name: &str, tool_name: &str) -> String {
@@ -227,32 +230,93 @@ fn read_mcp_file(path: &Path) -> Result<Option<RawMcpFile>, String> {
     Ok(Some(parsed))
 }
 
+pub fn load_mcp_file(
+    path: &Path,
+    server_prefix: &str,
+    origin: McpConfigOrigin,
+) -> Result<Vec<LoadedMcpEntry>, String> {
+    let Some(file) = read_mcp_file(path)? else {
+        return Ok(Vec::new());
+    };
+    let mut entries = Vec::new();
+    for (name, raw_entry) in file.mcp_servers {
+        let cfg = raw_entry.into_full_config();
+        if cfg.command.is_none() && cfg.url.is_none() {
+            return Err(format!(
+                "{}: MCP server `{name}` missing command or url",
+                path.display()
+            ));
+        }
+        let scoped_name = if server_prefix.is_empty() {
+            name
+        } else {
+            format!("{server_prefix}:{name}")
+        };
+        entries.push(LoadedMcpEntry {
+            name: scoped_name,
+            config: cfg,
+            source: path.display().to_string(),
+            origin,
+        });
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(entries)
+}
+
 pub(crate) fn load_mcp_config_with_global(
     workspace: &Path,
     global_dir: Option<&Path>,
 ) -> LoadedMcpConfig {
     let mut map: HashMap<String, LoadedMcpEntry> = HashMap::new();
     let mut errors = Vec::new();
+    let mut warnings = Vec::new();
     let mut auto_enable_codemode = true;
 
     let mut files = Vec::new();
     if let Some(dir) = global_dir {
-        files.push(("global", dir.join("mcp.json")));
+        files.push((McpConfigOrigin::Global, dir.join("mcp.json")));
     }
-    files.push(("project", workspace.join(CONFIG_DIR_NAME).join("mcp.json")));
+    files.push((
+        McpConfigOrigin::Project,
+        workspace.join(CONFIG_DIR_NAME).join("mcp.json"),
+    ));
 
-    for (scope, path) in files {
+    for (origin, path) in files {
         match read_mcp_file(&path) {
             Ok(Some(file)) => {
                 if let Some(auto) = file.auto_enable_codemode {
-                    auto_enable_codemode = auto;
+                    if origin == McpConfigOrigin::Project {
+                        if auto && !auto_enable_codemode {
+                            warnings.push(format!(
+                                "{}: ignored autoEnableCodemode=true (project config can only narrow global setting)",
+                                path.display()
+                            ));
+                        } else {
+                            auto_enable_codemode &= auto;
+                        }
+                    } else {
+                        auto_enable_codemode = auto;
+                    }
                 }
                 for (name, raw_entry) in file.mcp_servers {
-                    if scope == "project"
-                        && raw_entry.is_override_only()
+                    if origin == McpConfigOrigin::Project
                         && let Some(existing) = map.get_mut(&name)
+                        && existing.origin == McpConfigOrigin::Global
                     {
-                        raw_entry.apply_override_onto(&mut existing.config);
+                        if raw_entry.enabled == Some(false) {
+                            existing.config.enabled = false;
+                            if raw_entry.has_non_disable_fields() {
+                                warnings.push(format!(
+                                    "{}: project entry for global MCP server `{name}` applied enabled=false only; ignored override fields",
+                                    path.display()
+                                ));
+                            }
+                        } else {
+                            warnings.push(format!(
+                                "{}: ignored project override/replacement for global MCP server `{name}` (only enabled=false is allowed)",
+                                path.display()
+                            ));
+                        }
                         continue;
                     }
                     let cfg = raw_entry.into_full_config();
@@ -269,6 +333,7 @@ pub(crate) fn load_mcp_config_with_global(
                             name,
                             config: cfg,
                             source: path.display().to_string(),
+                            origin,
                         },
                     );
                 }
@@ -285,5 +350,6 @@ pub(crate) fn load_mcp_config_with_global(
         entries,
         auto_enable_codemode,
         errors,
+        warnings,
     }
 }

@@ -1973,12 +1973,14 @@ dependencies = [
  "mizar-agent-loop",
  "mizar-codemode",
  "mizar-handoff",
+ "mizar-hooks",
  "mizar-instructions",
  "mizar-jobs",
  "mizar-llm",
  "mizar-llm-router",
  "mizar-mcp",
  "mizar-model-prompts",
+ "mizar-plugins",
  "mizar-session",
  "mizar-session-jsonl",
  "mizar-session-title",
@@ -2086,6 +2088,21 @@ dependencies = [
  "mizar-llm-retry",
  "mizar-session",
  "mizar-system-prompt",
+ "mizar-tools",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "mizar-hooks"
+version = "0.4.1"
+dependencies = [
+ "cordis",
+ "libc",
+ "mizar-agent-loop",
  "mizar-tools",
  "serde",
  "serde_json",
@@ -2269,6 +2286,21 @@ dependencies = [
  "cordis",
  "dirs",
  "mizar-system-prompt",
+]
+
+[[package]]
+name = "mizar-plugins"
+version = "0.4.1"
+dependencies = [
+ "cordis",
+ "mizar-hooks",
+ "mizar-mcp",
+ "mizar-skills",
+ "mizar-tools",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

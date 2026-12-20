@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 #[cfg(any(
     feature = "coding",
     feature = "handoff",
+    feature = "hooks",
     feature = "model-prompts",
+    feature = "plugins",
     feature = "session-title",
     feature = "trajectory"
 ))]
@@ -17,6 +19,8 @@ use tokio::sync::Mutex as AsyncMutex;
 use mizar_codemode::{CodemodeConfig, CodemodePlugin};
 #[cfg(feature = "handoff")]
 use mizar_handoff::{HandoffConfig, HandoffRuntime};
+#[cfg(feature = "hooks")]
+use mizar_hooks::{HooksBroker, HooksConfig};
 #[cfg(feature = "coding")]
 use mizar_instructions::{AgentInstructions, InstructionsConfig};
 #[cfg(feature = "coding")]
@@ -25,6 +29,8 @@ use mizar_jobs::{JobsConfig, JobsPlugin};
 use mizar_mcp::{McpManager, McpPluginConfig};
 #[cfg(feature = "model-prompts")]
 use mizar_model_prompts::{ModelPrompts, ModelPromptsConfig};
+#[cfg(feature = "plugins")]
+use mizar_plugins::{PluginManager, PluginsConfig};
 #[cfg(feature = "session-title")]
 use mizar_session_title::{SessionTitleConfig, SessionTitleRuntime};
 #[cfg(feature = "coding")]
@@ -84,6 +90,8 @@ const KNOWN_OPTIONAL_IDS: &[&str] = &[
     "mcp",
     "skills",
     "instructions",
+    "hooks",
+    "plugins",
     "model-prompts",
     "handoff",
     "session-title",
@@ -149,6 +157,10 @@ pub(crate) enum ModuleSpec {
     Skills(SkillsConfig),
     #[cfg(feature = "coding")]
     Instructions(InstructionsConfig),
+    #[cfg(feature = "hooks")]
+    Hooks(HooksConfig),
+    #[cfg(feature = "plugins")]
+    Plugins(PluginsConfig),
     #[cfg(feature = "model-prompts")]
     ModelPrompts(ModelPromptsConfig),
     #[cfg(feature = "handoff")]
@@ -201,6 +213,18 @@ impl ModuleSpec {
                 "instructions",
                 "项目指令",
                 "自动发现并注入 AGENTS.md / CLAUDE.md 指令规范",
+            ),
+            #[cfg(feature = "hooks")]
+            Self::Hooks(_) => (
+                "hooks",
+                "外部 Hooks Broker",
+                "以隔离进程运行 Agent Plugins 1.1 hooks.json 五类生命周期钩子",
+            ),
+            #[cfg(feature = "plugins")]
+            Self::Plugins(_) => (
+                "plugins",
+                "统一插件包管理",
+                "发现并按信任门控挂载 Agent Plugins 1.1 插件包（skills / mcp / hooks）",
             ),
             #[cfg(feature = "model-prompts")]
             Self::ModelPrompts(_) => (
@@ -318,6 +342,12 @@ fn mount_module_spawn(ctx: &Context, spec: &ModuleSpec) -> Result<Vec<Fiber>, Co
         ModuleSpec::Instructions(ref cfg) => Ok(vec![
             ctx.try_plugin(AgentInstructions::plugin(), cfg.clone())?,
         ]),
+        #[cfg(feature = "hooks")]
+        ModuleSpec::Hooks(ref cfg) => Ok(vec![ctx.try_plugin(HooksBroker::plugin(), cfg.clone())?]),
+        #[cfg(feature = "plugins")]
+        ModuleSpec::Plugins(ref cfg) => {
+            Ok(vec![ctx.try_plugin(PluginManager::plugin(), cfg.clone())?])
+        }
         #[cfg(feature = "model-prompts")]
         ModuleSpec::ModelPrompts(ref cfg) => {
             Ok(vec![ctx.try_plugin(ModelPrompts::plugin(), cfg.clone())?])

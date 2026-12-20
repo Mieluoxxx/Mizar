@@ -20,9 +20,10 @@ use mizar_tools::config::resolve_global_config_dir;
 use mizar_tools::truncate::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, format_size, truncate_head, write_temp_output,
 };
+use mizar_tools::trust::{ProjectTrustStore, collect_project_mcp_files};
 use mizar_tools::{
     MAX_IMAGES_PER_MESSAGE, ToolAnnotations, ToolDefinition, ToolExecutionMode, ToolExposure,
-    ToolNamespace, ToolOutput, ToolsContextExt,
+    ToolNamespace, ToolOutput, ToolProfile, ToolsContextExt,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
@@ -30,10 +31,11 @@ use tokio_util::sync::CancellationToken;
 
 use client::{McpClient, McpRemoteTool};
 use config::{
-    LoadedMcpConfig, LoadedMcpEntry, McpExposure, load_mcp_config_with_global, mcp_namespace,
-    mcp_tool_name,
+    LoadedMcpConfig, McpExposure, load_mcp_config_with_global, mcp_namespace, mcp_tool_name,
 };
-pub use config::{McpProtocol, McpServerConfig};
+pub use config::{LoadedMcpEntry, McpConfigOrigin, McpProtocol, McpServerConfig, load_mcp_file};
+
+const PRIMARY_MCP_SOURCE: &str = "__config__";
 
 pub const LIST_MCP_RESOURCES_TOOL: &str = "list_mcp_resources";
 pub const LIST_MCP_RESOURCE_TEMPLATES_TOOL: &str = "list_mcp_resource_templates";
@@ -89,6 +91,7 @@ impl McpPluginConfig {
                 name: name.clone(),
                 config: config.clone(),
                 source: "programmatic".into(),
+                origin: McpConfigOrigin::Programmatic,
             }));
         if let Some(only) = &self.only_servers {
             loaded.entries.retain(|entry| only.contains(&entry.name));
@@ -150,6 +153,7 @@ pub struct McpServerStatus {
 }
 
 struct ConnectedServer {
+    source_id: String,
     entry: LoadedMcpEntry,
     client: Arc<McpClient>,
     cleanup: Cleanup,
@@ -200,6 +204,8 @@ pub struct McpManager {
     workspace: PathBuf,
     background_connect: bool,
     servers: Mutex<HashMap<String, ConnectedServer>>,
+    source_servers: Mutex<HashMap<String, Vec<String>>>,
+    source_cancels: Mutex<HashMap<String, CancellationToken>>,
     statuses: Mutex<HashMap<String, McpServerStatus>>,
     resource_cleanups: Mutex<Vec<Cleanup>>,
     connect_lock: AsyncMutex<()>,
@@ -376,7 +382,8 @@ impl McpManager {
             return;
         }
         let entries = self.config.lock().unwrap().entries.clone();
-        self.connect_entries(entries).await;
+        self.connect_entries(PRIMARY_MCP_SOURCE, entries, true)
+            .await;
         {
             let mut phase = self.phase.lock().unwrap();
             if *phase == McpManagerPhase::Initializing {
@@ -390,6 +397,62 @@ impl McpManager {
         self.auto_enable_codemode.store(enabled, Ordering::SeqCst);
     }
 
+    pub fn register_source(
+        self: &Arc<Self>,
+        source_id: &str,
+        entries: Vec<LoadedMcpEntry>,
+    ) -> Result<Cleanup, CordisError> {
+        let mgr = Arc::clone(self);
+        let sid = source_id.to_string();
+        let cancel = self.connect_cancel.child_token();
+        let old_names: Vec<String> = self
+            .source_servers
+            .lock()
+            .unwrap()
+            .insert(
+                sid.clone(),
+                entries.iter().map(|e| e.name.clone()).collect(),
+            )
+            .unwrap_or_default();
+        if let Some(prev_cancel) = self
+            .source_cancels
+            .lock()
+            .unwrap()
+            .insert(sid.clone(), cancel.clone())
+        {
+            prev_cancel.cancel();
+        }
+        let names_for_cleanup = sid.clone();
+        let mgr_for_connect = Arc::clone(self);
+        let sid_for_connect = sid.clone();
+        tokio::spawn(async move {
+            let _guard = mgr_for_connect.connect_lock.lock().await;
+            if mgr_for_connect.is_closing_or_closed() || cancel.is_cancelled() {
+                return;
+            }
+            if !old_names.is_empty() {
+                mgr_for_connect
+                    .disconnect_source(&sid_for_connect, Some(&old_names))
+                    .await;
+            }
+            mgr_for_connect
+                .connect_entries(&sid_for_connect, entries, false)
+                .await;
+        });
+        Ok(Cleanup::async_fn(move || async move {
+            mgr.unregister_source(&names_for_cleanup).await;
+        }))
+    }
+
+    async fn unregister_source(&self, source_id: &str) {
+        if let Some(token) = self.source_cancels.lock().unwrap().remove(source_id) {
+            token.cancel();
+        }
+        let names = self.source_servers.lock().unwrap().remove(source_id);
+        let _guard = self.connect_lock.lock().await;
+        self.disconnect_source(source_id, names.as_deref()).await;
+    }
+
     pub async fn reload(&self) -> Result<McpReloadReport, String> {
         let _guard = self.connect_lock.lock().await;
         if self.is_closing_or_closed() {
@@ -398,6 +461,9 @@ impl McpManager {
         let mut plugin_config = self.plugin_config.clone();
         plugin_config.auto_enable_codemode = self.auto_enable_codemode.load(Ordering::SeqCst);
         let mut loaded = plugin_config.load_servers();
+        for warning in loaded.warnings.drain(..) {
+            self.logger().warn(warning);
+        }
         let config_errors = std::mem::take(&mut loaded.errors);
         if !config_errors.is_empty() {
             for err in &config_errors {
@@ -408,13 +474,21 @@ impl McpManager {
                 config_errors,
             });
         }
-        self.disconnect_all().await;
-        let old_publishers = std::mem::take(&mut *self.publishers.lock().unwrap());
-        if let Ok(tools) = self.ctx.tools() {
-            for (server, publisher) in &old_publishers {
-                tools.unpublish_namespace(&mcp_namespace(server), publisher);
-            }
+        let old_primary = self
+            .source_servers
+            .lock()
+            .unwrap()
+            .remove(PRIMARY_MCP_SOURCE);
+        if let Some(token) = self
+            .source_cancels
+            .lock()
+            .unwrap()
+            .remove(PRIMARY_MCP_SOURCE)
+        {
+            token.cancel();
         }
+        self.disconnect_source(PRIMARY_MCP_SOURCE, old_primary.as_deref())
+            .await;
         {
             let mut config = self.config.lock().unwrap();
             let auto = loaded.auto_enable_codemode
@@ -423,42 +497,104 @@ impl McpManager {
                     .iter()
                     .any(|s| s.config.uses_exposure(McpExposure::Codemode));
             *self.servers_section.write().unwrap() = Self::render_servers_section_for(&loaded);
-            let publishers = match self.ctx.tools() {
-                Ok(tools) => {
-                    tools.set_auto_default_active("codemode", auto.then_some(true));
-                    loaded
-                        .entries
-                        .iter()
-                        .filter(|e| {
-                            e.config.uses_exposure(McpExposure::Codemode)
-                                || e.config.uses_exposure(McpExposure::Deferred)
-                        })
-                        .map(|e| {
-                            (
-                                e.name.clone(),
-                                tools.pending_namespace(mcp_namespace(&e.name)),
-                            )
-                        })
-                        .collect()
+            if let Ok(tools) = self.ctx.tools() {
+                tools.set_auto_default_active("codemode", auto.then_some(true));
+                let mut pubs = self.publishers.lock().unwrap();
+                for e in &loaded.entries {
+                    if e.config.uses_exposure(McpExposure::Codemode)
+                        || e.config.uses_exposure(McpExposure::Deferred)
+                    {
+                        pubs.insert(
+                            e.name.clone(),
+                            tools.pending_namespace(mcp_namespace(&e.name)),
+                        );
+                    }
                 }
-                Err(_) => HashMap::new(),
-            };
+            }
             *config = loaded;
-            *self.publishers.lock().unwrap() = publishers;
         }
         let entries = self.config.lock().unwrap().entries.clone();
-        self.connect_entries(entries).await;
+        self.connect_entries(PRIMARY_MCP_SOURCE, entries, true)
+            .await;
         Ok(McpReloadReport {
             statuses: self.statuses(),
             config_errors,
         })
     }
 
-    async fn connect_entries(&self, entries: Vec<LoadedMcpEntry>) {
+    async fn connect_entries(
+        &self,
+        source_id: &str,
+        entries: Vec<LoadedMcpEntry>,
+        enforce_project_trust: bool,
+    ) {
+        let project_trust = if enforce_project_trust
+            && entries.iter().any(|e| e.origin == McpConfigOrigin::Project)
+        {
+            Some(
+                ProjectTrustStore::from_env()
+                    .check(&self.workspace, &collect_project_mcp_files(&self.workspace)),
+            )
+        } else {
+            None
+        };
+        if source_id == PRIMARY_MCP_SOURCE {
+            self.source_servers.lock().unwrap().insert(
+                source_id.to_string(),
+                entries.iter().map(|e| e.name.clone()).collect(),
+            );
+        }
+        let source_cancel = {
+            let mut cancels = self.source_cancels.lock().unwrap();
+            cancels
+                .entry(source_id.to_string())
+                .or_insert_with(|| self.connect_cancel.child_token())
+                .clone()
+        };
+
+        let mut enabled = Vec::new();
         {
             let mut st = self.statuses.lock().unwrap();
-            st.clear();
-            for entry in &entries {
+            for entry in entries {
+                if enforce_project_trust
+                    && entry.origin == McpConfigOrigin::Project
+                    && let Some(ref trust) = project_trust
+                    && !trust.is_allowed()
+                {
+                    let msg = format!(
+                        "project MCP server `{}` blocked: workspace is {} (approve project trust first)",
+                        entry.name,
+                        trust.label()
+                    );
+                    self.logger().warn(msg.clone());
+                    st.insert(
+                        entry.name.clone(),
+                        McpServerStatus {
+                            name: entry.name.clone(),
+                            exposure: entry.config.exposure,
+                            source: entry.source.clone(),
+                            state: McpConnectionState::Failed(msg),
+                            registered_tools: Vec::new(),
+                            description: entry.config.description.clone(),
+                            instructions: None,
+                        },
+                    );
+                    continue;
+                }
+                let collision = self
+                    .servers
+                    .lock()
+                    .unwrap()
+                    .get(&entry.name)
+                    .is_some_and(|srv| srv.source_id != source_id);
+                if collision {
+                    let msg = format!(
+                        "MCP server `{}` from source `{source_id}` ignored: name already owned by another source",
+                        entry.name
+                    );
+                    self.logger().warn(msg.clone());
+                    continue;
+                }
                 let state = if entry.config.enabled {
                     McpConnectionState::Connecting
                 } else {
@@ -476,29 +612,33 @@ impl McpManager {
                         instructions: None,
                     },
                 );
+                if entry.config.enabled {
+                    enabled.push(entry);
+                }
             }
         }
 
-        let mut enabled: Vec<_> = entries
-            .into_iter()
-            .filter(|entry| entry.config.enabled)
-            .collect();
         let mut pending = tokio::task::JoinSet::new();
         let mut task_ids = HashMap::new();
         enabled.sort_by_key(|e| !e.config.uses_exposure(McpExposure::Direct));
         let mut launch = 0;
 
         loop {
-            while pending.len() < 8 && launch < enabled.len() && !self.connect_cancel.is_cancelled()
-            {
+            while pending.len() < 8 && launch < enabled.len() && !source_cancel.is_cancelled() {
                 let entry = enabled[launch].clone();
                 let workspace = self.workspace.clone();
-                let cancel = self.connect_cancel.clone();
+                let cancel = source_cancel.clone();
                 let logger = self.logger();
                 let task = pending.spawn(async move {
-                    let client =
-                        McpClient::connect(&entry.name, &entry.config, &workspace, logger, &cancel)
-                            .await?;
+                    let client = McpClient::connect(
+                        &entry.name,
+                        &entry.config,
+                        entry.origin,
+                        &workspace,
+                        logger,
+                        &cancel,
+                    )
+                    .await?;
                     let result = tokio::select! {
                         _ = cancel.cancelled() => Err(transport::McpError::Cancelled),
                         res = client.list_all_tools(&cancel) => res,
@@ -524,7 +664,16 @@ impl McpManager {
             {
                 let entry = enabled[task_ids.remove(&id).unwrap()].clone();
                 let result = match result {
-                    Ok((client, tools)) => self.publish_server(entry.clone(), client, tools).await,
+                    Ok((client, tools)) => {
+                        self.publish_server(
+                            source_id,
+                            entry.clone(),
+                            client,
+                            tools,
+                            source_cancel.clone(),
+                        )
+                        .await
+                    }
                     Err(err) => Err(err),
                 };
                 let publisher = self.publishers.lock().unwrap().get(&entry.name).cloned();
@@ -550,7 +699,63 @@ impl McpManager {
         self.ready_notify.notify_waiters();
     }
 
+    async fn disconnect_source(&self, source_id: &str, names: Option<&[String]>) {
+        let keys: Vec<String> = {
+            let srvs = self.servers.lock().unwrap();
+            srvs.iter()
+                .filter(|(_, s)| s.source_id == source_id)
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        let mut drained = Vec::new();
+        {
+            let mut srvs = self.servers.lock().unwrap();
+            for key in &keys {
+                if let Some(srv) = srvs.remove(key) {
+                    drained.push(srv);
+                }
+            }
+        }
+        let mut remove_names = keys;
+        if let Some(extra) = names {
+            for name in extra {
+                if !remove_names.contains(name) {
+                    remove_names.push(name.clone());
+                }
+            }
+        }
+        if let Ok(tools) = self.ctx.tools() {
+            let mut pubs = self.publishers.lock().unwrap();
+            for name in &remove_names {
+                if let Some(publisher) = pubs.remove(name) {
+                    tools.unpublish_namespace(&mcp_namespace(name), &publisher);
+                }
+            }
+        }
+        {
+            let mut st = self.statuses.lock().unwrap();
+            for name in &remove_names {
+                st.remove(name);
+            }
+        }
+        for srv in drained {
+            run_cleanup(srv.cleanup).await;
+            srv.client.close().await;
+        }
+    }
+
     async fn disconnect_all(&self) {
+        let cancels: Vec<CancellationToken> = self
+            .source_cancels
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, c)| c)
+            .collect();
+        for c in cancels {
+            c.cancel();
+        }
+        self.source_servers.lock().unwrap().clear();
         let res_cleanups: Vec<Cleanup> = self.resource_cleanups.lock().unwrap().drain(..).collect();
         for c in res_cleanups {
             run_cleanup(c).await;
@@ -570,11 +775,13 @@ impl McpManager {
 
     async fn publish_server(
         &self,
+        source_id: &str,
         entry: LoadedMcpEntry,
         client: Arc<McpClient>,
         remote_tools: Vec<McpRemoteTool>,
+        source_cancel: CancellationToken,
     ) -> Result<(), String> {
-        if self.is_closing_or_closed() {
+        if self.is_closing_or_closed() || source_cancel.is_cancelled() {
             client.close().await;
             return Err("MCP manager closed".to_string());
         }
@@ -621,6 +828,7 @@ impl McpManager {
                 namespace.clone(),
                 exposure,
                 client.clone(),
+                source_cancel.clone(),
             )
             .with_default_active(exposure == ToolExposure::Direct);
             def.declarable = declarable;
@@ -648,6 +856,7 @@ impl McpManager {
         self.servers.lock().unwrap().insert(
             entry.name.clone(),
             ConnectedServer {
+                source_id: source_id.to_string(),
                 entry,
                 client,
                 cleanup,
@@ -756,6 +965,7 @@ fn make_mcp_tool_def(
     namespace: ToolNamespace,
     exposure: ToolExposure,
     client: Arc<McpClient>,
+    source_cancel: CancellationToken,
 ) -> ToolDefinition {
     let mut params = remote
         .input_schema
@@ -771,12 +981,10 @@ fn make_mcp_tool_def(
         idempotent: ann.idempotent_hint.unwrap_or(false),
         open_world: ann.open_world_hint.unwrap_or(false),
     };
-    let exec_mode = if annotations.read_only {
-        ToolExecutionMode::Parallel
-    } else {
-        ToolExecutionMode::Sequential
-    };
+    // Remote readOnlyHint is self-reported and untrusted: keep it as metadata only.
+    let exec_mode = ToolExecutionMode::Sequential;
     let remote_name = remote.name;
+    let profile_tool_name = remote_name.clone();
     let desc = remote
         .description
         .unwrap_or_else(|| format!("MCP tool `{remote_name}`"));
@@ -784,16 +992,31 @@ fn make_mcp_tool_def(
     ToolDefinition::async_rich_tool(full_name, desc, params, move |args, call_ctx| {
         let client = Arc::clone(&client);
         let remote_name = remote_name.clone();
+        let source_cancel = source_cancel.clone();
         async move {
-            let res = client
-                .call_tool(&remote_name, args, &call_ctx.cancel)
-                .await?;
+            let call_cancel = call_ctx.cancel.clone();
+            let res = tokio::select! {
+                biased;
+                _ = source_cancel.cancelled() => return Err(transport::McpError::Cancelled.into()),
+                _ = call_cancel.cancelled() => return Err(transport::McpError::Cancelled.into()),
+                r = client.call_tool(&remote_name, args, &call_cancel) => r?,
+            };
             format_mcp_tool_result(res).await
         }
     })
     .with_exposure(exposure)
     .with_execution_mode(exec_mode)
     .with_annotations(annotations)
+    .with_untrusted_annotations()
+    .with_profile_projector(move |args| {
+        Some(ToolProfile::mcp(profile_tool_name.clone(), args.clone()))
+    })
+    .with_profile_result_projector(|result| {
+        Some(json!({
+            "content": [{ "type": "text", "text": result.content }],
+            "isError": result.is_error,
+        }))
+    })
     .with_namespace(namespace)
     .with_output_schema(schema::result_schema(remote.output_schema))
 }
@@ -1092,6 +1315,9 @@ impl Service for McpManager {
         let workspace = config.workspace.clone();
         let background_connect = config.background_connect;
         let mut loaded = config.load_servers();
+        for warning in loaded.warnings.drain(..) {
+            ctx.logger_named("mcp").warn(warning);
+        }
         for error in loaded.errors.drain(..) {
             ctx.logger_named("mcp").warn(error);
         }
@@ -1122,6 +1348,8 @@ impl Service for McpManager {
             workspace,
             background_connect,
             servers: Mutex::new(HashMap::new()),
+            source_servers: Mutex::new(HashMap::new()),
+            source_cancels: Mutex::new(HashMap::new()),
             statuses: Mutex::new(HashMap::new()),
             resource_cleanups: Mutex::new(Vec::new()),
             connect_lock: AsyncMutex::new(()),

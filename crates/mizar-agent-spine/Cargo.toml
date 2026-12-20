@@ -9,7 +9,7 @@ description = "核心套件插件，一次性装配 Agent 核心服务与按需�
 workspace = true
 
 [features]
-default = ["coding", "jsonl", "trajectory", "router", "handoff", "session-title", "model-prompts"]
+default = ["coding", "jsonl", "trajectory", "router", "handoff", "session-title", "model-prompts", "plugins"]
 coding = [
     "dep:mizar-jobs",
     "dep:mizar-tools-coding",
@@ -20,6 +20,8 @@ coding = [
     "dep:mizar-instructions",
 ]
 handoff = ["dep:mizar-handoff"]
+hooks = ["dep:mizar-hooks"]
+plugins = ["dep:mizar-plugins", "hooks", "coding"]
 jsonl = ["dep:mizar-session-jsonl"]
 model-prompts = ["dep:mizar-model-prompts"]
 session-title = ["dep:mizar-session-title"]
@@ -31,9 +33,11 @@ cordis = { workspace = true }
 mizar-agent-loop = { workspace = true }
 mizar-codemode = { workspace = true, optional = true }
 mizar-handoff = { workspace = true, optional = true }
+mizar-hooks = { workspace = true, optional = true }
 mizar-llm = { workspace = true }
 mizar-llm-router = { workspace = true, optional = true }
 mizar-mcp = { workspace = true, optional = true }
+mizar-plugins = { workspace = true, optional = true }
 mizar-session = { workspace = true }
 mizar-session-jsonl = { workspace = true, optional = true }
 mizar-session-title = { workspace = true, optional = true }
