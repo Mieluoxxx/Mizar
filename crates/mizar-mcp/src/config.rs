@@ -1,3 +1,5 @@
+pub mod edit;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -181,6 +183,7 @@ pub struct LoadedMcpEntry {
     pub name: String,
     pub config: McpServerConfig,
     pub source: String,
+    pub override_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -227,10 +230,7 @@ fn read_mcp_file(path: &Path) -> Result<Option<RawMcpFile>, String> {
     Ok(Some(parsed))
 }
 
-pub(crate) fn load_mcp_config_with_global(
-    workspace: &Path,
-    global_dir: Option<&Path>,
-) -> LoadedMcpConfig {
+pub fn load_mcp_config_with_global(workspace: &Path, global_dir: Option<&Path>) -> LoadedMcpConfig {
     let mut map: HashMap<String, LoadedMcpEntry> = HashMap::new();
     let mut errors = Vec::new();
     let mut auto_enable_codemode = true;
@@ -253,6 +253,7 @@ pub(crate) fn load_mcp_config_with_global(
                         && let Some(existing) = map.get_mut(&name)
                     {
                         raw_entry.apply_override_onto(&mut existing.config);
+                        existing.override_source = Some(path.display().to_string());
                         continue;
                     }
                     let cfg = raw_entry.into_full_config();
@@ -269,6 +270,7 @@ pub(crate) fn load_mcp_config_with_global(
                             name,
                             config: cfg,
                             source: path.display().to_string(),
+                            override_source: None,
                         },
                     );
                 }

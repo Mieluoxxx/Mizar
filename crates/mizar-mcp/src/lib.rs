@@ -89,6 +89,7 @@ impl McpPluginConfig {
                 name: name.clone(),
                 config: config.clone(),
                 source: "programmatic".into(),
+                override_source: None,
             }));
         if let Some(only) = &self.only_servers {
             loaded.entries.retain(|entry| only.contains(&entry.name));
