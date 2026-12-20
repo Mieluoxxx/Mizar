@@ -378,22 +378,34 @@ impl McpManager {
 
     pub fn render_servers_section(&self) -> Option<String> {
         let config = self.config.lock().unwrap();
+        let source_entries = self.source_entries.lock().unwrap();
         let assigned = self.assigned_namespaces.lock().unwrap();
-        Self::render_servers_section_for(&config, &assigned)
+        Self::render_servers_section_for(&config, &source_entries, &assigned)
     }
 
     fn render_servers_section_for(
         config: &LoadedMcpConfig,
+        source_entries: &HashMap<String, Vec<LoadedMcpEntry>>,
         assigned: &HashMap<String, String>,
     ) -> Option<String> {
-        let indirect: Vec<_> = config
+        let mut seen = std::collections::HashSet::new();
+        let mut indirect = Vec::new();
+        for s in config
             .entries
             .iter()
-            .filter(|s| {
-                s.config.uses_exposure(McpExposure::Codemode)
-                    || s.config.uses_exposure(McpExposure::Deferred)
-            })
-            .collect();
+            .chain(source_entries.values().flat_map(|v| v.iter()))
+        {
+            if !seen.insert(s.name.as_str()) {
+                continue;
+            }
+            if s.config.enabled
+                && (s.config.uses_exposure(McpExposure::Codemode)
+                    || s.config.uses_exposure(McpExposure::Deferred))
+            {
+                indirect.push(s);
+            }
+        }
+        indirect.sort_by(|a, b| a.name.cmp(&b.name));
         if indirect.is_empty() {
             return None;
         }
@@ -486,6 +498,35 @@ impl McpManager {
         self.ready_notify.notify_waiters();
     }
 
+    fn sync_indirect_catalog_state(&self) {
+        if self.is_closing_or_closed() {
+            return;
+        }
+        let (auto, section) = {
+            let config = self.config.lock().unwrap();
+            let source_entries = self.source_entries.lock().unwrap();
+            let assigned = self.assigned_namespaces.lock().unwrap();
+            let mut seen = std::collections::HashSet::new();
+            let auto = self.auto_enable_codemode.load(Ordering::SeqCst)
+                && config.auto_enable_codemode
+                && config
+                    .entries
+                    .iter()
+                    .chain(source_entries.values().flat_map(|v| v.iter()))
+                    .any(|s| {
+                        seen.insert(s.name.as_str())
+                            && s.config.enabled
+                            && s.config.uses_exposure(McpExposure::Codemode)
+                    });
+            let section = Self::render_servers_section_for(&config, &source_entries, &assigned);
+            (auto, section)
+        };
+        *self.servers_section.write().unwrap() = section;
+        if let Ok(tools) = self.ctx.tools() {
+            tools.set_auto_default_active("codemode", auto.then_some(true));
+        }
+    }
+
     pub fn set_auto_enable_codemode(&self, enabled: bool) {
         self.auto_enable_codemode.store(enabled, Ordering::SeqCst);
     }
@@ -521,6 +562,7 @@ impl McpManager {
             .lock()
             .unwrap()
             .insert(sid.clone(), source_gen);
+        self.sync_indirect_catalog_state();
         if let Ok(tools) = self.ctx.tools() {
             let assigned = self.assigned_namespaces.lock().unwrap();
             let servers = self.servers.lock().unwrap();
@@ -594,6 +636,7 @@ impl McpManager {
         let names = self.source_servers.lock().unwrap().remove(source_id);
         self.source_entries.lock().unwrap().remove(source_id);
         self.source_pending.lock().unwrap().remove(source_id);
+        self.sync_indirect_catalog_state();
         self.ready_notify.notify_waiters();
         let _guard = self.connect_lock.lock().await;
         self.disconnect_source(source_id, names.as_deref()).await;
@@ -642,30 +685,25 @@ impl McpManager {
                 assign_namespaces_in(&mut assigned, &loaded.entries, &logger);
                 assigned.clone()
             };
-            let mut config = self.config.lock().unwrap();
-            let auto = loaded.auto_enable_codemode
-                && loaded
-                    .entries
-                    .iter()
-                    .any(|s| s.config.uses_exposure(McpExposure::Codemode));
-            *self.servers_section.write().unwrap() =
-                Self::render_servers_section_for(&loaded, &assigned_snapshot);
-            if let Ok(tools) = self.ctx.tools() {
-                tools.set_auto_default_active("codemode", auto.then_some(true));
-                let mut pubs = self.publishers.lock().unwrap();
-                for e in &loaded.entries {
-                    if e.config.uses_exposure(McpExposure::Codemode)
-                        || e.config.uses_exposure(McpExposure::Deferred)
-                    {
-                        let ns = assigned_snapshot
-                            .get(&e.name)
-                            .cloned()
-                            .unwrap_or_else(|| mcp_namespace(&e.name));
-                        pubs.insert(e.name.clone(), tools.pending_namespace(ns));
+            {
+                let mut config = self.config.lock().unwrap();
+                if let Ok(tools) = self.ctx.tools() {
+                    let mut pubs = self.publishers.lock().unwrap();
+                    for e in &loaded.entries {
+                        if e.config.uses_exposure(McpExposure::Codemode)
+                            || e.config.uses_exposure(McpExposure::Deferred)
+                        {
+                            let ns = assigned_snapshot
+                                .get(&e.name)
+                                .cloned()
+                                .unwrap_or_else(|| mcp_namespace(&e.name));
+                            pubs.insert(e.name.clone(), tools.pending_namespace(ns));
+                        }
                     }
                 }
+                *config = loaded;
             }
-            *config = loaded;
+            self.sync_indirect_catalog_state();
         }
         let entries = self.config.lock().unwrap().entries.clone();
         self.connect_entries(PRIMARY_MCP_SOURCE, entries, true)
@@ -1500,6 +1538,7 @@ impl Service for McpManager {
         assign_namespaces_in(&mut assigned_namespaces, &loaded.entries, &logger);
         let servers_section = Arc::new(RwLock::new(Self::render_servers_section_for(
             &loaded,
+            &HashMap::new(),
             &assigned_namespaces,
         )));
         let publishers = {
@@ -1557,16 +1596,7 @@ impl Service for McpManager {
                 })))
             })?;
 
-            let auto = {
-                let config = self.config.lock().unwrap();
-                config.auto_enable_codemode
-                    && config
-                        .entries
-                        .iter()
-                        .any(|s| s.config.uses_exposure(McpExposure::Codemode))
-            };
-            ctx.tools()?
-                .set_auto_default_active("codemode", auto.then_some(true));
+            self.sync_indirect_catalog_state();
             let section_state = Arc::clone(&self.servers_section);
             let fiber = ctx.try_inject(["systemPrompt"], move |c| {
                 let section_state = Arc::clone(&section_state);

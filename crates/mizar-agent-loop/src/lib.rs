@@ -799,6 +799,7 @@ struct TurnControl {
     cancel: CancellationToken,
     accepting_step: bool,
     aborting: bool,
+    discard_inbox: bool,
 }
 
 enum SlotPhase {
@@ -1645,6 +1646,7 @@ impl AgentLoop {
                 cancel: cancel.clone(),
                 accepting_step: true,
                 aborting: false,
+                discard_inbox: false,
             });
             guard.generation
         };
@@ -1901,6 +1903,9 @@ impl AgentLoop {
             guard.paused = true;
             guard.wake_user = false;
             if !keep_inbox {
+                if let SlotPhase::Running(control) = &mut guard.phase {
+                    control.discard_inbox = true;
+                }
                 guard.discard_all(session_id, InboxDiscardReason::Cancelled);
             }
             token
@@ -2326,6 +2331,7 @@ impl AgentLoop {
                 cancel: slot_cancel.clone(),
                 accepting_step: true,
                 aborting: false,
+                discard_inbox: false,
             });
             (guard.generation, slot_cancel)
         };
@@ -2394,9 +2400,22 @@ impl AgentLoop {
             .await;
         lease.close_step_window();
         let Some(mut guard) = guard else {
-            if let Err(ref err @ AgentError::PromptDenied { ref reason, .. }) = result {
-                // Keep the slot unpaused and emit an explicit terminal turn-end event without writing an empty turn trace.
-                let next = self.finish_turn(lease, &session.id, &TurnEndReason::Completed);
+            let terminal = match &result {
+                Err(err @ AgentError::PromptDenied { reason, .. }) => Some((
+                    err,
+                    TurnEndReason::Completed,
+                    TurnEndReason::Error {
+                        message: reason.clone(),
+                    },
+                )),
+                Err(err) if err.is_cancelled() => {
+                    Some((err, TurnEndReason::Cancelled, TurnEndReason::Cancelled))
+                }
+                _ => None,
+            };
+            if let Some((err, finish_reason, event_reason)) = terminal {
+                // Release the slot and emit an explicit terminal turn-end event without writing an empty turn trace.
+                let next = self.finish_turn(lease, &session.id, &finish_reason);
                 let mut diag = err
                     .to_diagnostic()
                     .sanitized(&mizar_llm::env_secret_values());
@@ -2410,9 +2429,7 @@ impl AgentLoop {
                     AgentTurnEndEvent {
                         session: Arc::clone(&session),
                         turn: 0,
-                        reason: TurnEndReason::Error {
-                            message: reason.clone(),
-                        },
+                        reason: event_reason,
                         text: String::new(),
                         steps: 0,
                         usage: TokenUsage::default(),
@@ -2523,6 +2540,42 @@ impl AgentLoop {
         next
     }
 
+    fn release_unclaimed_inbox_entry(
+        &self,
+        lease: &SlotLease,
+        session_id: &str,
+        entry: InboxMessage,
+    ) {
+        {
+            let mut guard = lease
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &guard.phase {
+                SlotPhase::Closed => {
+                    guard.discard(
+                        session_id,
+                        vec![entry.id],
+                        InboxDiscardReason::SessionClosed,
+                    );
+                }
+                SlotPhase::Running(control) if control.discard_inbox => {
+                    guard.discard(session_id, vec![entry.id], InboxDiscardReason::Cancelled);
+                }
+                _ => {
+                    guard
+                        .events
+                        .push_back(InboxEvent::Deferred(AgentInboxDeferredEvent {
+                            session_id: session_id.to_owned(),
+                            message_ids: vec![entry.id.clone()],
+                        }));
+                    guard.next_turn.push_front(entry);
+                }
+            }
+        }
+        self.emit_inbox_events(&lease.slot);
+    }
+
     async fn drive_session(self: Arc<Self>, start: DriverStart) {
         let DriverStart {
             slot,
@@ -2624,6 +2677,9 @@ impl AgentLoop {
                 let decision = self
                     .run_user_prompt_submit(&session, &input_text, &cancel)
                     .await;
+                if cancel.is_cancelled() {
+                    return Err(AgentError::Llm(LlmError::cancelled()));
+                }
                 if let Some(reason) = decision.denied_reason {
                     return Err(AgentError::PromptDenied {
                         reason,
@@ -2691,6 +2747,10 @@ impl AgentLoop {
                     let decision = self
                         .run_user_prompt_submit(&session, &entry.text, &cancel)
                         .await;
+                    if cancel.is_cancelled() {
+                        self.release_unclaimed_inbox_entry(lease, &session.id, *entry);
+                        return Err(AgentError::Llm(LlmError::cancelled()));
+                    }
                     if let Some(reason) = decision.denied_reason {
                         {
                             let mut slot = lease
@@ -2740,6 +2800,7 @@ impl AgentLoop {
                 }
                 if cancel.is_cancelled() {
                     lease.close_step_window();
+                    self.release_unclaimed_inbox_entry(lease, &session.id, *entry);
                     return Err(AgentError::Llm(LlmError::cancelled()));
                 }
                 if entry.source.is_user() {
@@ -2762,6 +2823,7 @@ impl AgentLoop {
                         .await;
                     if cancel.is_cancelled() {
                         lease.close_step_window();
+                        self.release_unclaimed_inbox_entry(lease, &session.id, *entry);
                         return Err(AgentError::Llm(LlmError::cancelled()));
                     }
                     // Drain only after cancellation checks so finish_turn preserves unpersisted steers.
