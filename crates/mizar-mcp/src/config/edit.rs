@@ -336,7 +336,7 @@ fn check_namespace_collision(
         }
     }
     if let Some(other_path) = other_scope_path
-        && other_path != target_path
+        && !same_config_path(other_path, target_path)
         && let Ok(other_root) = read_mcp_root_map(other_path)
         && let Some(other_servers) = mcp_servers_map(&other_root)
     {
@@ -533,19 +533,66 @@ fn scope_hint(current: McpScope) -> &'static str {
     }
 }
 
-fn lock_file_path(target: &Path) -> PathBuf {
-    let parent = target
+fn canonicalize_config_path(path: &Path) -> Result<PathBuf, String> {
+    let resolved = resolve_write_target(path)?;
+    if let Ok(canon) = fs::canonicalize(&resolved) {
+        return Ok(canon);
+    }
+    let mut missing = Vec::new();
+    let mut cur = resolved.as_path();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        missing.push(name.to_os_string());
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
+            _ => {
+                cur = Path::new(".");
+                break;
+            }
+        }
+    }
+    let mut base = fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+    for part in missing.into_iter().rev() {
+        base.push(part);
+    }
+    Ok(base)
+}
+
+fn same_config_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (canonicalize_config_path(a), canonicalize_config_path(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn lock_file_path(canonical_target: &Path) -> PathBuf {
+    let parent = canonical_target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let file_name = target
+    let file_name = canonical_target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(MCP_FILE_NAME);
     parent.join(format!(".{file_name}.lock"))
 }
 
-fn acquire_lock(path: &Path, create_parent: bool) -> Result<Option<fs::File>, String> {
+struct LockSpec {
+    path: PathBuf,
+    create_parent: bool,
+    required: bool,
+}
+
+fn open_lock_file(
+    path: &Path,
+    create_parent: bool,
+    required: bool,
+) -> Result<Option<fs::File>, String> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -554,49 +601,114 @@ fn acquire_lock(path: &Path, create_parent: bool) -> Result<Option<fs::File>, St
         if !create_parent {
             return Ok(None);
         }
-        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        if let Err(err) = fs::create_dir_all(parent) {
+            if !required
+                && matches!(
+                    err.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                )
+            {
+                return Ok(None);
+            }
+            return Err(format!("{}: {err}", parent.display()));
+        }
     }
     // Never unlink flock files so concurrent processes always contend on the same inode.
-    let file = OpenOptions::new()
+    match OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    file.lock()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(Some(file))
+    {
+        Ok(file) => Ok(Some(file)),
+        Err(err)
+            if !required
+                && matches!(
+                    err.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(format!("{}: {err}", path.display())),
+    }
 }
 
 fn with_config_locks<T>(
     target_path: &Path,
     other_scope_path: Option<&Path>,
+    target_scope: McpScope,
     create_target_parent: bool,
     f: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
-    let target_real = resolve_write_target(target_path)?;
-    let target_lock = lock_file_path(&target_real);
-    let mut locks: Vec<(PathBuf, bool)> = vec![(target_lock, create_target_parent)];
+    let target_canon = canonicalize_config_path(target_path)?;
+    let target_lock = lock_file_path(&target_canon);
+    let mut specs = vec![LockSpec {
+        path: target_lock,
+        create_parent: create_target_parent,
+        required: true,
+    }];
 
-    if let Some(other) = other_scope_path
-        && other != target_path
-        && let Ok(other_real) = resolve_write_target(other)
+    // Only project writes also take the global lock (for cross-scope collision coordination).
+    // Global writes never create lock files in the project directory, so read-only workspaces
+    // remain writable globally and git working trees stay clean.
+    if target_scope == McpScope::Project
+        && let Some(other) = other_scope_path
+        && let Ok(other_canon) = canonicalize_config_path(other)
+        && other_canon != target_canon
     {
-        let other_lock = lock_file_path(&other_real);
-        if other_lock != locks[0].0 {
-            locks.push((other_lock, false));
+        let other_lock = lock_file_path(&other_canon);
+        if other_lock != specs[0].path {
+            specs.push(LockSpec {
+                path: other_lock,
+                create_parent: false,
+                required: false,
+            });
         }
     }
-    // Deterministic lock ordering avoids AB-BA deadlocks across concurrent global/project edits.
-    locks.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut guards = Vec::with_capacity(locks.len());
-    for (lock_path, create_parent) in locks {
-        if let Some(file) = acquire_lock(&lock_path, create_parent)? {
-            guards.push(file);
+    // Deterministic canonical ordering prevents AB-BA deadlocks across concurrent edits.
+    specs.sort_by(|a, b| a.path.cmp(&b.path));
+    specs.dedup_by(|later, earlier| {
+        if later.path == earlier.path {
+            earlier.create_parent |= later.create_parent;
+            earlier.required |= later.required;
+            true
+        } else {
+            false
         }
+    });
+
+    let mut guards: Vec<fs::File> = Vec::with_capacity(specs.len());
+    #[cfg(unix)]
+    let mut locked_ids: Vec<(u64, u64)> = Vec::with_capacity(specs.len());
+
+    for spec in specs {
+        let Some(file) = open_lock_file(&spec.path, spec.create_parent, spec.required)? else {
+            continue;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = file
+                .metadata()
+                .map_err(|e| format!("{}: {e}", spec.path.display()))?;
+            let id = (meta.dev(), meta.ino());
+            // Defense-in-depth against hardlinked lock files causing same-process self-deadlock.
+            if locked_ids.contains(&id) {
+                continue;
+            }
+            file.lock()
+                .map_err(|e| format!("{}: {e}", spec.path.display()))?;
+            locked_ids.push(id);
+        }
+        #[cfg(not(unix))]
+        file.lock()
+            .map_err(|e| format!("{}: {e}", spec.path.display()))?;
+        guards.push(file);
     }
+
     let result = f();
     drop(guards);
     result
@@ -605,6 +717,7 @@ fn with_config_locks<T>(
 pub fn save_mcp_server(
     target_path: &Path,
     other_scope_path: Option<&Path>,
+    target_scope: McpScope,
     name: &str,
     cfg: &McpServerConfig,
     force: bool,
@@ -612,7 +725,7 @@ pub fn save_mcp_server(
     validate_server_name(name)?;
     validate_server_config(cfg)?;
 
-    with_config_locks(target_path, other_scope_path, true, || {
+    with_config_locks(target_path, other_scope_path, target_scope, true, || {
         let mut root = read_mcp_root_map(target_path)?;
         let servers = ensure_mcp_servers_mut(&mut root, target_path)?;
         check_namespace_collision(name, servers, target_path, other_scope_path)?;
@@ -644,7 +757,7 @@ pub fn remove_mcp_server(
 ) -> Result<RemoveMcpResult, String> {
     validate_server_name(name)?;
 
-    with_config_locks(target_path, other_scope_path, false, || {
+    with_config_locks(target_path, other_scope_path, target_scope, false, || {
         let mut root = read_mcp_root_map(target_path)?;
         let removed =
             if let Some(servers) = root.get_mut("mcpServers").and_then(Value::as_object_mut) {
@@ -660,7 +773,7 @@ pub fn remove_mcp_server(
 
         if removed.is_none() {
             if let Some(other_path) = other_scope_path
-                && other_path != target_path
+                && !same_config_path(other_path, target_path)
                 && let Ok(other_root) = read_mcp_root_map(other_path)
                 && mcp_servers_map(&other_root).is_some_and(|m| m.contains_key(name))
             {
@@ -688,7 +801,7 @@ pub fn remove_mcp_server(
         let mut warnings = Vec::new();
         if target_scope == McpScope::Global
             && let Some(project_path) = other_scope_path
-            && project_path != target_path
+            && !same_config_path(project_path, target_path)
             && let Ok(project_root) = read_mcp_root_map(project_path)
             && let Some(entry) = mcp_servers_map(&project_root).and_then(|m| m.get(name))
             && is_override_only_value(entry)
@@ -718,6 +831,7 @@ pub fn set_mcp_enabled(
     with_config_locks(
         target_path,
         other_scope_path,
+        target_scope,
         target_scope == McpScope::Project,
         || {
             let mut root = read_mcp_root_map(target_path)?;
@@ -745,7 +859,7 @@ pub fn set_mcp_enabled(
             }
 
             if let Some(other_path) = other_scope_path
-                && other_path != target_path
+                && !same_config_path(other_path, target_path)
                 && let Ok(other_root) = read_mcp_root_map(other_path)
                 && mcp_servers_map(&other_root).is_some_and(|m| m.contains_key(name))
             {

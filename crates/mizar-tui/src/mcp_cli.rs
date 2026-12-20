@@ -159,6 +159,7 @@ fn run_add(args: McpAddArgs) -> Result<(), String> {
     let result = save_mcp_server(
         &target_path,
         other_scope_path.as_deref(),
+        scope,
         &args.name,
         &cfg,
         args.force,
