@@ -228,23 +228,34 @@ fn assign_namespaces_in(
     // Prefer exact identifier matches for the bare namespace so adding `foo.bar` does not rename `foo_bar`.
     let mut names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
     names.sort_by_key(|name| (sanitize_mcp_identifier(name) != *name, *name));
+    let mut used: std::collections::HashSet<String> = map.values().cloned().collect();
     for name in names {
         if map.contains_key(name) {
             continue;
         }
         let base = mcp_namespace(name);
-        let collides = map
-            .iter()
-            .any(|(other, ns)| other.as_str() != name && ns == &base);
-        let chosen = if collides {
-            let disambig = disambiguated_mcp_namespace(name);
-            logger.warn(format!(
-                "MCP server `{name}` namespace `{base}` collides with another server; using `{disambig}`"
-            ));
-            disambig
-        } else {
+        let chosen = if !used.contains(&base) {
             base
+        } else {
+            let disambig = disambiguated_mcp_namespace(name);
+            let candidate = if !used.contains(&disambig) {
+                disambig
+            } else {
+                let mut suffix = 2u64;
+                loop {
+                    let numbered = format!("{disambig}_{suffix}");
+                    if !used.contains(&numbered) {
+                        break numbered;
+                    }
+                    suffix += 1;
+                }
+            };
+            logger.warn(format!(
+                "MCP server `{name}` namespace `{base}` collides with another server; using `{candidate}`"
+            ));
+            candidate
         };
+        used.insert(chosen.clone());
         map.insert(name.to_string(), chosen);
     }
 }
