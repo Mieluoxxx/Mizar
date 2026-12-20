@@ -286,10 +286,12 @@ impl ProbeOutcome {
     }
 }
 
-async fn probe_entry(entry: LoadedMcpEntry, ws: PathBuf, timeout_ms: u64) -> ProbeOutcome {
+async fn probe_entry(mut entry: LoadedMcpEntry, ws: PathBuf, timeout_ms: u64) -> ProbeOutcome {
     if !entry.config.enabled {
         return ProbeOutcome::Disabled;
     }
+    // Keep inner McpClient per-request timeout aligned with the CLI override and outer probe timeout.
+    entry.config.timeout_ms = Some(timeout_ms);
     let cancel = CancellationToken::new();
     let logger = Logger::default();
     logger.set_silent();

@@ -120,6 +120,77 @@ pub fn validate_env_pair(key: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn substitute_env_placeholders_for_validation(raw: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    let mut first = true;
+    while let Some(start) = rest.find("${") {
+        let prefix = &rest[..start];
+        out.push_str(prefix);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            return Err("unclosed `${` placeholder".into());
+        };
+        let var_name = &after[..end];
+        if var_name.trim().is_empty() {
+            return Err("empty `${}` environment variable placeholder".into());
+        }
+        let dummy = if first && start == 0 {
+            "https://example.invalid"
+        } else if out.ends_with(':') {
+            // Numeric placeholder when following `:` so `${PORT}` validates as a port (and stays valid in userinfo).
+            "443"
+        } else {
+            "example.invalid"
+        };
+        out.push_str(dummy);
+        rest = &after[end + 1..];
+        first = false;
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn validate_server_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("server `url` must be non-empty".into());
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    {
+        if rest.starts_with('/') {
+            return Err(format!("invalid server URL `{url}`: missing host"));
+        }
+    } else if !trimmed.starts_with("${") {
+        return Err(format!(
+            "invalid server URL `{url}`: expected http://, https://, or ${{VAR}} prefix"
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_ascii_control() || ch.is_whitespace())
+    {
+        return Err(format!(
+            "invalid server URL `{url}`: must not contain whitespace or control characters"
+        ));
+    }
+    let candidate = substitute_env_placeholders_for_validation(trimmed)
+        .map_err(|reason| format!("invalid server URL `{url}`: {reason}"))?;
+    let parsed = reqwest::Url::parse(&candidate)
+        .map_err(|err| format!("invalid server URL `{url}`: {err}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "invalid server URL `{url}`: expected http:// or https:// scheme"
+        ));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(format!("invalid server URL `{url}`: missing host"));
+    }
+    Ok(())
+}
+
 pub fn validate_server_config(cfg: &McpServerConfig) -> Result<(), String> {
     match (&cfg.command, &cfg.url) {
         (Some(_), Some(_)) => {
@@ -134,26 +205,7 @@ pub fn validate_server_config(cfg: &McpServerConfig) -> Result<(), String> {
             }
         }
         (None, Some(url)) => {
-            let trimmed = url.trim();
-            if trimmed.is_empty() {
-                return Err("server `url` must be non-empty".into());
-            }
-            if !(trimmed.starts_with("http://")
-                || trimmed.starts_with("https://")
-                || trimmed.starts_with("${"))
-            {
-                return Err(format!(
-                    "invalid server URL `{url}`: expected http://, https://, or ${{VAR}} prefix"
-                ));
-            }
-            if trimmed
-                .chars()
-                .any(|ch| ch.is_ascii_control() || ch.is_whitespace())
-            {
-                return Err(format!(
-                    "invalid server URL `{url}`: must not contain whitespace or control characters"
-                ));
-            }
+            validate_server_url(url)?;
         }
     }
     if cfg.timeout_ms == Some(0) {
@@ -481,6 +533,75 @@ fn scope_hint(current: McpScope) -> &'static str {
     }
 }
 
+fn lock_file_path(target: &Path) -> PathBuf {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(MCP_FILE_NAME);
+    parent.join(format!(".{file_name}.lock"))
+}
+
+fn acquire_lock(path: &Path, create_parent: bool) -> Result<Option<fs::File>, String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        if !create_parent {
+            return Ok(None);
+        }
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    // Never unlink flock files so concurrent processes always contend on the same inode.
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    file.lock()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Some(file))
+}
+
+fn with_config_locks<T>(
+    target_path: &Path,
+    other_scope_path: Option<&Path>,
+    create_target_parent: bool,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let target_real = resolve_write_target(target_path)?;
+    let target_lock = lock_file_path(&target_real);
+    let mut locks: Vec<(PathBuf, bool)> = vec![(target_lock, create_target_parent)];
+
+    if let Some(other) = other_scope_path
+        && other != target_path
+        && let Ok(other_real) = resolve_write_target(other)
+    {
+        let other_lock = lock_file_path(&other_real);
+        if other_lock != locks[0].0 {
+            locks.push((other_lock, false));
+        }
+    }
+    // Deterministic lock ordering avoids AB-BA deadlocks across concurrent global/project edits.
+    locks.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut guards = Vec::with_capacity(locks.len());
+    for (lock_path, create_parent) in locks {
+        if let Some(file) = acquire_lock(&lock_path, create_parent)? {
+            guards.push(file);
+        }
+    }
+    let result = f();
+    drop(guards);
+    result
+}
+
 pub fn save_mcp_server(
     target_path: &Path,
     other_scope_path: Option<&Path>,
@@ -491,25 +612,27 @@ pub fn save_mcp_server(
     validate_server_name(name)?;
     validate_server_config(cfg)?;
 
-    let mut root = read_mcp_root_map(target_path)?;
-    let servers = ensure_mcp_servers_mut(&mut root, target_path)?;
-    check_namespace_collision(name, servers, target_path, other_scope_path)?;
+    with_config_locks(target_path, other_scope_path, true, || {
+        let mut root = read_mcp_root_map(target_path)?;
+        let servers = ensure_mcp_servers_mut(&mut root, target_path)?;
+        check_namespace_collision(name, servers, target_path, other_scope_path)?;
 
-    let replaced = servers.contains_key(name);
-    if replaced && !force {
-        return Err(format!(
-            "MCP server `{name}` already exists in {}; pass --force to overwrite",
-            target_path.display()
-        ));
-    }
+        let replaced = servers.contains_key(name);
+        if replaced && !force {
+            return Err(format!(
+                "MCP server `{name}` already exists in {}; pass --force to overwrite",
+                target_path.display()
+            ));
+        }
 
-    servers.insert(name.to_string(), build_entry_value(cfg));
-    write_mcp_root_map_atomic(target_path, &root)?;
+        servers.insert(name.to_string(), build_entry_value(cfg));
+        write_mcp_root_map_atomic(target_path, &root)?;
 
-    Ok(SaveMcpResult {
-        path: target_path.to_path_buf(),
-        replaced,
-        warnings: collect_config_env_warnings(name, cfg),
+        Ok(SaveMcpResult {
+            path: target_path.to_path_buf(),
+            replaced,
+            warnings: collect_config_env_warnings(name, cfg),
+        })
     })
 }
 
@@ -521,62 +644,65 @@ pub fn remove_mcp_server(
 ) -> Result<RemoveMcpResult, String> {
     validate_server_name(name)?;
 
-    let mut root = read_mcp_root_map(target_path)?;
-    let removed = if let Some(servers) = root.get_mut("mcpServers").and_then(Value::as_object_mut) {
-        servers.remove(name)
-    } else if root.contains_key("mcpServers") {
-        return Err(format!(
-            "{}: `mcpServers` must be a JSON object",
-            target_path.display()
-        ));
-    } else {
-        None
-    };
+    with_config_locks(target_path, other_scope_path, false, || {
+        let mut root = read_mcp_root_map(target_path)?;
+        let removed =
+            if let Some(servers) = root.get_mut("mcpServers").and_then(Value::as_object_mut) {
+                servers.remove(name)
+            } else if root.contains_key("mcpServers") {
+                return Err(format!(
+                    "{}: `mcpServers` must be a JSON object",
+                    target_path.display()
+                ));
+            } else {
+                None
+            };
 
-    if removed.is_none() {
-        if let Some(other_path) = other_scope_path
-            && other_path != target_path
-            && let Ok(other_root) = read_mcp_root_map(other_path)
-            && mcp_servers_map(&other_root).is_some_and(|m| m.contains_key(name))
-        {
+        if removed.is_none() {
+            if let Some(other_path) = other_scope_path
+                && other_path != target_path
+                && let Ok(other_root) = read_mcp_root_map(other_path)
+                && mcp_servers_map(&other_root).is_some_and(|m| m.contains_key(name))
+            {
+                return Err(format!(
+                    "MCP server `{name}` not found in {} scope ({}), but exists in {} ({}); {}",
+                    target_scope.as_str(),
+                    target_path.display(),
+                    match target_scope {
+                        McpScope::Global => "project",
+                        McpScope::Project => "global",
+                    },
+                    other_path.display(),
+                    scope_hint(target_scope)
+                ));
+            }
             return Err(format!(
-                "MCP server `{name}` not found in {} scope ({}), but exists in {} ({}); {}",
+                "MCP server `{name}` not found in {} scope ({})",
                 target_scope.as_str(),
-                target_path.display(),
-                match target_scope {
-                    McpScope::Global => "project",
-                    McpScope::Project => "global",
-                },
-                other_path.display(),
-                scope_hint(target_scope)
+                target_path.display()
             ));
         }
-        return Err(format!(
-            "MCP server `{name}` not found in {} scope ({})",
-            target_scope.as_str(),
-            target_path.display()
-        ));
-    }
 
-    write_mcp_root_map_atomic(target_path, &root)?;
+        write_mcp_root_map_atomic(target_path, &root)?;
 
-    let mut warnings = Vec::new();
-    if target_scope == McpScope::Global
-        && let Some(project_path) = other_scope_path
-        && project_path != target_path
-        && let Ok(project_root) = read_mcp_root_map(project_path)
-        && let Some(entry) = mcp_servers_map(&project_root).and_then(|m| m.get(name))
-        && is_override_only_value(entry)
-    {
-        warnings.push(format!(
-            "dangling project override-only entry `{name}` remains in {} and will cause a load error; remove it with `mizar mcp remove -l {name}`",
-            project_path.display()
-        ));
-    }
+        let mut warnings = Vec::new();
+        if target_scope == McpScope::Global
+            && let Some(project_path) = other_scope_path
+            && project_path != target_path
+            && let Ok(project_root) = read_mcp_root_map(project_path)
+            && let Some(entry) = mcp_servers_map(&project_root).and_then(|m| m.get(name))
+            && is_override_only_value(entry)
+        {
+            warnings.push(format!(
+                "dangling project override-only entry `{name}` remains in {} and will cause a load error; remove it with `mizar mcp remove -l {name}`",
+                project_path.display()
+            ));
+        }
 
-    Ok(RemoveMcpResult {
-        path: target_path.to_path_buf(),
-        warnings,
+        Ok(RemoveMcpResult {
+            path: target_path.to_path_buf(),
+            warnings,
+        })
     })
 }
 
@@ -589,61 +715,68 @@ pub fn set_mcp_enabled(
 ) -> Result<SetEnabledResult, String> {
     validate_server_name(name)?;
 
-    let mut root = read_mcp_root_map(target_path)?;
-    if let Some(servers) = root.get_mut("mcpServers").and_then(Value::as_object_mut)
-        && let Some(entry) = servers.get_mut(name)
-    {
-        let obj = entry.as_object_mut().ok_or_else(|| {
-            format!(
-                "{}: MCP server `{name}` must be a JSON object",
+    with_config_locks(
+        target_path,
+        other_scope_path,
+        target_scope == McpScope::Project,
+        || {
+            let mut root = read_mcp_root_map(target_path)?;
+            if let Some(servers) = root.get_mut("mcpServers").and_then(Value::as_object_mut)
+                && let Some(entry) = servers.get_mut(name)
+            {
+                let obj = entry.as_object_mut().ok_or_else(|| {
+                    format!(
+                        "{}: MCP server `{name}` must be a JSON object",
+                        target_path.display()
+                    )
+                })?;
+                obj.insert("enabled".into(), Value::Bool(enabled));
+                write_mcp_root_map_atomic(target_path, &root)?;
+                return Ok(SetEnabledResult {
+                    path: target_path.to_path_buf(),
+                    created_override: false,
+                    enabled,
+                });
+            } else if root.contains_key("mcpServers") && !root["mcpServers"].is_object() {
+                return Err(format!(
+                    "{}: `mcpServers` must be a JSON object",
+                    target_path.display()
+                ));
+            }
+
+            if let Some(other_path) = other_scope_path
+                && other_path != target_path
+                && let Ok(other_root) = read_mcp_root_map(other_path)
+                && mcp_servers_map(&other_root).is_some_and(|m| m.contains_key(name))
+            {
+                if target_scope == McpScope::Project {
+                    // Mirror `RawMcpEntry::is_override_only` so project toggles don't duplicate command/url/secrets.
+                    let servers = ensure_mcp_servers_mut(&mut root, target_path)?;
+                    let mut override_obj = Map::new();
+                    override_obj.insert("enabled".into(), Value::Bool(enabled));
+                    servers.insert(name.to_string(), Value::Object(override_obj));
+                    write_mcp_root_map_atomic(target_path, &root)?;
+                    return Ok(SetEnabledResult {
+                        path: target_path.to_path_buf(),
+                        created_override: true,
+                        enabled,
+                    });
+                }
+                return Err(format!(
+                    "MCP server `{name}` not found in global scope ({}), but exists in project ({}); {}",
+                    target_path.display(),
+                    other_path.display(),
+                    scope_hint(target_scope)
+                ));
+            }
+
+            Err(format!(
+                "MCP server `{name}` not found in {} scope ({})",
+                target_scope.as_str(),
                 target_path.display()
-            )
-        })?;
-        obj.insert("enabled".into(), Value::Bool(enabled));
-        write_mcp_root_map_atomic(target_path, &root)?;
-        return Ok(SetEnabledResult {
-            path: target_path.to_path_buf(),
-            created_override: false,
-            enabled,
-        });
-    } else if root.contains_key("mcpServers") && !root["mcpServers"].is_object() {
-        return Err(format!(
-            "{}: `mcpServers` must be a JSON object",
-            target_path.display()
-        ));
-    }
-
-    if let Some(other_path) = other_scope_path
-        && other_path != target_path
-        && let Ok(other_root) = read_mcp_root_map(other_path)
-        && mcp_servers_map(&other_root).is_some_and(|m| m.contains_key(name))
-    {
-        if target_scope == McpScope::Project {
-            // Mirror `RawMcpEntry::is_override_only` so project toggles don't duplicate command/url/secrets.
-            let servers = ensure_mcp_servers_mut(&mut root, target_path)?;
-            let mut override_obj = Map::new();
-            override_obj.insert("enabled".into(), Value::Bool(enabled));
-            servers.insert(name.to_string(), Value::Object(override_obj));
-            write_mcp_root_map_atomic(target_path, &root)?;
-            return Ok(SetEnabledResult {
-                path: target_path.to_path_buf(),
-                created_override: true,
-                enabled,
-            });
-        }
-        return Err(format!(
-            "MCP server `{name}` not found in global scope ({}), but exists in project ({}); {}",
-            target_path.display(),
-            other_path.display(),
-            scope_hint(target_scope)
-        ));
-    }
-
-    Err(format!(
-        "MCP server `{name}` not found in {} scope ({})",
-        target_scope.as_str(),
-        target_path.display()
-    ))
+            ))
+        },
+    )
 }
 
 pub fn find_dangling_project_overrides(
