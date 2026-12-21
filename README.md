@@ -104,7 +104,7 @@ cargo run -p mizar-tui --bin mizar -- --mock --read-only
 
 ### Lean Tools, Background Jobs, MCP & QuickJS `codemode`
 - `MinimalCoding` exposes `read`, `bash`, `edit`, and `write` by default (keeping `grep` and `find` dormant until requested or in `--read-only`).
-- **Session-scoped background jobs (`mizar-jobs`)**: `bash` and `job.wait` take `timeoutMs` in milliseconds. `bash` supports `allowFailure`, `background: true`, and `yieldMs`, paired with the `job` tool (`list` / `status` / `read` / `wait` with literal `match` & steer interruption / `kill`). See [`docs/background-jobs.md`](docs/background-jobs.md).
+- **Session-scoped background jobs (`mizar-jobs`)**: `bash` and `job.wait` take `timeoutMs` in milliseconds. `bash` supports `allowFailure`, `background: true`, and `yieldMs`, paired with the `job` tool (`list` / `status` / `read` / `wait` with literal `match` & steer interruption / `kill`).
 - **MCP & on-demand `codemode`**: Connect stdio and Streamable HTTP/SSE MCP servers (including resources) via `mcp.json`, discover lazily via BM25 `tool_search`, or chain/filter tools inside an isolated `rquickjs` sandbox (`api()`, `print()`, `console.log()`, transactional `store()`/`load()`, and structured failure receipts with archived logs).
 
 ### Terminal-Native Workbench & Built-In Profiler
@@ -141,7 +141,6 @@ Mizar enforces two strict compile-time dependency firewalls across its **34 crat
   - [`docs/plugins.md`](docs/plugins.md) — Complete 34-crate manifest, service contracts & config reference
   - [`docs/cordis-paradigm.md`](docs/cordis-paradigm.md) — Cordis formal invariants (`arXiv:2608.25512`) & source mapping
   - [`docs/plugin-development.md`](docs/plugin-development.md) — Native Rust Cordis plugin authoring & replacement guide
-  - [`docs/background-jobs.md`](docs/background-jobs.md) — Session-scoped background job runtime design
   - [`docs/stories.md`](docs/stories.md) — Black-box user stories for real-terminal and binary acceptance
 - **TypeScript SDK**: [`sdk/ts/`](sdk/ts/) (`@mizar/sdk`, zero runtime dependencies, published as `mizar-sdk-<tag>.tgz` on GitHub Releases)
 - **Contributing & Verification**: See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`AGENTS.md`](AGENTS.md). Before opening a PR, run the workspace static gates:

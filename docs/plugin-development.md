@@ -405,7 +405,7 @@ fn build_stats_tool(default_workspace: PathBuf, max_files: usize) -> ToolDefinit
 | `EVENT_TOOLS_RESULT` (`"tools/result"`) | `mizar-tools` | `emit` | `&ToolResultEvent` | 只读审计工具执行结果 |
 | `EVENT_AGENT_PREPARE_TURN` (`"agent/prepare-turn"`) | `mizar-agent-loop` | `serial` | `AgentPrepareTurnEvent` → `Option<()>` | 回合开始前预处理用户输入（如 `IdleSeal` 闲置自动封段、`/<skill>` 展开） |
 | `EVENT_AGENT_PRE_STEP` (`"agent/pre-step"`) | `mizar-agent-loop` | `serial` | `AgentPreStepEvent` → `Option<()>` | 每步发模型前注入上下文、去重清理、交接水位引导、`@` 提及展开 |
-| `EVENT_AGENT_REQUEST` (`"agent/request"`) | `mizar-agent-loop` | `serial` | `AgentRequestEvent` → `Option<()>` | 请求发往模型前追加上下文。异步任务完成时通过信箱投递，详见[会话信箱](inbox-and-wakeup.md) |
+| `EVENT_AGENT_REQUEST` (`"agent/request"`) | `mizar-agent-loop` | `serial` | `AgentRequestEvent` → `Option<()>` | 请求发往模型前追加上下文。异步任务完成时通过信箱投递 |
 | `EVENT_AGENT_POST_TOOLS` (`"agent/post-tools"`) | `mizar-agent-loop` | `serial` | `AgentPostToolsEvent` → `Option<()>` | 单步工具批次落盘后的原子收口（`mizar-handoff` 封段交接、`RepeatToolGuardPlugin` 步级空转检测与提醒） |
 | `EVENT_AGENT_INBOX_INSERTED` / `CLAIMED` / `DISCARDED` (`"agent/inbox-*"`) | `mizar-agent-loop` | `emit` | 对应 `AgentInbox*Event` | 追踪会话信箱投递、写入上下文与撤回/取消（如 `mizar-jobs` 打断 `job.wait` 并按用户消息重置唤醒预算） |
 | `EVENT_AGENT_CONTEXT_OVERFLOW` (`"agent/context-overflow"`) | `mizar-agent-loop` | `serial` | `AgentContextOverflowEvent` → `Option<bool>` | 捕获上下文溢出并尝试恢复（返回 `Some(true)` 触发本步重试） |

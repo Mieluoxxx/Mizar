@@ -89,7 +89,7 @@ HTTP 传输实现收敛在 `mizar-llm-http`，其余协议与路由插件运行�
 
 ### 4.1 核心编码工具集
 
-Bash 的后台执行、日志续读与会话清理见[后台任务设计](background-jobs.md)。`mizar-jobs` 提供 `"jobs"` 服务与 `job` 工具，随 `coding` feature 的可写编码模式装配；`--read-only` 不装配，Bridge 的 `coding` 模式显式挂载一次。
+`mizar-jobs` 提供 `"jobs"` 服务与 `job` 工具，随 `coding` feature 的可写编码模式装配；`--read-only` 不装配，Bridge 的 `coding` 模式显式挂载一次。
 
 | Crate | 插件结构体 | 插件名 | 注册工具 | `inject` | 作用 | 内部 Crate 依赖 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -176,7 +176,7 @@ ToolRuntime 通过代次绑定的 watch 发布命名空间，MCP 每个服务独
 
 | Crate | 插件 / 服务结构体 | 插件名 / 提供服务 | 作用 | 运行时服务依赖（`inject`） | 内部 Crate 依赖 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`mizar-agent-loop`** | `AgentLoop` | `"AgentLoop"` / 提供 `"agentLoop"` | **Agent 主循环**：管理[会话信箱](inbox-and-wakeup.md)的 `next_step` 与 `next_turn`，统一处理 `inject`、`steer`、`followup`、维护互斥和按宿主策略自动唤醒。串联「记录用户输入 → 拼装提示词与历史 → 流式调模型 → 执行工具并写回会话 → 直到最终回答」，同一步内重试首字前或仅有思考的瞬时断流，通过 `agent/retry` 通知客户端清理草稿；overflow 交接恢复后按 `session_id` 刷新系统提示词与声明工具；直调工具强制校验当前步公布白名单并独立统计各工具真实耗时（`duration_ms`）；`max_steps` 默认 `None` 不限步数，靠模型收敛、重复守卫与 `CancellationToken` 终止 | `["llm", "tools", "sessions", "systemPrompt"]` | `cordis`、`mizar-llm`、`mizar-llm-retry`、`mizar-session`、`mizar-system-prompt`、`mizar-tools` |
+| **`mizar-agent-loop`** | `AgentLoop` | `"AgentLoop"` / 提供 `"agentLoop"` | **Agent 主循环**：管理会话信箱的 `next_step` 与 `next_turn`，统一处理 `inject`、`steer`、`followup`、维护互斥和按宿主策略自动唤醒。串联「记录用户输入 → 拼装提示词与历史 → 流式调模型 → 执行工具并写回会话 → 直到最终回答」，同一步内重试首字前或仅有思考的瞬时断流，通过 `agent/retry` 通知客户端清理草稿；overflow 交接恢复后按 `session_id` 刷新系统提示词与声明工具；直调工具强制校验当前步公布白名单并独立统计各工具真实耗时（`duration_ms`）；`max_steps` 默认 `None` 不限步数，靠模型收敛、重复守卫与 `CancellationToken` 终止 | `["llm", "tools", "sessions", "systemPrompt"]` | `cordis`、`mizar-llm`、`mizar-llm-retry`、`mizar-session`、`mizar-system-prompt`、`mizar-tools` |
 | **`mizar-trajectory`** | `TrajectoryRuntime` + `RepeatToolGuardPlugin` | `"trajectory"`（服务）/ `"repeat-tool-guard"` | **轨迹观测运行时与步级空转守卫**：基于 `mizar-trajectory-core` 模型与检测器提供 `"trajectory"` 服务，订阅会话与 `agent/*` 事件实时采集 `TraceEvent`（广播 `trajectory/anomaly`），支持结构化 `TrajectoryExport`（`mizar exec --trace-out` / `MIZAR_TRACE_OUT`）与可选 `{export_dir}/{session_id}.jsonl` 落盘；`RepeatToolGuardPlugin` 挂载在 `agent/post-tools`（`priority = 20`，位于 `mizar-handoff` 之后），单步所有工具结果落盘后按优先级统一检测同类报错连击、精确重复调用与 `A -> B -> A -> B` 步级振荡，以带冷却与单轮上限的 `ContextNotice`（`<system-reminder>`）提醒模型调整策略，遇 `handoff` 封段自动清零 | 无（全部通过事件订阅接入） | `cordis`、`mizar-agent-loop`、`mizar-llm`、`mizar-session`、`mizar-tools`、`mizar-trajectory-core` |
 
 ---
