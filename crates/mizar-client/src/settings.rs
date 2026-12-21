@@ -570,14 +570,17 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
                 PluginOrigin::Configured => ui_text("自定义", "custom"),
             };
             let mut comps = Vec::new();
+            if !p.js_tools.is_empty() || !p.js_events.is_empty() {
+                comps.push(format!("js({})", p.js_tools.len()));
+            }
             if p.skills_mounted {
-                comps.push("skills");
+                comps.push("skills".to_string());
             }
             if !p.mcp_servers.is_empty() {
-                comps.push("mcp");
+                comps.push("mcp".to_string());
             }
             if !p.hooks_events.is_empty() {
-                comps.push("hooks");
+                comps.push("hooks".to_string());
             }
             let mut parts = vec![origin.to_string()];
             if !comps.is_empty() {

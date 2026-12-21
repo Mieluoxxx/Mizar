@@ -374,6 +374,7 @@ impl LoadedMizarConfig {
         if let Some(dst) = spine.plugins.as_mut() {
             dst.workspace = spine.workspace.clone();
             dst.global_plugins_dir = self.global_dir.as_ref().map(|d| d.join("plugins"));
+            dst.settings_path = self.settings_path.clone();
             dst.include_global_plugins = !self.isolated;
             if let Some(pl) = &self.settings.plugins {
                 apply_if_some(&mut dst.enabled, pl.enabled);
@@ -389,6 +390,7 @@ impl LoadedMizarConfig {
                     apply_opt_clone(&mut entry.skills, &filter.skills);
                     apply_opt_clone(&mut entry.mcp, &filter.mcp);
                     apply_opt_clone(&mut entry.hooks, &filter.hooks);
+                    apply_opt_clone(&mut entry.js, &filter.js);
                 }
             }
         }

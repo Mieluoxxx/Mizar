@@ -274,6 +274,7 @@ impl ActionCtx<'_> {
         let mut pl_cfg = PluginsConfig {
             workspace: self.config.workspace.clone(),
             global_plugins_dir: loaded.global_dir.as_ref().map(|d| d.join("plugins")),
+            settings_path: self.config.settings_path.clone(),
             enabled: true,
             include_project_plugins: true,
             include_global_plugins: !loaded.isolated,
@@ -298,6 +299,7 @@ impl ActionCtx<'_> {
                         skills: filter.skills,
                         mcp: filter.mcp,
                         hooks: filter.hooks,
+                        js: filter.js,
                     },
                 );
             }

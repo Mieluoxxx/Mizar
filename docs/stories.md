@@ -803,3 +803,15 @@ flowchart TD
   2. 同名技能下 `<project>/.agents/skills/demo`（rank `200`）胜过项目插件（rank `280`），并产生警告级遮蔽日志与 `ShadowedSkill` 记录。
   3. `PreToolUse` 返回 `allow` 时仍经过人工审批（不跳过 `Ask`）；`deny` 直接短路；`{}` 与非 0 退出码均记为失败警告；`UserPromptSubmit` 任一 `deny` 拒收请求且丢弃当次全部 `additional_context`，不留空回合且不永久暂停会话，Bridge `turn.run` 收到带匹配 `runId` 的 `agent.turn_end`（`reason: "error"`、`errorDetail.code: "agent.prompt_denied"`）与 `agent.status: "idle"`，`turn.followup` 收到 `agent.inbox_discarded`（`reason: "hook_denied"`）；`UserPromptSubmit` 或 `prepare-turn` 期间取消时，已出队但未落盘的 `TurnMode::Inbox` 消息按 `keep_inbox` 语义归还到 `next_turn` 队首并发送 `agent.inbox_deferred`（`keep_inbox=false` 或会话关闭时发送 `agent.inbox_discarded`），且后续发送的 `second` 不会丢失或越过 `first`；hook 执行期间到达的并发插话严格排在原始消息之后落盘；后台子进程继承输出管道时 hook 仍按超时上限回收；`PostToolUse` 收到脱敏后结果与 `tool_profile`（`bash` 前台为 `shell`、`write`/`edit` 为 `file.modify`、`mcp` 为 `mcp`；`read`/`grep`/`find` 不发射 profile），跳过 `blocked` 与 `nested`；`Stop` 在双段步窗口锁下受连续上限保护且不丢失竞态 steer；hook 子进程环境中不存在 `OPENAI_API_KEY` 等宿主机敏感变量。
   4. `revoke` + `/reload` 仅撤销该项目来源句柄，不影响全局插件、其他 MCP 源或 `mizar-acp` 的隔离会话 MCP；`PluginManager` 通过 `try_inject` 响应式等待可选的 `skills` / `mcp` / `hooks` 服务就绪，重复启动不因并发装配顺序遗漏组件且禁用任一可选模块时不阻塞启动；插件注册的 Direct MCP 服务在 `mizar exec` 首轮请求前纳入 `wait_for_initial_catalog` 就绪等待；插件注册的默认 `Codemode` / `Deferred` MCP 服务写入 `<mcp_servers>` 系统提示段（`codemode` 默认激活且不可禁用）；无冲突的特殊字符 MCP 服务名保持 `mcp__<sanitized>`（如 `foo.bar` → `mcp__foo_bar`），仅在实际冲突时按确定性顺序优先保留规范名并为冲突方追加 `_<6位摘要>`，若摘要名仍被占用则继续追加 `_2`、`_3`……直到唯一。
+
+### S40. QuickJS 运行时插件与 `plugin_manage` 热挂载（Agent / Computer Use）
+
+- **前置**：使用隔离 `MIZAR_HOME` 与临时工作区，在 `~/.mizar/plugins/demo-js/` 写入 `plugin.json`（含 `"name": "demo-js"`、`"entry": "index.js"`）与 `index.js`（`export default { tools: [...], events: { "agent/user-prompt-submit": ..., "tools/pre-execute": ..., "tools/post-execute": ... } }`）。
+- **操作**：
+  1. 调用 `plugin_manage({ action: "validate", path: "~/.mizar/plugins/demo-js" })`，故意先写一段语法错误或不支持的事件名，修正后再次 `validate`。
+  2. 调用 `plugin_manage({ action: "reload" })` 与 `plugin_manage({ action: "list" })`，随后直接调用插件注册的新工具（并在其中通过 `ctx.tools.read` 读工作区文件）。
+  3. 在 TUI `/settings` 的 `[插件]` Tab 查看 `demo-js` 的 `js(1)` 标记并切换关闭/重新启用；再将同类插件放到项目 `.mizar/plugins/proj-js/`，未 `mizar trust approve` 时检查不会被挂载。
+- **验收**：
+  1. `validate` 在隔离 `rquickjs` 沙箱中拦截语法错误、非法工具名、路径穿越及不支持的事件名，返回清晰错误；修正后返回 `jsTools` 与 `jsEvents` 清单。
+  2. `reload` 后新工具立即可调用，`ctx.tools.<name>` 经由 `ToolRuntime::execute_nested` 执行并受审批与权限约束；三类事件按约定生效（`deny` 拦截、`context`/`note` 附加），异常或超时仅记错误日志而不崩溃主进程。
+  3. `/settings` `[插件]` Tab 显示 `js(N)` 组件并支持热卸载/启用且写回 `settings.json` 的 `plugins.disabledPlugins`；项目级 `entry` 脚本纳入 SHA-256 信任门控，未信任或修改后均跳过挂载。
