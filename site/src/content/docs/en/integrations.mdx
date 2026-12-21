@@ -60,7 +60,7 @@ mizar bridge --tools-mode coding -C /path/to/workspace
 `@mizar/sdk` (`sdk/ts/`, zero runtime dependencies) ships with every GitHub Release as `mizar-sdk-v<version>.tgz`. It wraps all 32 RPCs, 23 typed events (`BridgeEventMap`), `onUnexpectedExit`, and a SHA-256-verified binary downloader. `runTurnAndWait` / `resumeTurnAndWait` wait for the `agent.turn_end` matching the explicit response `runId`; observe wakeup turns through the event stream.
 
 ```sh title="Install @mizar/sdk and download the matching mizar binary"
-pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.4.1/mizar-sdk-v0.4.1.tgz
+pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.4.2/mizar-sdk-v0.4.2.tgz
 pnpm exec mizar-sdk install
 ```
 
