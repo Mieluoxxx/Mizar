@@ -38,6 +38,16 @@ fn expand_for_origin(
 fn is_sensitive_env_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     const EXACT: &[&str] = &[
+        "API_KEY",
+        "APIKEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIALS",
+        "PRIVATE_KEY",
+        "ACCESS_KEY",
+        "NETRC",
         "SSH_AUTH_SOCK",
         "KUBECONFIG",
         "GOOGLE_APPLICATION_CREDENTIALS",
@@ -65,12 +75,20 @@ fn is_sensitive_env_name(name: &str) -> bool {
     ];
     const SUFFIXES: &[&str] = &[
         "_API_KEY",
+        "_APIKEY",
         "_TOKEN",
         "_SECRET",
         "_PASSWORD",
         "_PASSWD",
         "_ACCESS_KEY",
         "_PRIVATE_KEY",
+        "_AUTH_KEY",
+        "_SESSION_KEY",
+        "_SIGNING_KEY",
+        "_SECRET_KEY",
+        "_MASTER_KEY",
+        "_ENCRYPTION_KEY",
+        "_CLIENT_SECRET",
         "_COOKIE",
         "_CREDENTIAL",
         "_CREDENTIALS",
