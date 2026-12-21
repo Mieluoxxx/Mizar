@@ -1,3 +1,5 @@
+pub mod edit;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -177,6 +179,7 @@ pub struct LoadedMcpEntry {
     pub config: McpServerConfig,
     pub source: String,
     pub origin: McpConfigOrigin,
+    pub override_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -260,16 +263,14 @@ pub fn load_mcp_file(
             config: cfg,
             source: path.display().to_string(),
             origin,
+            override_source: None,
         });
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(entries)
 }
 
-pub(crate) fn load_mcp_config_with_global(
-    workspace: &Path,
-    global_dir: Option<&Path>,
-) -> LoadedMcpConfig {
+pub fn load_mcp_config_with_global(workspace: &Path, global_dir: Option<&Path>) -> LoadedMcpConfig {
     let mut map: HashMap<String, LoadedMcpEntry> = HashMap::new();
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
@@ -308,6 +309,7 @@ pub(crate) fn load_mcp_config_with_global(
                     {
                         if raw_entry.enabled == Some(false) {
                             existing.config.enabled = false;
+                            existing.override_source = Some(path.display().to_string());
                             if raw_entry.has_non_disable_fields() {
                                 warnings.push(format!(
                                     "{}: project entry for global MCP server `{name}` applied enabled=false only; ignored override fields",
@@ -337,6 +339,7 @@ pub(crate) fn load_mcp_config_with_global(
                             config: cfg,
                             source: path.display().to_string(),
                             origin,
+                            override_source: None,
                         },
                     );
                 }
