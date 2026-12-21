@@ -109,17 +109,33 @@ jobs:
           toolchain: ${{ steps.rust-version.outputs.channel }}
           targets: ${{ matrix.target }}
 
+      - name: Configure sccache
+        if: env.MINI != 'true'
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Set build optimization env
+        if: env.MINI != 'true'
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+
       - name: Rust cache
         if: env.MINI != 'true'
         uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
+          cache-targets: false
 
       - name: Build release binary
         if: env.MINI != 'true'
         env:
           MIZAR_VERSION: ${{ needs.prepare.outputs.version }}
         run: cargo build --release --locked --target "${{ matrix.target }}" -p mizar-tui --bin mizar
+
+      - name: Show sccache stats
+        if: ${{ env.MINI != 'true' && !cancelled() }}
+        run: sccache --show-stats || true
 
       - name: Verify built binary
         if: env.MINI != 'true'
@@ -155,20 +171,15 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  release:
-    needs: [prepare, build]
+  sdk-ts:
+    needs: prepare
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ needs.prepare.outputs.tag }}
-
-      - name: Download build artifacts
-        uses: actions/download-artifact@v8
-        with:
-          pattern: dist-*
-          path: release-assets
-          merge-multiple: true
 
       - uses: pnpm/action-setup@v6
         with:
@@ -197,6 +208,29 @@ jobs:
           mkdir -p release-assets
           pkg_name=$(cd sdk/ts && npm pack --pack-destination ../../release-assets | tail -n 1)
           mv "release-assets/${pkg_name}" "release-assets/mizar-sdk-${TAG}.tgz"
+
+      - name: Upload @mizar/sdk archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-sdk-ts
+          path: release-assets/mizar-sdk-*.tgz
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: [prepare, build, sdk-ts]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ needs.prepare.outputs.tag }}
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: release-assets
+          merge-multiple: true
 
       - name: Prepare checksums and installer
         run: |

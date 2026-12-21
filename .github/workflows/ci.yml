@@ -83,26 +83,11 @@ jobs:
           toolchain: ${{ steps.rust-version.outputs.channel }}
           components: rustfmt
 
-      - name: Configure sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-
-      - name: Set build optimization env
-        run: |
-          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
-          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-
       - name: Architecture lint
         run: python3 scripts/lint-arch.py
 
       - name: Format check
         run: cargo fmt --all -- --check
-
-      - name: Check agent spine without default features
-        run: cargo check --locked -p mizar-agent-spine --no-default-features --all-targets
 
   clippy:
     needs: changes
@@ -127,10 +112,6 @@ jobs:
           toolchain: ${{ steps.rust-version.outputs.channel }}
           components: clippy
 
-      - name: Install Linux fast linker (mold)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y mold clang
-
       - name: Configure sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
@@ -139,15 +120,22 @@ jobs:
           echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
           echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
           echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold -C split-debuginfo=unpacked" >> "$GITHUB_ENV"
-          fi
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
 
       - name: Clippy check
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Check agent spine without default features
+        if: runner.os == 'Linux'
+        run: cargo check --locked -p mizar-agent-spine --no-default-features --all-targets
+
+      - name: Show sccache stats
+        if: ${{ !cancelled() }}
+        run: sccache --show-stats || true
 
   sdk-ts:
     needs: changes
