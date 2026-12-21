@@ -769,3 +769,22 @@ flowchart TD
 - 在父会话中用 `/resume <子会话 ID>` 尝试切入子会话，确认提示拒绝、父会话仍可收发消息。用同一 ID 启动 TUI、exec 或 ACP 恢复均应失败。重启后从父会话的 `/agents` 向已完成的子代理追问，确认历史保留。检查已取消、失败、没有结束记录的子会话分别显示已取消、失败、已中断。
 - 在 A 中设置 `/schedule 3s 检查结果` 并启动子代理，切到 B。B 不收到 A 的上下文，会话列表显示 A 的待领取数。切回后消费各一次。再用 `/schedule every 10s 整理进度`，按 Esc 中断当前生成，等待超过两个周期。暂停期间无新请求，空输入按 Enter 恢复原轮并领取一条提醒。取消计划后不再触发。
 - 在配置里禁用 `subagent`、`schedule` 并执行 `/reload`，确认旧任务已清理且无法启动新任务。恢复设置后重新加载，再用面板、命令和模型工具分别创建任务。退出后不再触发，重启不恢复计时器。
+
+## S52. `mizar mcp` CLI 管理、脱敏展示与连通性探测（独立 Agent）
+
+- **前置条件**：准备临时工作区与独立 `MIZAR_HOME`（含带未知顶层字段与兄弟条目的 `mcp.json`、以及指向真实目标文件的 symlink `mcp.json`）。
+- **操作步骤**：
+  1. 用 `mizar mcp add` 添加 stdio（含 `--env SECRET=s1`、`--cwd`、`-- <cmd> [args...]`）与 HTTP 服务（含 `--url`、`--header "X-Api-Key: k1"`、`--bearer-token-env-var MISSING_TOKEN`、`--exposure deferred`），再尝试同名无 `--force` 添加、加 `--force` 覆盖、以及同时传入 `--url` 和 `-- <cmd>` 或 `--bearer-token-env-var` 叠加 `Authorization` header。
+  2. 分别添加 `foo.bar` 与 `foo_bar`（同文件及跨 global/project scope），再分别添加 `foo-bar` 与 `foo_bar`。
+  3. 对全局服务执行 `mizar mcp disable -l <name>`，再用 `mizar mcp list` 和 `mizar mcp list --json` 查看状态与来源；随后不带 `-l` 执行 `mizar mcp remove <name>`，再执行 `mizar mcp list` 与 `mizar mcp remove -l <name>`。
+  4. 对损坏的 JSON 文件执行 `add`，对指向目标文件的 symlink `mcp.json` 执行 `add` 并检查权限位（Unix）。
+  5. 执行 `mizar mcp list --probe`（包含一个可握手的最小 stdio MCP 脚本、一个已禁用服务和一个必然失败的服务），以及 `mizar mcp list --probe --json`；再添加一个 `timeoutMs: 80` 但首包延迟约 250ms 的 stdio 服务，分别不传 `--timeout-ms` 和传 `--timeout-ms 600` 执行 `mizar mcp list --probe --json`。
+  6. 并发启动 10 个 `mizar mcp add` 进程写入不同名称的服务；将项目 `.mizar` 软链到 `$MIZAR_HOME` 后执行全局/项目 `add`、`disable -l`、`remove`；将项目 `.mizar` 设为只读后执行全局 `add`/`disable`/`enable`/`remove`；再尝试写入 `https://`、`https://localhost:invalid` 和 `https://example.com/${`。
+- **可观测结果**：
+  1. 未知顶层字段与兄弟条目原样保留；同名无 `--force` 返回退出码 1，`--force` 覆盖成功；冲突参数组合被 clap（退出码 2）或校验（退出码 1）拒绝；未设置的 `MISSING_TOKEN` 打印 `${VAR}` 展开为空串的警告。
+  2. `foo.bar` 与 `foo_bar` 因同映到 `mcp__foo_bar` 被拒绝（含跨 scope）；`foo-bar` 与 `foo_bar` 共存成功。
+  3. `disable -l` 在项目配置写入精简 override-only `{ "enabled": false }`，`list` 标明 `global + project override` 且文本与 `--json` 均将 `env` / `headers` 值脱敏为 `*****`；删除全局条目时提示悬空 override-only 条目，随后 `list` 报错误并返回 1，执行 `remove -l` 后恢复正常。
+  4. 损坏 JSON 拒绝覆盖并报错；symlink 本身未被替换且写入落到目标文件，含 `env` / `headers` 时目标文件权限为 `0o600`。
+  5. `--probe` 跳过禁用服务，成功服务返回工具数，失败服务返回退出码 1；`--probe --json` 的 stdout 仍为干净可解析的 JSON（无日志污染）。延迟服务默认按 `80ms` 超时失败，传 `--timeout-ms 600` 后可同步覆盖内部请求超时并探测成功。
+  6. 10 次并发 `add` 全部成功且最终 `mcp.json` 完整保留全部 10 个服务无丢失；软链接共享 `.mizar` 目录无自死锁且不误报跨 scope 提示；只读项目 `.mizar` 下仍可修改全局配置且不在项目目录创建 `.mcp.json.lock`；`https://`、`https://localhost:invalid` 和未闭合占位符均被拒绝并返回退出码 1。
+

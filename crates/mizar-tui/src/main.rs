@@ -1,4 +1,5 @@
 mod cli;
+mod mcp_cli;
 use cli::{Cli, Command, ExecArgs, Launch};
 use cordis::{Context, Service};
 use mizar_agent_spine::{
@@ -99,6 +100,7 @@ async fn dispatch(cli: Cli) -> i32 {
                 Err(e) => return usage(e),
             }
         }
+        Some(Command::Mcp(args)) => return mcp_cli::run(args).await,
         Some(Command::Update {
             version,
             force,

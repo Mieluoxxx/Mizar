@@ -1,8 +1,11 @@
-use clap::{Args, Parser, Subcommand};
+use clap::{ArgGroup, Args, Parser, Subcommand};
 use mizar_acp::{AcpApprovalMode, AcpCliConfig};
 use mizar_agent_spine::{CliLlmOverride, host::HostOptions, resolve_default_sessions_dir};
 use mizar_bridge::{BridgeCliConfig, BridgeToolsMode};
 use mizar_llm::ReasoningEffort;
+use mizar_mcp::config::{
+    McpExposure, McpProtocol, edit::validate_env_pair, edit::validate_header_pair,
+};
 use mizar_tools_coding::CodingToolsPreset;
 use mizar_tui::{
     ResumeTarget, ThemePreset,
@@ -35,6 +38,7 @@ pub enum Command {
     Exec(Box<ExecArgs>),
     Bridge(BridgeArgs),
     Acp(AcpArgs),
+    Mcp(McpArgs),
     Update {
         #[arg(short='v', long, value_parser=release_version)]
         version: Option<String>,
@@ -190,6 +194,182 @@ pub struct AcpArgs {
     pub version: bool,
 }
 
+#[derive(Args)]
+pub struct McpArgs {
+    #[command(subcommand)]
+    pub action: McpCommand,
+}
+
+#[derive(Subcommand)]
+pub enum McpCommand {
+    #[command(about = "Add or update an MCP server configuration")]
+    Add(Box<McpAddArgs>),
+    #[command(about = "Remove an MCP server from the selected scope")]
+    Remove(McpTargetArgs),
+    #[command(about = "List configured MCP servers (optionally probe connectivity)")]
+    List(McpListArgs),
+    #[command(about = "Enable an MCP server in the selected scope")]
+    Enable(McpTargetArgs),
+    #[command(about = "Disable an MCP server in the selected scope")]
+    Disable(McpTargetArgs),
+}
+
+#[derive(Args)]
+#[command(group(
+    ArgGroup::new("transport")
+        .required(true)
+        .args(["url", "command"])
+))]
+pub struct McpAddArgs {
+    #[arg(value_parser = nonempty)]
+    pub name: String,
+    #[arg(
+        short = 'l',
+        long,
+        help = "Write to project .mizar/mcp.json instead of global config"
+    )]
+    pub local: bool,
+    #[arg(short = 'C', long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(
+        short = 'f',
+        long,
+        help = "Overwrite an existing server with the same name"
+    )]
+    pub force: bool,
+    #[arg(long, value_parser = nonempty)]
+    pub url: Option<String>,
+    #[arg(
+        long = "header",
+        value_name = "HEADER",
+        requires = "url",
+        conflicts_with = "command",
+        value_parser = parse_header_kv,
+        help = "HTTP header as 'Key: Value' or 'KEY=VALUE' (repeatable)"
+    )]
+    pub headers: Vec<(String, String)>,
+    #[arg(
+        long = "bearer-token-env-var",
+        value_name = "ENV_VAR",
+        requires = "url",
+        conflicts_with = "command",
+        value_parser = parse_env_var_name,
+        help = "Set Authorization: Bearer ${ENV_VAR} header"
+    )]
+    pub bearer_token_env_var: Option<String>,
+    #[arg(
+        long = "env",
+        value_name = "KEY=VALUE",
+        conflicts_with = "url",
+        value_parser = parse_env_kv,
+        help = "Environment variable for stdio server (repeatable)"
+    )]
+    pub env: Vec<(String, String)>,
+    #[arg(long, conflicts_with = "url")]
+    pub cwd: Option<PathBuf>,
+    #[arg(long, value_parser = mcp_exposure_parser)]
+    pub exposure: Option<McpExposure>,
+    #[arg(long)]
+    pub description: Option<String>,
+    #[arg(long)]
+    pub timeout_ms: Option<NonZeroU64>,
+    #[arg(long, value_parser = mcp_protocol_parser)]
+    pub protocol: Option<McpProtocol>,
+    #[arg(last = true, value_name = "COMMAND")]
+    pub command: Vec<String>,
+}
+
+#[derive(Args)]
+pub struct McpTargetArgs {
+    #[arg(value_parser = nonempty)]
+    pub name: String,
+    #[arg(
+        short = 'l',
+        long,
+        help = "Target project .mizar/mcp.json instead of global config"
+    )]
+    pub local: bool,
+    #[arg(short = 'C', long)]
+    pub workspace: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct McpListArgs {
+    #[arg(short = 'C', long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+    #[arg(
+        long,
+        help = "Connect to enabled servers to verify handshake and tool count"
+    )]
+    pub probe: bool,
+    #[arg(long, requires = "probe")]
+    pub timeout_ms: Option<NonZeroU64>,
+}
+
+fn mcp_exposure_parser(raw: &str) -> Result<McpExposure, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "codemode" => Ok(McpExposure::Codemode),
+        "deferred" => Ok(McpExposure::Deferred),
+        "direct" => Ok(McpExposure::Direct),
+        "hidden" => Ok(McpExposure::Hidden),
+        other => Err(format!(
+            "invalid --exposure \"{other}\": expected codemode, deferred, direct, or hidden"
+        )),
+    }
+}
+
+fn mcp_protocol_parser(raw: &str) -> Result<McpProtocol, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(McpProtocol::Auto),
+        "2026-07-28" | "stateless" => Ok(McpProtocol::Stateless),
+        other => Err(format!(
+            "invalid --protocol \"{other}\": expected auto or 2026-07-28"
+        )),
+    }
+}
+
+fn parse_header_kv(raw: &str) -> Result<(String, String), String> {
+    // Split on whichever delimiter appears first so values like `Bearer abc=` or URLs with `:` stay intact.
+    let colon = raw.find(':');
+    let eq = raw.find('=');
+    let idx = match (colon, eq) {
+        (Some(c), Some(e)) => c.min(e),
+        (Some(c), None) => c,
+        (None, Some(e)) => e,
+        (None, None) => return Err("expected header in 'Key: Value' or 'KEY=VALUE' form".into()),
+    };
+    let key = raw[..idx].trim();
+    let value = raw[idx + 1..].trim();
+    validate_header_pair(key, value)?;
+    Ok((key.to_string(), value.to_string()))
+}
+
+fn parse_env_kv(raw: &str) -> Result<(String, String), String> {
+    let Some((key, value)) = raw.split_once('=') else {
+        return Err("expected environment variable in 'KEY=VALUE' form".into());
+    };
+    validate_env_pair(key, value)?;
+    Ok((key.to_string(), value.to_string()))
+}
+
+fn parse_env_var_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return Err("environment variable name must be non-empty".into());
+    };
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return Err(format!(
+            "invalid environment variable name `{name}`: expected [A-Za-z_][A-Za-z0-9_]*"
+        ));
+    }
+    Ok(name.to_string())
+}
+
 fn preset_parser(raw: &str) -> Result<CodingToolsPreset, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "minimal" | "minimal-coding" => Ok(CodingToolsPreset::MinimalCoding),
@@ -222,7 +402,7 @@ fn theme(s: &str) -> Result<ThemePreset, String> {
 fn effort(s: &str) -> Result<ReasoningEffort, String> {
     serde_json::from_value(s.to_lowercase().into()).map_err(|e| e.to_string())
 }
-fn workspace(path: Option<PathBuf>) -> Result<PathBuf, String> {
+pub(crate) fn workspace(path: Option<PathBuf>) -> Result<PathBuf, String> {
     let path = path
         .or_else(|| {
             std::env::var_os("WORKSPACE")
