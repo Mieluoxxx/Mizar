@@ -89,7 +89,7 @@ pub struct UiSettings {
     pub interaction_mode: Option<String>,
     pub show_thinking: Option<bool>,
     pub verbose_expanded: Option<bool>,
-    pub show_diagnostics: Option<bool>,
+    pub log_level: Option<String>,
     pub side_panel_open: Option<bool>,
     pub mouse_capture: Option<bool>,
     pub approval_mode: Option<String>,
@@ -335,7 +335,7 @@ impl SettingsConfig {
             overlay_opt(&mut dst.interaction_mode, ui.interaction_mode);
             overlay_opt(&mut dst.show_thinking, ui.show_thinking);
             overlay_opt(&mut dst.verbose_expanded, ui.verbose_expanded);
-            overlay_opt(&mut dst.show_diagnostics, ui.show_diagnostics);
+            overlay_opt(&mut dst.log_level, ui.log_level);
             overlay_opt(&mut dst.side_panel_open, ui.side_panel_open);
             overlay_opt(&mut dst.mouse_capture, ui.mouse_capture);
             if !dst

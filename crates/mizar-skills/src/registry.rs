@@ -474,9 +474,14 @@ impl SkillRegistry {
             for entry in all_candidates {
                 let name = entry.candidate.summary.name.clone();
                 if let Some(winner) = winners.get(&name) {
+                    if winner.candidate.summary.path.is_some()
+                        && winner.candidate.summary.path == entry.candidate.summary.path
+                    {
+                        continue;
+                    }
                     let winner_source = winner.candidate.summary.source.as_str().to_string();
                     let shadowed_source = entry.candidate.summary.source.as_str().to_string();
-                    self.ctx.logger_named("skills").warn(format!(
+                    self.ctx.logger_named("skills").info(format!(
                         "skill \"{name}\" from {shadowed_source} ignored because {winner_source} has higher priority"
                     ));
                     shadowed.push(ShadowedSkill {

@@ -373,7 +373,10 @@ impl ActionCtx<'_> {
             self.app.verbose_expanded = verbose_expanded;
             self.app.refresh_transcript_layout();
         }
-        self.app.show_diagnostics = ui.and_then(|ui| ui.show_diagnostics).unwrap_or(false);
+        self.app.log_level = ui
+            .and_then(|ui| ui.log_level.as_deref())
+            .and_then(mizar_client_core::UiLogFilter::parse)
+            .unwrap_or_default();
         let side_panel_open =
             ui.and_then(|ui| ui.side_panel_open).unwrap_or(false) && self.app.features.side_panel;
         if self.app.side_panel.open != side_panel_open {

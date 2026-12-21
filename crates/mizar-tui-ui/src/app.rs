@@ -119,7 +119,7 @@ pub struct AppState {
     pub interaction_mode: mizar_client_core::InteractionMode,
     pub show_thinking: bool,
     pub verbose_expanded: bool,
-    pub show_diagnostics: bool,
+    pub log_level: mizar_client_core::UiLogFilter,
     pub approval_mode: ApprovalMode,
     pub always_allowed_tools: HashSet<String>,
 
@@ -202,7 +202,7 @@ impl AppState {
             interaction_mode: Default::default(),
             show_thinking: true,
             verbose_expanded: false,
-            show_diagnostics: false,
+            log_level: Default::default(),
             approval_mode: ApprovalMode::Auto,
             always_allowed_tools: HashSet::new(),
             viewport: ViewportState::default(),

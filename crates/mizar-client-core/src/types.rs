@@ -273,6 +273,41 @@ pub struct SessionPickerItem {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UiLogFilter {
+    Off,
+    #[default]
+    Error,
+    Warn,
+}
+
+impl UiLogFilter {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Error, Self::Warn];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Error => "error",
+            Self::Warn => "warn",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let normalized = value.trim().to_ascii_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.as_str() == normalized)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => ui_text("隐藏全部", "Off"),
+            Self::Error => ui_text("仅错误", "Errors only"),
+            Self::Warn => ui_text("告警与错误", "Warnings & errors"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum InteractionMode {
     #[default]
     CopyFriendly,
@@ -342,6 +377,8 @@ impl SettingEntry {
                         InteractionMode::parse(v)
                             .map(InteractionMode::label)
                             .unwrap_or(v)
+                    } else if self.key == "ui.logLevel" {
+                        UiLogFilter::parse(v).map(UiLogFilter::label).unwrap_or(v)
                     } else {
                         v
                     };

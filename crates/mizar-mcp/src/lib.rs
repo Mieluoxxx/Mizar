@@ -249,7 +249,7 @@ fn assign_namespaces_in(
                     suffix += 1;
                 }
             };
-            logger.warn(format!(
+            logger.info(format!(
                 "MCP server `{name}` namespace `{base}` collides with another server; using `{candidate}`"
             ));
             candidate
@@ -633,7 +633,7 @@ impl McpManager {
         let config_errors = std::mem::take(&mut loaded.errors);
         if !config_errors.is_empty() {
             for err in &config_errors {
-                self.logger().warn(err.clone());
+                self.logger().error(err.clone());
             }
             return Ok(McpReloadReport {
                 statuses: self.statuses(),
@@ -853,7 +853,7 @@ impl McpManager {
                     && !self.is_closing_or_closed()
                 {
                     self.logger()
-                        .warn(format!("MCP server `{}` failed: {err}", entry.name));
+                        .error(format!("MCP server `{}` failed: {err}", entry.name));
                     if let Some(st) = self.statuses.lock().unwrap().get_mut(&entry.name) {
                         st.state = McpConnectionState::Failed(err);
                     }
@@ -1507,7 +1507,7 @@ impl Service for McpManager {
             ctx.logger_named("mcp").warn(warning);
         }
         for error in loaded.errors.drain(..) {
-            ctx.logger_named("mcp").warn(error);
+            ctx.logger_named("mcp").error(error);
         }
         let logger = ctx.logger_named("mcp");
         let mut assigned_namespaces = HashMap::new();
