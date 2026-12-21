@@ -298,11 +298,11 @@ impl UiLogFilter {
             .find(|mode| mode.as_str() == normalized)
     }
 
-    pub fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
-            Self::Off => ui_text("隐藏全部", "Off"),
-            Self::Error => ui_text("仅错误", "Errors only"),
-            Self::Warn => ui_text("告警与错误", "Warnings & errors"),
+            Self::Off => "hidden",
+            Self::Error => "error",
+            Self::Warn => "warn",
         }
     }
 }
