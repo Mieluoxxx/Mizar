@@ -14,8 +14,8 @@ pub use plugin::{
     SkillsConfig, SkillsPlugin, extract_skill_gestures, list_workspace_skills,
 };
 pub use registry::{
-    EVENT_SKILLS_CHANGE, SkillProvider, SkillProviderSettings, SkillRegistry, SkillRegistryConfig,
-    SkillsContextExt,
+    EVENT_SKILLS_CHANGE, ShadowedSkill, SkillProvider, SkillProviderSettings, SkillRegistry,
+    SkillRegistryConfig, SkillsContextExt,
 };
 pub use types::{
     BUNDLED_SKILL_RANK, RUNTIME_SKILL_RANK, SkillCandidate, SkillCatalogSnapshot, SkillDefinition,

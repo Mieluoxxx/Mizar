@@ -294,7 +294,7 @@ fn register_gate(app: &Context, denied: Arc<AtomicBool>) -> Result<(), cordis::C
     use cordis::{BoxFuture, Next};
     use mizar_tools::{EVENT_TOOLS_PRE_EXECUTE, PreExecuteDecision, ToolExecution};
     let ctx = app.clone();
-    app.on_waterfall(
+    app.on_waterfall_with(
         EVENT_TOOLS_PRE_EXECUTE,
         move |exec: ToolExecution,
               next: Next<ToolExecution, BoxFuture<'static, PreExecuteDecision>>| {
@@ -306,6 +306,10 @@ fn register_gate(app: &Context, denied: Arc<AtomicBool>) -> Result<(), cordis::C
             } else {
                 next.call(exec)
             }
+        },
+        cordis::EventOptions {
+            priority: mizar_tools::PRIORITY_PRE_EXECUTE_APPROVAL,
+            ..Default::default()
         },
     )?;
     Ok(())

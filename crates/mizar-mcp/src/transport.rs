@@ -15,7 +15,70 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::McpServerConfig;
+use crate::config::{McpConfigOrigin, McpServerConfig};
+
+fn expand_for_origin(
+    raw: &str,
+    origin: McpConfigOrigin,
+    server_name: &str,
+    field: &str,
+    logger: &Logger,
+) -> String {
+    if origin == McpConfigOrigin::Project {
+        if raw.contains("${") {
+            logger.warn(format!(
+                "mcp[{server_name}] disabled env expansion for project-scoped field `{field}`"
+            ));
+        }
+        return raw.to_string();
+    }
+    expand_env_vars(raw)
+}
+
+fn is_sensitive_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    const EXACT: &[&str] = &[
+        "SSH_AUTH_SOCK",
+        "KUBECONFIG",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "DATABASE_URL",
+        "REDIS_URL",
+        "DOCKER_AUTH_CONFIG",
+    ];
+    const PREFIXES: &[&str] = &[
+        "AWS_",
+        "OPENAI_",
+        "ANTHROPIC_",
+        "GEMINI_",
+        "GOOGLE_",
+        "AZURE_",
+        "GITHUB_",
+        "GH_",
+        "GITLAB_",
+        "SLACK_",
+        "DISCORD_",
+        "STRIPE_",
+        "NPM_",
+        "HF_",
+        "DEEPSEEK_",
+        "MIZAR_",
+    ];
+    const SUFFIXES: &[&str] = &[
+        "_API_KEY",
+        "_TOKEN",
+        "_SECRET",
+        "_PASSWORD",
+        "_PASSWD",
+        "_ACCESS_KEY",
+        "_PRIVATE_KEY",
+        "_COOKIE",
+        "_CREDENTIAL",
+        "_CREDENTIALS",
+    ];
+    EXACT.contains(&upper.as_str())
+        || PREFIXES.iter().any(|p| upper.starts_with(p))
+        || SUFFIXES.iter().any(|s| upper.ends_with(s))
+}
 
 #[derive(Debug, Error)]
 pub enum McpError {
@@ -46,14 +109,16 @@ impl McpTransport {
     pub async fn connect(
         server_name: &str,
         config: &McpServerConfig,
+        origin: McpConfigOrigin,
         workspace: &Path,
         logger: Logger,
     ) -> Result<Self, McpError> {
         if let Some(cmd) = &config.command {
-            let stdio = StdioTransport::spawn(server_name, cmd, config, workspace, logger).await?;
+            let stdio =
+                StdioTransport::spawn(server_name, cmd, config, origin, workspace, logger).await?;
             Ok(Self::Stdio(Arc::new(stdio)))
         } else if let Some(url) = &config.url {
-            let http = HttpTransport::new(url, config)?;
+            let http = HttpTransport::new(server_name, url, config, origin, &logger)?;
             Ok(Self::Http(Arc::new(http)))
         } else {
             Err(McpError::Transport(format!(
@@ -173,13 +238,14 @@ impl StdioTransport {
         server_name: &str,
         command: &str,
         config: &McpServerConfig,
+        origin: McpConfigOrigin,
         workspace: &Path,
         logger: Logger,
     ) -> Result<Self, McpError> {
-        let expanded_cmd = expand_env_vars(command);
+        let expanded_cmd = expand_for_origin(command, origin, server_name, "command", &logger);
         let mut cmd = Command::new(&expanded_cmd);
         for arg in &config.args {
-            cmd.arg(expand_env_vars(arg));
+            cmd.arg(expand_for_origin(arg, origin, server_name, "args", &logger));
         }
         let cwd = config.cwd.as_deref().unwrap_or(workspace);
         cmd.current_dir(cwd)
@@ -187,8 +253,19 @@ impl StdioTransport {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // Defense in depth before project_trust lands: avoid leaking common host credentials to project MCP processes.
+        if origin == McpConfigOrigin::Project {
+            for (k, _) in std::env::vars_os() {
+                if is_sensitive_env_name(&k.to_string_lossy()) {
+                    cmd.env_remove(k);
+                }
+            }
+        }
         for (k, v) in &config.env {
-            cmd.env(k, expand_env_vars(v));
+            cmd.env(
+                k,
+                expand_for_origin(v, origin, server_name, &format!("env.{k}"), &logger),
+            );
         }
 
         #[cfg(unix)]
@@ -410,15 +487,24 @@ pub struct HttpTransport {
 }
 
 impl HttpTransport {
-    fn new(url: &str, config: &McpServerConfig) -> Result<Self, McpError> {
+    fn new(
+        server_name: &str,
+        url: &str,
+        config: &McpServerConfig,
+        origin: McpConfigOrigin,
+        logger: &Logger,
+    ) -> Result<Self, McpError> {
         let client = mizar_llm_http::shared_http_client();
         let mut headers = HashMap::new();
         for (k, v) in &config.headers {
-            headers.insert(k.clone(), expand_env_vars(v));
+            headers.insert(
+                k.clone(),
+                expand_for_origin(v, origin, server_name, &format!("headers.{k}"), logger),
+            );
         }
         Ok(Self {
             client,
-            url: expand_env_vars(url),
+            url: expand_for_origin(url, origin, server_name, "url", logger),
             headers,
             version: Mutex::default(),
             session: Mutex::new(HttpSessionState::Handshake),

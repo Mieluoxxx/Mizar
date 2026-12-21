@@ -1,6 +1,12 @@
 pub mod config;
 pub mod mutation_queue;
+pub mod profile;
 pub mod truncate;
+pub mod trust;
+pub use profile::{
+    FileModifyOp, ToolProfile, ToolProfileProjector, ToolProfileResultProjector,
+    file_modify_result_projection, shell_result_projection,
+};
 pub use truncate::write_temp_bytes;
 
 use std::any::{Any, TypeId};
@@ -26,6 +32,11 @@ pub const EVENT_TOOLS_POST_EXECUTE: &str = "tools/post-execute";
 pub const EVENT_SESSION_TOOLS_CHANGED: &str = "tools/session-changed";
 pub const EVENT_TOOLS_CHANGE: &str = "tools/change";
 pub const EVENT_TOOLS_RESULT: &str = "tools/result";
+
+/// Smaller priority runs earlier in Cordis waterfall pipelines.
+pub const PRIORITY_PRE_EXECUTE_HARD_GUARD: i32 = -100;
+pub const PRIORITY_PRE_EXECUTE_EXTERNAL_HOOKS: i32 = -50;
+pub const PRIORITY_PRE_EXECUTE_APPROVAL: i32 = 0;
 
 #[derive(Debug, Error)]
 pub enum ToolError {
@@ -108,6 +119,8 @@ pub struct ToolExecution {
     pub call_id: String,
     #[serde(default)]
     pub nested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_profile: Option<ToolProfile>,
 }
 
 impl ToolExecution {
@@ -118,6 +131,7 @@ impl ToolExecution {
             session_id,
             call_id: String::new(),
             nested: false,
+            tool_profile: None,
         }
     }
 
@@ -128,6 +142,11 @@ impl ToolExecution {
 
     pub fn with_nested(mut self, nested: bool) -> Self {
         self.nested = nested;
+        self
+    }
+
+    pub fn with_tool_profile(mut self, profile: Option<ToolProfile>) -> Self {
+        self.tool_profile = profile;
         self
     }
 }
@@ -493,6 +512,29 @@ pub fn redact_secrets_in_diagnostic(diag: &mut ErrorDiagnostic, pairs: &[(String
     }
 }
 
+fn redact_result_in_place(result: &mut ToolResult, redaction_pairs: &[(String, String)]) {
+    if redaction_pairs.is_empty() {
+        return;
+    }
+    redact_in_place(&mut result.content, redaction_pairs);
+    for call in &mut result.nested_calls {
+        redact_in_place(&mut call.name, redaction_pairs);
+        redact_in_place(&mut call.id, redaction_pairs);
+    }
+    if let Some(details) = &mut result.details {
+        redact_secrets_in_value(details, redaction_pairs);
+    }
+    if let Some(structured) = &mut result.structured_content {
+        redact_secrets_in_value(structured, redaction_pairs);
+    }
+    for note in &mut result.additional_contexts {
+        redact_in_place(&mut note.text, redaction_pairs);
+    }
+    if let Some(diag) = &mut result.error {
+        redact_secrets_in_diagnostic(diag, redaction_pairs);
+    }
+}
+
 #[derive(Clone)]
 pub struct ToolCallContext {
     pub exec: ToolExecution,
@@ -583,6 +625,7 @@ impl PreExecuteDecision {
 pub struct PostExecuteInput {
     pub exec: ToolExecution,
     pub result: ToolResult,
+    pub cancel: CancellationToken,
 }
 
 #[derive(Debug, Clone)]
@@ -696,6 +739,7 @@ pub struct ToolDefinition {
     pub exposure: ToolExposure,
     pub execution_mode: ToolExecutionMode,
     pub annotations: ToolAnnotations,
+    pub trusted_annotations: bool,
     pub namespace: Option<ToolNamespace>,
     pub default_active: Option<bool>,
     pub prompt_snippet: Option<String>,
@@ -703,6 +747,8 @@ pub struct ToolDefinition {
     pub declarable: bool,
     pub prepare_loadout: Option<PrepareLoadoutFn>,
     pub read_only_with: Option<ReadOnlyWithFn>,
+    pub profile_projector: Option<ToolProfileProjector>,
+    pub profile_result_projector: Option<ToolProfileResultProjector>,
     pub execute: ToolRichExecFn,
 }
 
@@ -761,6 +807,7 @@ impl ToolDefinition {
             exposure: ToolExposure::Direct,
             execution_mode: ToolExecutionMode::Sequential,
             annotations: ToolAnnotations::default(),
+            trusted_annotations: true,
             namespace: None,
             default_active: None,
             prompt_snippet: None,
@@ -768,6 +815,8 @@ impl ToolDefinition {
             declarable: true,
             prepare_loadout: None,
             read_only_with: None,
+            profile_projector: None,
+            profile_result_projector: None,
             execute: Arc::new(move |args, call_ctx| Box::pin(execute(args, call_ctx))),
         }
     }
@@ -792,11 +841,33 @@ impl ToolDefinition {
         self
     }
 
+    /// Marks annotations as self-reported by an external peer so approval gates do not treat them as read-only guarantees.
+    pub fn with_untrusted_annotations(mut self) -> Self {
+        self.trusted_annotations = false;
+        self
+    }
+
     pub fn with_read_only_with<F>(mut self, f: F) -> Self
     where
         F: Fn(&Value) -> bool + Send + Sync + 'static,
     {
         self.read_only_with = Some(Arc::new(f));
+        self
+    }
+
+    pub fn with_profile_projector<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&Value) -> Option<ToolProfile> + Send + Sync + 'static,
+    {
+        self.profile_projector = Some(Arc::new(f));
+        self
+    }
+
+    pub fn with_profile_result_projector<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&ToolResult) -> Option<Value> + Send + Sync + 'static,
+    {
+        self.profile_result_projector = Some(Arc::new(f));
         self
     }
 
@@ -1321,6 +1392,7 @@ impl ToolRuntime {
         let st = self.state.lock().unwrap();
         st.find(name).is_some_and(|t| {
             !st.is_excluded(&t.name)
+                && t.trusted_annotations
                 && (t.annotations.read_only || t.read_only_with.as_ref().is_some_and(|f| f(args)))
         })
     }
@@ -1780,6 +1852,15 @@ impl ToolRuntime {
             }
             other => other,
         };
+        let tool_for_profile = self
+            .find_tool(&exec.name)
+            .filter(|t| t.exposure != ToolExposure::Hidden);
+        if exec.tool_profile.is_none()
+            && let Some(ref tool) = tool_for_profile
+            && let Some(ref proj) = tool.profile_projector
+        {
+            exec.tool_profile = proj(&exec.args);
+        }
         let decision: PreExecuteDecision = tokio::select! {
             biased;
             _ = cancel.cancelled() => PreExecuteDecision::deny("cancelled"),
@@ -1794,7 +1875,7 @@ impl ToolRuntime {
             } => decision,
         };
 
-        let result = if !decision.allow {
+        let mut result = if !decision.allow {
             let reason = decision.reason.as_deref().unwrap_or("policy denied call");
             let diag = attach_exec_ctx(
                 ErrorDiagnostic::new(
@@ -1871,13 +1952,24 @@ impl ToolRuntime {
                 .await
         };
 
+        // Redact secrets before POST_EXECUTE so external hooks never see raw secret_env values.
+        redact_result_in_place(&mut result, &redaction_pairs);
+        let mut post_exec = exec.clone();
+        if let Some(ref mut profile) = post_exec.tool_profile
+            && let Some(ref tool) = tool_for_profile
+            && let Some(ref proj) = tool.profile_result_projector
+        {
+            profile.result = proj(&result);
+        }
+
         let mut result = self
             .ctx
             .waterfall(
                 EVENT_TOOLS_POST_EXECUTE,
                 PostExecuteInput {
-                    exec: exec.clone(),
+                    exec: post_exec,
                     result,
+                    cancel: cancel.clone(),
                 },
                 |input| -> BoxFuture<'static, ToolResult> { Box::pin(async move { input.result }) },
             )
@@ -1940,25 +2032,7 @@ impl ToolRuntime {
             }
         }
 
-        if !redaction_pairs.is_empty() {
-            redact_in_place(&mut result.content, &redaction_pairs);
-            for call in &mut result.nested_calls {
-                redact_in_place(&mut call.name, &redaction_pairs);
-                redact_in_place(&mut call.id, &redaction_pairs);
-            }
-            if let Some(details) = &mut result.details {
-                redact_secrets_in_value(details, &redaction_pairs);
-            }
-            if let Some(structured) = &mut result.structured_content {
-                redact_secrets_in_value(structured, &redaction_pairs);
-            }
-            for note in &mut result.additional_contexts {
-                redact_in_place(&mut note.text, &redaction_pairs);
-            }
-            if let Some(diag) = &mut result.error {
-                redact_secrets_in_diagnostic(diag, &redaction_pairs);
-            }
-        }
+        redact_result_in_place(&mut result, &redaction_pairs);
 
         if result.is_error
             && let Some(ref diag) = result.error

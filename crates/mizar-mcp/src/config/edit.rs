@@ -835,9 +835,24 @@ pub fn set_mcp_enabled(
         target_scope == McpScope::Project,
         || {
             let mut root = read_mcp_root_map(target_path)?;
+            let exists_in_other = other_scope_path
+                .filter(|other_path| !same_config_path(other_path, target_path))
+                .and_then(|other_path| read_mcp_root_map(other_path).ok())
+                .is_some_and(|other_root| {
+                    mcp_servers_map(&other_root).is_some_and(|m| m.contains_key(name))
+                });
             if let Some(servers) = root.get_mut("mcpServers").and_then(Value::as_object_mut)
                 && let Some(entry) = servers.get_mut(name)
             {
+                if target_scope == McpScope::Project
+                    && enabled
+                    && exists_in_other
+                    && is_override_only_value(entry)
+                {
+                    return Err(format!(
+                        "project config cannot enable global MCP server `{name}` (only `enabled: false` narrowing is allowed); remove the project override with `mizar mcp remove -l {name}` or enable globally without `-l`"
+                    ));
+                }
                 let obj = entry.as_object_mut().ok_or_else(|| {
                     format!(
                         "{}: MCP server `{name}` must be a JSON object",
@@ -860,20 +875,24 @@ pub fn set_mcp_enabled(
 
             if let Some(other_path) = other_scope_path
                 && !same_config_path(other_path, target_path)
-                && let Ok(other_root) = read_mcp_root_map(other_path)
-                && mcp_servers_map(&other_root).is_some_and(|m| m.contains_key(name))
+                && exists_in_other
             {
                 if target_scope == McpScope::Project {
-                    // Mirror `RawMcpEntry::is_override_only` so project toggles don't duplicate command/url/secrets.
+                    if enabled {
+                        return Err(format!(
+                            "project config cannot enable global MCP server `{name}` (only `enabled: false` narrowing is allowed); enable globally without `-l`"
+                        ));
+                    }
+                    // Mirror security narrowing: project toggles on global entries only write `enabled: false`.
                     let servers = ensure_mcp_servers_mut(&mut root, target_path)?;
                     let mut override_obj = Map::new();
-                    override_obj.insert("enabled".into(), Value::Bool(enabled));
+                    override_obj.insert("enabled".into(), Value::Bool(false));
                     servers.insert(name.to_string(), Value::Object(override_obj));
                     write_mcp_root_map_atomic(target_path, &root)?;
                     return Ok(SetEnabledResult {
                         path: target_path.to_path_buf(),
                         created_override: true,
-                        enabled,
+                        enabled: false,
                     });
                 }
                 return Err(format!(

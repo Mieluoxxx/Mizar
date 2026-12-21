@@ -1,0 +1,22 @@
+[package]
+name = "mizar-hooks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Agent Plugins 1.1 跨进程 Hooks Broker 插件（隔离执行、最小环境变量、超时进程组清理与五生命周期事件聚合）"
+
+[lints]
+workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dependencies]
+cordis = { workspace = true }
+mizar-agent-loop = { workspace = true }
+mizar-tools = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "time"] }
+tokio-util = { workspace = true }

@@ -1234,7 +1234,7 @@ impl Service for HandoffRuntime {
             let guards = Arc::clone(&self.file_guards);
             let c_pre = ctx.clone();
             register_effect(&ctx, "handoff.pre-execute-guard", || {
-                ctx.on_waterfall(
+                ctx.on_waterfall_with(
                     EVENT_TOOLS_PRE_EXECUTE,
                     move |exec: ToolExecution,
                           next: Next<ToolExecution, BoxFuture<'static, PreExecuteDecision>>| {
@@ -1249,6 +1249,10 @@ impl Service for HandoffRuntime {
                             }
                             next.call(exec).await
                         }) as BoxFuture<'static, PreExecuteDecision>
+                    },
+                    cordis::EventOptions {
+                        priority: mizar_tools::PRIORITY_PRE_EXECUTE_HARD_GUARD,
+                        ..Default::default()
                     },
                 )
             })?;

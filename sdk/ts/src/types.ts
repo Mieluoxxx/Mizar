@@ -490,7 +490,11 @@ export type InboxMessageSource =
   | "user"
   | { plugin: { kind: string; summary: string | null } };
 
-export type InboxDiscardReason = "removed" | "cancelled" | "session_closed";
+export type InboxDiscardReason =
+  | "removed"
+  | "cancelled"
+  | "session_closed"
+  | "hook_denied";
 
 export interface AgentInboxInsertedEvent {
   sessionId: string;

@@ -298,8 +298,15 @@ async fn probe_entry(mut entry: LoadedMcpEntry, ws: PathBuf, timeout_ms: u64) ->
     logger.set_silent();
     let inner_cancel = cancel.clone();
     let fut = async move {
-        let client =
-            McpClient::connect(&entry.name, &entry.config, &ws, logger, &inner_cancel).await?;
+        let client = McpClient::connect(
+            &entry.name,
+            &entry.config,
+            entry.origin,
+            &ws,
+            logger,
+            &inner_cancel,
+        )
+        .await?;
         let has_resources = client.has_resources;
         let tools_res = client.list_all_tools(&inner_cancel).await;
         client.close().await;
@@ -413,7 +420,7 @@ async fn run_list(args: McpListArgs) -> i32 {
         ));
     }
 
-    let mut all_warnings = Vec::new();
+    let mut all_warnings = loaded.warnings.clone();
     let mut per_entry_warnings: HashMap<String, Vec<String>> = HashMap::new();
     for entry in &loaded.entries {
         if entry.config.enabled {

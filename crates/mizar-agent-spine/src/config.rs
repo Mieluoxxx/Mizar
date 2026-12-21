@@ -358,5 +358,39 @@ impl LoadedMizarConfig {
                 apply_if_some(&mut tool_search.default_limit, ts.default_limit);
             }
         }
+
+        #[cfg(feature = "hooks")]
+        if let Some(hk) = &self.settings.hooks
+            && let Some(dst) = spine.hooks.as_mut()
+        {
+            apply_if_some(&mut dst.enabled, hk.enabled);
+            apply_if_some(&mut dst.timeout_ms, hk.timeout_ms);
+            apply_if_some(&mut dst.max_stdout_bytes, hk.max_stdout_bytes);
+            apply_if_some(&mut dst.max_stderr_bytes, hk.max_stderr_bytes);
+            apply_if_some(&mut dst.run_nested_tool_calls, hk.run_nested_tool_calls);
+        }
+
+        #[cfg(feature = "plugins")]
+        if let Some(dst) = spine.plugins.as_mut() {
+            dst.workspace = spine.workspace.clone();
+            dst.global_plugins_dir = self.global_dir.as_ref().map(|d| d.join("plugins"));
+            dst.include_global_plugins = !self.isolated;
+            if let Some(pl) = &self.settings.plugins {
+                apply_if_some(&mut dst.enabled, pl.enabled);
+                apply_if_some(&mut dst.include_project_plugins, pl.include_project_plugins);
+                apply_if_some(&mut dst.include_global_plugins, pl.include_global_plugins);
+                settings::push_unique(&mut dst.extra_paths, pl.extra_paths.iter().cloned());
+                settings::push_unique(
+                    &mut dst.disabled_plugins,
+                    pl.disabled_plugins.iter().cloned(),
+                );
+                for (id, filter) in &pl.component_filters {
+                    let entry = dst.component_filters.entry(id.clone()).or_default();
+                    apply_opt_clone(&mut entry.skills, &filter.skills);
+                    apply_opt_clone(&mut entry.mcp, &filter.mcp);
+                    apply_opt_clone(&mut entry.hooks, &filter.hooks);
+                }
+            }
+        }
     }
 }

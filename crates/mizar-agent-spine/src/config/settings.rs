@@ -120,6 +120,38 @@ fn deserialize_wake_limit<'de, D: serde::Deserializer<'de>>(
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
+pub struct HooksSettings {
+    pub enabled: Option<bool>,
+    pub timeout_ms: Option<u64>,
+    pub max_stdout_bytes: Option<usize>,
+    pub max_stderr_bytes: Option<usize>,
+    pub run_nested_tool_calls: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PluginComponentFilterSettings {
+    pub skills: Option<bool>,
+    pub mcp: Option<bool>,
+    pub hooks: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PluginsSettings {
+    pub enabled: Option<bool>,
+    pub include_project_plugins: Option<bool>,
+    pub include_global_plugins: Option<bool>,
+    #[serde(default)]
+    pub extra_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub disabled_plugins: Vec<String>,
+    #[serde(default)]
+    pub component_filters: std::collections::BTreeMap<String, PluginComponentFilterSettings>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct SettingsConfig {
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
@@ -141,6 +173,8 @@ pub struct SettingsConfig {
     pub handoff: Option<HandoffSettings>,
     pub jobs: Option<JobsSettings>,
     pub session_title: Option<SessionTitleSettings>,
+    pub hooks: Option<HooksSettings>,
+    pub plugins: Option<PluginsSettings>,
     pub ui: Option<UiSettings>,
 }
 
@@ -261,6 +295,44 @@ impl SettingsConfig {
             overlay_opt(&mut dst.enabled, st.enabled);
             overlay_opt(&mut dst.model, st.model);
             overlay_opt(&mut dst.thinking_level, st.thinking_level);
+        });
+        overlay_nested(&mut self.hooks, other.hooks, |dst, hk| {
+            if dst.enabled != Some(false) {
+                overlay_opt(&mut dst.enabled, hk.enabled);
+            }
+            overlay_opt(&mut dst.timeout_ms, hk.timeout_ms);
+            overlay_opt(&mut dst.max_stdout_bytes, hk.max_stdout_bytes);
+            overlay_opt(&mut dst.max_stderr_bytes, hk.max_stderr_bytes);
+            if dst.run_nested_tool_calls != Some(false) {
+                overlay_opt(&mut dst.run_nested_tool_calls, hk.run_nested_tool_calls);
+            }
+        });
+        overlay_nested(&mut self.plugins, other.plugins, |dst, pl| {
+            if dst.enabled != Some(false) {
+                overlay_opt(&mut dst.enabled, pl.enabled);
+            }
+            if dst.include_project_plugins != Some(false) {
+                overlay_opt(&mut dst.include_project_plugins, pl.include_project_plugins);
+            }
+            if dst.include_global_plugins != Some(false) {
+                overlay_opt(&mut dst.include_global_plugins, pl.include_global_plugins);
+            }
+            push_unique(&mut dst.extra_paths, pl.extra_paths);
+            dst.disabled_plugins.extend(pl.disabled_plugins);
+            dst.disabled_plugins =
+                normalize_disabled_plugins(std::mem::take(&mut dst.disabled_plugins));
+            for (id, incoming) in pl.component_filters {
+                let entry = dst.component_filters.entry(id).or_default();
+                if entry.skills != Some(false) {
+                    overlay_opt(&mut entry.skills, incoming.skills);
+                }
+                if entry.mcp != Some(false) {
+                    overlay_opt(&mut entry.mcp, incoming.mcp);
+                }
+                if entry.hooks != Some(false) {
+                    overlay_opt(&mut entry.hooks, incoming.hooks);
+                }
+            }
         });
         overlay_nested(&mut self.ui, other.ui, |dst, ui| {
             overlay_opt(&mut dst.theme, ui.theme);

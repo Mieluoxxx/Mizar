@@ -1,6 +1,6 @@
 mod cli;
 mod mcp_cli;
-use cli::{Cli, Command, ExecArgs, Launch};
+use cli::{Cli, Command, ExecArgs, Launch, TrustAction};
 use cordis::{Context, Service};
 use mizar_agent_spine::{
     AgentSpinePlugin,
@@ -114,6 +114,8 @@ async fn dispatch(cli: Cli) -> i32 {
             .await
         }
         Some(Command::InstallTools { force, names }) => run_install_tools_cli(force, &names).await,
+        Some(Command::Trust { action, workspace }) => return run_trust_cli(action, workspace),
+        Some(Command::Plugins { workspace }) => return run_plugins_cli(workspace),
         None if cli.input.prompt.is_some() || cli.input.prompt_file.is_some() => {
             return exec(ExecArgs::shortcut(cli.agent, cli.input)).await;
         }
@@ -248,4 +250,177 @@ async fn tui(
         );
     }
     Ok(())
+}
+
+fn resolve_cli_workspace(workspace: Option<std::path::PathBuf>) -> std::path::PathBuf {
+    workspace
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+fn run_trust_cli(action: TrustAction, workspace: Option<std::path::PathBuf>) -> i32 {
+    let ws = resolve_cli_workspace(workspace);
+    let store = mizar_tools::trust::ProjectTrustStore::from_env();
+    let files = mizar_agent_spine::collect_workspace_trust_files(&ws);
+    match action {
+        TrustAction::Status => {
+            let status = store.check(&ws, &files);
+            match status {
+                mizar_tools::trust::TrustStatus::NotRequired => {
+                    println!(
+                        "not-required (no executable .mizar/mcp.json or .mizar/plugins files)"
+                    );
+                    0
+                }
+                mizar_tools::trust::TrustStatus::Trusted(rec) => {
+                    println!("trusted");
+                    println!("root: {}", rec.canonical_root.display());
+                    println!("fingerprint: {}", rec.fingerprint);
+                    for file in rec.approved_files {
+                        println!("  - {file}");
+                    }
+                    0
+                }
+                mizar_tools::trust::TrustStatus::Untrusted {
+                    canonical_root,
+                    fingerprint,
+                    files,
+                } => {
+                    println!("untrusted");
+                    println!("root: {}", canonical_root.display());
+                    println!("fingerprint: {fingerprint}");
+                    for file in files {
+                        println!("  - {file}");
+                    }
+                    1
+                }
+                mizar_tools::trust::TrustStatus::Modified {
+                    canonical_root,
+                    expected,
+                    actual,
+                    files,
+                } => {
+                    println!("modified");
+                    println!("root: {}", canonical_root.display());
+                    println!("expected: {expected}");
+                    println!("actual:   {actual}");
+                    for file in files {
+                        println!("  - {file}");
+                    }
+                    1
+                }
+                mizar_tools::trust::TrustStatus::InvalidStore(err) => {
+                    eprintln!("error: {err}");
+                    1
+                }
+            }
+        }
+        TrustAction::Approve => match store.approve(&ws, &files) {
+            Ok(rec) => {
+                println!("approved: {}", rec.canonical_root.display());
+                println!("fingerprint: {}", rec.fingerprint);
+                for file in rec.approved_files {
+                    println!("  - {file}");
+                }
+                0
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                1
+            }
+        },
+        TrustAction::Revoke => match store.revoke(&ws) {
+            Ok(true) => {
+                println!(
+                    "revoked: {}",
+                    mizar_tools::trust::canonical_project_root(&ws).display()
+                );
+                0
+            }
+            Ok(false) => {
+                println!(
+                    "not-found: {}",
+                    mizar_tools::trust::canonical_project_root(&ws).display()
+                );
+                0
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                1
+            }
+        },
+    }
+}
+
+fn run_plugins_cli(workspace: Option<std::path::PathBuf>) -> i32 {
+    let ws = resolve_cli_workspace(workspace);
+    let trust_store = mizar_tools::trust::ProjectTrustStore::from_env();
+    let trust_files = mizar_agent_spine::collect_workspace_trust_files(&ws);
+    let trust_status = trust_store.check(&ws, &trust_files);
+    println!("workspace trust: {}", trust_status.label());
+
+    let mut found = 0usize;
+    let mut errors = Vec::new();
+    let roots = [
+        (
+            mizar_agent_spine::PluginOrigin::Project,
+            ws.join(mizar_tools::config::CONFIG_DIR_NAME)
+                .join("plugins"),
+        ),
+        (
+            mizar_agent_spine::PluginOrigin::Global,
+            mizar_tools::config::resolve_global_config_dir()
+                .map(|d| d.join("plugins"))
+                .unwrap_or_default(),
+        ),
+    ];
+    for (origin, dir) in roots {
+        if dir.as_os_str().is_empty() || !dir.is_dir() {
+            continue;
+        }
+        for path in mizar_agent_spine::discover_plugin_dirs(&dir) {
+            match mizar_agent_spine::load_bundle(&path, origin) {
+                Ok(bundle) => {
+                    found += 1;
+                    let mut parts = Vec::new();
+                    if bundle.skills_dir.is_some() {
+                        parts.push("skills");
+                    }
+                    if bundle.mcp_file.is_some() {
+                        parts.push("mcp");
+                    }
+                    if bundle.hooks_file.is_some() {
+                        parts.push("hooks");
+                    }
+                    if bundle.has_mizar_ext {
+                        parts.push("dev.mizar");
+                    }
+                    let trust = match origin {
+                        mizar_agent_spine::PluginOrigin::Project => trust_status.label(),
+                        _ => "trusted",
+                    };
+                    let ver = bundle.manifest.version.as_deref().unwrap_or("-");
+                    println!(
+                        "  - {} ({ver}) [{} | {trust} | {}] {}",
+                        bundle.id,
+                        origin.as_str(),
+                        if parts.is_empty() {
+                            "empty".to_string()
+                        } else {
+                            parts.join(",")
+                        },
+                        bundle.root.display()
+                    );
+                }
+                Err(err) => errors.push(err),
+            }
+        }
+    }
+    if found == 0 {
+        println!("(no plugins discovered)");
+    }
+    for err in errors {
+        eprintln!("warning: {err}");
+    }
+    0
 }

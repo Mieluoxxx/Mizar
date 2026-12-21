@@ -435,7 +435,7 @@ impl SubagentRuntime {
         }
 
         // Send as user input so AgentLoop clears any paused state and records the task as the child's turn prompt.
-        let msg = InboxMessage::user(task, Vec::new());
+        let msg = InboxMessage::user(task, Vec::new()).with_internal_delegation(true);
         if let Err(err) = self.agent.followup(&id, msg) {
             self.state.lock().unwrap().workers.remove(&id);
             self.clear_child_tools(&id);
@@ -570,7 +570,7 @@ impl SubagentRuntime {
 
         self.apply_child_tool_policy(&parent.id, id);
         let _ = self.agent.reopen_session(id);
-        let msg = InboxMessage::user(text, Vec::new());
+        let msg = InboxMessage::user(text, Vec::new()).with_internal_delegation(true);
         if let Err(err) = self.agent.followup(id, msg) {
             let mut st = self.state.lock().unwrap();
             if let Some(entry) = st.workers.get_mut(id) {

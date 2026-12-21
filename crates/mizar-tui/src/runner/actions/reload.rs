@@ -74,6 +74,8 @@ impl ActionCtx<'_> {
         self.apply_instructions_reload(&loaded, settings_valid, &mut summary, &mut errors);
         self.apply_model_prompts_reload(&module_changed, &mut summary, &mut errors);
         self.apply_mcp_reload(&module_changed, &mut summary, &mut errors);
+        self.apply_hooks_and_plugins_reload(&loaded, settings_valid, &mut summary, &mut errors)
+            .await;
 
         self.app.revisions.bump_welcome();
         let items = crate::runner::build_settings_entries(self.ctx, self.app);
@@ -692,5 +694,81 @@ impl ActionCtx<'_> {
             let _ = tx.send(LoopClientMsg::Bus(UiEvent::Flash(flash)));
             let _ = tx.send(LoopClientMsg::Bus(UiEvent::ToolsUpdated));
         });
+    }
+
+    async fn apply_hooks_and_plugins_reload(
+        &mut self,
+        loaded: &LoadedMizarConfig,
+        settings_valid: bool,
+        summary: &mut Vec<String>,
+        errors: &mut Vec<String>,
+    ) {
+        if !settings_valid {
+            return;
+        }
+        if let Some(broker) = self.ctx.get::<mizar_agent_spine::HooksBroker>("hooks") {
+            let mut hk_cfg = mizar_agent_spine::HooksConfig::default();
+            if let Some(hk) = &loaded.settings.hooks {
+                if let Some(v) = hk.enabled {
+                    hk_cfg.enabled = v;
+                }
+                if let Some(v) = hk.timeout_ms {
+                    hk_cfg.timeout_ms = v;
+                }
+                if let Some(v) = hk.max_stdout_bytes {
+                    hk_cfg.max_stdout_bytes = v;
+                }
+                if let Some(v) = hk.max_stderr_bytes {
+                    hk_cfg.max_stderr_bytes = v;
+                }
+                if let Some(v) = hk.run_nested_tool_calls {
+                    hk_cfg.run_nested_tool_calls = v;
+                }
+            }
+            broker.set_config(hk_cfg);
+        }
+        if let Some(mgr) = self.ctx.get::<mizar_agent_spine::PluginManager>("plugins") {
+            let mut pl_cfg = mizar_agent_spine::PluginsConfig {
+                workspace: self.config.workspace.clone(),
+                global_plugins_dir: loaded.global_dir.as_ref().map(|d| d.join("plugins")),
+                enabled: true,
+                include_project_plugins: true,
+                include_global_plugins: !loaded.isolated,
+                ..Default::default()
+            };
+            if let Some(pl) = &loaded.settings.plugins {
+                if let Some(v) = pl.enabled {
+                    pl_cfg.enabled = v;
+                }
+                if let Some(v) = pl.include_project_plugins {
+                    pl_cfg.include_project_plugins = v;
+                }
+                if let Some(v) = pl.include_global_plugins {
+                    pl_cfg.include_global_plugins = v;
+                }
+                pl_cfg.extra_paths = pl.extra_paths.clone();
+                pl_cfg.disabled_plugins = pl.disabled_plugins.clone();
+                for (id, filter) in &pl.component_filters {
+                    pl_cfg.component_filters.insert(
+                        id.clone(),
+                        mizar_agent_spine::PluginComponentFilter {
+                            skills: filter.skills,
+                            mcp: filter.mcp,
+                            hooks: filter.hooks,
+                        },
+                    );
+                }
+            }
+            let snap = mgr.reload(Some(pl_cfg)).await;
+            summary.push(ui_format!("插件({})", "plugins({})", snap.plugins.len()));
+            for err in snap.errors {
+                errors.push(format!("plugins: {err}"));
+            }
+            for p in snap.plugins {
+                for err in p.errors {
+                    errors.push(format!("plugin `{}`: {err}", p.id));
+                }
+            }
+        }
     }
 }

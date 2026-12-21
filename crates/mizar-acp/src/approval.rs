@@ -44,7 +44,7 @@ pub fn register_approval_hook(
     registry: ApprovalRegistry,
 ) -> Result<DisposableHandle, CordisError> {
     let ctx_lookup = ctx.clone();
-    ctx.on_waterfall(
+    ctx.on_waterfall_with(
         EVENT_TOOLS_PRE_EXECUTE,
         move |exec: ToolExecution,
               next: Next<ToolExecution, BoxFuture<'static, PreExecuteDecision>>| {
@@ -164,6 +164,10 @@ pub fn register_approval_hook(
                     )),
                 }
             })
+        },
+        cordis::EventOptions {
+            priority: mizar_tools::PRIORITY_PRE_EXECUTE_APPROVAL,
+            ..Default::default()
         },
     )
 }

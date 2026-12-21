@@ -31,9 +31,16 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 pub const EVENT_AGENT_STATUS: &str = "agent/status";
+pub const EVENT_AGENT_SESSION_START: &str = "agent/session-start";
+pub const EVENT_AGENT_USER_PROMPT_SUBMIT: &str = "agent/user-prompt-submit";
+pub const EVENT_AGENT_STOP: &str = "agent/stop";
 pub const EVENT_AGENT_PREPARE_TURN: &str = "agent/prepare-turn";
 pub const EVENT_AGENT_PRE_STEP: &str = "agent/pre-step";
 pub const EVENT_AGENT_POST_TOOLS: &str = "agent/post-tools";
+pub const HOOK_SESSION_START_SOURCE: &str = "hook-session-start";
+pub const HOOK_USER_PROMPT_SOURCE: &str = "hook-user-prompt";
+pub const HOOK_STOP_SOURCE: &str = "hook-stop";
+const MAX_STOP_CONTINUATIONS: usize = 5;
 pub const EVENT_AGENT_CONTEXT_OVERFLOW: &str = "agent/context-overflow";
 pub const EVENT_AGENT_REQUEST: &str = "agent/request";
 pub const EVENT_AGENT_TEXT_DELTA: &str = "agent/text-delta";
@@ -304,6 +311,8 @@ pub struct InboxMessage {
     pub images: Vec<ImageAttachment>,
     pub metadata: Option<Value>,
     pub run_options: Option<RunOptions>,
+    /// True for internal parent-to-child delegations that wake like user messages but are not direct human prompts.
+    pub is_internal_delegation: bool,
 }
 
 impl InboxMessage {
@@ -315,6 +324,7 @@ impl InboxMessage {
             images,
             metadata: None,
             run_options: None,
+            is_internal_delegation: false,
         }
     }
 
@@ -333,6 +343,7 @@ impl InboxMessage {
             images: Vec::new(),
             metadata: None,
             run_options: None,
+            is_internal_delegation: false,
         }
     }
 
@@ -345,6 +356,53 @@ impl InboxMessage {
         self.run_options = run_options;
         self
     }
+
+    pub fn with_internal_delegation(mut self, flag: bool) -> Self {
+        self.is_internal_delegation = flag;
+        self
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HookContextNote {
+    pub source: String,
+    pub text: String,
+}
+
+#[derive(Clone)]
+pub struct AgentSessionStartEvent {
+    pub session: Arc<Session>,
+    pub cancel: CancellationToken,
+    pub contexts: Arc<Mutex<Vec<HookContextNote>>>,
+}
+
+#[derive(Debug, Default)]
+pub struct PromptHookDecision {
+    pub denied_reason: Option<String>,
+    pub contexts: Vec<HookContextNote>,
+}
+
+#[derive(Clone)]
+pub struct AgentUserPromptSubmitEvent {
+    pub session: Arc<Session>,
+    pub input: String,
+    pub is_subagent: bool,
+    pub cancel: CancellationToken,
+    pub decision: Arc<Mutex<PromptHookDecision>>,
+}
+
+#[derive(Debug, Default)]
+pub struct StopHookDecision {
+    pub continue_reasons: Vec<String>,
+}
+
+#[derive(Clone)]
+pub struct AgentStopEvent {
+    pub session: Arc<Session>,
+    pub turn: u64,
+    pub continuation_active: bool,
+    pub cancel: CancellationToken,
+    pub decision: Arc<Mutex<StopHookDecision>>,
 }
 
 fn next_inbox_message_id() -> InboxMessageId {
@@ -383,6 +441,7 @@ pub enum InboxDiscardReason {
     Removed,
     Cancelled,
     SessionClosed,
+    HookDenied,
 }
 
 impl InboxDiscardReason {
@@ -391,6 +450,7 @@ impl InboxDiscardReason {
             Self::Removed => "removed",
             Self::Cancelled => "cancelled",
             Self::SessionClosed => "session_closed",
+            Self::HookDenied => "hook_denied",
         }
     }
 }
@@ -624,6 +684,8 @@ pub enum AgentError {
         session_id: String,
         trace_id: String,
     },
+    #[error("prompt denied by hook: {reason}")]
+    PromptDenied { reason: String, trace_id: String },
     #[error("{source}")]
     Persistence {
         #[source]
@@ -712,6 +774,13 @@ impl ToDiagnostic for AgentError {
                 .with_hint(
                     "Only an unexpectedly interrupted turn with pending context can be resumed.",
                 ),
+            Self::PromptDenied { reason, trace_id } => {
+                ErrorDiagnostic::new("agent.prompt_denied", self.to_string())
+                    .with_trace_id(trace_id.clone())
+                    .with_retryable(false)
+                    .with_ctx("reason", reason.clone())
+                    .with_hint("A UserPromptSubmit hook blocked this request.")
+            }
             Self::Persistence { source, trace_id } => {
                 source.to_diagnostic().with_trace_id(trace_id.clone())
             }
@@ -730,6 +799,7 @@ struct TurnControl {
     cancel: CancellationToken,
     accepting_step: bool,
     aborting: bool,
+    discard_inbox: bool,
 }
 
 enum SlotPhase {
@@ -902,13 +972,8 @@ struct DriverStart {
 }
 
 enum TurnMode {
-    New {
-        text: String,
-    },
-    Inbox {
-        entry: Box<InboxMessage>,
-        backlog: Vec<InboxMessage>,
-    },
+    New { text: String },
+    Inbox { entry: Box<InboxMessage> },
     Resume,
 }
 
@@ -1581,6 +1646,7 @@ impl AgentLoop {
                 cancel: cancel.clone(),
                 accepting_step: true,
                 aborting: false,
+                discard_inbox: false,
             });
             guard.generation
         };
@@ -1837,6 +1903,9 @@ impl AgentLoop {
             guard.paused = true;
             guard.wake_user = false;
             if !keep_inbox {
+                if let SlotPhase::Running(control) = &mut guard.phase {
+                    control.discard_inbox = true;
+                }
                 guard.discard_all(session_id, InboxDiscardReason::Cancelled);
             }
             token
@@ -2262,6 +2331,7 @@ impl AgentLoop {
                 cancel: slot_cancel.clone(),
                 accepting_step: true,
                 aborting: false,
+                discard_inbox: false,
             });
             (guard.generation, slot_cancel)
         };
@@ -2330,6 +2400,56 @@ impl AgentLoop {
             .await;
         lease.close_step_window();
         let Some(mut guard) = guard else {
+            let terminal = match &result {
+                Err(err @ AgentError::PromptDenied { reason, .. }) => Some((
+                    err,
+                    TurnEndReason::Completed,
+                    TurnEndReason::Error {
+                        message: reason.clone(),
+                    },
+                )),
+                Err(err) if err.is_cancelled() => {
+                    Some((err, TurnEndReason::Cancelled, TurnEndReason::Cancelled))
+                }
+                _ => None,
+            };
+            if let Some((err, finish_reason, event_reason)) = terminal {
+                // Release the slot and emit an explicit terminal turn-end event without writing an empty turn trace.
+                let next = self.finish_turn(lease, &session.id, &finish_reason);
+                let mut diag = err
+                    .to_diagnostic()
+                    .sanitized(&mizar_llm::env_secret_values());
+                if let Ok(tools) = self.ctx.tools()
+                    && let Some(cfg) = tools.session_config(&session.id)
+                {
+                    mizar_tools::redact_secrets_in_diagnostic(&mut diag, &cfg.redaction_pairs());
+                }
+                self.ctx.emit(
+                    EVENT_AGENT_TURN_END,
+                    AgentTurnEndEvent {
+                        session: Arc::clone(&session),
+                        turn: 0,
+                        reason: event_reason,
+                        text: String::new(),
+                        steps: 0,
+                        usage: TokenUsage::default(),
+                        last_step_outcome: None,
+                        can_resume: Self::inspect_recoverable_turn(&session).is_some(),
+                        error_detail: Some(diag),
+                        ts_ms: now_millis(),
+                    },
+                );
+                self.ctx.emit(
+                    EVENT_AGENT_STATUS,
+                    AgentStatusEvent {
+                        session: Arc::clone(&session),
+                        status: AgentStatus::Idle,
+                    },
+                );
+                if let Some((service, start)) = next {
+                    self.spawn_driver_start(service, start);
+                }
+            }
             return result;
         };
         // Persist the end trace with the last step. Observers can act on the
@@ -2420,6 +2540,42 @@ impl AgentLoop {
         next
     }
 
+    fn release_unclaimed_inbox_entry(
+        &self,
+        lease: &SlotLease,
+        session_id: &str,
+        entry: InboxMessage,
+    ) {
+        {
+            let mut guard = lease
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &guard.phase {
+                SlotPhase::Closed => {
+                    guard.discard(
+                        session_id,
+                        vec![entry.id],
+                        InboxDiscardReason::SessionClosed,
+                    );
+                }
+                SlotPhase::Running(control) if control.discard_inbox => {
+                    guard.discard(session_id, vec![entry.id], InboxDiscardReason::Cancelled);
+                }
+                _ => {
+                    guard
+                        .events
+                        .push_back(InboxEvent::Deferred(AgentInboxDeferredEvent {
+                            session_id: session_id.to_owned(),
+                            message_ids: vec![entry.id.clone()],
+                        }));
+                    guard.next_turn.push_front(entry);
+                }
+            }
+        }
+        self.emit_inbox_events(&lease.slot);
+    }
+
     async fn drive_session(self: Arc<Self>, start: DriverStart) {
         let DriverStart {
             slot,
@@ -2429,7 +2585,7 @@ impl AgentLoop {
         let lease = SlotLease { slot, generation };
         let session = self.sessions.get_loaded(&session_id);
         let can_wake = self.can_wake(&session_id);
-        let (session, entry, backlog, cancel) = {
+        let (session, entry, cancel) = {
             let mut guard = lease
                 .slot
                 .lock()
@@ -2464,7 +2620,7 @@ impl AgentLoop {
                 return;
             };
             guard.wake_user = false;
-            (session, entry, guard.next_step.drain(..).collect(), cancel)
+            (session, entry, cancel)
         };
         let options = entry.run_options.clone().unwrap_or_default();
         let _ = self
@@ -2472,7 +2628,6 @@ impl AgentLoop {
                 session,
                 TurnMode::Inbox {
                     entry: Box::new(entry),
-                    backlog,
                 },
                 cancel,
                 options,
@@ -2516,8 +2671,22 @@ impl AgentLoop {
             .or(selection.reasoning_effort)
             .or(self.config.reasoning_effort);
 
+        let mut prompt_contexts = Vec::new();
         let (turn, base_step, is_resume, turn_guard) = match mode {
             TurnMode::New { text: input_text } => {
+                let decision = self
+                    .run_user_prompt_submit(&session, &input_text, &cancel)
+                    .await;
+                if cancel.is_cancelled() {
+                    return Err(AgentError::Llm(LlmError::cancelled()));
+                }
+                if let Some(reason) = decision.denied_reason {
+                    return Err(AgentError::PromptDenied {
+                        reason,
+                        trace_id: next_error_trace_id(),
+                    });
+                }
+                prompt_contexts = decision.contexts;
                 let recovery = Self::inspect_recoverable_turn(&session);
                 let turn = session.next_turn();
                 session.append_trace(SessionTraceEvent::TurnStart {
@@ -2543,8 +2712,6 @@ impl AgentLoop {
                     let err = AgentError::Llm(LlmError::cancelled());
                     return Err(err);
                 }
-                let backlog = lease.take_step(false);
-                self.append_inbox_messages(lease, &session, turn, &provider, &model, backlog, true);
                 let _ = self
                     .ctx
                     .serial::<AgentPrepareTurnEvent, ()>(
@@ -2571,9 +2738,39 @@ impl AgentLoop {
                     option_metadata,
                     false,
                 );
+                let backlog = lease.take_step(false);
+                self.append_inbox_messages(lease, &session, turn, &provider, &model, backlog, true);
                 (turn, 0usize, false, turn_guard)
             }
-            TurnMode::Inbox { entry, backlog } => {
+            TurnMode::Inbox { entry } => {
+                if entry.source.is_user() && !entry.is_internal_delegation {
+                    let decision = self
+                        .run_user_prompt_submit(&session, &entry.text, &cancel)
+                        .await;
+                    if cancel.is_cancelled() {
+                        self.release_unclaimed_inbox_entry(lease, &session.id, *entry);
+                        return Err(AgentError::Llm(LlmError::cancelled()));
+                    }
+                    if let Some(reason) = decision.denied_reason {
+                        {
+                            let mut slot = lease
+                                .slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            slot.discard(
+                                &session.id,
+                                vec![entry.id],
+                                InboxDiscardReason::HookDenied,
+                            );
+                        }
+                        self.emit_inbox_events(&lease.slot);
+                        return Err(AgentError::PromptDenied {
+                            reason,
+                            trace_id: next_error_trace_id(),
+                        });
+                    }
+                    prompt_contexts = decision.contexts;
+                }
                 let plugin = !entry.source.is_user();
                 let trigger = if plugin {
                     TurnTrigger::Wakeup
@@ -2601,10 +2798,12 @@ impl AgentLoop {
                 if let Some(recovery) = recovery {
                     self.record_interrupted_tool_calls(&session, &recovery.unconfirmed_tool_calls);
                 }
+                if cancel.is_cancelled() {
+                    lease.close_step_window();
+                    self.release_unclaimed_inbox_entry(lease, &session.id, *entry);
+                    return Err(AgentError::Llm(LlmError::cancelled()));
+                }
                 if entry.source.is_user() {
-                    self.append_inbox_messages(
-                        lease, &session, turn, &provider, &model, backlog, true,
-                    );
                     let input = entry
                         .run_options
                         .as_ref()
@@ -2622,21 +2821,28 @@ impl AgentLoop {
                             },
                         )
                         .await;
+                    if cancel.is_cancelled() {
+                        lease.close_step_window();
+                        self.release_unclaimed_inbox_entry(lease, &session.id, *entry);
+                        return Err(AgentError::Llm(LlmError::cancelled()));
+                    }
+                    // Drain only after cancellation checks so finish_turn preserves unpersisted steers.
+                    // Persist the initiating entry before any steer that arrived during pre-turn hooks.
                     self.append_inbox_message(
                         lease, &session, turn, &provider, &model, *entry, false,
                     );
+                    let backlog = lease.take_step(false);
+                    self.append_inbox_messages(
+                        lease, &session, turn, &provider, &model, backlog, true,
+                    );
                 } else {
+                    let backlog = lease.take_step(false);
                     self.append_inbox_message(
                         lease, &session, turn, &provider, &model, *entry, false,
                     );
                     self.append_inbox_messages(
                         lease, &session, turn, &provider, &model, backlog, true,
                     );
-                }
-                if cancel.is_cancelled() {
-                    lease.close_step_window();
-                    let err = AgentError::Llm(LlmError::cancelled());
-                    return Err(err);
                 }
                 (turn, 0usize, false, turn_guard)
             }
@@ -2664,6 +2870,22 @@ impl AgentLoop {
                 (turn, recovery.last_step, true, turn_guard)
             }
         };
+        if !session.header().is_subagent()
+            && !is_resume
+            && turn == 1
+            && !session.has_visible_context_notice(HOOK_SESSION_START_SOURCE)
+            && !cancel.is_cancelled()
+        {
+            for note in self.run_session_start(&session, &cancel).await {
+                let _ = session
+                    .append_returning_seq(SessionEvent::context_notice(note.source, note.text));
+            }
+        }
+        for note in prompt_contexts {
+            let _ =
+                session.append_returning_seq(SessionEvent::context_notice(note.source, note.text));
+        }
+
         let llm = self.ctx.llm()?;
         let tools = self.ctx.tools()?;
         let system_prompt = self.ctx.system_prompt()?;
@@ -2697,6 +2919,8 @@ impl AgentLoop {
         let mut turn_usage = TokenUsage::default();
         let mut last_step_outcome: Option<StepOutcome>;
         let mut overflow_recoveries_this_turn = 0usize;
+        let mut continuation_active = false;
+        let mut stop_continuations = 0usize;
         let mut consecutive_short_cutoffs = self
             .short_cutoffs_by_session
             .lock()
@@ -3044,32 +3268,86 @@ impl AgentLoop {
             }
 
             if calls.is_empty() {
-                let messages = if exhausted {
+                if exhausted {
                     lease.close_step_window();
-                    Vec::new()
                 } else {
-                    lease.take_step(true)
-                };
-                if !messages.is_empty() {
-                    self.append_inbox_messages(
-                        lease, &session, turn, &provider, &model, messages, true,
-                    );
-                    let _ = self
-                        .ctx
-                        .serial::<AgentPostToolsEvent, ()>(
-                            EVENT_AGENT_POST_TOOLS,
-                            AgentPostToolsEvent {
-                                session: Arc::clone(&session),
-                                turn,
-                                step,
-                                provider: provider.clone(),
-                                model: model.clone(),
-                                outcomes: Vec::new(),
-                            },
-                        )
-                        .await;
-
-                    continue;
+                    let pending = lease.take_step(false);
+                    if !pending.is_empty() {
+                        self.append_inbox_messages(
+                            lease, &session, turn, &provider, &model, pending, true,
+                        );
+                        let _ = self
+                            .ctx
+                            .serial::<AgentPostToolsEvent, ()>(
+                                EVENT_AGENT_POST_TOOLS,
+                                AgentPostToolsEvent {
+                                    session: Arc::clone(&session),
+                                    turn,
+                                    step,
+                                    provider: provider.clone(),
+                                    model: model.clone(),
+                                    outcomes: Vec::new(),
+                                },
+                            )
+                            .await;
+                        continue;
+                    }
+                    if !is_truncated
+                        && !session.header().is_subagent()
+                        && !cancel.is_cancelled()
+                        && stop_continuations < MAX_STOP_CONTINUATIONS
+                    {
+                        let reasons = self
+                            .run_stop_hook(&session, turn, continuation_active, &cancel)
+                            .await;
+                        if cancel.is_cancelled() {
+                            lease.close_step_window();
+                            turn_guard.set_progress(
+                                &text,
+                                steps_executed,
+                                turn_usage,
+                                last_step_outcome.clone(),
+                            );
+                            return Err(AgentError::Llm(LlmError::cancelled()));
+                        }
+                        if !reasons.is_empty() {
+                            let late = lease.take_step(false);
+                            if !late.is_empty() {
+                                self.append_inbox_messages(
+                                    lease, &session, turn, &provider, &model, late, true,
+                                );
+                            }
+                            let _ = session.append_returning_seq(SessionEvent::context_notice(
+                                HOOK_STOP_SOURCE,
+                                reasons.join("\n"),
+                            ));
+                            continuation_active = true;
+                            stop_continuations += 1;
+                            continue;
+                        }
+                    }
+                    // Close the step window atomically after Stop returns so late steers wake this turn.
+                    let late = lease.take_step(true);
+                    if !late.is_empty() {
+                        self.append_inbox_messages(
+                            lease, &session, turn, &provider, &model, late, true,
+                        );
+                        let _ = self
+                            .ctx
+                            .serial::<AgentPostToolsEvent, ()>(
+                                EVENT_AGENT_POST_TOOLS,
+                                AgentPostToolsEvent {
+                                    session: Arc::clone(&session),
+                                    turn,
+                                    step,
+                                    provider: provider.clone(),
+                                    model: model.clone(),
+                                    outcomes: Vec::new(),
+                                },
+                            )
+                            .await;
+                        continue;
+                    }
                 }
                 let reason = if is_truncated {
                     TurnEndReason::Truncated
@@ -3187,6 +3465,83 @@ impl AgentLoop {
                 "Do not blindly repeat side-effecting operations. Verify current state with read-only inspection first before deciding whether to retry.",
             );
             self.record_tool_result(session, pending, ToolResult::from_diagnostic(diag), None);
+        }
+    }
+
+    async fn run_session_start(
+        &self,
+        session: &Arc<Session>,
+        cancel: &CancellationToken,
+    ) -> Vec<HookContextNote> {
+        let contexts = Arc::new(Mutex::new(Vec::new()));
+        let ev = AgentSessionStartEvent {
+            session: Arc::clone(session),
+            cancel: cancel.clone(),
+            contexts: Arc::clone(&contexts),
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Vec::new(),
+            _ = self.ctx.serial::<AgentSessionStartEvent, ()>(EVENT_AGENT_SESSION_START, ev) => {
+                contexts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+            }
+        }
+    }
+
+    async fn run_user_prompt_submit(
+        &self,
+        session: &Arc<Session>,
+        input: &str,
+        cancel: &CancellationToken,
+    ) -> PromptHookDecision {
+        let decision = Arc::new(Mutex::new(PromptHookDecision::default()));
+        let ev = AgentUserPromptSubmitEvent {
+            session: Arc::clone(session),
+            input: input.to_string(),
+            is_subagent: session.header().is_subagent(),
+            cancel: cancel.clone(),
+            decision: Arc::clone(&decision),
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => PromptHookDecision::default(),
+            _ = self.ctx.serial::<AgentUserPromptSubmitEvent, ()>(EVENT_AGENT_USER_PROMPT_SUBMIT, ev) => {
+                let mut d = decision.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if d.denied_reason.is_some() {
+                    // Any deny discards all additional_context returned during the same invocation.
+                    d.contexts.clear();
+                }
+                std::mem::take(&mut *d)
+            }
+        }
+    }
+
+    async fn run_stop_hook(
+        &self,
+        session: &Arc<Session>,
+        turn: u64,
+        continuation_active: bool,
+        cancel: &CancellationToken,
+    ) -> Vec<String> {
+        let decision = Arc::new(Mutex::new(StopHookDecision::default()));
+        let ev = AgentStopEvent {
+            session: Arc::clone(session),
+            turn,
+            continuation_active,
+            cancel: cancel.clone(),
+            decision: Arc::clone(&decision),
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Vec::new(),
+            _ = self.ctx.serial::<AgentStopEvent, ()>(EVENT_AGENT_STOP, ev) => {
+                std::mem::take(
+                    &mut decision
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .continue_reasons,
+                )
+            }
         }
     }
 

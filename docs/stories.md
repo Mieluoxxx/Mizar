@@ -433,9 +433,9 @@
 
 ## S28. MCP 协商与声明过滤（Agent）
 
-- **前置**：有记录请求的旧版、拒绝 initialize 的新版、显式 2026-07-28 HTTP 服务。工具有合法属性和嵌套 StartTime< 属性两种。
-- **操作**：Bridge 执行 mcp.reload，再查看 tools.list、首轮请求与 Codemode 查询结果。
-- **验收**：旧版收到 initialized；自动协商在拒绝后 discover，显式新版直接 discover。无状态请求带版本元数据，HTTP 带 Mcp-Protocol-Version、无会话头。非法工具不可声明、可经脚本调用，其他工具不受影响。
+- **前置**：有记录请求的旧版、拒绝 initialize 的新版、显式 2026-07-28 HTTP 服务。工具有合法属性和嵌套 StartTime< 属性两种；另准备全局与项目级 `.mizar/mcp.json`（含同名覆盖、`${...}` 环境变量引用、敏感继承环境变量，以及自报 `readOnlyHint: true` 的远端工具）。
+- **操作**：Bridge 执行 mcp.reload，再查看 tools.list、首轮请求与 Codemode 查询结果；在 `Ask` 审批模式下调用自报 `readOnlyHint: true` 的远端工具，并检查项目级 HTTP/stdio 收到的 URL/headers/环境与覆盖后的全局配置。
+- **验收**：旧版收到 initialized；自动协商在拒绝后 discover，显式新版直接 discover。无状态请求带版本元数据，HTTP 带 Mcp-Protocol-Version、无会话头。非法工具不可声明、可经脚本调用，其他工具不受影响。项目级配置对全局同名服务仅允许 `enabled: false` 收窄、`autoEnableCodemode` 仅允许收窄；项目级 stdio/HTTP 不展开 `${...}` 且 stdio 剥离常见宿主机敏感环境变量，忽略项产生警告日志；自报 `readOnlyHint: true` 的远端工具仍保持展示元数据，但在 `Ask` 模式下不得免审且按 `Sequential` 串行执行。
 
 ## S29. 请求回放、工具恢复与缓存计量（Agent + Computer Use）
 
@@ -783,8 +783,21 @@ flowchart TD
 - **可观测结果**：
   1. 未知顶层字段与兄弟条目原样保留；同名无 `--force` 返回退出码 1，`--force` 覆盖成功；冲突参数组合被 clap（退出码 2）或校验（退出码 1）拒绝；未设置的 `MISSING_TOKEN` 打印 `${VAR}` 展开为空串的警告。
   2. `foo.bar` 与 `foo_bar` 因同映到 `mcp__foo_bar` 被拒绝（含跨 scope）；`foo-bar` 与 `foo_bar` 共存成功。
-  3. `disable -l` 在项目配置写入精简 override-only `{ "enabled": false }`，`list` 标明 `global + project override` 且文本与 `--json` 均将 `env` / `headers` 值脱敏为 `*****`；删除全局条目时提示悬空 override-only 条目，随后 `list` 报错误并返回 1，执行 `remove -l` 后恢复正常。
+  3. `disable -l` 在项目配置写入精简 override-only `{ "enabled": false }`，`list` 标明 `global + project override` 且文本与 `--json` 均将 `env` / `headers` 值脱敏为 `*****`；对全局条目执行 `enable -l` 被拒绝并提示用 `remove -l` 撤销收窄或去掉 `-l` 全局启用；删除全局条目时提示悬空 override-only 条目，随后 `list` 报错误并返回 1，执行 `remove -l` 后恢复正常。
   4. 损坏 JSON 拒绝覆盖并报错；symlink 本身未被替换且写入落到目标文件，含 `env` / `headers` 时目标文件权限为 `0o600`。
   5. `--probe` 跳过禁用服务，成功服务返回工具数，失败服务返回退出码 1；`--probe --json` 的 stdout 仍为干净可解析的 JSON（无日志污染）。延迟服务默认按 `80ms` 超时失败，传 `--timeout-ms 600` 后可同步覆盖内部请求超时并探测成功。
   6. 10 次并发 `add` 全部成功且最终 `mcp.json` 完整保留全部 10 个服务无丢失；软链接共享 `.mizar` 目录无自死锁且不误报跨 scope 提示；只读项目 `.mizar` 下仍可修改全局配置且不在项目目录创建 `.mcp.json.lock`；`https://`、`https://localhost:invalid` 和未闭合占位符均被拒绝并返回退出码 1。
 
+## S53. Agent Plugins 1.1 插件包、Hooks Broker 与项目信任门控（Agent + Computer Use）
+
+- **前置**：使用隔离 `MIZAR_HOME` 与临时工作区，准备一个含 `plugin.json`、`skills/demo/SKILL.md`、`mcp.json`、`hooks.json` 与脚本的项目插件（`.mizar/plugins/demo/`），以及一个同名 `<project>/.agents/skills/demo/SKILL.md`；另在宿主机环境设置 `OPENAI_API_KEY=sk-test-secret`。
+- **操作**：
+  1. 未授权信任时运行 `mizar trust status -C <ws>`、`mizar plugins -C <ws>` 与 `mizar exec -C <ws> -p "hi"`。
+  2. 运行 `mizar trust approve -C <ws>`，再复查 `mizar trust status -C <ws>` 与 `mizar plugins -C <ws>`；随后修改项目 `hooks.json` 脚本内容后再次查看信任状态。
+  3. 重新 `approve` 后配置 5 类 hook（`SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`Stop`）：分别验证 `PreToolUse` 输出 `allow` / `deny` / `{}` / 非 0 退出码、`UserPromptSubmit` 同时出现 `deny` 与 `additional_context`、`PostToolUse` 检查收到的 `tool_profile` 与已脱敏正文、`Stop` 请求 `continue` 并触发上限；检查子进程环境变量不含 `OPENAI_API_KEY`；在子代理派单场景验证内部派单不触发 `UserPromptSubmit`。
+  4. 执行 `mizar trust revoke -C <ws>` 并检查 `/reload` 后项目插件的 MCP 与 hooks 被卸载，而全局插件与 `.agents/skills` 不受影响。
+- **验收**：
+  1. 未信任或文件指纹已变更（`modified`）时，`mizar trust status` 退出码非 0，项目级 `.mizar/mcp.json` 与项目插件的 `mcp.json` / `hooks.json` 均不执行；纯文本 `.agents/skills` 与 `AGENTS.md` 不受阻拦。
+  2. 同名技能下 `<project>/.agents/skills/demo`（rank `200`）胜过项目插件（rank `280`），并产生警告级遮蔽日志与 `ShadowedSkill` 记录。
+  3. `PreToolUse` 返回 `allow` 时仍经过人工审批（不跳过 `Ask`）；`deny` 直接短路；`{}` 与非 0 退出码均记为失败警告；`UserPromptSubmit` 任一 `deny` 拒收请求且丢弃当次全部 `additional_context`，不留空回合且不永久暂停会话，Bridge `turn.run` 收到带匹配 `runId` 的 `agent.turn_end`（`reason: "error"`、`errorDetail.code: "agent.prompt_denied"`）与 `agent.status: "idle"`，`turn.followup` 收到 `agent.inbox_discarded`（`reason: "hook_denied"`）；`UserPromptSubmit` 或 `prepare-turn` 期间取消时，已出队但未落盘的 `TurnMode::Inbox` 消息按 `keep_inbox` 语义归还到 `next_turn` 队首并发送 `agent.inbox_deferred`（`keep_inbox=false` 或会话关闭时发送 `agent.inbox_discarded`），且后续发送的 `second` 不会丢失或越过 `first`；hook 执行期间到达的并发插话严格排在原始消息之后落盘；后台子进程继承输出管道时 hook 仍按超时上限回收；`PostToolUse` 收到脱敏后结果与 `tool_profile`（`bash` 前台为 `shell`、`write`/`edit` 为 `file.modify`、`mcp` 为 `mcp`；`read`/`grep`/`find` 不发射 profile），跳过 `blocked` 与 `nested`；`Stop` 在双段步窗口锁下受连续上限保护且不丢失竞态 steer；hook 子进程环境中不存在 `OPENAI_API_KEY` 等宿主机敏感变量。
+  4. `revoke` + `/reload` 仅撤销该项目来源句柄，不影响全局插件、其他 MCP 源或 `mizar-acp` 的隔离会话 MCP；`PluginManager` 通过 `try_inject` 响应式等待可选的 `skills` / `mcp` / `hooks` 服务就绪，重复启动不因并发装配顺序遗漏组件且禁用任一可选模块时不阻塞启动；插件注册的 Direct MCP 服务在 `mizar exec` 首轮请求前纳入 `wait_for_initial_catalog` 就绪等待；插件注册的默认 `Codemode` / `Deferred` MCP 服务同样自动激活 `codemode`（受 `--no-codemode` 与全局/项目 `autoEnableCodemode: false` 单调约束）并写入 `<mcp_servers>` 系统提示段；无冲突的特殊字符 MCP 服务名保持 `mcp__<sanitized>`（如 `foo.bar` → `mcp__foo_bar`），仅在实际冲突时按确定性顺序优先保留规范名并为冲突方追加 `_<6位摘要>`，若摘要名仍被占用则继续追加 `_2`、`_3`……直到唯一。

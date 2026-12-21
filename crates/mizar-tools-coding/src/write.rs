@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 
 use mizar_tools::mutation_queue::with_file_mutation_queue;
-use mizar_tools::{ToolAnnotations, ToolDefinition, ToolExecutionMode, ToolOutput};
+use mizar_tools::{
+    FileModifyOp, ToolAnnotations, ToolDefinition, ToolExecutionMode, ToolOutput, ToolProfile,
+    file_modify_result_projection, normalize_lexical,
+};
 use serde_json::{Value, json};
 
 use crate::path_utils::resolve_to_cwd_with_extra;
@@ -10,6 +13,7 @@ pub fn create_write_tool(
     cwd: PathBuf,
     restrict_to_workspace: crate::RestrictFlag,
 ) -> ToolDefinition {
+    let profile_cwd = cwd.clone();
     ToolDefinition::async_rich_tool(
         "write",
         "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories.",
@@ -96,6 +100,18 @@ pub fn create_write_tool(
         idempotent: true,
         open_world: false,
     })
+    .with_profile_projector(move |args| {
+        let raw = args.get("path").and_then(Value::as_str)?;
+        let abs = if std::path::Path::new(raw).is_absolute() {
+            normalize_lexical(std::path::Path::new(raw))
+        } else {
+            normalize_lexical(&profile_cwd.join(raw))
+        };
+        Some(ToolProfile::file_modify(vec![FileModifyOp::Write {
+            path: abs.to_string_lossy().to_string(),
+        }]))
+    })
+    .with_profile_result_projector(file_modify_result_projection)
     .with_prompt_snippet("Create or overwrite files")
     .with_prompt_guidelines(vec!["Use write only for new files or complete rewrites.".into()])
 }
