@@ -202,7 +202,11 @@ async fn tui(
             .unwrap_or_default();
         tui_cfg.show_thinking = ui.show_thinking;
         tui_cfg.verbose_expanded = ui.verbose_expanded;
-        tui_cfg.show_diagnostics = ui.show_diagnostics;
+        tui_cfg.log_level = ui
+            .log_level
+            .as_deref()
+            .and_then(mizar_client_core::UiLogFilter::parse)
+            .unwrap_or_default();
         tui_cfg.side_panel_open = ui.side_panel_open;
         tui_cfg.mouse_capture = ui.mouse_capture;
     }

@@ -339,8 +339,11 @@ impl AppState {
                         self.verbose_expanded = value == "true";
                         self.item_cache.invalidate_layout();
                     }
-                    "ui.showDiagnostics" => {
-                        self.show_diagnostics = value == "true";
+                    "ui.logLevel" => {
+                        let Some(level) = mizar_client_core::UiLogFilter::parse(&value) else {
+                            return AppAction::None;
+                        };
+                        self.log_level = level;
                     }
                     "ui.sidePanelOpen" => {
                         self.side_panel.open = self.features.side_panel && value == "true";

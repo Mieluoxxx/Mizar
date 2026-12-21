@@ -6,7 +6,7 @@ use mizar_agent_spine::{
     HandoffContextExt, SpinePluginsContextExt, patch_settings_file, persist_plugin_toggle,
 };
 use mizar_client_core::{
-    ApprovalMode, InteractionMode, NoticeLevel, SettingEntry, SettingItemKind,
+    ApprovalMode, InteractionMode, NoticeLevel, SettingEntry, SettingItemKind, UiLogFilter,
 };
 use mizar_llm::ReasoningEffort;
 use mizar_session_title::{SessionTitleContextExt, parse_model_ref};
@@ -16,7 +16,7 @@ pub struct SettingsViewSnapshot {
     pub interaction_mode: InteractionMode,
     pub show_thinking: bool,
     pub verbose_expanded: bool,
-    pub show_diagnostics: bool,
+    pub log_level: UiLogFilter,
     pub side_panel_open: bool,
     pub mouse_capture_enabled: bool,
     pub approval_mode: ApprovalMode,
@@ -30,7 +30,7 @@ impl Default for SettingsViewSnapshot {
             interaction_mode: InteractionMode::default(),
             show_thinking: true,
             verbose_expanded: false,
-            show_diagnostics: false,
+            log_level: UiLogFilter::default(),
             side_panel_open: false,
             mouse_capture_enabled: true,
             approval_mode: ApprovalMode::Auto,
@@ -226,18 +226,16 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
             ),
             snap.verbose_expanded,
         ),
-        toggle_entry(
-            "ui.showDiagnostics",
+        choice_entry(
+            "ui.logLevel",
             ui_text("界面", "UI"),
+            ui_text("日志显示级别", "Log display level"),
             ui_text(
-                "显示轨迹告警和诊断日志",
-                "Show trace alerts and diagnostics",
+                "控制对话流中显示哪些后台日志与轨迹告警（侧栏和 /trace 不受影响）",
+                "Control which runtime logs and trace alerts appear in chat",
             ),
-            ui_text(
-                "在对话流中显示所有轨迹告警，以及工具和回合错误的诊断日志",
-                "Show all trace alerts and diagnostics for tool and agent loop errors in chat",
-            ),
-            snap.show_diagnostics,
+            &UiLogFilter::ALL.map(UiLogFilter::as_str),
+            snap.log_level.as_str(),
         ),
         toggle_entry(
             "ui.sidePanelOpen",
@@ -596,6 +594,12 @@ pub fn persist_setting_change_to(path: &Path, key: &str, value: &str) -> Result<
             "Unknown effort `{value}`"
         ));
     }
+    if key == "ui.logLevel" && UiLogFilter::parse(value).is_none() {
+        return Err(ui_format!(
+            "未知日志显示级别 `{value}`",
+            "Unknown log level `{value}`"
+        ));
+    }
     patch_settings_file(path, |root| {
         match key {
             "reasoningEffort" if value == "default" => {
@@ -607,7 +611,7 @@ pub fn persist_setting_change_to(path: &Path, key: &str, value: &str) -> Result<
                     Value::String(value.to_string()),
                 );
             }
-            "ui.theme" | "ui.approvalMode" | "ui.interactionMode" => {
+            "ui.theme" | "ui.approvalMode" | "ui.interactionMode" | "ui.logLevel" => {
                 upsert_nested_json(
                     root,
                     "ui",
@@ -615,8 +619,7 @@ pub fn persist_setting_change_to(path: &Path, key: &str, value: &str) -> Result<
                     Value::String(value.to_string()),
                 );
             }
-            "ui.showThinking" | "ui.verboseExpanded" | "ui.showDiagnostics"
-            | "ui.sidePanelOpen" | "ui.mouseCapture" => {
+            "ui.showThinking" | "ui.verboseExpanded" | "ui.sidePanelOpen" | "ui.mouseCapture" => {
                 upsert_nested_json(
                     root,
                     "ui",

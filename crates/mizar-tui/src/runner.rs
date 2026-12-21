@@ -12,7 +12,7 @@ use mizar_agent_spine::host::HostOptions;
 use mizar_agent_spine::{CliLlmOverride, HandoffContextExt, SpinePluginsContextExt};
 use mizar_client::approval::{ApprovalSnapshot, register_approval_hook_with};
 use mizar_client::mentions::{FileMentionsConfig, FileMentionsPlugin};
-use mizar_client_core::{HostExtensionFlags, InteractionMode, PLUGIN_TUI_EMPHASIS};
+use mizar_client_core::{HostExtensionFlags, InteractionMode, PLUGIN_TUI_EMPHASIS, UiLogFilter};
 use mizar_llm::{LlmContextExt, ReasoningEffort};
 use mizar_session::{
     Session, SessionContextExt, SessionListQuery, SessionPersistenceContextExt, SessionStore,
@@ -176,7 +176,7 @@ pub struct TuiConfig {
     pub interaction_mode: InteractionMode,
     pub show_thinking: Option<bool>,
     pub verbose_expanded: Option<bool>,
-    pub show_diagnostics: Option<bool>,
+    pub log_level: UiLogFilter,
     pub side_panel_open: Option<bool>,
     pub mouse_capture: Option<bool>,
     pub resume_session: Option<ResumeTarget>,
@@ -214,7 +214,7 @@ impl TuiConfig {
             interaction_mode: InteractionMode::default(),
             show_thinking: None,
             verbose_expanded: None,
-            show_diagnostics: None,
+            log_level: UiLogFilter::default(),
             side_panel_open: None,
             mouse_capture: None,
             resume_session: None,
@@ -522,7 +522,7 @@ fn settings_snapshot_from_app(app: &AppState) -> SettingsViewSnapshot {
         interaction_mode: app.interaction_mode,
         show_thinking: app.show_thinking,
         verbose_expanded: app.verbose_expanded,
-        show_diagnostics: app.show_diagnostics,
+        log_level: app.log_level,
         side_panel_open: app.side_panel.open,
         mouse_capture_enabled: app.viewport.mouse_capture_enabled,
         approval_mode: app.approval_mode,
@@ -906,9 +906,7 @@ async fn bootstrap_tui_session(
     if let Some(v) = config.verbose_expanded {
         app.verbose_expanded = v;
     }
-    if let Some(v) = config.show_diagnostics {
-        app.show_diagnostics = v;
-    }
+    app.log_level = config.log_level;
     if let Some(v) = config.side_panel_open {
         app.side_panel.open = v && app.features.side_panel;
     }

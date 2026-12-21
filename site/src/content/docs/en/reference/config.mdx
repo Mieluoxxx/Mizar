@@ -205,7 +205,7 @@ All JSON keys use **camelCase**:
 | `sessionTitle.thinkingLevel` | `string` | `"low"` | Title generation effort. Missing or unrecognized values use `"low"`. Use `"default"` for the model default. |
 | `ui.theme` | `string` | `"auto"` | Active TUI theme |
 | `ui.interactionMode` | `string` | `"copy-friendly"` | `"copy-friendly"` shows code without line prefixes. `"normal"` restores the vertical border. |
-| `ui.showDiagnostics` | `boolean` | `false` | Show all trace alerts and internal error diagnostics in chat. When off, alerts remain available in Stats and `/trace`, and tool results still show errors. |
+| `ui.logLevel` | `string` | `"error"` | Control which runtime logs and trace alerts appear in chat: `off` (hide all), `error` (errors only, default; hides `agent-loop` diagnostics and all warnings), or `warn` (warnings and errors). Alerts remain available in Stats and `/trace`, and tool results still show errors. |
 | `ui.showThinking` | `boolean` | `true` | Expand reasoning blocks by default (`Ctrl+O`) |
 | `ui.verboseExpanded` | `boolean` | `false` | Render tiered tool arguments, outputs, and diff previews in transcript (toggled via `/settings`) |
 | `ui.sidePanelOpen` | `boolean` | `false` | Open split side panel on startup when terminal is wide enough |
