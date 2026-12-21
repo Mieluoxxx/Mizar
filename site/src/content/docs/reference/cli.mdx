@@ -54,7 +54,7 @@ order: 7
 | `-t`, `--tools <csv>` | 逗号分隔 / 通配符 | 工具白名单，支持重复传参及 `+grep,-bash` 相对增删（不可与绝对白名单混用） |
 | `-xt`, `--exclude-tools <csv>` | 逗号分隔 / 通配符 | 叠加屏蔽工具（升为 `Hidden`，同步在顶层与 `codemode` 中隐藏） |
 | `--no-mcp` / `--only-mcp <csv>` | 互斥 | 禁用 MCP，或仅连接指定服务（可为 `--read-only` 增加例外） |
-| `--no-codemode` / `--no-skills` / `--no-mentions` | 开关 | 分别禁用 JS 沙箱、技能发现与 `@path` 展开 |
+| `--no-skills` / `--no-mentions` | 开关 | 分别禁用技能发现与 `@path` 展开 |
 | `--no-instructions` | 开关 | 跳过启动期 `AGENTS.md` / `CLAUDE.md` 指令加载 |
 | `--approve` / `--no-approve` | 互斥 | 单次覆写审批策略（不写盘）；`ask` 在 TUI 弹窗，在 `exec` 拒绝非只读调用 |
 | `--isolated` | 开关 | 跳过 `~/.mizar` 个人目录并强制关闭持久化（项目设置仍生效，`sessionsDir` 除外） |

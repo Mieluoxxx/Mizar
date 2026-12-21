@@ -133,14 +133,13 @@ All JSON keys use **camelCase**:
 | `restrictToWorkspace` | `boolean` | `false` | Scope built-in file tools to canonical workspace tree (**does NOT restrict `bash`**) |
 | `sessionsDir` | `string` | `~/.mizar/sessions` | JSONL sessions directory; `"none"`, `"off"`, or `"memory"` disables disk persistence |
 
-### `codemode` — On-Demand QuickJS Sandbox
+### `codemode` — Built-in QuickJS Sandbox
 
-`codemode` stays dormant by default and activates on demand when `--tools codemode`, `codemode.enabled: true`, `codemode.onlyMode: true`, or an enabled MCP server / `toolExposure` uses `codemode`. Set `enabled: false`, or add `"codemode"` to `disabledPlugins` / `excludeTools`, to disable it completely:
+`codemode` is a protected built-in tool, active by default and always enabled. Configure it with:
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `codemode.enabled` | `boolean` | `null` (on-demand) | Explicit opt-in (`true`) or opt-out (`false`); defaults to `onlyMode` or static MCP config |
-| `codemode.onlyMode` | `boolean` | `false` | Hide `tool_search` and sandbox-callable tools (except builtin `handoff`) from top-level declarations, including activated MCP tools |
+| `codemode.onlyMode` | `boolean` | `false` | Expose only `codemode` to the model and invoke other tools from scripts (toggleable in `/settings` → `Run`) |
 | `codemode.maxWorkers` | `number` | `2` | Process-wide QuickJS concurrency cap; `MIZAR_CODEMODE_MAX_WORKERS` takes precedence. |
 | `codemode.timeoutMs` | `number` | `120000` | QuickJS execution timeout in milliseconds |
 
@@ -159,6 +158,7 @@ All JSON keys use **camelCase**:
 | `skills.customDirs` | `string[]` | `[]` | Additional skill root directories (union-merged) |
 | `skills.bundledDir` | `string` | `null` | Override bundled skills directory path |
 | `skills.catalogDescriptionMaxLength` | `number` | `500` | Max chars per skill description in catalog |
+| `skills.disabled` | `string[]` | `[]` | Disable individual skills by name (toggleable in `/settings` → `Skills`) |
 
 ### `instructions` — Startup-Static Instructions
 
@@ -175,8 +175,8 @@ All JSON keys use **camelCase**:
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `handoff.enabled` | `boolean` | `true` | Enable handoff runtime, `handoff` tool, and `FileGuardTracker` |
-| `handoff.autoHandoff` | `boolean` | `true` | Remind at 75% and force `handoff` at 90% of `effective_window` |
+| `handoff.enabled` | `boolean` | `true` | Enable automatic handoff and `/compact` (keeps the read-before-write guard) |
+| `handoff.autoHandoff` | `boolean` | `true` | Auto handoff out-of-band at 75% (main session); 0-LLM fallback at 90% (subagent) or overflow |
 | `handoff.defaultContextWindow` | `number` | `128000` | Default context window fallback when catalog, env var, and CLI override are unset |
 | `handoff.maxContextTokens` | `number` | `null` | Optional ceiling capping computed `effective_window` |
 | `handoff.softTriggerRatio` | `number` | `0.75` | Soft reminder watermark encouraging the model to call `handoff` |
@@ -205,7 +205,7 @@ All JSON keys use **camelCase**:
 | `sessionTitle.thinkingLevel` | `string` | `"low"` | Title generation effort. Missing or unrecognized values use `"low"`. Use `"default"` for the model default. |
 | `ui.theme` | `string` | `"auto"` | Active TUI theme |
 | `ui.interactionMode` | `string` | `"copy-friendly"` | `"copy-friendly"` shows code without line prefixes. `"normal"` restores the vertical border. |
-| `ui.logLevel` | `string` | `"error"` | Control which runtime logs and trace alerts appear in chat: `off` (hide all), `error` (errors only, default; hides `agent-loop` diagnostics and all warnings), or `warn` (warnings and errors). Alerts remain available in Stats and `/trace`, and tool results still show errors. |
+| `ui.logLevel` | `string` | `"error"` | Control which runtime logs and trace alerts appear in chat: `hidden` (hide all), `error` (errors only, default; hides `agent-loop` diagnostics and all warnings), or `warn` (warnings and errors). Alerts remain available in Stats and `/trace`, and tool results still show errors. |
 | `ui.showThinking` | `boolean` | `true` | Expand reasoning blocks by default (`Ctrl+O`) |
 | `ui.verboseExpanded` | `boolean` | `false` | Render tiered tool arguments, outputs, and diff previews in transcript (toggled via `/settings`) |
 | `ui.sidePanelOpen` | `boolean` | `false` | Open split side panel on startup when terminal is wide enough |

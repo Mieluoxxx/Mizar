@@ -72,7 +72,7 @@ Mizar 默认只向模型暴露最精简的核心工具，以降低上下文占�
 
 ### QuickJS 沙箱编排（`codemode`）
 
-`codemode` **默认休眠**，仅在启用了 `codemode` 暴露的 MCP 服务、配置 `codemode.enabled: true` / `onlyMode: true`，或显式传入 `--tools codemode` 时激活；设置 `codemode.enabled: false` 或加入 `disabledPlugins: ["codemode"]` 可彻底关闭。
+`codemode` 是**受保护内置工具**，默认激活且不可禁用；可在 `/settings` 的 `[运行]` Tab 或 `settings.json` 中切换 `codemode.onlyMode: true`，仅向模型暴露 `codemode` 并经脚本按需调用其他工具。用户还可在 `~/.mizar/plugins/<id>/`（或需 `mizar trust approve` 的项目 `.mizar/plugins/<id>/`）编写带 `entry: "index.js"` 的 QuickJS 运行时插件，通过 `plugin_manage` 工具（`list` / `validate` / `enable` / `disable` / `reload`）自检并热挂载。
 
 在 `codemode` 中，模型可以用一段短脚本并发调用多个工具、在内存中过滤大体积输出，再把精简结果返回给上下文：
 

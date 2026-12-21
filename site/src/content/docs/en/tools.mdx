@@ -72,7 +72,7 @@ When searchable `Codemode` / `Deferred` tools exist and `toolSearch.autoEnable` 
 
 ### QuickJS Sandbox (`codemode`)
 
-`codemode` stays **dormant by default** and activates only when an enabled MCP server uses `codemode` exposure, when `codemode.enabled: true` / `onlyMode: true` is set, or when `--tools codemode` is passed. Set `codemode.enabled: false` or add `"codemode"` to `disabledPlugins` to disable it completely.
+`codemode` is a **protected built-in tool**, active by default and always enabled. Toggle `codemode.onlyMode: true` in `/settings` → `Run` or `settings.json` to expose only `codemode` while invoking other tools from scripts. You can also write QuickJS runtime plugins with `entry: "index.js"` under `~/.mizar/plugins/<id>/` (or project `.mizar/plugins/<id>/` after `mizar trust approve`) and validate or hot-reload them via `plugin_manage` (`list` / `validate` / `enable` / `disable` / `reload`).
 
 Inside `codemode`, the model can batch multiple tool calls in parallel, filter large payloads in memory, and return only concise results:
 

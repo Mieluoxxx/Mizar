@@ -625,7 +625,7 @@ Cordis 的核心价值之一是**可插拔替换**：只要摸清原组件的**�
 由此衍生出**两种替换路线**：
 
 1. **路线 A：旁路事件替换（零侵入，适合自有宿主 / 策略实验）**
-   - 启动时关闭内置 `handoff`（`AgentSpineConfig.handoff = None` 或 `disabledPlugins: ["handoff"]`，或在运行期调 `ctx.spine_plugins()?.set_enabled("handoff", false).await?`）；
+   - 启动时关闭内置交接（自定义宿主设 `AgentSpineConfig.handoff = None`，或在配置中设 `handoff.enabled: false`；`handoff` 在默认装配下为受保护内置模块，不再通过 `disabledPlugins` 禁用）；
    - 挂载你自己的 `CustomHandoffService::plugin()`（服务名设为 `"customHandoff"`，不与 `HandoffRuntime` 抢 `"handoff"` 类型槽），通过 `agent/prepare-turn`、`agent/pre-step`、`agent/post-tools`、`agent/context-overflow` 与 `Session::handoff_at` 接管自动分段与溢出恢复；
    - 如宿主需要手动触发交接，直接调你自研服务的入口方法。
 2. **路线 B：工作区原地替换（需要完整兼容 Mizar TUI `/compact`、ACP `/compact` 与 `mizar bridge` RPC）**

@@ -95,17 +95,17 @@ cargo run -p mizar-tui --bin mizar -- --mock --read-only
 
 ### Cordis Microkernel & Hot Composability
 - Built on [`cordis`](docs/cordis-paradigm.md) with revertible effects (`ctx.effect`), reactive dependency injection (`inject` / `provide`), realm isolation (`isolate`), and two-phase unload barriers (`L-Unload`).
-- Toggle 11 optional runtime modules and 10 host/TUI extensions live via `/settings` or `disabledPlugins`, and hot-reload model routes or MCP servers without restarting.
+- Manage UI, runtime (`defaultModel`, `reasoningEffort`, `codemode.onlyMode`), handoff, titles, standalone MCP servers, individual skills, and Agent Plugins bundles (including QuickJS runtime plugins via `plugin_manage`) live through the tabbed `/settings` modal, and hot-reload model routes or MCP servers without restarting.
 
 ### KV-Cache-First Context Engineering & Segment Handoff
 - Strict prompt-prefix stability across OpenAI Completions, OpenAI Responses, and Anthropic Messages adapters (`cache_control` breakpoints, `developer` role alignment, and 18 `compat` flags).
 - Startup-static `AGENTS.md` / `CLAUDE.md` discovery (`64 KiB` budget, furthest-ancestor eviction) and progressive `<available_skills>` (`SKILL.md` `<location>` pointers + `/<skill>` expansion).
-- **`mizar-handoff`** replaces sidecar summarization with a native `handoff` tool: hot-cache-aware tail pruning (`8k` warm suffix), `75%` soft / `90%` forced hot-cache handoffs, `60`-minute 0-LLM `IdleSeal`, 0-LLM overflow recovery, `session://current` segment recall, and post-handoff stale-write guards.
+- **`mizar-handoff`** replaces sidecar summarization with passive segment handoffs: hot-cache-aware tail pruning (`8k` warm suffix), `75%` out-of-band auto handoffs, `90%` subagent / overflow 0-LLM fallbacks, `60`-minute 0-LLM `IdleSeal`, `session://current` segment recall, and post-handoff stale-write guards.
 
 ### Lean Tools, Background Jobs, MCP & QuickJS `codemode`
 - `MinimalCoding` exposes `read`, `bash`, `edit`, and `write` by default (keeping `grep` and `find` dormant until requested or in `--read-only`).
 - **Session-scoped background jobs (`mizar-jobs`)**: `bash` and `job.wait` take `timeoutMs` in milliseconds. `bash` supports `allowFailure`, `background: true`, and `yieldMs`, paired with the `job` tool (`list` / `status` / `read` / `wait` with literal `match` & steer interruption / `kill`).
-- **MCP & on-demand `codemode`**: Connect stdio and Streamable HTTP/SSE MCP servers (including resources) via `mcp.json`, discover lazily via BM25 `tool_search`, or chain/filter tools inside an isolated `rquickjs` sandbox (`api()`, `print()`, `console.log()`, transactional `store()`/`load()`, and structured failure receipts with archived logs).
+- **MCP & always-on `codemode`**: Connect stdio and Streamable HTTP/SSE MCP servers (including resources) via `mcp.json`, discover lazily via BM25 `tool_search`, or chain/filter tools inside the built-in `rquickjs` sandbox (`api()`, `print()`, `console.log()`, transactional `store()`/`load()`, and structured failure receipts with archived logs). Toggle `codemode.onlyMode` live in `/settings` → `Run`.
 
 ### Terminal-Native Workbench & Built-In Profiler
 - Fullscreen TUI built on `ratatui` + sync `termina`, featuring virtualized Markdown, native Mermaid previews via `merman-core` + `merman-ascii` (12 diagram types including `flowchart`, `sequence`, `state`, `class`, `er`, `pie`, `gantt`, `gitGraph`, `mindmap`, `timeline`, `xychart`, `kanban`; `F3` toggle source/preview, `F4` copy source), paired OSC 8 clickable hyperlinks, pane-scoped mouse selection with bidirectional auto-scroll & `Shift+Click`, tabbed `?` / `/help` quick reference, `!` / `!!` local Bash, `@file` fuzzy mentions, 6 built-in themes, and 25 slash commands including `/jobs` and `/reload`.
