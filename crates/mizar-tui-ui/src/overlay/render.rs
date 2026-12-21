@@ -347,6 +347,7 @@ pub fn render_overlay(
         OverlayKind::SettingsModal {
             items,
             query,
+            active_tab,
             selected,
             save_path_hint,
         } => {
@@ -355,6 +356,7 @@ pub fn render_overlay(
                 full_area,
                 items,
                 query,
+                *active_tab,
                 *selected,
                 save_path_hint,
                 theme,

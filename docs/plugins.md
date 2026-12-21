@@ -276,7 +276,7 @@ ToolRuntime 通过代次绑定的 watch 发布命名空间，MCP 每个服务独
 
 | 字段 | 类型 | 作用 |
 | :--- | :--- | :--- |
-| `defaultProvider` / `defaultModel` | string | 默认提供方与模型 |
+| `defaultProvider` / `defaultModel` | string | 默认提供方与模型（TUI `/settings` `[运行]` 可修改并同步切换当前会话） |
 | `reasoningEffort` | string | 思考强度 `off`、`low`、`medium`、`high`、`xhigh`、`max` |
 | `maxSteps` | number | 单轮工具步数上限，省略则不限 |
 | `personality` | string | 在身份定位之后插入用户指定的沟通风格。省略、空串和纯空白均占 0 字节 |

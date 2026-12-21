@@ -373,6 +373,39 @@ pub(super) fn filter_slash(skill_names: &[String], query: &str) -> Vec<SlashEntr
         .collect()
 }
 
+pub(super) const SETTINGS_TAB_HIT_BASE: usize = 1 << 20;
+
+pub(super) fn collect_setting_tabs(items: &[SettingEntry]) -> Vec<&str> {
+    let mut tabs = Vec::new();
+    for item in items {
+        if !tabs.contains(&item.category.as_str()) {
+            tabs.push(item.category.as_str());
+        }
+    }
+    tabs
+}
+
+pub(super) fn visible_setting_indices(
+    items: &[SettingEntry],
+    active_tab: usize,
+    query: &str,
+) -> Vec<usize> {
+    let q = query.trim().to_ascii_lowercase();
+    if !q.is_empty() {
+        return filter_setting_indices(items, query);
+    }
+    let tabs = collect_setting_tabs(items);
+    let Some(&tab_name) = tabs.get(active_tab.min(tabs.len().saturating_sub(1))) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.category == tab_name)
+        .map(|(i, _)| i)
+        .collect()
+}
+
 pub(super) fn filter_setting_indices(items: &[SettingEntry], query: &str) -> Vec<usize> {
     let q = query.trim().to_ascii_lowercase();
     items

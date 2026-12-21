@@ -182,6 +182,8 @@ async fn tui(
     tui_cfg.sessions_dir = spine_cfg.sessions_dir.clone();
     tui_cfg.provider = spine_cfg.agent.provider.take();
     tui_cfg.model = spine_cfg.agent.model.take();
+    tui_cfg.default_provider = loaded_cfg.settings.default_provider.clone();
+    tui_cfg.default_model = loaded_cfg.settings.default_model.clone();
     tui_cfg.reasoning_effort = spine_cfg.agent.reasoning_effort.take();
     tui_cfg.reasoning_effort_from_settings = loaded_cfg.settings.reasoning_effort.is_some();
     tui_cfg.model_from_env = host.has_route_override();

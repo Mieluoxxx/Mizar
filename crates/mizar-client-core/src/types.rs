@@ -389,7 +389,13 @@ impl SettingEntry {
                 let p = provider.as_deref().map(str::trim).unwrap_or("");
                 let m = model.as_deref().map(str::trim).unwrap_or("");
                 match (p.is_empty(), m.is_empty()) {
-                    (true, true) => ui_text("跟随会话模型", "Use session model").to_string(),
+                    (true, true) => {
+                        if self.key == "defaultModel" {
+                            ui_text("路由默认", "Router default").to_string()
+                        } else {
+                            ui_text("跟随会话模型", "Use session model").to_string()
+                        }
+                    }
                     (false, false) => format!("{p}/{m}"),
                     (true, false) => m.to_string(),
                     (false, true) => p.to_string(),

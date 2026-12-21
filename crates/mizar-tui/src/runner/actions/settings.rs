@@ -5,6 +5,7 @@ use cordis::Context;
 use mizar_client::settings::{
     apply_runtime_setting_change, persist_setting_change_to, toggle_spine_module,
 };
+use mizar_llm::LlmContextExt;
 use mizar_tui_ui::app::{AppState, NoticeLevel, truncate_display};
 use mizar_tui_ui::hyperlink::{parse_local_file_path, sanitize_link_url};
 use mizar_tui_ui::selection::copy_to_clipboard;
@@ -67,6 +68,13 @@ impl ActionCtx<'_> {
             "ui.sidePanelOpen" => {
                 if self.app.features.side_panel && self.app.side_panel.open {
                     request_panel_refresh(self.app);
+                }
+            }
+            "defaultModel" => {
+                if let Some((Some(provider), _)) = mizar_session_title::parse_model_ref(value)
+                    && let Ok(llm) = self.ctx.llm()
+                {
+                    llm.set_default_provider(Some(provider));
                 }
             }
             k if k == "codemode.onlyMode"

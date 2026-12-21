@@ -1,5 +1,4 @@
 use futures::channel::oneshot;
-use mizar_client_core::ui_text;
 pub use mizar_client_core::{
     ApprovalDecision, MentionCandidate, MentionCandidateKind, ModelPickerItem, PendingApproval,
     SessionPickerItem, SessionTreeEntry, SettingEntry, SettingItemKind, SkillPickerItem,
@@ -20,7 +19,7 @@ mod list;
 mod render;
 mod render_modals;
 
-use list::filter_setting_indices;
+use list::visible_setting_indices;
 pub use list::{
     HistoryMatches, SessionMatches, SlashEntry, all_efforts, builtin_slash_entries,
     filter_session_picker_indices,
@@ -109,6 +108,7 @@ pub enum OverlayKind {
     SettingsModal {
         items: Vec<SettingEntry>,
         query: String,
+        active_tab: usize,
         selected: usize,
         save_path_hint: String,
     },
@@ -220,34 +220,31 @@ impl OverlayState {
     }
 
     pub fn open_model_picker(&mut self, providers: &[ProviderInfo], current_model: Option<&str>) {
-        self.open_model_picker_with_follow(providers, current_model, false);
+        self.open_model_picker_with_follow(providers, current_model, None);
     }
 
     pub fn open_setting_model_picker(
         &mut self,
         providers: &[ProviderInfo],
         current_model: Option<&str>,
+        empty_option: (&str, &str),
     ) {
-        self.open_model_picker_with_follow(providers, current_model, true);
+        self.open_model_picker_with_follow(providers, current_model, Some(empty_option));
     }
 
     fn open_model_picker_with_follow(
         &mut self,
         providers: &[ProviderInfo],
         current_model: Option<&str>,
-        allow_follow_session: bool,
+        empty_option: Option<(&str, &str)>,
     ) {
         let mut items = Vec::new();
-        if allow_follow_session {
+        if let Some((label, detail)) = empty_option {
             items.push(ModelPickerItem {
                 provider_id: String::new(),
                 model_id: String::new(),
-                label: ui_text("跟随会话模型", "Use session model").to_string(),
-                detail: ui_text(
-                    "随会话当前模型自动切换 (default)",
-                    "Follow the current session model (default)",
-                )
-                .to_string(),
+                label: label.to_string(),
+                detail: detail.to_string(),
             });
         }
         for p in providers {
@@ -365,6 +362,7 @@ impl OverlayState {
         self.active = Some(OverlayKind::SettingsModal {
             items,
             query: initial_query.unwrap_or_default(),
+            active_tab: 0,
             selected: 0,
             save_path_hint,
         });
@@ -374,24 +372,31 @@ impl OverlayState {
         if let Some(OverlayKind::SettingsModal {
             items,
             query,
+            active_tab,
             selected,
             ..
         }) = &mut self.active
         {
-            let prev_key = filter_setting_indices(items, query)
+            let prev_key = visible_setting_indices(items, *active_tab, query)
                 .get(*selected)
                 .and_then(|&idx| items.get(idx))
                 .map(|entry| entry.key.clone());
             *items = new_items;
-            let filtered = filter_setting_indices(items, query);
-            if filtered.is_empty() {
+            let tabs = list::collect_setting_tabs(items);
+            if tabs.is_empty() {
+                *active_tab = 0;
+            } else {
+                *active_tab = (*active_tab).min(tabs.len() - 1);
+            }
+            let visible = visible_setting_indices(items, *active_tab, query);
+            if visible.is_empty() {
                 *selected = 0;
             } else if let Some(prev) = prev_key
-                && let Some(pos) = filtered.iter().position(|&idx| items[idx].key == prev)
+                && let Some(pos) = visible.iter().position(|&idx| items[idx].key == prev)
             {
                 *selected = pos;
             } else {
-                *selected = (*selected).min(filtered.len() - 1);
+                *selected = (*selected).min(visible.len() - 1);
             }
         }
     }
