@@ -182,6 +182,8 @@ impl ActionCtx<'_> {
         }
 
         self.apply_ui_settings(settings.ui.as_ref(), warnings);
+        self.app.default_provider = settings.default_provider.clone();
+        self.app.default_model = settings.default_model.clone();
         self.app.reasoning_effort = opts.llm.reasoning_effort.or(settings.reasoning_effort);
         self.app.max_steps = opts.max_steps.or(settings
             .max_steps

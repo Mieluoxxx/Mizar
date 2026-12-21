@@ -166,6 +166,8 @@ pub struct TuiConfig {
     pub max_steps: Option<usize>,
     pub provider: Option<String>,
     pub model: Option<String>,
+    pub default_provider: Option<String>,
+    pub default_model: Option<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub model_from_env: bool,
     pub model_from_settings: bool,
@@ -204,6 +206,8 @@ impl TuiConfig {
             max_steps: None,
             provider: None,
             model: None,
+            default_provider: None,
+            default_model: None,
             reasoning_effort: None,
             model_from_env: false,
             model_from_settings: false,
@@ -526,6 +530,8 @@ fn settings_snapshot_from_app(app: &AppState) -> SettingsViewSnapshot {
         side_panel_open: app.side_panel.open,
         mouse_capture_enabled: app.viewport.mouse_capture_enabled,
         approval_mode: app.approval_mode,
+        default_provider: app.default_provider.clone(),
+        default_model: app.default_model.clone(),
         reasoning_effort: app.reasoning_effort,
         theme_preset_id: app.theme_preset.name().to_string(),
     }
@@ -897,6 +903,8 @@ async fn bootstrap_tui_session(
     }
 
     app.approval_mode = config.approval_mode;
+    app.default_provider = config.default_provider.clone();
+    app.default_model = config.default_model.clone();
     app.restrict_to_workspace = config.restrict_to_workspace;
     app.max_steps = config.max_steps;
     app.interaction_mode = config.interaction_mode;

@@ -64,6 +64,7 @@ pub struct PendingSettingsModelPick {
     pub setting_key: String,
     pub items: Vec<SettingEntry>,
     pub query: String,
+    pub active_tab: usize,
     pub selected: usize,
     pub save_path_hint: String,
 }

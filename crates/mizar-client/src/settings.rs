@@ -21,6 +21,8 @@ pub struct SettingsViewSnapshot {
     pub side_panel_open: bool,
     pub mouse_capture_enabled: bool,
     pub approval_mode: ApprovalMode,
+    pub default_provider: Option<String>,
+    pub default_model: Option<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub theme_preset_id: String,
 }
@@ -35,6 +37,8 @@ impl Default for SettingsViewSnapshot {
             side_panel_open: false,
             mouse_capture_enabled: true,
             approval_mode: ApprovalMode::Auto,
+            default_provider: None,
+            default_model: None,
             reasoning_effort: None,
             theme_preset_id: "auto".to_string(),
         }
@@ -269,6 +273,20 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
             APPROVAL_OPTS,
             snap.approval_mode.as_str(),
         ),
+        SettingEntry {
+            key: "defaultModel".into(),
+            category: ui_text("运行", "Run").into(),
+            label: ui_text("默认模型", "Default model").into(),
+            description: ui_text(
+                "设置启动与新会话的默认模型，并同步切换当前会话（Enter 选择，← 恢复路由默认）",
+                "Default model for startup and new sessions; also switches current session (Enter: pick, Left: router default)",
+            )
+            .into(),
+            kind: SettingItemKind::Model {
+                provider: snap.default_provider.clone(),
+                model: snap.default_model.clone(),
+            },
+        },
         choice_entry(
             "reasoningEffort",
             ui_text("运行", "Run"),
@@ -619,6 +637,22 @@ pub fn persist_setting_change_to(path: &Path, key: &str, value: &str) -> Result<
     }
     patch_settings_file(path, |root| {
         match key {
+            "defaultModel" => {
+                if let Some((provider, model)) = parse_model_ref(value) {
+                    match provider {
+                        Some(p) => {
+                            root.insert("defaultProvider".to_string(), Value::String(p));
+                        }
+                        None => {
+                            root.remove("defaultProvider");
+                        }
+                    }
+                    root.insert("defaultModel".to_string(), Value::String(model));
+                } else {
+                    root.remove("defaultProvider");
+                    root.remove("defaultModel");
+                }
+            }
             "reasoningEffort" if value == "default" => {
                 root.remove("reasoningEffort");
             }
