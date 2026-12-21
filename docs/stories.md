@@ -817,3 +817,14 @@ flowchart TD
   3. 全局禁用的技能（含首尾空白规范化）和插件不可在项目层重新启用；`settings.json` 解析失败时保留当前插件管理器状态并回滚开关与告警；恢复历史会话中最后一个技能被禁用时仍会发送空目录替换通知。
   4. `--isolated` 下 `/reload` 不会加载个人全局插件或全局 `extraPaths`；项目层 `plugins.extraPaths` 统一按项目来源参与信任门控。
 
+## S55. QuickJS 运行时插件与 `plugin_manage` 热挂载（Agent / Computer Use）
+
+- **前置**：使用隔离 `MIZAR_HOME` 与临时工作区，在 `$MIZAR_HOME/plugins/demo-js/` 写入 `plugin.json`（含 `"name": "demo-js"`、`"entry": "index.js"`）与 `index.js`（`export default { tools: [...], events: { "agent/user-prompt-submit": ..., "tools/pre-execute": ..., "tools/post-execute": ... } }`）。
+- **操作**：
+  1. 调用 `plugin_manage({ action: "validate", path: "$MIZAR_HOME/plugins/demo-js" })`，故意先写一段语法错误或不支持的事件名，修正后再次 `validate`。
+  2. 调用 `plugin_manage({ action: "reload" })` 与 `plugin_manage({ action: "list" })`，随后直接调用插件注册的新工具（并在其中通过 `ctx.tools.read` 读工作区文件）。
+  3. 在 TUI `/settings` 的 `[插件]` Tab 查看 `demo-js` 的 `js(1)` 标记并切换关闭/重新启用；再将同类插件放到项目 `.mizar/plugins/proj-js/`，未 `mizar trust approve` 时检查不会被挂载。
+- **验收**：
+  1. `validate` 在隔离 `rquickjs` 沙箱中拦截语法错误、非法工具名、路径穿越及不支持的事件名，返回清晰错误；修正后返回 `jsTools` 与 `jsEvents` 清单。
+  2. `reload` 后新工具立即可调用，`ctx.tools.<name>` 经由 `ToolRuntime::execute_nested` 执行并受审批与权限约束；三类事件按约定生效（`deny` 拦截、`context`/`note` 附加），异常或超时仅记错误日志而不崩溃主进程。
+  3. `/settings` `[插件]` Tab 显示 `js(N)` 组件并支持热卸载/启用且写回 `settings.json` 的 `plugins.disabledPlugins`；项目级 `entry` 脚本纳入 SHA-256 信任门控，未信任或修改后均跳过挂载。

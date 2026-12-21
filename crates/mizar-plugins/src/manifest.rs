@@ -42,6 +42,8 @@ pub struct PluginManifest {
     #[serde(default)]
     pub terms_of_service_url: Option<String>,
     #[serde(default)]
+    pub entry: Option<String>,
+    #[serde(default)]
     pub extensions: BTreeMap<String, Value>,
 }
 
@@ -51,12 +53,14 @@ pub struct PluginComponentFilter {
     pub skills: Option<bool>,
     pub mcp: Option<bool>,
     pub hooks: Option<bool>,
+    pub js: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct PluginsConfig {
     pub workspace: PathBuf,
     pub global_plugins_dir: Option<PathBuf>,
+    pub settings_path: Option<PathBuf>,
     pub enabled: bool,
     pub include_project_plugins: bool,
     pub include_global_plugins: bool,
@@ -75,6 +79,7 @@ pub struct DiscoveredBundle {
     pub skills_dir: Option<PathBuf>,
     pub mcp_file: Option<PathBuf>,
     pub hooks_file: Option<PathBuf>,
+    pub js_entry: Option<PathBuf>,
     pub has_mizar_ext: bool,
 }
 
@@ -103,6 +108,7 @@ pub fn load_bundle(root: &Path, origin: PluginOrigin) -> Result<DiscoveredBundle
     let skills_dir = Some(canon.join("skills")).filter(|p| p.is_dir());
     let mcp_file = Some(canon.join("mcp.json")).filter(|p| p.is_file());
     let hooks_file = Some(canon.join("hooks.json")).filter(|p| p.is_file());
+    let js_entry = resolve_js_entry(&canon, manifest.entry.as_deref())?;
     let has_mizar_ext =
         manifest.extensions.contains_key("dev.mizar") || canon.join("dev.mizar").is_dir();
     Ok(DiscoveredBundle {
@@ -113,8 +119,41 @@ pub fn load_bundle(root: &Path, origin: PluginOrigin) -> Result<DiscoveredBundle
         skills_dir,
         mcp_file,
         hooks_file,
+        js_entry,
         has_mizar_ext,
     })
+}
+
+fn resolve_js_entry(root: &Path, entry: Option<&str>) -> Result<Option<PathBuf>, String> {
+    let Some(raw) = entry.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let rel = Path::new(raw);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "plugin entry `{raw}` must be a relative path inside {}",
+            root.display()
+        ));
+    }
+    let candidate = root.join(rel);
+    if !candidate.is_file() {
+        return Err(format!(
+            "plugin entry `{raw}` not found in {}",
+            root.display()
+        ));
+    }
+    let canon_entry = std::fs::canonicalize(&candidate).map_err(|e| format!("{raw}: {e}"))?;
+    if !canon_entry.starts_with(root) {
+        return Err(format!(
+            "plugin entry `{raw}` escapes plugin root {}",
+            root.display()
+        ));
+    }
+    Ok(Some(canon_entry))
 }
 
 pub fn discover_plugin_dirs(parent: &Path) -> Vec<PathBuf> {
@@ -142,6 +181,9 @@ pub fn collect_bundle_trust_files(bundle: &DiscoveredBundle) -> Vec<PathBuf> {
         if let Ok(manifest) = mizar_hooks::parse_hooks_manifest(hooks) {
             files.extend(mizar_hooks::referenced_hook_files(&bundle.root, &manifest));
         }
+    }
+    if let Some(ref js_entry) = bundle.js_entry {
+        files.push(js_entry.clone());
     }
     files.sort();
     files.dedup();

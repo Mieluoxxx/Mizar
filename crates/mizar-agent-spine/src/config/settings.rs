@@ -135,6 +135,7 @@ pub struct PluginComponentFilterSettings {
     pub skills: Option<bool>,
     pub mcp: Option<bool>,
     pub hooks: Option<bool>,
+    pub js: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

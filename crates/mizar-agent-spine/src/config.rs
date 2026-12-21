@@ -269,6 +269,7 @@ impl LoadedMizarConfig {
     pub fn apply_plugins_config(&self, dst: &mut mizar_plugins::PluginsConfig, workspace: &Path) {
         dst.workspace = workspace.to_path_buf();
         dst.global_plugins_dir = self.global_dir.as_ref().map(|d| d.join("plugins"));
+        dst.settings_path = self.settings_path.clone();
         dst.include_global_plugins = !self.isolated;
         if let Some(pl) = &self.settings.plugins {
             apply_if_some(&mut dst.enabled, pl.enabled);
@@ -284,6 +285,7 @@ impl LoadedMizarConfig {
                 apply_opt_clone(&mut entry.skills, &filter.skills);
                 apply_opt_clone(&mut entry.mcp, &filter.mcp);
                 apply_opt_clone(&mut entry.hooks, &filter.hooks);
+                apply_opt_clone(&mut entry.js, &filter.js);
             }
         }
         if !self.isolated {
@@ -462,8 +464,33 @@ impl LoadedMizarConfig {
 
         #[cfg(feature = "plugins")]
         if let Some(dst) = spine.plugins.as_mut() {
+<<<<<<< HEAD
             let workspace = spine.workspace.clone();
             self.apply_plugins_config(dst, &workspace);
+=======
+            dst.workspace = spine.workspace.clone();
+            dst.global_plugins_dir = self.global_dir.as_ref().map(|d| d.join("plugins"));
+            dst.settings_path = self.settings_path.clone();
+            dst.include_global_plugins = !self.isolated;
+            if let Some(pl) = &self.settings.plugins {
+                apply_if_some(&mut dst.enabled, pl.enabled);
+                apply_if_some(&mut dst.include_project_plugins, pl.include_project_plugins);
+                apply_if_some(&mut dst.include_global_plugins, pl.include_global_plugins);
+                dst.include_global_plugins &= !self.isolated;
+                settings::push_unique(&mut dst.extra_paths, pl.extra_paths.iter().cloned());
+                settings::push_unique(
+                    &mut dst.disabled_plugins,
+                    pl.disabled_plugins.iter().cloned(),
+                );
+                for (id, filter) in &pl.component_filters {
+                    let entry = dst.component_filters.entry(id.clone()).or_default();
+                    apply_opt_clone(&mut entry.skills, &filter.skills);
+                    apply_opt_clone(&mut entry.mcp, &filter.mcp);
+                    apply_opt_clone(&mut entry.hooks, &filter.hooks);
+                    apply_opt_clone(&mut entry.js, &filter.js);
+                }
+            }
+>>>>>>> 9167b94 (feat(plugins): add QuickJS runtime plugins and plugin_manage tool)
         }
     }
 }
