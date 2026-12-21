@@ -168,7 +168,7 @@ impl ActionCtx<'_> {
             AppAction::OpenTrajectoryScene(mode) => self.open_trajectory_scene(mode),
             AppAction::OpenSkillPicker => self.open_skill_picker().await,
             AppAction::RefreshSidePanelData => request_panel_refresh(self.app),
-            AppAction::OpenSettings(initial_query) => self.open_settings(initial_query),
+            AppAction::OpenSettings(initial_query) => self.open_settings(initial_query).await,
             AppAction::ReloadRuntime => self.reload_runtime().await,
             AppAction::ApplySetting { key, value } => self.apply_setting(key, value).await,
             AppAction::SetMouseCapture(enabled) => self.set_mouse_capture(enabled),

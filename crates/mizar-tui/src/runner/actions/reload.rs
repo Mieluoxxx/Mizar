@@ -78,7 +78,9 @@ impl ActionCtx<'_> {
             .await;
 
         self.app.revisions.bump_welcome();
-        let items = crate::runner::build_settings_entries(self.ctx, self.app);
+        let items =
+            crate::runner::build_settings_entries_async(self.ctx, self.app, &self.config.workspace)
+                .await;
         self.app.overlay.refresh_settings(items);
         if self.app.features.side_panel {
             populate_tools_and_mcps(self.ctx, self.app);
@@ -530,6 +532,8 @@ impl ActionCtx<'_> {
                         .and_then(|s| s.catalog_description_max_length)
                         .unwrap_or(DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH),
                 );
+                registry
+                    .set_disabled_skills(skills.map(|s| s.disabled.clone()).unwrap_or_default());
             }
             registry.invalidate_cache();
             summary.push(ui_text("技能", "skills").to_string());

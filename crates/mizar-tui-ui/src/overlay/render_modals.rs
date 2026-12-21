@@ -65,11 +65,24 @@ pub(super) fn render_settings_modal(
             tab_area,
         );
     } else {
-        let mut x = tab_area.x.saturating_add(2);
+        let total_label_w: usize = tabs.iter().map(|t| display_width(t) + 2).sum();
+        let avail_w = usize::from(tab_area.width);
+        let gap: u16 = if tabs.len() > 1 && total_label_w + (tabs.len() - 1) * 2 + 2 <= avail_w {
+            2
+        } else if tabs.len() > 1 && total_label_w + (tabs.len() - 1) <= avail_w {
+            1
+        } else {
+            0
+        };
+        let mut x = tab_area.x.saturating_add(u16::from(gap >= 2));
         let max_x = tab_area.right();
         for (idx, tab_name) in tabs.iter().enumerate() {
             let is_active = idx == clamped_tab;
-            let label = format!(" {tab_name} ");
+            let label = if gap == 0 {
+                (*tab_name).to_string()
+            } else {
+                format!(" {tab_name} ")
+            };
             let w = display_width(&label) as u16;
             if x.saturating_add(w) > max_x {
                 break;
@@ -85,7 +98,7 @@ pub(super) fn render_settings_modal(
             let hit = Rect::new(x, tab_area.y, w, 1);
             frame.render_widget(Line::styled(label, style), hit);
             state.item_rects.push((SETTINGS_TAB_HIT_BASE + idx, hit));
-            x = hit.right().saturating_add(2);
+            x = hit.right().saturating_add(gap);
         }
         let hint = ui_text("Tab 切页 ", "Tab: next ");
         let hint_w = display_width(hint) as u16;

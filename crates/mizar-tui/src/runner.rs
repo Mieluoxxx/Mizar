@@ -521,7 +521,10 @@ fn apply_selection(
     inherited
 }
 
-fn settings_snapshot_from_app(app: &AppState) -> SettingsViewSnapshot {
+fn settings_snapshot_from_app(
+    app: &AppState,
+    skills: Vec<mizar_client::settings::SkillSettingItem>,
+) -> SettingsViewSnapshot {
     SettingsViewSnapshot {
         interaction_mode: app.interaction_mode,
         show_thinking: app.show_thinking,
@@ -534,12 +537,61 @@ fn settings_snapshot_from_app(app: &AppState) -> SettingsViewSnapshot {
         default_model: app.default_model.clone(),
         reasoning_effort: app.reasoning_effort,
         theme_preset_id: app.theme_preset.name().to_string(),
+        skills,
     }
 }
 
 pub fn build_settings_entries(ctx: &Context, app: &AppState) -> Vec<SettingEntry> {
-    let mut entries =
-        mizar_client::settings::build_settings_entries(ctx, &settings_snapshot_from_app(app));
+    let mut entries = mizar_client::settings::build_settings_entries(
+        ctx,
+        &settings_snapshot_from_app(app, Vec::new()),
+    );
+    if is_linux_console() {
+        entries.retain(|entry| entry.key != "ui.mouseCapture");
+    }
+    entries
+}
+
+pub async fn build_settings_entries_async(
+    ctx: &Context,
+    app: &AppState,
+    workspace: &Path,
+) -> Vec<SettingEntry> {
+    let mut skills = Vec::new();
+    if let Some(reg) = ctx.get::<mizar_skills::SkillRegistry>("skills") {
+        let disabled: std::collections::HashSet<String> =
+            reg.disabled_skills().into_iter().collect();
+        let all = reg
+            .all_summaries(mizar_skills::SkillLookupOptions {
+                cwd: Some(workspace.to_path_buf()),
+                ..Default::default()
+            })
+            .await;
+        for s in all {
+            if matches!(&s.source, mizar_skills::SkillSource::Other(id) if id.starts_with("plugin:"))
+            {
+                continue;
+            }
+            let source = match &s.source {
+                mizar_skills::SkillSource::ProjectAgents => ui_text("项目", "project").to_string(),
+                mizar_skills::SkillSource::UserAgents => ui_text("全局", "global").to_string(),
+                mizar_skills::SkillSource::Custom => ui_text("自定义", "custom").to_string(),
+                mizar_skills::SkillSource::Bundled => ui_text("内置", "bundled").to_string(),
+                mizar_skills::SkillSource::Runtime => ui_text("运行时", "runtime").to_string(),
+                mizar_skills::SkillSource::Other(other) => other.clone(),
+            };
+            skills.push(mizar_client::settings::SkillSettingItem {
+                enabled: !disabled.contains(&s.name),
+                name: s.name,
+                description: s.description,
+                source,
+            });
+        }
+    }
+    let mut entries = mizar_client::settings::build_settings_entries(
+        ctx,
+        &settings_snapshot_from_app(app, skills),
+    );
     if is_linux_console() {
         entries.retain(|entry| entry.key != "ui.mouseCapture");
     }

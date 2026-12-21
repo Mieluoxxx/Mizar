@@ -3,14 +3,24 @@ use std::path::Path;
 
 use cordis::Context;
 use mizar_agent_spine::{
-    HandoffContextExt, SpinePluginsContextExt, patch_settings_file, persist_plugin_toggle,
+    HandoffContextExt, PluginManager, PluginOrigin, SpinePluginsContextExt, patch_settings_file,
+    persist_plugin_toggle,
 };
 use mizar_client_core::{
     ApprovalMode, InteractionMode, NoticeLevel, SettingEntry, SettingItemKind, UiLogFilter,
 };
 use mizar_codemode::{CodemodeRuntime, SERVICE_CODEMODE};
 use mizar_llm::ReasoningEffort;
+use mizar_mcp::{McpConfigOrigin, McpConnectionState, McpManager};
 use mizar_session_title::{SessionTitleContextExt, parse_model_ref};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillSettingItem {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub enabled: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsViewSnapshot {
@@ -25,6 +35,7 @@ pub struct SettingsViewSnapshot {
     pub default_model: Option<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub theme_preset_id: String,
+    pub skills: Vec<SkillSettingItem>,
 }
 
 impl Default for SettingsViewSnapshot {
@@ -41,6 +52,7 @@ impl Default for SettingsViewSnapshot {
             default_model: None,
             reasoning_effort: None,
             theme_preset_id: "auto".to_string(),
+            skills: Vec::new(),
         }
     }
 }
@@ -450,38 +462,145 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
         ]);
     }
 
-    if let Ok(plugins) = ctx.spine_plugins() {
-        items.extend(plugins.optional_modules().into_iter().map(|module| {
-            let (label, description) = if english {
-                let description = match module.id.as_str() {
-                    "jobs" => "Manage background commands and incremental logs",
-                    "tools-coding" => "Built-in file and shell tools",
-                    "tool-search" => "Discover and activate tools on demand",
-                    "mcp" => "Connect external MCP servers",
-                    "skills" => "Discover global and project skills",
-                    "instructions" => "Load AGENTS.md and CLAUDE.md",
-                    "hooks" => "Run Agent Plugins lifecycle hooks in isolated processes",
-                    "plugins" => "Discover and mount Agent Plugins bundles",
-                    "model-prompts" => "Inject per-model prompt overrides from ~/.mizar/prompt",
-                    "trajectory" => "Collect model and tool traces",
-                    "repeat-guard" => "Stop repeated failed calls",
-                    _ => "Toggle this plugin",
-                };
-                (module.id.clone(), description.to_owned())
-            } else {
-                (
-                    format!("{} ({})", module.label, module.id),
-                    module.description,
-                )
+    if let Some(mcp) = ctx.get::<McpManager>("mcp") {
+        let statuses = mcp.statuses();
+        let status_map: std::collections::HashMap<&str, &mizar_mcp::McpServerStatus> =
+            statuses.iter().map(|s| (s.name.as_str(), s)).collect();
+        for entry in mcp.loaded_entries() {
+            let scope = match entry.origin {
+                McpConfigOrigin::Global => ui_text("全局", "global"),
+                McpConfigOrigin::Project => ui_text("项目", "project"),
+                McpConfigOrigin::Programmatic => ui_text("内置", "runtime"),
             };
-            toggle_entry(
-                format!("plugin.{}", module.id),
-                ui_text("模块", "Plugins"),
-                label,
+            let transport = if entry.config.url.is_some() {
+                "http"
+            } else {
+                "stdio"
+            };
+            let state_text = match status_map.get(entry.name.as_str()).map(|s| &s.state) {
+                Some(McpConnectionState::Connected { tools_count, .. }) => {
+                    ui_format!(
+                        "已连接 {tools_count} tools",
+                        "connected, {tools_count} tools"
+                    )
+                }
+                Some(McpConnectionState::Connecting) => ui_text("连接中", "connecting").to_string(),
+                Some(McpConnectionState::Failed(err)) => {
+                    let brief = err.lines().next().unwrap_or(err.as_str());
+                    ui_format!("失败: {brief}", "failed: {brief}")
+                }
+                Some(McpConnectionState::Disabled) | None => {
+                    if entry.config.enabled {
+                        ui_text("待连接", "idle").to_string()
+                    } else {
+                        ui_text("已禁用", "disabled").to_string()
+                    }
+                }
+            };
+            let mut meta = format!("{scope} · {transport} · {state_text}");
+            if entry.override_source.is_some() {
+                meta.push_str(ui_text(" · 项目覆盖", " · project override"));
+            }
+            let description = match entry.config.description.as_deref().map(str::trim) {
+                Some(desc) if !desc.is_empty() => format!("[{meta}] {desc}"),
+                _ => format!("[{meta}]"),
+            };
+            items.push(toggle_entry(
+                format!("mcp.{}", entry.name),
+                ui_text("MCP", "MCP"),
+                entry.name,
                 description,
-                module.enabled,
+                entry.config.enabled,
+            ));
+        }
+    }
+
+    for skill in &snap.skills {
+        let description = if skill.description.trim().is_empty() {
+            format!("[{}]", skill.source)
+        } else {
+            format!("[{}] {}", skill.source, skill.description.trim())
+        };
+        items.push(toggle_entry(
+            format!("skill.{}", skill.name),
+            ui_text("Skills", "Skills"),
+            skill.name.clone(),
+            description,
+            skill.enabled,
+        ));
+    }
+
+    if let Ok(plugins) = ctx.spine_plugins()
+        && let Some(module) = plugins
+            .optional_modules()
+            .into_iter()
+            .find(|m| m.id == "model-prompts")
+    {
+        let (label, description) = if english {
+            (
+                module.id.clone(),
+                "Inject per-model prompt overrides from ~/.mizar/prompt".to_owned(),
             )
-        }));
+        } else {
+            (
+                format!("{} ({})", module.label, module.id),
+                module.description,
+            )
+        };
+        items.push(toggle_entry(
+            "plugin.model-prompts",
+            ui_text("插件", "Plugins"),
+            label,
+            description,
+            module.enabled,
+        ));
+    }
+
+    if let Some(mgr) = ctx.get::<PluginManager>("plugins") {
+        let snap = mgr.snapshot();
+        for p in snap.plugins {
+            let base = p.display_name.as_deref().unwrap_or(p.id.as_str());
+            let label = match p.version.as_deref().filter(|v| !v.trim().is_empty()) {
+                Some(ver) => format!("{base}@{ver}"),
+                None => base.to_string(),
+            };
+            let origin = match p.origin {
+                PluginOrigin::Global => ui_text("全局", "global"),
+                PluginOrigin::Project => ui_text("项目", "project"),
+                PluginOrigin::Configured => ui_text("自定义", "custom"),
+            };
+            let mut comps = Vec::new();
+            if p.skills_mounted {
+                comps.push("skills");
+            }
+            if !p.mcp_servers.is_empty() {
+                comps.push("mcp");
+            }
+            if !p.hooks_events.is_empty() {
+                comps.push("hooks");
+            }
+            let mut parts = vec![origin.to_string()];
+            if !comps.is_empty() {
+                parts.push(comps.join(", "));
+            }
+            if !p.trust.trim().is_empty() {
+                parts.push(p.trust.clone());
+            }
+            let mut desc = format!("[{}]", parts.join(" · "));
+            if let Some(first_err) = p.errors.first() {
+                desc.push(' ');
+                desc.push_str(first_err);
+            } else if p.origin == PluginOrigin::Project && p.trust == "untrusted" {
+                desc.push_str(ui_text(" 运行 `mizar trust` 信任", " Run `mizar trust`"));
+            }
+            items.push(toggle_entry(
+                format!("agentPlugin.{}", p.id),
+                ui_text("插件", "Plugins"),
+                label,
+                desc,
+                p.enabled,
+            ));
+        }
     }
 
     items

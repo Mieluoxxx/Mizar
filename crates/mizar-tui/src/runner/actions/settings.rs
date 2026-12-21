@@ -2,21 +2,29 @@ use mizar_client_core::{ui_format, ui_text};
 use std::path::Path;
 
 use cordis::Context;
+use mizar_agent_spine::{
+    PluginComponentFilter, PluginManager, PluginsConfig, load_mizar_config_with_global,
+    persist_string_list_toggle,
+};
 use mizar_client::settings::{
     apply_runtime_setting_change, persist_setting_change_to, toggle_spine_module,
 };
 use mizar_llm::LlmContextExt;
+use mizar_mcp::config::edit::{McpScope, set_mcp_enabled};
+use mizar_mcp::{McpConfigOrigin, McpManager};
+use mizar_skills::SkillRegistry;
 use mizar_tui_ui::app::{AppState, NoticeLevel, truncate_display};
 use mizar_tui_ui::hyperlink::{parse_local_file_path, sanitize_link_url};
 use mizar_tui_ui::selection::copy_to_clipboard;
 
 use super::{ActionCtx, request_panel_refresh};
 use crate::clipboard;
-use crate::runner::build_settings_entries;
+use crate::runner::build_settings_entries_async;
 
 async fn apply_module_toggle_setting(
     ctx: &Context,
     app: &mut AppState,
+    workspace: &Path,
     settings_path: Option<&Path>,
     plugin_id: &str,
     enabled: bool,
@@ -31,7 +39,7 @@ async fn apply_module_toggle_setting(
         app.push_notice(NoticeLevel::Warn, msg);
         app.set_flash(msg);
         app.overlay
-            .refresh_settings(build_settings_entries(ctx, app));
+            .refresh_settings(build_settings_entries_async(ctx, app, workspace).await);
         return;
     }
 
@@ -43,7 +51,7 @@ async fn apply_module_toggle_setting(
         }
     }
     app.overlay
-        .refresh_settings(build_settings_entries(ctx, app));
+        .refresh_settings(build_settings_entries_async(ctx, app, workspace).await);
     if let Some(flash) = outcome.flash {
         app.set_flash(flash);
     }
@@ -87,9 +95,9 @@ impl ActionCtx<'_> {
         }
     }
 
-    pub(super) fn open_settings(&mut self, initial_query: Option<String>) {
+    pub(super) async fn open_settings(&mut self, initial_query: Option<String>) {
         self.app.pending_settings_model_pick = None;
-        let items = crate::runner::build_settings_entries(self.ctx, self.app);
+        let items = build_settings_entries_async(self.ctx, self.app, &self.config.workspace).await;
         let save_hint = self
             .config
             .settings_path
@@ -101,7 +109,228 @@ impl ActionCtx<'_> {
             .open_settings(items, initial_query, save_hint);
     }
 
+    async fn apply_mcp_toggle(&mut self, name: &str, enabled: bool) {
+        let Some(mgr) = self.ctx.get::<McpManager>("mcp") else {
+            self.app
+                .overlay
+                .set_setting_toggle(&format!("mcp.{name}"), !enabled);
+            self.app
+                .set_flash(ui_text("MCP 服务不可用", "MCP service unavailable"));
+            return;
+        };
+        let Some(entry) = mgr.loaded_entries().into_iter().find(|e| e.name == name) else {
+            self.app
+                .overlay
+                .set_setting_toggle(&format!("mcp.{name}"), !enabled);
+            self.app.set_flash(ui_format!(
+                "未找到 MCP 服务 `{name}`",
+                "MCP server `{name}` not found"
+            ));
+            return;
+        };
+        let project_path = self.config.workspace.join(".mizar").join("mcp.json");
+        let global_path = self.config.global_dir.as_ref().map(|d| d.join("mcp.json"));
+        let (target_path, other_path, scope) = match entry.origin {
+            McpConfigOrigin::Project => (
+                project_path.as_path(),
+                global_path.as_deref(),
+                McpScope::Project,
+            ),
+            McpConfigOrigin::Global => {
+                let Some(gp) = global_path.as_deref() else {
+                    self.app
+                        .overlay
+                        .set_setting_toggle(&format!("mcp.{name}"), !enabled);
+                    self.app.set_flash(ui_text(
+                        "未配置全局目录，无法修改全局 MCP",
+                        "No global config directory for MCP",
+                    ));
+                    return;
+                };
+                (gp, Some(project_path.as_path()), McpScope::Global)
+            }
+            McpConfigOrigin::Programmatic => {
+                self.app
+                    .overlay
+                    .set_setting_toggle(&format!("mcp.{name}"), !enabled);
+                self.app.set_flash(ui_text(
+                    "运行时内置 MCP 不支持通过配置文件切换",
+                    "Programmatic MCP cannot be toggled in config",
+                ));
+                return;
+            }
+        };
+        if let Err(err) = set_mcp_enabled(target_path, other_path, scope, name, enabled) {
+            self.app
+                .overlay
+                .set_setting_toggle(&format!("mcp.{name}"), !enabled);
+            self.app.push_notice(
+                NoticeLevel::Error,
+                ui_format!(
+                    "切换 MCP `{name}` 失败：{err}",
+                    "Could not toggle MCP `{name}`: {err}"
+                ),
+            );
+            self.app.set_flash(ui_format!(
+                "切换 MCP `{name}` 失败",
+                "Could not toggle MCP `{name}`"
+            ));
+            return;
+        }
+        let report = mgr.reload().await;
+        if let Err(err) = report {
+            self.app.push_notice(
+                NoticeLevel::Warn,
+                ui_format!(
+                    "已写入 mcp.json，但重载 MCP 失败：{err}",
+                    "Saved mcp.json but reload failed: {err}"
+                ),
+            );
+        }
+        if self.app.features.side_panel {
+            request_panel_refresh(self.app);
+        }
+        let items = build_settings_entries_async(self.ctx, self.app, &self.config.workspace).await;
+        self.app.overlay.refresh_settings(items);
+        let word = if enabled {
+            ui_text("启用", "Enabled")
+        } else {
+            ui_text("禁用", "Disabled")
+        };
+        self.app
+            .set_flash(ui_format!("✓ 已{word} MCP {name}", "✓ {word} MCP {name}"));
+    }
+
+    async fn apply_skill_toggle(&mut self, name: &str, enabled: bool) {
+        let Some(reg) = self.ctx.get::<SkillRegistry>("skills") else {
+            self.app
+                .overlay
+                .set_setting_toggle(&format!("skill.{name}"), !enabled);
+            self.app
+                .set_flash(ui_text("Skills 服务不可用", "Skills service unavailable"));
+            return;
+        };
+        let mut disabled = reg.disabled_skills();
+        disabled.retain(|s| s != name);
+        if !enabled {
+            disabled.push(name.to_owned());
+        }
+        reg.set_disabled_skills(disabled);
+        self.app.revisions.skills = self.app.revisions.skills.wrapping_add(1);
+        if let Some(path) = self.config.settings_path.as_deref()
+            && let Err(err) =
+                persist_string_list_toggle(path, Some("skills"), "disabled", name, enabled)
+        {
+            self.app.push_notice(
+                NoticeLevel::Warn,
+                ui_format!(
+                    "Skill `{name}` 已实时生效，但写入 settings.json 失败：{err}",
+                    "Applied skill `{name}` but could not save settings.json: {err}"
+                ),
+            );
+        }
+        let items = build_settings_entries_async(self.ctx, self.app, &self.config.workspace).await;
+        self.app.overlay.refresh_settings(items);
+        let word = if enabled {
+            ui_text("启用", "Enabled")
+        } else {
+            ui_text("禁用", "Disabled")
+        };
+        self.app.set_flash(ui_format!(
+            "✓ 已{word} Skill {name}",
+            "✓ {word} skill {name}"
+        ));
+    }
+
+    async fn apply_agent_plugin_toggle(&mut self, id: &str, enabled: bool) {
+        let Some(mgr) = self.ctx.get::<PluginManager>("plugins") else {
+            self.app
+                .overlay
+                .set_setting_toggle(&format!("agentPlugin.{id}"), !enabled);
+            self.app
+                .set_flash(ui_text("插件服务不可用", "Plugins service unavailable"));
+            return;
+        };
+        if let Some(path) = self.config.settings_path.as_deref()
+            && let Err(err) =
+                persist_string_list_toggle(path, Some("plugins"), "disabledPlugins", id, enabled)
+        {
+            self.app
+                .overlay
+                .set_setting_toggle(&format!("agentPlugin.{id}"), !enabled);
+            self.app.push_notice(
+                NoticeLevel::Error,
+                ui_format!(
+                    "写入 plugins.disabledPlugins 失败：{err}",
+                    "Could not save plugins.disabledPlugins: {err}"
+                ),
+            );
+            return;
+        }
+        let loaded = load_mizar_config_with_global(
+            &self.config.workspace,
+            self.config.global_dir.as_deref(),
+        );
+        let mut pl_cfg = PluginsConfig {
+            workspace: self.config.workspace.clone(),
+            global_plugins_dir: loaded.global_dir.as_ref().map(|d| d.join("plugins")),
+            enabled: true,
+            include_project_plugins: true,
+            include_global_plugins: !loaded.isolated,
+            ..Default::default()
+        };
+        if let Some(pl) = &loaded.settings.plugins {
+            if let Some(v) = pl.enabled {
+                pl_cfg.enabled = v;
+            }
+            if let Some(v) = pl.include_project_plugins {
+                pl_cfg.include_project_plugins = v;
+            }
+            if let Some(v) = pl.include_global_plugins {
+                pl_cfg.include_global_plugins = v;
+            }
+            pl_cfg.extra_paths = pl.extra_paths.clone();
+            pl_cfg.disabled_plugins = pl.disabled_plugins.clone();
+            for (pid, filter) in &pl.component_filters {
+                pl_cfg.component_filters.insert(
+                    pid.clone(),
+                    PluginComponentFilter {
+                        skills: filter.skills,
+                        mcp: filter.mcp,
+                        hooks: filter.hooks,
+                    },
+                );
+            }
+        }
+        let _ = mgr.reload(Some(pl_cfg)).await;
+        self.app.revisions.skills = self.app.revisions.skills.wrapping_add(1);
+        if self.app.features.side_panel {
+            request_panel_refresh(self.app);
+        }
+        let items = build_settings_entries_async(self.ctx, self.app, &self.config.workspace).await;
+        self.app.overlay.refresh_settings(items);
+        let word = if enabled {
+            ui_text("启用", "Enabled")
+        } else {
+            ui_text("禁用", "Disabled")
+        };
+        self.app
+            .set_flash(ui_format!("✓ 已{word}插件 {id}", "✓ {word} plugin {id}"));
+    }
+
     pub(super) async fn apply_setting(&mut self, key: String, value: String) {
+        if let Some(name) = key.strip_prefix("mcp.") {
+            self.apply_mcp_toggle(name, value == "true").await;
+            return;
+        }
+        if let Some(name) = key.strip_prefix("skill.") {
+            self.apply_skill_toggle(name, value == "true").await;
+            return;
+        }
+        if let Some(id) = key.strip_prefix("agentPlugin.") {
+            self.apply_agent_plugin_toggle(id, value == "true").await;
+            return;
+        }
         if let Some(plugin_id) = key.strip_prefix("plugin.") {
             if value == "true"
                 && self
@@ -122,6 +351,7 @@ impl ActionCtx<'_> {
             apply_module_toggle_setting(
                 self.ctx,
                 self.app,
+                &self.config.workspace,
                 self.config.settings_path.as_deref(),
                 plugin_id,
                 value == "true",
