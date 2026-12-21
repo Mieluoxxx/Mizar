@@ -288,7 +288,7 @@ ToolRuntime 通过代次绑定的 watch 发布命名空间，MCP 每个服务独
 | `sessionsDir` | string | JSONL 会话持久化目录；等价环境变量 `MIZAR_SESSIONS_DIR`（`none` / `off` / `memory` 关闭） |
 | `codemode` | object | `onlyMode`（默认 `false`，TUI `/settings` `[运行]` 可切换）/ `maxWorkers` / `timeoutMs` |
 | `toolSearch` | object | `autoEnable` / `defaultLimit` |
-| `skills` | object | `enabled` / `customDirs` / `bundledDir` / `catalogDescriptionMaxLength` |
+| `skills` | object | `enabled` / `customDirs` / `bundledDir` / `catalogDescriptionMaxLength` / `disabled`（按 Skill 名禁用，TUI `/settings` `[Skills]` 可切换） |
 | `instructions` | object | `enabled` / `candidates` / `localCandidates` / `projectRootMarkers` / `maxBytes` / `maxSourceBytes` |
 | `handoff` | object | `enabled` / `autoHandoff` / `defaultContextWindow`（未知模型默认窗口 `128000`）/ `maxContextTokens`（可选软上限，默认 `null`）/ `softTriggerRatio`（默认 `0.75`）/ `hardTriggerRatio`（默认 `0.90`）/ `idleSealMinutes`（默认 `60`，`0` 关闭 0-LLM 闲置自动封段）/ `idleSealMinTokens`（默认 `20000`）/ `supersedeReads` / `dropUseless` |
 | `jobs` | object | `enabled`（默认 `true`）/ `notify`（`"wakeup"` 默认，忙时注入、空闲唤醒，宿主禁止唤醒时静默；可选 `"quiet"` / `"off"`）/ `maxConsecutiveWakes`（默认不封顶，项目省略时继承全局值，显式 `null` 清除上限）/ `inlineOutputBytes`（默认 `2048`，`0` 关闭内联）/ `promoteOnTimeout`（默认 `true`，前台 `bash` 超时后原地转后台；服务或名额不可用时回退原超时终止） |

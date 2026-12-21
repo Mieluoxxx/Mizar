@@ -342,17 +342,23 @@ impl AppState {
                 AppAction::None
             }
             OverlayAction::UpdateSetting { key, value } => {
-                if key.starts_with("plugin.") {
+                if key.starts_with("plugin.")
+                    || key.starts_with("agentPlugin.")
+                    || key.starts_with("mcp.")
+                {
                     if self.is_running_activity() {
                         self.overlay.set_setting_toggle(&key, value != "true");
                         let msg = ui_text(
-                            "当前有正在执行的任务，请等待完成后再切换模块",
-                            "Wait for the task to finish before changing plugins",
+                            "当前有正在执行的任务，请等待完成后再切换",
+                            "Wait for the task to finish before changing this setting",
                         );
                         self.push_notice(NoticeLevel::Warn, msg);
                         self.set_flash(msg);
                         return AppAction::None;
                     }
+                    return AppAction::ApplySetting { key, value };
+                }
+                if key.starts_with("skill.") {
                     return AppAction::ApplySetting { key, value };
                 }
                 match key.as_str() {

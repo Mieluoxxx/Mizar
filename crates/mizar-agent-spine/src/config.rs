@@ -334,6 +334,7 @@ impl LoadedMizarConfig {
                     &mut skills.catalog_description_max_length,
                     sk.catalog_description_max_length,
                 );
+                settings::push_unique(&mut skills.disabled, sk.disabled.iter().cloned());
             }
             if let Some(preset_str) = &self.settings.tools_preset {
                 coding.preset = match preset_str.trim().to_ascii_lowercase().as_str() {

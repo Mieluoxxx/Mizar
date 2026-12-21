@@ -11,8 +11,8 @@ pub use config::{
     SOUL_FILE_NAME, SessionTitleSettings, SettingsConfig, SkillsSettings, ToolSearchSettings,
     UiSettings, load_mizar_config, load_mizar_config_isolated, load_mizar_config_with_global,
     normalize_disabled_plugins, normalize_session_title_thinking_level, parse_context_window,
-    patch_settings_file, persist_plugin_toggle, resolve_default_sessions_dir,
-    resolve_global_config_dir, resolve_project_config_dir,
+    patch_settings_file, persist_plugin_toggle, persist_string_list_toggle,
+    resolve_default_sessions_dir, resolve_global_config_dir, resolve_project_config_dir,
 };
 #[cfg(feature = "router")]
 pub use config::{LlmRouteError, ResolvedLlmRouter};

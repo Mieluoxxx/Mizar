@@ -375,6 +375,13 @@ impl McpManager {
         list
     }
 
+    pub fn loaded_entries(&self) -> Vec<LoadedMcpEntry> {
+        let config = self.config.lock().unwrap();
+        let mut entries = config.entries.clone();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        entries
+    }
+
     pub fn render_servers_section(&self) -> Option<String> {
         let config = self.config.lock().unwrap();
         let source_entries = self.source_entries.lock().unwrap();
