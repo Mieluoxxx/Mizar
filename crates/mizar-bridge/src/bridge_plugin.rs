@@ -736,6 +736,18 @@ fn subscribe_events(ctx: &Context, state: Arc<BridgeState>) -> Result<(), Cordis
             },
         );
     })?;
+    fwd.on(
+        mizar_subagent::EVENT_SUBAGENT_CHANGED,
+        |peer, sid: &String| {
+            peer.notify_params("subagent.changed", rpc_params! { session_id: sid });
+        },
+    )?;
+    fwd.on(
+        mizar_schedule::EVENT_SCHEDULE_CHANGED,
+        |peer, sid: &String| {
+            peer.notify_params("schedule.changed", rpc_params! { session_id: sid });
+        },
+    )?;
     Ok(())
 }
 

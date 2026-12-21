@@ -9,6 +9,7 @@ use mizar_agent_spine::{
     host::{HostOptions, HostProfile, assemble_host},
 };
 use mizar_codemode::CodemodePlugin;
+use mizar_instructions::{AgentInstructions, InstructionsConfig};
 use mizar_jobs::JobsPlugin;
 use mizar_llm::LlmRuntime;
 use mizar_llm_router::LlmRouter;
@@ -149,6 +150,18 @@ pub(crate) async fn start_runtime(
         let mut skills_cfg = SkillsConfig::new(&workspace);
         skills_cfg.include_user_roots = !cfg.isolated;
         mount_plugin(&app, "SkillsPlugin", SkillsPlugin, skills_cfg)?;
+
+        let mut instructions_cfg = InstructionsConfig::new(&workspace);
+        instructions_cfg.mizar_home = host.loaded.global_dir.clone();
+        instructions_cfg.include_default_global = !cfg.isolated;
+        mount_plugin(
+            &app,
+            "AgentInstructions",
+            AgentInstructions::plugin(),
+            instructions_cfg,
+        )?;
+        mount_plugin(&app, "SubagentPlugin", mizar_subagent::SubagentPlugin, ())?;
+        mount_plugin(&app, "SchedulePlugin", mizar_schedule::SchedulePlugin, ())?;
 
         let bridge_scope = app
             .try_scope("bridge-connection")

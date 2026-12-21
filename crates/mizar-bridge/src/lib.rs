@@ -106,6 +106,18 @@ pub async fn run_bridge(cfg: BridgeCliConfig) -> Result<(), String> {
     }
     let mut runs = std::mem::take(&mut *started.state.run_tasks.lock().unwrap());
     while runs.join_next().await.is_some() {}
+    if let Some(schedule) = started
+        .app
+        .get::<mizar_schedule::ScheduleRuntime>(mizar_schedule::SERVICE_SCHEDULE)
+    {
+        schedule.shutdown();
+    }
+    if let Some(subagent) = started
+        .app
+        .get::<mizar_subagent::SubagentRuntime>(mizar_subagent::SERVICE_SUBAGENT)
+    {
+        subagent.shutdown().await;
+    }
     if let Some(jobs) = started
         .app
         .get::<mizar_jobs::JobsRuntime>(mizar_jobs::SERVICE_JOBS)

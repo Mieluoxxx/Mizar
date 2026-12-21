@@ -391,6 +391,7 @@ impl LoadedMizarConfig {
                     apply_opt_clone(&mut entry.hooks, &filter.hooks);
                 }
             }
+            dst.include_global_plugins &= !self.isolated;
         }
     }
 }

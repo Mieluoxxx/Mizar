@@ -85,7 +85,7 @@ mizar exec "解释 Cargo.toml 中的工作区结构"`,
 | :--- | :--- | :--- | :--- |
 | `mizar [OPTIONS]` | 日常研发、多轮重构、代码审查 | 全屏 TUI、Mermaid 预览、跨屏鼠标拖选、OSC 8 超链接、`!` / `!!` 本地命令、`--approve` 审批弹窗、`/agents` 只读子代理与 `/schedule` 定时提醒 | 默认按 `cwd` 分桶惰性写入 `~/.mizar/sessions/`（受 OS `flock` 单写者保护，`--no-persist` 关闭） |
 | `mizar exec [OPTIONS] [<prompt>]` | CI 流水线、自动化评测、脚本批处理 | 无交互，支持纯文本、单对象 JSON（`--output-format json`）或实时刷新的 NDJSON 事件流（`--json`） | 支持 `--isolated`、`--timeout`、`--context-window`、`--trace-out` 与标准退出码 |
-| `mizar bridge [OPTIONS]` | 桌面端、自定义多会话宿主（配套 `@mizar/sdk`） | 严格 `\n` 切分 NDJSON JSON-RPC 2.0（v2.0）：32 正向 RPC、23 推送事件、反向 `tool.invoke` / `yieldTurn`、统一信箱 `turn.steer` / `turn.followup` / `turn.resume` 与自动唤醒（详见 [Bridge、SDK 与 ACP](/integrations/)） | 支持 `--tools-mode`、每会话隔离 `cwd`/`env`、内核 `secretEnv` 脱敏、差量工具策略与空闲 `session.unload` |
+| `mizar bridge [OPTIONS]` | 桌面端、自定义多会话宿主（配套 `@mizar/sdk`） | 严格 `\n` 切分 NDJSON JSON-RPC 2.0（v2.0）：53 正向 RPC、25 推送事件、反向 `tool.invoke` / `yieldTurn`、统一信箱 `turn.steer` / `turn.followup` / `turn.resume`、子代理与定时提醒、插件/信任/MCP 管理与自动唤醒（详见 [Bridge、SDK 与 ACP](/integrations/)） | 支持 `--tools-mode`、每会话隔离 `cwd`/`env`、内核 `secretEnv` 脱敏、差量工具策略与空闲 `session.unload` |
 | `mizar acp [OPTIONS]` | 支持 ACP v2 的 IDE 与编辑器客户端 | 原生 Agent Client Protocol v2 stdio JSON-RPC 2.0：`configOptions`（`mode`/`model`/`thought_level`）、权限审批、步间 Steer、流式只读终端与会话级 MCP（详见 [Bridge、SDK 与 ACP](/integrations/)） | 复用 JSONL 持久化与 `ReplayGate` 历史回放，支持 `--tools-preset` 与 `--approval-mode` |
 
 <Callout type="tip" title="无显式路由时的行为">
@@ -117,7 +117,7 @@ mizar exec "解释 Cargo.toml 中的工作区结构"`,
   />
   <DocCard
     title="Bridge、SDK 与 ACP 集成"
-    description="通过 mizar bridge（v2.0 / 32 RPC / 23 事件）、零依赖 @mizar/sdk 或原生 ACP v2 将 Mizar 嵌入桌面端、IDE 与自动化系统。"
+    description="通过 mizar bridge（v2.0 / 53 RPC / 25 事件）、零依赖 @mizar/sdk 或原生 ACP v2 将 Mizar 嵌入桌面端、IDE 与自动化系统。"
     slug="integrations"
   />
 </CardGroup>

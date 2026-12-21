@@ -1,6 +1,6 @@
 ---
 title: Bridge, SDK & ACP
-description: Embed Mizar into desktop apps, IDEs, or orchestration backends with mizar bridge (JSON-RPC 2.0 v2.0 / 32 RPCs / 23 events), zero-dependency @mizar/sdk, and native mizar acp (ACP v2).
+description: Embed Mizar into desktop apps, IDEs, or orchestration backends with mizar bridge (JSON-RPC 2.0 v2.0 / 53 RPCs / 25 events), zero-dependency @mizar/sdk, and native mizar acp (ACP v2).
 group: reference
 order: 10
 ---
@@ -13,7 +13,7 @@ Beyond the fullscreen TUI and one-shot `mizar exec`, Mizar ships two long-lived 
 
 | Option | Protocol & Transport | Best For | Highlights |
 | :--- | :--- | :--- | :--- |
-| **`mizar bridge` + `@mizar/sdk`** | Stdio NDJSON · JSON-RPC 2.0 (`v2.0`) | External apps & bots (e.g. megrez bot), web backends, multi-session orchestrators | 32 forward RPCs, 23 push events, reverse `tool.invoke`, inbox queuing & automatic wakeups, per-session workspace & `secretEnv` isolation, live router reload |
+| **`mizar bridge` + `@mizar/sdk`** | Stdio NDJSON · JSON-RPC 2.0 (`v2.0`) | External apps & bots (e.g. megrez bot), web backends, multi-session orchestrators | 53 forward RPCs, 25 push events, reverse `tool.invoke`, inbox queuing & automatic wakeups, per-session workspace & `secretEnv` isolation, live router reload, subagents & schedules, full plugin/trust/MCP management |
 | **`mizar acp`** | Stdio JSON-RPC 2.0 · Native **ACP v2** | Zed, Neovim, and ACP-compatible IDEs | Standard session lifecycle, live `configOptions`, interactive approvals, `git_patch` diffs, read-only terminal stream, per-session MCP isolation |
 | **`mizar exec`** | One-shot CLI (`text` / `json` / `ndjson`) | CI/CD pipelines, shell automation | Deterministic exit codes (`0`/`1`/`2`/`3`/`124`/`130`) and `--trace-out` export |
 
@@ -29,9 +29,9 @@ mizar bridge --tools-mode coding -C /path/to/workspace
 
 - `--tools-mode none` (default): omits built-in coding tools and `job` so the host owns tool execution via `tools.register`.
 - `--tools-mode coding`: mounts built-in `read`, `bash`, `edit`, `write`, `grep`, `find`, and background `job`.
-- `runtime.shutdown`, `stdin` EOF, or `SIGINT`/`SIGTERM` cancels active turns, shuts down AgentLoop, reaps background jobs and MCP child processes, and exits with code `0`.
+- `runtime.shutdown`, `stdin` EOF, or `SIGINT`/`SIGTERM` cancels active turns, shuts down AgentLoop, stops scheduled reminders and subagents, reaps background jobs and MCP child processes, and exits with code `0`.
 
-### 32 Forward RPCs
+### 53 Forward RPCs
 
 <div data-table-nowrap="first-column">
 
@@ -41,23 +41,25 @@ mizar bridge --tools-mode coding -C /path/to/workspace
 | **Session Lifecycle** | `session.create`, `session.configure`, `session.append_notice`, `session.list`, `session.history`, `session.fork`, `session.unload` | Create/list/fork sessions; configure per-session `cwd`, `restrictToWorkspace`, `extraDirs`, `env`, and scrubbed `secretEnv`; reverse-paginated cold history reads; flush and release OS `flock` leases when idle |
 | **Context & Handoff** | `session.compact`, `session.context_pressure`, `session.list_segments`, `session.read_segment`, `handoff.set_config` | Trigger handoffs, inspect context pressure, list and cold-read segments (without decoding image blobs), tune in-process handoff settings (Bridge does not inherit `settings.json` `handoff` implicitly) |
 | **Prompts & Policies** | `prompt.set_section`, `prompt.remove_section`, `session.set_tool_policy` | Dynamically manage system prompt sections and per-session tool allow/deny deltas |
-| **Dynamic Tools & MCP** | `tools.register`, `tools.unregister`, `tools.list`, `tools.set_session_active`, `tool.emit_update`, `mcp.reload`, `mcp.status` | Register host-side tools, stream progress updates, reload and inspect MCP servers |
+| **Dynamic Tools & MCP** | `tools.register`, `tools.unregister`, `tools.list`, `tools.set_session_active`, `tool.emit_update`, `mcp.reload`, `mcp.status`, `mcp.add`, `mcp.remove`, `mcp.enable`, `mcp.disable`, `mcp.probe` | Register host-side tools, stream progress updates, reload/inspect MCP servers, atomically edit `mcp.json` (global writes blocked in `--isolated`), and run bounded handshake probes |
+| **Plugins, Trust & Tuning** | `plugins.status`, `plugins.reload`, `trust.status`, `trust.approve`, `trust.revoke`, `skills.list`, `trajectory.export`, `codemode.set_config`, `hooks.set_config` | Inspect/reload Agent Plugins 1.1 state; inspect/approve/revoke workspace trust fingerprints (blocked/skipped in `--isolated`); list skills & shadowing; export traces (`json` / `jsonl`); tune in-process `codemode` and `hooks` settings |
+| **Subagents & Schedules** | `subagent.list`, `subagent.spawn`, `subagent.send`, `subagent.stop`, `schedule.create`, `schedule.list`, `schedule.cancel` | Manage persistent read-only subagents (with model catalog) and session-scoped scheduled reminders, refreshed via `subagent.changed` / `schedule.changed` |
 | **Turn Control** | `turn.run`, `turn.resume`, `turn.steer`, `turn.followup`, `turn.remove_inbox`, `turn.cancel` | Start explicit turns (with persisted `metadata`); resume recoverable interrupted or cancelled turns on the original turn ID without adding a user message; inject between steps or queue the next turn (returning `messageId`); cancel the active turn while retaining queued inbox messages; explicit `run`/`resume` return `{ runId, sessionId }`, while a new `run`/`resume` on a busy session returns `session_busy` |
 
 </div>
 
-### 23 Push Events & Reverse `tool.invoke`
+### 25 Push Events & Reverse `tool.invoke`
 
 - **Handshake (1)**: `bridge.ready`.
 - **Agent turns & stream (13)**: `agent.turn_start`, `agent.turn_end`, `agent.turn_notice`, `agent.steer_applied` (when an in-turn steer is injected), `agent.step_start`, `agent.step_end`, `agent.text_delta`, `agent.reasoning_delta`, `agent.tool_call`, `agent.tool_update`, `agent.tool_result`, `agent.retry`, `agent.usage`.
-- **Session inbox (4)**: `agent.inbox_inserted` (`messageId`, `lane`, `source`), `agent.inbox_claimed` (`messageId`, `source`, `turn`), and `agent.inbox_discarded` (`messageIds`, `reason: removed | cancelled | session_closed`). On `agent.inbox_deferred`, move the steers identified by `messageIds` to the front of `next_turn` in the given order. Keep their original IDs.
-- **Jobs & handoffs (5)**: `job.started`, `job.finished`, `handoff.start`, `handoff.progress`, `handoff.end`.
+- **Session inbox (4)**: `agent.inbox_inserted` (`messageId`, `lane`, `source`), `agent.inbox_claimed` (`messageId`, `source`, `turn`), and `agent.inbox_discarded` (`messageIds`, `reason: removed | cancelled | session_closed | hook_denied`). On `agent.inbox_deferred`, move the steers identified by `messageIds` to the front of `next_turn` in the given order. Keep their original IDs.
+- **Jobs, handoffs & extensions (7)**: `job.started`, `job.finished`, `handoff.start`, `handoff.progress`, `handoff.end`, `subagent.changed`, `schedule.changed`.
 - **Unified turn lifecycle**: `agent.turn_start` carries `trigger: "user" | "resume" | "wakeup"` and `runId: string | null`; `agent.turn_end` carries the same `runId`, plus `reason`, `text`, `steps`, `usage`, `lastStepOutcome`, `canResume`, sanitized `errorDetail` (or `null`), and `tsMs`. Explicit `turn.run` / `turn.resume` turn events use the `runId` from the matching response; automatic turns such as queued follow-ups and background-job wakeups have `runId: null`. The old `turn.completed` and `agent.steer_returned` events are removed.
 - **Reverse `tool.invoke` RPC**: invoked when the model calls a tool registered via `tools.register`. Returning `{ yieldTurn: true }` yields the turn cleanly with `agent.turn_end.reason === "yielded"` for UI forms or human approvals.
 
 ## Official TypeScript SDK (`@mizar/sdk`)
 
-`@mizar/sdk` (`sdk/ts/`, zero runtime dependencies) ships with every GitHub Release as `mizar-sdk-v<version>.tgz`. It wraps all 32 RPCs, 23 typed events (`BridgeEventMap`), `onUnexpectedExit`, and a SHA-256-verified binary downloader. `runTurnAndWait` / `resumeTurnAndWait` wait for the `agent.turn_end` matching the explicit response `runId`; observe wakeup turns through the event stream.
+`@mizar/sdk` (`sdk/ts/`, zero runtime dependencies) ships with every GitHub Release as `mizar-sdk-v<version>.tgz`. It wraps all 53 RPCs, 25 typed events (`BridgeEventMap`), `onUnexpectedExit`, and a SHA-256-verified binary downloader. `runTurnAndWait` / `resumeTurnAndWait` wait for the `agent.turn_end` matching the explicit response `runId`; observe wakeup turns through the event stream.
 
 ```sh title="Install @mizar/sdk and download the matching mizar binary"
 pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.4.2/mizar-sdk-v0.4.2.tgz

@@ -15,11 +15,15 @@ use mizar_llm_types::{ErrorDiagnostic, ImageAttachment, ReasoningEffort, env_sec
 use mizar_mcp::{
     McpConnectionState, McpManager, McpPluginConfig, McpServerConfig, McpServerStatus,
 };
+use mizar_plugins::{
+    PluginManager, PluginSnapshot, SERVICE_PLUGINS, collect_workspace_trust_files,
+};
 use mizar_session::{
     HistoryPage, PersistenceError, SegmentDetail, Session, SessionContextExt, SessionCreateOptions,
     SessionEvent, SessionHeader, SessionListQuery, SessionStore, render_segment_index_for,
 };
 use mizar_system_prompt::{PromptSection, SystemPromptContextExt};
+use mizar_tools::trust::{ProjectTrustStore, TrustStatus};
 use mizar_tools::{SessionToolConfig, ToolRuntime, ToolsContextExt};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -30,6 +34,9 @@ use crate::bridge_plugin::{
 };
 use crate::rpc::RpcError;
 use crate::{BRIDGE_PROTOCOL_VERSION, bridge_version};
+
+mod extensions;
+mod mcp_manage;
 
 pub async fn dispatch_rpc(
     state: Arc<BridgeState>,
@@ -87,6 +94,27 @@ pub async fn dispatch_rpc(
         }
         "mcp.reload" => handle_mcp_reload(state, params).await,
         "mcp.status" => handle_mcp_status(state).await,
+        "mcp.add" => mcp_manage::handle_mcp_add(state, params).await,
+        "mcp.remove" => mcp_manage::handle_mcp_remove(state, params).await,
+        "mcp.enable" => mcp_manage::handle_mcp_set_enabled(state, params, true).await,
+        "mcp.disable" => mcp_manage::handle_mcp_set_enabled(state, params, false).await,
+        "mcp.probe" => mcp_manage::handle_mcp_probe(state, params).await,
+        "plugins.status" => handle_plugins_status(state).await,
+        "plugins.reload" => handle_plugins_reload(state).await,
+        "trust.status" => handle_trust_status(state).await,
+        "trust.approve" => extensions::handle_trust_approve(state).await,
+        "trust.revoke" => extensions::handle_trust_revoke(state).await,
+        "skills.list" => extensions::handle_skills_list(state, params).await,
+        "trajectory.export" => extensions::handle_trajectory_export(state, params).await,
+        "codemode.set_config" => extensions::handle_codemode_set_config(state, params).await,
+        "hooks.set_config" => extensions::handle_hooks_set_config(state, params).await,
+        "subagent.list" => extensions::handle_subagent_list(state, params).await,
+        "subagent.spawn" => extensions::handle_subagent_spawn(state, params).await,
+        "subagent.send" => extensions::handle_subagent_send(state, params).await,
+        "subagent.stop" => extensions::handle_subagent_stop(state, params).await,
+        "schedule.create" => extensions::handle_schedule_create(state, params).await,
+        "schedule.list" => extensions::handle_schedule_list(state, params).await,
+        "schedule.cancel" => extensions::handle_schedule_cancel(state, params).await,
         "turn.run" => handle_turn_run(state, params).await,
         "turn.resume" => handle_turn_resume(state, params).await,
         "turn.steer" => handle_turn_steer(state, params).await,
@@ -116,7 +144,7 @@ fn persistence_rpc_error(err: PersistenceError) -> RpcError {
     RpcError::from_diagnostic(rpc_code, err.to_diagnostic())
 }
 
-fn parse_params<T: for<'de> Deserialize<'de>>(params: Value) -> Result<T, RpcError> {
+pub(super) fn parse_params<T: for<'de> Deserialize<'de>>(params: Value) -> Result<T, RpcError> {
     let val = if params.is_null() { json!({}) } else { params };
     serde_json::from_value(val)
         .map_err(|e| RpcError::invalid_params(format!("invalid params: {e}")))
@@ -297,7 +325,9 @@ async fn handle_router_reload(state: Arc<BridgeState>, params: Value) -> Result<
     Ok(json!({ "providers": llm.provider_infos() }))
 }
 
-fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+pub(super) fn deserialize_double_option<'de, T, D>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error>
 where
     T: Deserialize<'de>,
     D: Deserializer<'de>,
@@ -619,8 +649,8 @@ async fn handle_session_list(state: Arc<BridgeState>, params: Value) -> Result<V
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SessionIdParams {
-    session_id: String,
+pub(super) struct SessionIdParams {
+    pub(super) session_id: String,
 }
 
 #[derive(Deserialize)]
@@ -1270,6 +1300,135 @@ async fn handle_mcp_reload(state: Arc<BridgeState>, params: Value) -> Result<Val
 
 async fn handle_mcp_status(state: Arc<BridgeState>) -> Result<Value, RpcError> {
     Ok(json!({ "statuses": collect_mcp_statuses(&state) }))
+}
+
+fn serialize_plugin_snapshot(snapshot: PluginSnapshot) -> Value {
+    let plugins: Vec<Value> = snapshot
+        .plugins
+        .into_iter()
+        .map(|entry| {
+            json!({
+                "id": entry.id,
+                "displayName": entry.display_name,
+                "version": entry.version,
+                "origin": entry.origin.as_str(),
+                "root": entry.root,
+                "trust": entry.trust,
+                "enabled": entry.enabled,
+                "skillsMounted": entry.skills_mounted,
+                "mcpServers": entry.mcp_servers,
+                "hooksEvents": entry.hooks_events,
+                "hasMizarExt": entry.has_mizar_ext,
+                "errors": entry.errors,
+            })
+        })
+        .collect();
+    let shadowed_skills: Vec<Value> = snapshot
+        .shadowed_skills
+        .into_iter()
+        .map(|s| {
+            json!({
+                "name": s.name,
+                "winnerSource": s.winner_source,
+                "shadowedSource": s.shadowed_source,
+            })
+        })
+        .collect();
+    json!({
+        "plugins": plugins,
+        "shadowedSkills": shadowed_skills,
+        "errors": snapshot.errors,
+    })
+}
+
+async fn handle_plugins_status(state: Arc<BridgeState>) -> Result<Value, RpcError> {
+    let snapshot = state
+        .ctx
+        .get::<PluginManager>(SERVICE_PLUGINS)
+        .map(|mgr| mgr.snapshot())
+        .unwrap_or_default();
+    Ok(serialize_plugin_snapshot(snapshot))
+}
+
+async fn handle_plugins_reload(state: Arc<BridgeState>) -> Result<Value, RpcError> {
+    let Some(mgr) = state.ctx.get::<PluginManager>(SERVICE_PLUGINS) else {
+        return Ok(serialize_plugin_snapshot(PluginSnapshot::default()));
+    };
+    let snapshot = mgr.reload(None).await;
+    Ok(serialize_plugin_snapshot(snapshot))
+}
+
+async fn handle_trust_status(state: Arc<BridgeState>) -> Result<Value, RpcError> {
+    if state.isolated {
+        return Ok(json!({
+            "status": "not-required",
+            "isolated": true,
+            "canonicalRoot": null,
+            "fingerprint": null,
+            "expectedFingerprint": null,
+            "files": [],
+            "error": null,
+        }));
+    }
+    let files = collect_workspace_trust_files(&state.workspace);
+    let status = ProjectTrustStore::from_env().check(&state.workspace, &files);
+    let body = match status {
+        TrustStatus::NotRequired => json!({
+            "status": "not-required",
+            "isolated": false,
+            "canonicalRoot": null,
+            "fingerprint": null,
+            "expectedFingerprint": null,
+            "files": [],
+            "error": null,
+        }),
+        TrustStatus::Trusted(rec) => json!({
+            "status": "trusted",
+            "isolated": false,
+            "canonicalRoot": rec.canonical_root.display().to_string(),
+            "fingerprint": rec.fingerprint,
+            "expectedFingerprint": null,
+            "files": rec.approved_files,
+            "error": null,
+        }),
+        TrustStatus::Untrusted {
+            canonical_root,
+            fingerprint,
+            files,
+        } => json!({
+            "status": "untrusted",
+            "isolated": false,
+            "canonicalRoot": canonical_root.display().to_string(),
+            "fingerprint": fingerprint,
+            "expectedFingerprint": null,
+            "files": files,
+            "error": null,
+        }),
+        TrustStatus::Modified {
+            canonical_root,
+            expected,
+            actual,
+            files,
+        } => json!({
+            "status": "modified",
+            "isolated": false,
+            "canonicalRoot": canonical_root.display().to_string(),
+            "fingerprint": actual,
+            "expectedFingerprint": expected,
+            "files": files,
+            "error": null,
+        }),
+        TrustStatus::InvalidStore(err) => json!({
+            "status": "invalid-store",
+            "isolated": false,
+            "canonicalRoot": null,
+            "fingerprint": null,
+            "expectedFingerprint": null,
+            "files": [],
+            "error": err,
+        }),
+    };
+    Ok(body)
 }
 
 #[derive(Deserialize)]

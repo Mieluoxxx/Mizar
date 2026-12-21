@@ -796,8 +796,24 @@ flowchart TD
   2. 运行 `mizar trust approve -C <ws>`，再复查 `mizar trust status -C <ws>` 与 `mizar plugins -C <ws>`；随后修改项目 `hooks.json` 脚本内容后再次查看信任状态。
   3. 重新 `approve` 后配置 5 类 hook（`SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`Stop`）：分别验证 `PreToolUse` 输出 `allow` / `deny` / `{}` / 非 0 退出码、`UserPromptSubmit` 同时出现 `deny` 与 `additional_context`、`PostToolUse` 检查收到的 `tool_profile` 与已脱敏正文、`Stop` 请求 `continue` 并触发上限；检查子进程环境变量不含 `OPENAI_API_KEY`；在子代理派单场景验证内部派单不触发 `UserPromptSubmit`。
   4. 执行 `mizar trust revoke -C <ws>` 并检查 `/reload` 后项目插件的 MCP 与 hooks 被卸载，而全局插件与 `.agents/skills` 不受影响。
+  5. 在已信任且含全局/项目插件（含 `hooks.json` 与 `mcp.json`）、全局 `~/.mizar/prompt/*.md` 与项目 `AGENTS.md` 的工作区分别启动 `mizar bridge --mock -C <ws>` 与 `mizar bridge --isolated --mock -C <ws>`，调用 `plugins.status`、`plugins.reload`、`trust.status`、`runtime.info` 与 `tools.list`；另在项目 `.mizar/settings.json` 写入 `"plugins": { "includeGlobalPlugins": true }` 后以 `--isolated` 启动校验。
 - **验收**：
   1. 未信任或文件指纹已变更（`modified`）时，`mizar trust status` 退出码非 0，项目级 `.mizar/mcp.json` 与项目插件的 `mcp.json` / `hooks.json` 均不执行；纯文本 `.agents/skills` 与 `AGENTS.md` 不受阻拦。
   2. 同名技能下 `<project>/.agents/skills/demo`（rank `200`）胜过项目插件（rank `280`），并产生警告级遮蔽日志与 `ShadowedSkill` 记录。
   3. `PreToolUse` 返回 `allow` 时仍经过人工审批（不跳过 `Ask`）；`deny` 直接短路；`{}` 与非 0 退出码均记为失败警告；`UserPromptSubmit` 任一 `deny` 拒收请求且丢弃当次全部 `additional_context`，不留空回合且不永久暂停会话，Bridge `turn.run` 收到带匹配 `runId` 的 `agent.turn_end`（`reason: "error"`、`errorDetail.code: "agent.prompt_denied"`）与 `agent.status: "idle"`，`turn.followup` 收到 `agent.inbox_discarded`（`reason: "hook_denied"`）；`UserPromptSubmit` 或 `prepare-turn` 期间取消时，已出队但未落盘的 `TurnMode::Inbox` 消息按 `keep_inbox` 语义归还到 `next_turn` 队首并发送 `agent.inbox_deferred`（`keep_inbox=false` 或会话关闭时发送 `agent.inbox_discarded`），且后续发送的 `second` 不会丢失或越过 `first`；hook 执行期间到达的并发插话严格排在原始消息之后落盘；后台子进程继承输出管道时 hook 仍按超时上限回收；`PostToolUse` 收到脱敏后结果与 `tool_profile`（`bash` 前台为 `shell`、`write`/`edit` 为 `file.modify`、`mcp` 为 `mcp`；`read`/`grep`/`find` 不发射 profile），跳过 `blocked` 与 `nested`；`Stop` 在双段步窗口锁下受连续上限保护且不丢失竞态 steer；hook 子进程环境中不存在 `OPENAI_API_KEY` 等宿主机敏感变量。
   4. `revoke` + `/reload` 仅撤销该项目来源句柄，不影响全局插件、其他 MCP 源或 `mizar-acp` 的隔离会话 MCP；`PluginManager` 通过 `try_inject` 响应式等待可选的 `skills` / `mcp` / `hooks` 服务就绪，重复启动不因并发装配顺序遗漏组件且禁用任一可选模块时不阻塞启动；插件注册的 Direct MCP 服务在 `mizar exec` 首轮请求前纳入 `wait_for_initial_catalog` 就绪等待；插件注册的默认 `Codemode` / `Deferred` MCP 服务同样自动激活 `codemode`（受 `--no-codemode` 与全局/项目 `autoEnableCodemode: false` 单调约束）并写入 `<mcp_servers>` 系统提示段；无冲突的特殊字符 MCP 服务名保持 `mcp__<sanitized>`（如 `foo.bar` → `mcp__foo_bar`），仅在实际冲突时按确定性顺序优先保留规范名并为冲突方追加 `_<6位摘要>`，若摘要名仍被占用则继续追加 `_2`、`_3`……直到唯一。
+  5. 非隔离 `mizar bridge` 可通过 `plugins.status` / `plugins.reload` / `trust.status` 准确查看插件与项目信任状态并注入项目 `AGENTS.md`；`mizar bridge --isolated` 不挂载 `plugins` 与 `hooks`，关闭 `model-prompts` 与 `instructions` 的全局目录发现，`plugins.status` / `plugins.reload` 返回空快照，`trust.status` 返回 `not-required` 且 `isolated: true`；任意宿主在 `--isolated` 下均不会被项目 `settings.json` 的 `includeGlobalPlugins: true` 重新打开全局插件。
+
+## S54. `mizar bridge` + `@mizar/sdk` 全量扩展 RPC 与事件（独立 Agent）
+
+- **前置**：隔离 `MIZAR_HOME` 与临时工作区，准备一个可握手的最小 stdio MCP 脚本与含 `plugin.json` / `hooks.json` 的项目插件。
+- **操作**：
+  1. 启动 `mizar bridge --mock --tools-mode coding -C <ws>`（非 `--isolated`），依次调用 `mcp.add`、`mcp.disable`、`mcp.enable`、`mcp.probe`、`mcp.remove`。
+  2. 调用 `trust.status`、`trust.approve`、`plugins.reload`、`plugins.status`、`trust.revoke`；再在 `--isolated` 模式下调用 `trust.approve` / `trust.revoke` / `mcp.add`（`scope: "global"`）与 `mcp.probe`。
+  3. 调用 `skills.list`、`codemode.set_config`、`hooks.set_config`、`trajectory.export`（`format: "json"` 与 `"jsonl"`）。
+  4. 创建会话后调用 `subagent.spawn`、`subagent.list`、`subagent.send`、`subagent.stop` 与 `schedule.create`、`schedule.list`、`schedule.cancel`，观察推送事件后发送 `runtime.shutdown`。
+- **验收**：
+  1. `mcp.add/disable/enable/remove` 原子更新对应作用域 `mcp.json` 且不丢失未知字段，`mcp.probe` 返回结构化 `toolsCount` 与状态且不污染 `stdout`。
+  2. 非隔离下 `trust.approve` 后 `plugins.reload` 成功挂载项目插件，`trust.revoke` 返回 `revoked: true`；`--isolated` 下写全局 MCP 与 `trust.approve/revoke` 均被拒绝，`mcp.probe` 返回空列表。
+  3. `skills.list` 返回技能列表与遮蔽信息；`codemode.set_config` 与 `hooks.set_config` 仅更新进程内运行时参数并回显当前值；`trajectory.export` 同时支持结构化 `json` 与 `jsonl` 字符串导出。
+  4. 子代理与定时提醒的状态变更触发 `subagent.changed` / `schedule.changed` 推送事件；`runtime.shutdown` 按顺序回收 `agentLoop`、`schedule`、`subagent`、`jobs` 与 `mcp` 并以退出码 `0` 结束。

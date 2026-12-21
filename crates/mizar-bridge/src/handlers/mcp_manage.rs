@@ -1,0 +1,249 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use cordis::Logger;
+use mizar_mcp::client::McpClient;
+use mizar_mcp::config::edit::{
+    McpScope, remove_mcp_server, resolve_mcp_path, save_mcp_server, set_mcp_enabled,
+};
+use mizar_mcp::config::{LoadedMcpEntry, McpServerConfig, load_mcp_config_with_global};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+use crate::bridge_plugin::BridgeState;
+use crate::rpc::RpcError;
+
+use super::parse_params;
+
+const DEFAULT_PROBE_TIMEOUT_MS: u64 = 10_000;
+const MAX_PROBE_CONCURRENCY: usize = 4;
+
+fn parse_scope(raw: Option<&str>) -> Result<McpScope, RpcError> {
+    match raw
+        .unwrap_or("project")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "project" | "local" => Ok(McpScope::Project),
+        "global" | "user" => Ok(McpScope::Global),
+        other => Err(RpcError::invalid_params(format!(
+            "invalid MCP scope \"{other}\": expected project or global"
+        ))),
+    }
+}
+
+fn resolve_scope_paths(
+    state: &BridgeState,
+    scope: McpScope,
+) -> Result<(PathBuf, Option<PathBuf>), RpcError> {
+    if state.isolated && scope == McpScope::Global {
+        return Err(RpcError::app(
+            -32006,
+            "cannot modify global MCP config in --isolated mode",
+        ));
+    }
+    let target = resolve_mcp_path(scope, &state.workspace, None)
+        .map_err(|err| RpcError::app(-32006, err))?;
+    let other_scope = match scope {
+        McpScope::Global => McpScope::Project,
+        McpScope::Project => McpScope::Global,
+    };
+    let other = if state.isolated && other_scope == McpScope::Global {
+        None
+    } else {
+        resolve_mcp_path(other_scope, &state.workspace, None).ok()
+    };
+    Ok((target, other))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct McpAddParams {
+    name: String,
+    #[serde(default)]
+    scope: Option<String>,
+    config: McpServerConfig,
+    #[serde(default)]
+    force: bool,
+}
+
+pub(super) async fn handle_mcp_add(
+    state: Arc<BridgeState>,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let p: McpAddParams = parse_params(params)?;
+    let scope = parse_scope(p.scope.as_deref())?;
+    let (target, other) = resolve_scope_paths(&state, scope)?;
+    let res = save_mcp_server(
+        &target,
+        other.as_deref(),
+        scope,
+        &p.name,
+        &p.config,
+        p.force,
+    )
+    .map_err(|err| RpcError::app(-32006, err))?;
+    Ok(json!({
+        "path": res.path.display().to_string(),
+        "replaced": res.replaced,
+        "warnings": res.warnings,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct McpNameScopeParams {
+    name: String,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+pub(super) async fn handle_mcp_remove(
+    state: Arc<BridgeState>,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let p: McpNameScopeParams = parse_params(params)?;
+    let scope = parse_scope(p.scope.as_deref())?;
+    let (target, other) = resolve_scope_paths(&state, scope)?;
+    let res = remove_mcp_server(&target, other.as_deref(), scope, &p.name)
+        .map_err(|err| RpcError::app(-32006, err))?;
+    Ok(json!({
+        "path": res.path.display().to_string(),
+        "warnings": res.warnings,
+    }))
+}
+
+pub(super) async fn handle_mcp_set_enabled(
+    state: Arc<BridgeState>,
+    params: Value,
+    enabled: bool,
+) -> Result<Value, RpcError> {
+    let p: McpNameScopeParams = parse_params(params)?;
+    let scope = parse_scope(p.scope.as_deref())?;
+    let (target, other) = resolve_scope_paths(&state, scope)?;
+    let res = set_mcp_enabled(&target, other.as_deref(), scope, &p.name, enabled)
+        .map_err(|err| RpcError::app(-32006, err))?;
+    Ok(json!({
+        "path": res.path.display().to_string(),
+        "createdOverride": res.created_override,
+        "enabled": res.enabled,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct McpProbeParams {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+async fn probe_entry(mut entry: LoadedMcpEntry, ws: PathBuf, timeout_ms: u64) -> Value {
+    let origin = match entry.origin {
+        mizar_mcp::config::McpConfigOrigin::Global => "global",
+        mizar_mcp::config::McpConfigOrigin::Project => "project",
+        mizar_mcp::config::McpConfigOrigin::Programmatic => "programmatic",
+    };
+    if !entry.config.enabled {
+        return json!({
+            "name": entry.name,
+            "origin": origin,
+            "status": "disabled",
+        });
+    }
+    entry.config.timeout_ms = Some(timeout_ms);
+    let cancel = CancellationToken::new();
+    let logger = Logger::default();
+    logger.set_silent();
+    let inner_cancel = cancel.clone();
+    let name = entry.name.clone();
+    let fut = async move {
+        let client = McpClient::connect(
+            &entry.name,
+            &entry.config,
+            entry.origin,
+            &ws,
+            logger,
+            &inner_cancel,
+        )
+        .await?;
+        let has_resources = client.has_resources;
+        let tools_res = client.list_all_tools(&inner_cancel).await;
+        client.close().await;
+        tools_res.map(|tools| (tools.len(), has_resources))
+    };
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
+        Ok(Ok((tools_count, has_resources))) => json!({
+            "name": name,
+            "origin": origin,
+            "status": "ok",
+            "toolsCount": tools_count,
+            "hasResources": has_resources,
+        }),
+        Ok(Err(err)) => json!({
+            "name": name,
+            "origin": origin,
+            "status": "failed",
+            "error": err.to_string(),
+        }),
+        Err(_) => {
+            cancel.cancel();
+            json!({
+                "name": name,
+                "origin": origin,
+                "status": "timed_out",
+                "timedOutMs": timeout_ms,
+            })
+        }
+    }
+}
+
+pub(super) async fn handle_mcp_probe(
+    state: Arc<BridgeState>,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let p: McpProbeParams = parse_params(params)?;
+    if state.isolated {
+        return Ok(json!({ "results": [], "errors": [] }));
+    }
+    let loaded = load_mcp_config_with_global(&state.workspace, None);
+    let mut entries = loaded.entries;
+    if let Some(ref target) = p.name {
+        entries.retain(|e| e.name == *target);
+    }
+    let mut results = Vec::with_capacity(entries.len());
+    let mut pending = JoinSet::new();
+    let mut next_idx = 0usize;
+    loop {
+        while pending.len() < MAX_PROBE_CONCURRENCY && next_idx < entries.len() {
+            let entry = entries[next_idx].clone();
+            next_idx += 1;
+            let timeout_ms = p
+                .timeout_ms
+                .or(entry.config.timeout_ms)
+                .unwrap_or(DEFAULT_PROBE_TIMEOUT_MS);
+            let ws = state.workspace.clone();
+            pending.spawn(probe_entry(entry, ws, timeout_ms));
+        }
+        let Some(joined) = pending.join_next().await else {
+            break;
+        };
+        if let Ok(val) = joined {
+            results.push(val);
+        }
+    }
+    results.sort_by(|a, b| {
+        a.get("name")
+            .and_then(Value::as_str)
+            .cmp(&b.get("name").and_then(Value::as_str))
+    });
+    Ok(json!({
+        "results": results,
+        "errors": loaded.errors,
+    }))
+}

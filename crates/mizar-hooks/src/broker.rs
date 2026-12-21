@@ -35,6 +35,13 @@ pub struct HooksBroker {
 }
 
 impl HooksBroker {
+    pub fn config(&self) -> HooksConfig {
+        self.config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     pub fn set_config(&self, config: HooksConfig) {
         *self
             .config

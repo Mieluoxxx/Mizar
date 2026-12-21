@@ -141,6 +141,10 @@ impl CodemodeRuntime {
         *self.worker_limit.lock().unwrap() = next;
     }
 
+    pub fn config(&self) -> CodemodeConfig {
+        self.config.lock().unwrap().clone()
+    }
+
     pub async fn update_config(&self, next: CodemodeConfig) -> Result<bool, String> {
         let _guard = self.update_lock.lock().await;
         let (previous, changed, reregister) = {
