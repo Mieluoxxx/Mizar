@@ -21,8 +21,15 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
+        if: github.event_name != 'push'
         with:
-          fetch-depth: ${{ github.event_name == 'push' && 0 || 1 }}
+          fetch-depth: 1
+
+      # Separate step avoids the GitHub Actions expression trap where `true && 0 || 1` evaluates to `1`.
+      - uses: actions/checkout@v7
+        if: github.event_name == 'push'
+        with:
+          fetch-depth: 0
 
       - name: Lint pull request title and body
         if: github.event_name == 'pull_request'
