@@ -72,7 +72,7 @@ HTTP 传输实现收敛在 `mizar-llm-http`，其余协议与路由插件运行�
 | `Deferred` | 激活后可声明 | ✓ | 通过 `api()` / `searchTools()` 发现 | MCP 工具可选项 |
 | `Hidden` | ✗ | ✗ | ✗ | 显式屏蔽（`exclude_tools`） |
 
-激活与排除的优先级依次为（`mizar-tools` 的 `is_default_active`）：**`global_active_overrides`** > **`include_tools` 通配白名单** > **`auto_default_active`**（MCP 按配置激活 `codemode`，`tool_search` 随可搜索工具激活） > 工具的 `default_active`；任何情况下 `ToolExposure::Hidden` 与命中 `exclude_tools` 的工具都不可激活。混合模式下显式激活的工具会在下一次请求中参与声明。`onlyMode` 下 `codemode` 隐藏除内置 `handoff` 外的沙箱可调用工具和 `tool_search` 的顶层声明（保留 `codemode` 与启用状态的 `handoff` 直接声明，同时保留 `tools.handoff()` 沙箱调用能力）。两种模式下脚本都可以发现并调用未激活的 `Codemode` / `Deferred` 工具。
+激活与排除的优先级依次为（`mizar-tools` 的 `is_default_active`）：**`global_active_overrides`** > **`include_tools` 通配白名单** > **`auto_default_active`**（MCP 按配置激活 `codemode`，`tool_search` 随可搜索工具激活） > 工具的 `default_active`；任何情况下 `ToolExposure::Hidden` 与命中 `exclude_tools` 的工具都不可激活。混合模式下显式激活的工具会在下一次请求中参与声明。`onlyMode` 下 `codemode` 隐藏所有沙箱可调用工具和 `tool_search` 的顶层声明（仅保留 `codemode` 直接声明）。两种模式下脚本都可以发现并调用未激活的 `Codemode` / `Deferred` 工具。
 
 <a id="tool-migration"></a>
 
@@ -293,7 +293,7 @@ ToolRuntime 通过代次绑定的 watch 发布命名空间，MCP 每个服务独
 | `handoff` | object | `enabled` / `autoHandoff` / `defaultContextWindow`（未知模型默认窗口 `128000`）/ `maxContextTokens`（可选软上限，默认 `null`）/ `softTriggerRatio`（默认 `0.75`）/ `hardTriggerRatio`（默认 `0.90`）/ `idleSealMinutes`（默认 `60`，`0` 关闭 0-LLM 闲置自动封段）/ `idleSealMinTokens`（默认 `20000`）/ `supersedeReads` / `dropUseless` |
 | `jobs` | object | `enabled`（默认 `true`）/ `notify`（`"wakeup"` 默认，忙时注入、空闲唤醒，宿主禁止唤醒时静默；可选 `"quiet"` / `"off"`）/ `maxConsecutiveWakes`（默认不封顶，项目省略时继承全局值，显式 `null` 清除上限）/ `inlineOutputBytes`（默认 `2048`，`0` 关闭内联）/ `promoteOnTimeout`（默认 `true`，前台 `bash` 超时后原地转后台；服务或名额不可用时回退原超时终止） |
 | `sessionTitle` | object | `enabled`（默认 `true`）/ `model`（可选 `provider/model`，省略则跟随当前会话模型）/ `thinkingLevel`（默认 `"low"`） |
-| `ui` | object | `theme` / `interactionMode`（默认 `copy-friendly`，可选 `normal`） / `showThinking` / `verboseExpanded` / `logLevel`（默认 `error`，可选 `off` / `error` / `warn`） / `sidePanelOpen` / `mouseCapture` / `approvalMode`（可通过 TUI `/settings` 交互修改并自动保存） |
+| `ui` | object | `theme` / `interactionMode`（默认 `copy-friendly`，可选 `normal`） / `showThinking` / `verboseExpanded` / `logLevel`（默认 `error`，可选 `hidden` / `error` / `warn`） / `sidePanelOpen` / `mouseCapture` / `approvalMode`（可通过 TUI `/settings` 交互修改并自动保存） |
 
 ### 客户端宿主与 TUI 扩展模块 ID（`disabledPlugins`）
 

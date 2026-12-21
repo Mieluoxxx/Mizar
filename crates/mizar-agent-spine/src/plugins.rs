@@ -3,11 +3,9 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(any(
     feature = "coding",
-    feature = "handoff",
     feature = "hooks",
     feature = "model-prompts",
     feature = "plugins",
-    feature = "session-title",
     feature = "trajectory"
 ))]
 use cordis::Service;
@@ -15,8 +13,6 @@ use cordis::{Context, CordisError, Fiber};
 use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
 
-#[cfg(feature = "handoff")]
-use mizar_handoff::{HandoffConfig, HandoffRuntime};
 #[cfg(feature = "hooks")]
 use mizar_hooks::{HooksBroker, HooksConfig};
 #[cfg(feature = "coding")]
@@ -29,8 +25,6 @@ use mizar_mcp::{McpManager, McpPluginConfig};
 use mizar_model_prompts::{ModelPrompts, ModelPromptsConfig};
 #[cfg(feature = "plugins")]
 use mizar_plugins::{PluginManager, PluginsConfig};
-#[cfg(feature = "session-title")]
-use mizar_session_title::{SessionTitleConfig, SessionTitleRuntime};
 #[cfg(feature = "coding")]
 use mizar_skills::{SkillRegistry, SkillRegistryConfig, SkillsConfig, SkillsPlugin};
 #[cfg(feature = "coding")]
@@ -83,6 +77,16 @@ const PROTECTED_MODULES: &[(&str, &str, &str)] = &[
         "脚本执行沙箱",
         "默认内置的 QuickJS 沙箱工具编排运行时（核心受保护模块）",
     ),
+    (
+        "handoff",
+        "上下文交接",
+        "分段交接、缓存感知去重清理与写前读守卫（开关在 [交接] 中控制）",
+    ),
+    (
+        "session-title",
+        "会话标题",
+        "后台自动概括与维护会话标题（开关在 [标题] 中控制）",
+    ),
 ];
 
 const KNOWN_OPTIONAL_IDS: &[&str] = &[
@@ -95,8 +99,6 @@ const KNOWN_OPTIONAL_IDS: &[&str] = &[
     "hooks",
     "plugins",
     "model-prompts",
-    "handoff",
-    "session-title",
     "trajectory",
     "repeat-guard",
 ];
@@ -163,10 +165,6 @@ pub(crate) enum ModuleSpec {
     Plugins(PluginsConfig),
     #[cfg(feature = "model-prompts")]
     ModelPrompts(ModelPromptsConfig),
-    #[cfg(feature = "handoff")]
-    Handoff(HandoffConfig),
-    #[cfg(feature = "session-title")]
-    SessionTitle(SessionTitleConfig),
     #[cfg(feature = "trajectory")]
     Trajectory(TrajectoryConfig),
     #[cfg(feature = "trajectory")]
@@ -225,18 +223,6 @@ impl ModuleSpec {
                 "model-prompts",
                 "模型提示词",
                 "按模型 ID 前缀最长匹配注入 ~/.mizar/prompt/<id>.md 高权重提示词",
-            ),
-            #[cfg(feature = "handoff")]
-            Self::Handoff(_) => (
-                "handoff",
-                "上下文交接",
-                "handoff 分段交接、缓存感知去重清理与写前读守卫",
-            ),
-            #[cfg(feature = "session-title")]
-            Self::SessionTitle(_) => (
-                "session-title",
-                "会话标题",
-                "后台基于用户输入生成与维护会话标题",
             ),
             #[cfg(feature = "trajectory")]
             Self::Trajectory(_) => (
@@ -344,14 +330,6 @@ fn mount_module_spawn(ctx: &Context, spec: &ModuleSpec) -> Result<Vec<Fiber>, Co
         ModuleSpec::ModelPrompts(ref cfg) => {
             Ok(vec![ctx.try_plugin(ModelPrompts::plugin(), cfg.clone())?])
         }
-        #[cfg(feature = "handoff")]
-        ModuleSpec::Handoff(ref cfg) => {
-            Ok(vec![ctx.try_plugin(HandoffRuntime::plugin(), cfg.clone())?])
-        }
-        #[cfg(feature = "session-title")]
-        ModuleSpec::SessionTitle(ref cfg) => Ok(vec![
-            ctx.try_plugin(SessionTitleRuntime::plugin(), cfg.clone())?,
-        ]),
         #[cfg(feature = "trajectory")]
         ModuleSpec::Trajectory(ref cfg) => Ok(vec![
             ctx.try_plugin(TrajectoryRuntime::plugin(), cfg.clone())?,
@@ -625,18 +603,6 @@ impl SpinePlugins {
                 };
                 Action::Noop(stale)
             } else if !enabled {
-                #[cfg(feature = "handoff")]
-                if id == "handoff"
-                    && let Some(handoff) = self.ctx.get::<HandoffRuntime>("handoff")
-                {
-                    slot.spec = ModuleSpec::Handoff(handoff.config());
-                }
-                #[cfg(feature = "session-title")]
-                if id == "session-title"
-                    && let Some(st) = self.ctx.get::<SessionTitleRuntime>("sessionTitle")
-                {
-                    slot.spec = ModuleSpec::SessionTitle(st.config());
-                }
                 Action::Disable(std::mem::take(&mut slot.fibers))
             } else {
                 Action::Enable {
