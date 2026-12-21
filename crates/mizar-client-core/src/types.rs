@@ -285,7 +285,7 @@ impl UiLogFilter {
 
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Off => "off",
+            Self::Off => "hidden",
             Self::Error => "error",
             Self::Warn => "warn",
         }

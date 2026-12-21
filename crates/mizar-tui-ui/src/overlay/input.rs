@@ -472,13 +472,8 @@ fn handle_settings_key(
         KeyCode::Left => {
             if let Some(&item_idx) = visible_indices.get(*selected) {
                 let item = &mut items[item_idx];
-                if let SettingItemKind::Model { provider, model } = &mut item.kind {
-                    *provider = None;
-                    *model = None;
-                    Some(OverlayAction::UpdateSetting {
-                        key: item.key.clone(),
-                        value: String::new(),
-                    })
+                if matches!(item.kind, SettingItemKind::Model { .. }) {
+                    Some(OverlayAction::None)
                 } else {
                     let value = item.step_value(-1);
                     Some(OverlayAction::UpdateSetting {
@@ -486,6 +481,21 @@ fn handle_settings_key(
                         value,
                     })
                 }
+            } else {
+                Some(OverlayAction::None)
+            }
+        }
+        KeyCode::Delete | KeyCode::Backspace if query.is_empty() => {
+            if let Some(&item_idx) = visible_indices.get(*selected)
+                && let item = &mut items[item_idx]
+                && let SettingItemKind::Model { provider, model } = &mut item.kind
+            {
+                *provider = None;
+                *model = None;
+                Some(OverlayAction::UpdateSetting {
+                    key: item.key.clone(),
+                    value: String::new(),
+                })
             } else {
                 Some(OverlayAction::None)
             }

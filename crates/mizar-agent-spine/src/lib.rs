@@ -305,9 +305,9 @@ impl Plugin for AgentSpinePlugin {
             #[cfg_attr(
                 not(any(
                     feature = "coding",
-                    feature = "handoff",
+                    feature = "hooks",
                     feature = "model-prompts",
-                    feature = "session-title",
+                    feature = "plugins",
                     feature = "trajectory"
                 )),
                 allow(unused_mut)
@@ -321,7 +321,7 @@ impl Plugin for AgentSpinePlugin {
 
             #[cfg(feature = "handoff")]
             if let Some(handoff_cfg) = config.handoff {
-                specs.push(ModuleSpec::Handoff(handoff_cfg));
+                ctx.try_plugin(HandoffRuntime::plugin(), handoff_cfg)?;
             }
 
             #[cfg_attr(not(feature = "coding"), allow(unused_mut))]
@@ -367,7 +367,7 @@ impl Plugin for AgentSpinePlugin {
 
             #[cfg(feature = "session-title")]
             if let Some(st_cfg) = config.session_title {
-                specs.push(ModuleSpec::SessionTitle(st_cfg));
+                ctx.try_plugin(SessionTitleRuntime::plugin(), st_cfg)?;
             }
 
             #[cfg(feature = "trajectory")]
