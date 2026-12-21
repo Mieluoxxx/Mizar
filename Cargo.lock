@@ -2034,6 +2034,7 @@ dependencies = [
  "mizar-agent-loop",
  "mizar-agent-spine",
  "mizar-client-core",
+ "mizar-codemode",
  "mizar-image",
  "mizar-instructions",
  "mizar-llm",
