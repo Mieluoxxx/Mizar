@@ -914,9 +914,14 @@ export interface SubagentInfo {
   detail: string;
 }
 
+export interface SubagentModelInfo {
+  id: string;
+  reasoningEfforts: ReasoningEffort[];
+}
+
 export interface SubagentListResponse {
   subagents: SubagentInfo[];
-  models: unknown;
+  models: SubagentModelInfo[];
 }
 
 export interface SubagentSpawnParams {

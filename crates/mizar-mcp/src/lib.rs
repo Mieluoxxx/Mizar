@@ -715,6 +715,75 @@ impl McpManager {
         })
     }
 
+    pub async fn revalidate_project_trust(&self) {
+        let _guard = self.connect_lock.lock().await;
+        if self.is_closing_or_closed() {
+            return;
+        }
+        let trust = ProjectTrustStore::from_env()
+            .check(&self.workspace, &collect_project_mcp_files(&self.workspace));
+        if trust.is_allowed() {
+            return;
+        }
+        let primary_entries = self.config.lock().unwrap().entries.clone();
+        let revoked: Vec<LoadedMcpEntry> = primary_entries
+            .into_iter()
+            .filter(|e| e.origin == McpConfigOrigin::Project)
+            .collect();
+        if revoked.is_empty() {
+            return;
+        }
+        let revoked_names: Vec<String> = revoked.iter().map(|e| e.name.clone()).collect();
+        let mut drained = Vec::new();
+        {
+            let mut srvs = self.servers.lock().unwrap();
+            for name in &revoked_names {
+                if srvs
+                    .get(name)
+                    .is_some_and(|s| s.source_id == PRIMARY_MCP_SOURCE)
+                    && let Some(srv) = srvs.remove(name)
+                {
+                    drained.push(srv);
+                }
+            }
+        }
+        if let Ok(tools) = self.ctx.tools() {
+            let mut pubs = self.publishers.lock().unwrap();
+            for name in &revoked_names {
+                if let Some(publisher) = pubs.remove(name) {
+                    tools.unpublish_namespace(&self.namespace_for(name), &publisher);
+                }
+            }
+        }
+        {
+            let mut st = self.statuses.lock().unwrap();
+            for entry in &revoked {
+                let msg = format!(
+                    "project MCP server `{}` blocked: workspace is {} (approve project trust first)",
+                    entry.name,
+                    trust.label()
+                );
+                self.logger().warn(msg.clone());
+                st.insert(
+                    entry.name.clone(),
+                    McpServerStatus {
+                        name: entry.name.clone(),
+                        exposure: entry.config.exposure,
+                        source: entry.source.clone(),
+                        state: McpConnectionState::Failed(msg),
+                        registered_tools: Vec::new(),
+                        description: entry.config.description.clone(),
+                        instructions: None,
+                    },
+                );
+            }
+        }
+        self.sync_indirect_catalog_state();
+        for srv in drained {
+            srv.client.close().await;
+        }
+    }
+
     async fn connect_entries(
         &self,
         source_id: &str,

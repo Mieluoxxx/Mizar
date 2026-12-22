@@ -157,7 +157,7 @@ impl SubagentRuntime {
     fn parent(&self, sid: &str) -> Result<Arc<Session>, String> {
         self.sessions
             .get_loaded(sid)
-            .filter(|s| !s.is_ephemeral())
+            .filter(|s| !s.is_ephemeral() && !s.header().is_subagent())
             .ok_or_else(|| "A loaded parent session is required".into())
     }
 

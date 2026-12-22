@@ -49,6 +49,20 @@ impl HooksBroker {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = config;
     }
 
+    pub fn patch_config(
+        &self,
+        patch: impl FnOnce(&mut HooksConfig) -> Result<(), String>,
+    ) -> Result<HooksConfig, String> {
+        let mut guard = self
+            .config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next = guard.clone();
+        patch(&mut next)?;
+        *guard = next.clone();
+        Ok(next)
+    }
+
     pub fn register_source(
         self: &Arc<Self>,
         source_id: impl Into<String>,

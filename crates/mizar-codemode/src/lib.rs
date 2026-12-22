@@ -132,38 +132,64 @@ impl CodemodeRuntime {
         Ok(())
     }
 
-    fn adjust_workers(&self, previous: usize, next: usize) {
+    fn adjust_workers(&self, previous: usize, next: usize) -> Result<(), String> {
         if next > previous {
             self.worker_sem.add_permits(next - previous);
         } else if next < previous {
-            self.worker_sem.forget_permits(previous - next);
+            let need = previous - next;
+            let removed = self.worker_sem.forget_permits(need);
+            if removed < need {
+                if removed > 0 {
+                    self.worker_sem.add_permits(removed);
+                }
+                return Err(format!(
+                    "cannot shrink maxWorkers from {previous} to {next} while {} worker(s) are active",
+                    need - removed
+                ));
+            }
         }
         *self.worker_limit.lock().unwrap() = next;
+        Ok(())
     }
 
     pub fn config(&self) -> CodemodeConfig {
         self.config.lock().unwrap().clone()
     }
 
+    pub async fn patch_config(
+        &self,
+        patch: impl FnOnce(&mut CodemodeConfig) -> Result<(), String>,
+    ) -> Result<(bool, CodemodeConfig), String> {
+        let _guard = self.update_lock.lock().await;
+        let mut next = self.config.lock().unwrap().clone();
+        patch(&mut next)?;
+        let updated = self.update_config_locked(next.clone()).await?;
+        Ok((updated, next))
+    }
+
     pub async fn update_config(&self, next: CodemodeConfig) -> Result<bool, String> {
         let _guard = self.update_lock.lock().await;
+        self.update_config_locked(next).await
+    }
+
+    async fn update_config_locked(&self, next: CodemodeConfig) -> Result<bool, String> {
         let (previous, changed, reregister) = {
-            let mut cfg = self.config.lock().unwrap();
+            let cfg = self.config.lock().unwrap();
             let previous = cfg.clone();
             let reregister =
                 previous.enabled != next.enabled || previous.only_mode != next.only_mode;
             let changed = previous != next;
-            *cfg = next.clone();
             (previous, changed, reregister)
         };
         if !changed {
             return Ok(false);
         }
-        self.timeout_ms.store(next.timeout_ms, Ordering::Relaxed);
-        self.only_mode.store(next.only_mode, Ordering::Relaxed);
         let previous_limit = *self.worker_limit.lock().unwrap();
         let next_limit = effective_worker_limit(&next);
-        self.adjust_workers(previous_limit, next_limit);
+        self.adjust_workers(previous_limit, next_limit)?;
+        *self.config.lock().unwrap() = next.clone();
+        self.timeout_ms.store(next.timeout_ms, Ordering::Relaxed);
+        self.only_mode.store(next.only_mode, Ordering::Relaxed);
         if !reregister {
             return Ok(true);
         }
@@ -176,7 +202,7 @@ impl CodemodeRuntime {
             self.timeout_ms
                 .store(previous.timeout_ms, Ordering::Relaxed);
             self.only_mode.store(previous.only_mode, Ordering::Relaxed);
-            self.adjust_workers(next_limit, previous_limit);
+            let _ = self.adjust_workers(next_limit, previous_limit);
             if let Err(rollback) = self.register_tool(&previous) {
                 return Err(format!("{err}; rollback failed: {rollback}"));
             }

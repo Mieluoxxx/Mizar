@@ -53,7 +53,10 @@ pub async fn dispatch_rpc(
         | "turn.steer"
         | "turn.remove_inbox"
         | "tools.set_session_active"
-        | "prompt.set_section" => (None, Some(lifecycle.read().await)),
+        | "prompt.set_section"
+        | "subagent.spawn"
+        | "subagent.send"
+        | "schedule.create" => (None, Some(lifecycle.read().await)),
         name if name.starts_with("session.") => (None, Some(lifecycle.read().await)),
         _ => (None, None),
     };
@@ -321,6 +324,9 @@ async fn handle_router_reload(state: Arc<BridgeState>, params: Value) -> Result<
         .apply_config(resolved.router)
         .map_err(|e| RpcError::internal(format!("router reload failed: {e}")))?;
     llm.set_default_provider(Some(resolved.active_provider));
+    if let Ok(agent_loop) = agent_loop_service(&state) {
+        agent_loop.set_default_route(Some(next.provider.clone()), next.model.clone());
+    }
     *current = next;
     Ok(json!({ "providers": llm.provider_infos() }))
 }
@@ -1276,7 +1282,7 @@ async fn handle_mcp_reload(state: Arc<BridgeState>, params: Value) -> Result<Val
     let cfg = McpPluginConfig {
         workspace: state.workspace.clone(),
         global_config_dir: None,
-        skip_global_config: p.skip_global_config.unwrap_or(state.isolated),
+        skip_global_config: state.isolated || p.skip_global_config.unwrap_or(false),
         load_config_files: p.load_config_files.unwrap_or(false),
         only_servers: None,
         servers: p.servers.unwrap_or_default(),
@@ -1537,9 +1543,20 @@ async fn spawn_bridge_turn(
     let run_id = uuid::Uuid::new_v4().to_string();
     let cancel = state.stop_runs.child_token();
 
+    let selected_provider = opts.provider.clone();
+    let selected_model = opts.model.clone();
+    let selected_effort = opts.reasoning_effort;
     let turn = agent_loop
         .prepare_explicit_turn(Arc::clone(&session), input, cancel, opts)
         .map_err(|err| RpcError::app(-32006, err.to_string()))?;
+    let prev = session.latest_selection().unwrap_or_default();
+    let model_changed = prev.provider != selected_provider || prev.model != selected_model;
+    let effort = selected_effort.or(if model_changed {
+        None
+    } else {
+        prev.reasoning_effort
+    });
+    session.record_selection(selected_provider, selected_model, effort);
     let run_id_ret = run_id.clone();
     let session_id_ret = session.id.clone();
     let state_task = Arc::clone(&state);

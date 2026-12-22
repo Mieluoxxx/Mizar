@@ -66,6 +66,62 @@ pub fn resolve_mcp_path(
     }
 }
 
+/// Rejects isolated project MCP writes that resolve outside `<workspace>/.mizar`
+/// or overlap the global MCP config directory (e.g. via symlinks or `workspace == $HOME`).
+pub fn ensure_isolated_project_target(
+    target_path: &Path,
+    workspace: &Path,
+    global_dir: Option<&Path>,
+) -> Result<(), String> {
+    let ws_canon = canonicalize_config_path(workspace)?;
+    let expected_dir = ws_canon.join(CONFIG_DIR_NAME);
+    let target_parent_raw = target_path.parent().ok_or_else(|| {
+        format!(
+            "{}: target path has no parent directory",
+            target_path.display()
+        )
+    })?;
+    if fs::symlink_metadata(target_parent_raw).is_ok_and(|m| m.file_type().is_symlink()) {
+        let link_target = canonicalize_config_path(target_parent_raw)?;
+        if link_target != expected_dir {
+            return Err(format!(
+                "cannot modify MCP config through symlinked directory in --isolated mode: {} resolves to {}",
+                target_parent_raw.display(),
+                link_target.display()
+            ));
+        }
+    }
+    let target_canon = canonicalize_config_path(target_path)?;
+    let target_parent = target_canon.parent().ok_or_else(|| {
+        format!(
+            "{}: target path has no parent directory",
+            target_path.display()
+        )
+    })?;
+    if target_parent != expected_dir || !target_canon.starts_with(&expected_dir) {
+        return Err(format!(
+            "cannot modify MCP config outside project directory in --isolated mode: {} resolves to {}",
+            target_path.display(),
+            target_canon.display()
+        ));
+    }
+    if let Some(gdir) = global_dir
+        .map(Path::to_path_buf)
+        .or_else(resolve_global_config_dir)
+    {
+        let global_dir_canon = canonicalize_config_path(&gdir)?;
+        let global_file_canon = canonicalize_config_path(&gdir.join(MCP_FILE_NAME))?;
+        if target_parent == global_dir_canon || target_canon == global_file_canon {
+            return Err(format!(
+                "cannot modify global MCP config in --isolated mode: {} overlaps global config directory {}",
+                target_path.display(),
+                gdir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_server_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name.trim() != name {
         return Err("server name must be non-empty without leading or trailing spaces".into());

@@ -5,9 +5,14 @@ use std::time::Duration;
 use cordis::Logger;
 use mizar_mcp::client::McpClient;
 use mizar_mcp::config::edit::{
-    McpScope, remove_mcp_server, resolve_mcp_path, save_mcp_server, set_mcp_enabled,
+    McpScope, ensure_isolated_project_target, remove_mcp_server, resolve_mcp_path, save_mcp_server,
+    set_mcp_enabled,
 };
-use mizar_mcp::config::{LoadedMcpEntry, McpServerConfig, load_mcp_config_with_global};
+use mizar_mcp::config::{
+    LoadedMcpEntry, McpConfigOrigin, McpServerConfig, load_mcp_config_with_global,
+};
+use mizar_tools::config::resolve_global_config_dir;
+use mizar_tools::trust::{ProjectTrustStore, collect_project_mcp_files};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
@@ -41,13 +46,16 @@ fn resolve_scope_paths(
     scope: McpScope,
 ) -> Result<(PathBuf, Option<PathBuf>), RpcError> {
     if state.isolated && scope == McpScope::Global {
-        return Err(RpcError::app(
-            -32006,
+        return Err(RpcError::forbidden(
             "cannot modify global MCP config in --isolated mode",
         ));
     }
-    let target = resolve_mcp_path(scope, &state.workspace, None)
-        .map_err(|err| RpcError::app(-32006, err))?;
+    let target =
+        resolve_mcp_path(scope, &state.workspace, None).map_err(RpcError::invalid_params)?;
+    if state.isolated {
+        ensure_isolated_project_target(&target, &state.workspace, None)
+            .map_err(RpcError::forbidden)?;
+    }
     let other_scope = match scope {
         McpScope::Global => McpScope::Project,
         McpScope::Project => McpScope::Global,
@@ -58,6 +66,14 @@ fn resolve_scope_paths(
         resolve_mcp_path(other_scope, &state.workspace, None).ok()
     };
     Ok((target, other))
+}
+
+fn map_edit_err(err: String) -> RpcError {
+    if err.contains("not found") {
+        RpcError::app(-32004, err)
+    } else {
+        RpcError::invalid_params(err)
+    }
 }
 
 #[derive(Deserialize)]
@@ -86,7 +102,7 @@ pub(super) async fn handle_mcp_add(
         &p.config,
         p.force,
     )
-    .map_err(|err| RpcError::app(-32006, err))?;
+    .map_err(map_edit_err)?;
     Ok(json!({
         "path": res.path.display().to_string(),
         "replaced": res.replaced,
@@ -109,8 +125,7 @@ pub(super) async fn handle_mcp_remove(
     let p: McpNameScopeParams = parse_params(params)?;
     let scope = parse_scope(p.scope.as_deref())?;
     let (target, other) = resolve_scope_paths(&state, scope)?;
-    let res = remove_mcp_server(&target, other.as_deref(), scope, &p.name)
-        .map_err(|err| RpcError::app(-32006, err))?;
+    let res = remove_mcp_server(&target, other.as_deref(), scope, &p.name).map_err(map_edit_err)?;
     Ok(json!({
         "path": res.path.display().to_string(),
         "warnings": res.warnings,
@@ -126,7 +141,7 @@ pub(super) async fn handle_mcp_set_enabled(
     let scope = parse_scope(p.scope.as_deref())?;
     let (target, other) = resolve_scope_paths(&state, scope)?;
     let res = set_mcp_enabled(&target, other.as_deref(), scope, &p.name, enabled)
-        .map_err(|err| RpcError::app(-32006, err))?;
+        .map_err(map_edit_err)?;
     Ok(json!({
         "path": res.path.display().to_string(),
         "createdOverride": res.created_override,
@@ -143,12 +158,21 @@ struct McpProbeParams {
     timeout_ms: Option<u64>,
 }
 
-async fn probe_entry(mut entry: LoadedMcpEntry, ws: PathBuf, timeout_ms: u64) -> Value {
-    let origin = match entry.origin {
-        mizar_mcp::config::McpConfigOrigin::Global => "global",
-        mizar_mcp::config::McpConfigOrigin::Project => "project",
-        mizar_mcp::config::McpConfigOrigin::Programmatic => "programmatic",
-    };
+fn origin_label(origin: McpConfigOrigin) -> &'static str {
+    match origin {
+        McpConfigOrigin::Global => "global",
+        McpConfigOrigin::Project => "project",
+        McpConfigOrigin::Programmatic => "programmatic",
+    }
+}
+
+async fn probe_entry(
+    mut entry: LoadedMcpEntry,
+    ws: PathBuf,
+    timeout_ms: u64,
+    shutdown: CancellationToken,
+) -> Value {
+    let origin = origin_label(entry.origin);
     if !entry.config.enabled {
         return json!({
             "name": entry.name,
@@ -157,7 +181,7 @@ async fn probe_entry(mut entry: LoadedMcpEntry, ws: PathBuf, timeout_ms: u64) ->
         });
     }
     entry.config.timeout_ms = Some(timeout_ms);
-    let cancel = CancellationToken::new();
+    let cancel = shutdown.child_token();
     let logger = Logger::default();
     logger.set_silent();
     let inner_cancel = cancel.clone();
@@ -177,28 +201,39 @@ async fn probe_entry(mut entry: LoadedMcpEntry, ws: PathBuf, timeout_ms: u64) ->
         client.close().await;
         tools_res.map(|tools| (tools.len(), has_resources))
     };
-    match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
-        Ok(Ok((tools_count, has_resources))) => json!({
-            "name": name,
-            "origin": origin,
-            "status": "ok",
-            "toolsCount": tools_count,
-            "hasResources": has_resources,
-        }),
-        Ok(Err(err)) => json!({
-            "name": name,
-            "origin": origin,
-            "status": "failed",
-            "error": err.to_string(),
-        }),
-        Err(_) => {
+    tokio::select! {
+        _ = shutdown.cancelled() => {
             cancel.cancel();
             json!({
                 "name": name,
                 "origin": origin,
-                "status": "timed_out",
-                "timedOutMs": timeout_ms,
+                "status": "failed",
+                "error": "bridge is shutting down",
             })
+        }
+        outcome = tokio::time::timeout(Duration::from_millis(timeout_ms), fut) => match outcome {
+            Ok(Ok((tools_count, has_resources))) => json!({
+                "name": name,
+                "origin": origin,
+                "status": "ok",
+                "toolsCount": tools_count,
+                "hasResources": has_resources,
+            }),
+            Ok(Err(err)) => json!({
+                "name": name,
+                "origin": origin,
+                "status": "failed",
+                "error": err.to_string(),
+            }),
+            Err(_) => {
+                cancel.cancel();
+                json!({
+                    "name": name,
+                    "origin": origin,
+                    "status": "timed_out",
+                    "timedOutMs": timeout_ms,
+                })
+            }
         }
     }
 }
@@ -211,24 +246,61 @@ pub(super) async fn handle_mcp_probe(
     if state.isolated {
         return Ok(json!({ "results": [], "errors": [] }));
     }
-    let loaded = load_mcp_config_with_global(&state.workspace, None);
+    if state.stop_runs.is_cancelled() {
+        return Err(RpcError::app(-32006, "bridge is shutting down"));
+    }
+    let global_dir = resolve_global_config_dir();
+    let loaded = load_mcp_config_with_global(&state.workspace, global_dir.as_deref());
     let mut entries = loaded.entries;
     if let Some(ref target) = p.name {
         entries.retain(|e| e.name == *target);
     }
+    let project_trust = entries
+        .iter()
+        .any(|e| e.origin == McpConfigOrigin::Project)
+        .then(|| {
+            ProjectTrustStore::from_env().check(
+                &state.workspace,
+                &collect_project_mcp_files(&state.workspace),
+            )
+        });
     let mut results = Vec::with_capacity(entries.len());
+    let mut to_probe = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.origin == McpConfigOrigin::Project
+            && let Some(ref trust) = project_trust
+            && !trust.is_allowed()
+        {
+            results.push(json!({
+                "name": entry.name,
+                "origin": origin_label(entry.origin),
+                "status": "failed",
+                "error": format!(
+                    "project MCP server `{}` blocked: workspace is {} (approve project trust first)",
+                    entry.name,
+                    trust.label()
+                ),
+            }));
+            continue;
+        }
+        to_probe.push(entry);
+    }
     let mut pending = JoinSet::new();
     let mut next_idx = 0usize;
     loop {
-        while pending.len() < MAX_PROBE_CONCURRENCY && next_idx < entries.len() {
-            let entry = entries[next_idx].clone();
+        while !state.stop_runs.is_cancelled()
+            && pending.len() < MAX_PROBE_CONCURRENCY
+            && next_idx < to_probe.len()
+        {
+            let entry = to_probe[next_idx].clone();
             next_idx += 1;
             let timeout_ms = p
                 .timeout_ms
                 .or(entry.config.timeout_ms)
                 .unwrap_or(DEFAULT_PROBE_TIMEOUT_MS);
             let ws = state.workspace.clone();
-            pending.spawn(probe_entry(entry, ws, timeout_ms));
+            let cancel = state.stop_runs.clone();
+            pending.spawn(probe_entry(entry, ws, timeout_ms, cancel));
         }
         let Some(joined) = pending.join_next().await else {
             break;
@@ -236,6 +308,9 @@ pub(super) async fn handle_mcp_probe(
         if let Ok(val) = joined {
             results.push(val);
         }
+    }
+    if state.stop_runs.is_cancelled() {
+        return Err(RpcError::app(-32006, "bridge is shutting down"));
     }
     results.sort_by(|a, b| {
         a.get("name")

@@ -1508,6 +1508,7 @@ const RESUME_INTERRUPTED_REMINDER: &str = "<system-reminder>当前回合因意�
 pub struct AgentLoop {
     ctx: Context,
     config: AgentLoopConfig,
+    default_route: Mutex<(Option<String>, Option<String>)>,
     sessions: Arc<mizar_session::SessionStore>,
     slots: Arc<Mutex<HashMap<String, Arc<Mutex<SessionSlot>>>>>,
     next_slot_generation: AtomicU64,
@@ -1612,6 +1613,13 @@ impl AgentLoop {
             .wake_policy
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    pub fn set_default_route(&self, provider: Option<String>, model: Option<String>) {
+        *self
+            .default_route
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (provider, model);
     }
 
     fn prepare_driver_start(
@@ -2658,12 +2666,13 @@ impl AgentLoop {
             metadata: option_metadata,
         } = options;
         let selection = session.latest_selection().unwrap_or_default();
-        let provider = option_provider
-            .or(selection.provider)
-            .or_else(|| self.config.provider.clone());
-        let model = option_model
-            .or(selection.model)
-            .or_else(|| self.config.model.clone());
+        let (default_provider, default_model) = self
+            .default_route
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let provider = option_provider.or(selection.provider).or(default_provider);
+        let model = option_model.or(selection.model).or(default_model);
         let max_steps = option_max_steps.or(self.config.max_steps).map(|n| n.max(1));
         let max_tokens = option_max_tokens.or(self.config.max_tokens);
         let temperature = option_temperature.or(self.config.temperature);
@@ -3864,9 +3873,11 @@ impl Service for AgentLoop {
     fn create(ctx: &Context, config: Self::Config) -> Result<Arc<Self>, CordisError> {
         let sessions = ctx.service::<SessionStore>("sessions")?;
         let wake_policy = Arc::new(Mutex::new(config.wake_policy.clone()));
+        let default_route = Mutex::new((config.provider.clone(), config.model.clone()));
         let service = Arc::new(Self {
             ctx: ctx.clone(),
             config,
+            default_route,
             sessions,
             slots: Arc::new(Mutex::new(HashMap::new())),
             next_slot_generation: AtomicU64::new(0),

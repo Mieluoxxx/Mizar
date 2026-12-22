@@ -5,7 +5,8 @@ use std::time::Duration;
 use mizar_codemode::{CodemodeRuntime, SERVICE_CODEMODE};
 use mizar_hooks::{HooksBroker, SERVICE_HOOKS};
 use mizar_llm_types::ReasoningEffort;
-use mizar_plugins::collect_workspace_trust_files;
+use mizar_mcp::McpManager;
+use mizar_plugins::{PluginManager, SERVICE_PLUGINS, collect_workspace_trust_files};
 use mizar_schedule::{SERVICE_SCHEDULE, ScheduleRuntime};
 use mizar_skills::{SkillLookupOptions, SkillRegistry};
 use mizar_subagent::{SERVICE_SUBAGENT, SubagentRuntime};
@@ -35,15 +36,40 @@ fn schedule_service(state: &BridgeState) -> Result<Arc<ScheduleRuntime>, RpcErro
         .ok_or_else(|| RpcError::internal("schedule service unavailable"))
 }
 
+fn map_subagent_err(err: String) -> RpcError {
+    if err.contains("Unknown agent") || err.contains("loaded parent session is required") {
+        RpcError::app(-32004, err)
+    } else if err.contains("run at once") || err.contains("service closed") {
+        RpcError::app(-32006, err)
+    } else {
+        RpcError::invalid_params(err)
+    }
+}
+
+fn map_schedule_err(err: String) -> RpcError {
+    if err.contains("loaded session") || err.contains("session is required") {
+        RpcError::app(-32004, err)
+    } else if err.contains("limit") || err.contains("at most") || err.contains("closed") {
+        RpcError::app(-32006, err)
+    } else {
+        RpcError::invalid_params(err)
+    }
+}
+
 pub(super) async fn handle_subagent_list(
     state: Arc<BridgeState>,
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: SessionIdParams = parse_params(params)?;
     let svc = subagent_service(&state)?;
+    let models = svc
+        .list_models()
+        .get("models")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
     Ok(json!({
         "subagents": svc.list(&p.session_id),
-        "models": svc.list_models(),
+        "models": models,
     }))
 }
 
@@ -66,7 +92,7 @@ pub(super) async fn handle_subagent_spawn(
     let svc = subagent_service(&state)?;
     let id = svc
         .spawn_with_options(&p.session_id, p.task, p.model, p.reasoning_effort)
-        .map_err(|err| RpcError::app(-32006, err))?;
+        .map_err(map_subagent_err)?;
     Ok(json!({ "id": id }))
 }
 
@@ -85,7 +111,7 @@ pub(super) async fn handle_subagent_send(
     let p: SubagentSendParams = parse_params(params)?;
     let svc = subagent_service(&state)?;
     svc.send(&p.session_id, &p.id, p.text)
-        .map_err(|err| RpcError::app(-32006, err))?;
+        .map_err(map_subagent_err)?;
     Ok(json!({ "ok": true }))
 }
 
@@ -128,7 +154,7 @@ pub(super) async fn handle_schedule_create(
             Duration::from_millis(p.delay_ms),
             p.interval_ms.map(Duration::from_millis),
         )
-        .map_err(|err| RpcError::app(-32006, err))?;
+        .map_err(map_schedule_err)?;
     Ok(json!({ "id": id }))
 }
 
@@ -176,9 +202,8 @@ pub(super) async fn handle_skills_list(
         cwd: p.cwd.map(PathBuf::from),
         ..SkillLookupOptions::default()
     };
-    let skills = registry.list(opts).await;
-    let shadowed: Vec<Value> = registry
-        .shadowed_skills()
+    let (skills, shadowed_raw) = registry.list_with_shadowed(opts).await;
+    let shadowed: Vec<Value> = shadowed_raw
         .into_iter()
         .map(|s| {
             json!({
@@ -237,7 +262,12 @@ pub(super) async fn handle_trajectory_export(
         .to_ascii_lowercase();
     match format.as_str() {
         "jsonl" => {
-            let data = traj.export_jsonl(&p.session_id).unwrap_or_default();
+            let data = traj
+                .export_jsonl_readonly(&p.session_id)
+                .map_err(|err| RpcError::internal(format!("trajectory export failed: {err}")))?
+                .ok_or_else(|| {
+                    RpcError::app(-32004, format!("session not found: {}", p.session_id))
+                })?;
             Ok(json!({
                 "sessionId": p.session_id,
                 "format": "jsonl",
@@ -245,14 +275,13 @@ pub(super) async fn handle_trajectory_export(
             }))
         }
         "json" => {
-            let route = state.route.read().unwrap().clone();
             let meta = TraceExportMeta {
                 exit_code: 0,
                 termination_reason: "snapshot".to_string(),
                 error: None,
                 duration_ms: 0,
-                provider: Some(route.provider),
-                model: route.model,
+                provider: None,
+                model: None,
                 isolated: state.isolated,
                 output_format: Some("json".to_string()),
             };
@@ -260,7 +289,12 @@ pub(super) async fn handle_trajectory_export(
             let max_chars = p
                 .max_result_chars
                 .unwrap_or(DEFAULT_TOOL_RESULT_SUMMARY_MAX_CHARS);
-            let export = traj.build_trace_export(&p.session_id, mode, meta, max_chars);
+            let export = traj
+                .build_trace_export_readonly(&p.session_id, mode, meta, max_chars)
+                .map_err(|err| RpcError::internal(format!("trajectory export failed: {err}")))?
+                .ok_or_else(|| {
+                    RpcError::app(-32004, format!("session not found: {}", p.session_id))
+                })?;
             Ok(json!({
                 "sessionId": p.session_id,
                 "format": "json",
@@ -295,29 +329,38 @@ pub(super) async fn handle_codemode_set_config(
         .ctx
         .get::<CodemodeRuntime>(SERVICE_CODEMODE)
         .ok_or_else(|| RpcError::internal("codemode service unavailable"))?;
-    let mut next = codemode.config();
-    if let Some(enabled) = p.enabled {
-        next.enabled = enabled;
-    }
-    if let Some(only_mode) = p.only_mode {
-        next.only_mode = only_mode;
-    }
-    if let Some(max_workers) = p.max_workers {
-        if max_workers == 0 {
-            return Err(RpcError::invalid_params("maxWorkers must be >= 1"));
-        }
-        next.max_workers = max_workers;
-    }
-    if let Some(timeout_ms) = p.timeout_ms {
-        if timeout_ms == 0 {
-            return Err(RpcError::invalid_params("timeoutMs must be >= 1"));
-        }
-        next.timeout_ms = timeout_ms;
-    }
-    let updated = codemode
-        .update_config(next.clone())
+    let (updated, next) = codemode
+        .patch_config(|cfg| {
+            if let Some(enabled) = p.enabled {
+                cfg.enabled = enabled;
+            }
+            if let Some(only_mode) = p.only_mode {
+                cfg.only_mode = only_mode;
+            }
+            if let Some(max_workers) = p.max_workers {
+                if max_workers == 0 {
+                    return Err("invalid: maxWorkers must be >= 1".into());
+                }
+                cfg.max_workers = max_workers;
+            }
+            if let Some(timeout_ms) = p.timeout_ms {
+                if timeout_ms == 0 {
+                    return Err("invalid: timeoutMs must be >= 1".into());
+                }
+                cfg.timeout_ms = timeout_ms;
+            }
+            Ok(())
+        })
         .await
-        .map_err(|err| RpcError::internal(format!("codemode update failed: {err}")))?;
+        .map_err(|err| {
+            if let Some(msg) = err.strip_prefix("invalid: ") {
+                RpcError::invalid_params(msg)
+            } else if err.contains("cannot shrink maxWorkers") {
+                RpcError::app(-32006, err)
+            } else {
+                RpcError::internal(format!("codemode update failed: {err}"))
+            }
+        })?;
     Ok(json!({
         "updated": updated,
         "enabled": next.enabled,
@@ -351,26 +394,29 @@ pub(super) async fn handle_hooks_set_config(
         .ctx
         .get::<HooksBroker>(SERVICE_HOOKS)
         .ok_or_else(|| RpcError::internal("hooks service unavailable"))?;
-    let mut next = hooks.config();
-    if let Some(enabled) = p.enabled {
-        next.enabled = enabled;
-    }
-    if let Some(timeout_ms) = p.timeout_ms {
-        if timeout_ms == 0 {
-            return Err(RpcError::invalid_params("timeoutMs must be >= 1"));
-        }
-        next.timeout_ms = timeout_ms;
-    }
-    if let Some(max_stdout_bytes) = p.max_stdout_bytes {
-        next.max_stdout_bytes = max_stdout_bytes;
-    }
-    if let Some(max_stderr_bytes) = p.max_stderr_bytes {
-        next.max_stderr_bytes = max_stderr_bytes;
-    }
-    if let Some(run_nested_tool_calls) = p.run_nested_tool_calls {
-        next.run_nested_tool_calls = run_nested_tool_calls;
-    }
-    hooks.set_config(next.clone());
+    let next = hooks
+        .patch_config(|cfg| {
+            if let Some(enabled) = p.enabled {
+                cfg.enabled = enabled;
+            }
+            if let Some(timeout_ms) = p.timeout_ms {
+                if timeout_ms == 0 {
+                    return Err("timeoutMs must be >= 1".into());
+                }
+                cfg.timeout_ms = timeout_ms;
+            }
+            if let Some(max_stdout_bytes) = p.max_stdout_bytes {
+                cfg.max_stdout_bytes = max_stdout_bytes;
+            }
+            if let Some(max_stderr_bytes) = p.max_stderr_bytes {
+                cfg.max_stderr_bytes = max_stderr_bytes;
+            }
+            if let Some(run_nested_tool_calls) = p.run_nested_tool_calls {
+                cfg.run_nested_tool_calls = run_nested_tool_calls;
+            }
+            Ok(())
+        })
+        .map_err(RpcError::invalid_params)?;
     let sources: Vec<Value> = hooks
         .statuses()
         .into_iter()
@@ -395,15 +441,14 @@ pub(super) async fn handle_hooks_set_config(
 
 pub(super) async fn handle_trust_approve(state: Arc<BridgeState>) -> Result<Value, RpcError> {
     if state.isolated {
-        return Err(RpcError::app(
-            -32006,
+        return Err(RpcError::forbidden(
             "cannot approve project trust in --isolated mode",
         ));
     }
     let files = collect_workspace_trust_files(&state.workspace);
     let rec = ProjectTrustStore::from_env()
         .approve(&state.workspace, &files)
-        .map_err(|err| RpcError::app(-32006, err))?;
+        .map_err(RpcError::internal)?;
     Ok(json!({
         "status": "trusted",
         "isolated": false,
@@ -417,14 +462,19 @@ pub(super) async fn handle_trust_approve(state: Arc<BridgeState>) -> Result<Valu
 
 pub(super) async fn handle_trust_revoke(state: Arc<BridgeState>) -> Result<Value, RpcError> {
     if state.isolated {
-        return Err(RpcError::app(
-            -32006,
+        return Err(RpcError::forbidden(
             "cannot revoke project trust in --isolated mode",
         ));
     }
     let revoked = ProjectTrustStore::from_env()
         .revoke(&state.workspace)
-        .map_err(|err| RpcError::app(-32006, err))?;
+        .map_err(RpcError::internal)?;
+    if let Some(plugins) = state.ctx.get::<PluginManager>(SERVICE_PLUGINS) {
+        let _ = plugins.reload(None).await;
+    }
+    if let Some(mcp) = state.ctx.get::<McpManager>("mcp") {
+        mcp.revalidate_project_trust().await;
+    }
     let canonical_root = mizar_tools::trust::canonical_project_root(&state.workspace);
     Ok(json!({
         "revoked": revoked,

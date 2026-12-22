@@ -759,6 +759,7 @@ impl ActionCtx<'_> {
                     );
                 }
             }
+            pl_cfg.include_global_plugins &= !loaded.isolated;
             let snap = mgr.reload(Some(pl_cfg)).await;
             summary.push(ui_format!("插件({})", "plugins({})", snap.plugins.len()));
             for err in snap.errors {

@@ -45,7 +45,6 @@ import type {
   ScheduleCreateParams,
   ScheduleInfo,
   SkillsListResponse,
-  SubagentInfo,
   SubagentListResponse,
   SubagentSpawnParams,
   TrajectoryExportParams,
