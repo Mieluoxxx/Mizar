@@ -121,7 +121,7 @@ Mizar enforces two strict compile-time dependency firewalls across its **34 crat
 
 | Layer | Crates | Role |
 | :--- | :--- | :--- |
-| **L1 · Hosts & Spine** (`5`) | `mizar-tui`, `mizar-bridge`, `mizar-acp`, `mizar-client`, `mizar-agent-spine` | Binary CLI (`exec`/`bridge`/`acp`), terminal-free embeddable runtimes, and `spinePlugins` controller (6 Cargo features) |
+| **L1 · Hosts & Spine** (`5`) | `mizar-tui`, `mizar-bridge`, `mizar-acp`, `mizar-client`, `mizar-agent-spine` | Binary CLI (`exec`/`bridge`/`acp`), terminal-free embeddable runtimes, and `spinePlugins` controller (9 Cargo features) |
 | **L2 · Loop, Trace & Storage** (`4`) | `mizar-agent-loop`, `mizar-trajectory`, `mizar-session-jsonl`, `mizar-session-title` | Streaming agent loop, trajectory profiler + `RepeatToolGuard`, JSONL + `flock` persistence, async titles |
 | **L3 · Tools, Jobs & Context** (`8`) | `mizar-tools-coding`, `mizar-jobs`, `mizar-tool-search`, `mizar-codemode`, `mizar-mcp`, `mizar-skills`, `mizar-instructions`, `mizar-handoff` | Hot-toggleable optional plugins for coding tools, background jobs, MCP, JS sandbox, skills, instructions & handoff |
 | **L4 · Core Services & LLM** (`11`) | `mizar-llm`, `mizar-session`, `mizar-system-prompt`, `mizar-tools`, `mizar-llm-{http,retry,router,completions,responses,messages,mock}` | Core service traits, shared HTTP/SSE transport, multi-provider router, and protocol adapters |

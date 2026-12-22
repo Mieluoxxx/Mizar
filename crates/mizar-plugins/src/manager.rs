@@ -429,10 +429,12 @@ impl PluginManager {
             if !group_mcp.is_empty() {
                 let mgr = Arc::clone(self);
                 let log = logger.clone();
+                let workspace = cfg.workspace.clone();
                 match ctx.try_inject(["mcp"], move |c| {
                     let mgr = Arc::clone(&mgr);
                     let bundles = group_mcp.clone();
                     let log = log.clone();
+                    let workspace = workspace.clone();
                     async move {
                         let mcp_mgr = c.service::<McpManager>("mcp")?;
                         let mut cleanups = Vec::new();
@@ -441,6 +443,23 @@ impl PluginManager {
                             let Some(ref mcp_file) = item.bundle.mcp_file else {
                                 continue;
                             };
+                            if is_project {
+                                let trust = ProjectTrustStore::from_env()
+                                    .check(&workspace, &collect_bundle_trust_files(&item.bundle));
+                                if matches!(trust, TrustStatus::NotRequired) || !trust.is_allowed()
+                                {
+                                    let label = trust.label().to_string();
+                                    log.warn(format!(
+                                        "plugin `{}` mcp skipped on mount: workspace is {label}",
+                                        item.bundle.id
+                                    ));
+                                    mgr.update_entry(&item.bundle.id, |e| {
+                                        e.trust = label;
+                                        e.mcp_servers.clear();
+                                    });
+                                    continue;
+                                }
+                            }
                             let mcp_origin = match item.bundle.origin {
                                 PluginOrigin::Project => McpConfigOrigin::Project,
                                 PluginOrigin::Global | PluginOrigin::Configured => {
@@ -524,10 +543,12 @@ impl PluginManager {
             if !group_hooks.is_empty() {
                 let mgr = Arc::clone(self);
                 let log = logger.clone();
+                let workspace = cfg.workspace.clone();
                 match ctx.try_inject(["hooks"], move |c| {
                     let mgr = Arc::clone(&mgr);
                     let bundles = group_hooks.clone();
                     let log = log.clone();
+                    let workspace = workspace.clone();
                     async move {
                         let broker = c.service::<HooksBroker>("hooks")?;
                         let mut cleanups = Vec::new();
@@ -536,6 +557,23 @@ impl PluginManager {
                             let Some(ref hooks_file) = item.bundle.hooks_file else {
                                 continue;
                             };
+                            if is_project {
+                                let trust = ProjectTrustStore::from_env()
+                                    .check(&workspace, &collect_bundle_trust_files(&item.bundle));
+                                if matches!(trust, TrustStatus::NotRequired) || !trust.is_allowed()
+                                {
+                                    let label = trust.label().to_string();
+                                    log.warn(format!(
+                                        "plugin `{}` hooks skipped on mount: workspace is {label}",
+                                        item.bundle.id
+                                    ));
+                                    mgr.update_entry(&item.bundle.id, |e| {
+                                        e.trust = label;
+                                        e.hooks_events.clear();
+                                    });
+                                    continue;
+                                }
+                            }
                             match (
                                 parse_hooks_manifest(hooks_file),
                                 resolve_plugin_data_dir(&item.bundle.id),
@@ -543,8 +581,9 @@ impl PluginManager {
                                 (Ok(manifest), Ok(data_dir)) => {
                                     let events: Vec<String> = manifest
                                         .hooks
-                                        .keys()
-                                        .map(|e| e.as_str().to_string())
+                                        .iter()
+                                        .filter(|(_, hs)| !hs.is_empty())
+                                        .map(|(e, _)| e.as_str().to_string())
                                         .collect();
                                     let source = HookSource {
                                         plugin_id: item.bundle.id.clone(),

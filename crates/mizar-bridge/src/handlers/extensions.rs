@@ -49,7 +49,7 @@ fn map_subagent_err(err: String) -> RpcError {
 fn map_schedule_err(err: String) -> RpcError {
     if err.contains("No active parent session") || err.contains("Session closed") {
         RpcError::app(-32004, err)
-    } else if err.contains("limit") || err.contains("at most") || err.contains("closed") {
+    } else if err.contains("limit") {
         RpcError::app(-32006, err)
     } else {
         RpcError::invalid_params(err)
@@ -466,9 +466,30 @@ pub(super) async fn handle_trust_revoke(state: Arc<BridgeState>) -> Result<Value
             "cannot revoke project trust in --isolated mode",
         ));
     }
+    // Serialize with handle_mcp_reload so a concurrently mounting McpManager cannot skip revocation.
+    let _mcp_guard = state.mcp_fiber.lock().await;
     let revoked = ProjectTrustStore::from_env()
         .revoke(&state.workspace)
         .map_err(RpcError::internal)?;
+    {
+        let mut cancel_guard = state.project_probe_cancel.lock().unwrap();
+        let old = std::mem::replace(
+            &mut *cancel_guard,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        old.cancel();
+    }
+    loop {
+        let notified = state.project_probe_done.notified();
+        if state
+            .project_probe_active
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+        {
+            break;
+        }
+        notified.await;
+    }
     if let Some(plugins) = state.ctx.get::<PluginManager>(SERVICE_PLUGINS) {
         let _ = plugins.revoke_project_trust().await;
     }

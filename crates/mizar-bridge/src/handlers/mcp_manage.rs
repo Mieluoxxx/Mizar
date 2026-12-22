@@ -197,11 +197,30 @@ fn origin_label(origin: McpConfigOrigin) -> &'static str {
     }
 }
 
+struct ProbeActiveGuard {
+    active: Arc<std::sync::atomic::AtomicUsize>,
+    done: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for ProbeActiveGuard {
+    fn drop(&mut self) {
+        if self
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            self.done.notify_waiters();
+        }
+    }
+}
+
 async fn probe_entry(
     mut entry: LoadedMcpEntry,
     ws: PathBuf,
     timeout_ms: u64,
     shutdown: CancellationToken,
+    project_cancel: Option<CancellationToken>,
+    _active_guard: Option<ProbeActiveGuard>,
 ) -> Value {
     let origin = origin_label(entry.origin);
     if !entry.config.enabled {
@@ -232,6 +251,12 @@ async fn probe_entry(
         client.close().await;
         tools_res.map(|tools| (tools.len(), has_resources))
     };
+    let project_cancelled = async {
+        match &project_cancel {
+            Some(pc) => pc.cancelled().await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
         _ = shutdown.cancelled() => {
             cancel.cancel();
@@ -240,6 +265,15 @@ async fn probe_entry(
                 "origin": origin,
                 "status": "failed",
                 "error": "bridge is shutting down",
+            })
+        }
+        _ = project_cancelled => {
+            cancel.cancel();
+            json!({
+                "name": name,
+                "origin": origin,
+                "status": "failed",
+                "error": "project trust revoked",
             })
         }
         outcome = tokio::time::timeout(Duration::from_millis(timeout_ms), fut) => match outcome {
@@ -331,7 +365,29 @@ pub(super) async fn handle_mcp_probe(
         {
             let entry = to_probe[next_idx].clone();
             next_idx += 1;
-            if entry.origin == McpConfigOrigin::Project {
+            let (project_cancel, active_guard) = if entry.origin == McpConfigOrigin::Project {
+                // Increment active count under project_probe_cancel before rechecking trust so
+                // trust.revoke cannot return while a project probe is past its trust check.
+                let pc = {
+                    let token = state.project_probe_cancel.lock().unwrap();
+                    if token.is_cancelled() {
+                        results.push(json!({
+                            "name": entry.name,
+                            "origin": origin_label(entry.origin),
+                            "status": "failed",
+                            "error": "project trust revoked",
+                        }));
+                        continue;
+                    }
+                    state
+                        .project_probe_active
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    token.clone()
+                };
+                let guard = ProbeActiveGuard {
+                    active: Arc::clone(&state.project_probe_active),
+                    done: Arc::clone(&state.project_probe_done),
+                };
                 let live_trust = project_bytes.as_ref().map(|pair| {
                     ProjectTrustStore::from_env()
                         .check_contents(&state.workspace, std::slice::from_ref(pair))
@@ -352,14 +408,24 @@ pub(super) async fn handle_mcp_probe(
                     }));
                     continue;
                 }
-            }
+                (Some(pc), Some(guard))
+            } else {
+                (None, None)
+            };
             let timeout_ms = p
                 .timeout_ms
                 .or(entry.config.timeout_ms)
                 .unwrap_or(DEFAULT_PROBE_TIMEOUT_MS);
             let ws = state.workspace.clone();
             let cancel = state.stop_runs.clone();
-            pending.spawn(probe_entry(entry, ws, timeout_ms, cancel));
+            pending.spawn(probe_entry(
+                entry,
+                ws,
+                timeout_ms,
+                cancel,
+                project_cancel,
+                active_guard,
+            ));
         }
         let Some(joined) = pending.join_next().await else {
             break;

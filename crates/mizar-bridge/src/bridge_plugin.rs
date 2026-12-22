@@ -102,6 +102,9 @@ pub(crate) struct BridgeState {
     pub active_tool_calls: Mutex<HashMap<String, ToolCallContext>>,
     pub(crate) run_tasks: Mutex<tokio::task::JoinSet<()>>,
     pub(crate) stop_runs: CancellationToken,
+    pub(crate) project_probe_cancel: Mutex<CancellationToken>,
+    pub(crate) project_probe_active: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) project_probe_done: Arc<tokio::sync::Notify>,
     history_versions: Mutex<HashMap<String, HistoryVersion>>,
 }
 
@@ -133,6 +136,9 @@ impl BridgeState {
             active_tool_calls: Mutex::new(HashMap::new()),
             run_tasks: Mutex::default(),
             stop_runs: CancellationToken::new(),
+            project_probe_cancel: Mutex::new(CancellationToken::new()),
+            project_probe_active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            project_probe_done: Arc::new(tokio::sync::Notify::new()),
             history_versions: Mutex::default(),
         })
     }

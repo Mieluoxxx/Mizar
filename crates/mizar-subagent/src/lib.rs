@@ -276,11 +276,17 @@ impl SubagentRuntime {
                 )
             }
             None => {
-                let live = parent_sel
-                    .provider
-                    .as_deref()
-                    .is_some_and(|p| self.llm.provider_infos().iter().any(|info| info.id == p));
-                if live {
+                let providers = self.llm.provider_infos();
+                let live_info = parent_sel.provider.as_deref().and_then(|p| {
+                    let info = providers.iter().find(|info| info.id == p)?;
+                    if !info.models.is_empty()
+                        && let Some(m) = parent_sel.model.as_deref()
+                    {
+                        info.models.iter().find(|mi| mi.id == m)?;
+                    }
+                    Some(info)
+                });
+                if live_info.is_some() {
                     let info = self.find_model_info(
                         parent_sel.provider.as_deref(),
                         parent_sel.model.as_deref(),
@@ -292,7 +298,13 @@ impl SubagentRuntime {
                         info,
                     )
                 } else {
-                    (None, None, true, None)
+                    let default_prov = self
+                        .llm
+                        .default_provider()
+                        .or_else(|| providers.first().map(|p| p.id.clone()));
+                    let default_model_info = self.find_model_info(default_prov.as_deref(), None);
+                    let default_model = default_model_info.as_ref().map(|m| m.id.clone());
+                    (default_prov, default_model, true, default_model_info)
                 }
             }
         };

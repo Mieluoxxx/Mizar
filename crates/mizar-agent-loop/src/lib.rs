@@ -1509,6 +1509,7 @@ pub struct AgentLoop {
     ctx: Context,
     config: AgentLoopConfig,
     default_route: Mutex<(Option<String>, Option<String>)>,
+    record_selection_enabled: AtomicBool,
     sessions: Arc<mizar_session::SessionStore>,
     slots: Arc<Mutex<HashMap<String, Arc<Mutex<SessionSlot>>>>>,
     next_slot_generation: AtomicU64,
@@ -1620,6 +1621,11 @@ impl AgentLoop {
             .default_route
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = (provider, model);
+    }
+
+    pub fn set_record_selection(&self, enabled: bool) {
+        self.record_selection_enabled
+            .store(enabled, Ordering::Relaxed);
     }
 
     fn prepare_driver_start(
@@ -2672,31 +2678,52 @@ impl AgentLoop {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let selection_live = self.ctx.llm().ok().is_some_and(|llm| {
-            selection
-                .provider
-                .as_deref()
-                .is_some_and(|p| llm.provider_infos().iter().any(|info| info.id == p))
+            selection.provider.as_deref().is_some_and(|p| {
+                let infos = llm.provider_infos();
+                let Some(info) = infos.iter().find(|info| info.id == p) else {
+                    return false;
+                };
+                if !info.models.is_empty()
+                    && let Some(m) = selection.model.as_deref()
+                {
+                    return info.models.iter().any(|mi| mi.id == m);
+                }
+                true
+            })
         });
-        let (effective_sel_provider, effective_sel_model, effective_sel_effort) = if selection_live
-        {
-            (
-                selection.provider,
-                selection.model,
-                selection.reasoning_effort,
-            )
-        } else {
-            (None, None, None)
+        let (provider, model, reasoning_effort) = match option_provider {
+            Some(opt_prov) => {
+                let same_provider =
+                    selection_live && selection.provider.as_deref() == Some(opt_prov.as_str());
+                let model = option_model.or_else(|| {
+                    same_provider
+                        .then_some(selection.model.as_ref())
+                        .flatten()
+                        .cloned()
+                });
+                let same_model = same_provider && model == selection.model;
+                let effort = option_reasoning_effort
+                    .or_else(|| same_model.then_some(selection.reasoning_effort).flatten())
+                    .or(self.config.reasoning_effort);
+                (Some(opt_prov), model, effort)
+            }
+            None if selection_live => {
+                let same_model = option_model.is_none() || option_model == selection.model;
+                let model = option_model.or(selection.model);
+                let effort = option_reasoning_effort
+                    .or_else(|| same_model.then_some(selection.reasoning_effort).flatten())
+                    .or(self.config.reasoning_effort);
+                (selection.provider, model, effort)
+            }
+            None => {
+                let model = option_model.or(default_model);
+                let effort = option_reasoning_effort.or(self.config.reasoning_effort);
+                (default_provider, model, effort)
+            }
         };
-        let provider = option_provider
-            .or(effective_sel_provider)
-            .or(default_provider);
-        let model = option_model.or(effective_sel_model).or(default_model);
         let max_steps = option_max_steps.or(self.config.max_steps).map(|n| n.max(1));
         let max_tokens = option_max_tokens.or(self.config.max_tokens);
         let temperature = option_temperature.or(self.config.temperature);
-        let reasoning_effort = option_reasoning_effort
-            .or(effective_sel_effort)
-            .or(self.config.reasoning_effort);
 
         let mut prompt_contexts = Vec::new();
         let (turn, base_step, is_resume, turn_guard) = match mode {
@@ -2938,7 +2965,7 @@ impl AgentLoop {
             }
             None => prompt_provider.is_some() || prompt_model.is_some(),
         };
-        if selection_changed {
+        if self.record_selection_enabled.load(Ordering::Relaxed) && selection_changed {
             session.record_selection(
                 prompt_provider.clone(),
                 prompt_model.clone(),
@@ -3912,6 +3939,7 @@ impl Service for AgentLoop {
             ctx: ctx.clone(),
             config,
             default_route,
+            record_selection_enabled: AtomicBool::new(false),
             sessions,
             slots: Arc::new(Mutex::new(HashMap::new())),
             next_slot_generation: AtomicU64::new(0),

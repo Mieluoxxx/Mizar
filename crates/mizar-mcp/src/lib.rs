@@ -5,8 +5,8 @@ pub mod transport;
 pub use schema::is_mcp_input_schema_declarable;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -20,7 +20,7 @@ use mizar_tools::config::resolve_global_config_dir;
 use mizar_tools::truncate::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, format_size, truncate_head, write_temp_output,
 };
-use mizar_tools::trust::{ProjectTrustStore, collect_project_mcp_files};
+use mizar_tools::trust::{ProjectTrustStore, TrustStatus};
 use mizar_tools::{
     MAX_IMAGES_PER_MESSAGE, ToolAnnotations, ToolDefinition, ToolExecutionMode, ToolExposure,
     ToolNamespace, ToolOutput, ToolProfile, ToolsContextExt,
@@ -31,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 
 use client::{McpClient, McpRemoteTool};
 use config::{
-    LoadedMcpConfig, McpExposure, disambiguated_mcp_namespace, load_mcp_config_with_global,
+    LoadedMcpConfig, McpExposure, disambiguated_mcp_namespace, load_mcp_config_with_project_bytes,
     mcp_namespace, sanitize_mcp_identifier,
 };
 pub use config::{LoadedMcpEntry, McpConfigOrigin, McpProtocol, McpServerConfig, load_mcp_file};
@@ -66,8 +66,8 @@ impl McpPluginConfig {
         }
     }
 
-    fn load_servers(&self) -> LoadedMcpConfig {
-        let mut loaded = if self.load_config_files {
+    fn load_servers_with_bytes(&self) -> (LoadedMcpConfig, Option<(PathBuf, Vec<u8>)>) {
+        let (mut loaded, project_bytes) = if self.load_config_files {
             let global = if self.skip_global_config {
                 None
             } else {
@@ -75,12 +75,15 @@ impl McpPluginConfig {
                     .clone()
                     .or_else(resolve_global_config_dir)
             };
-            load_mcp_config_with_global(&self.workspace, global.as_deref())
+            load_mcp_config_with_project_bytes(&self.workspace, global.as_deref())
         } else {
-            LoadedMcpConfig {
-                auto_enable_codemode: true,
-                ..Default::default()
-            }
+            (
+                LoadedMcpConfig {
+                    auto_enable_codemode: true,
+                    ..Default::default()
+                },
+                None,
+            )
         };
         loaded.auto_enable_codemode &= self.auto_enable_codemode;
         loaded
@@ -99,7 +102,49 @@ impl McpPluginConfig {
             loaded.entries.retain(|entry| only.contains(&entry.name));
         }
         loaded.entries.sort_by(|a, b| a.name.cmp(&b.name));
-        loaded
+        (loaded, project_bytes)
+    }
+}
+
+fn evaluate_project_trust(
+    workspace: &Path,
+    project_bytes: Option<&(PathBuf, Vec<u8>)>,
+) -> TrustStatus {
+    let Some(pair) = project_bytes else {
+        return TrustStatus::Untrusted {
+            canonical_root: mizar_tools::trust::canonical_project_root(workspace),
+            fingerprint: String::new(),
+            files: Vec::new(),
+        };
+    };
+    let status =
+        ProjectTrustStore::from_env().check_contents(workspace, std::slice::from_ref(pair));
+    if matches!(status, TrustStatus::NotRequired) {
+        TrustStatus::Untrusted {
+            canonical_root: mizar_tools::trust::canonical_project_root(workspace),
+            fingerprint: String::new(),
+            files: Vec::new(),
+        }
+    } else {
+        status
+    }
+}
+
+fn check_and_disable_untrusted_project_entries(
+    workspace: &Path,
+    entries: &mut [LoadedMcpEntry],
+    project_bytes: Option<&(PathBuf, Vec<u8>)>,
+) {
+    if !entries.iter().any(|e| e.origin == McpConfigOrigin::Project) {
+        return;
+    }
+    let trust = evaluate_project_trust(workspace, project_bytes);
+    if !trust.is_allowed() {
+        for entry in entries.iter_mut() {
+            if entry.origin == McpConfigOrigin::Project {
+                entry.config.enabled = false;
+            }
+        }
     }
 }
 
@@ -203,6 +248,8 @@ pub struct McpManager {
     plugin_config: McpPluginConfig,
     auto_enable_codemode: AtomicBool,
     publishers: Mutex<HashMap<String, Arc<mizar_tools::NamespacePublisher>>>,
+    publisher_owners: Mutex<HashMap<String, String>>,
+    primary_project_bytes: Mutex<Option<(PathBuf, Vec<u8>)>>,
     workspace: PathBuf,
     background_connect: bool,
     servers: Mutex<HashMap<String, ConnectedServer>>,
@@ -488,7 +535,8 @@ impl McpManager {
             return;
         }
         let entries = self.config.lock().unwrap().entries.clone();
-        self.connect_entries(PRIMARY_MCP_SOURCE, entries, true)
+        let project_bytes = self.primary_project_bytes.lock().unwrap().clone();
+        self.connect_entries(PRIMARY_MCP_SOURCE, entries, true, project_bytes.as_ref())
             .await;
         {
             let mut phase = self.phase.lock().unwrap();
@@ -507,7 +555,7 @@ impl McpManager {
             let config = self.config.lock().unwrap();
             let source_entries = self.source_entries.lock().unwrap();
             let assigned = self.assigned_namespaces.lock().unwrap();
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = HashSet::new();
             let auto = self.auto_enable_codemode.load(Ordering::SeqCst)
                 && config.auto_enable_codemode
                 && config
@@ -568,11 +616,15 @@ impl McpManager {
             let assigned = self.assigned_namespaces.lock().unwrap();
             let servers = self.servers.lock().unwrap();
             let mut pubs = self.publishers.lock().unwrap();
+            let mut owners = self.publisher_owners.lock().unwrap();
             for e in &entries {
                 if !e.config.enabled {
                     continue;
                 }
                 if servers.get(&e.name).is_some_and(|s| s.source_id != sid) {
+                    continue;
+                }
+                if owners.get(&e.name).is_some_and(|o| o != &sid) {
                     continue;
                 }
                 if e.config.uses_exposure(McpExposure::Codemode)
@@ -582,8 +634,10 @@ impl McpManager {
                         .get(&e.name)
                         .cloned()
                         .unwrap_or_else(|| mcp_namespace(&e.name));
-                    pubs.entry(e.name.clone())
-                        .or_insert_with(|| tools.pending_namespace(ns));
+                    if !pubs.contains_key(&e.name) {
+                        pubs.insert(e.name.clone(), tools.pending_namespace(ns));
+                        owners.insert(e.name.clone(), sid.clone());
+                    }
                 }
             }
         }
@@ -615,7 +669,7 @@ impl McpManager {
                     .await;
             }
             mgr_for_connect
-                .connect_entries(&sid_for_connect, entries, false)
+                .connect_entries(&sid_for_connect, entries, false, None)
                 .await;
             {
                 let mut pending = mgr_for_connect.source_pending.lock().unwrap();
@@ -650,7 +704,7 @@ impl McpManager {
         }
         let mut plugin_config = self.plugin_config.clone();
         plugin_config.auto_enable_codemode = self.auto_enable_codemode.load(Ordering::SeqCst);
-        let mut loaded = plugin_config.load_servers();
+        let (mut loaded, project_bytes) = plugin_config.load_servers_with_bytes();
         for warning in loaded.warnings.drain(..) {
             self.logger().warn(warning);
         }
@@ -664,6 +718,12 @@ impl McpManager {
                 config_errors,
             });
         }
+        check_and_disable_untrusted_project_entries(
+            &self.workspace,
+            &mut loaded.entries,
+            project_bytes.as_ref(),
+        );
+        *self.primary_project_bytes.lock().unwrap() = project_bytes.clone();
         let old_primary = self
             .source_servers
             .lock()
@@ -686,11 +746,26 @@ impl McpManager {
                 assign_namespaces_in(&mut assigned, &loaded.entries, &logger);
                 assigned.clone()
             };
+            let other_servers: HashSet<String> = self
+                .servers
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, s)| s.source_id != PRIMARY_MCP_SOURCE)
+                .map(|(k, _)| k.clone())
+                .collect();
             {
                 let mut config = self.config.lock().unwrap();
                 if let Ok(tools) = self.ctx.tools() {
                     let mut pubs = self.publishers.lock().unwrap();
+                    let mut owners = self.publisher_owners.lock().unwrap();
                     for e in &loaded.entries {
+                        if !e.config.enabled || other_servers.contains(&e.name) {
+                            continue;
+                        }
+                        if owners.get(&e.name).is_some_and(|o| o != PRIMARY_MCP_SOURCE) {
+                            continue;
+                        }
                         if e.config.uses_exposure(McpExposure::Codemode)
                             || e.config.uses_exposure(McpExposure::Deferred)
                         {
@@ -699,6 +774,7 @@ impl McpManager {
                                 .cloned()
                                 .unwrap_or_else(|| mcp_namespace(&e.name));
                             pubs.insert(e.name.clone(), tools.pending_namespace(ns));
+                            owners.insert(e.name.clone(), PRIMARY_MCP_SOURCE.to_string());
                         }
                     }
                 }
@@ -707,7 +783,7 @@ impl McpManager {
             self.sync_indirect_catalog_state();
         }
         let entries = self.config.lock().unwrap().entries.clone();
-        self.connect_entries(PRIMARY_MCP_SOURCE, entries, true)
+        self.connect_entries(PRIMARY_MCP_SOURCE, entries, true, project_bytes.as_ref())
             .await;
         Ok(McpReloadReport {
             statuses: self.statuses(),
@@ -720,8 +796,8 @@ impl McpManager {
         if self.is_closing_or_closed() {
             return;
         }
-        let trust = ProjectTrustStore::from_env()
-            .check(&self.workspace, &collect_project_mcp_files(&self.workspace));
+        let project_bytes = self.primary_project_bytes.lock().unwrap().clone();
+        let trust = evaluate_project_trust(&self.workspace, project_bytes.as_ref());
         if !force_revoke && trust.is_allowed() {
             return;
         }
@@ -741,7 +817,7 @@ impl McpManager {
         }
         let revoked_names: Vec<String> = revoked.iter().map(|e| e.name.clone()).collect();
         let mut drained = Vec::new();
-        {
+        let other_servers: HashSet<String> = {
             let mut srvs = self.servers.lock().unwrap();
             for name in &revoked_names {
                 if srvs
@@ -752,20 +828,47 @@ impl McpManager {
                     drained.push(srv);
                 }
             }
-        }
-        if let Ok(tools) = self.ctx.tools() {
-            // Drain publishers before locking assigned_namespaces to match register_source lock order.
-            let removed_pubs: Vec<(String, _)> = {
-                let mut pubs = self.publishers.lock().unwrap();
-                revoked_names
-                    .iter()
-                    .filter_map(|name| pubs.remove(name).map(|p| (name.clone(), p)))
-                    .collect()
-            };
-            for (name, publisher) in removed_pubs {
-                tools.unpublish_namespace(&self.namespace_for(&name), &publisher);
+            srvs.iter()
+                .filter(|(_, s)| s.source_id != PRIMARY_MCP_SOURCE)
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        let other_source_names: HashSet<String> = self
+            .source_entries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(sid, _)| sid.as_str() != PRIMARY_MCP_SOURCE)
+            .flat_map(|(_, list)| list.iter().map(|e| e.name.clone()))
+            .collect();
+        let other_pub_owners: HashSet<String> = {
+            let mut pubs = self.publishers.lock().unwrap();
+            let mut owners = self.publisher_owners.lock().unwrap();
+            let removed_pubs: Vec<(String, _)> = revoked_names
+                .iter()
+                .filter_map(|name| {
+                    if owners.get(name).is_some_and(|o| o == PRIMARY_MCP_SOURCE) {
+                        owners.remove(name);
+                        pubs.remove(name).map(|p| (name.clone(), p))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let other_owners: HashSet<String> = owners
+                .iter()
+                .filter(|(_, o)| o.as_str() != PRIMARY_MCP_SOURCE)
+                .map(|(k, _)| k.clone())
+                .collect();
+            drop(owners);
+            drop(pubs);
+            if let Ok(tools) = self.ctx.tools() {
+                for (name, publisher) in removed_pubs {
+                    tools.unpublish_namespace(&self.namespace_for(&name), &publisher);
+                }
             }
-        }
+            other_owners
+        };
         {
             let label = if force_revoke {
                 "revoked"
@@ -774,6 +877,12 @@ impl McpManager {
             };
             let mut st = self.statuses.lock().unwrap();
             for entry in &revoked {
+                if other_servers.contains(&entry.name)
+                    || other_source_names.contains(&entry.name)
+                    || other_pub_owners.contains(&entry.name)
+                {
+                    continue;
+                }
                 let msg = format!(
                     "project MCP server `{}` blocked: workspace is {label} (approve project trust first)",
                     entry.name
@@ -798,6 +907,9 @@ impl McpManager {
             run_cleanup(srv.cleanup).await;
             srv.client.close().await;
         }
+        if !self.is_closing_or_closed() {
+            self.sync_resource_tools().await;
+        }
     }
 
     async fn connect_entries(
@@ -805,14 +917,12 @@ impl McpManager {
         source_id: &str,
         entries: Vec<LoadedMcpEntry>,
         enforce_project_trust: bool,
+        project_bytes: Option<&(PathBuf, Vec<u8>)>,
     ) {
         let project_trust = if enforce_project_trust
             && entries.iter().any(|e| e.origin == McpConfigOrigin::Project)
         {
-            Some(
-                ProjectTrustStore::from_env()
-                    .check(&self.workspace, &collect_project_mcp_files(&self.workspace)),
-            )
+            Some(evaluate_project_trust(&self.workspace, project_bytes))
         } else {
             None
         };
@@ -831,6 +941,7 @@ impl McpManager {
         };
 
         let mut enabled = Vec::new();
+        let mut blocked_names = Vec::new();
         {
             let mut st = self.statuses.lock().unwrap();
             for entry in entries {
@@ -845,6 +956,7 @@ impl McpManager {
                         trust.label()
                     );
                     self.logger().warn(msg.clone());
+                    blocked_names.push(entry.name.clone());
                     st.insert(
                         entry.name.clone(),
                         McpServerStatus {
@@ -894,6 +1006,39 @@ impl McpManager {
                     enabled.push(entry);
                 }
             }
+        }
+        if !blocked_names.is_empty() {
+            if source_id == PRIMARY_MCP_SOURCE {
+                let mut config = self.config.lock().unwrap();
+                for entry in &mut config.entries {
+                    if entry.origin == McpConfigOrigin::Project
+                        && blocked_names.contains(&entry.name)
+                    {
+                        entry.config.enabled = false;
+                    }
+                }
+            }
+            let removed_pubs: Vec<(String, _)> = {
+                let mut pubs = self.publishers.lock().unwrap();
+                let mut owners = self.publisher_owners.lock().unwrap();
+                blocked_names
+                    .iter()
+                    .filter_map(|name| {
+                        if owners.get(name).is_some_and(|o| o == source_id) {
+                            owners.remove(name);
+                            pubs.remove(name).map(|p| (name.clone(), p))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            };
+            if let Ok(tools) = self.ctx.tools() {
+                for (name, publisher) in removed_pubs {
+                    tools.unpublish_namespace(&self.namespace_for(&name), &publisher);
+                }
+            }
+            self.sync_indirect_catalog_state();
         }
 
         let mut pending = tokio::task::JoinSet::new();
@@ -972,7 +1117,7 @@ impl McpManager {
         }
 
         if !self.is_closing_or_closed() {
-            self.sync_resource_tools();
+            self.sync_resource_tools().await;
         }
         self.ready_notify.notify_waiters();
     }
@@ -986,14 +1131,18 @@ impl McpManager {
                 .collect()
         };
         let mut drained = Vec::new();
-        {
+        let owned_by_other: HashSet<String> = {
             let mut srvs = self.servers.lock().unwrap();
             for key in &keys {
                 if let Some(srv) = srvs.remove(key) {
                     drained.push(srv);
                 }
             }
-        }
+            srvs.iter()
+                .filter(|(_, s)| s.source_id != source_id)
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
         let mut remove_names = keys;
         if let Some(extra) = names {
             for name in extra {
@@ -1002,37 +1151,68 @@ impl McpManager {
                 }
             }
         }
-        if let Ok(tools) = self.ctx.tools() {
+        let other_pub_owners: HashSet<String> = {
             // Drain publishers before locking assigned_namespaces to match register_source lock order.
-            let removed_pubs: Vec<(String, _)> = {
-                let mut pubs = self.publishers.lock().unwrap();
-                remove_names
-                    .iter()
-                    .filter_map(|name| pubs.remove(name).map(|p| (name.clone(), p)))
-                    .collect()
-            };
-            for (name, publisher) in removed_pubs {
-                tools.unpublish_namespace(&self.namespace_for(&name), &publisher);
+            let mut pubs = self.publishers.lock().unwrap();
+            let mut owners = self.publisher_owners.lock().unwrap();
+            let removed_pubs: Vec<(String, _)> = remove_names
+                .iter()
+                .filter_map(|name| {
+                    if owners.get(name).is_some_and(|o| o == source_id) {
+                        owners.remove(name);
+                        pubs.remove(name).map(|p| (name.clone(), p))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let other_owners: HashSet<String> = owners
+                .iter()
+                .filter(|(_, o)| o.as_str() != source_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            drop(owners);
+            drop(pubs);
+            if let Ok(tools) = self.ctx.tools() {
+                for (name, publisher) in removed_pubs {
+                    tools.unpublish_namespace(&self.namespace_for(&name), &publisher);
+                }
             }
-        }
-        {
-            let mut st = self.statuses.lock().unwrap();
-            for name in &remove_names {
-                st.remove(name);
-            }
-        }
-        {
-            let active_source_names: std::collections::HashSet<String> = self
+            other_owners
+        };
+        let active_other_names: HashSet<String> = {
+            let mut set: HashSet<String> = self
                 .source_entries
                 .lock()
                 .unwrap()
-                .values()
-                .flatten()
-                .map(|e| e.name.clone())
+                .iter()
+                .filter(|(sid, _)| sid.as_str() != source_id)
+                .flat_map(|(_, list)| list.iter().map(|e| e.name.clone()))
                 .collect();
+            if source_id != PRIMARY_MCP_SOURCE {
+                let config = self.config.lock().unwrap();
+                set.extend(config.entries.iter().map(|e| e.name.clone()));
+            }
+            set
+        };
+        {
+            let mut st = self.statuses.lock().unwrap();
+            for name in &remove_names {
+                if !owned_by_other.contains(name)
+                    && !other_pub_owners.contains(name)
+                    && !active_other_names.contains(name)
+                {
+                    st.remove(name);
+                }
+            }
+        }
+        {
             let mut assigned = self.assigned_namespaces.lock().unwrap();
             for name in &remove_names {
-                if !active_source_names.contains(name) {
+                if !owned_by_other.contains(name)
+                    && !other_pub_owners.contains(name)
+                    && !active_other_names.contains(name)
+                {
                     assigned.remove(name);
                 }
             }
@@ -1040,6 +1220,9 @@ impl McpManager {
         for srv in drained {
             run_cleanup(srv.cleanup).await;
             srv.client.close().await;
+        }
+        if !self.is_closing_or_closed() {
+            self.sync_resource_tools().await;
         }
     }
 
@@ -1057,6 +1240,7 @@ impl McpManager {
         self.source_servers.lock().unwrap().clear();
         self.source_entries.lock().unwrap().clear();
         self.source_pending.lock().unwrap().clear();
+        self.publisher_owners.lock().unwrap().clear();
         self.assigned_namespaces.lock().unwrap().clear();
         self.ready_notify.notify_waiters();
         let res_cleanups: Vec<Cleanup> = self.resource_cleanups.lock().unwrap().drain(..).collect();
@@ -1177,7 +1361,7 @@ impl McpManager {
         Ok(())
     }
 
-    fn sync_resource_tools(&self) {
+    async fn sync_resource_tools(&self) {
         let any_resources = self
             .servers
             .lock()
@@ -1185,6 +1369,10 @@ impl McpManager {
             .values()
             .any(|s| s.client.has_resources);
         if !any_resources {
+            let cleanups: Vec<Cleanup> = self.resource_cleanups.lock().unwrap().drain(..).collect();
+            for c in cleanups {
+                run_cleanup(c).await;
+            }
             return;
         }
         if !self.resource_cleanups.lock().unwrap().is_empty() {
@@ -1215,7 +1403,11 @@ impl McpManager {
             *phase = McpManagerPhase::Closing;
         }
         self.connect_cancel.cancel();
-        let old_publishers = std::mem::take(&mut *self.publishers.lock().unwrap());
+        let old_publishers = {
+            let mut pubs = self.publishers.lock().unwrap();
+            self.publisher_owners.lock().unwrap().clear();
+            std::mem::take(&mut *pubs)
+        };
         for publisher in old_publishers.values() {
             publisher.send_replace(Some(Err("MCP manager closed".into())));
         }
@@ -1617,13 +1809,18 @@ impl Service for McpManager {
     fn create(ctx: &Context, config: Self::Config) -> Result<Arc<Self>, CordisError> {
         let workspace = config.workspace.clone();
         let background_connect = config.background_connect;
-        let mut loaded = config.load_servers();
+        let (mut loaded, project_bytes) = config.load_servers_with_bytes();
         for warning in loaded.warnings.drain(..) {
             ctx.logger_named("mcp").warn(warning);
         }
         for error in loaded.errors.drain(..) {
             ctx.logger_named("mcp").warn(error);
         }
+        check_and_disable_untrusted_project_entries(
+            &workspace,
+            &mut loaded.entries,
+            project_bytes.as_ref(),
+        );
         let logger = ctx.logger_named("mcp");
         let mut assigned_namespaces = HashMap::new();
         assign_namespaces_in(&mut assigned_namespaces, &loaded.entries, &logger);
@@ -1632,27 +1829,29 @@ impl Service for McpManager {
             &HashMap::new(),
             &assigned_namespaces,
         )));
-        let publishers = {
+        let mut publishers = HashMap::new();
+        let mut publisher_owners = HashMap::new();
+        {
             let tools = ctx.tools()?;
-            loaded
-                .entries
-                .iter()
-                .filter(|e| {
-                    e.config.uses_exposure(McpExposure::Codemode)
-                        || e.config.uses_exposure(McpExposure::Deferred)
-                })
-                .map(|e| {
+            for e in &loaded.entries {
+                if e.config.enabled
+                    && (e.config.uses_exposure(McpExposure::Codemode)
+                        || e.config.uses_exposure(McpExposure::Deferred))
+                {
                     let ns = assigned_namespaces
                         .get(&e.name)
                         .cloned()
                         .unwrap_or_else(|| mcp_namespace(&e.name));
-                    (e.name.clone(), tools.pending_namespace(ns))
-                })
-                .collect()
-        };
+                    publishers.insert(e.name.clone(), tools.pending_namespace(ns));
+                    publisher_owners.insert(e.name.clone(), PRIMARY_MCP_SOURCE.to_string());
+                }
+            }
+        }
         Ok(Arc::new(Self {
             ctx: ctx.clone(),
             publishers: Mutex::new(publishers),
+            publisher_owners: Mutex::new(publisher_owners),
+            primary_project_bytes: Mutex::new(project_bytes),
             auto_enable_codemode: AtomicBool::new(config.auto_enable_codemode),
             plugin_config: config,
             config: Mutex::new(loaded),

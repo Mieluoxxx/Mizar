@@ -210,6 +210,7 @@ pub(crate) async fn start_runtime(
         app.wait_all_settled().await;
         if let Ok(agent_loop) = app.agent_loop() {
             agent_loop.set_wake_policy(Some(Arc::new(|_| true)));
+            agent_loop.set_record_selection(true);
             if let Some(sessions) = app.get::<mizar_session::SessionStore>("sessions") {
                 for session in sessions.list() {
                     agent_loop.try_wake(&session.id);
