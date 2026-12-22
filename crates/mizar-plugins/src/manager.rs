@@ -105,22 +105,56 @@ impl PluginManager {
         self.snapshot()
     }
 
-    pub(crate) fn update_disabled_plugin(
-        &self,
+    pub fn workspace(&self) -> std::path::PathBuf {
+        self.config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .workspace
+            .clone()
+    }
+
+    pub(crate) async fn set_plugin_enabled_transactional(
+        self: &Arc<Self>,
         id: &str,
         enabled: bool,
-    ) -> Result<Option<std::path::PathBuf>, String> {
-        let mut cfg = self
-            .config
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cfg.disabled_plugins.retain(|s| s.trim() != id);
-        if !enabled {
-            cfg.disabled_plugins.push(id.to_owned());
+        persist: impl FnOnce(&std::path::Path) -> Result<(), String>,
+    ) -> Result<PluginSnapshot, String> {
+        let _guard = self.op_lock.lock().await;
+        let settings_path = {
+            let cfg = self
+                .config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if enabled
+                && cfg
+                    .inherited_disabled_plugins
+                    .iter()
+                    .any(|p| p.trim() == id)
+            {
+                return Err(format!(
+                    "plugin `{id}` is disabled in global plugins.disabledPlugins; remove it from global settings first"
+                ));
+            }
+            cfg.settings_path.clone()
+        };
+        if let Some(path) = settings_path {
+            persist(&path)?;
         }
-        cfg.disabled_plugins.sort();
-        cfg.disabled_plugins.dedup();
-        Ok(cfg.settings_path.clone())
+        {
+            let mut cfg = self
+                .config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cfg.disabled_plugins.retain(|s| s.trim() != id);
+            if !enabled {
+                cfg.disabled_plugins.push(id.to_owned());
+            }
+            cfg.disabled_plugins.sort();
+            cfg.disabled_plugins.dedup();
+        }
+        self.teardown_mounted().await;
+        self.mount_all(&self.ctx).await;
+        Ok(self.snapshot())
     }
 
     async fn teardown_mounted(&self) {
@@ -576,7 +610,9 @@ impl PluginManager {
                                 let tool_names: Vec<String> =
                                     spec.tools.iter().map(|t| t.name.clone()).collect();
                                 let event_names = spec.events.clone();
-                                match crate::js::mount_js_plugin(&c, Arc::clone(&tools_rt), spec) {
+                                match crate::js::mount_js_plugin(&c, Arc::clone(&tools_rt), spec)
+                                    .await
+                                {
                                     Ok(js_cleanups) => {
                                         cleanups.extend(js_cleanups);
                                         mounted_ids.push(item.bundle.id.clone());

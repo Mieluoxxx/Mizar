@@ -63,13 +63,42 @@ fn persist_plugin_disabled(settings_path: &Path, id: &str, enabled: bool) -> Res
     Ok(())
 }
 
-fn resolve_validate_target(mgr: &PluginManager, args: &Value) -> Result<PathBuf, String> {
+fn expand_validate_path(raw: &str, base_dir: &Path) -> PathBuf {
+    let trimmed = raw.trim();
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        match home {
+            Some(h) => h.join(rest),
+            None => PathBuf::from(trimmed),
+        }
+    } else if trimmed == "~" {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(trimmed))
+    } else {
+        PathBuf::from(trimmed)
+    };
+    if expanded.is_absolute() {
+        expanded
+    } else {
+        base_dir.join(expanded)
+    }
+}
+
+fn resolve_validate_target(
+    mgr: &PluginManager,
+    args: &Value,
+    base_dir: &Path,
+) -> Result<PathBuf, String> {
     if let Some(raw_path) = args
         .get("path")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
     {
-        let p = PathBuf::from(raw_path.trim());
+        let p = expand_validate_path(raw_path, base_dir);
         let dir = if p.is_file() && p.file_name().is_some_and(|n| n == "plugin.json") {
             p.parent().map(Path::to_path_buf).unwrap_or(p)
         } else {
@@ -134,7 +163,8 @@ pub fn register_plugin_manage_tool(
                         serde_json::to_value(mgr.snapshot().plugins).map_err(|e| e.to_string())?
                     }
                     "validate" => {
-                        let dir = resolve_validate_target(&mgr, &args)?;
+                        let base_dir = mgr.workspace();
+                        let dir = resolve_validate_target(&mgr, &args, &base_dir)?;
                         let bundle = load_bundle(&dir, PluginOrigin::Global)?;
                         let mut out = json!({
                             "ok": true,
@@ -168,15 +198,17 @@ pub fn register_plugin_manage_tool(
                             .filter(|s| !s.is_empty())
                             .ok_or("`id` is required for enable/disable")?;
                         let enable = action == "enable";
-                        let settings_path = mgr.update_disabled_plugin(id, enable)?;
-                        if let Some(path) = settings_path {
-                            persist_plugin_disabled(&path, id, enable)?;
-                        }
-                        let snap = mgr.reload(None).await;
+                        let snap = mgr
+                            .set_plugin_enabled_transactional(id, enable, |path| {
+                                persist_plugin_disabled(path, id, enable)
+                            })
+                            .await?;
+                        let actual_enabled =
+                            snap.plugins.iter().find(|p| p.id == id).map(|p| p.enabled);
                         json!({
-                            "ok": true,
+                            "ok": actual_enabled.is_none_or(|e| e == enable),
                             "id": id,
-                            "enabled": enable,
+                            "enabled": actual_enabled.unwrap_or(enable),
                             "plugins": snap.plugins,
                             "errors": snap.errors,
                         })

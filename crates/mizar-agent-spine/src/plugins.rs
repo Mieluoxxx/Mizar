@@ -540,7 +540,7 @@ impl SpinePlugins {
             LiveUpdate,
             Remount {
                 old_fibers: Vec<Fiber>,
-                spec: ModuleSpec,
+                spec: Box<ModuleSpec>,
             },
         }
 
@@ -566,7 +566,7 @@ impl SpinePlugins {
                 } else {
                     Change::Remount {
                         old_fibers: std::mem::take(&mut slot.fibers),
-                        spec: slot.spec.clone(),
+                        spec: Box::new(slot.spec.clone()),
                     }
                 }
             }

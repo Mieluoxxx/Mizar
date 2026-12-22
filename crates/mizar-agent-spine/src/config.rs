@@ -174,16 +174,20 @@ pub fn load_mizar_config_with_global(
         match read_json_file::<SettingsConfig>(&settings_path) {
             Ok(Some(cfg)) => {
                 if let Some(pl) = &cfg.plugins {
-                    if global_dir == Some(dir.as_path()) {
-                        settings::push_unique(
-                            &mut out.global_plugins_extra_paths,
-                            pl.extra_paths.iter().cloned(),
-                        );
-                    } else {
-                        settings::push_unique(
-                            &mut out.project_plugins_extra_paths,
-                            pl.extra_paths.iter().cloned(),
-                        );
+                    let is_global = global_dir == Some(dir.as_path());
+                    for raw in &pl.extra_paths {
+                        let resolved = if raw.is_absolute() {
+                            raw.clone()
+                        } else if is_global {
+                            dir.join(raw)
+                        } else {
+                            workspace.join(raw)
+                        };
+                        if is_global {
+                            settings::push_unique(&mut out.global_plugins_extra_paths, [resolved]);
+                        } else {
+                            settings::push_unique(&mut out.project_plugins_extra_paths, [resolved]);
+                        }
                     }
                 }
                 out.settings.merge_overlay(cfg);
@@ -464,33 +468,8 @@ impl LoadedMizarConfig {
 
         #[cfg(feature = "plugins")]
         if let Some(dst) = spine.plugins.as_mut() {
-<<<<<<< HEAD
             let workspace = spine.workspace.clone();
             self.apply_plugins_config(dst, &workspace);
-=======
-            dst.workspace = spine.workspace.clone();
-            dst.global_plugins_dir = self.global_dir.as_ref().map(|d| d.join("plugins"));
-            dst.settings_path = self.settings_path.clone();
-            dst.include_global_plugins = !self.isolated;
-            if let Some(pl) = &self.settings.plugins {
-                apply_if_some(&mut dst.enabled, pl.enabled);
-                apply_if_some(&mut dst.include_project_plugins, pl.include_project_plugins);
-                apply_if_some(&mut dst.include_global_plugins, pl.include_global_plugins);
-                dst.include_global_plugins &= !self.isolated;
-                settings::push_unique(&mut dst.extra_paths, pl.extra_paths.iter().cloned());
-                settings::push_unique(
-                    &mut dst.disabled_plugins,
-                    pl.disabled_plugins.iter().cloned(),
-                );
-                for (id, filter) in &pl.component_filters {
-                    let entry = dst.component_filters.entry(id.clone()).or_default();
-                    apply_opt_clone(&mut entry.skills, &filter.skills);
-                    apply_opt_clone(&mut entry.mcp, &filter.mcp);
-                    apply_opt_clone(&mut entry.hooks, &filter.hooks);
-                    apply_opt_clone(&mut entry.js, &filter.js);
-                }
-            }
->>>>>>> 9167b94 (feat(plugins): add QuickJS runtime plugins and plugin_manage tool)
         }
     }
 }

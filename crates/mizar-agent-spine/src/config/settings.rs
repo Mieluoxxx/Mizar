@@ -337,6 +337,9 @@ impl SettingsConfig {
                 if entry.hooks != Some(false) {
                     overlay_opt(&mut entry.hooks, incoming.hooks);
                 }
+                if entry.js != Some(false) {
+                    overlay_opt(&mut entry.js, incoming.js);
+                }
             }
         });
         overlay_nested(&mut self.ui, other.ui, |dst, ui| {

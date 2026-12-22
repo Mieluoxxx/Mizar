@@ -1201,12 +1201,20 @@ impl ToolState {
         match tool.exposure {
             ToolExposure::Direct => self.is_tool_active_for_session(session_id, tool),
             ToolExposure::Codemode | ToolExposure::Deferred => {
-                if let Some(sid) = session_id
-                    && let Some(SessionToolPolicy::Delta { disable, .. }) =
-                        self.session_policies.get(sid)
-                    && disable.contains(tool_name)
-                {
-                    return false;
+                if let Some(sid) = session_id {
+                    match self.session_policies.get(sid) {
+                        Some(SessionToolPolicy::Explicit(allowed)) => {
+                            if !allowed.iter().any(|name| name == tool_name) {
+                                return false;
+                            }
+                        }
+                        Some(SessionToolPolicy::Delta { disable, .. }) => {
+                            if disable.contains(tool_name) {
+                                return false;
+                            }
+                        }
+                        Some(SessionToolPolicy::IncrementalAdded(_)) | None => {}
+                    }
                 }
                 true
             }

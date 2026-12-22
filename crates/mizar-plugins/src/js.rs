@@ -41,6 +41,7 @@ pub struct ValidatedJsPlugin {
     pub plugin_id: String,
     pub root: PathBuf,
     pub entry: PathBuf,
+    pub source: Arc<str>,
     pub tools: Vec<JsToolSpec>,
     pub events: Vec<String>,
 }
@@ -188,24 +189,35 @@ pub async fn validate_js_plugin(
             ctx.eval::<(), _>(CALL_CTX_PRELUDE)
                 .catch(&ctx)
                 .map_err(|e| format_caught(&ctx, e))?;
-            let user_promise = Module::evaluate(ctx.clone(), mod_name.as_str(), source.as_str())
-                .catch(&ctx)
-                .map_err(|e| format_caught(&ctx, e))?;
-            let user_ns: rquickjs::Object = user_promise
-                .into_future()
-                .await
-                .catch(&ctx)
-                .map_err(|e| format_caught(&ctx, e))?;
-            let inspect_promise =
-                Module::evaluate(ctx.clone(), "__mizar_inspect__", INSPECT_HARNESS)
+            let (user_mod, user_promise) =
+                Module::declare(ctx.clone(), mod_name.as_str(), source.as_str())
+                    .catch(&ctx)
+                    .map_err(|e| format_caught(&ctx, e))?
+                    .eval()
                     .catch(&ctx)
                     .map_err(|e| format_caught(&ctx, e))?;
-            let inspect_ns: rquickjs::Object = inspect_promise
+            let () = user_promise
                 .into_future()
                 .await
                 .catch(&ctx)
                 .map_err(|e| format_caught(&ctx, e))?;
-            let inspect_fn: Function = inspect_ns.get("__inspect").map_err(|e| e.to_string())?;
+            let user_ns: rquickjs::Object = user_mod
+                .namespace()
+                .catch(&ctx)
+                .map_err(|e| format_caught(&ctx, e))?;
+            let (inspect_mod, inspect_promise) =
+                Module::declare(ctx.clone(), "__mizar_inspect__", INSPECT_HARNESS)
+                    .catch(&ctx)
+                    .map_err(|e| format_caught(&ctx, e))?
+                    .eval()
+                    .catch(&ctx)
+                    .map_err(|e| format_caught(&ctx, e))?;
+            let () = inspect_promise
+                .into_future()
+                .await
+                .catch(&ctx)
+                .map_err(|e| format_caught(&ctx, e))?;
+            let inspect_fn: Function = inspect_mod.get("__inspect").map_err(|e| e.to_string())?;
             let out: String = inspect_fn
                 .call((user_ns,))
                 .catch(&ctx)
@@ -262,16 +274,26 @@ pub async fn validate_js_plugin(
         plugin_id: plugin_id.to_string(),
         root: root.to_path_buf(),
         entry: entry.to_path_buf(),
+        source: Arc::from(source),
         tools,
         events,
     })
+}
+
+async fn rollback_cleanups(cleanups: Vec<Cleanup>) {
+    for cleanup in cleanups.into_iter().rev() {
+        match cleanup {
+            Cleanup::Sync(f) => f(),
+            Cleanup::Async(f) => f().await,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn invoke_js_export(
     plugin_id: &str,
     root: &std::path::Path,
-    entry: &std::path::Path,
+    source: Arc<str>,
     kind: &str,
     target_name: &str,
     payload: Value,
@@ -281,7 +303,6 @@ async fn invoke_js_export(
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<Value, String> {
-    let source = std::fs::read_to_string(entry).map_err(|e| format!("{}: {e}", entry.display()))?;
     let (_rt, qctx) = init_runtime(timeout, cancel.clone()).await?;
     let logs = Arc::new(Mutex::new(Vec::new()));
     let logs_eval = Arc::clone(&logs);
@@ -336,12 +357,20 @@ async fn invoke_js_export(
             ctx.eval::<(), _>(CALL_CTX_PRELUDE)
                 .catch(&ctx)
                 .map_err(|e| format_caught(&ctx, e))?;
-            let user_promise = Module::evaluate(ctx.clone(), mod_name.as_str(), source.as_str())
-                .catch(&ctx)
-                .map_err(|e| format_caught(&ctx, e))?;
-            let user_ns: rquickjs::Object = user_promise
+            let (user_mod, user_promise) =
+                Module::declare(ctx.clone(), mod_name.as_str(), source.as_ref())
+                    .catch(&ctx)
+                    .map_err(|e| format_caught(&ctx, e))?
+                    .eval()
+                    .catch(&ctx)
+                    .map_err(|e| format_caught(&ctx, e))?;
+            let () = user_promise
                 .into_future()
                 .await
+                .catch(&ctx)
+                .map_err(|e| format_caught(&ctx, e))?;
+            let user_ns: rquickjs::Object = user_mod
+                .namespace()
                 .catch(&ctx)
                 .map_err(|e| format_caught(&ctx, e))?;
             let def: rquickjs::Object = user_ns
@@ -407,7 +436,7 @@ async fn invoke_js_export(
     }
 }
 
-pub fn mount_js_plugin(
+pub async fn mount_js_plugin(
     ctx: &Context,
     tools_rt: Arc<ToolRuntime>,
     spec: ValidatedJsPlugin,
@@ -418,7 +447,7 @@ pub fn mount_js_plugin(
     for tool in &spec.tools {
         let plugin_id = spec.plugin_id.clone();
         let root = spec.root.clone();
-        let entry = spec.entry.clone();
+        let source = Arc::clone(&spec.source);
         let tool_name = tool.name.clone();
         let tools_for_exec = Arc::clone(&tools_rt);
         let def = ToolDefinition::async_rich_tool(
@@ -428,14 +457,14 @@ pub fn mount_js_plugin(
             move |args, call_ctx| {
                 let plugin_id = plugin_id.clone();
                 let root = root.clone();
-                let entry = entry.clone();
+                let source = Arc::clone(&source);
                 let tool_name = tool_name.clone();
                 let tools_for_exec = Arc::clone(&tools_for_exec);
                 async move {
                     let val = invoke_js_export(
                         &plugin_id,
                         &root,
-                        &entry,
+                        source,
                         "tool",
                         &tool_name,
                         args,
@@ -460,232 +489,232 @@ pub fn mount_js_plugin(
         .with_execution_mode(ToolExecutionMode::Sequential)
         .with_annotations(ToolAnnotations::default());
 
-        let cleanup = tools_rt
-            .register_stable_loadout(def)
-            .map_err(|e| format!("register JS tool `{}` failed: {e}", tool.name))?;
-        cleanups.push(cleanup);
+        match tools_rt.register_stable_loadout(def) {
+            Ok(cleanup) => cleanups.push(cleanup),
+            Err(e) => {
+                rollback_cleanups(cleanups).await;
+                return Err(format!("register JS tool `{}` failed: {e}", tool.name));
+            }
+        }
     }
 
     for event_name in &spec.events {
-        match event_name.as_str() {
+        let reg_result: Result<Cleanup, String> = match event_name.as_str() {
             EVENT_AGENT_USER_PROMPT_SUBMIT => {
                 let plugin_id = spec.plugin_id.clone();
                 let root = spec.root.clone();
-                let entry = spec.entry.clone();
+                let source = Arc::clone(&spec.source);
                 let pctx = ctx.clone();
                 let tools_for_ev = Arc::clone(&tools_rt);
                 let log = logger.clone();
-                let handle = ctx
-                    .on_serial::<AgentUserPromptSubmitEvent, (), _, _>(
-                        EVENT_AGENT_USER_PROMPT_SUBMIT,
-                        move |ev: AgentUserPromptSubmitEvent| {
-                            let plugin_id = plugin_id.clone();
-                            let root = root.clone();
-                            let entry = entry.clone();
-                            let pctx = pctx.clone();
-                            let tools_for_ev = Arc::clone(&tools_for_ev);
-                            let log = log.clone();
-                            async move {
-                                let payload = json!({
-                                    "event": EVENT_AGENT_USER_PROMPT_SUBMIT,
-                                    "session_id": ev.session.id,
-                                    "prompt": ev.input,
-                                    "is_subagent": ev.is_subagent,
-                                });
-                                match invoke_js_export(
-                                    &plugin_id,
-                                    &root,
-                                    &entry,
-                                    "event",
-                                    EVENT_AGENT_USER_PROMPT_SUBMIT,
-                                    payload,
-                                    Some(ev.session.id.clone()),
-                                    pctx,
-                                    Some(tools_for_ev),
-                                    JS_EVENT_TIMEOUT,
-                                    ev.cancel.clone(),
-                                )
-                                .await
-                                {
-                                    Ok(Value::Object(map)) => {
-                                        let mut dec = ev
-                                            .decision
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                        if let Some(reason) =
-                                            map.get("deny").and_then(Value::as_str)
-                                        {
-                                            dec.denied_reason = Some(reason.to_string());
-                                            dec.contexts.clear();
-                                        } else if let Some(text) =
-                                            map.get("context").and_then(Value::as_str)
-                                        {
-                                            dec.contexts.push(HookContextNote {
-                                                source: format!(
-                                                    "{HOOK_USER_PROMPT_SOURCE}:js:{plugin_id}"
-                                                ),
-                                                text: text.to_string(),
-                                            });
-                                        }
+                ctx.on_serial::<AgentUserPromptSubmitEvent, (), _, _>(
+                    EVENT_AGENT_USER_PROMPT_SUBMIT,
+                    move |ev: AgentUserPromptSubmitEvent| {
+                        let plugin_id = plugin_id.clone();
+                        let root = root.clone();
+                        let source = Arc::clone(&source);
+                        let pctx = pctx.clone();
+                        let tools_for_ev = Arc::clone(&tools_for_ev);
+                        let log = log.clone();
+                        async move {
+                            let payload = json!({
+                                "event": EVENT_AGENT_USER_PROMPT_SUBMIT,
+                                "session_id": ev.session.id,
+                                "prompt": ev.input,
+                                "is_subagent": ev.is_subagent,
+                            });
+                            match invoke_js_export(
+                                &plugin_id,
+                                &root,
+                                source,
+                                "event",
+                                EVENT_AGENT_USER_PROMPT_SUBMIT,
+                                payload,
+                                Some(ev.session.id.clone()),
+                                pctx,
+                                Some(tools_for_ev),
+                                JS_EVENT_TIMEOUT,
+                                ev.cancel.clone(),
+                            )
+                            .await
+                            {
+                                Ok(Value::Object(map)) => {
+                                    let mut dec = ev
+                                        .decision
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if let Some(reason) = map.get("deny").and_then(Value::as_str) {
+                                        dec.denied_reason = Some(reason.to_string());
+                                        dec.contexts.clear();
+                                    } else if let Some(text) =
+                                        map.get("context").and_then(Value::as_str)
+                                    {
+                                        dec.contexts.push(HookContextNote {
+                                            source: format!(
+                                                "{HOOK_USER_PROMPT_SOURCE}:js:{plugin_id}"
+                                            ),
+                                            text: text.to_string(),
+                                        });
                                     }
-                                    Ok(_) => {}
-                                    Err(err) => log.error(format!("event error: {err}")),
                                 }
-                                None
+                                Ok(_) => {}
+                                Err(err) => log.error(format!("event error: {err}")),
                             }
-                        },
-                    )
-                    .map_err(|e| e.to_string())?;
-                cleanups.push(Cleanup::async_fn(move || async move {
-                    handle.dispose().await;
-                }));
+                            None
+                        }
+                    },
+                )
+                .map(|handle| {
+                    Cleanup::async_fn(move || async move {
+                        handle.dispose().await;
+                    })
+                })
+                .map_err(|e| e.to_string())
             }
             EVENT_TOOLS_PRE_EXECUTE => {
                 let plugin_id = spec.plugin_id.clone();
                 let root = spec.root.clone();
-                let entry = spec.entry.clone();
+                let source = Arc::clone(&spec.source);
                 let pctx = ctx.clone();
                 let tools_for_ev = Arc::clone(&tools_rt);
                 let log = logger.clone();
-                let handle =
-                    ctx
-                        .on_waterfall_with(
-                            EVENT_TOOLS_PRE_EXECUTE,
-                            move |exec: ToolExecution,
-                                  next: Next<
-                                ToolExecution,
-                                BoxFuture<'static, PreExecuteDecision>,
-                            >| {
-                                let plugin_id = plugin_id.clone();
-                                let root = root.clone();
-                                let entry = entry.clone();
-                                let pctx = pctx.clone();
-                                let tools_for_ev = Arc::clone(&tools_for_ev);
-                                let log = log.clone();
-                                Box::pin(async move {
-                                    if exec.nested {
-                                        return next.call(exec).await;
+                ctx.on_waterfall_with(
+                    EVENT_TOOLS_PRE_EXECUTE,
+                    move |exec: ToolExecution,
+                          next: Next<ToolExecution, BoxFuture<'static, PreExecuteDecision>>| {
+                        let plugin_id = plugin_id.clone();
+                        let root = root.clone();
+                        let source = Arc::clone(&source);
+                        let pctx = pctx.clone();
+                        let tools_for_ev = Arc::clone(&tools_for_ev);
+                        let log = log.clone();
+                        Box::pin(async move {
+                            if exec.nested {
+                                return next.call(exec).await;
+                            }
+                            let payload = json!({
+                                "event": EVENT_TOOLS_PRE_EXECUTE,
+                                "tool_name": exec.name,
+                                "tool_input": exec.args,
+                                "session_id": exec.session_id,
+                                "call_id": exec.call_id,
+                            });
+                            match invoke_js_export(
+                                &plugin_id,
+                                &root,
+                                source,
+                                "event",
+                                EVENT_TOOLS_PRE_EXECUTE,
+                                payload,
+                                exec.session_id.clone(),
+                                pctx,
+                                Some(tools_for_ev),
+                                JS_EVENT_TIMEOUT,
+                                CancellationToken::new(),
+                            )
+                            .await
+                            {
+                                Ok(Value::Object(map)) => {
+                                    if let Some(reason) = map.get("deny").and_then(Value::as_str) {
+                                        return PreExecuteDecision::deny(reason.to_string());
                                     }
-                                    let payload = json!({
-                                        "event": EVENT_TOOLS_PRE_EXECUTE,
-                                        "tool_name": exec.name,
-                                        "tool_input": exec.args,
-                                        "session_id": exec.session_id,
-                                        "call_id": exec.call_id,
-                                    });
-                                    match invoke_js_export(
-                                        &plugin_id,
-                                        &root,
-                                        &entry,
-                                        "event",
-                                        EVENT_TOOLS_PRE_EXECUTE,
-                                        payload,
-                                        exec.session_id.clone(),
-                                        pctx,
-                                        Some(tools_for_ev),
-                                        JS_EVENT_TIMEOUT,
-                                        CancellationToken::new(),
-                                    )
-                                    .await
-                                    {
-                                        Ok(Value::Object(map)) => {
-                                            if let Some(reason) =
-                                                map.get("deny").and_then(Value::as_str)
-                                            {
-                                                return PreExecuteDecision::deny(
-                                                    reason.to_string(),
-                                                );
-                                            }
-                                        }
-                                        Ok(_) => {}
-                                        Err(err) => log.error(format!("event error: {err}")),
-                                    }
-                                    next.call(exec).await
-                                })
-                                    as BoxFuture<'static, PreExecuteDecision>
-                            },
-                            cordis::EventOptions {
-                                priority: PRIORITY_PRE_EXECUTE_EXTERNAL_HOOKS,
-                                ..Default::default()
-                            },
-                        )
-                        .map_err(|e: CordisError| e.to_string())?;
-                cleanups.push(Cleanup::async_fn(move || async move {
-                    handle.dispose().await;
-                }));
+                                }
+                                Ok(_) => {}
+                                Err(err) => log.error(format!("event error: {err}")),
+                            }
+                            next.call(exec).await
+                        }) as BoxFuture<'static, PreExecuteDecision>
+                    },
+                    cordis::EventOptions {
+                        priority: PRIORITY_PRE_EXECUTE_EXTERNAL_HOOKS,
+                        ..Default::default()
+                    },
+                )
+                .map(|handle| {
+                    Cleanup::async_fn(move || async move {
+                        handle.dispose().await;
+                    })
+                })
+                .map_err(|e: CordisError| e.to_string())
             }
             EVENT_TOOLS_POST_EXECUTE => {
                 let plugin_id = spec.plugin_id.clone();
                 let root = spec.root.clone();
-                let entry = spec.entry.clone();
+                let source = Arc::clone(&spec.source);
                 let pctx = ctx.clone();
                 let tools_for_ev = Arc::clone(&tools_rt);
                 let log = logger.clone();
-                let handle = ctx
-                    .on_waterfall(
-                        EVENT_TOOLS_POST_EXECUTE,
-                        move |input: PostExecuteInput,
-                              next: Next<PostExecuteInput, BoxFuture<'static, ToolResult>>| {
-                            let plugin_id = plugin_id.clone();
-                            let root = root.clone();
-                            let entry = entry.clone();
-                            let pctx = pctx.clone();
-                            let tools_for_ev = Arc::clone(&tools_for_ev);
-                            let log = log.clone();
-                            Box::pin(async move {
-                                if input.result.blocked || input.exec.nested {
-                                    return next.call(input).await;
-                                }
-                                let payload = json!({
-                                    "event": EVENT_TOOLS_POST_EXECUTE,
-                                    "tool_name": input.exec.name,
-                                    "tool_input": input.exec.args,
-                                    "tool_result": {
-                                        "content": input.result.content,
-                                        "is_error": input.result.is_error,
-                                    },
-                                    "session_id": input.exec.session_id,
-                                    "call_id": input.exec.call_id,
-                                });
-                                let out = invoke_js_export(
-                                    &plugin_id,
-                                    &root,
-                                    &entry,
-                                    "event",
-                                    EVENT_TOOLS_POST_EXECUTE,
-                                    payload,
-                                    input.exec.session_id.clone(),
-                                    pctx,
-                                    Some(tools_for_ev),
-                                    JS_EVENT_TIMEOUT,
-                                    input.cancel.clone(),
-                                )
-                                .await;
-                                let mut result = next.call(input).await;
-                                match out {
-                                    Ok(Value::Object(map)) => {
-                                        if let Some(note) =
-                                            map.get("note").and_then(Value::as_str)
-                                        {
-                                            result.additional_contexts.push(ToolContextNote {
-                                                source: format!("plugin-js:{plugin_id}"),
-                                                text: note.to_string(),
-                                            });
-                                        }
+                ctx.on_waterfall(
+                    EVENT_TOOLS_POST_EXECUTE,
+                    move |input: PostExecuteInput,
+                          next: Next<PostExecuteInput, BoxFuture<'static, ToolResult>>| {
+                        let plugin_id = plugin_id.clone();
+                        let root = root.clone();
+                        let source = Arc::clone(&source);
+                        let pctx = pctx.clone();
+                        let tools_for_ev = Arc::clone(&tools_for_ev);
+                        let log = log.clone();
+                        Box::pin(async move {
+                            if input.result.blocked || input.exec.nested {
+                                return next.call(input).await;
+                            }
+                            let payload = json!({
+                                "event": EVENT_TOOLS_POST_EXECUTE,
+                                "tool_name": input.exec.name,
+                                "tool_input": input.exec.args,
+                                "tool_result": {
+                                    "content": input.result.content,
+                                    "is_error": input.result.is_error,
+                                },
+                                "session_id": input.exec.session_id,
+                                "call_id": input.exec.call_id,
+                            });
+                            let out = invoke_js_export(
+                                &plugin_id,
+                                &root,
+                                source,
+                                "event",
+                                EVENT_TOOLS_POST_EXECUTE,
+                                payload,
+                                input.exec.session_id.clone(),
+                                pctx,
+                                Some(tools_for_ev),
+                                JS_EVENT_TIMEOUT,
+                                input.cancel.clone(),
+                            )
+                            .await;
+                            let mut result = next.call(input).await;
+                            match out {
+                                Ok(Value::Object(map)) => {
+                                    if let Some(note) = map.get("note").and_then(Value::as_str) {
+                                        result.additional_contexts.push(ToolContextNote {
+                                            source: format!("plugin-js:{plugin_id}"),
+                                            text: note.to_string(),
+                                        });
                                     }
-                                    Ok(_) => {}
-                                    Err(err) => log.error(format!("event error: {err}")),
                                 }
-                                result
-                            }) as BoxFuture<'static, ToolResult>
-                        },
-                    )
-                    .map_err(|e: CordisError| e.to_string())?;
-                cleanups.push(Cleanup::async_fn(move || async move {
-                    handle.dispose().await;
-                }));
+                                Ok(_) => {}
+                                Err(err) => log.error(format!("event error: {err}")),
+                            }
+                            result
+                        }) as BoxFuture<'static, ToolResult>
+                    },
+                )
+                .map(|handle| {
+                    Cleanup::async_fn(move || async move {
+                        handle.dispose().await;
+                    })
+                })
+                .map_err(|e: CordisError| e.to_string())
             }
-            _ => {}
+            _ => continue,
+        };
+        match reg_result {
+            Ok(cleanup) => cleanups.push(cleanup),
+            Err(err) => {
+                rollback_cleanups(cleanups).await;
+                return Err(err);
+            }
         }
     }
 

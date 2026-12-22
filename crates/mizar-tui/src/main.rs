@@ -415,6 +415,9 @@ fn run_plugins_cli(workspace: Option<std::path::PathBuf>) -> i32 {
         if bundle.hooks_file.is_some() {
             parts.push("hooks");
         }
+        if bundle.js_entry.is_some() {
+            parts.push("js");
+        }
         if bundle.has_mizar_ext {
             parts.push("dev.mizar");
         }
