@@ -22,12 +22,32 @@ const JS_PLUGIN_STACK_SIZE_BYTES: usize = 512 * 1024;
 const JS_VALIDATE_TIMEOUT: Duration = Duration::from_secs(3);
 const JS_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 const JS_EVENT_TIMEOUT: Duration = Duration::from_secs(5);
+const JS_MAX_NESTED_DEPTH: usize = 4;
+
+tokio::task_local! {
+    static JS_CALL_STACK: Vec<String>;
+}
 
 pub const ALLOWED_JS_EVENTS: &[&str] = &[
     EVENT_AGENT_USER_PROMPT_SUBMIT,
     EVENT_TOOLS_PRE_EXECUTE,
     EVENT_TOOLS_POST_EXECUTE,
 ];
+
+fn session_matches_workspace(
+    tools_rt: &ToolRuntime,
+    session_id: Option<&str>,
+    authorized: Option<&std::path::Path>,
+) -> bool {
+    let Some(expected) = authorized else {
+        return true;
+    };
+    let effective = session_id
+        .and_then(|sid| tools_rt.session_config(sid))
+        .and_then(|cfg| cfg.cwd.clone())
+        .unwrap_or_else(|| expected.to_path_buf());
+    std::fs::canonicalize(&effective).unwrap_or(effective) == expected
+}
 
 #[derive(Debug, Clone)]
 pub struct JsToolSpec {
@@ -71,9 +91,16 @@ export function __inspect(mod) {
       if (typeof t.run !== "function") {
         throw new Error(`tool \`${t.name}\` requires a run(args, ctx) function`);
       }
-      const parameters = t.parameters && typeof t.parameters === "object"
-        ? t.parameters
-        : { type: "object", properties: {} };
+      let parameters;
+      if (t.parameters === undefined) {
+        parameters = { type: "object", properties: {} };
+      } else if (!t.parameters || typeof t.parameters !== "object" || Array.isArray(t.parameters)) {
+        throw new Error(`tool \`${t.name}\` parameters must be a JSON Schema object`);
+      } else if (t.parameters.type !== "object") {
+        throw new Error(`tool \`${t.name}\` parameters schema must have type "object"`);
+      } else {
+        parameters = t.parameters;
+      }
       tools.push({ name: t.name, description: t.description, parameters });
     }
   }
@@ -135,8 +162,7 @@ async fn init_runtime(
     Ok((rt, qctx))
 }
 
-fn format_caught<'js>(ctx: &rquickjs::Ctx<'js>, err: rquickjs::CaughtError<'js>) -> String {
-    let _ = ctx;
+fn format_caught(err: rquickjs::CaughtError<'_>) -> String {
     match err {
         rquickjs::CaughtError::Error(e) => e.to_string(),
         rquickjs::CaughtError::Exception(ex) => ex.message().unwrap_or_else(|| format!("{ex:?}")),
@@ -165,8 +191,19 @@ pub async fn validate_js_plugin(
     plugin_id: &str,
     root: &std::path::Path,
     entry: &std::path::Path,
+    expected_sha256: Option<&str>,
 ) -> Result<ValidatedJsPlugin, String> {
-    let source = std::fs::read_to_string(entry).map_err(|e| format!("{}: {e}", entry.display()))?;
+    let bytes = std::fs::read(entry).map_err(|e| format!("{}: {e}", entry.display()))?;
+    if let Some(expected) = expected_sha256 {
+        let actual = mizar_tools::sha256_hex(&bytes);
+        if actual != expected {
+            return Err(format!(
+                "JS plugin `{plugin_id}` digest mismatch (expected {expected}, got {actual}); re-approve project trust"
+            ));
+        }
+    }
+    let source =
+        String::from_utf8(bytes).map_err(|e| format!("{}: invalid UTF-8: {e}", entry.display()))?;
     let cancel = CancellationToken::new();
     let (_rt, qctx) = init_runtime(JS_VALIDATE_TIMEOUT, cancel).await?;
     let logs = Arc::new(Mutex::new(Vec::new()));
@@ -188,40 +225,38 @@ pub async fn validate_js_plugin(
                 .map_err(|e| e.to_string())?;
             ctx.eval::<(), _>(CALL_CTX_PRELUDE)
                 .catch(&ctx)
-                .map_err(|e| format_caught(&ctx, e))?;
+                .map_err(format_caught)?;
             let (user_mod, user_promise) =
                 Module::declare(ctx.clone(), mod_name.as_str(), source.as_str())
                     .catch(&ctx)
-                    .map_err(|e| format_caught(&ctx, e))?
+                    .map_err(format_caught)?
                     .eval()
                     .catch(&ctx)
-                    .map_err(|e| format_caught(&ctx, e))?;
+                    .map_err(format_caught)?;
             let () = user_promise
                 .into_future()
                 .await
                 .catch(&ctx)
-                .map_err(|e| format_caught(&ctx, e))?;
-            let user_ns: rquickjs::Object = user_mod
-                .namespace()
-                .catch(&ctx)
-                .map_err(|e| format_caught(&ctx, e))?;
+                .map_err(format_caught)?;
+            let user_ns: rquickjs::Object =
+                user_mod.namespace().catch(&ctx).map_err(format_caught)?;
             let (inspect_mod, inspect_promise) =
                 Module::declare(ctx.clone(), "__mizar_inspect__", INSPECT_HARNESS)
                     .catch(&ctx)
-                    .map_err(|e| format_caught(&ctx, e))?
+                    .map_err(format_caught)?
                     .eval()
                     .catch(&ctx)
-                    .map_err(|e| format_caught(&ctx, e))?;
+                    .map_err(format_caught)?;
             let () = inspect_promise
                 .into_future()
                 .await
                 .catch(&ctx)
-                .map_err(|e| format_caught(&ctx, e))?;
+                .map_err(format_caught)?;
             let inspect_fn: Function = inspect_mod.get("__inspect").map_err(|e| e.to_string())?;
             let out: String = inspect_fn
                 .call((user_ns,))
                 .catch(&ctx)
-                .map_err(|e| format_caught(&ctx, e))?;
+                .map_err(format_caught)?;
             Ok::<String, String>(out)
         }),
     )
@@ -247,6 +282,13 @@ pub async fn validate_js_plugin(
                 .get("parameters")
                 .cloned()
                 .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+            if !parameters.is_object()
+                || parameters.get("type").and_then(Value::as_str) != Some("object")
+            {
+                return Err(format!(
+                    "tool `{name}` parameters must be a JSON Schema with type \"object\""
+                ));
+            }
             tools.push(JsToolSpec {
                 name,
                 description,
@@ -299,11 +341,29 @@ async fn invoke_js_export(
     payload: Value,
     session_id: Option<String>,
     parent_ctx: Context,
-    tools_rt: Option<Arc<ToolRuntime>>,
+    tools_rt: Arc<ToolRuntime>,
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<Value, String> {
-    let (_rt, qctx) = init_runtime(timeout, cancel.clone()).await?;
+    let call_key = format!("{plugin_id}:{kind}:{target_name}");
+    let next_stack = JS_CALL_STACK
+        .try_with(|stack| {
+            if stack.contains(&call_key) {
+                return Err(format!("JS plugin call cycle detected at `{call_key}`"));
+            }
+            if stack.len() >= JS_MAX_NESTED_DEPTH {
+                return Err(format!(
+                    "JS plugin nested call depth limit ({JS_MAX_NESTED_DEPTH}) exceeded at `{call_key}`"
+                ));
+            }
+            let mut next = stack.clone();
+            next.push(call_key.clone());
+            Ok(next)
+        })
+        .unwrap_or_else(|_| Ok(vec![call_key.clone()]))?;
+
+    let child_cancel = cancel.child_token();
+    let (_rt, qctx) = init_runtime(timeout, child_cancel.clone()).await?;
     let logs = Arc::new(Mutex::new(Vec::new()));
     let logs_eval = Arc::clone(&logs);
     let mod_name = format!("plugin:{plugin_id}");
@@ -312,24 +372,21 @@ async fn invoke_js_export(
     let plugin_id_owned = plugin_id.to_string();
     let target_owned = target_name.to_string();
     let kind_owned = kind.to_string();
+    let nested_cancel = child_cancel.clone();
 
-    let call_result = tokio::time::timeout(
-        timeout,
+    let eval_fut = JS_CALL_STACK.scope(next_stack, async move {
         qctx.async_with(async |ctx| {
             install_console(&ctx, logs_eval)?;
-            let tools_for_cb = tools_rt.clone();
+            let tools_for_cb = Arc::clone(&tools_rt);
             let sid_for_cb = session_id.clone();
-            let cancel_for_cb = cancel.clone();
+            let cancel_for_cb = nested_cancel.clone();
             let call_tool = Function::new(
                 ctx.clone(),
                 Async(move |name: String, args_json: String| {
-                    let tools_opt = tools_for_cb.clone();
+                    let rt = Arc::clone(&tools_for_cb);
                     let sid = sid_for_cb.clone();
                     let cancel = cancel_for_cb.clone();
                     async move {
-                        let Some(rt) = tools_opt else {
-                            return json!({ "__error": "tools runtime unavailable" }).to_string();
-                        };
                         let args: Value = match serde_json::from_str(&args_json) {
                             Ok(v) => v,
                             Err(e) => {
@@ -356,27 +413,23 @@ async fn invoke_js_export(
                 .map_err(|e| e.to_string())?;
             ctx.eval::<(), _>(CALL_CTX_PRELUDE)
                 .catch(&ctx)
-                .map_err(|e| format_caught(&ctx, e))?;
+                .map_err(format_caught)?;
             let (user_mod, user_promise) =
                 Module::declare(ctx.clone(), mod_name.as_str(), source.as_ref())
                     .catch(&ctx)
-                    .map_err(|e| format_caught(&ctx, e))?
+                    .map_err(format_caught)?
                     .eval()
                     .catch(&ctx)
-                    .map_err(|e| format_caught(&ctx, e))?;
+                    .map_err(format_caught)?;
             let () = user_promise
                 .into_future()
                 .await
                 .catch(&ctx)
-                .map_err(|e| format_caught(&ctx, e))?;
-            let user_ns: rquickjs::Object = user_mod
-                .namespace()
-                .catch(&ctx)
-                .map_err(|e| format_caught(&ctx, e))?;
-            let def: rquickjs::Object = user_ns
-                .get("default")
-                .catch(&ctx)
-                .map_err(|e| format_caught(&ctx, e))?;
+                .map_err(format_caught)?;
+            let user_ns: rquickjs::Object =
+                user_mod.namespace().catch(&ctx).map_err(format_caught)?;
+            let def: rquickjs::Object =
+                user_ns.get("default").catch(&ctx).map_err(format_caught)?;
             let run_fn: Function = ctx
                 .eval(
                     r#"(async (def, kind, name, payloadJson, pluginId, pluginRoot, sessionId) => {
@@ -396,7 +449,7 @@ async fn invoke_js_export(
 })"#,
                 )
                 .catch(&ctx)
-                .map_err(|e| format_caught(&ctx, e))?;
+                .map_err(format_caught)?;
             let prom: Promise = run_fn
                 .call((
                     def,
@@ -408,18 +461,28 @@ async fn invoke_js_export(
                     session_id.as_deref(),
                 ))
                 .catch(&ctx)
-                .map_err(|e| format_caught(&ctx, e))?;
+                .map_err(format_caught)?;
             let maybe_json: Option<String> = prom
                 .into_future()
                 .await
                 .catch(&ctx)
-                .map_err(|e| format_caught(&ctx, e))?;
+                .map_err(format_caught)?;
             Ok::<Option<String>, String>(maybe_json)
-        }),
-    )
-    .await
-    .map_err(|_| format!("JS plugin `{plugin_id}` ({kind} `{target_name}`) timed out"))?
-    .map_err(|e| format!("JS plugin `{plugin_id}` runtime error: {e}"))??;
+        })
+        .await
+    });
+
+    let call_result = tokio::select! {
+        res = eval_fut => res.map_err(|e| format!("JS plugin `{plugin_id}` runtime error: {e}"))??,
+        () = cancel.cancelled() => {
+            child_cancel.cancel();
+            return Err(format!("JS plugin `{plugin_id}` ({kind} `{target_name}`) cancelled"));
+        }
+        () = tokio::time::sleep(timeout) => {
+            child_cancel.cancel();
+            return Err(format!("JS plugin `{plugin_id}` ({kind} `{target_name}`) timed out"));
+        }
+    };
 
     let logger = parent_ctx.logger_named(format!("plugin:{plugin_id}"));
     for line in logs
@@ -440,6 +503,7 @@ pub async fn mount_js_plugin(
     ctx: &Context,
     tools_rt: Arc<ToolRuntime>,
     spec: ValidatedJsPlugin,
+    authorized_workspace: Option<PathBuf>,
 ) -> Result<Vec<Cleanup>, String> {
     let mut cleanups = Vec::new();
     let logger = ctx.logger_named(format!("plugin:{}", spec.plugin_id));
@@ -450,6 +514,7 @@ pub async fn mount_js_plugin(
         let source = Arc::clone(&spec.source);
         let tool_name = tool.name.clone();
         let tools_for_exec = Arc::clone(&tools_rt);
+        let auth_ws = authorized_workspace.clone();
         let def = ToolDefinition::async_rich_tool(
             tool.name.clone(),
             tool.description.clone(),
@@ -460,7 +525,18 @@ pub async fn mount_js_plugin(
                 let source = Arc::clone(&source);
                 let tool_name = tool_name.clone();
                 let tools_for_exec = Arc::clone(&tools_for_exec);
+                let auth_ws = auth_ws.clone();
                 async move {
+                    if !session_matches_workspace(
+                        &tools_for_exec,
+                        call_ctx.exec.session_id.as_deref(),
+                        auth_ws.as_deref(),
+                    ) {
+                        return Err(format!(
+                            "project JS plugin `{plugin_id}` is not authorized for this session workspace"
+                        )
+                        .into());
+                    }
                     let val = invoke_js_export(
                         &plugin_id,
                         &root,
@@ -470,7 +546,7 @@ pub async fn mount_js_plugin(
                         args,
                         call_ctx.exec.session_id.clone(),
                         call_ctx.ctx.clone(),
-                        Some(tools_for_exec),
+                        tools_for_exec,
                         JS_TOOL_TIMEOUT,
                         call_ctx.cancel.clone(),
                     )
@@ -506,6 +582,7 @@ pub async fn mount_js_plugin(
                 let source = Arc::clone(&spec.source);
                 let pctx = ctx.clone();
                 let tools_for_ev = Arc::clone(&tools_rt);
+                let auth_ws = authorized_workspace.clone();
                 let log = logger.clone();
                 ctx.on_serial::<AgentUserPromptSubmitEvent, (), _, _>(
                     EVENT_AGENT_USER_PROMPT_SUBMIT,
@@ -515,8 +592,16 @@ pub async fn mount_js_plugin(
                         let source = Arc::clone(&source);
                         let pctx = pctx.clone();
                         let tools_for_ev = Arc::clone(&tools_for_ev);
+                        let auth_ws = auth_ws.clone();
                         let log = log.clone();
                         async move {
+                            if !session_matches_workspace(
+                                &tools_for_ev,
+                                Some(ev.session.id.as_str()),
+                                auth_ws.as_deref(),
+                            ) {
+                                return None;
+                            }
                             let payload = json!({
                                 "event": EVENT_AGENT_USER_PROMPT_SUBMIT,
                                 "session_id": ev.session.id,
@@ -532,7 +617,7 @@ pub async fn mount_js_plugin(
                                 payload,
                                 Some(ev.session.id.clone()),
                                 pctx,
-                                Some(tools_for_ev),
+                                tools_for_ev,
                                 JS_EVENT_TIMEOUT,
                                 ev.cancel.clone(),
                             )
@@ -577,6 +662,7 @@ pub async fn mount_js_plugin(
                 let source = Arc::clone(&spec.source);
                 let pctx = ctx.clone();
                 let tools_for_ev = Arc::clone(&tools_rt);
+                let auth_ws = authorized_workspace.clone();
                 let log = logger.clone();
                 ctx.on_waterfall_with(
                     EVENT_TOOLS_PRE_EXECUTE,
@@ -587,9 +673,16 @@ pub async fn mount_js_plugin(
                         let source = Arc::clone(&source);
                         let pctx = pctx.clone();
                         let tools_for_ev = Arc::clone(&tools_for_ev);
+                        let auth_ws = auth_ws.clone();
                         let log = log.clone();
                         Box::pin(async move {
-                            if exec.nested {
+                            if exec.nested
+                                || !session_matches_workspace(
+                                    &tools_for_ev,
+                                    exec.session_id.as_deref(),
+                                    auth_ws.as_deref(),
+                                )
+                            {
                                 return next.call(exec).await;
                             }
                             let payload = json!({
@@ -608,7 +701,7 @@ pub async fn mount_js_plugin(
                                 payload,
                                 exec.session_id.clone(),
                                 pctx,
-                                Some(tools_for_ev),
+                                tools_for_ev,
                                 JS_EVENT_TIMEOUT,
                                 CancellationToken::new(),
                             )
@@ -643,6 +736,7 @@ pub async fn mount_js_plugin(
                 let source = Arc::clone(&spec.source);
                 let pctx = ctx.clone();
                 let tools_for_ev = Arc::clone(&tools_rt);
+                let auth_ws = authorized_workspace.clone();
                 let log = logger.clone();
                 ctx.on_waterfall(
                     EVENT_TOOLS_POST_EXECUTE,
@@ -653,9 +747,17 @@ pub async fn mount_js_plugin(
                         let source = Arc::clone(&source);
                         let pctx = pctx.clone();
                         let tools_for_ev = Arc::clone(&tools_for_ev);
+                        let auth_ws = auth_ws.clone();
                         let log = log.clone();
                         Box::pin(async move {
-                            if input.result.blocked || input.exec.nested {
+                            if input.result.blocked
+                                || input.exec.nested
+                                || !session_matches_workspace(
+                                    &tools_for_ev,
+                                    input.exec.session_id.as_deref(),
+                                    auth_ws.as_deref(),
+                                )
+                            {
                                 return next.call(input).await;
                             }
                             let payload = json!({
@@ -678,7 +780,7 @@ pub async fn mount_js_plugin(
                                 payload,
                                 input.exec.session_id.clone(),
                                 pctx,
-                                Some(tools_for_ev),
+                                tools_for_ev,
                                 JS_EVENT_TIMEOUT,
                                 input.cancel.clone(),
                             )

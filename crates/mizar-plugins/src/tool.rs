@@ -17,8 +17,9 @@ fn persist_plugin_disabled(settings_path: &Path, id: &str, enabled: bool) -> Res
     let mut root_map = if settings_path.exists() {
         let raw = std::fs::read_to_string(settings_path)
             .map_err(|e| format!("{}: {e}", settings_path.display()))?;
-        let val: Value =
-            serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", settings_path.display()))?;
+        let no_bom = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+        let val: Value = serde_json::from_str(no_bom)
+            .map_err(|e| format!("{}: {e}", settings_path.display()))?;
         match val {
             Value::Object(map) => map,
             _ => return Err(format!("{}: expected JSON object", settings_path.display())),
@@ -160,7 +161,11 @@ pub fn register_plugin_manage_tool(
                     .ok_or("missing `action` parameter")?;
                 let payload = match action {
                     "list" => {
-                        serde_json::to_value(mgr.snapshot().plugins).map_err(|e| e.to_string())?
+                        let snap = mgr.snapshot();
+                        json!({
+                            "plugins": snap.plugins,
+                            "errors": snap.errors,
+                        })
                     }
                     "validate" => {
                         let base_dir = mgr.workspace();
@@ -176,7 +181,8 @@ pub fn register_plugin_manage_tool(
                             "hasJs": bundle.js_entry.is_some(),
                         });
                         if let Some(ref entry) = bundle.js_entry {
-                            let spec = validate_js_plugin(&bundle.id, &bundle.root, entry).await?;
+                            let spec =
+                                validate_js_plugin(&bundle.id, &bundle.root, entry, None).await?;
                             out["jsTools"] = json!(
                                 spec.tools
                                     .iter()
@@ -205,10 +211,13 @@ pub fn register_plugin_manage_tool(
                             .await?;
                         let actual_enabled =
                             snap.plugins.iter().find(|p| p.id == id).map(|p| p.enabled);
+                        let Some(actual) = actual_enabled else {
+                            return Err(format!("plugin `{id}` not found after reload").into());
+                        };
                         json!({
-                            "ok": actual_enabled.is_none_or(|e| e == enable),
+                            "ok": actual == enable,
                             "id": id,
-                            "enabled": actual_enabled.unwrap_or(enable),
+                            "enabled": actual,
                             "plugins": snap.plugins,
                             "errors": snap.errors,
                         })

@@ -974,6 +974,7 @@ pub fn resolve_canonical_target(target: &Path) -> std::io::Result<Option<PathBuf
 enum SessionToolPolicy {
     IncrementalAdded(Vec<String>),
     Explicit(Vec<String>),
+    Restored(Vec<String>),
     Delta {
         enable: HashSet<String>,
         disable: HashSet<String>,
@@ -1102,7 +1103,9 @@ impl ToolState {
             && let Some(policy) = self.session_policies.get(sid)
         {
             return match policy {
-                SessionToolPolicy::Explicit(names) => names.iter().any(|n| n == &tool.name),
+                SessionToolPolicy::Explicit(names) | SessionToolPolicy::Restored(names) => {
+                    names.iter().any(|n| n == &tool.name)
+                }
                 SessionToolPolicy::IncrementalAdded(added) => {
                     self.is_default_active(tool) || added.iter().any(|n| n == &tool.name)
                 }
@@ -1139,7 +1142,7 @@ impl ToolState {
         let mut seen = HashSet::new();
         let policy = session_id.and_then(|sid| self.session_policies.get(sid));
         match policy {
-            Some(SessionToolPolicy::Explicit(explicit)) => {
+            Some(SessionToolPolicy::Explicit(explicit) | SessionToolPolicy::Restored(explicit)) => {
                 self.push_named_defs(explicit, &mut seen, &mut out);
             }
             Some(SessionToolPolicy::Delta { enable, disable }) => {
@@ -1213,7 +1216,9 @@ impl ToolState {
                                 return false;
                             }
                         }
-                        Some(SessionToolPolicy::IncrementalAdded(_)) | None => {}
+                        Some(SessionToolPolicy::Restored(_))
+                        | Some(SessionToolPolicy::IncrementalAdded(_))
+                        | None => {}
                     }
                 }
                 true
@@ -1479,14 +1484,16 @@ impl ToolRuntime {
     pub fn restore_active_tools(&self, session_id: &str, names: Vec<String>) {
         self.update_policy(|st| {
             st.session_policies
-                .insert(session_id.to_owned(), SessionToolPolicy::Explicit(names));
+                .insert(session_id.to_owned(), SessionToolPolicy::Restored(names));
             true
         });
     }
 
     pub fn active_tool_snapshot(&self, session_id: &str) -> Vec<String> {
         let st = self.state.lock().unwrap();
-        if let Some(SessionToolPolicy::Explicit(names)) = st.session_policies.get(session_id) {
+        if let Some(SessionToolPolicy::Explicit(names) | SessionToolPolicy::Restored(names)) =
+            st.session_policies.get(session_id)
+        {
             return names
                 .iter()
                 .filter(|name| {
@@ -1666,6 +1673,7 @@ impl ToolRuntime {
                     .or_insert_with(|| SessionToolPolicy::IncrementalAdded(Vec::new()));
                 match policy {
                     SessionToolPolicy::Explicit(list)
+                    | SessionToolPolicy::Restored(list)
                     | SessionToolPolicy::IncrementalAdded(list) => {
                         list.extend(newly_added.iter().cloned());
                     }

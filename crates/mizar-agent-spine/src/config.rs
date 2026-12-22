@@ -274,6 +274,13 @@ impl LoadedMizarConfig {
         dst.workspace = workspace.to_path_buf();
         dst.global_plugins_dir = self.global_dir.as_ref().map(|d| d.join("plugins"));
         dst.settings_path = self.settings_path.clone();
+        let writing_project =
+            self.settings_path.as_deref() == Some(self.project_dir.join("settings.json").as_path());
+        if writing_project {
+            dst.inherited_disabled_plugins = self.inherited_disabled_agent_plugins.clone();
+        } else {
+            dst.inherited_disabled_plugins.clear();
+        }
         dst.include_global_plugins = !self.isolated;
         if let Some(pl) = &self.settings.plugins {
             apply_if_some(&mut dst.enabled, pl.enabled);

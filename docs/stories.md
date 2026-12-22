@@ -827,4 +827,5 @@ flowchart TD
 - **验收**：
   1. `validate` 在隔离 `rquickjs` 沙箱中拦截语法错误、非法工具名、路径穿越及不支持的事件名，返回清晰错误；修正后返回 `jsTools` 与 `jsEvents` 清单。
   2. `reload` 后新工具立即可调用，`ctx.tools.<name>` 经由 `ToolRuntime::execute_nested` 执行并受审批与权限约束；三类事件按约定生效（`deny` 拦截、`context`/`note` 附加），异常或超时仅记错误日志而不崩溃主进程。
-  3. `/settings` `[插件]` Tab 显示 `js(N)` 组件并支持热卸载/启用且写回 `settings.json` 的 `plugins.disabledPlugins`；项目级 `entry` 脚本纳入 SHA-256 信任门控，未信任或修改后均跳过挂载。
+  3. `/settings` `[插件]` Tab 显示 `js(N)` 组件并支持热卸载/启用且写回 `settings.json` 的 `plugins.disabledPlugins`；项目级 `entry` 脚本纳入 SHA-256 信任门控，未信任或修改后均跳过挂载（验证快照字节与批准摘要一致，防止 TOCTOU）。
+  4. 补充验证：项目 A 授权的 JS 插件不会接收项目 B 会话的事件或允许被 B 会话调用；JS 工具递归或循环调用受深度限制拦截；永不结算的 JS Promise 取消时可立即退出并取消子调用；`mizar plugins` 同时展示全局与项目 `extraPaths`；普通会话恢复后仍可在沙箱中发现并调用未激活的 `Codemode` / `Deferred` MCP 工具。

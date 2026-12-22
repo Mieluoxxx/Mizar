@@ -216,7 +216,7 @@ impl ModuleSpec {
             Self::Plugins(_) => (
                 "plugins",
                 "统一插件包管理",
-                "发现并按信任门控挂载 Agent Plugins 1.1 插件包（skills / mcp / hooks）",
+                "发现并按信任门控挂载 Agent Plugins 1.1 插件包（skills / mcp / hooks / QuickJS）",
             ),
             #[cfg(feature = "model-prompts")]
             Self::ModelPrompts(_) => (

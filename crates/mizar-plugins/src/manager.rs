@@ -52,6 +52,8 @@ struct PreparedBundle {
     bundle: DiscoveredBundle,
     filter: PluginComponentFilter,
     trusted: bool,
+    authorized_workspace: Option<std::path::PathBuf>,
+    expected_js_digest: Option<String>,
 }
 
 async fn run_cleanups(cleanups: Vec<Cleanup>) {
@@ -120,6 +122,16 @@ impl PluginManager {
         persist: impl FnOnce(&std::path::Path) -> Result<(), String>,
     ) -> Result<PluginSnapshot, String> {
         let _guard = self.op_lock.lock().await;
+        let exists = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .plugins
+            .iter()
+            .any(|p| p.id == id);
+        if !exists {
+            return Err(format!("plugin `{id}` not found"));
+        }
         let settings_path = {
             let cfg = self
                 .config
@@ -280,11 +292,33 @@ impl PluginManager {
                 entry_status.errors.push(msg);
             }
 
+            let (authorized_workspace, expected_js_digest) = match bundle.origin {
+                PluginOrigin::Project => {
+                    let canon_root = mizar_tools::trust::canonical_project_root(&cfg.workspace);
+                    let digest = match (&trust_status, &bundle.js_entry) {
+                        (TrustStatus::Trusted(rec), Some(js_entry)) => {
+                            let canon_entry = std::fs::canonicalize(js_entry)
+                                .unwrap_or_else(|_| js_entry.clone());
+                            let rel = canon_entry
+                                .strip_prefix(&canon_root)
+                                .unwrap_or(&canon_entry)
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            rec.approved_digests.get(&rel).cloned()
+                        }
+                        _ => None,
+                    };
+                    (Some(canon_root), digest)
+                }
+                PluginOrigin::Global | PluginOrigin::Configured => (None, None),
+            };
             statuses.push(entry_status);
             prepared.push(PreparedBundle {
                 bundle,
                 filter,
                 trusted,
+                authorized_workspace,
+                expected_js_digest,
             });
         }
 
@@ -599,10 +633,22 @@ impl PluginManager {
                         if !item.filter.js.unwrap_or(true) || !item.trusted {
                             continue;
                         }
+                        if item.bundle.origin == PluginOrigin::Project
+                            && item.expected_js_digest.is_none()
+                        {
+                            let msg = format!(
+                                "js: project plugin `{}` missing approved SHA-256 digest",
+                                item.bundle.id
+                            );
+                            log.error(msg.clone());
+                            mgr.update_entry(&item.bundle.id, |e| e.errors.push(msg));
+                            continue;
+                        }
                         match crate::js::validate_js_plugin(
                             &item.bundle.id,
                             &item.bundle.root,
                             js_entry,
+                            item.expected_js_digest.as_deref(),
                         )
                         .await
                         {
@@ -610,8 +656,13 @@ impl PluginManager {
                                 let tool_names: Vec<String> =
                                     spec.tools.iter().map(|t| t.name.clone()).collect();
                                 let event_names = spec.events.clone();
-                                match crate::js::mount_js_plugin(&c, Arc::clone(&tools_rt), spec)
-                                    .await
+                                match crate::js::mount_js_plugin(
+                                    &c,
+                                    Arc::clone(&tools_rt),
+                                    spec,
+                                    item.authorized_workspace.clone(),
+                                )
+                                .await
                                 {
                                     Ok(js_cleanups) => {
                                         cleanups.extend(js_cleanups);
@@ -642,17 +693,50 @@ impl PluginManager {
                         }
                     }
                     let mgr_cleanup = Arc::clone(&mgr);
-                    c.effect("plugins.js", move || {
+                    let cleanups_slot = Arc::new(tokio::sync::Mutex::new(Some(cleanups)));
+                    let mounted_slot = Arc::new(Mutex::new(Some(mounted_ids)));
+                    let cleanups_for_effect = Arc::clone(&cleanups_slot);
+                    let mounted_for_effect = Arc::clone(&mounted_slot);
+                    let effect_res = c.effect("plugins.js", move || {
+                        let cleanups_inner = Arc::clone(&cleanups_for_effect);
+                        let mounted_inner = Arc::clone(&mounted_for_effect);
+                        let mgr_inner = Arc::clone(&mgr_cleanup);
                         Ok::<_, CordisError>(Some(Cleanup::async_fn(move || async move {
-                            for id in &mounted_ids {
-                                mgr_cleanup.update_entry(id, |e| {
+                            if let Some(ids) = mounted_inner
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take()
+                            {
+                                for id in &ids {
+                                    mgr_inner.update_entry(id, |e| {
+                                        e.js_tools.clear();
+                                        e.js_events.clear();
+                                    });
+                                }
+                            }
+                            if let Some(pending) = cleanups_inner.lock().await.take() {
+                                run_cleanups(pending).await;
+                            }
+                        })))
+                    });
+                    if let Err(err) = effect_res {
+                        if let Some(ids) = mounted_slot
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take()
+                        {
+                            for id in &ids {
+                                mgr.update_entry(id, |e| {
                                     e.js_tools.clear();
                                     e.js_events.clear();
                                 });
                             }
-                            run_cleanups(cleanups).await;
-                        })))
-                    })?;
+                        }
+                        if let Some(pending) = cleanups_slot.lock().await.take() {
+                            run_cleanups(pending).await;
+                        }
+                        return Err(err);
+                    }
                     Ok::<_, CordisError>(())
                 }
             }) {

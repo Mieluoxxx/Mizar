@@ -53,4 +53,3 @@ sdk/ts/dist/
 sdk/ts/*.tgz
 
 .cursor
-.mizar/

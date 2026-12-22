@@ -60,7 +60,7 @@ HTTP 传输实现收敛在 `mizar-llm-http`，其余协议与路由插件运行�
 
 ## 四、工具插件
 
-以下插件中，4.1–4.4 与 4.8 向 `"tools"` 运行时注册可执行工具并注入 `"tools"` 服务；**4.5 `mizar-skills`、4.6 `mizar-instructions` 与 4.7 `mizar-model-prompts` 是例外**：`mizar-skills` 不注册工具（按会话可用的读取方式注入 `<available_skills>` 与展开 `/<name>` 手势），`mizar-instructions` 向 `"systemPrompt"` 注入可重载动态段落（TUI `/reload` 重新发现磁盘指令），`mizar-model-prompts` 向 `"systemPrompt"` 注入可重载动态段落（TUI `/reload` 重新扫描模型提示词目录），`mizar-handoff` 提供 `"handoff"` 服务（不向主对话注册常驻工具），全部通过步前/轮前/溢出事件钩子执行缓存感知去重清理、达阈值自动带外交接（`auto-budget`）、60 分钟闲置 0-LLM 自动封段（`IdleSeal`）、0-LLM 溢出紧急交接与写前读守卫。TUI `/reload` 统一刷新 `settings.json`、`models.json`、`SOUL.md`、MCP 配置、技能目录、指令文件、工具/codemode/toolSearch/jobs 配置与模块启用状态；MCP 在后台重连并在完成时报告结果，新配置解析失败时保留现有连接；字段从 `settings.json` 删除会恢复默认值，CLI 显式参数仍优先于配置。
+以下插件中，4.1–4.4、4.8 与 4.9（`mizar-plugins` 的 `plugin_manage` 与 QuickJS 插件注册工具）向 `"tools"` 运行时注册可执行工具并注入 `"tools"` 服务；**4.5 `mizar-skills`、4.6 `mizar-instructions` 与 4.7 `mizar-model-prompts` 是例外**：`mizar-skills` 不注册工具（按会话可用的读取方式注入 `<available_skills>` 与展开 `/<name>` 手势），`mizar-instructions` 向 `"systemPrompt"` 注入可重载动态段落（TUI `/reload` 重新发现磁盘指令），`mizar-model-prompts` 向 `"systemPrompt"` 注入可重载动态段落（TUI `/reload` 重新扫描模型提示词目录），`mizar-handoff` 提供 `"handoff"` 服务（不向主对话注册常驻工具），全部通过步前/轮前/溢出事件钩子执行缓存感知去重清理、达阈值自动带外交接（`auto-budget`）、60 分钟闲置 0-LLM 自动封段（`IdleSeal`）、0-LLM 溢出紧急交接与写前读守卫。TUI `/reload` 统一刷新 `settings.json`、`models.json`、`SOUL.md`、MCP 配置、技能目录、指令文件、工具/codemode/toolSearch/jobs 配置与模块启用状态；MCP 在后台重连并在完成时报告结果，新配置解析失败时保留现有连接；字段从 `settings.json` 删除会恢复默认值，CLI 显式参数仍优先于配置。
 
 工具的可达性由 `mizar-tools` 的 **`ToolExposure`** 统一控制：
 
@@ -72,7 +72,7 @@ HTTP 传输实现收敛在 `mizar-llm-http`，其余协议与路由插件运行�
 | `Deferred` | 激活后可声明 | ✓ | 通过 `api()` / `searchTools()` 发现 | MCP 工具可选项 |
 | `Hidden` | ✗ | ✗ | ✗ | 显式屏蔽（`exclude_tools`） |
 
-激活与排除的优先级依次为（`mizar-tools` 的 `is_default_active`）：**`global_active_overrides`** > **`include_tools` 通配白名单** > **`auto_default_active`**（`tool_search` 随可搜索工具激活） > 工具的 `default_active`；任何情况下 `ToolExposure::Hidden` 与命中 `exclude_tools` 的工具都不可激活。混合模式下显式激活的工具会在下一次请求中参与声明。`onlyMode` 下 `codemode` 隐藏沙箱可调用工具与 `tool_search` 的顶层声明，仅保留 `codemode` 直接声明（`mizar-handoff` 仅在带外交接请求中追加私有 schema）。`codemode` 自身视为无副作用的纯内存编排器（`read_only: true`），实际宿主动作统一经 `execute_nested()` 逐次经过审批门禁。两种模式下脚本都可以发现并调用未激活的 `Codemode` / `Deferred` 工具。
+激活与排除的优先级依次为（`mizar-tools` 的 `is_default_active`）：**`global_active_overrides`** > **`include_tools` 通配白名单** > **`auto_default_active`**（`tool_search` 随可搜索工具激活） > 工具的 `default_active`；任何情况下 `ToolExposure::Hidden` 与命中 `exclude_tools` 的工具都不可激活。混合模式下显式激活的工具会在下一次请求中参与声明。`onlyMode` 下 `codemode` 隐藏沙箱可调用工具与 `tool_search` 的顶层声明，仅保留 `codemode` 直接声明（`mizar-handoff` 仅在带外交接请求中追加私有 schema）。`codemode` 自身视为无副作用的纯内存编排器（`read_only: true`），实际宿主动作统一经 `execute_nested()` 逐次经过审批门禁。普通会话恢复的 `ActiveTools` 快照（`SessionToolPolicy::Restored`）仅恢复顶层声明，不限制沙箱发现和调用未激活的 `Codemode` / `Deferred` 工具；只有显式权限白名单（`SessionToolPolicy::Explicit`，如只读子代理）才对沙箱收窄。两种模式下脚本都可以发现并调用未激活的 `Codemode` / `Deferred` 工具。
 
 <a id="tool-migration"></a>
 

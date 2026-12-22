@@ -63,4 +63,4 @@
 
 - 项目级插件的 `plugin.json`、`mcp.json`、`hooks.json`、hook 引用脚本与 `entry` JS 脚本会计算逐文件 SHA-256，与 `$MIZAR_HOME/project-trust.json` 比对。
 - 未授权或文件变更后，`mcp` / `hooks` / `js` 均会被跳过并记录警告；纯文本 `skills/` 不受阻拦。
-- 全局插件（`~/.mizar/plugins/`）与 `extraPaths` 默认信任。
+- 全局插件（`~/.mizar/plugins/`）与全局配置来源的 `extraPaths` 默认信任；项目配置来源的 `extraPaths` 按项目插件纳入同一信任门控，须经 `mizar trust approve` 授权。

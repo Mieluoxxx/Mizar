@@ -212,6 +212,17 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 | `ui.mouseCapture` | `boolean` | `true`（Linux 文本控制台默认关闭） | 是否拦截终端鼠标事件 |
 | `ui.approvalMode` | `string` | `"auto"` | 工具审批默认策略：`"auto"` \| `"ask"` |
 
+### `plugins` — Agent Plugins 1.1 与 QuickJS 运行时插件
+
+| 字段 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `plugins.enabled` | `boolean` | `true` | 是否启用统一插件包管理器与 `plugin_manage` 工具 |
+| `plugins.includeProjectPlugins` | `boolean` | `true` | 是否扫描 `<workspace>/.mizar/plugins/`（执行组件受信任门控） |
+| `plugins.includeGlobalPlugins` | `boolean` | `true` | 是否扫描 `$MIZAR_HOME/plugins/`（`--isolated` 时强制关闭） |
+| `plugins.extraPaths` | `string[]` | `[]` | 额外插件目录列表；全局配置来源默认可信，项目配置来源按项目插件参与信任门控 |
+| `plugins.disabledPlugins` | `string[]` | `[]` | 按插件 ID 禁用（跨层合并去重，项目层不能重新启用全局已禁用的插件） |
+| `plugins.componentFilters.<id>` | `object` | `{}` | 按组件开关 `{ skills?, mcp?, hooks?, js? }`，任一层设为 `false` 不可被项目层重新开启 |
+
 ```json title="~/.mizar/settings.json（典型开发者配置示例）" kind="file"
 {
   "defaultProvider": "deepseek",

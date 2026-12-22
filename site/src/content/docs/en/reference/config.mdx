@@ -212,6 +212,17 @@ All JSON keys use **camelCase**:
 | `ui.mouseCapture` | `boolean` | `true` (off on Linux consoles) | Capture mouse events in the TUI |
 | `ui.approvalMode` | `string` | `"auto"` | Default mutating tool gate: `"auto"` \| `"ask"` |
 
+### `plugins` — Agent Plugins 1.1 & QuickJS Runtime Plugins
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `plugins.enabled` | `boolean` | `true` | Enable the unified plugin bundle manager and `plugin_manage` tool |
+| `plugins.includeProjectPlugins` | `boolean` | `true` | Scan `<workspace>/.mizar/plugins/` (executable components require trust approval) |
+| `plugins.includeGlobalPlugins` | `boolean` | `true` | Scan `$MIZAR_HOME/plugins/` (forced off under `--isolated`) |
+| `plugins.extraPaths` | `string[]` | `[]` | Extra plugin bundle directories; global entries are trusted by default while project entries require project trust approval |
+| `plugins.disabledPlugins` | `string[]` | `[]` | Plugin IDs to disable (union-merged across layers; project settings cannot re-enable globally disabled plugins) |
+| `plugins.componentFilters.<id>` | `object` | `{}` | Per-component switches `{ skills?, mcp?, hooks?, js? }`; `false` in global config cannot be turned back on by project config |
+
 ```json title="~/.mizar/settings.json (Recommended Developer Baseline)" kind="file"
 {
   "defaultProvider": "deepseek",
