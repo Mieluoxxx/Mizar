@@ -151,6 +151,20 @@ impl PluginManager {
                     }
                 }
             }
+            for path in &cfg.project_extra_paths {
+                let resolved = if path.is_absolute() {
+                    path.clone()
+                } else {
+                    cfg.workspace.join(path)
+                };
+                match load_bundle(&resolved, PluginOrigin::Project) {
+                    Ok(bundle) => candidates.push(bundle),
+                    Err(err) => {
+                        logger.warn(err.clone());
+                        errors.push(err);
+                    }
+                }
+            }
         }
         if cfg.include_global_plugins {
             let global_dir = cfg

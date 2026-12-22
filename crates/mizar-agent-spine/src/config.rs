@@ -52,6 +52,8 @@ pub struct LoadedMizarConfig {
     pub soul: Option<String>,
     pub soul_path: Option<PathBuf>,
     pub inherited_disabled_plugins: Vec<String>,
+    pub global_plugin_extra_paths: Vec<PathBuf>,
+    pub project_plugin_extra_paths: Vec<PathBuf>,
     #[cfg(feature = "router")]
     pub router: RouterConfig,
     pub loaded_files: Vec<PathBuf>,
@@ -148,6 +150,23 @@ pub fn load_mizar_config_with_global(
         }
         match read_json_file::<SettingsConfig>(&settings_path) {
             Ok(Some(cfg)) => {
+                if let Some(pl) = &cfg.plugins {
+                    if dir == out.project_dir && global_dir != Some(dir.as_path()) {
+                        let resolved = pl.extra_paths.iter().map(|path| {
+                            if path.is_absolute() {
+                                path.clone()
+                            } else {
+                                workspace.join(path)
+                            }
+                        });
+                        settings::push_unique(&mut out.project_plugin_extra_paths, resolved);
+                    } else {
+                        settings::push_unique(
+                            &mut out.global_plugin_extra_paths,
+                            pl.extra_paths.iter().cloned(),
+                        );
+                    }
+                }
                 out.settings.merge_overlay(cfg);
                 out.loaded_files.push(settings_path);
             }
@@ -379,7 +398,6 @@ impl LoadedMizarConfig {
                 apply_if_some(&mut dst.enabled, pl.enabled);
                 apply_if_some(&mut dst.include_project_plugins, pl.include_project_plugins);
                 apply_if_some(&mut dst.include_global_plugins, pl.include_global_plugins);
-                settings::push_unique(&mut dst.extra_paths, pl.extra_paths.iter().cloned());
                 settings::push_unique(
                     &mut dst.disabled_plugins,
                     pl.disabled_plugins.iter().cloned(),
@@ -391,6 +409,14 @@ impl LoadedMizarConfig {
                     apply_opt_clone(&mut entry.hooks, &filter.hooks);
                 }
             }
+            settings::push_unique(
+                &mut dst.extra_paths,
+                self.global_plugin_extra_paths.iter().cloned(),
+            );
+            settings::push_unique(
+                &mut dst.project_extra_paths,
+                self.project_plugin_extra_paths.iter().cloned(),
+            );
         }
     }
 }

@@ -746,7 +746,6 @@ impl ActionCtx<'_> {
                 if let Some(v) = pl.include_global_plugins {
                     pl_cfg.include_global_plugins = v;
                 }
-                pl_cfg.extra_paths = pl.extra_paths.clone();
                 pl_cfg.disabled_plugins = pl.disabled_plugins.clone();
                 for (id, filter) in &pl.component_filters {
                     pl_cfg.component_filters.insert(
@@ -759,6 +758,8 @@ impl ActionCtx<'_> {
                     );
                 }
             }
+            pl_cfg.extra_paths = loaded.global_plugin_extra_paths.clone();
+            pl_cfg.project_extra_paths = loaded.project_plugin_extra_paths.clone();
             let snap = mgr.reload(Some(pl_cfg)).await;
             summary.push(ui_format!("插件({})", "plugins({})", snap.plugins.len()));
             for err in snap.errors {

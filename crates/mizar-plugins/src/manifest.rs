@@ -61,6 +61,7 @@ pub struct PluginsConfig {
     pub include_project_plugins: bool,
     pub include_global_plugins: bool,
     pub extra_paths: Vec<PathBuf>,
+    pub project_extra_paths: Vec<PathBuf>,
     pub disabled_plugins: Vec<String>,
     pub component_filters: BTreeMap<String, PluginComponentFilter>,
 }
@@ -147,13 +148,57 @@ pub fn collect_bundle_trust_files(bundle: &DiscoveredBundle) -> Vec<PathBuf> {
     files
 }
 
-/// Collects all executable workspace files (project mcp.json and project plugin manifests/scripts).
+fn read_project_settings_extra_paths(workspace: &Path) -> Vec<PathBuf> {
+    #[derive(Deserialize, Default)]
+    #[serde(rename_all = "camelCase", default)]
+    struct PartialSettings {
+        plugins: Option<PartialPlugins>,
+    }
+    #[derive(Deserialize, Default)]
+    #[serde(rename_all = "camelCase", default)]
+    struct PartialPlugins {
+        extra_paths: Vec<PathBuf>,
+    }
+    let settings_path = workspace
+        .join(mizar_tools::config::CONFIG_DIR_NAME)
+        .join("settings.json");
+    let Ok(raw) = std::fs::read_to_string(&settings_path) else {
+        return Vec::new();
+    };
+    let no_bom = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+    let Ok(parsed) = serde_json::from_str::<PartialSettings>(no_bom) else {
+        return Vec::new();
+    };
+    parsed
+        .plugins
+        .map(|p| {
+            p.extra_paths
+                .into_iter()
+                .map(|path| {
+                    if path.is_absolute() {
+                        path
+                    } else {
+                        workspace.join(path)
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Collects all executable workspace files (project mcp.json, project plugins,
+/// and project settings.json plugins.extraPaths manifests/scripts).
 pub fn collect_workspace_trust_files(workspace: &Path) -> Vec<PathBuf> {
     let mut files = mizar_tools::trust::collect_project_mcp_files(workspace);
     let proj_plugins_dir = workspace
         .join(mizar_tools::config::CONFIG_DIR_NAME)
         .join("plugins");
     for path in discover_plugin_dirs(&proj_plugins_dir) {
+        if let Ok(bundle) = load_bundle(&path, PluginOrigin::Project) {
+            files.extend(collect_bundle_trust_files(&bundle));
+        }
+    }
+    for path in read_project_settings_extra_paths(workspace) {
         if let Ok(bundle) = load_bundle(&path, PluginOrigin::Project) {
             files.extend(collect_bundle_trust_files(&bundle));
         }
