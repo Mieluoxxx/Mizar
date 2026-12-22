@@ -67,6 +67,7 @@ pub struct PluginManager {
     config: Mutex<PluginsConfig>,
     snapshot: Mutex<PluginSnapshot>,
     mounted_fibers: Mutex<Vec<Fiber>>,
+    project_exec_fibers: Mutex<Vec<Fiber>>,
     op_lock: AsyncMutex<()>,
 }
 
@@ -104,13 +105,47 @@ impl PluginManager {
         self.snapshot()
     }
 
-    async fn teardown_mounted(&self) {
+    /// Unmounts only project-origin MCP and hooks fibers without disturbing global or configured plugins.
+    pub async fn revoke_project_trust(self: &Arc<Self>) -> PluginSnapshot {
+        let _guard = self.op_lock.lock().await;
         let fibers: Vec<Fiber> = self
-            .mounted_fibers
+            .project_exec_fibers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .drain(..)
             .collect();
+        for fiber in fibers.into_iter().rev() {
+            fiber.dispose().await;
+        }
+        {
+            let mut snap = self
+                .snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for entry in &mut snap.plugins {
+                if entry.origin == PluginOrigin::Project {
+                    entry.trust = "untrusted".to_string();
+                    entry.mcp_servers.clear();
+                    entry.hooks_events.clear();
+                }
+            }
+        }
+        self.snapshot()
+    }
+
+    async fn teardown_mounted(&self) {
+        let mut fibers: Vec<Fiber> = self
+            .project_exec_fibers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        fibers.extend(
+            self.mounted_fibers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drain(..),
+        );
         for fiber in fibers.into_iter().rev() {
             fiber.dispose().await;
         }
@@ -379,177 +414,202 @@ impl PluginManager {
             }
         }
 
-        let has_mcp = prepared
-            .iter()
-            .any(|p| p.bundle.mcp_file.is_some() && p.filter.mcp.unwrap_or(true) && p.trusted);
-        if has_mcp {
-            let mgr = Arc::clone(self);
-            let bundles = prepared.clone();
-            let log = logger.clone();
-            match ctx.try_inject(["mcp"], move |c| {
-                let mgr = Arc::clone(&mgr);
-                let bundles = bundles.clone();
-                let log = log.clone();
-                async move {
-                    let mcp_mgr = c.service::<McpManager>("mcp")?;
-                    let mut cleanups = Vec::new();
-                    let mut mounted_ids = Vec::new();
-                    for item in &bundles {
-                        let Some(ref mcp_file) = item.bundle.mcp_file else {
-                            continue;
-                        };
-                        if !item.filter.mcp.unwrap_or(true) || !item.trusted {
-                            continue;
-                        }
-                        let mcp_origin = match item.bundle.origin {
-                            PluginOrigin::Project => McpConfigOrigin::Project,
-                            PluginOrigin::Global | PluginOrigin::Configured => {
-                                McpConfigOrigin::Global
-                            }
-                        };
-                        match load_mcp_file(mcp_file, &item.bundle.id, mcp_origin) {
-                            Ok(entries) if !entries.is_empty() => {
-                                let names: Vec<String> =
-                                    entries.iter().map(|e| e.name.clone()).collect();
-                                match mcp_mgr
-                                    .register_source(&format!("plugin:{}", item.bundle.id), entries)
-                                {
-                                    Ok(cleanup) => {
-                                        cleanups.push(cleanup);
-                                        mounted_ids.push(item.bundle.id.clone());
-                                        mgr.update_entry(&item.bundle.id, |e| {
-                                            e.mcp_servers = names;
-                                        });
-                                    }
-                                    Err(err) => {
-                                        let msg = format!("mcp: {err}");
-                                        log.warn(format!(
-                                            "plugin `{}` mcp register error: {err}",
-                                            item.bundle.id
-                                        ));
-                                        mgr.update_entry(&item.bundle.id, |e| e.errors.push(msg));
+        let mut new_project_exec_fibers = Vec::new();
+        for is_project in [false, true] {
+            let group_mcp: Vec<PreparedBundle> = prepared
+                .iter()
+                .filter(|p| {
+                    (p.bundle.origin == PluginOrigin::Project) == is_project
+                        && p.bundle.mcp_file.is_some()
+                        && p.filter.mcp.unwrap_or(true)
+                        && p.trusted
+                })
+                .cloned()
+                .collect();
+            if !group_mcp.is_empty() {
+                let mgr = Arc::clone(self);
+                let log = logger.clone();
+                match ctx.try_inject(["mcp"], move |c| {
+                    let mgr = Arc::clone(&mgr);
+                    let bundles = group_mcp.clone();
+                    let log = log.clone();
+                    async move {
+                        let mcp_mgr = c.service::<McpManager>("mcp")?;
+                        let mut cleanups = Vec::new();
+                        let mut mounted_ids = Vec::new();
+                        for item in &bundles {
+                            let Some(ref mcp_file) = item.bundle.mcp_file else {
+                                continue;
+                            };
+                            let mcp_origin = match item.bundle.origin {
+                                PluginOrigin::Project => McpConfigOrigin::Project,
+                                PluginOrigin::Global | PluginOrigin::Configured => {
+                                    McpConfigOrigin::Global
+                                }
+                            };
+                            match load_mcp_file(mcp_file, &item.bundle.id, mcp_origin) {
+                                Ok(entries) if !entries.is_empty() => {
+                                    let names: Vec<String> =
+                                        entries.iter().map(|e| e.name.clone()).collect();
+                                    match mcp_mgr.register_source(
+                                        &format!("plugin:{}", item.bundle.id),
+                                        entries,
+                                    ) {
+                                        Ok(cleanup) => {
+                                            cleanups.push(cleanup);
+                                            mounted_ids.push(item.bundle.id.clone());
+                                            mgr.update_entry(&item.bundle.id, |e| {
+                                                e.mcp_servers = names;
+                                            });
+                                        }
+                                        Err(err) => {
+                                            let msg = format!("mcp: {err}");
+                                            log.warn(format!(
+                                                "plugin `{}` mcp register error: {err}",
+                                                item.bundle.id
+                                            ));
+                                            mgr.update_entry(&item.bundle.id, |e| {
+                                                e.errors.push(msg)
+                                            });
+                                        }
                                     }
                                 }
-                            }
-                            Ok(_) => {}
-                            Err(err) => {
-                                let msg = format!("mcp: {err}");
-                                log.warn(format!(
-                                    "plugin `{}` mcp.json error: {err}",
-                                    item.bundle.id
-                                ));
-                                mgr.update_entry(&item.bundle.id, |e| e.errors.push(msg));
+                                Ok(_) => {}
+                                Err(err) => {
+                                    let msg = format!("mcp: {err}");
+                                    log.warn(format!(
+                                        "plugin `{}` mcp.json error: {err}",
+                                        item.bundle.id
+                                    ));
+                                    mgr.update_entry(&item.bundle.id, |e| e.errors.push(msg));
+                                }
                             }
                         }
+                        let mgr_cleanup = Arc::clone(&mgr);
+                        c.effect("plugins.mcp", move || {
+                            Ok::<_, CordisError>(Some(Cleanup::async_fn(move || async move {
+                                for id in &mounted_ids {
+                                    mgr_cleanup.update_entry(id, |e| e.mcp_servers.clear());
+                                }
+                                run_cleanups(cleanups).await;
+                            })))
+                        })?;
+                        Ok::<_, CordisError>(())
                     }
-                    let mgr_cleanup = Arc::clone(&mgr);
-                    c.effect("plugins.mcp", move || {
-                        Ok::<_, CordisError>(Some(Cleanup::async_fn(move || async move {
-                            for id in &mounted_ids {
-                                mgr_cleanup.update_entry(id, |e| e.mcp_servers.clear());
-                            }
-                            run_cleanups(cleanups).await;
-                        })))
-                    })?;
-                    Ok::<_, CordisError>(())
-                }
-            }) {
-                Ok(fiber) => {
-                    if ctx.get::<McpManager>("mcp").is_some() {
-                        settle_now.push(fiber.clone());
+                }) {
+                    Ok(fiber) => {
+                        if ctx.get::<McpManager>("mcp").is_some() {
+                            settle_now.push(fiber.clone());
+                        }
+                        if is_project {
+                            new_project_exec_fibers.push(fiber);
+                        } else {
+                            new_fibers.push(fiber);
+                        }
                     }
-                    new_fibers.push(fiber);
+                    Err(err) => logger.warn(format!("plugin mcp mount fiber failed: {err}")),
                 }
-                Err(err) => logger.warn(format!("plugin mcp mount fiber failed: {err}")),
             }
-        }
 
-        let has_hooks = prepared
-            .iter()
-            .any(|p| p.bundle.hooks_file.is_some() && p.filter.hooks.unwrap_or(true) && p.trusted);
-        if has_hooks {
-            let mgr = Arc::clone(self);
-            let bundles = prepared;
-            let log = logger.clone();
-            match ctx.try_inject(["hooks"], move |c| {
-                let mgr = Arc::clone(&mgr);
-                let bundles = bundles.clone();
-                let log = log.clone();
-                async move {
-                    let broker = c.service::<HooksBroker>("hooks")?;
-                    let mut cleanups = Vec::new();
-                    let mut mounted_ids = Vec::new();
-                    for item in &bundles {
-                        let Some(ref hooks_file) = item.bundle.hooks_file else {
-                            continue;
-                        };
-                        if !item.filter.hooks.unwrap_or(true) || !item.trusted {
-                            continue;
-                        }
-                        match (
-                            parse_hooks_manifest(hooks_file),
-                            resolve_plugin_data_dir(&item.bundle.id),
-                        ) {
-                            (Ok(manifest), Ok(plugin_data)) => {
-                                let events: Vec<String> = manifest
-                                    .hooks
-                                    .iter()
-                                    .filter(|(_, hs)| !hs.is_empty())
-                                    .map(|(ev, _)| ev.as_str().to_string())
-                                    .collect();
-                                let source = HookSource {
-                                    plugin_id: item.bundle.id.clone(),
-                                    plugin_root: item.bundle.root.clone(),
-                                    plugin_data,
-                                    manifest,
-                                    trusted: true,
-                                };
-                                match broker
-                                    .register_source(format!("plugin:{}", item.bundle.id), source)
-                                {
-                                    Ok(cleanup) => {
-                                        cleanups.push(cleanup);
-                                        mounted_ids.push(item.bundle.id.clone());
-                                        mgr.update_entry(&item.bundle.id, |e| {
-                                            e.hooks_events = events;
-                                        });
-                                    }
-                                    Err(err) => {
-                                        let msg = format!("hooks: {err}");
-                                        log.warn(format!(
-                                            "plugin `{}` hooks register error: {err}",
-                                            item.bundle.id
-                                        ));
-                                        mgr.update_entry(&item.bundle.id, |e| e.errors.push(msg));
+            let group_hooks: Vec<PreparedBundle> = prepared
+                .iter()
+                .filter(|p| {
+                    (p.bundle.origin == PluginOrigin::Project) == is_project
+                        && p.bundle.hooks_file.is_some()
+                        && p.filter.hooks.unwrap_or(true)
+                        && p.trusted
+                })
+                .cloned()
+                .collect();
+            if !group_hooks.is_empty() {
+                let mgr = Arc::clone(self);
+                let log = logger.clone();
+                match ctx.try_inject(["hooks"], move |c| {
+                    let mgr = Arc::clone(&mgr);
+                    let bundles = group_hooks.clone();
+                    let log = log.clone();
+                    async move {
+                        let broker = c.service::<HooksBroker>("hooks")?;
+                        let mut cleanups = Vec::new();
+                        let mut mounted_ids = Vec::new();
+                        for item in &bundles {
+                            let Some(ref hooks_file) = item.bundle.hooks_file else {
+                                continue;
+                            };
+                            match (
+                                parse_hooks_manifest(hooks_file),
+                                resolve_plugin_data_dir(&item.bundle.id),
+                            ) {
+                                (Ok(manifest), Ok(data_dir)) => {
+                                    let events: Vec<String> = manifest
+                                        .hooks
+                                        .keys()
+                                        .map(|e| e.as_str().to_string())
+                                        .collect();
+                                    let source = HookSource {
+                                        plugin_id: item.bundle.id.clone(),
+                                        plugin_root: item.bundle.root.clone(),
+                                        plugin_data: data_dir,
+                                        trusted: item.trusted,
+                                        manifest,
+                                    };
+                                    match broker.register_source(
+                                        format!("plugin:{}", item.bundle.id),
+                                        source,
+                                    ) {
+                                        Ok(cleanup) => {
+                                            cleanups.push(cleanup);
+                                            mounted_ids.push(item.bundle.id.clone());
+                                            mgr.update_entry(&item.bundle.id, |e| {
+                                                e.hooks_events = events;
+                                            });
+                                        }
+                                        Err(err) => {
+                                            let msg = format!("hooks: {err}");
+                                            log.warn(format!(
+                                                "plugin `{}` hooks register error: {err}",
+                                                item.bundle.id
+                                            ));
+                                            mgr.update_entry(&item.bundle.id, |e| {
+                                                e.errors.push(msg)
+                                            });
+                                        }
                                     }
                                 }
-                            }
-                            (Err(err), _) | (_, Err(err)) => {
-                                let msg = format!("hooks: {err}");
-                                log.warn(format!("plugin `{}` hooks error: {err}", item.bundle.id));
-                                mgr.update_entry(&item.bundle.id, |e| e.errors.push(msg));
+                                (Err(err), _) | (_, Err(err)) => {
+                                    let msg = format!("hooks: {err}");
+                                    log.warn(format!(
+                                        "plugin `{}` hooks error: {err}",
+                                        item.bundle.id
+                                    ));
+                                    mgr.update_entry(&item.bundle.id, |e| e.errors.push(msg));
+                                }
                             }
                         }
+                        let mgr_cleanup = Arc::clone(&mgr);
+                        c.effect("plugins.hooks", move || {
+                            Ok::<_, CordisError>(Some(Cleanup::async_fn(move || async move {
+                                for id in &mounted_ids {
+                                    mgr_cleanup.update_entry(id, |e| e.hooks_events.clear());
+                                }
+                                run_cleanups(cleanups).await;
+                            })))
+                        })?;
+                        Ok::<_, CordisError>(())
                     }
-                    let mgr_cleanup = Arc::clone(&mgr);
-                    c.effect("plugins.hooks", move || {
-                        Ok::<_, CordisError>(Some(Cleanup::async_fn(move || async move {
-                            for id in &mounted_ids {
-                                mgr_cleanup.update_entry(id, |e| e.hooks_events.clear());
-                            }
-                            run_cleanups(cleanups).await;
-                        })))
-                    })?;
-                    Ok::<_, CordisError>(())
-                }
-            }) {
-                Ok(fiber) => {
-                    if ctx.get::<HooksBroker>("hooks").is_some() {
-                        settle_now.push(fiber.clone());
+                }) {
+                    Ok(fiber) => {
+                        if ctx.get::<HooksBroker>("hooks").is_some() {
+                            settle_now.push(fiber.clone());
+                        }
+                        if is_project {
+                            new_project_exec_fibers.push(fiber);
+                        } else {
+                            new_fibers.push(fiber);
+                        }
                     }
-                    new_fibers.push(fiber);
+                    Err(err) => logger.warn(format!("plugin hooks mount fiber failed: {err}")),
                 }
-                Err(err) => logger.warn(format!("plugin hooks mount fiber failed: {err}")),
             }
         }
 
@@ -557,6 +617,10 @@ impl PluginManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extend(new_fibers);
+        self.project_exec_fibers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(new_project_exec_fibers);
 
         for fiber in settle_now {
             if let Err(err) = fiber.wait_settled().await {
@@ -587,6 +651,7 @@ impl Service for PluginManager {
             config: Mutex::new(config),
             snapshot: Mutex::new(PluginSnapshot::default()),
             mounted_fibers: Mutex::new(Vec::new()),
+            project_exec_fibers: Mutex::new(Vec::new()),
             op_lock: AsyncMutex::new(()),
         }))
     }

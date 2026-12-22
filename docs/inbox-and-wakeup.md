@@ -150,8 +150,8 @@ Idle ──(run / wake)─────────▶ Running
    - **不允许时**，消息保留在 `next_turn`。宿主在条件满足时调用 `agent_loop.try_wake(session_id)`，例如 TUI 切回该会话时。
 2. **默认 `RunOptions` 解析顺序**：
    - 优先使用该 `InboxMessage.run_options`；
-   - 缺失字段回落到 `session.latest_selection()`（`provider` / `model` / `reasoning_effort`）；
-   - 再回落到 `AgentLoopConfig`（`max_steps` / `max_tokens` / `temperature` / 默认路由）。
+   - 缺失字段回落到 `session.latest_selection()`（`provider` / `model` / `reasoning_effort`；若历史 provider 已从 `llm` 移除，则整体回落到当前默认路由）；
+   - 再回落到 `AgentLoop` 的运行时默认路由（初值来自 `AgentLoopConfig`，支持宿主经 `set_default_route` 随 `router.reload` 动态更新）及 `max_steps` / `max_tokens` / `temperature`。
 3. **工具环境兜底**：驱动启动前通过 `sessions.get_loaded(session_id)` 确认会话仍驻留；若需要恢复头信息 `cwd`，沿用现有会话加载时的 `ToolRuntime` 配置同步路径。
 
 ### 3.4 四大宿主对接矩阵

@@ -715,21 +715,27 @@ impl McpManager {
         })
     }
 
-    pub async fn revalidate_project_trust(&self) {
+    pub async fn revalidate_project_trust(&self, force_revoke: bool) {
         let _guard = self.connect_lock.lock().await;
         if self.is_closing_or_closed() {
             return;
         }
         let trust = ProjectTrustStore::from_env()
             .check(&self.workspace, &collect_project_mcp_files(&self.workspace));
-        if trust.is_allowed() {
+        if !force_revoke && trust.is_allowed() {
             return;
         }
-        let primary_entries = self.config.lock().unwrap().entries.clone();
-        let revoked: Vec<LoadedMcpEntry> = primary_entries
-            .into_iter()
-            .filter(|e| e.origin == McpConfigOrigin::Project)
-            .collect();
+        let revoked: Vec<LoadedMcpEntry> = {
+            let mut config = self.config.lock().unwrap();
+            let mut out = Vec::new();
+            for entry in &mut config.entries {
+                if entry.origin == McpConfigOrigin::Project {
+                    entry.config.enabled = false;
+                    out.push(entry.clone());
+                }
+            }
+            out
+        };
         if revoked.is_empty() {
             return;
         }
@@ -748,20 +754,29 @@ impl McpManager {
             }
         }
         if let Ok(tools) = self.ctx.tools() {
-            let mut pubs = self.publishers.lock().unwrap();
-            for name in &revoked_names {
-                if let Some(publisher) = pubs.remove(name) {
-                    tools.unpublish_namespace(&self.namespace_for(name), &publisher);
-                }
+            // Drain publishers before locking assigned_namespaces to match register_source lock order.
+            let removed_pubs: Vec<(String, _)> = {
+                let mut pubs = self.publishers.lock().unwrap();
+                revoked_names
+                    .iter()
+                    .filter_map(|name| pubs.remove(name).map(|p| (name.clone(), p)))
+                    .collect()
+            };
+            for (name, publisher) in removed_pubs {
+                tools.unpublish_namespace(&self.namespace_for(&name), &publisher);
             }
         }
         {
+            let label = if force_revoke {
+                "revoked"
+            } else {
+                trust.label()
+            };
             let mut st = self.statuses.lock().unwrap();
             for entry in &revoked {
                 let msg = format!(
-                    "project MCP server `{}` blocked: workspace is {} (approve project trust first)",
-                    entry.name,
-                    trust.label()
+                    "project MCP server `{}` blocked: workspace is {label} (approve project trust first)",
+                    entry.name
                 );
                 self.logger().warn(msg.clone());
                 st.insert(
@@ -780,6 +795,7 @@ impl McpManager {
         }
         self.sync_indirect_catalog_state();
         for srv in drained {
+            run_cleanup(srv.cleanup).await;
             srv.client.close().await;
         }
     }
@@ -987,11 +1003,16 @@ impl McpManager {
             }
         }
         if let Ok(tools) = self.ctx.tools() {
-            let mut pubs = self.publishers.lock().unwrap();
-            for name in &remove_names {
-                if let Some(publisher) = pubs.remove(name) {
-                    tools.unpublish_namespace(&self.namespace_for(name), &publisher);
-                }
+            // Drain publishers before locking assigned_namespaces to match register_source lock order.
+            let removed_pubs: Vec<(String, _)> = {
+                let mut pubs = self.publishers.lock().unwrap();
+                remove_names
+                    .iter()
+                    .filter_map(|name| pubs.remove(name).map(|p| (name.clone(), p)))
+                    .collect()
+            };
+            for (name, publisher) in removed_pubs {
+                tools.unpublish_namespace(&self.namespace_for(&name), &publisher);
             }
         }
         {

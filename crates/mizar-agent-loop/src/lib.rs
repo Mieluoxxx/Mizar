@@ -2671,13 +2671,31 @@ impl AgentLoop {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let provider = option_provider.or(selection.provider).or(default_provider);
-        let model = option_model.or(selection.model).or(default_model);
+        let selection_live = self.ctx.llm().ok().is_some_and(|llm| {
+            selection
+                .provider
+                .as_deref()
+                .is_some_and(|p| llm.provider_infos().iter().any(|info| info.id == p))
+        });
+        let (effective_sel_provider, effective_sel_model, effective_sel_effort) = if selection_live
+        {
+            (
+                selection.provider,
+                selection.model,
+                selection.reasoning_effort,
+            )
+        } else {
+            (None, None, None)
+        };
+        let provider = option_provider
+            .or(effective_sel_provider)
+            .or(default_provider);
+        let model = option_model.or(effective_sel_model).or(default_model);
         let max_steps = option_max_steps.or(self.config.max_steps).map(|n| n.max(1));
         let max_tokens = option_max_tokens.or(self.config.max_tokens);
         let temperature = option_temperature.or(self.config.temperature);
         let reasoning_effort = option_reasoning_effort
-            .or(selection.reasoning_effort)
+            .or(effective_sel_effort)
             .or(self.config.reasoning_effort);
 
         let mut prompt_contexts = Vec::new();
@@ -2911,6 +2929,22 @@ impl AgentLoop {
             .model_route(provider.as_deref(), model.as_deref())
             .and_then(|route| route.model.map(|m| m.id))
             .or_else(|| model.clone());
+        let current_sel = session.latest_selection();
+        let selection_changed = match current_sel {
+            Some(prev) => {
+                prev.provider != prompt_provider
+                    || prev.model != prompt_model
+                    || prev.reasoning_effort != reasoning_effort
+            }
+            None => prompt_provider.is_some() || prompt_model.is_some(),
+        };
+        if selection_changed {
+            session.record_selection(
+                prompt_provider.clone(),
+                prompt_model.clone(),
+                reasoning_effort,
+            );
+        }
         let mut history = mizar_session::TurnHistory::default();
         let build_prompt = || {
             let mut prompt = system_prompt.build_for_model(

@@ -5,14 +5,15 @@ use std::time::Duration;
 use cordis::Logger;
 use mizar_mcp::client::McpClient;
 use mizar_mcp::config::edit::{
-    McpScope, ensure_isolated_project_target, remove_mcp_server, resolve_mcp_path, save_mcp_server,
-    set_mcp_enabled,
+    McpScope, ensure_isolated_project_target, remove_mcp_server, remove_mcp_server_isolated,
+    resolve_mcp_path, save_mcp_server, save_mcp_server_isolated, set_mcp_enabled,
+    set_mcp_enabled_isolated,
 };
 use mizar_mcp::config::{
-    LoadedMcpEntry, McpConfigOrigin, McpServerConfig, load_mcp_config_with_global,
+    LoadedMcpEntry, McpConfigOrigin, McpServerConfig, load_mcp_config_with_project_bytes,
 };
 use mizar_tools::config::resolve_global_config_dir;
-use mizar_tools::trust::{ProjectTrustStore, collect_project_mcp_files};
+use mizar_tools::trust::{ProjectTrustStore, TrustStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
@@ -69,7 +70,9 @@ fn resolve_scope_paths(
 }
 
 fn map_edit_err(err: String) -> RpcError {
-    if err.contains("not found") {
+    if err.contains("--isolated mode") {
+        RpcError::forbidden(err)
+    } else if err.contains("not found") {
         RpcError::app(-32004, err)
     } else {
         RpcError::invalid_params(err)
@@ -94,14 +97,26 @@ pub(super) async fn handle_mcp_add(
     let p: McpAddParams = parse_params(params)?;
     let scope = parse_scope(p.scope.as_deref())?;
     let (target, other) = resolve_scope_paths(&state, scope)?;
-    let res = save_mcp_server(
-        &target,
-        other.as_deref(),
-        scope,
-        &p.name,
-        &p.config,
-        p.force,
-    )
+    let res = if state.isolated {
+        save_mcp_server_isolated(
+            &state.workspace,
+            &target,
+            other.as_deref(),
+            scope,
+            &p.name,
+            &p.config,
+            p.force,
+        )
+    } else {
+        save_mcp_server(
+            &target,
+            other.as_deref(),
+            scope,
+            &p.name,
+            &p.config,
+            p.force,
+        )
+    }
     .map_err(map_edit_err)?;
     Ok(json!({
         "path": res.path.display().to_string(),
@@ -125,7 +140,12 @@ pub(super) async fn handle_mcp_remove(
     let p: McpNameScopeParams = parse_params(params)?;
     let scope = parse_scope(p.scope.as_deref())?;
     let (target, other) = resolve_scope_paths(&state, scope)?;
-    let res = remove_mcp_server(&target, other.as_deref(), scope, &p.name).map_err(map_edit_err)?;
+    let res = if state.isolated {
+        remove_mcp_server_isolated(&state.workspace, &target, other.as_deref(), scope, &p.name)
+    } else {
+        remove_mcp_server(&target, other.as_deref(), scope, &p.name)
+    }
+    .map_err(map_edit_err)?;
     Ok(json!({
         "path": res.path.display().to_string(),
         "warnings": res.warnings,
@@ -140,8 +160,19 @@ pub(super) async fn handle_mcp_set_enabled(
     let p: McpNameScopeParams = parse_params(params)?;
     let scope = parse_scope(p.scope.as_deref())?;
     let (target, other) = resolve_scope_paths(&state, scope)?;
-    let res = set_mcp_enabled(&target, other.as_deref(), scope, &p.name, enabled)
-        .map_err(map_edit_err)?;
+    let res = if state.isolated {
+        set_mcp_enabled_isolated(
+            &state.workspace,
+            &target,
+            other.as_deref(),
+            scope,
+            &p.name,
+            enabled,
+        )
+    } else {
+        set_mcp_enabled(&target, other.as_deref(), scope, &p.name, enabled)
+    }
+    .map_err(map_edit_err)?;
     Ok(json!({
         "path": res.path.display().to_string(),
         "createdOverride": res.created_override,
@@ -250,38 +281,44 @@ pub(super) async fn handle_mcp_probe(
         return Err(RpcError::app(-32006, "bridge is shutting down"));
     }
     let global_dir = resolve_global_config_dir();
-    let loaded = load_mcp_config_with_global(&state.workspace, global_dir.as_deref());
+    let (loaded, project_bytes) =
+        load_mcp_config_with_project_bytes(&state.workspace, global_dir.as_deref());
     let mut entries = loaded.entries;
     if let Some(ref target) = p.name {
         entries.retain(|e| e.name == *target);
     }
-    let project_trust = entries
-        .iter()
-        .any(|e| e.origin == McpConfigOrigin::Project)
-        .then(|| {
-            ProjectTrustStore::from_env().check(
-                &state.workspace,
-                &collect_project_mcp_files(&state.workspace),
-            )
-        });
+    let has_project = entries.iter().any(|e| e.origin == McpConfigOrigin::Project);
+    let project_trust = has_project.then(|| match project_bytes.as_ref() {
+        Some(pair) => ProjectTrustStore::from_env()
+            .check_contents(&state.workspace, std::slice::from_ref(pair)),
+        None => TrustStatus::Untrusted {
+            canonical_root: mizar_tools::trust::canonical_project_root(&state.workspace),
+            fingerprint: String::new(),
+            files: Vec::new(),
+        },
+    });
     let mut results = Vec::with_capacity(entries.len());
     let mut to_probe = Vec::with_capacity(entries.len());
     for entry in entries {
-        if entry.origin == McpConfigOrigin::Project
-            && let Some(ref trust) = project_trust
-            && !trust.is_allowed()
-        {
-            results.push(json!({
-                "name": entry.name,
-                "origin": origin_label(entry.origin),
-                "status": "failed",
-                "error": format!(
-                    "project MCP server `{}` blocked: workspace is {} (approve project trust first)",
-                    entry.name,
-                    trust.label()
-                ),
-            }));
-            continue;
+        if entry.origin == McpConfigOrigin::Project {
+            let allowed = project_trust
+                .as_ref()
+                .is_some_and(|t| !matches!(t, TrustStatus::NotRequired) && t.is_allowed());
+            if !allowed {
+                let label = project_trust
+                    .as_ref()
+                    .map_or("untrusted", TrustStatus::label);
+                results.push(json!({
+                    "name": entry.name,
+                    "origin": origin_label(entry.origin),
+                    "status": "failed",
+                    "error": format!(
+                        "project MCP server `{}` blocked: workspace is {label} (approve project trust first)",
+                        entry.name
+                    ),
+                }));
+                continue;
+            }
         }
         to_probe.push(entry);
     }
@@ -294,6 +331,28 @@ pub(super) async fn handle_mcp_probe(
         {
             let entry = to_probe[next_idx].clone();
             next_idx += 1;
+            if entry.origin == McpConfigOrigin::Project {
+                let live_trust = project_bytes.as_ref().map(|pair| {
+                    ProjectTrustStore::from_env()
+                        .check_contents(&state.workspace, std::slice::from_ref(pair))
+                });
+                let still_allowed = live_trust
+                    .as_ref()
+                    .is_some_and(|t| !matches!(t, TrustStatus::NotRequired) && t.is_allowed());
+                if !still_allowed {
+                    let label = live_trust.as_ref().map_or("untrusted", TrustStatus::label);
+                    results.push(json!({
+                        "name": entry.name,
+                        "origin": origin_label(entry.origin),
+                        "status": "failed",
+                        "error": format!(
+                            "project MCP server `{}` blocked: workspace is {label} (approve project trust first)",
+                            entry.name
+                        ),
+                    }));
+                    continue;
+                }
+            }
             let timeout_ms = p
                 .timeout_ms
                 .or(entry.config.timeout_ms)

@@ -808,12 +808,12 @@ flowchart TD
 
 - **前置**：隔离 `MIZAR_HOME` 与临时工作区，准备一个可握手的最小 stdio MCP 脚本与含 `plugin.json` / `hooks.json` 的项目插件。
 - **操作**：
-  1. 启动 `mizar bridge --mock --tools-mode coding -C <ws>`（非 `--isolated`），依次调用 `mcp.add`、`mcp.disable`、`mcp.enable`、`mcp.probe`（未授权状态）、`trust.status`、`trust.approve`、`mcp.probe`（已授权状态）、`mcp.remove`。
-  2. 调用 `plugins.reload`、`plugins.status`、`trust.revoke`，再检查 `plugins.status` 与 `mcp.status`；再在 `--isolated` 模式下调用 `trust.approve` / `trust.revoke` / `mcp.add`（`scope: "global"`，以及软链指向全局配置的 `scope: "project"`）与 `mcp.probe`。
+  1. 启动 `mizar bridge --mock --tools-mode coding -C <ws>`（非 `--isolated`），依次调用 `mcp.add`、`mcp.disable`、`mcp.enable`、`mcp.probe`（未授权状态）、`trust.status`、`trust.approve`、`mcp.probe`（已授权状态）。
+  2. 调用 `mcp.reload`（`loadConfigFiles: true`）与 `plugins.reload`，检查 `tools.list`、`mcp.status` 与 `plugins.status`；再调用 `trust.revoke` 并复查 `tools.list`、`mcp.status`、`plugins.status` 与全局来源，随后执行 `mcp.remove`；再在 `--isolated` 模式下调用 `trust.approve` / `trust.revoke` / `mcp.add`（`scope: "global"`，以及软链指向全局配置的 `scope: "project"`）与 `mcp.probe`。
   3. 调用 `skills.list`、`codemode.set_config`、`hooks.set_config`、`trajectory.export`（`format: "json"` 与 `"jsonl"`，覆盖已知会话与未知会话）。
   4. 创建会话后调用 `subagent.spawn`、`subagent.list`、`subagent.send`、`subagent.stop` 与 `schedule.create`、`schedule.list`、`schedule.cancel`，观察推送事件后发送 `runtime.shutdown`。
 - **验收**：
   1. `mcp.add/disable/enable/remove` 原子更新对应作用域 `mcp.json` 且不丢失未知字段；未授权时 `mcp.probe` 返回结构化 `status: "failed"` 且不启动项目进程，`trust.approve` 后 `mcp.probe` 返回结构化 `toolsCount` 与 `status: "ok"` 且不污染 `stdout`。
-  2. 非隔离下 `trust.approve` 后 `plugins.reload` 成功挂载项目插件；`trust.revoke` 返回 `revoked: true` 并同步卸载已挂载的项目插件 hooks 与项目 MCP（不影响全局/程序化源）；`--isolated` 下写全局 MCP、软链逃逸写入与 `trust.approve/revoke` 均被拒绝（`rpc.forbidden`，`retryable: false`），`mcp.probe` 返回空列表。
+  2. 非隔离下 `trust.approve` 后 `mcp.reload` 与 `plugins.reload` 成功挂载项目 MCP 与项目插件；`trust.revoke` 返回 `revoked: true` 并同步注销已挂载的项目工具、hooks 与项目 MCP（不影响全局/程序化源）；`--isolated` 下写全局 MCP、软链逃逸写入与 `trust.approve/revoke` 均被拒绝（`rpc.forbidden`，`retryable: false`），`mcp.probe` 返回空列表。
   3. `skills.list` 返回与当前 `cwd` 一致的技能列表与遮蔽信息；`codemode.set_config` 与 `hooks.set_config` 原子合并进程内运行时参数并回显当前值；`trajectory.export` 对已知会话支持只读 `json`（保留会话真实路由）与 `jsonl` 字符串导出，对未知会话返回 `rpc.not_found`。
   4. `subagent.list` 返回扁平 `models` 数组（`{ id, reasoningEfforts }[]`）；子代理与定时提醒的状态变更触发 `subagent.changed` / `schedule.changed` 推送事件；`runtime.shutdown` 按顺序回收 `agentLoop`、`schedule`、`subagent`、`jobs` 与 `mcp` 并以退出码 `0` 结束。

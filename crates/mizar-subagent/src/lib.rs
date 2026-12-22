@@ -276,14 +276,24 @@ impl SubagentRuntime {
                 )
             }
             None => {
-                let info = self
-                    .find_model_info(parent_sel.provider.as_deref(), parent_sel.model.as_deref());
-                (
-                    parent_sel.provider.clone(),
-                    parent_sel.model.clone(),
-                    false,
-                    info,
-                )
+                let live = parent_sel
+                    .provider
+                    .as_deref()
+                    .is_some_and(|p| self.llm.provider_infos().iter().any(|info| info.id == p));
+                if live {
+                    let info = self.find_model_info(
+                        parent_sel.provider.as_deref(),
+                        parent_sel.model.as_deref(),
+                    );
+                    (
+                        parent_sel.provider.clone(),
+                        parent_sel.model.clone(),
+                        false,
+                        info,
+                    )
+                } else {
+                    (None, None, true, None)
+                }
             }
         };
 

@@ -271,10 +271,18 @@ pub fn load_mcp_file(
 }
 
 pub fn load_mcp_config_with_global(workspace: &Path, global_dir: Option<&Path>) -> LoadedMcpConfig {
+    load_mcp_config_with_project_bytes(workspace, global_dir).0
+}
+
+pub fn load_mcp_config_with_project_bytes(
+    workspace: &Path,
+    global_dir: Option<&Path>,
+) -> (LoadedMcpConfig, Option<(PathBuf, Vec<u8>)>) {
     let mut map: HashMap<String, LoadedMcpEntry> = HashMap::new();
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
     let mut auto_enable_codemode = true;
+    let mut project_bytes: Option<(PathBuf, Vec<u8>)> = None;
 
     let mut files = Vec::new();
     if let Some(dir) = global_dir {
@@ -286,7 +294,28 @@ pub fn load_mcp_config_with_global(workspace: &Path, global_dir: Option<&Path>) 
     ));
 
     for (origin, path) in files {
-        match read_mcp_file(&path) {
+        let parsed = if origin == McpConfigOrigin::Project {
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let res = std::str::from_utf8(&bytes)
+                        .map_err(|e| format!("{}: {e}", path.display()))
+                        .and_then(|raw| {
+                            let no_bom = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+                            serde_json::from_str::<RawMcpFile>(no_bom)
+                                .map_err(|e| format!("{}: {e}", path.display()))
+                        });
+                    if res.is_ok() {
+                        project_bytes = Some((path.clone(), bytes));
+                    }
+                    res.map(Some)
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(format!("{}: {err}", path.display())),
+            }
+        } else {
+            read_mcp_file(&path)
+        };
+        match parsed {
             Ok(Some(file)) => {
                 if let Some(auto) = file.auto_enable_codemode {
                     if origin == McpConfigOrigin::Project {
@@ -352,10 +381,13 @@ pub fn load_mcp_config_with_global(workspace: &Path, global_dir: Option<&Path>) 
     let mut entries: Vec<LoadedMcpEntry> = map.into_values().collect();
     entries.sort_by(|a, b| a.name.cmp(&b.name));
 
-    LoadedMcpConfig {
-        entries,
-        auto_enable_codemode,
-        errors,
-        warnings,
-    }
+    (
+        LoadedMcpConfig {
+            entries,
+            auto_enable_codemode,
+            errors,
+            warnings,
+        },
+        project_bytes,
+    )
 }

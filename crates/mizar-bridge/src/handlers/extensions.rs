@@ -47,7 +47,7 @@ fn map_subagent_err(err: String) -> RpcError {
 }
 
 fn map_schedule_err(err: String) -> RpcError {
-    if err.contains("loaded session") || err.contains("session is required") {
+    if err.contains("No active parent session") || err.contains("Session closed") {
         RpcError::app(-32004, err)
     } else if err.contains("limit") || err.contains("at most") || err.contains("closed") {
         RpcError::app(-32006, err)
@@ -470,10 +470,10 @@ pub(super) async fn handle_trust_revoke(state: Arc<BridgeState>) -> Result<Value
         .revoke(&state.workspace)
         .map_err(RpcError::internal)?;
     if let Some(plugins) = state.ctx.get::<PluginManager>(SERVICE_PLUGINS) {
-        let _ = plugins.reload(None).await;
+        let _ = plugins.revoke_project_trust().await;
     }
     if let Some(mcp) = state.ctx.get::<McpManager>("mcp") {
-        mcp.revalidate_project_trust().await;
+        mcp.revalidate_project_trust(true).await;
     }
     let canonical_root = mizar_tools::trust::canonical_project_root(&state.workspace);
     Ok(json!({

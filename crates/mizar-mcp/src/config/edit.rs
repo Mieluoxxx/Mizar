@@ -518,9 +518,19 @@ fn resolve_write_target(path: &Path) -> Result<PathBuf, String> {
     Err(format!("{}: too many symlink levels", path.display()))
 }
 
-fn write_mcp_root_map_atomic(path: &Path, root: &Map<String, Value>) -> Result<PathBuf, String> {
+fn write_mcp_root_map_atomic_in(
+    path: &Path,
+    root: &Map<String, Value>,
+    isolated_workspace: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(ws) = isolated_workspace {
+        ensure_isolated_project_target(path, ws, None)?;
+    }
     // Follow symlinks so atomic rename updates the target file instead of replacing the link.
     let target = resolve_write_target(path)?;
+    if let Some(ws) = isolated_workspace {
+        ensure_isolated_project_target(&target, ws, None)?;
+    }
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -778,10 +788,53 @@ pub fn save_mcp_server(
     cfg: &McpServerConfig,
     force: bool,
 ) -> Result<SaveMcpResult, String> {
+    save_mcp_server_in(
+        target_path,
+        other_scope_path,
+        target_scope,
+        name,
+        cfg,
+        force,
+        None,
+    )
+}
+
+pub fn save_mcp_server_isolated(
+    workspace: &Path,
+    target_path: &Path,
+    other_scope_path: Option<&Path>,
+    target_scope: McpScope,
+    name: &str,
+    cfg: &McpServerConfig,
+    force: bool,
+) -> Result<SaveMcpResult, String> {
+    save_mcp_server_in(
+        target_path,
+        other_scope_path,
+        target_scope,
+        name,
+        cfg,
+        force,
+        Some(workspace),
+    )
+}
+
+fn save_mcp_server_in(
+    target_path: &Path,
+    other_scope_path: Option<&Path>,
+    target_scope: McpScope,
+    name: &str,
+    cfg: &McpServerConfig,
+    force: bool,
+    isolated_workspace: Option<&Path>,
+) -> Result<SaveMcpResult, String> {
     validate_server_name(name)?;
     validate_server_config(cfg)?;
 
     with_config_locks(target_path, other_scope_path, target_scope, true, || {
+        if let Some(ws) = isolated_workspace {
+            ensure_isolated_project_target(target_path, ws, None)?;
+        }
         let mut root = read_mcp_root_map(target_path)?;
         let servers = ensure_mcp_servers_mut(&mut root, target_path)?;
         check_namespace_collision(name, servers, target_path, other_scope_path)?;
@@ -795,7 +848,7 @@ pub fn save_mcp_server(
         }
 
         servers.insert(name.to_string(), build_entry_value(cfg));
-        write_mcp_root_map_atomic(target_path, &root)?;
+        write_mcp_root_map_atomic_in(target_path, &root, isolated_workspace)?;
 
         Ok(SaveMcpResult {
             path: target_path.to_path_buf(),
@@ -811,9 +864,38 @@ pub fn remove_mcp_server(
     target_scope: McpScope,
     name: &str,
 ) -> Result<RemoveMcpResult, String> {
+    remove_mcp_server_in(target_path, other_scope_path, target_scope, name, None)
+}
+
+pub fn remove_mcp_server_isolated(
+    workspace: &Path,
+    target_path: &Path,
+    other_scope_path: Option<&Path>,
+    target_scope: McpScope,
+    name: &str,
+) -> Result<RemoveMcpResult, String> {
+    remove_mcp_server_in(
+        target_path,
+        other_scope_path,
+        target_scope,
+        name,
+        Some(workspace),
+    )
+}
+
+fn remove_mcp_server_in(
+    target_path: &Path,
+    other_scope_path: Option<&Path>,
+    target_scope: McpScope,
+    name: &str,
+    isolated_workspace: Option<&Path>,
+) -> Result<RemoveMcpResult, String> {
     validate_server_name(name)?;
 
     with_config_locks(target_path, other_scope_path, target_scope, false, || {
+        if let Some(ws) = isolated_workspace {
+            ensure_isolated_project_target(target_path, ws, None)?;
+        }
         let mut root = read_mcp_root_map(target_path)?;
         let removed =
             if let Some(servers) = root.get_mut("mcpServers").and_then(Value::as_object_mut) {
@@ -852,7 +934,7 @@ pub fn remove_mcp_server(
             ));
         }
 
-        write_mcp_root_map_atomic(target_path, &root)?;
+        write_mcp_root_map_atomic_in(target_path, &root, isolated_workspace)?;
 
         let mut warnings = Vec::new();
         if target_scope == McpScope::Global
@@ -882,6 +964,42 @@ pub fn set_mcp_enabled(
     name: &str,
     enabled: bool,
 ) -> Result<SetEnabledResult, String> {
+    set_mcp_enabled_in(
+        target_path,
+        other_scope_path,
+        target_scope,
+        name,
+        enabled,
+        None,
+    )
+}
+
+pub fn set_mcp_enabled_isolated(
+    workspace: &Path,
+    target_path: &Path,
+    other_scope_path: Option<&Path>,
+    target_scope: McpScope,
+    name: &str,
+    enabled: bool,
+) -> Result<SetEnabledResult, String> {
+    set_mcp_enabled_in(
+        target_path,
+        other_scope_path,
+        target_scope,
+        name,
+        enabled,
+        Some(workspace),
+    )
+}
+
+fn set_mcp_enabled_in(
+    target_path: &Path,
+    other_scope_path: Option<&Path>,
+    target_scope: McpScope,
+    name: &str,
+    enabled: bool,
+    isolated_workspace: Option<&Path>,
+) -> Result<SetEnabledResult, String> {
     validate_server_name(name)?;
 
     with_config_locks(
@@ -890,6 +1008,9 @@ pub fn set_mcp_enabled(
         target_scope,
         target_scope == McpScope::Project,
         || {
+            if let Some(ws) = isolated_workspace {
+                ensure_isolated_project_target(target_path, ws, None)?;
+            }
             let mut root = read_mcp_root_map(target_path)?;
             let exists_in_other = other_scope_path
                 .filter(|other_path| !same_config_path(other_path, target_path))
@@ -916,7 +1037,7 @@ pub fn set_mcp_enabled(
                     )
                 })?;
                 obj.insert("enabled".into(), Value::Bool(enabled));
-                write_mcp_root_map_atomic(target_path, &root)?;
+                write_mcp_root_map_atomic_in(target_path, &root, isolated_workspace)?;
                 return Ok(SetEnabledResult {
                     path: target_path.to_path_buf(),
                     created_override: false,
@@ -944,7 +1065,7 @@ pub fn set_mcp_enabled(
                     let mut override_obj = Map::new();
                     override_obj.insert("enabled".into(), Value::Bool(false));
                     servers.insert(name.to_string(), Value::Object(override_obj));
-                    write_mcp_root_map_atomic(target_path, &root)?;
+                    write_mcp_root_map_atomic_in(target_path, &root, isolated_workspace)?;
                     return Ok(SetEnabledResult {
                         path: target_path.to_path_buf(),
                         created_override: true,
