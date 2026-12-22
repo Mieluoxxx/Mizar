@@ -61,6 +61,7 @@ pub struct PluginsConfig {
     pub include_project_plugins: bool,
     pub include_global_plugins: bool,
     pub extra_paths: Vec<PathBuf>,
+    pub project_extra_paths: Vec<PathBuf>,
     pub disabled_plugins: Vec<String>,
     pub component_filters: BTreeMap<String, PluginComponentFilter>,
 }

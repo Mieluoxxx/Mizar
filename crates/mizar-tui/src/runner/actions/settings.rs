@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use cordis::Context;
 use mizar_agent_spine::{
-    EnvLlmOverride, LoadedMizarConfig, PluginComponentFilter, PluginManager, PluginsConfig,
+    EnvLlmOverride, LoadedMizarConfig, PluginManager, ResolvedLlmRouter,
     load_mizar_config_isolated, load_mizar_config_with_global, persist_string_list_toggle,
 };
 use mizar_client::events::LoopClientMsg;
@@ -72,26 +72,61 @@ impl ActionCtx<'_> {
         }
     }
 
-    fn resolve_effective_default_model(&self) -> Option<(String, Option<String>)> {
+    fn resolve_effective_default_model(
+        &self,
+        clear_default_fields: bool,
+    ) -> Result<Option<(String, Option<String>)>, String> {
         if self.config.mock {
-            return Some(("mock".to_string(), Some("mock".to_string())));
+            let resolved = ResolvedLlmRouter::mock();
+            return Ok(Some((resolved.active_provider, resolved.active_model)));
         }
-        let loaded = self.load_current_config();
-        let env = EnvLlmOverride::from_env(&self.config.llm_override).ok()?;
+        let mut loaded = self.load_current_config();
+        if !loaded.errors.is_empty() {
+            return Err(loaded.errors.join("; "));
+        }
+        if clear_default_fields {
+            loaded.settings.default_provider = None;
+            loaded.settings.default_model = None;
+        }
+        let env = EnvLlmOverride::from_env(&self.config.llm_override).map_err(|e| e.to_string())?;
         let resolved = loaded
             .resolve_llm_router_with_cli(env, self.config.llm_override.clone())
-            .ok()?;
-        Some((resolved.active_provider, resolved.active_model))
+            .map_err(|e| e.to_string())?;
+        let registered = self.ctx.llm().ok().is_some_and(|llm| {
+            llm.provider_infos()
+                .iter()
+                .any(|p| p.id == resolved.active_provider)
+        });
+        if !registered {
+            return Err(ui_format!(
+                "默认提供方 `{}` 尚未装配，请先执行 /reload",
+                "Default provider `{}` is not mounted; run /reload first",
+                resolved.active_provider
+            ));
+        }
+        Ok(Some((resolved.active_provider, resolved.active_model)))
     }
 
     pub(super) fn apply_default_model_for_new_session(&mut self) {
-        if let Some((provider, model)) = self.resolve_effective_default_model() {
-            if let Ok(llm) = self.ctx.llm() {
-                llm.set_default_provider(Some(provider.clone()));
+        match self.resolve_effective_default_model(false) {
+            Ok(Some((provider, model))) => {
+                if let Ok(llm) = self.ctx.llm() {
+                    llm.set_default_provider(Some(provider.clone()));
+                }
+                self.app.provider = Some(provider);
+                self.app.model = model;
+                self.app.revisions.bump_welcome();
             }
-            self.app.provider = Some(provider);
-            self.app.model = model;
-            self.app.revisions.bump_welcome();
+            Ok(None) => {}
+            Err(err) => {
+                self.app.push_notice(
+                    NoticeLevel::Warn,
+                    ui_format!(
+                        "未能应用默认模型（保留当前选择）：{err}",
+                        "Could not apply default model (kept current selection): {err}"
+                    ),
+                );
+            }
         }
     }
 
@@ -113,17 +148,11 @@ impl ActionCtx<'_> {
                 }
             }
             "defaultModel" => {
-                if let Ok(llm) = self.ctx.llm() {
-                    if value.trim().is_empty() {
-                        let next = self
-                            .resolve_effective_default_model()
-                            .map(|(provider, _)| provider);
-                        llm.set_default_provider(next);
-                    } else if let Some((Some(provider), _)) =
-                        mizar_session_title::parse_model_ref(value)
-                    {
-                        llm.set_default_provider(Some(provider));
-                    }
+                if let Ok(llm) = self.ctx.llm()
+                    && !value.trim().is_empty()
+                    && let Some((Some(provider), _)) = mizar_session_title::parse_model_ref(value)
+                {
+                    llm.set_default_provider(Some(provider));
                 }
             }
             k if k == "codemode.onlyMode"
@@ -236,8 +265,6 @@ impl ActionCtx<'_> {
         if self.app.features.side_panel {
             request_panel_refresh(self.app);
         }
-        let items = build_settings_entries_async(self.ctx, self.app, &self.config.workspace).await;
-        self.app.overlay.refresh_settings(items);
         if self
             .config
             .mcp_reload_in_flight
@@ -338,6 +365,7 @@ impl ActionCtx<'_> {
     }
 
     async fn apply_skill_toggle(&mut self, name: &str, enabled: bool) {
+        let name = name.trim();
         let Some(reg) = self.ctx.get::<SkillRegistry>("skills") else {
             self.app
                 .overlay
@@ -353,7 +381,7 @@ impl ActionCtx<'_> {
                 .read()
                 .unwrap()
                 .iter()
-                .any(|s| s == name)
+                .any(|s| s.trim() == name)
         {
             self.app
                 .overlay
@@ -384,12 +412,22 @@ impl ActionCtx<'_> {
             ));
             return;
         }
-        let mut disabled = reg.disabled_skills();
-        disabled.retain(|s| s != name);
-        if !enabled {
-            disabled.push(name.to_owned());
-        }
-        reg.set_disabled_skills(disabled);
+        let loaded = self.load_current_config();
+        let next_disabled = if loaded.errors.is_empty() && self.config.settings_path.is_some() {
+            loaded
+                .settings
+                .skills
+                .map(|s| s.disabled)
+                .unwrap_or_default()
+        } else {
+            let mut disabled = reg.disabled_skills();
+            disabled.retain(|s| s.trim() != name);
+            if !enabled {
+                disabled.push(name.to_owned());
+            }
+            disabled
+        };
+        reg.set_disabled_skills(next_disabled);
         self.app.revisions.skills = self.app.revisions.skills.wrapping_add(1);
         let items = build_settings_entries_async(self.ctx, self.app, &self.config.workspace).await;
         self.app.overlay.refresh_settings(items);
@@ -448,38 +486,20 @@ impl ActionCtx<'_> {
             return;
         }
         let loaded = self.load_current_config();
-        let mut pl_cfg = PluginsConfig {
-            workspace: self.config.workspace.clone(),
-            global_plugins_dir: loaded.global_dir.as_ref().map(|d| d.join("plugins")),
-            enabled: true,
-            include_project_plugins: true,
-            include_global_plugins: !self.config.isolated,
-            ..Default::default()
-        };
-        if let Some(pl) = &loaded.settings.plugins {
-            if let Some(v) = pl.enabled {
-                pl_cfg.enabled = v;
-            }
-            if let Some(v) = pl.include_project_plugins {
-                pl_cfg.include_project_plugins = v;
-            }
-            if let Some(v) = pl.include_global_plugins {
-                pl_cfg.include_global_plugins = v;
-            }
-            pl_cfg.include_global_plugins &= !self.config.isolated;
-            pl_cfg.extra_paths = pl.extra_paths.clone();
-            pl_cfg.disabled_plugins = pl.disabled_plugins.clone();
-            for (pid, filter) in &pl.component_filters {
-                pl_cfg.component_filters.insert(
-                    pid.clone(),
-                    PluginComponentFilter {
-                        skills: filter.skills,
-                        mcp: filter.mcp,
-                        hooks: filter.hooks,
-                    },
-                );
-            }
+        if !loaded.errors.is_empty() {
+            self.app
+                .overlay
+                .set_setting_toggle(&format!("agentPlugin.{id}"), !enabled);
+            let msg = ui_format!(
+                "配置解析失败，已保留当前插件状态：{}",
+                "Config parse failed; kept current plugin state: {}",
+                loaded.errors.join("; ")
+            );
+            self.app.push_notice(NoticeLevel::Error, msg.clone());
+            self.app.set_flash(format!("⚠ {msg}"));
+            return;
         }
+        let pl_cfg = loaded.build_plugins_config(&self.config.workspace);
         let snap = mgr.reload(Some(pl_cfg)).await;
         self.app.revisions.skills = self.app.revisions.skills.wrapping_add(1);
         if self.app.features.side_panel {
@@ -571,6 +591,42 @@ impl ActionCtx<'_> {
                 value == "true",
             )
             .await;
+            return;
+        }
+        if key == "defaultModel" && value.trim().is_empty() {
+            let mut persisted = true;
+            if let Some(path) = self.config.settings_path.as_deref()
+                && let Err(err) = persist_setting_change_to(path, &key, &value)
+            {
+                persisted = false;
+                self.app.push_notice(
+                    NoticeLevel::Warn,
+                    ui_format!(
+                        "配置 `{key}` 已实时生效，但写入 settings.json 失败：{err}",
+                        "Applied `{key}` but could not save settings.json: {err}"
+                    ),
+                );
+            }
+            let clear_fields = !persisted || self.config.settings_path.is_none();
+            let mut loaded = self.load_current_config();
+            if loaded.errors.is_empty() {
+                if clear_fields {
+                    loaded.settings.default_provider = None;
+                    loaded.settings.default_model = None;
+                }
+                self.app.default_provider = loaded.settings.default_provider;
+                self.app.default_model = loaded.settings.default_model;
+            }
+            if let Ok(llm) = self.ctx.llm()
+                && let Ok(next) = self.resolve_effective_default_model(clear_fields)
+            {
+                llm.set_default_provider(next.map(|(provider, _)| provider));
+            }
+            if self.app.overlay.is_settings_open() {
+                let items =
+                    build_settings_entries_async(self.ctx, self.app, &self.config.workspace).await;
+                self.app.overlay.refresh_settings(items);
+            }
             return;
         }
         self.apply_host_setting_change(&key, &value);

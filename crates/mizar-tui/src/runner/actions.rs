@@ -164,7 +164,7 @@ impl ActionCtx<'_> {
             AppAction::ShowInstructions => self.show_instructions(),
             AppAction::ExportTrajectory(custom_path) => self.export_trajectory(custom_path).await,
             AppAction::ShowOrSwitchModel(target) => self.show_or_switch_model(target),
-            AppAction::RefreshSidePanelTools => self.refresh_side_panel_tools(),
+            AppAction::RefreshSidePanelTools => self.refresh_side_panel_tools().await,
             AppAction::OpenTrajectoryScene(mode) => self.open_trajectory_scene(mode),
             AppAction::OpenSkillPicker => self.open_skill_picker().await,
             AppAction::RefreshSidePanelData => request_panel_refresh(self.app),

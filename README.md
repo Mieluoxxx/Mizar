@@ -95,7 +95,7 @@ cargo run -p mizar-tui --bin mizar -- --mock --read-only
 
 ### Cordis Microkernel & Hot Composability
 - Built on [`cordis`](docs/cordis-paradigm.md) with revertible effects (`ctx.effect`), reactive dependency injection (`inject` / `provide`), realm isolation (`isolate`), and two-phase unload barriers (`L-Unload`).
-- Toggle 11 optional runtime modules and 10 host/TUI extensions live via `/settings` or `disabledPlugins`, and hot-reload model routes or MCP servers without restarting.
+- Toggle 11 optional runtime modules and 12 host/TUI extensions live via `/settings` or `disabledPlugins`, and hot-reload model routes or MCP servers without restarting.
 
 ### KV-Cache-First Context Engineering & Segment Handoff
 - Strict prompt-prefix stability across OpenAI Completions, OpenAI Responses, and Anthropic Messages adapters (`cache_control` breakpoints, `developer` role alignment, and 18 `compat` flags).

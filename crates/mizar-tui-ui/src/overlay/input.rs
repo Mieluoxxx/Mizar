@@ -485,7 +485,9 @@ fn handle_settings_key(
                 Some(OverlayAction::None)
             }
         }
-        KeyCode::Delete | KeyCode::Backspace if query.is_empty() => {
+        KeyCode::Delete | KeyCode::Backspace
+            if matches!(key.code, KeyCode::Delete) || query.is_empty() =>
+        {
             if let Some(&item_idx) = visible_indices.get(*selected)
                 && let item = &mut items[item_idx]
                 && let SettingItemKind::Model { provider, model } = &mut item.kind

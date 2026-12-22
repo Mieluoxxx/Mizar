@@ -319,13 +319,18 @@ impl Plugin for AgentSpinePlugin {
                 specs.push(ModuleSpec::ModelPrompts(mp_cfg));
             }
 
+            #[cfg_attr(
+                not(any(feature = "coding", feature = "handoff", feature = "session-title")),
+                allow(unused_mut)
+            )]
+            let mut protected_mounted = plugins::ProtectedMountState::default();
+
             #[cfg(feature = "handoff")]
             if let Some(handoff_cfg) = config.handoff {
                 ctx.try_plugin(HandoffRuntime::plugin(), handoff_cfg)?;
+                protected_mounted.handoff = true;
             }
 
-            #[cfg_attr(not(feature = "coding"), allow(unused_mut))]
-            let mut codemode_mounted = false;
             #[cfg(feature = "coding")]
             if let AgentToolsMode::Coding {
                 coding,
@@ -339,7 +344,7 @@ impl Plugin for AgentSpinePlugin {
                 let mut codemode = codemode;
                 codemode.allow_disk_spill &= coding.preset != CodingToolsPreset::ReadOnly;
                 ctx.try_plugin(CodemodePlugin, codemode)?;
-                codemode_mounted = true;
+                protected_mounted.codemode = true;
                 let mut jobs_cfg = config.jobs.unwrap_or_else(|| mizar_jobs::JobsConfig {
                     enabled: false,
                     ..Default::default()
@@ -368,6 +373,7 @@ impl Plugin for AgentSpinePlugin {
             #[cfg(feature = "session-title")]
             if let Some(st_cfg) = config.session_title {
                 ctx.try_plugin(SessionTitleRuntime::plugin(), st_cfg)?;
+                protected_mounted.session_title = true;
             }
 
             #[cfg(feature = "trajectory")]
@@ -385,7 +391,7 @@ impl Plugin for AgentSpinePlugin {
                 ctx.clone(),
                 specs,
                 config.disabled_plugins,
-                codemode_mounted,
+                protected_mounted,
             )?;
             ctx.provide(SERVICE_SPINE_PLUGINS, controller)?;
             Ok(None)

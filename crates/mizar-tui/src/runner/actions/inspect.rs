@@ -354,9 +354,18 @@ impl ActionCtx<'_> {
         }
     }
 
-    pub(super) fn refresh_side_panel_tools(&mut self) {
+    pub(super) async fn refresh_side_panel_tools(&mut self) {
         if self.app.features.side_panel && self.app.side_panel.open {
             populate_tools_and_mcps(self.ctx, self.app);
+        }
+        if self.app.overlay.is_settings_open() {
+            let items = crate::runner::build_settings_entries_async(
+                self.ctx,
+                self.app,
+                &self.config.workspace,
+            )
+            .await;
+            self.app.overlay.refresh_settings(items);
         }
     }
 

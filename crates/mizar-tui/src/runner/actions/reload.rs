@@ -252,15 +252,35 @@ impl ActionCtx<'_> {
 
         self.apply_tool_runtime_settings(&resolved, loaded, summary, warnings)
             .await;
-        *self.config.inherited_disabled_plugins.write().unwrap() =
-            loaded.inherited_disabled_plugins.clone();
-        *self.config.inherited_disabled_skills.write().unwrap() =
-            loaded.inherited_disabled_skills.clone();
-        *self
-            .config
-            .inherited_disabled_agent_plugins
-            .write()
-            .unwrap() = loaded.inherited_disabled_agent_plugins.clone();
+        let writing_project = self.config.settings_path.as_deref()
+            == Some(loaded.project_dir.join("settings.json").as_path());
+        if writing_project {
+            *self.config.inherited_disabled_plugins.write().unwrap() =
+                loaded.inherited_disabled_plugins.clone();
+            *self.config.inherited_disabled_skills.write().unwrap() =
+                loaded.inherited_disabled_skills.clone();
+            *self
+                .config
+                .inherited_disabled_agent_plugins
+                .write()
+                .unwrap() = loaded.inherited_disabled_agent_plugins.clone();
+        } else {
+            self.config
+                .inherited_disabled_plugins
+                .write()
+                .unwrap()
+                .clear();
+            self.config
+                .inherited_disabled_skills
+                .write()
+                .unwrap()
+                .clear();
+            self.config
+                .inherited_disabled_agent_plugins
+                .write()
+                .unwrap()
+                .clear();
+        }
     }
 
     async fn apply_tool_runtime_settings(
@@ -735,37 +755,7 @@ impl ActionCtx<'_> {
             broker.set_config(hk_cfg);
         }
         if let Some(mgr) = self.ctx.get::<mizar_agent_spine::PluginManager>("plugins") {
-            let mut pl_cfg = mizar_agent_spine::PluginsConfig {
-                workspace: self.config.workspace.clone(),
-                global_plugins_dir: loaded.global_dir.as_ref().map(|d| d.join("plugins")),
-                enabled: true,
-                include_project_plugins: true,
-                include_global_plugins: !loaded.isolated,
-                ..Default::default()
-            };
-            if let Some(pl) = &loaded.settings.plugins {
-                if let Some(v) = pl.enabled {
-                    pl_cfg.enabled = v;
-                }
-                if let Some(v) = pl.include_project_plugins {
-                    pl_cfg.include_project_plugins = v;
-                }
-                if let Some(v) = pl.include_global_plugins {
-                    pl_cfg.include_global_plugins = v;
-                }
-                pl_cfg.extra_paths = pl.extra_paths.clone();
-                pl_cfg.disabled_plugins = pl.disabled_plugins.clone();
-                for (id, filter) in &pl.component_filters {
-                    pl_cfg.component_filters.insert(
-                        id.clone(),
-                        mizar_agent_spine::PluginComponentFilter {
-                            skills: filter.skills,
-                            mcp: filter.mcp,
-                            hooks: filter.hooks,
-                        },
-                    );
-                }
-            }
+            let pl_cfg = loaded.build_plugins_config(&self.config.workspace);
             let snap = mgr.reload(Some(pl_cfg)).await;
             summary.push(ui_format!("插件({})", "plugins({})", snap.plugins.len()));
             for err in snap.errors {

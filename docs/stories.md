@@ -802,3 +802,18 @@ flowchart TD
   2. 同名技能下 `<project>/.agents/skills/demo`（rank `200`）胜过项目插件（rank `280`），并产生警告级遮蔽日志与 `ShadowedSkill` 记录。
   3. `PreToolUse` 返回 `allow` 时仍经过人工审批（不跳过 `Ask`）；`deny` 直接短路；`{}` 与非 0 退出码均记为失败警告；`UserPromptSubmit` 任一 `deny` 拒收请求且丢弃当次全部 `additional_context`，不留空回合且不永久暂停会话，Bridge `turn.run` 收到带匹配 `runId` 的 `agent.turn_end`（`reason: "error"`、`errorDetail.code: "agent.prompt_denied"`）与 `agent.status: "idle"`，`turn.followup` 收到 `agent.inbox_discarded`（`reason: "hook_denied"`）；`UserPromptSubmit` 或 `prepare-turn` 期间取消时，已出队但未落盘的 `TurnMode::Inbox` 消息按 `keep_inbox` 语义归还到 `next_turn` 队首并发送 `agent.inbox_deferred`（`keep_inbox=false` 或会话关闭时发送 `agent.inbox_discarded`），且后续发送的 `second` 不会丢失或越过 `first`；hook 执行期间到达的并发插话严格排在原始消息之后落盘；后台子进程继承输出管道时 hook 仍按超时上限回收；`PostToolUse` 收到脱敏后结果与 `tool_profile`（`bash` 前台为 `shell`、`write`/`edit` 为 `file.modify`、`mcp` 为 `mcp`；`read`/`grep`/`find` 不发射 profile），跳过 `blocked` 与 `nested`；`Stop` 在双段步窗口锁下受连续上限保护且不丢失竞态 steer；hook 子进程环境中不存在 `OPENAI_API_KEY` 等宿主机敏感变量。
   4. `revoke` + `/reload` 仅撤销该项目来源句柄，不影响全局插件、其他 MCP 源或 `mizar-acp` 的隔离会话 MCP；`PluginManager` 通过 `try_inject` 响应式等待可选的 `skills` / `mcp` / `hooks` 服务就绪，重复启动不因并发装配顺序遗漏组件且禁用任一可选模块时不阻塞启动；插件注册的 Direct MCP 服务在 `mizar exec` 首轮请求前纳入 `wait_for_initial_catalog` 就绪等待；插件注册的默认 `Codemode` / `Deferred` MCP 服务写入 `<mcp_servers>` 系统提示段（`codemode` 默认激活且不可禁用）；无冲突的特殊字符 MCP 服务名保持 `mcp__<sanitized>`（如 `foo.bar` → `mcp__foo_bar`），仅在实际冲突时按确定性顺序优先保留规范名并为冲突方追加 `_<6位摘要>`，若摘要名仍被占用则继续追加 `_2`、`_3`……直到唯一。
+
+## S54. `/settings` 分页签、`defaultModel`、三类热开关与隔离重载（Computer Use + Agent）
+
+- **前置**：准备独立 `MIZAR_HOME` 与临时工作区；全局配置含默认 `defaultProvider/defaultModel`、`skills.disabled`（含带首尾空白的技能名）、`plugins.disabledPlugins` 及一个全局 MCP / 插件；项目配置含可覆写的 `defaultModel`、项目插件 `plugins.extraPaths` 与 `plugins.includeGlobalPlugins: true`。
+- **操作**：
+  1. 启动交互式 TUI，打开 `/settings`，在「运行 / MCP / Skills / 插件」页签间切换；在过滤输入非空时选中 `defaultModel` 并按 `Delete` 重置；随后执行 `/new`；在 `--mock` 下重复 `/new`。
+  2. 保持 `/settings` 的 `MCP` 页签打开（同时关闭侧栏），切换一个启用/禁用的 MCP 服务并等待后台重载完成；另外在未信任项目中禁用一个项目 MCP，再观察启用一个未信任项目间接 MCP 时 `codemode` 内 `api()` 的返回。
+  3. 尝试在项目层启用全局已禁用的技能（即使全局配置带空格）与全局已禁用的插件；在损坏全局 `settings.json` 后尝试切换项目插件；在只剩一个技能的恢复历史会话中禁用该技能并重启恢复。
+  4. 以 `--isolated` 启动（项目配置设 `plugins.includeGlobalPlugins: true` 且包含项目级 `plugins.extraPaths`），执行 `/reload` 并检查插件列表与信任状态。
+- **验收**：
+  1. 「插件」页签保留全部 11 个可选内置模块开关与 Agent Plugins 开关；`Delete` 在非空过滤下可直接清除 `defaultModel`，清空后回显并应用全局继承默认值而非旧值或错误空白；`--mock` 下 `/new` 保持 `mock-v1` 模型 ID。
+  2. MCP 后台重载完成后，即使侧栏关闭，打开的 `/settings` 也会自动同步最新连接状态与开关；未信任项目禁用项标记为 `Disabled` 而非连接失败，启用且未信任的间接 MCP 立即发布终态错误而非一直处于 `connecting`。
+  3. 全局禁用的技能（含首尾空白规范化）和插件不可在项目层重新启用；`settings.json` 解析失败时保留当前插件管理器状态并回滚开关与告警；恢复历史会话中最后一个技能被禁用时仍会发送空目录替换通知。
+  4. `--isolated` 下 `/reload` 不会加载个人全局插件或全局 `extraPaths`；项目层 `plugins.extraPaths` 统一按项目来源参与信任门控。
+

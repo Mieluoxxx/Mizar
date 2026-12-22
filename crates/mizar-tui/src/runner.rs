@@ -189,6 +189,7 @@ pub struct TuiConfig {
     pub check_for_updates: bool,
     pub disabled_plugins: Vec<String>,
     pub startup_notices: Vec<(NoticeLevel, String)>,
+    pub startup_logs: Arc<std::sync::Mutex<Vec<mizar_client_core::UiLogRecord>>>,
 }
 
 impl TuiConfig {
@@ -231,6 +232,7 @@ impl TuiConfig {
             check_for_updates: false,
             disabled_plugins: Vec::new(),
             startup_notices: Vec::new(),
+            startup_logs: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 }
@@ -629,11 +631,7 @@ pub(super) fn process_loop_ui_msg(
     };
 
     if matches!(event, UiEvent::ToolsUpdated) {
-        return if app.features.side_panel {
-            AppAction::RefreshSidePanelTools
-        } else {
-            AppAction::None
-        };
+        return AppAction::RefreshSidePanelTools;
     }
 
     if matches!(
@@ -971,6 +969,17 @@ async fn bootstrap_tui_session(
         app.verbose_expanded = v;
     }
     app.log_level = config.log_level;
+    {
+        let buffered: Vec<_> = config
+            .startup_logs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        for record in buffered {
+            let _ = ui_tx.send(UiEvent::Log(record));
+        }
+    }
     if let Some(v) = config.side_panel_open {
         app.side_panel.open = v && app.features.side_panel;
     }

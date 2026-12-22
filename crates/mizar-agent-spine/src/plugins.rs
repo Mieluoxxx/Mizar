@@ -393,11 +393,29 @@ async fn mount_module_and_wait(
     Ok(fibers)
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ProtectedMountState {
+    pub(crate) codemode: bool,
+    pub(crate) handoff: bool,
+    pub(crate) session_title: bool,
+}
+
+impl ProtectedMountState {
+    fn is_mounted(self, id: &str) -> bool {
+        match id {
+            "codemode" => self.codemode,
+            "handoff" => self.handoff,
+            "session-title" => self.session_title,
+            _ => true,
+        }
+    }
+}
+
 pub struct SpinePlugins {
     ctx: Context,
     slots: Mutex<Vec<ModuleSlot>>,
     startup_errors: Vec<String>,
-    codemode_mounted: bool,
+    protected_mounted: ProtectedMountState,
     op_lock: AsyncMutex<()>,
 }
 
@@ -406,7 +424,7 @@ impl SpinePlugins {
         ctx: Context,
         specs: Vec<ModuleSpec>,
         raw_disabled: Vec<String>,
-        codemode_mounted: bool,
+        protected_mounted: ProtectedMountState,
     ) -> Result<Arc<Self>, CordisError> {
         let normalized_disabled = normalize_disabled_plugins(raw_disabled);
         let available_ids: HashSet<&str> = specs.iter().map(|s| s.meta().0).collect();
@@ -416,7 +434,7 @@ impl SpinePlugins {
 
         for id in normalized_disabled {
             if is_protected_module_id(&id) {
-                if id != "codemode" || codemode_mounted {
+                if protected_mounted.is_mounted(&id) {
                     let msg = format!(
                         "核心受保护模块 `{id}` 禁止禁用，已忽略 disabledPlugins 中的屏蔽项"
                     );
@@ -448,13 +466,13 @@ impl SpinePlugins {
             ctx,
             slots: Mutex::new(slots),
             startup_errors,
-            codemode_mounted,
+            protected_mounted,
             op_lock: AsyncMutex::new(()),
         }))
     }
 
     fn is_protected_mounted(&self, id: &str) -> bool {
-        id != "codemode" || self.codemode_mounted
+        self.protected_mounted.is_mounted(id)
     }
 
     pub fn startup_errors(&self) -> Vec<String> {

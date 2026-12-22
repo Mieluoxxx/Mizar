@@ -350,7 +350,7 @@ async fn collect_catalog_notice(
 
     let should_emit = match prev_state {
         Some(ref prev) => !Arc::ptr_eq(prev, &next_state) && *prev != next_state,
-        None => !next_state.entries.is_empty() || next_state.incomplete,
+        None => latest_catalog.is_some() || !next_state.entries.is_empty() || next_state.incomplete,
     };
     if !should_emit {
         return None;

@@ -214,6 +214,7 @@ struct CachedCollect {
     entries: HashMap<String, IndexedCandidate>,
     providers: HashMap<u64, (Option<u64>, Arc<SkillProviderObservation>)>,
     summaries: Arc<[SkillSummary]>,
+    filtered_summaries: Arc<[SkillSummary]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -547,10 +548,26 @@ impl SkillRegistry {
                 .map(|e| e.candidate.summary.clone())
                 .collect();
             summaries.sort_by(|a, b| a.name.cmp(&b.name));
+            let summaries: Arc<[SkillSummary]> = summaries.into();
+            let disabled = self
+                .disabled_skills
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let filtered_summaries = if disabled.is_empty() {
+                summaries.clone()
+            } else {
+                summaries
+                    .iter()
+                    .filter(|s| !disabled.contains(&s.name))
+                    .cloned()
+                    .collect()
+            };
             let collected = Arc::new(CachedCollect {
                 entries: winners,
                 providers: observations,
-                summaries: summaries.into(),
+                summaries,
+                filtered_summaries,
             });
             let current = if complete {
                 self.catalog
@@ -570,21 +587,7 @@ impl SkillRegistry {
         options: &SkillLookupOptions,
     ) -> (Arc<[SkillSummary]>, bool) {
         let (collected, complete) = self.collect(options).await;
-        let disabled = self
-            .disabled_skills
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if disabled.is_empty() {
-            return (collected.summaries.clone(), complete);
-        }
-        let filtered: Arc<[SkillSummary]> = collected
-            .summaries
-            .iter()
-            .filter(|s| !disabled.contains(&s.name))
-            .cloned()
-            .collect();
-        (filtered, complete)
+        (collected.filtered_summaries.clone(), complete)
     }
 
     pub async fn all_summaries(&self, options: SkillLookupOptions) -> Vec<SkillSummary> {

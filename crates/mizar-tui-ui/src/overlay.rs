@@ -368,6 +368,10 @@ impl OverlayState {
         });
     }
 
+    pub fn is_settings_open(&self) -> bool {
+        matches!(self.active, Some(OverlayKind::SettingsModal { .. }))
+    }
+
     pub fn refresh_settings(&mut self, new_items: Vec<SettingEntry>) {
         if let Some(OverlayKind::SettingsModal {
             items,

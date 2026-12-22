@@ -257,7 +257,12 @@ impl SettingsConfig {
                 &mut dst.catalog_description_max_length,
                 sk.catalog_description_max_length,
             );
-            push_unique(&mut dst.disabled, sk.disabled);
+            let normalized = sk
+                .disabled
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            push_unique(&mut dst.disabled, normalized);
         });
         overlay_nested(&mut self.instructions, other.instructions, |dst, inst| {
             if dst.enabled != Some(false) {

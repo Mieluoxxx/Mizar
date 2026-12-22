@@ -533,30 +533,38 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
         ));
     }
 
-    if let Ok(plugins) = ctx.spine_plugins()
-        && let Some(module) = plugins
-            .optional_modules()
-            .into_iter()
-            .find(|m| m.id == "model-prompts")
-    {
-        let (label, description) = if english {
-            (
-                module.id.clone(),
-                "Inject per-model prompt overrides from ~/.mizar/prompt".to_owned(),
+    if let Ok(plugins) = ctx.spine_plugins() {
+        items.extend(plugins.optional_modules().into_iter().map(|module| {
+            let (label, description) = if english {
+                let description = match module.id.as_str() {
+                    "jobs" => "Manage background shell jobs",
+                    "tools-coding" => "Built-in file and shell tools",
+                    "tool-search" => "Discover and activate tools on demand",
+                    "mcp" => "Connect external MCP servers",
+                    "skills" => "Discover global and project skills",
+                    "instructions" => "Load AGENTS.md and CLAUDE.md",
+                    "hooks" => "Run Agent Plugins lifecycle hooks",
+                    "plugins" => "Discover and mount Agent Plugins",
+                    "model-prompts" => "Inject per-model prompt overrides from ~/.mizar/prompt",
+                    "trajectory" => "Collect model and tool traces",
+                    "repeat-guard" => "Stop repeated failed calls",
+                    _ => "Toggle this module",
+                };
+                (module.id.clone(), description.to_owned())
+            } else {
+                (
+                    format!("{} ({})", module.label, module.id),
+                    module.description,
+                )
+            };
+            toggle_entry(
+                format!("plugin.{}", module.id),
+                ui_text("插件", "Plugins"),
+                label,
+                description,
+                module.enabled,
             )
-        } else {
-            (
-                format!("{} ({})", module.label, module.id),
-                module.description,
-            )
-        };
-        items.push(toggle_entry(
-            "plugin.model-prompts",
-            ui_text("插件", "Plugins"),
-            label,
-            description,
-            module.enabled,
-        ));
+        }));
     }
 
     if let Some(mgr) = ctx.get::<PluginManager>("plugins") {

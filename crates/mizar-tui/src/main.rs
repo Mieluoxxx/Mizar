@@ -164,13 +164,23 @@ async fn tui(
             .join("; ")
     })?;
     let app = Context::new();
-    app.logger().set_silent();
+    let startup_logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let startup_logs_sink = std::sync::Arc::clone(&startup_logs);
+    app.logger().set_handler(move |record| {
+        if record.level >= cordis::LogLevel::Warn {
+            startup_logs_sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(mizar_client::events::to_ui_log_record(record));
+        }
+    });
     let mut spine_cfg = if host.isolated {
         spine
     } else {
         spine.with_ensure_bin(interactive_bin_resolver(&app))
     };
     let mut tui_cfg = TuiConfig::new(workspace);
+    tui_cfg.startup_logs = startup_logs;
     tui_cfg.isolated = host.isolated;
     tui_cfg.global_dir = loaded_cfg.global_dir.clone();
     tui_cfg.llm_override = host.llm.clone();
@@ -190,12 +200,17 @@ async fn tui(
     tui_cfg.effort_from_cli = host.llm.reasoning_effort.is_some();
     tui_cfg.model_from_settings = loaded_cfg.settings.default_model.is_some();
     tui_cfg.disabled_plugins = spine_cfg.disabled_plugins.clone();
+    let writing_project = loaded_cfg.settings_path.as_deref()
+        == Some(loaded_cfg.project_dir.join("settings.json").as_path());
     tui_cfg.settings_path = loaded_cfg.settings_path;
-    tui_cfg.inherited_disabled_plugins =
-        Arc::new(RwLock::new(loaded_cfg.inherited_disabled_plugins));
-    tui_cfg.inherited_disabled_skills = Arc::new(RwLock::new(loaded_cfg.inherited_disabled_skills));
-    tui_cfg.inherited_disabled_agent_plugins =
-        Arc::new(RwLock::new(loaded_cfg.inherited_disabled_agent_plugins));
+    if writing_project {
+        tui_cfg.inherited_disabled_plugins =
+            Arc::new(RwLock::new(loaded_cfg.inherited_disabled_plugins));
+        tui_cfg.inherited_disabled_skills =
+            Arc::new(RwLock::new(loaded_cfg.inherited_disabled_skills));
+        tui_cfg.inherited_disabled_agent_plugins =
+            Arc::new(RwLock::new(loaded_cfg.inherited_disabled_agent_plugins));
+    }
     if let Some(ui) = &loaded_cfg.settings.ui {
         if let Some(ref theme_name) = ui.theme {
             tui_cfg.theme_preset = mizar_tui_ui::theme::ThemePreset::parse(theme_name);

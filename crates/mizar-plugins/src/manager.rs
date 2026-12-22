@@ -178,6 +178,15 @@ impl PluginManager {
                 }
             }
         }
+        for path in &cfg.project_extra_paths {
+            match load_bundle(path, PluginOrigin::Project) {
+                Ok(bundle) => candidates.push(bundle),
+                Err(err) => {
+                    logger.error(err.clone());
+                    errors.push(err);
+                }
+            }
+        }
 
         // Compute one deterministic workspace trust decision over project MCP + project plugin executables.
         let mut trust_files = collect_project_mcp_files(&cfg.workspace);

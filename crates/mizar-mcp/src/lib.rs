@@ -732,7 +732,8 @@ impl McpManager {
         {
             let mut st = self.statuses.lock().unwrap();
             for entry in entries {
-                if enforce_project_trust
+                if entry.config.enabled
+                    && enforce_project_trust
                     && entry.origin == McpConfigOrigin::Project
                     && let Some(ref trust) = project_trust
                     && !trust.is_allowed()
@@ -743,6 +744,10 @@ impl McpManager {
                         trust.label()
                     );
                     self.logger().warn(msg.clone());
+                    let publisher = self.publishers.lock().unwrap().get(&entry.name).cloned();
+                    if let Some(publisher) = publisher {
+                        publisher.send_replace(Some(Err(msg.clone())));
+                    }
                     st.insert(
                         entry.name.clone(),
                         McpServerStatus {
