@@ -40,9 +40,30 @@ pub use mizar_model_prompts::{
 #[cfg(feature = "plugins")]
 pub use mizar_plugins::{
     PluginComponentFilter, PluginEntryStatus, PluginManager, PluginOrigin, PluginSnapshot,
-    PluginsConfig, PluginsContextExt, SERVICE_PLUGINS, ShadowedSkillReport,
-    collect_workspace_trust_files, discover_plugin_dirs, load_bundle,
+    PluginsConfig, PluginsContextExt, SERVICE_PLUGINS, ShadowedSkillReport, discover_plugin_dirs,
+    load_bundle,
 };
+
+#[cfg(feature = "plugins")]
+pub fn collect_workspace_trust_files_with_global(
+    workspace: &std::path::Path,
+    global_dir: Option<&std::path::Path>,
+) -> Vec<PathBuf> {
+    let loaded = config::load_mizar_config_with_global(workspace, global_dir);
+    mizar_plugins::collect_workspace_trust_files_with_extra_paths(
+        workspace,
+        &loaded.project_plugin_extra_paths,
+    )
+}
+
+#[cfg(feature = "plugins")]
+pub fn collect_workspace_trust_files(workspace: &std::path::Path) -> Vec<PathBuf> {
+    let loaded = config::load_mizar_config(workspace);
+    mizar_plugins::collect_workspace_trust_files_with_extra_paths(
+        workspace,
+        &loaded.project_plugin_extra_paths,
+    )
+}
 #[cfg(feature = "session-title")]
 pub use mizar_session_title::{
     DEFAULT_REFRESH_INTERVAL_TURNS, ParsedModelTitle, SERVICE_SESSION_TITLE, SessionTitleConfig,

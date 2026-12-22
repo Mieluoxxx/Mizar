@@ -790,12 +790,12 @@ flowchart TD
 
 ## S53. Agent Plugins 1.1 插件包、Hooks Broker 与项目信任门控（Agent + Computer Use）
 
-- **前置**：使用隔离 `MIZAR_HOME` 与临时工作区，准备一个含 `plugin.json`、`skills/demo/SKILL.md`、`mcp.json`、`hooks.json` 与脚本的项目插件（`.mizar/plugins/demo/`），以及一个同名 `<project>/.agents/skills/demo/SKILL.md`；另在宿主机环境设置 `OPENAI_API_KEY=sk-test-secret`。
+- **前置**：使用隔离 `MIZAR_HOME` 与临时工作区，准备一个含 `plugin.json`、`skills/demo/SKILL.md`、`mcp.json`、`hooks.json` 与脚本的项目插件（`.mizar/plugins/demo/`）、一个同名 `<project>/.agents/skills/demo/SKILL.md`，以及分别通过全局 `~/.mizar/settings.json` 与项目 `.mizar/settings.json` `plugins.extraPaths` 声明的外部插件（其中项目 `extraPaths` 含普通相对路径参数如 `args: ["hook.py"]` 的 Hook 脚本）；另在宿主机环境设置 `OPENAI_API_KEY=sk-test-secret`。
 - **操作**：
   1. 未授权信任时运行 `mizar trust status -C <ws>`、`mizar plugins -C <ws>` 与 `mizar exec -C <ws> -p "hi"`。
-  2. 运行 `mizar trust approve -C <ws>`，再复查 `mizar trust status -C <ws>` 与 `mizar plugins -C <ws>`；随后修改项目 `hooks.json` 脚本内容后再次查看信任状态。
+  2. 运行 `mizar trust approve -C <ws>`，再复查 `mizar trust status -C <ws>` 与 `mizar plugins -C <ws>`；随后分别修改项目 `hooks.json` 与项目 `extraPaths` 插件的相对路径脚本（如 `hook.py`）内容后再次查看信任状态并运行 `mizar exec -C <ws> -p "hi"`。
   3. 重新 `approve` 后配置 5 类 hook（`SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`Stop`）：分别验证 `PreToolUse` 输出 `allow` / `deny` / `{}` / 非 0 退出码、`UserPromptSubmit` 同时出现 `deny` 与 `additional_context`、`PostToolUse` 检查收到的 `tool_profile` 与已脱敏正文、`Stop` 请求 `continue` 并触发上限；检查子进程环境变量不含 `OPENAI_API_KEY`；在子代理派单场景验证内部派单不触发 `UserPromptSubmit`。
-  4. 执行 `mizar trust revoke -C <ws>` 并检查 `/reload` 后项目插件的 MCP 与 hooks 被卸载，而全局插件与 `.agents/skills` 不受影响。
+  4. 执行 `mizar trust revoke -C <ws>` 并检查 `/reload`（含 `settings.json` 暂有解析错误时执行 `/reload`）后项目插件、项目 `extraPaths` 插件的 MCP 与 hooks 被卸载，而全局插件（含全局 `extraPaths`）与 `.agents/skills` 不受影响。
 - **验收**：
   1. 未信任或文件指纹已变更（`modified`）时，`mizar trust status` 退出码非 0，项目级 `.mizar/mcp.json`、项目插件及项目 `.mizar/settings.json` 中 `plugins.extraPaths` 声明的插件 `mcp.json` / `hooks.json` 均不执行（`mizar plugins` 标注为 `project | untrusted` / `modified`，全局 `settings.json` 的 `extraPaths` 保持 `configured | trusted`）；纯文本 `.agents/skills` 与 `AGENTS.md` 不受阻拦。
   2. 同名技能下 `<project>/.agents/skills/demo`（rank `200`）胜过项目插件（rank `280`），并产生警告级遮蔽日志与 `ShadowedSkill` 记录。

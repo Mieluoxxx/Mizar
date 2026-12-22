@@ -704,6 +704,19 @@ impl ActionCtx<'_> {
         errors: &mut Vec<String>,
     ) {
         if !settings_valid {
+            // Keep the last valid plugin config but still re-check workspace trust and unload revoked bundles.
+            if let Some(mgr) = self.ctx.get::<mizar_agent_spine::PluginManager>("plugins") {
+                let snap = mgr.reload(None).await;
+                summary.push(ui_format!("插件({})", "plugins({})", snap.plugins.len()));
+                for err in snap.errors {
+                    errors.push(format!("plugins: {err}"));
+                }
+                for p in snap.plugins {
+                    for err in p.errors {
+                        errors.push(format!("plugin `{}`: {err}", p.id));
+                    }
+                }
+            }
             return;
         }
         if let Some(broker) = self.ctx.get::<mizar_agent_spine::HooksBroker>("hooks") {

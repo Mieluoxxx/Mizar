@@ -268,7 +268,7 @@ fn run_trust_cli(action: TrustAction, workspace: Option<std::path::PathBuf>) -> 
             match status {
                 mizar_tools::trust::TrustStatus::NotRequired => {
                     println!(
-                        "not-required (no executable .mizar/mcp.json or .mizar/plugins files)"
+                        "not-required (no executable .mizar/mcp.json, .mizar/plugins, or project plugins.extraPaths files)"
                     );
                     0
                 }
@@ -384,15 +384,25 @@ fn run_plugins_cli(workspace: Option<std::path::PathBuf>) -> i32 {
             bundles.push((origin, path));
         }
     }
-    for path in loaded_cfg.project_plugin_extra_paths {
-        bundles.push((mizar_agent_spine::PluginOrigin::Project, path));
-    }
     for path in loaded_cfg.global_plugin_extra_paths {
         bundles.push((mizar_agent_spine::PluginOrigin::Configured, path));
     }
+    for path in loaded_cfg.project_plugin_extra_paths {
+        bundles.push((mizar_agent_spine::PluginOrigin::Project, path));
+    }
+    let mut seen_ids = std::collections::HashMap::new();
     for (origin, path) in bundles {
         match mizar_agent_spine::load_bundle(&path, origin) {
             Ok(bundle) => {
+                if let Some(prev_origin) = seen_ids.insert(bundle.id.clone(), origin) {
+                    errors.push(format!(
+                        "plugin `{}` from {} ignored: already loaded from {}",
+                        bundle.id,
+                        origin.as_str(),
+                        prev_origin.as_str()
+                    ));
+                    continue;
+                }
                 found += 1;
                 let mut parts = Vec::new();
                 if bundle.skills_dir.is_some() {

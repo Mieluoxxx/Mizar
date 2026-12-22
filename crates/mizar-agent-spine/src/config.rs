@@ -140,10 +140,26 @@ pub fn load_mizar_config_with_global(
     }
     dirs_in_order.push(out.project_dir.clone());
 
+    let abs_ws = if workspace.is_absolute() {
+        workspace.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(workspace))
+            .unwrap_or_else(|_| workspace.to_path_buf())
+    };
+    let same_dir = |a: &Path, b: &Path| {
+        a == b
+            || std::fs::canonicalize(a)
+                .ok()
+                .zip(std::fs::canonicalize(b).ok())
+                .is_some_and(|(ca, cb)| ca == cb)
+    };
     for dir in dirs_in_order {
+        let is_global_dir = global_dir.is_some_and(|g| same_dir(g, &dir));
+        let is_project_dir = dir == out.project_dir;
         let settings_path = dir.join("settings.json");
-        if dir == out.project_dir && (settings_path.exists() || global_dir.is_none()) {
-            if global_dir != Some(dir.as_path()) {
+        if is_project_dir && (settings_path.exists() || global_dir.is_none()) {
+            if !is_global_dir {
                 out.inherited_disabled_plugins = out.settings.disabled_plugins.clone();
             }
             out.settings_path = Some(settings_path.clone());
@@ -151,12 +167,12 @@ pub fn load_mizar_config_with_global(
         match read_json_file::<SettingsConfig>(&settings_path) {
             Ok(Some(cfg)) => {
                 if let Some(pl) = &cfg.plugins {
-                    if dir == out.project_dir && global_dir != Some(dir.as_path()) {
+                    if is_project_dir && !is_global_dir {
                         let resolved = pl.extra_paths.iter().map(|path| {
                             if path.is_absolute() {
                                 path.clone()
                             } else {
-                                workspace.join(path)
+                                abs_ws.join(path)
                             }
                         });
                         settings::push_unique(&mut out.project_plugin_extra_paths, resolved);
@@ -324,6 +340,13 @@ impl LoadedMizarConfig {
         {
             mcp.global_config_dir = self.global_dir.clone();
             mcp.skip_global_config = self.isolated;
+            #[cfg(feature = "plugins")]
+            {
+                let global_dir = self.global_dir.clone();
+                mcp.trust_files_provider = Some(mizar_mcp::TrustFilesCallback::new(move |ws| {
+                    crate::collect_workspace_trust_files_with_global(ws, global_dir.as_deref())
+                }));
+            }
             coding.managed_bins = !self.isolated;
             skills.include_user_roots = !self.isolated;
             instructions.mizar_home = self.global_dir.clone();

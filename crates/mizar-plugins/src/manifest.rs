@@ -148,47 +148,12 @@ pub fn collect_bundle_trust_files(bundle: &DiscoveredBundle) -> Vec<PathBuf> {
     files
 }
 
-fn read_project_settings_extra_paths(workspace: &Path) -> Vec<PathBuf> {
-    #[derive(Deserialize, Default)]
-    #[serde(rename_all = "camelCase", default)]
-    struct PartialSettings {
-        plugins: Option<PartialPlugins>,
-    }
-    #[derive(Deserialize, Default)]
-    #[serde(rename_all = "camelCase", default)]
-    struct PartialPlugins {
-        extra_paths: Vec<PathBuf>,
-    }
-    let settings_path = workspace
-        .join(mizar_tools::config::CONFIG_DIR_NAME)
-        .join("settings.json");
-    let Ok(raw) = std::fs::read_to_string(&settings_path) else {
-        return Vec::new();
-    };
-    let no_bom = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
-    let Ok(parsed) = serde_json::from_str::<PartialSettings>(no_bom) else {
-        return Vec::new();
-    };
-    parsed
-        .plugins
-        .map(|p| {
-            p.extra_paths
-                .into_iter()
-                .map(|path| {
-                    if path.is_absolute() {
-                        path
-                    } else {
-                        workspace.join(path)
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Collects all executable workspace files (project mcp.json, project plugins,
-/// and project settings.json plugins.extraPaths manifests/scripts).
-pub fn collect_workspace_trust_files(workspace: &Path) -> Vec<PathBuf> {
+/// Collects executable workspace files (project mcp.json, project plugins,
+/// and caller-resolved project settings.json plugins.extraPaths manifests/scripts).
+pub fn collect_workspace_trust_files_with_extra_paths(
+    workspace: &Path,
+    project_extra_paths: &[PathBuf],
+) -> Vec<PathBuf> {
     let mut files = mizar_tools::trust::collect_project_mcp_files(workspace);
     let proj_plugins_dir = workspace
         .join(mizar_tools::config::CONFIG_DIR_NAME)
@@ -198,12 +163,24 @@ pub fn collect_workspace_trust_files(workspace: &Path) -> Vec<PathBuf> {
             files.extend(collect_bundle_trust_files(&bundle));
         }
     }
-    for path in read_project_settings_extra_paths(workspace) {
-        if let Ok(bundle) = load_bundle(&path, PluginOrigin::Project) {
+    for path in project_extra_paths {
+        let resolved = if path.is_absolute() {
+            path.clone()
+        } else {
+            workspace.join(path)
+        };
+        if let Ok(bundle) = load_bundle(&resolved, PluginOrigin::Project) {
             files.extend(collect_bundle_trust_files(&bundle));
         }
     }
     files.sort();
     files.dedup();
     files
+}
+
+/// Collects executable files from default project `.mizar/mcp.json` and `.mizar/plugins`.
+/// Callers with parsed settings should use [`collect_workspace_trust_files_with_extra_paths`]
+/// (or `mizar_agent_spine::collect_workspace_trust_files`) to include project `extraPaths`.
+pub fn collect_workspace_trust_files(workspace: &Path) -> Vec<PathBuf> {
+    collect_workspace_trust_files_with_extra_paths(workspace, &[])
 }

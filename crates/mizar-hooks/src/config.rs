@@ -158,12 +158,18 @@ pub fn referenced_hook_files(plugin_root: &Path, manifest: &HooksManifest) -> Ve
                 }
             }
             for arg in &handler.args {
-                if arg.contains("${PLUGIN_ROOT}") {
-                    let expanded = expand_hook_arg(arg, plugin_root, data_placeholder);
-                    let candidate = PathBuf::from(expanded);
-                    if candidate.is_file() {
-                        files.push(candidate);
-                    }
+                let expanded = expand_hook_arg(arg, plugin_root, data_placeholder);
+                if expanded.is_empty() {
+                    continue;
+                }
+                let path = Path::new(&expanded);
+                let candidate = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    plugin_root.join(path)
+                };
+                if candidate.is_file() {
+                    files.push(candidate);
                 }
             }
         }

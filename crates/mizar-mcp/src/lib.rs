@@ -6,7 +6,7 @@ pub use schema::is_mcp_input_schema_declarable;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -44,6 +44,27 @@ pub const READ_MCP_RESOURCE_TOOL: &str = "read_mcp_resource";
 const MAX_SERVER_DESCRIPTION_CHARS: usize = 250;
 const MAX_SERVERS_SECTION_CHARS: usize = 4096;
 
+type TrustFilesFn = dyn Fn(&Path) -> Vec<PathBuf> + Send + Sync;
+
+#[derive(Clone)]
+pub struct TrustFilesCallback(Arc<TrustFilesFn>);
+
+impl TrustFilesCallback {
+    pub fn new(f: impl Fn(&Path) -> Vec<PathBuf> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub fn collect(&self, workspace: &Path) -> Vec<PathBuf> {
+        (self.0)(workspace)
+    }
+}
+
+impl std::fmt::Debug for TrustFilesCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TrustFilesCallback")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct McpPluginConfig {
     pub workspace: PathBuf,
@@ -54,6 +75,7 @@ pub struct McpPluginConfig {
     pub servers: HashMap<String, McpServerConfig>,
     pub auto_enable_codemode: bool,
     pub background_connect: bool,
+    pub trust_files_provider: Option<TrustFilesCallback>,
 }
 
 impl McpPluginConfig {
@@ -114,6 +136,7 @@ impl Default for McpPluginConfig {
             servers: HashMap::new(),
             auto_enable_codemode: true,
             background_connect: false,
+            trust_files_provider: None,
         }
     }
 }
@@ -724,10 +747,11 @@ impl McpManager {
         let project_trust = if enforce_project_trust
             && entries.iter().any(|e| e.origin == McpConfigOrigin::Project)
         {
-            Some(
-                ProjectTrustStore::from_env()
-                    .check(&self.workspace, &collect_project_mcp_files(&self.workspace)),
-            )
+            let files = match &self.plugin_config.trust_files_provider {
+                Some(provider) => provider.collect(&self.workspace),
+                None => collect_project_mcp_files(&self.workspace),
+            };
+            Some(ProjectTrustStore::from_env().check(&self.workspace, &files))
         } else {
             None
         };
