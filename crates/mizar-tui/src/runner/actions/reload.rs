@@ -254,6 +254,13 @@ impl ActionCtx<'_> {
             .await;
         *self.config.inherited_disabled_plugins.write().unwrap() =
             loaded.inherited_disabled_plugins.clone();
+        *self.config.inherited_disabled_skills.write().unwrap() =
+            loaded.inherited_disabled_skills.clone();
+        *self
+            .config
+            .inherited_disabled_agent_plugins
+            .write()
+            .unwrap() = loaded.inherited_disabled_agent_plugins.clone();
     }
 
     async fn apply_tool_runtime_settings(

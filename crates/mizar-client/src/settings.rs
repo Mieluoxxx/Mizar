@@ -78,7 +78,10 @@ fn choice_index(options: &[&str], current: &str) -> usize {
 fn format_max_context_tokens_value(cap: Option<u64>) -> String {
     match cap {
         None | Some(0) => "off".to_owned(),
-        Some(tokens) => format_token_threshold_label(tokens),
+        Some(tokens) if tokens >= 1_000 && tokens.is_multiple_of(1_000) => {
+            format!("{}k", tokens / 1_000)
+        }
+        Some(tokens) => tokens.to_string(),
     }
 }
 

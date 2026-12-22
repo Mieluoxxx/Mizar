@@ -570,7 +570,21 @@ impl SkillRegistry {
         options: &SkillLookupOptions,
     ) -> (Arc<[SkillSummary]>, bool) {
         let (collected, complete) = self.collect(options).await;
-        (collected.summaries.clone(), complete)
+        let disabled = self
+            .disabled_skills
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if disabled.is_empty() {
+            return (collected.summaries.clone(), complete);
+        }
+        let filtered: Arc<[SkillSummary]> = collected
+            .summaries
+            .iter()
+            .filter(|s| !disabled.contains(&s.name))
+            .cloned()
+            .collect();
+        (filtered, complete)
     }
 
     pub async fn all_summaries(&self, options: SkillLookupOptions) -> Vec<SkillSummary> {
@@ -580,21 +594,10 @@ impl SkillRegistry {
 
     pub async fn snapshot(&self, options: SkillLookupOptions) -> SkillCatalogSnapshot {
         let (skills, complete) = self.shared_summaries(&options).await;
-        let disabled = self
-            .disabled_skills
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let skills = if disabled.is_empty() {
-            skills.to_vec()
-        } else {
-            skills
-                .iter()
-                .filter(|s| !disabled.contains(&s.name))
-                .cloned()
-                .collect()
-        };
-        SkillCatalogSnapshot { skills, complete }
+        SkillCatalogSnapshot {
+            skills: skills.to_vec(),
+            complete,
+        }
     }
 
     pub async fn list(&self, options: SkillLookupOptions) -> Vec<SkillSummary> {

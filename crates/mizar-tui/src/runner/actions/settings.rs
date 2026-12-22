@@ -1,19 +1,22 @@
 use mizar_client_core::{ui_format, ui_text};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cordis::Context;
 use mizar_agent_spine::{
-    PluginComponentFilter, PluginManager, PluginsConfig, load_mizar_config_with_global,
-    persist_string_list_toggle,
+    EnvLlmOverride, LoadedMizarConfig, PluginComponentFilter, PluginManager, PluginsConfig,
+    load_mizar_config_isolated, load_mizar_config_with_global, persist_string_list_toggle,
 };
+use mizar_client::events::LoopClientMsg;
 use mizar_client::settings::{
     apply_runtime_setting_change, persist_setting_change_to, toggle_spine_module,
 };
 use mizar_llm::LlmContextExt;
 use mizar_mcp::config::edit::{McpScope, set_mcp_enabled};
-use mizar_mcp::{McpConfigOrigin, McpManager};
+use mizar_mcp::{McpConfigOrigin, McpConnectionState, McpManager};
 use mizar_skills::SkillRegistry;
-use mizar_tui_ui::app::{AppState, NoticeLevel, truncate_display};
+use mizar_tui_ui::app::{AppState, NoticeLevel, UiEvent, truncate_display};
 use mizar_tui_ui::hyperlink::{parse_local_file_path, sanitize_link_url};
 use mizar_tui_ui::selection::copy_to_clipboard;
 
@@ -61,6 +64,37 @@ async fn apply_module_toggle_setting(
 }
 
 impl ActionCtx<'_> {
+    fn load_current_config(&self) -> LoadedMizarConfig {
+        if self.config.isolated {
+            load_mizar_config_isolated(&self.config.workspace)
+        } else {
+            load_mizar_config_with_global(&self.config.workspace, self.config.global_dir.as_deref())
+        }
+    }
+
+    fn resolve_effective_default_model(&self) -> Option<(String, Option<String>)> {
+        if self.config.mock {
+            return Some(("mock".to_string(), Some("mock".to_string())));
+        }
+        let loaded = self.load_current_config();
+        let env = EnvLlmOverride::from_env(&self.config.llm_override).ok()?;
+        let resolved = loaded
+            .resolve_llm_router_with_cli(env, self.config.llm_override.clone())
+            .ok()?;
+        Some((resolved.active_provider, resolved.active_model))
+    }
+
+    pub(super) fn apply_default_model_for_new_session(&mut self) {
+        if let Some((provider, model)) = self.resolve_effective_default_model() {
+            if let Ok(llm) = self.ctx.llm() {
+                llm.set_default_provider(Some(provider.clone()));
+            }
+            self.app.provider = Some(provider);
+            self.app.model = model;
+            self.app.revisions.bump_welcome();
+        }
+    }
+
     fn apply_host_setting_change(&mut self, key: &str, value: &str) {
         match key {
             "ui.mouseCapture" => {
@@ -79,10 +113,17 @@ impl ActionCtx<'_> {
                 }
             }
             "defaultModel" => {
-                if let Some((Some(provider), _)) = mizar_session_title::parse_model_ref(value)
-                    && let Ok(llm) = self.ctx.llm()
-                {
-                    llm.set_default_provider(Some(provider));
+                if let Ok(llm) = self.ctx.llm() {
+                    if value.trim().is_empty() {
+                        let next = self
+                            .resolve_effective_default_model()
+                            .map(|(provider, _)| provider);
+                        llm.set_default_provider(next);
+                    } else if let Some((Some(provider), _)) =
+                        mizar_session_title::parse_model_ref(value)
+                    {
+                        llm.set_default_provider(Some(provider));
+                    }
                 }
             }
             k if k == "codemode.onlyMode"
@@ -128,6 +169,21 @@ impl ActionCtx<'_> {
             ));
             return;
         };
+        if enabled
+            && entry.origin == McpConfigOrigin::Global
+            && let Some(override_src) = entry.override_source.as_deref()
+        {
+            self.app
+                .overlay
+                .set_setting_toggle(&format!("mcp.{name}"), false);
+            let msg = ui_format!(
+                "全局 MCP `{name}` 已被项目配置 {override_src} 禁用，请先移除项目级禁用覆盖",
+                "Global MCP `{name}` is disabled by project override {override_src}; remove that override first"
+            );
+            self.app.push_notice(NoticeLevel::Warn, msg.clone());
+            self.app.set_flash(msg);
+            return;
+        }
         let project_path = self.config.workspace.join(".mizar").join("mcp.json");
         let global_path = self.config.global_dir.as_ref().map(|d| d.join("mcp.json"));
         let (target_path, other_path, scope) = match entry.origin {
@@ -177,28 +233,108 @@ impl ActionCtx<'_> {
             ));
             return;
         }
-        let report = mgr.reload().await;
-        if let Err(err) = report {
-            self.app.push_notice(
-                NoticeLevel::Warn,
-                ui_format!(
-                    "已写入 mcp.json，但重载 MCP 失败：{err}",
-                    "Saved mcp.json but reload failed: {err}"
-                ),
-            );
-        }
         if self.app.features.side_panel {
             request_panel_refresh(self.app);
         }
         let items = build_settings_entries_async(self.ctx, self.app, &self.config.workspace).await;
         self.app.overlay.refresh_settings(items);
+        if self
+            .config
+            .mcp_reload_in_flight
+            .swap(true, Ordering::SeqCst)
+        {
+            let msg = ui_format!(
+                "已保存 MCP `{name}`，当前有重连任务执行中，请稍后 /reload",
+                "Saved MCP `{name}`; reload already in flight, run /reload shortly"
+            );
+            self.app.push_notice(NoticeLevel::Info, msg.clone());
+            self.app.set_flash(msg);
+            return;
+        }
         let word = if enabled {
-            ui_text("启用", "Enabled")
+            ui_text("启用", "Enabling")
         } else {
-            ui_text("禁用", "Disabled")
+            ui_text("禁用", "Disabling")
         };
-        self.app
-            .set_flash(ui_format!("✓ 已{word} MCP {name}", "✓ {word} MCP {name}"));
+        self.app.set_flash(ui_format!(
+            "⏳ 已保存，正在{word} MCP {name}…",
+            "⏳ Saved; {word} MCP {name}…"
+        ));
+        let tx = self.loop_tx.clone();
+        let in_flight = Arc::clone(&self.config.mcp_reload_in_flight);
+        let server_name = name.to_string();
+        self.system_jobs.spawn(async move {
+            struct FlagGuard(Arc<AtomicBool>);
+            impl Drop for FlagGuard {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            let _guard = FlagGuard(in_flight);
+            let (level, notice, flash) = match mgr.reload().await {
+                Ok(report) if !report.config_errors.is_empty() => {
+                    let mut text = ui_format!(
+                        "MCP `{server_name}` 配置已写入，但解析失败，保留当前连接",
+                        "Saved MCP `{server_name}`, but config parse failed; kept current connections"
+                    );
+                    for error in &report.config_errors {
+                        text.push_str(&format!("\n⚠ mcp: {error}"));
+                    }
+                    (NoticeLevel::Warn, text.clone(), format!("⚠ {text}"))
+                }
+                Ok(report) => {
+                    let status = report.statuses.iter().find(|s| s.name == server_name);
+                    match status.map(|s| &s.state) {
+                        Some(McpConnectionState::Failed(err)) => {
+                            let text = ui_format!(
+                                "MCP `{server_name}` 连接失败：{err}",
+                                "MCP `{server_name}` failed to connect: {err}"
+                            );
+                            (NoticeLevel::Warn, format!("⚠ {text}"), format!("⚠ {text}"))
+                        }
+                        Some(McpConnectionState::Connected { .. }) if enabled => {
+                            let text = ui_format!(
+                                "已启用并连接 MCP `{server_name}`",
+                                "Enabled and connected MCP `{server_name}`"
+                            );
+                            (NoticeLevel::Info, format!("✓ {text}"), format!("✓ {text}"))
+                        }
+                        Some(McpConnectionState::Disabled) if !enabled => {
+                            let text = ui_format!(
+                                "已禁用 MCP `{server_name}`",
+                                "Disabled MCP `{server_name}`"
+                            );
+                            (NoticeLevel::Info, format!("✓ {text}"), format!("✓ {text}"))
+                        }
+                        _ => {
+                            let state_note = if enabled {
+                                ui_text(
+                                    "已保存启用配置（可能需要重新授权或尚未就绪）",
+                                    "Saved enabled state (may need re-trust or still initializing)",
+                                )
+                            } else {
+                                ui_text("已保存禁用配置", "Saved disabled state")
+                            };
+                            let text = format!("MCP `{server_name}`: {state_note}");
+                            (NoticeLevel::Info, text.clone(), text)
+                        }
+                    }
+                }
+                Err(err) => {
+                    let text = ui_format!(
+                        "已写入 mcp.json，但重载 MCP `{server_name}` 失败：{err}",
+                        "Saved mcp.json, but reload for `{server_name}` failed: {err}"
+                    );
+                    (NoticeLevel::Warn, format!("⚠ {text}"), format!("⚠ {text}"))
+                }
+            };
+            let _ = tx.send(LoopClientMsg::Bus(UiEvent::Notice {
+                level,
+                text: notice,
+            }));
+            let _ = tx.send(LoopClientMsg::Bus(UiEvent::Flash(flash)));
+            let _ = tx.send(LoopClientMsg::Bus(UiEvent::ToolsUpdated));
+        });
     }
 
     async fn apply_skill_toggle(&mut self, name: &str, enabled: bool) {
@@ -210,6 +346,44 @@ impl ActionCtx<'_> {
                 .set_flash(ui_text("Skills 服务不可用", "Skills service unavailable"));
             return;
         };
+        if enabled
+            && self
+                .config
+                .inherited_disabled_skills
+                .read()
+                .unwrap()
+                .iter()
+                .any(|s| s == name)
+        {
+            self.app
+                .overlay
+                .set_setting_toggle(&format!("skill.{name}"), false);
+            self.app.set_flash(ui_format!(
+                "Skill `{name}` 在全局 skills.disabled 中已禁用，请先在全局配置中移除",
+                "Remove `{name}` from global skills.disabled first"
+            ));
+            return;
+        }
+        if let Some(path) = self.config.settings_path.as_deref()
+            && let Err(err) =
+                persist_string_list_toggle(path, Some("skills"), "disabled", name, enabled)
+        {
+            self.app
+                .overlay
+                .set_setting_toggle(&format!("skill.{name}"), !enabled);
+            self.app.push_notice(
+                NoticeLevel::Error,
+                ui_format!(
+                    "写入 skills.disabled 失败：{err}",
+                    "Could not save skills.disabled: {err}"
+                ),
+            );
+            self.app.set_flash(ui_format!(
+                "切换 Skill `{name}` 失败",
+                "Could not toggle skill `{name}`"
+            ));
+            return;
+        }
         let mut disabled = reg.disabled_skills();
         disabled.retain(|s| s != name);
         if !enabled {
@@ -217,18 +391,6 @@ impl ActionCtx<'_> {
         }
         reg.set_disabled_skills(disabled);
         self.app.revisions.skills = self.app.revisions.skills.wrapping_add(1);
-        if let Some(path) = self.config.settings_path.as_deref()
-            && let Err(err) =
-                persist_string_list_toggle(path, Some("skills"), "disabled", name, enabled)
-        {
-            self.app.push_notice(
-                NoticeLevel::Warn,
-                ui_format!(
-                    "Skill `{name}` 已实时生效，但写入 settings.json 失败：{err}",
-                    "Applied skill `{name}` but could not save settings.json: {err}"
-                ),
-            );
-        }
         let items = build_settings_entries_async(self.ctx, self.app, &self.config.workspace).await;
         self.app.overlay.refresh_settings(items);
         let word = if enabled {
@@ -251,6 +413,24 @@ impl ActionCtx<'_> {
                 .set_flash(ui_text("插件服务不可用", "Plugins service unavailable"));
             return;
         };
+        if enabled
+            && self
+                .config
+                .inherited_disabled_agent_plugins
+                .read()
+                .unwrap()
+                .iter()
+                .any(|p| p == id)
+        {
+            self.app
+                .overlay
+                .set_setting_toggle(&format!("agentPlugin.{id}"), false);
+            self.app.set_flash(ui_format!(
+                "插件 `{id}` 在全局 plugins.disabledPlugins 中已禁用，请先在全局配置中移除",
+                "Remove `{id}` from global plugins.disabledPlugins first"
+            ));
+            return;
+        }
         if let Some(path) = self.config.settings_path.as_deref()
             && let Err(err) =
                 persist_string_list_toggle(path, Some("plugins"), "disabledPlugins", id, enabled)
@@ -267,16 +447,13 @@ impl ActionCtx<'_> {
             );
             return;
         }
-        let loaded = load_mizar_config_with_global(
-            &self.config.workspace,
-            self.config.global_dir.as_deref(),
-        );
+        let loaded = self.load_current_config();
         let mut pl_cfg = PluginsConfig {
             workspace: self.config.workspace.clone(),
             global_plugins_dir: loaded.global_dir.as_ref().map(|d| d.join("plugins")),
             enabled: true,
             include_project_plugins: true,
-            include_global_plugins: !loaded.isolated,
+            include_global_plugins: !self.config.isolated,
             ..Default::default()
         };
         if let Some(pl) = &loaded.settings.plugins {
@@ -289,6 +466,7 @@ impl ActionCtx<'_> {
             if let Some(v) = pl.include_global_plugins {
                 pl_cfg.include_global_plugins = v;
             }
+            pl_cfg.include_global_plugins &= !self.config.isolated;
             pl_cfg.extra_paths = pl.extra_paths.clone();
             pl_cfg.disabled_plugins = pl.disabled_plugins.clone();
             for (pid, filter) in &pl.component_filters {
@@ -302,20 +480,56 @@ impl ActionCtx<'_> {
                 );
             }
         }
-        let _ = mgr.reload(Some(pl_cfg)).await;
+        let snap = mgr.reload(Some(pl_cfg)).await;
         self.app.revisions.skills = self.app.revisions.skills.wrapping_add(1);
         if self.app.features.side_panel {
             request_panel_refresh(self.app);
         }
         let items = build_settings_entries_async(self.ctx, self.app, &self.config.workspace).await;
         self.app.overlay.refresh_settings(items);
-        let word = if enabled {
-            ui_text("启用", "Enabled")
-        } else {
-            ui_text("禁用", "Disabled")
-        };
-        self.app
-            .set_flash(ui_format!("✓ 已{word}插件 {id}", "✓ {word} plugin {id}"));
+        let actual = snap.plugins.iter().find(|p| p.id == id);
+        match actual {
+            Some(entry) if entry.enabled == enabled => {
+                if !entry.errors.is_empty() {
+                    let msg = ui_format!(
+                        "已切换插件 `{id}`，但存在错误：{}",
+                        "Toggled plugin `{id}` with errors: {}",
+                        entry.errors.join("; ")
+                    );
+                    self.app.push_notice(NoticeLevel::Warn, msg.clone());
+                    self.app.set_flash(format!("⚠ {msg}"));
+                } else {
+                    let word = if enabled {
+                        ui_text("启用", "Enabled")
+                    } else {
+                        ui_text("禁用", "Disabled")
+                    };
+                    self.app
+                        .set_flash(ui_format!("✓ 已{word}插件 {id}", "✓ {word} plugin {id}"));
+                }
+            }
+            Some(entry) => {
+                let state = if entry.enabled {
+                    ui_text("启用", "enabled")
+                } else {
+                    ui_text("禁用", "disabled")
+                };
+                let msg = ui_format!(
+                    "插件 `{id}` 配置已保存，但当前有效状态仍为{state}",
+                    "Saved plugin `{id}`, but effective state is still {state}"
+                );
+                self.app.push_notice(NoticeLevel::Warn, msg.clone());
+                self.app.set_flash(format!("⚠ {msg}"));
+            }
+            None => {
+                let msg = ui_format!(
+                    "插件 `{id}` 配置已保存，但重载后未发现该插件",
+                    "Saved plugin `{id}`, but it was not found after reload"
+                );
+                self.app.push_notice(NoticeLevel::Warn, msg.clone());
+                self.app.set_flash(format!("⚠ {msg}"));
+            }
+        }
     }
 
     pub(super) async fn apply_setting(&mut self, key: String, value: String) {

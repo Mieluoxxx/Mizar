@@ -193,6 +193,9 @@ async fn tui(
     tui_cfg.settings_path = loaded_cfg.settings_path;
     tui_cfg.inherited_disabled_plugins =
         Arc::new(RwLock::new(loaded_cfg.inherited_disabled_plugins));
+    tui_cfg.inherited_disabled_skills = Arc::new(RwLock::new(loaded_cfg.inherited_disabled_skills));
+    tui_cfg.inherited_disabled_agent_plugins =
+        Arc::new(RwLock::new(loaded_cfg.inherited_disabled_agent_plugins));
     if let Some(ui) = &loaded_cfg.settings.ui {
         if let Some(ref theme_name) = ui.theme {
             tui_cfg.theme_preset = mizar_tui_ui::theme::ThemePreset::parse(theme_name);

@@ -139,7 +139,7 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `codemode.onlyMode` | `boolean` | `false` | 隐藏 `tool_search` 和所有沙箱可调用工具的顶层声明，仅保留 `codemode`（自动交接与 `/compact` 独立运行） |
+| `codemode.onlyMode` | `boolean` | `false` | 隐藏 `tool_search` 和除内置 `handoff` 外所有沙箱可调用工具的顶层声明，包括已激活的 MCP 工具 |
 | `codemode.maxWorkers` | `number` | `2` | 全进程共享 QuickJS 并发上限，环境变量 `MIZAR_CODEMODE_MAX_WORKERS` 优先。 |
 | `codemode.timeoutMs` | `number` | `120000` | 单段 QuickJS 沙箱脚本的执行超时毫秒数 |
 
@@ -277,7 +277,7 @@ EOF
 
 加入 `disabledPlugins` 后会在装配或运行期停止对应 Fiber（可在 TUI `/settings` 实时热启停）：
 
-`model-prompts`、`handoff`、`jobs`、`tools-coding`、`tool-search`、`mcp`、`skills`、`instructions`、`hooks`、`plugins`、`session-title`、`trajectory`、`repeat-guard`
+`jobs`、`tools-coding`、`tool-search`、`mcp`、`skills`、`instructions`、`hooks`、`plugins`、`model-prompts`、`trajectory`、`repeat-guard`
 
 > 提示：`mizar-model-prompts` 内置官方默认模型提示词（如 `deepseek.md`，随 `mizar update` 更新），并叠加读取 `$MIZAR_HOME/prompt/<id>.md`（同名非空文件覆写内置、空文件屏蔽内置；启动期静态加载不热刷新，按边界前缀最长匹配覆盖注入到 `order = 10`）；详见 [静态提示词与指令发现](/context/)。
 
@@ -287,11 +287,11 @@ EOF
 
 `subagent`、`schedule`、`file-mentions`、`local-bash`、`approval-gate`、`tui`、`tui-emphasis`、`tui-side-panel`、`tui-timeline-rail`、`tui-trajectory-view`、`tui-selection`、`tui-clipboard`
 
-### 3. 受 Gate 2 自保护的核心模块（7 个，严禁禁用）
+### 3. 受 Gate 2 自保护的核心模块（9 个，严禁禁用）
 
-以下七个核心服务与内置模块任何配置都不可关闭，传入 `disabledPlugins` 时会被控制器强制拒绝：
+以下九个核心服务与内置模块任何配置都不可关闭，传入 `disabledPlugins` 时会被控制器强制拒绝（其中 `handoff` 与 `session-title` 的功能开关分别在 `handoff.enabled` / `sessionTitle.enabled` 中控制）：
 
-`llm`、`sessions`、`tools`、`systemPrompt`、`agentLoop`、`spinePlugins`、`codemode`
+`llm`、`sessions`、`tools`、`systemPrompt`、`agentLoop`、`spinePlugins`、`codemode`、`handoff`、`session-title`
 
 ## `mcp.json` Schema 参考
 

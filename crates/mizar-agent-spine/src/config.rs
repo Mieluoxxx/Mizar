@@ -52,6 +52,8 @@ pub struct LoadedMizarConfig {
     pub soul: Option<String>,
     pub soul_path: Option<PathBuf>,
     pub inherited_disabled_plugins: Vec<String>,
+    pub inherited_disabled_skills: Vec<String>,
+    pub inherited_disabled_agent_plugins: Vec<String>,
     #[cfg(feature = "router")]
     pub router: RouterConfig,
     pub loaded_files: Vec<PathBuf>,
@@ -143,6 +145,18 @@ pub fn load_mizar_config_with_global(
         if dir == out.project_dir && (settings_path.exists() || global_dir.is_none()) {
             if global_dir != Some(dir.as_path()) {
                 out.inherited_disabled_plugins = out.settings.disabled_plugins.clone();
+                out.inherited_disabled_skills = out
+                    .settings
+                    .skills
+                    .as_ref()
+                    .map(|s| s.disabled.clone())
+                    .unwrap_or_default();
+                out.inherited_disabled_agent_plugins = out
+                    .settings
+                    .plugins
+                    .as_ref()
+                    .map(|p| p.disabled_plugins.clone())
+                    .unwrap_or_default();
             }
             out.settings_path = Some(settings_path.clone());
         }
@@ -379,6 +393,7 @@ impl LoadedMizarConfig {
                 apply_if_some(&mut dst.enabled, pl.enabled);
                 apply_if_some(&mut dst.include_project_plugins, pl.include_project_plugins);
                 apply_if_some(&mut dst.include_global_plugins, pl.include_global_plugins);
+                dst.include_global_plugins &= !self.isolated;
                 settings::push_unique(&mut dst.extra_paths, pl.extra_paths.iter().cloned());
                 settings::push_unique(
                     &mut dst.disabled_plugins,
