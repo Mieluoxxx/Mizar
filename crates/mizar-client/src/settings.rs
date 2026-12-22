@@ -290,8 +290,8 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
             ui_text("运行", "Run"),
             ui_text("Codemode Only 模式", "Codemode only mode"),
             ui_text(
-                "仅向模型暴露 codemode 工具（保留 handoff），其余工具经脚本按需调用",
-                "Expose only codemode (plus handoff); call other tools from scripts",
+                "仅向模型直接暴露 codemode 工具，其余工具经脚本调用（自动交接与 /compact 独立运行）",
+                "Expose only codemode directly; call other tools from scripts (auto-handoff and /compact run independently)",
             ),
             cm.only_mode(),
         ));

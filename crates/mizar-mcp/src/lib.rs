@@ -7,7 +7,7 @@ pub use schema::is_mcp_input_schema_declarable;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use cordis::{BoxError, BoxFuture, Cleanup, Context, CordisError, Inject, Logger, Service};
@@ -201,7 +201,6 @@ pub struct McpManager {
     ctx: Context,
     config: Mutex<LoadedMcpConfig>,
     plugin_config: McpPluginConfig,
-    auto_enable_codemode: AtomicBool,
     publishers: Mutex<HashMap<String, Arc<mizar_tools::NamespacePublisher>>>,
     workspace: PathBuf,
     background_connect: bool,
@@ -512,11 +511,6 @@ impl McpManager {
         *self.servers_section.write().unwrap() = section;
     }
 
-    /// Retained for compatibility; `codemode` is now always active by default.
-    pub fn set_auto_enable_codemode(&self, enabled: bool) {
-        self.auto_enable_codemode.store(enabled, Ordering::SeqCst);
-    }
-
     pub fn register_source(
         self: &Arc<Self>,
         source_id: &str,
@@ -633,8 +627,7 @@ impl McpManager {
         if self.is_closing_or_closed() {
             return Err("MCP manager closed".to_string());
         }
-        let mut plugin_config = self.plugin_config.clone();
-        plugin_config.auto_enable_codemode = self.auto_enable_codemode.load(Ordering::SeqCst);
+        let plugin_config = self.plugin_config.clone();
         let mut loaded = plugin_config.load_servers();
         for warning in loaded.warnings.drain(..) {
             self.logger().warn(warning);
@@ -1547,7 +1540,6 @@ impl Service for McpManager {
         Ok(Arc::new(Self {
             ctx: ctx.clone(),
             publishers: Mutex::new(publishers),
-            auto_enable_codemode: AtomicBool::new(config.auto_enable_codemode),
             plugin_config: config,
             config: Mutex::new(loaded),
             workspace,

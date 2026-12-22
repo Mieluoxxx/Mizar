@@ -54,7 +54,7 @@ On a fresh install, the script creates starter coding instructions and installs 
 
 `mizar update` updates the binary and leaves your configuration untouched. If you want the new installer defaults, follow these steps in `~/.mizar` (or `$MIZAR_HOME` if set).
 
-1. `codemode` is always enabled by default; optionally set `"codemode": { "onlyMode": true }` in `settings.json` (or toggle it in `/settings` → `Run`) to hide direct tool declarations.
+1. `codemode` is always enabled by default; optionally set `"codemode": { "onlyMode": true }` in `settings.json` (or toggle it in `/settings` → `Run`) to hide direct tool declarations. Restored sessions keep their recorded `ActiveTools` snapshot (use `--tools +codemode` if missing, and note `onlyMode` does not override explicit `excludeTools`). If your hooks rely on per-tool `PreToolUse`, check `hooks.runNestedToolCalls` (nested calls are skipped by default).
 2. Review the `# Working with Mizar` section in [the installer](scripts/install.sh) and copy any guidance you want into `AGENTS.md`.
 3. Run `mizar install-tools` to install or verify `rg` and `fd`.
 

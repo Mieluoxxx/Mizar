@@ -11,9 +11,9 @@ Mizar 默认只向模型暴露最精简的核心工具，以降低上下文占�
 
 可通过 `settings.json` 的 `toolsPreset` 或启动参数控制默认挂载的工具集合：
 
-- **`minimal`（默认）**：仅启用 `read`、`bash`、`edit`、`write`、后台任务 `job` 与分段交接 `handoff`；常规代码搜索直接由 `bash` 调用 `rg` / `fd` 完成。
+- **`minimal`（默认）**：默认启用 `read`、`bash`、`edit`、`write`、后台任务 `job` 与常驻 `codemode`；常规代码搜索直接由 `bash` 调用 `rg` / `fd` 完成。
 - **`all`**：额外直接暴露独立的 `grep` 与 `find` 工具。
-- **`read-only`（`--read-only`）**：仅暴露只读工具（`read`、`grep`、`find`、`handoff`），不装配 `bash`、`edit`、`write` 与 `job`，适合只读审计或免审批检索。
+- **`read-only`（`--read-only`）**：仅暴露只读工具（`read`、`grep`、`find`）与无副作用编排器 `codemode`，不装配 `bash`、`edit`、`write` 与 `job`，适合只读审计或免审批检索。
 
 <div data-table-nowrap="first-column">
 
@@ -91,7 +91,7 @@ return { readme, status };
 - **发现接口**：`await api()` 查看可用命名空间与工具，`await api("tools.job")` 查看参数与返回签名，`await describeTool("job")` 获取完整 JSON Schema。
 - **结果与日志**：`return` 的值作为主结果，`print(...)` / `console.log(...)` 写入附带日志；单次内联上限为 `2000` 行 / `8 KiB`（超限时自动归档到临时文件），图片附件自动透传给支持视觉的模型。
 - **跨步暂存**：`store(key, value)` / `load(key)` 提供会话级事务存储（单会话上限 `256` 键 / `4 MiB`），仅在脚本正常结束时提交；报错、超时或中止会自动回滚未提交写入，并在顶部置顶呈现关键错误与未确认嵌套调用摘要。
-- **隔离边界**：内嵌 QuickJS 沙箱限定 `256 MiB` 内存、`1 MiB` 栈深、默认并发 `2` Worker、默认超时 `120000 ms`（可由 `codemode.timeoutMs` 或脚本首行 `// @options` 调整），**不暴露 Node、本地文件系统或网络 API**；设置 `codemode.onlyMode: true` 可隐藏除内置 `handoff` 外所有可沙箱化工具的顶层声明，让模型统一通过 `codemode` 编排并保留直接交接入口。
+- **隔离边界**：内嵌 QuickJS 沙箱限定 `256 MiB` 内存、`1 MiB` 栈深、默认并发 `2` Worker、默认超时 `120000 ms`（可由 `codemode.timeoutMs` 或脚本首行 `// @options` 调整），**不暴露 Node、本地文件系统或网络 API**；设置 `codemode.onlyMode: true` 可隐藏所有可沙箱化工具的顶层声明，让模型统一通过 `codemode` 编排（自动交接与 `/compact` 独立运行）。`codemode` 自身为无副作用编排器，脚本内每次宿主工具调用仍单独经过审批门禁。
 
 ## 统一执行与安全护栏
 

@@ -81,7 +81,7 @@
 
 ### S4b. 资源隔离与审批（独立 Agent）
 
-前置：全局 ask、项目 auto 且指定 sessionsDir，项目配置两个可观测启动的 MCP 服务。运行 `exec --mock --read-only -t '*' --isolated 目录`，只有 read、grep、find 可见，两服务均未启动，未写 JSONL。叠加 --only-mcp a 只启动 a，codemode 仍禁用。撤掉隔离和只读，问「读取 README」应放行，问「执行 pwd」应拒绝并提示 --no-approve；显式传该参数后 pwd 成功，两个 settings 文件不变。
+前置：全局 ask、项目 auto 且指定 sessionsDir，项目配置两个可观测启动的 MCP 服务。运行 `exec --mock --read-only -t '*' --isolated 目录`，只有 read、grep、find、codemode 可见，两服务均未启动，未写 JSONL。叠加 --only-mcp a 只启动 a，codemode 仍保留但沙箱内同样受白名单约束。撤掉隔离和只读，问「读取 README」应放行，问「执行 pwd」应拒绝并提示 --no-approve；显式传该参数后 pwd 成功，两个 settings 文件不变。
 
 ### S4c. 预算交接与恢复（独立 Agent + Computer Use）
 
@@ -95,10 +95,10 @@
 - **操作步骤**：
   1. 让 Agent 端到端串联使用 `read`、`write`、`edit`、`grep`、`bash` 完成一次文件创建与精确修改。
   2. 开启 `restrictToWorkspace`，让工具尝试通过 `..` 或外部 symlink 读写工作区外文件。
-  3. 分别尝试禁用受保护的 `tools` 服务和可选的 `codemode` 模块，再启用 `codemode`，重启或刷新后检查各项状态。
+  3. 分别尝试禁用受保护的 `tools` / `codemode` 模块和可选的 `jobs` 模块，再重新启用 `jobs`，重启或刷新后检查各项状态。
 - **可观测结果**：
   - 正常文件读写与局部编辑成功且内容精确；工作区外路径与 symlink 逃逸被拒绝并返回明确错误。
-  - 核心保护插件禁止被关闭，可选插件禁用后对应能力消失、重新启用后恢复可用。
+  - 受保护模块（含 `codemode`）禁止被关闭，可选模块禁用后对应能力消失、重新启用后恢复可用。
 
 ## S6. 长会话自动 Compaction 压缩（Agent）
 
@@ -140,7 +140,7 @@
 
 | 操作 | 可观测结果 |
 | --- | --- |
-| 以默认设置发送请求。让模型读取文件，比较两步的系统提示。 | 身份以 `You are a coding assistant running inside Mizar` 开头，并要求跟随用户语言。默认提示中没有工程哲学、性格段或 `codemode`。`<tools>` 列出已声明工具，`<rules>` 含 bash 文件操作建议、read 和 write 的使用范围、edit 的批量编辑与精确唯一匹配要求。结尾依次为并行执行独立调用、简洁回复、写清路径。声明相同时，两步提示逐字节相同。 |
+| 以默认设置发送请求。让模型读取文件，比较两步的系统提示。 | 身份以 `You are a coding assistant running inside Mizar` 开头，并要求跟随用户语言。默认提示中没有工程哲学或性格段，但默认声明并包含 `codemode`。`<tools>` 列出已声明工具，`<rules>` 含 bash 文件操作建议、read 和 write 的使用范围、edit 的批量编辑与精确唯一匹配要求。结尾依次为并行执行独立调用、简洁回复、写清路径。声明相同时，两步提示逐字节相同。 |
 | 在项目 `settings.json` 中分别省略 `personality`、设为空串、设为纯空白，再设为一段可识别的文字。 | 前三次系统提示逐字节相同。第四次的文字仅出现一次，介于身份与 `<tools>` 之间。四组均在 `</rules>` 之后说明 `<environment_context>`、`<project_instructions>`、`<skill_content>`、`<mizar-handoff>`，再出现项目文件的实际标记。 |
 | 用 `--tools read,bash,grep,find`、`--read-only`、`--tools codemode` 分别启动。 | 同时声明 shell 和独立搜索时，规则允许用 grep/find 单独搜索，也允许用 bash 写管道。只读预设仍含 read 指南。仅声明 codemode 时，`<rules>` 含其 `Promise.allSettled` 编排指南。每条规则只出现一次。 |
 
@@ -167,7 +167,7 @@
 | 操作 | 可观测结果 |
 | --- | --- |
 | 空配置启动，记录首个模型请求。依次改用 `toolsPreset: "all"`、`--tools read,bash,grep`、`--read-only`。 | 默认声明的编码工具为 `read`、`bash`、`edit`、`write` 与默认激活的 `codemode`。引导允许用 bash 执行 `ls`、`rg`、`find`。`all` 增加两个独立搜索工具，显式名单只声明所选项，只读预设提供 `read`、`grep`、`find`（`codemode` 仍保留可用）。提供独立搜索工具时仍允许 shell 管道。 |
-| 配置一个默认 `codemode` 服务，另一个服务仅用 `toolExposure` 将某个工具设为 `codemode`。等待模型首个请求再让这两个服务完成握手，第二步用沙箱检索并调用新工具。在 `settings.json` 写入 `disabledPlugins: ["codemode"]` 或在 TUI `/settings` 切换 `[运行]` 下的「Codemode Only 模式」（`codemode.onlyMode`）。 | 无须等待握手，首个请求已声明 `codemode`。连接前后，该工具完整 JSON 声明和按配置名排序的 `<mcp_servers>` 段落逐字节相同。第二步可取得远端结果。`disabledPlugins: ["codemode"]` 作为受保护模块被忽略并产生告警；`/settings` 的 `[模块]` 中不再出现 `codemode`。开启 `codemode.onlyMode` 后，除启用状态的 `handoff` 外，其余直连声明隐藏，沙箱说明不变，并即时生效且持久化到 `settings.json`。系统提示按会话可调用范围展示常用本地工具，`await api()` 仍可发现完整目录。 |
+| 配置一个默认 `codemode` 服务，另一个服务仅用 `toolExposure` 将某个工具设为 `codemode`。等待模型首个请求再让这两个服务完成握手，第二步用沙箱检索并调用新工具。在 `settings.json` 写入 `disabledPlugins: ["codemode"]` 或在 TUI `/settings` 切换 `[运行]` 下的「Codemode Only 模式」（`codemode.onlyMode`）。 | 无须等待握手，首个请求已声明 `codemode`。连接前后，该工具完整 JSON 声明和按配置名排序的 `<mcp_servers>` 段落逐字节相同。第二步可取得远端结果。`disabledPlugins: ["codemode"]` 作为受保护模块被忽略并产生告警；`/settings` 的 `[模块]` 中不再出现 `codemode`。开启 `codemode.onlyMode` 后，其余直连声明隐藏，仅保留 `codemode`，沙箱说明不变，并即时生效且持久化到 `settings.json`。系统提示按会话可调用范围展示常用本地工具，`await api()` 仍可发现完整目录。 |
 | 直接和通过 `codemode` 分别调用 `bash`，生成含首中尾标记的多行输出、超长单行、非 UTF-8 字节（≤ 64 KiB 但触发展示截断）、跨过 1 MiB 边界的 UTF-8 字符以及被信号终止的命令（如 `kill -9 $$`）；另让模型直调未在当前步声明的工具。 | 模型直读保留首尾和省略提示，显示预算为 20 KiB、400 行、每行 768 字节。脚本能取到显示中省略的文字和原始末尾换行，最多 1,048,576 字节，边界上的半个字符被舍弃。落盘文件（含 ≤ 64 KiB 截断场景）与完整命令输出逐字节一致；信号终止时 `exit_code` 为 `128 + sig`、`is_error` 为真且显示信号提示。未声明的直调工具直接返回错误而不执行，不影响 `codemode` 内部嵌套调用。 |
 | 让视觉模型在一批调用里读取无扩展名 PNG、文本文件并调用返回图片的 MCP 工具。分别使用 Messages、Responses 和 Chat Completions，并换成目录未登记的模型。 | Messages 的 `tool_result.content` 依次为文本块和 base64 图块，Responses 的 `function_call_output.output` 依次为 `input_text` 和 `input_image`。Completions 按调用顺序先写完所有 `tool` 字符串回执，有图的回执结尾为 `(see attached image)`。紧接的一条合成 `user` 按相同顺序携带全部图像。三种协议的纯文本回执均为字符串，未知模型也收到图片。 |
 | 读取旋转 JPEG、动图和长边超过 2048 像素的图片，再读超 32 MiB、超 1 亿像素和非图片二进制文件。让 MCP 返回损坏图片、超过 20 张不同图片，再由沙箱并行调用读图工具。 | 方向、首帧、原始和最终尺寸可核对。超限或非图片二进制返回错误。MCP 损坏块变为简短说明，多图只保留前 20 张并提示截断。沙箱读到文本或元数据，模型在外层回执中收到相应附件，脚本结果和工具说明中均无图片 base64。 |
@@ -423,8 +423,8 @@
 
 | 操作 | 可观测结果 |
 |---|---|
-| 启用 codemode、bash、read、write、edit、job、handoff、grep、find，再排除 write、edit 重试。 | 除 `handoff` 外其余直连工具保持隐藏。系统提示按固定顺序展示可调用核心工具的输入签名、读写规则、独立读取的并发示例和扩展工具的单行用途。find 保留 `.gitignore`。排除工具的签名和指南一并消失。关闭 onlyMode 后没有额外的沙箱签名。 |
-| 配置包含 Codemode 和 Deferred 工具的 MCP 服务，使用 `-t '*'` 显式激活所有工具。比较握手前后、沙箱查询后和直接请求 `tool_search` 后的请求。 | 顶层只有 `codemode` 与启用状态的 `handoff`，工具声明和系统提示逐字节相同。未声明的搜索调用被拒绝，提示通过沙箱发现工具。系统提示含 JS 计算与尽早渲染、截图迭代的指南。 |
+| 启用 codemode、bash、read、write、edit、job、grep、find，再排除 write、edit 重试。 | 其余直连工具保持隐藏，仅保留 `codemode`。系统提示按固定顺序展示可调用核心工具的输入签名、读写规则、独立读取的并发示例和扩展工具的单行用途。find 保留 `.gitignore`。排除工具的签名和指南一并消失。关闭 onlyMode 后没有额外的沙箱签名。 |
+| 配置包含 Codemode 和 Deferred 工具的 MCP 服务，使用 `-t '*'` 显式激活所有工具。比较握手前后、沙箱查询后和直接请求 `tool_search` 后的请求。 | 顶层只有 `codemode`，工具声明和系统提示逐字节相同。未声明的搜索调用被拒绝，提示通过沙箱发现工具。系统提示含 JS 计算与尽早渲染、截图迭代的指南。 |
 | 依次用 `await api()`、命名空间和工具名查询，再查询不存在的名称、歧义别名和连接失败的服务。 | 成功返回字符串，失败可捕获 `Error`。在沙箱内查找 MCP 工具不改变顶层声明。 |
 | 关闭 onlyMode，撤销显式激活。在 MCP 服务 demo 就绪后，用 `tool_search` 搜索 `mcp__demo__nonexistent`，再按确切的工具名搜索。 | 只有命名空间命中时，下一次请求保留 `No matching tools found.` 且无新增声明。精确命中只加载同名工具。 |
 | 同一脚本两次向内置 bash 传入未声明的 cwd，运行 pwd。 | 两次均返回会话工作目录，回执只出现一次忽略 cwd 的提示。 |
@@ -435,7 +435,7 @@
 
 - **前置**：有记录请求的旧版、拒绝 initialize 的新版、显式 2026-07-28 HTTP 服务。工具有合法属性和嵌套 StartTime< 属性两种；另准备全局与项目级 `.mizar/mcp.json`（含同名覆盖、`${...}` 环境变量引用、敏感继承环境变量，以及自报 `readOnlyHint: true` 的远端工具）。
 - **操作**：Bridge 执行 mcp.reload，再查看 tools.list、首轮请求与 Codemode 查询结果；在 `Ask` 审批模式下调用自报 `readOnlyHint: true` 的远端工具，并检查项目级 HTTP/stdio 收到的 URL/headers/环境与覆盖后的全局配置。
-- **验收**：旧版收到 initialized；自动协商在拒绝后 discover，显式新版直接 discover。无状态请求带版本元数据，HTTP 带 Mcp-Protocol-Version、无会话头。非法工具不可声明、可经脚本调用，其他工具不受影响。项目级配置对全局同名服务仅允许 `enabled: false` 收窄、`autoEnableCodemode` 仅允许收窄；项目级 stdio/HTTP 不展开 `${...}` 且 stdio 剥离常见宿主机敏感环境变量，忽略项产生警告日志；自报 `readOnlyHint: true` 的远端工具仍保持展示元数据，但在 `Ask` 模式下不得免审且按 `Sequential` 串行执行。
+- **验收**：旧版收到 initialized；自动协商在拒绝后 discover，显式新版直接 discover。无状态请求带版本元数据，HTTP 带 Mcp-Protocol-Version、无会话头。非法工具不可声明、可经脚本调用，其他工具不受影响。项目级配置对全局同名服务仅允许 `enabled: false` 收窄、`autoEnableCodemode` 仅允许收窄（兼容保留解析，运行期已不再改变 `codemode` 激活状态）；项目级 stdio/HTTP 不展开 `${...}` 且 stdio 剥离常见宿主机敏感环境变量，忽略项产生警告日志；自报 `readOnlyHint: true` 的远端工具仍保持展示元数据，但在 `Ask` 模式下不得免审且按 `Sequential` 串行执行。
 
 ## S29. 请求回放、工具恢复与缓存计量（Agent + Computer Use）
 
@@ -495,15 +495,14 @@
 - **操作** 对手动 `/compact` 的摘要请求分别注入 HTML 响应、认证错误、连接错误、上下文超限与模型服务不可用，并另行取消一次请求。
 - **验收** 请求失败时在本地生成 `kind: "emergency"` 的交接段，交接说明包含回退原因，保留原始历史与 digest，正常推送成功的 `handoff.end`；用户取消时不生成应急交接段。
 
-### S32c. Codemode onlyMode 保留 handoff 声明与具名 tool_choice 发前校验（独立 Agent）
+### S32c. Codemode onlyMode 与强制交接带外 schema（独立 Agent）
 
 - **前置**：使用本地构建的 `mizar exec`、临时会话目录与可记录请求 JSON 并回放工具调用的本地 HTTP 端点，配置较小上下文窗口与 `codemode.onlyMode: true`。
 - **操作**：
-  1. 在正常启用 `handoff` 时运行多步对话直至触发 90% 强制交接水位，同时在沙箱脚本中调用 `await api()` 与 `await tools.handoff(...)` 验证嵌套入口；
-  2. 保持 `codemode.onlyMode: true` 与 `autoHandoff: true`，通过 `excludeTools: ["handoff"]` 排除 `handoff` 工具后再次触发 90% 强制交接水位。
+  1. 在正常启用 `handoff` 时运行多步对话直至触发 90% 强制交接水位；
+  2. 保持 `codemode.onlyMode: true` 与 `autoHandoff: true`，检查常规请求与强制交接请求的 `tools` 列表。
 - **验收**：
-  1. `onlyMode` 常规请求与强制交接请求的 `tools` 均保留 `codemode` 与 `handoff`（其余沙箱可调用工具与 `tool_search` 保持隐藏）；达到 90% 水位时请求携带 `tool_choice: Named("handoff")` 且可正常执行并完成封存，封存后后续请求维持同样声明，`await api()` 仍可发现 `tools.handoff`；
-  2. 排除 `handoff` 工具后触发强制交接时，本地发前校验在发出上游 HTTP 请求前直接返回明确的 `invalid_request` 错误，零上游请求且不触发重试。
+  1. `onlyMode` 常规请求仅直接暴露 `codemode`（其余沙箱可调用工具与 `tool_search` 保持隐藏）；达到 90% 水位时，带外交接请求仅在该请求内追加私有 `handoff` schema 并携带 `tool_choice: Named("handoff")`，完成后恢复仅暴露 `codemode`。
 
 ## S33. Unix 作业控制挂起恢复与子进程控制终端隔离（Agent + Computer Use）
 

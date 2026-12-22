@@ -62,8 +62,8 @@ Mizar 通过三条独立防线管理执行边界：**工作区路径锁（`restr
 
 | 使用场景 | 推荐命令 / 配置 | 防御效果 |
 | :--- | :--- | :--- |
-| **陌生开源仓库审计** | `mizar --approve -C /path/to/repo` + `restrictToWorkspace: true` | 文件工具锁死在仓库内，所有修改、`bash` 与 `codemode` 均需逐次确认 |
-| **零写入 Code Review** | `mizar --read-only -C /path/to/repo` | 仅保留 `read` / `grep` / `find` / `handoff`，不装配任何写入、Shell 与默认 MCP |
+| **陌生开源仓库审计** | `mizar --approve -C /path/to/repo` + `restrictToWorkspace: true` | 文件工具锁死在仓库内，所有修改、`bash` 及 `codemode` 内的副作用调用均需逐次确认 |
+| **零写入 Code Review** | `mizar --read-only -C /path/to/repo` | 仅保留 `read` / `grep` / `find` 与无副作用编排器 `codemode`，不装配任何写入、Shell 与默认 MCP |
 | **允许改代码但禁用 Shell** | `"restrictToWorkspace": true, "excludeTools": ["bash"]` | 保留文件编辑与 40 跳软链防护，彻底消除 Shell 越界通道 |
 | **屏蔽高危 MCP 工具** | `"excludeTools": ["mcp__prod__*", "*_drop_*"]` | 命中通配符即降为 `Hidden`，在工具声明与 `codemode` 沙箱两端彻底不可见 |
 | **一次性干净沙盒** | `mizar --isolated --no-persist -C /tmp/sandbox` | 跳过 `~/.mizar` 全局配置与工具，且不在磁盘留下任何会话历史 |

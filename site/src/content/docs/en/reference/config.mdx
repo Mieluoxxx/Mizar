@@ -133,13 +133,13 @@ All JSON keys use **camelCase**:
 | `restrictToWorkspace` | `boolean` | `false` | Scope built-in file tools to canonical workspace tree (**does NOT restrict `bash`**) |
 | `sessionsDir` | `string` | `~/.mizar/sessions` | JSONL sessions directory; `"none"`, `"off"`, or `"memory"` disables disk persistence |
 
-### `codemode` — On-Demand QuickJS Sandbox
+### `codemode` — Built-In QuickJS Sandbox
 
 `codemode` is always enabled as a protected built-in module; `codemode.enabled` and `disabledPlugins: ["codemode"]` are no longer supported:
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `codemode.onlyMode` | `boolean` | `false` | Hide `tool_search` and sandbox-callable tools (except builtin `handoff`) from top-level declarations, including activated MCP tools |
+| `codemode.onlyMode` | `boolean` | `false` | Hide `tool_search` and sandbox-callable tools from top-level declarations, exposing only `codemode` (auto-handoff and `/compact` run independently) |
 | `codemode.maxWorkers` | `number` | `2` | Process-wide QuickJS concurrency cap; `MIZAR_CODEMODE_MAX_WORKERS` takes precedence. |
 | `codemode.timeoutMs` | `number` | `120000` | QuickJS execution timeout in milliseconds |
 
@@ -271,11 +271,11 @@ EOF
 
 ## Complete `disabledPlugins` IDs
 
-### 1. Optional Built-In Cordis Modules (12 IDs)
+### 1. Optional Built-In Cordis Modules (11 IDs)
 
 Can be toggled at startup via `settings.json` or live in `/settings`:
 
-`model-prompts`, `handoff`, `jobs`, `tools-coding`, `tool-search`, `codemode`, `mcp`, `skills`, `instructions`, `session-title`, `trajectory`, `repeat-guard`
+`model-prompts`, `handoff`, `jobs`, `tools-coding`, `tool-search`, `mcp`, `skills`, `instructions`, `session-title`, `trajectory`, `repeat-guard`
 
 > Note: `mizar-model-prompts` bundles official defaults (e.g. `deepseek.md`, updated via `mizar update`) and overlays `$MIZAR_HOME/prompt/<id>.md` (non-empty same-name files override built-ins; empty files mask them; loaded once at startup with no hot reload, injected at `order = 10` via boundary-prefix longest-match override). See [Static Prompts & Instructions](/en/context/).
 
@@ -285,11 +285,11 @@ Controlled by `mizar-client` and `mizar-tui` (`"tui"` cascades to all `tui-*` UI
 
 `subagent`, `schedule`, `file-mentions`, `local-bash`, `approval-gate`, `tui`, `tui-emphasis`, `tui-side-panel`, `tui-timeline-rail`, `tui-trajectory-view`, `tui-selection`, `tui-clipboard`
 
-### 3. Protected Core Services (6 IDs — Cannot Be Disabled)
+### 3. Protected Core Modules (7 IDs — Cannot Be Disabled)
 
 Protected by Gate 2 inside `SpinePlugins`:
 
-`llm`, `sessions`, `tools`, `systemPrompt`, `agentLoop`, `spinePlugins`
+`llm`, `sessions`, `tools`, `systemPrompt`, `agentLoop`, `spinePlugins`, `codemode`
 
 ## Complete `mcp.json` Schema
 

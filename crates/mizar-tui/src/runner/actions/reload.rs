@@ -248,9 +248,6 @@ impl ActionCtx<'_> {
 
         self.apply_tool_runtime_settings(&resolved, loaded, summary, warnings)
             .await;
-        if let Some(manager) = self.ctx.get::<McpManager>("mcp") {
-            manager.set_auto_enable_codemode(resolved.auto_enable_codemode);
-        }
         *self.config.inherited_disabled_plugins.write().unwrap() =
             loaded.inherited_disabled_plugins.clone();
     }

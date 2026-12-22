@@ -324,6 +324,8 @@ impl Plugin for AgentSpinePlugin {
                 specs.push(ModuleSpec::Handoff(handoff_cfg));
             }
 
+            #[cfg_attr(not(feature = "coding"), allow(unused_mut))]
+            let mut codemode_mounted = false;
             #[cfg(feature = "coding")]
             if let AgentToolsMode::Coding {
                 coding,
@@ -335,6 +337,7 @@ impl Plugin for AgentSpinePlugin {
             } = config.tools_mode
             {
                 ctx.try_plugin(CodemodePlugin, codemode)?;
+                codemode_mounted = true;
                 let mut jobs_cfg = config.jobs.unwrap_or_else(|| mizar_jobs::JobsConfig {
                     enabled: false,
                     ..Default::default()
@@ -376,7 +379,12 @@ impl Plugin for AgentSpinePlugin {
             }
 
             specs.retain(|spec| !config.blocked_modules.contains(&spec.meta().0));
-            let controller = SpinePlugins::initialize(ctx.clone(), specs, config.disabled_plugins)?;
+            let controller = SpinePlugins::initialize(
+                ctx.clone(),
+                specs,
+                config.disabled_plugins,
+                codemode_mounted,
+            )?;
             ctx.provide(SERVICE_SPINE_PLUGINS, controller)?;
             Ok(None)
         })

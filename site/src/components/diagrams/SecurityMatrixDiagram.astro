@@ -110,7 +110,7 @@ const isEn = locale === 'en';
       <text x="473" y="270" font-size="9.5" font-weight="700" text-anchor="end" fill="var(--link)">SUPERVISED</text>
 
       <text x="181" y="302" font-size={isEn ? 9.5 : 10} fill="var(--grey-11)">{isEn ? '✓ read / grep / find run silently (read-only)' : '✓ read / grep / find 只读工具静默免审'}</text>
-      <text x="181" y="323" font-size={isEn ? 9.5 : 10} fill="var(--grey-10)">{isEn ? '✓ Writes, bash & codemode require approval' : '✓ 写操作与 bash / codemode 弹窗审批'}</text>
+      <text x="181" y="323" font-size={isEn ? 9.5 : 10} fill="var(--grey-10)">{isEn ? '✓ Writes, bash & mutating nested calls require approval' : '✓ 写操作、bash 及嵌套副作用调用弹窗审批'}</text>
       <text x="181" y="344" font-size={isEn ? 9.5 : 10} fill="var(--grey-9)">{isEn ? '• Allows supervised multi-repo workflows' : '• 允许受控的跨工作区引用与多仓协同'}</text>
       <rect x="181" y="360" width="288" height="30" fill="var(--code-mark-tint)" stroke="var(--link)" stroke-width="0.9" />
       <text x="325" y="379" font-size="9.5" font-weight="600" text-anchor="middle" fill="var(--link)">{isEn ? 'mizar --approve (confirm every write & cmd)' : 'mizar --approve（人工确认每步写入与命令）'}</text>

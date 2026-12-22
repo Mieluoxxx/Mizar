@@ -182,7 +182,6 @@ pub struct ResolvedToolSettings {
     pub exclude_tools: Vec<String>,
     pub enable_tools: Vec<String>,
     pub read_only: bool,
-    pub auto_enable_codemode: bool,
 }
 
 pub fn resolve_tool_settings(
@@ -247,7 +246,6 @@ pub fn resolve_tool_settings(
         exclude_tools,
         enable_tools,
         read_only,
-        auto_enable_codemode: true,
     }
 }
 
@@ -261,7 +259,6 @@ fn apply_resources(spine: &mut AgentSpineConfig, loaded: &LoadedMizarConfig, opt
             mcp.only_servers = Some(opts.only_mcp.clone());
         }
         coding.preset = resolved.preset;
-        mcp.auto_enable_codemode = resolved.auto_enable_codemode;
     }
     spine.include_tools = resolved.include_tools;
     spine.exclude_tools = resolved.exclude_tools;

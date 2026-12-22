@@ -67,21 +67,21 @@ impl CodemodeRuntime {
         }
     }
 
-    fn adjust_workers(&self, previous: usize, next: usize) {
-        if next > previous {
-            self.worker_sem.add_permits(next - previous);
-        } else if next < previous {
-            self.worker_sem.forget_permits(previous - next);
-        }
-        *self.worker_limit.lock().unwrap() = next;
-    }
-
     pub fn update_config(&self, next: CodemodeConfig) -> bool {
         let prev_timeout = self.timeout_ms.swap(next.timeout_ms, Ordering::Relaxed);
         let prev_only = self.only_mode.swap(next.only_mode, Ordering::Relaxed);
-        let prev_limit = *self.worker_limit.lock().unwrap();
         let next_limit = effective_worker_limit(&next);
-        self.adjust_workers(prev_limit, next_limit);
+        let prev_limit = {
+            let mut limit = self.worker_limit.lock().unwrap();
+            let prev = *limit;
+            if next_limit > prev {
+                self.worker_sem.add_permits(next_limit - prev);
+            } else if next_limit < prev {
+                self.worker_sem.forget_permits(prev - next_limit);
+            }
+            *limit = next_limit;
+            prev
+        };
         if prev_only != next.only_mode {
             self.tools.invalidate_declarations();
         }
@@ -128,7 +128,14 @@ fn register_codemode_tool(
     .with_exposure(ToolExposure::ModelOnly)
     .with_default_active(true)
     .with_execution_mode(ToolExecutionMode::Sequential)
-    .with_annotations(ToolAnnotations::default())
+    // Pure in-memory QuickJS orchestrator: no direct fs/network/process side effects.
+    // Every host action goes through execute_nested() and is gated by approval hooks.
+    .with_annotations(ToolAnnotations {
+        read_only: true,
+        destructive: false,
+        idempotent: false,
+        open_world: false,
+    })
     .with_prepare_loadout(move |loadout| {
         Some(prepare_codemode_loadout(
             loadout,

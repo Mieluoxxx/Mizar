@@ -419,6 +419,7 @@ pub struct SpinePlugins {
     ctx: Context,
     slots: Mutex<Vec<ModuleSlot>>,
     startup_errors: Vec<String>,
+    codemode_mounted: bool,
     op_lock: AsyncMutex<()>,
 }
 
@@ -427,6 +428,7 @@ impl SpinePlugins {
         ctx: Context,
         specs: Vec<ModuleSpec>,
         raw_disabled: Vec<String>,
+        codemode_mounted: bool,
     ) -> Result<Arc<Self>, CordisError> {
         let normalized_disabled = normalize_disabled_plugins(raw_disabled);
         let available_ids: HashSet<&str> = specs.iter().map(|s| s.meta().0).collect();
@@ -436,10 +438,13 @@ impl SpinePlugins {
 
         for id in normalized_disabled {
             if is_protected_module_id(&id) {
-                let msg =
-                    format!("核心受保护模块 `{id}` 禁止禁用，已忽略 disabledPlugins 中的屏蔽项");
-                logger.warn(msg.clone());
-                startup_errors.push(msg);
+                if id != "codemode" || codemode_mounted {
+                    let msg = format!(
+                        "核心受保护模块 `{id}` 禁止禁用，已忽略 disabledPlugins 中的屏蔽项"
+                    );
+                    logger.warn(msg.clone());
+                    startup_errors.push(msg);
+                }
             } else if available_ids.contains(id.as_str()) {
                 disabled_set.insert(id);
             } else if !is_known_optional_id(&id) && !KNOWN_HOST_EXTENSION_IDS.contains(&id.as_str())
@@ -465,8 +470,13 @@ impl SpinePlugins {
             ctx,
             slots: Mutex::new(slots),
             startup_errors,
+            codemode_mounted,
             op_lock: AsyncMutex::new(()),
         }))
+    }
+
+    fn is_protected_mounted(&self, id: &str) -> bool {
+        id != "codemode" || self.codemode_mounted
     }
 
     pub fn startup_errors(&self) -> Vec<String> {
@@ -476,6 +486,7 @@ impl SpinePlugins {
     pub fn list(&self) -> Vec<SpineModuleStatus> {
         let mut out: Vec<SpineModuleStatus> = PROTECTED_MODULES
             .iter()
+            .filter(|(pid, _, _)| self.is_protected_mounted(pid))
             .map(|&m| module_status(m, true, true))
             .collect();
         let slots = self.slots.lock().unwrap();
@@ -490,7 +501,9 @@ impl SpinePlugins {
 
     pub fn get(&self, id: &str) -> Option<SpineModuleStatus> {
         if let Some(&entry) = PROTECTED_MODULES.iter().find(|(pid, _, _)| *pid == id) {
-            return Some(module_status(entry, true, true));
+            return self
+                .is_protected_mounted(id)
+                .then(|| module_status(entry, true, true));
         }
         let slots = self.slots.lock().unwrap();
         slots.iter().find(|s| s.id() == id).map(ModuleSlot::status)
@@ -502,7 +515,7 @@ impl SpinePlugins {
 
     pub fn is_enabled(&self, id: &str) -> bool {
         if is_protected_module_id(id) {
-            return true;
+            return self.is_protected_mounted(id);
         }
         self.slots
             .lock()
