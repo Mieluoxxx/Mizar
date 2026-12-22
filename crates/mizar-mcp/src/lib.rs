@@ -503,31 +503,16 @@ impl McpManager {
         if self.is_closing_or_closed() {
             return;
         }
-        let (auto, section) = {
+        let section = {
             let config = self.config.lock().unwrap();
             let source_entries = self.source_entries.lock().unwrap();
             let assigned = self.assigned_namespaces.lock().unwrap();
-            let mut seen = std::collections::HashSet::new();
-            let auto = self.auto_enable_codemode.load(Ordering::SeqCst)
-                && config.auto_enable_codemode
-                && config
-                    .entries
-                    .iter()
-                    .chain(source_entries.values().flat_map(|v| v.iter()))
-                    .any(|s| {
-                        seen.insert(s.name.as_str())
-                            && s.config.enabled
-                            && s.config.uses_exposure(McpExposure::Codemode)
-                    });
-            let section = Self::render_servers_section_for(&config, &source_entries, &assigned);
-            (auto, section)
+            Self::render_servers_section_for(&config, &source_entries, &assigned)
         };
         *self.servers_section.write().unwrap() = section;
-        if let Ok(tools) = self.ctx.tools() {
-            tools.set_auto_default_active("codemode", auto.then_some(true));
-        }
     }
 
+    /// Retained for compatibility; `codemode` is now always active by default.
     pub fn set_auto_enable_codemode(&self, enabled: bool) {
         self.auto_enable_codemode.store(enabled, Ordering::SeqCst);
     }
@@ -1133,7 +1118,6 @@ impl McpManager {
             for (server, publisher) in &old_publishers {
                 tools.unpublish_namespace(&self.namespace_for(server), publisher);
             }
-            tools.set_auto_default_active("codemode", None);
         }
         self.ready_notify.notify_waiters();
         let _connect_guard = self.connect_lock.lock().await;

@@ -45,7 +45,7 @@ Interactive prompts offer four choices:
 4. **Deny with reason**: abort execution and feed your constraint text directly back to the model so it can adjust its plan.
 
 <Callout type="note" title="Local ! / !! Commands & Read-Only Exceptions">
-  Commands prefixed with <code>!</code> or <code>!!</code> in the TUI input are executed explicitly by the user and bypass the approval gate. <code>--read-only</code> disables <code>codemode</code> and default MCP servers, though passing an explicit <code>--only-mcp &lt;server&gt;</code> still loads tools from the selected server.
+  Commands prefixed with <code>!</code> or <code>!!</code> in the TUI input are executed explicitly by the user and bypass the approval gate. <code>--read-only</code> disables write tools and default MCP servers while keeping <code>codemode</code> available (still constrained by the read-only allowlist inside the sandbox); passing an explicit <code>--only-mcp &lt;server&gt;</code> still loads tools from the selected server.
 </Callout>
 
 ## Multi-Session Isolation & Secret Scrubbing

@@ -15,8 +15,6 @@ use cordis::{Context, CordisError, Fiber};
 use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
 
-#[cfg(feature = "coding")]
-use mizar_codemode::{CodemodeConfig, CodemodePlugin};
 #[cfg(feature = "handoff")]
 use mizar_handoff::{HandoffConfig, HandoffRuntime};
 #[cfg(feature = "hooks")]
@@ -80,13 +78,17 @@ const PROTECTED_MODULES: &[(&str, &str, &str)] = &[
         "模块控制器",
         "管理内置 Cordis 模块热启停与自保护策略（核心内核服务）",
     ),
+    (
+        "codemode",
+        "脚本执行沙箱",
+        "默认内置的 QuickJS 沙箱工具编排运行时（核心受保护模块）",
+    ),
 ];
 
 const KNOWN_OPTIONAL_IDS: &[&str] = &[
     "jobs",
     "tools-coding",
     "tool-search",
-    "codemode",
     "mcp",
     "skills",
     "instructions",
@@ -150,8 +152,6 @@ pub(crate) enum ModuleSpec {
     #[cfg(feature = "coding")]
     ToolSearch(ToolSearchConfig),
     #[cfg(feature = "coding")]
-    Codemode(CodemodeConfig),
-    #[cfg(feature = "coding")]
     Mcp(McpPluginConfig),
     #[cfg(feature = "coding")]
     Skills(SkillsConfig),
@@ -189,12 +189,6 @@ impl ModuleSpec {
                 "tool-search",
                 "延迟工具检索",
                 "按需检索与激活延迟工具及 MCP 工具 (tool_search)",
-            ),
-            #[cfg(feature = "coding")]
-            Self::Codemode(_) => (
-                "codemode",
-                "脚本执行沙箱",
-                "按需通过 QuickJS 沙箱编排工具调用",
             ),
             #[cfg(feature = "coding")]
             Self::Mcp(_) => (
@@ -321,8 +315,6 @@ fn mount_module_spawn(ctx: &Context, spec: &ModuleSpec) -> Result<Vec<Fiber>, Co
         }
         #[cfg(feature = "coding")]
         ModuleSpec::ToolSearch(ref cfg) => Ok(vec![ctx.try_plugin(ToolSearchPlugin, cfg.clone())?]),
-        #[cfg(feature = "coding")]
-        ModuleSpec::Codemode(ref cfg) => Ok(vec![ctx.try_plugin(CodemodePlugin, cfg.clone())?]),
         #[cfg(feature = "coding")]
         ModuleSpec::Mcp(ref cfg) => Ok(vec![ctx.try_plugin(McpManager::plugin(), cfg.clone())?]),
         #[cfg(feature = "coding")]

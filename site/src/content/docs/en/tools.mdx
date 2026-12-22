@@ -49,7 +49,7 @@ Connecting multiple MCP servers can easily introduce dozens or hundreds of tools
 
 <DiagramEmbed
   id="tool-exposure"
-  caption="FIG 02: Five-tier ToolExposure matrix, on-demand QuickJS codemode sandbox, and lazy BM25 MCP tool search."
+  caption="FIG 02: Five-tier ToolExposure matrix, built-in QuickJS codemode sandbox, and lazy BM25 MCP tool search."
 />
 
 ### Five-Tier Exposure (`ToolExposure`)
@@ -72,7 +72,7 @@ When searchable `Codemode` / `Deferred` tools exist and `toolSearch.autoEnable` 
 
 ### QuickJS Sandbox (`codemode`)
 
-`codemode` stays **dormant by default** and activates only when an enabled MCP server uses `codemode` exposure, when `codemode.enabled: true` / `onlyMode: true` is set, or when `--tools codemode` is passed. Set `codemode.enabled: false` or add `"codemode"` to `disabledPlugins` to disable it completely.
+`codemode` is **always active by default** as a protected built-in module (`codemode.enabled` and `disabledPlugins: ["codemode"]` are no longer supported); set `codemode.onlyMode: true` to hide top-level declarations for other sandbox-callable tools.
 
 Inside `codemode`, the model can batch multiple tool calls in parallel, filter large payloads in memory, and return only concise results:
 

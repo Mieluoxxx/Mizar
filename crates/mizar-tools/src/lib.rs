@@ -1377,6 +1377,13 @@ impl ToolRuntime {
         self.state.lock().unwrap().policy_version
     }
 
+    pub fn invalidate_declarations(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.policy_changed();
+        drop(st);
+        self.ctx.emit(EVENT_TOOLS_CHANGE, ());
+    }
+
     pub fn catalog(&self) -> Arc<ToolCatalog> {
         self.state.lock().unwrap().catalog()
     }

@@ -8,6 +8,7 @@ use mizar_agent_spine::{
 use mizar_client_core::{
     ApprovalMode, InteractionMode, NoticeLevel, SettingEntry, SettingItemKind,
 };
+use mizar_codemode::{CodemodeRuntime, SERVICE_CODEMODE};
 use mizar_llm::ReasoningEffort;
 use mizar_session_title::{SessionTitleContextExt, parse_model_ref};
 
@@ -283,6 +284,19 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
         ),
     ];
 
+    if let Some(cm) = ctx.get::<CodemodeRuntime>(SERVICE_CODEMODE) {
+        items.push(toggle_entry(
+            "codemode.onlyMode",
+            ui_text("运行", "Run"),
+            ui_text("Codemode Only 模式", "Codemode only mode"),
+            ui_text(
+                "仅向模型暴露 codemode 工具（保留 handoff），其余工具经脚本按需调用",
+                "Expose only codemode (plus handoff); call other tools from scripts",
+            ),
+            cm.only_mode(),
+        ));
+    }
+
     if let Ok(hf) = ctx.handoff() {
         let cfg = hf.config();
         let (idle_seal_options, idle_seal_current) =
@@ -388,7 +402,6 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
                 let description = match module.id.as_str() {
                     "tools-coding" => "Built-in file and shell tools",
                     "tool-search" => "Discover and activate tools on demand",
-                    "codemode" => "Run tool workflows in QuickJS",
                     "mcp" => "Connect external MCP servers",
                     "skills" => "Discover global and project skills",
                     "instructions" => "Load AGENTS.md and CLAUDE.md",
@@ -512,7 +525,11 @@ pub async fn toggle_spine_module(
 }
 
 pub fn apply_runtime_setting_change(ctx: &Context, key: &str, value: &str) {
-    if key.starts_with("handoff.")
+    if key == "codemode.onlyMode"
+        && let Some(cm) = ctx.get::<CodemodeRuntime>(SERVICE_CODEMODE)
+    {
+        cm.set_only_mode(value == "true");
+    } else if key.starts_with("handoff.")
         && let Ok(hf) = ctx.handoff()
     {
         let flag = value == "true";
@@ -623,6 +640,9 @@ pub fn persist_setting_change_to(path: &Path, key: &str, value: &str) -> Result<
                     &key["ui.".len()..],
                     Value::Bool(value == "true"),
                 );
+            }
+            "codemode.onlyMode" => {
+                upsert_nested_json(root, "codemode", "onlyMode", Value::Bool(value == "true"));
             }
             "handoff.maxContextTokens" => match parse_max_context_tokens_label(value) {
                 Some(cap) => upsert_nested_json(root, "handoff", "maxContextTokens", cap.into()),

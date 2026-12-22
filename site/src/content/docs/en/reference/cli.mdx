@@ -50,11 +50,11 @@ The single `mizar` binary exposes six entry points backed by the same configurat
 | Flag | Value / Default | Description |
 | :--- | :--- | :--- |
 | `--minimal` | Flag | Use the default `MinimalCoding` preset (mutually exclusive with `--read-only`) |
-| `--read-only` | Flag | Expose only `read`, `grep`, `find`, `handoff`; omits `bash`, `write`, `edit`, `job`, `codemode`, and default MCP |
+| `--read-only` | Flag | Expose only `read`, `grep`, `find`, `codemode` (plus explicit `--only-mcp`); omits `bash`, `write`, `edit`, `job`, and default MCP |
 | `-t`, `--tools <csv>` | CSV / wildcards | Tool allowlist (repeatable) or relative delta (`+grep,-bash`; cannot mix styles) |
 | `-xt`, `--exclude-tools <csv>` | CSV / wildcards | Hide matching tools across both top-level declarations and `codemode` |
 | `--no-mcp` / `--only-mcp <csv>` | Mutually exclusive | Disable MCP or connect only selected servers (can add exceptions to `--read-only`) |
-| `--no-codemode` / `--no-skills` / `--no-mentions` | Flags | Disable QuickJS codemode, skill discovery, or `@path` expansion |
+| `--no-skills` / `--no-mentions` | Flags | Disable skill discovery or `@path` expansion |
 | `--no-instructions` | Flag | Skip startup `AGENTS.md` / `CLAUDE.md` discovery |
 | `--approve` / `--no-approve` | Mutually exclusive | One-shot approval override (not saved); `ask` prompts in TUI and denies mutations in `exec` |
 | `--isolated` | Flag | Skip `~/.mizar` globals and disable persistence (project settings still apply except `sessionsDir`) |

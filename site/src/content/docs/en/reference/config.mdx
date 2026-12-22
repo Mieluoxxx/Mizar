@@ -135,11 +135,10 @@ All JSON keys use **camelCase**:
 
 ### `codemode` — On-Demand QuickJS Sandbox
 
-`codemode` stays dormant by default and activates on demand when `--tools codemode`, `codemode.enabled: true`, `codemode.onlyMode: true`, or an enabled MCP server / `toolExposure` uses `codemode`. Set `enabled: false`, or add `"codemode"` to `disabledPlugins` / `excludeTools`, to disable it completely:
+`codemode` is always enabled as a protected built-in module; `codemode.enabled` and `disabledPlugins: ["codemode"]` are no longer supported:
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `codemode.enabled` | `boolean` | `null` (on-demand) | Explicit opt-in (`true`) or opt-out (`false`); defaults to `onlyMode` or static MCP config |
 | `codemode.onlyMode` | `boolean` | `false` | Hide `tool_search` and sandbox-callable tools (except builtin `handoff`) from top-level declarations, including activated MCP tools |
 | `codemode.maxWorkers` | `number` | `2` | Process-wide QuickJS concurrency cap; `MIZAR_CODEMODE_MAX_WORKERS` takes precedence. |
 | `codemode.timeoutMs` | `number` | `120000` | QuickJS execution timeout in milliseconds |
@@ -298,7 +297,7 @@ Loads `~/.mizar/mcp.json` and `<workspace>/.mizar/mcp.json`. Workspace entries t
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `autoEnableCodemode` | `boolean` | `true` | Top-level toggle: auto-activates `codemode` when any enabled server or override uses `codemode` |
+| `autoEnableCodemode` | `boolean` | `true` | Legacy compatibility field: `codemode` is always active and this toggle no longer changes activation |
 | `mcpServers.<name>.command` | `string` | `null` | Stdio executable path/name (mutually exclusive with `url`) |
 | `mcpServers.<name>.args` | `string[]` | `[]` | Stdio CLI arguments |
 | `mcpServers.<name>.env` | `Record<string, string>` | `{}` | Environment variables passed to stdio child |

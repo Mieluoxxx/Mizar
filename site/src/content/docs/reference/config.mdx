@@ -133,13 +133,12 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 | `restrictToWorkspace` | `boolean` | `false` | 限制内置文件工具只能访问当前工作区及规范化子路径（**不限制 `bash`**） |
 | `sessionsDir` | `string` | `~/.mizar/sessions` | JSONL 会话持久化目录；设为 `"none"` / `"off"` / `"memory"` 禁用磁盘持久化 |
 
-### `codemode` — 按需 QuickJS 沙箱编排
+### `codemode` — 内置 QuickJS 沙箱编排
 
-`codemode` 默认休眠（当 `--tools codemode`、`codemode.enabled: true`、`onlyMode: true` 或启用的 MCP 服务使用 `codemode` 暴露时激活）；设为 `enabled: false`、加入 `disabledPlugins: ["codemode"]` 或 `excludeTools: ["codemode"]` 可彻底禁用：
+`codemode` 默认常驻激活（受保护内置模块），不再支持 `codemode.enabled` 或 `disabledPlugins: ["codemode"]` 关闭：
 
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `codemode.enabled` | `boolean` | `null`（按需） | 显式开启（`true`）或关闭（`false`）；省略时由 `onlyMode` 与 MCP 静态配置按需决定 |
 | `codemode.onlyMode` | `boolean` | `false` | 隐藏 `tool_search` 和除内置 `handoff` 外所有沙箱可调用工具的顶层声明，包括已激活的 MCP 工具 |
 | `codemode.maxWorkers` | `number` | `2` | 全进程共享 QuickJS 并发上限，环境变量 `MIZAR_CODEMODE_MAX_WORKERS` 优先。 |
 | `codemode.timeoutMs` | `number` | `120000` | 单段 QuickJS 沙箱脚本的执行超时毫秒数 |
@@ -300,7 +299,7 @@ EOF
 
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `autoEnableCodemode` | `boolean` | `true` | 顶层字段：当存在启用的 `codemode` MCP 服务或工具覆盖时自动激活 `codemode` 沙箱 |
+| `autoEnableCodemode` | `boolean` | `true` | 兼容保留字段：`codemode` 已常驻激活，该开关不再改变激活状态 |
 | `mcpServers.<name>.command` | `string` | `null` | Stdio 传输启动的可执行命令（与 `url` 二选一） |
 | `mcpServers.<name>.args` | `string[]` | `[]` | Stdio 启动参数数组 |
 | `mcpServers.<name>.env` | `Record<string, string>` | `{}` | 注入子进程的环境变量 |

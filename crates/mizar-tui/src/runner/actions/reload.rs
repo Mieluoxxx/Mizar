@@ -115,7 +115,6 @@ impl ActionCtx<'_> {
         desired.extend(settings.disabled_plugins.iter().cloned());
         if resolved.read_only {
             desired.push("local-bash".to_string());
-            desired.push("codemode".to_string());
             if opts.only_mcp.is_empty() {
                 desired.push("mcp".to_string());
             }
@@ -286,9 +285,6 @@ impl ActionCtx<'_> {
         }
         let mut codemode = CodemodeConfig::default();
         if let Some(cm) = &settings.codemode {
-            if let Some(v) = cm.enabled {
-                codemode.enabled = Some(v);
-            }
             if let Some(v) = cm.only_mode {
                 codemode.only_mode = v;
             }
@@ -299,15 +295,10 @@ impl ActionCtx<'_> {
                 codemode.timeout_ms = v;
             }
         }
-        if let Some(runtime) = self.ctx.get::<CodemodeRuntime>(SERVICE_CODEMODE) {
-            match runtime.update_config(codemode).await {
-                Ok(true) => summary.push(ui_text("Codemode", "Codemode").to_string()),
-                Ok(false) => {}
-                Err(err) => warnings.push(ui_format!(
-                    "更新 Codemode 配置失败：{err}",
-                    "Could not update Codemode config: {err}"
-                )),
-            }
+        if let Some(runtime) = self.ctx.get::<CodemodeRuntime>(SERVICE_CODEMODE)
+            && runtime.update_config(codemode)
+        {
+            summary.push(ui_text("Codemode", "Codemode").to_string());
         }
         let mut tool_search = ToolSearchConfig::default();
         if let Some(ts) = &settings.tool_search {

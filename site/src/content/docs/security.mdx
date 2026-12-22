@@ -45,7 +45,7 @@ Mizar 通过三条独立防线管理执行边界：**工作区路径锁（`restr
 4. **附带理由拒绝**：中止调用并将你的约束说明直接反馈给模型，引导其调整方案。
 
 <Callout type="note" title="用户本地命令与只读模式例外">
-  工作台输入框中以 <code>!</code> / <code>!!</code> 开头的本地 Bash 属于用户本人显式执行，不经过审批闸门。<code>--read-only</code> 会默认关闭 <code>codemode</code> 与全部 MCP，但若同时显式传入 <code>--only-mcp &lt;server&gt;</code>，选定服务中的工具仍会被加载。
+  工作台输入框中以 <code>!</code> / <code>!!</code> 开头的本地 Bash 属于用户本人显式执行，不经过审批闸门。<code>--read-only</code> 会默认关闭写工具与全部默认 MCP，但保留 <code>codemode</code>（沙箱内同样受只读白名单约束）；若同时显式传入 <code>--only-mcp &lt;server&gt;</code>，选定服务中的工具仍会被加载。
 </Callout>
 
 ## 多会话隔离与内核级脱敏

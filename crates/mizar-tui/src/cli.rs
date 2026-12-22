@@ -118,8 +118,6 @@ pub struct CommonAgentArgs {
     #[arg(long,value_delimiter=',',value_parser=nonempty)]
     only_mcp: Vec<String>,
     #[arg(long)]
-    no_codemode: bool,
-    #[arg(long)]
     no_skills: bool,
     #[arg(long)]
     no_mentions: bool,
@@ -452,7 +450,6 @@ impl CommonAgentArgs {
             (self.read_only, "--read-only"),
             (self.minimal, "--minimal"),
             (self.no_mcp, "--no-mcp"),
-            (self.no_codemode, "--no-codemode"),
             (self.no_skills, "--no-skills"),
             (self.no_mentions, "--no-mentions"),
             (self.no_instructions, "--no-instructions"),
@@ -502,7 +499,6 @@ impl CommonAgentArgs {
             exclude_tools: self.exclude_tools,
             only_mcp: self.only_mcp,
             no_mcp: self.no_mcp,
-            no_codemode: self.no_codemode,
             no_mentions: self.no_mentions,
             no_skills: self.no_skills,
             no_instructions: self.no_instructions,

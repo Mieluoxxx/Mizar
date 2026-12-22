@@ -56,7 +56,7 @@ When using gateways or local servers (OneAPI, LiteLLM, vLLM, Ollama), tune `prov
 ## 4. MCP, `codemode`, Instructions & Model Prompts
 
 - **MCP tools missing from Turn-0 declarations**: `MinimalCoding` is the default preset and MCP tools default to `Codemode` lazy exposure. Check `/mcp` and `/tools`, or mark frequent tools `"exposure": "direct"` in `mcp.json`.
-- **`codemode` 120s timeout**: long builds or test suites ran inside a script. Run long-running commands via `bash` (up to `600s` foreground, auto-promoted to background on timeout by default and monitored via `job`), increase `codemode.timeoutMs`, or disable `"codemode"` in `disabledPlugins`.
+- **`codemode` 120s timeout**: long builds or test suites ran inside a script. Run long-running commands via `bash` (up to `600s` foreground, auto-promoted to background on timeout by default and monitored via `job`), or increase `codemode.timeoutMs`.
 - **Edits to `AGENTS.md`, `~/.mizar/prompt/<id>.md`, or settings not reflected yet**: Mizar avoids per-step filesystem polling to preserve KV Cache stability. Run `/reload` in the TUI to refresh settings, routes, MCP, skills, `AGENTS.md`, model prompts, and `subagent`/`schedule` toggles on demand (or restart in headless mode), and inspect `/instructions` to verify loaded files.
 
 ## 5. Terminal Display, Selection & Config JSON

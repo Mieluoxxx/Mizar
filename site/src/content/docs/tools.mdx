@@ -49,7 +49,7 @@ Mizar 默认只向模型暴露最精简的核心工具，以降低上下文占�
 
 <DiagramEmbed
   id="tool-exposure"
-  caption="图 02：ToolExposure 五级可见性矩阵、按需 QuickJS codemode 沙箱调度与按需触发的 MCP BM25 检索闭环。"
+  caption="图 02：ToolExposure 五级可见性矩阵、内置 QuickJS codemode 沙箱调度与按需触发的 MCP BM25 检索闭环。"
 />
 
 ### 五级可见性（`ToolExposure`）
@@ -72,7 +72,7 @@ Mizar 默认只向模型暴露最精简的核心工具，以降低上下文占�
 
 ### QuickJS 沙箱编排（`codemode`）
 
-`codemode` **默认休眠**，仅在启用了 `codemode` 暴露的 MCP 服务、配置 `codemode.enabled: true` / `onlyMode: true`，或显式传入 `--tools codemode` 时激活；设置 `codemode.enabled: false` 或加入 `disabledPlugins: ["codemode"]` 可彻底关闭。
+`codemode` **默认常驻激活**（受保护内置模块，不再支持 `codemode.enabled` 或 `disabledPlugins: ["codemode"]` 关闭）；可通过 `codemode.onlyMode: true` 隐藏其余可沙箱化工具的顶层声明。
 
 在 `codemode` 中，模型可以用一段短脚本并发调用多个工具、在内存中过滤大体积输出，再把精简结果返回给上下文：
 

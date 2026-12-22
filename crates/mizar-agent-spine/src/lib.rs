@@ -58,7 +58,7 @@ pub use plugins::{
 use cordis::{BoxError, BoxFuture, Cleanup, Context, Plugin, Service};
 use mizar_agent_loop::{AgentLoop, AgentLoopConfig};
 #[cfg(feature = "coding")]
-use mizar_codemode::CodemodeConfig;
+use mizar_codemode::{CodemodeConfig, CodemodePlugin};
 use mizar_llm::LlmRuntime;
 #[cfg(feature = "coding")]
 use mizar_mcp::McpPluginConfig;
@@ -334,6 +334,7 @@ impl Plugin for AgentSpinePlugin {
                 instructions,
             } = config.tools_mode
             {
+                ctx.try_plugin(CodemodePlugin, codemode)?;
                 let mut jobs_cfg = config.jobs.unwrap_or_else(|| mizar_jobs::JobsConfig {
                     enabled: false,
                     ..Default::default()
@@ -343,7 +344,6 @@ impl Plugin for AgentSpinePlugin {
                 specs.extend([
                     ModuleSpec::ToolsCoding(coding),
                     ModuleSpec::ToolSearch(tool_search),
-                    ModuleSpec::Codemode(codemode),
                     ModuleSpec::Mcp(mcp),
                     ModuleSpec::Skills(skills),
                     ModuleSpec::Instructions(instructions),

@@ -50,7 +50,7 @@ Model families differ in tool orchestration, counting reliability, and reasoning
 Because tool schemas sit directly in the cached prefix, Mizar avoids mutating declarations mid-turn:
 
 - **Minimal defaults (`MinimalCoding`)**: declares only `read`, `bash`, `edit`, `write`, `job`, and resident `handoff`; starting or stopping background jobs never mutates the tool schema.
-- **Turn-0 stable `codemode`**: dormant by default; when enabled, declared from Turn 0 with byte-identical `<mcp_servers>` summaries before and after background MCP handshakes.
+- **Turn-0 stable `codemode`**: always active by default and declared from Turn 0 with byte-identical `<mcp_servers>` summaries before and after background MCP handshakes.
 - **Zero-waste omission**: `tool_search` is omitted when no MCP servers are configured, and skills use `<available_skills>` path pointers instead of a dedicated tool slot.
 
 ## Wire-Level Cache Breakpoints & Vision Fallback
