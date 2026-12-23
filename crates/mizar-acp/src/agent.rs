@@ -221,11 +221,11 @@ impl AcpAgent {
         }
     }
 
-    fn install_system_prompt(
+    fn prepare_system_prompt(
         &self,
         session_id: &str,
         prompt: Option<&schema::SystemPrompt>,
-    ) -> Result<Option<cordis::Cleanup>> {
+    ) -> Result<Option<(Arc<SystemPrompt>, PromptSection)>> {
         let Some(prompt) = prompt else {
             return Ok(None);
         };
@@ -262,7 +262,7 @@ impl AcpAgent {
                 (render_ctx.session_id == Some(target_sid.as_str())).then(|| joined.clone())
             },
         );
-        Ok(Some(sys_prompt.section(section)))
+        Ok(Some((sys_prompt, section)))
     }
 
     async fn handle_initialize(
@@ -319,14 +319,10 @@ impl AcpAgent {
         let mcp_servers = parse_and_validate_mcp_servers(&request.mcp_servers, &request.cwd.0)?;
 
         let store = self.session_store()?;
-        let session = store.create_with(SessionCreateOptions {
-            cwd: Some(request.cwd.0.display().to_string()),
-            ..SessionCreateOptions::default()
-        });
-        let session_id_str = session.id.clone();
-
-        let sys_cleanup =
-            self.install_system_prompt(&session_id_str, request.system_prompt.as_ref())?;
+        let session_id_str = Uuid::new_v4().to_string();
+        let prompt = self.prepare_system_prompt(&session_id_str, request.system_prompt.as_ref())?;
+        let available_commands =
+            build_available_commands(&self.app_ctx, request.cwd.0.clone()).await;
         let mcp_fiber = mount_session_mcp_fiber(
             &self.scope_ctx,
             &session_id_str,
@@ -340,13 +336,18 @@ impl AcpAgent {
             .into_iter()
             .map(|p| p.0)
             .collect();
+        // Publish the session only after validation and fallible setup succeed.
+        store.create_with(SessionCreateOptions {
+            id: Some(session_id_str.clone()),
+            cwd: Some(request.cwd.0.display().to_string()),
+            ..SessionCreateOptions::default()
+        });
+        let sys_cleanup = prompt.map(|(service, section)| service.section(section));
         self.apply_session_tool_env(&session_id_str, request.cwd.0.clone(), extra_dirs.clone());
 
         let options = self.default_options.clone();
         let foreground = self.make_foreground(session_id_str.clone());
         let config_options = build_config_options(self.router().as_deref(), &options);
-        let available_commands =
-            build_available_commands(&self.app_ctx, request.cwd.0.clone()).await;
 
         {
             let mut guard = self.sessions.lock().unwrap();
@@ -469,6 +470,7 @@ impl AcpAgent {
         let mcp_servers = parse_and_validate_mcp_servers(&request.mcp_servers, &request.cwd.0)?;
 
         let sid_str = request.session_id.0.to_string();
+        let prompt = self.prepare_system_prompt(&sid_str, request.system_prompt.as_ref())?;
         let store = self.session_store()?;
         let session = store
             .get_for_resume(&sid_str)
@@ -489,7 +491,6 @@ impl AcpAgent {
         )
         .await?;
 
-        let sys_cleanup = self.install_system_prompt(&sid_str, request.system_prompt.as_ref())?;
         let extra_dirs: Vec<PathBuf> = request
             .additional_directories
             .into_iter()
@@ -501,7 +502,7 @@ impl AcpAgent {
         let latest_sel = session.latest_selection();
         let title = session.header().title;
 
-        let (options, foreground) = {
+        let (options, foreground, old_cleanup) = {
             let mut guard = self.sessions.lock().unwrap();
             let entry = guard.entry(sid_str.clone()).or_insert_with(|| {
                 let mut opts = self.default_options.clone();
@@ -534,10 +535,14 @@ impl AcpAgent {
             entry.cwd = request.cwd.0.clone();
             entry.additional_directories = extra_dirs;
             entry.mcp_fiber = new_mcp;
-            entry.system_prompt_cleanup = sys_cleanup;
+            let old_cleanup = std::mem::replace(
+                &mut entry.system_prompt_cleanup,
+                prompt.map(|(service, section)| service.section(section)),
+            );
             entry.prompt_keys.hydrate_from_entries(&all_entries);
-            (entry.options.clone(), entry.foreground.clone())
+            (entry.options.clone(), entry.foreground.clone(), old_cleanup)
         };
+        remove_system_prompt(old_cleanup).await;
         self.sync_approval_entry(&sid_str);
 
         let sync_state = {
@@ -614,7 +619,7 @@ impl AcpAgent {
 
         if let Some(mut active) = removed {
             active.foreground.dispose();
-            drop(active.system_prompt_cleanup);
+            remove_system_prompt(active.system_prompt_cleanup).await;
             if let Some(fiber) = active.mcp_fiber.take() {
                 fiber.dispose().await;
             }
@@ -1123,7 +1128,7 @@ impl AcpAgent {
         self.approval_registry.lock().unwrap().clear();
         for (sid, mut active) in drained {
             active.foreground.dispose();
-            drop(active.system_prompt_cleanup);
+            remove_system_prompt(active.system_prompt_cleanup).await;
             if let Some(fiber) = active.mcp_fiber.take() {
                 fiber.dispose().await;
             }
@@ -1532,6 +1537,14 @@ pub async fn run_acp(cfg: AcpCliConfig) -> std::result::Result<(), String> {
 
     let _ = ACP_PROTOCOL_VERSION;
     serve_result.map_err(|e| format!("ACP v2 server exited with error: {e}"))
+}
+
+async fn remove_system_prompt(cleanup: Option<cordis::Cleanup>) {
+    match cleanup {
+        Some(cordis::Cleanup::Sync(remove)) => remove(),
+        Some(cordis::Cleanup::Async(remove)) => remove().await,
+        None => {}
+    }
 }
 
 fn require_absolute(path: &schema::AbsolutePath) -> Result<()> {

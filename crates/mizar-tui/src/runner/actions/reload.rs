@@ -22,13 +22,48 @@ use mizar_skills::{DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH, SkillProviderSettings
 use mizar_system_prompt::SystemPromptContextExt;
 use mizar_tool_search::{SERVICE_TOOL_SEARCH, ToolSearchConfig, ToolSearchRuntime};
 use mizar_tools::ToolsContextExt;
-use mizar_tools_coding::{CodingToolsRuntime, SERVICE_CODING_TOOLS};
 use mizar_tui_ui::TuiFeatures;
 use mizar_tui_ui::app::{ApprovalMode, NoticeLevel, UiEvent};
 use mizar_tui_ui::terminal::is_linux_console;
 use mizar_tui_ui::theme::ThemePreset;
 
 use super::{ActionCtx, populate_tools_and_mcps, request_panel_refresh};
+
+async fn reconcile_modules(
+    plugins: &mizar_agent_spine::SpinePlugins,
+    disabled: &[String],
+    want: bool,
+    module_changed: &mut HashSet<String>,
+    summary: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    for module in plugins.optional_modules() {
+        if module.enabled == want || disabled.contains(&module.id) == want {
+            continue;
+        }
+        match plugins.set_enabled(&module.id, want).await {
+            Ok(true) => {
+                module_changed.insert(module.id.clone());
+                let state = if want {
+                    ui_text("启用", "enabled")
+                } else {
+                    ui_text("禁用", "disabled")
+                };
+                summary.push(ui_format!(
+                    "模块 {} {state}",
+                    "Module {} {state}",
+                    module.id
+                ));
+            }
+            Ok(false) => {}
+            Err(err) => warnings.push(ui_format!(
+                "切换模块 {} 失败：{err}",
+                "Could not toggle module {}: {err}",
+                module.id
+            )),
+        }
+    }
+}
 
 impl ActionCtx<'_> {
     pub(super) async fn reload_runtime(&mut self) {
@@ -143,6 +178,39 @@ impl ActionCtx<'_> {
             registry.set_disabled_skills(skills.disabled.clone());
         }
         if let Ok(plugins) = self.ctx.spine_plugins() {
+            // Release tool names owned by outgoing plugins before changing the coding preset.
+            reconcile_modules(&plugins, &desired, false, module_changed, summary, warnings).await;
+            let mut hk_cfg = mizar_agent_spine::HooksConfig::default();
+            if let Some(hk) = &loaded.settings.hooks {
+                if let Some(v) = hk.enabled {
+                    hk_cfg.enabled = v;
+                }
+                if let Some(v) = hk.timeout_ms {
+                    hk_cfg.timeout_ms = v;
+                }
+                if let Some(v) = hk.max_stdout_bytes {
+                    hk_cfg.max_stdout_bytes = v;
+                }
+                if let Some(v) = hk.max_stderr_bytes {
+                    hk_cfg.max_stderr_bytes = v;
+                }
+                if let Some(v) = hk.run_nested_tool_calls {
+                    hk_cfg.run_nested_tool_calls = v;
+                }
+            }
+            plugins.update_hooks_config(hk_cfg).await;
+            let restrict = settings.restrict_to_workspace.unwrap_or(false);
+            match plugins
+                .update_coding_config(resolved.preset, restrict)
+                .await
+            {
+                Ok(true) => summary.push(ui_text("编程工具", "coding tools").to_string()),
+                Ok(false) => {}
+                Err(err) => warnings.push(ui_format!(
+                    "更新编程工具配置失败：{err}",
+                    "Could not update coding tools: {err}"
+                )),
+            }
             plugins.update_skills_config(|cfg| {
                 cfg.enabled = skills.enabled.unwrap_or(true);
                 cfg.custom_skill_dirs = skills.custom_dirs;
@@ -154,33 +222,7 @@ impl ActionCtx<'_> {
                 &self.config.workspace,
                 self.config.settings_path.as_deref(),
             ));
-            for module in plugins.optional_modules() {
-                let want = !desired.contains(&module.id);
-                if module.enabled == want {
-                    continue;
-                }
-                match plugins.set_enabled(&module.id, want).await {
-                    Ok(true) => {
-                        module_changed.insert(module.id.clone());
-                        let state = if want {
-                            ui_text("启用", "enabled")
-                        } else {
-                            ui_text("禁用", "disabled")
-                        };
-                        summary.push(ui_format!(
-                            "模块 {} {state}",
-                            "Module {} {state}",
-                            module.id
-                        ));
-                    }
-                    Ok(false) => {}
-                    Err(err) => warnings.push(ui_format!(
-                        "切换模块 {} 失败：{err}",
-                        "Could not toggle module {}: {err}",
-                        module.id
-                    )),
-                }
-            }
+            reconcile_modules(&plugins, &desired, true, module_changed, summary, warnings).await;
         }
 
         let flags = HostExtensionFlags::from_disabled_plugins(&desired);
@@ -328,17 +370,7 @@ impl ActionCtx<'_> {
                 tools.set_global_active_override(name, true);
             }
         }
-        if let Some(runtime) = self.ctx.get::<CodingToolsRuntime>(SERVICE_CODING_TOOLS) {
-            let restrict = settings.restrict_to_workspace.unwrap_or(false);
-            match runtime.update_settings(resolved.preset, restrict).await {
-                Ok(true) => summary.push(ui_text("编程工具", "coding tools").to_string()),
-                Ok(false) => {}
-                Err(err) => warnings.push(ui_format!(
-                    "更新编程工具配置失败：{err}",
-                    "Could not update coding tools: {err}"
-                )),
-            }
-        }
+
         let mut codemode = CodemodeConfig {
             allow_disk_spill: resolved.preset != mizar_tools_coding::CodingToolsPreset::ReadOnly,
             ..CodemodeConfig::default()
@@ -749,27 +781,6 @@ impl ActionCtx<'_> {
                 mgr.revalidate_project_trust().await;
             }
             return;
-        }
-        if let Some(broker) = self.ctx.get::<mizar_agent_spine::HooksBroker>("hooks") {
-            let mut hk_cfg = mizar_agent_spine::HooksConfig::default();
-            if let Some(hk) = &loaded.settings.hooks {
-                if let Some(v) = hk.enabled {
-                    hk_cfg.enabled = v;
-                }
-                if let Some(v) = hk.timeout_ms {
-                    hk_cfg.timeout_ms = v;
-                }
-                if let Some(v) = hk.max_stdout_bytes {
-                    hk_cfg.max_stdout_bytes = v;
-                }
-                if let Some(v) = hk.max_stderr_bytes {
-                    hk_cfg.max_stderr_bytes = v;
-                }
-                if let Some(v) = hk.run_nested_tool_calls {
-                    hk_cfg.run_nested_tool_calls = v;
-                }
-            }
-            broker.set_config(hk_cfg);
         }
         if let Some(mgr) = self.ctx.get::<mizar_agent_spine::PluginManager>("plugins") {
             let pl_cfg = loaded.plugins_config_for_target(

@@ -272,6 +272,12 @@ export class MizarClient {
       });
 
       proc.once("error", (err) => {
+        // A failed spawn emits error and close, but may never emit exit.
+        if (proc.pid === undefined && this.proc === proc) {
+          this.cleanupReaders();
+          this.proc = null;
+          this.rejectAllPending(err);
+        }
         if (!settled) {
           settled = true;
           offReady();
