@@ -868,7 +868,7 @@ async fn boot_with_custom_handoff(workspace: PathBuf) -> Result<(), Box<dyn std:
 `handoff` 属于 `SpinePlugins` Gate 2 受保护模块，运行期调用 `set_enabled("handoff", false)` 或写入 `disabledPlugins: ["handoff"]` 会被拒绝（仅关闭交接行为可在配置中设 `handoff.enabled = false`）。如需完整替换交接实现，请在宿主装配阶段设置 `AgentSpineConfig.handoff = None`，再挂载自定义服务：
 
 ```rust
-let mut spine_cfg = AgentSpineConfig::default();
+let mut spine_cfg = AgentSpineConfig::new(workspace);
 spine_cfg.handoff = None;
 // 装配 spine_cfg 后再挂载 CustomHandoffService
 let fiber = ctx.try_plugin(CustomHandoffService::plugin(), CustomHandoffConfig::default())?;

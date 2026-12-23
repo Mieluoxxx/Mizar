@@ -59,6 +59,7 @@ pub struct LoadedMizarConfig {
     #[cfg(feature = "router")]
     pub router: RouterConfig,
     pub loaded_files: Vec<PathBuf>,
+    pub settings_errors: Vec<String>,
     pub errors: Vec<String>,
 }
 
@@ -189,7 +190,10 @@ pub fn load_mizar_config_with_global(
                 out.loaded_files.push(settings_path);
             }
             Ok(None) => {}
-            Err(err) => out.errors.push(err),
+            Err(err) => {
+                out.settings_errors.push(err.clone());
+                out.errors.push(err);
+            }
         }
 
         let soul_path = dir.join(SOUL_FILE_NAME);
@@ -288,10 +292,12 @@ impl LoadedMizarConfig {
                 self.global_plugins_extra_paths.iter().cloned(),
             );
         }
-        settings::push_unique(
-            &mut dst.project_extra_paths,
-            self.project_plugins_extra_paths.iter().cloned(),
-        );
+        if dst.include_project_plugins {
+            settings::push_unique(
+                &mut dst.project_extra_paths,
+                self.project_plugins_extra_paths.iter().cloned(),
+            );
+        }
     }
 
     #[cfg(feature = "plugins")]

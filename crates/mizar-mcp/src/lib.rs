@@ -906,11 +906,17 @@ impl McpManager {
             }
         }
         if let Ok(tools) = self.ctx.tools() {
-            let mut pubs = self.publishers.lock().unwrap();
-            for name in &remove_names {
-                if let Some(publisher) = pubs.remove(name) {
-                    tools.unpublish_namespace(&self.namespace_for(name), &publisher);
-                }
+            let removed_publishers: Vec<_> = {
+                let mut pubs = self.publishers.lock().unwrap();
+                remove_names
+                    .iter()
+                    .filter_map(|name| pubs.remove(name).map(|p| (name.clone(), p)))
+                    .collect()
+            };
+            // Resolve namespaces only after dropping `publishers` to match `register_source`'s
+            // lock order (`assigned_namespaces` -> `servers` -> `publishers`).
+            for (name, publisher) in removed_publishers {
+                tools.unpublish_namespace(&self.namespace_for(&name), &publisher);
             }
         }
         {

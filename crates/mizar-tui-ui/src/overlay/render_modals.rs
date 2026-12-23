@@ -238,7 +238,18 @@ pub(super) fn render_settings_modal(
         " ↑↓ 移动 · ←→/Enter 修改 · Esc 关闭",
         " ↑↓ Move · ←→/Enter Change · Esc Close",
     );
-    let path_str = format!("{save_path_hint} ");
+    let mcp_hint = ui_text("按作用域写入 mcp.json", "Saves to scoped mcp.json");
+    let effective_hint = if !filtering
+        && tabs
+            .get(active_tab.min(tabs.len().saturating_sub(1)))
+            .copied()
+            == Some("MCP")
+    {
+        mcp_hint
+    } else {
+        save_path_hint
+    };
+    let path_str = format!("{effective_hint} ");
     let avail = inner.width as usize;
     let footer_line = if display_width(keys_hint) + display_width(&path_str) + 2 <= avail {
         let gap = avail - display_width(keys_hint) - display_width(&path_str);
@@ -249,7 +260,7 @@ pub(super) fn render_settings_modal(
         ])
     } else {
         Line::from(Span::styled(
-            format!(" {save_path_hint}"),
+            format!(" {effective_hint}"),
             Style::default().fg(theme.text_dim),
         ))
     };

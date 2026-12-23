@@ -283,7 +283,7 @@ ToolRuntime 通过代次绑定的 watch 发布命名空间，MCP 每个服务独
 | `toolsPreset` | `minimal` / `minimal-coding` / `all` / `read-only` / `readonly` | 默认 `minimal`，可用 `--minimal` 或 `--read-only` 覆盖项目配置 |
 | `tools` | string[] | 工具白名单（支持 `*` 通配） |
 | `excludeTools` | string[] | 工具黑名单（支持 `*` 通配，多级目录累加） |
-| `disabledPlugins` | string[] | 声明式屏蔽内置可选 Cordis 模块 ID 或官方客户端/TUI 扩展 ID（全局 + 项目合并去重排序；支持 TUI `/settings` `[模块]` 运行期热启停并原子回写；受保护核心服务忽略并告警） |
+| `disabledPlugins` | string[] | 声明式屏蔽内置可选 Cordis 模块 ID 或官方客户端/TUI 扩展 ID（全局 + 项目合并去重排序；支持 TUI `/settings` `[插件]` 运行期热启停并原子回写；受保护核心服务忽略并告警） |
 | `restrictToWorkspace` | bool | 将文件工具限制在工作区内（**默认 `false`**） |
 | `sessionsDir` | string | JSONL 会话持久化目录；等价环境变量 `MIZAR_SESSIONS_DIR`（`none` / `off` / `memory` 关闭） |
 | `codemode` | object | `onlyMode`（默认 `false`，TUI `/settings` `[运行]` 可切换）/ `maxWorkers` / `timeoutMs` |
@@ -293,7 +293,7 @@ ToolRuntime 通过代次绑定的 watch 发布命名空间，MCP 每个服务独
 | `handoff` | object | `enabled` / `autoHandoff` / `defaultContextWindow`（未知模型默认窗口 `128000`）/ `maxContextTokens`（可选软上限，默认 `null`）/ `softTriggerRatio`（默认 `0.75`）/ `hardTriggerRatio`（默认 `0.90`）/ `idleSealMinutes`（默认 `60`，`0` 关闭 0-LLM 闲置自动封段）/ `idleSealMinTokens`（默认 `20000`）/ `supersedeReads` / `dropUseless` |
 | `jobs` | object | `enabled`（默认 `true`）/ `notify`（`"wakeup"` 默认，忙时注入、空闲唤醒，宿主禁止唤醒时静默；可选 `"quiet"` / `"off"`）/ `maxConsecutiveWakes`（默认不封顶，项目省略时继承全局值，显式 `null` 清除上限）/ `inlineOutputBytes`（默认 `2048`，`0` 关闭内联）/ `promoteOnTimeout`（默认 `true`，前台 `bash` 超时后原地转后台；服务或名额不可用时回退原超时终止） |
 | `sessionTitle` | object | `enabled`（默认 `true`）/ `model`（可选 `provider/model`，省略则跟随当前会话模型）/ `thinkingLevel`（默认 `"low"`） |
-| `ui` | object | `theme` / `interactionMode`（默认 `copy-friendly`，可选 `normal`） / `showThinking` / `verboseExpanded` / `logLevel`（默认 `error`，可选 `off` / `error` / `warn`） / `sidePanelOpen` / `mouseCapture` / `approvalMode`（可通过 TUI `/settings` 交互修改并自动保存） |
+| `ui` | object | `theme` / `interactionMode`（默认 `copy-friendly`，可选 `normal`） / `showThinking` / `verboseExpanded` / `logLevel`（默认 `error`，可选 `hidden` / `error` / `warn`） / `sidePanelOpen` / `mouseCapture` / `approvalMode`（可通过 TUI `/settings` 交互修改并自动保存） |
 
 ### 客户端宿主与 TUI 扩展模块 ID（`disabledPlugins`）
 

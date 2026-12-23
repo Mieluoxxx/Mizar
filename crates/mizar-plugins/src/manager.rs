@@ -5,13 +5,12 @@ use cordis::{BoxFuture, Cleanup, Context, CordisError, Fiber, Inject, Service};
 use mizar_hooks::{HookSource, HooksBroker, parse_hooks_manifest, resolve_plugin_data_dir};
 use mizar_mcp::{McpConfigOrigin, McpManager, load_mcp_file};
 use mizar_skills::{FilesystemSkillConfig, FilesystemSkillProvider, SkillRegistry, SkillSource};
-use mizar_tools::config::{CONFIG_DIR_NAME, resolve_global_config_dir};
-use mizar_tools::trust::{ProjectTrustStore, TrustStatus, collect_project_mcp_files};
+use mizar_tools::trust::{ProjectTrustStore, TrustStatus};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::manifest::{
     DiscoveredBundle, GLOBAL_PLUGIN_SKILL_RANK, PROJECT_PLUGIN_SKILL_RANK, PluginComponentFilter,
-    PluginOrigin, PluginsConfig, collect_bundle_trust_files, discover_plugin_dirs, load_bundle,
+    PluginOrigin, PluginsConfig, collect_trust_files_for_bundles, discover_plugin_candidates,
 };
 
 pub const SERVICE_PLUGINS: &str = "plugins";
@@ -137,66 +136,15 @@ impl PluginManager {
         }
         let logger = self.ctx.logger_named("plugins");
         let disabled: HashSet<String> = cfg.disabled_plugins.iter().cloned().collect();
+        let (candidates, discovery_errors) = discover_plugin_candidates(&cfg);
         let mut errors = Vec::new();
-        let mut candidates = Vec::new();
-
-        if cfg.include_project_plugins {
-            let proj_dir = cfg.workspace.join(CONFIG_DIR_NAME).join("plugins");
-            for path in discover_plugin_dirs(&proj_dir) {
-                match load_bundle(&path, PluginOrigin::Project) {
-                    Ok(bundle) => candidates.push(bundle),
-                    Err(err) => {
-                        logger.error(err.clone());
-                        errors.push(err);
-                    }
-                }
-            }
-        }
-        if cfg.include_global_plugins {
-            let global_dir = cfg
-                .global_plugins_dir
-                .clone()
-                .or_else(|| resolve_global_config_dir().map(|d| d.join("plugins")));
-            if let Some(dir) = global_dir {
-                for path in discover_plugin_dirs(&dir) {
-                    match load_bundle(&path, PluginOrigin::Global) {
-                        Ok(bundle) => candidates.push(bundle),
-                        Err(err) => {
-                            logger.error(err.clone());
-                            errors.push(err);
-                        }
-                    }
-                }
-            }
-        }
-        for path in &cfg.extra_paths {
-            match load_bundle(path, PluginOrigin::Configured) {
-                Ok(bundle) => candidates.push(bundle),
-                Err(err) => {
-                    logger.error(err.clone());
-                    errors.push(err);
-                }
-            }
-        }
-        for path in &cfg.project_extra_paths {
-            match load_bundle(path, PluginOrigin::Project) {
-                Ok(bundle) => candidates.push(bundle),
-                Err(err) => {
-                    logger.error(err.clone());
-                    errors.push(err);
-                }
-            }
+        for err in discovery_errors {
+            logger.error(err.clone());
+            errors.push(err);
         }
 
         // Compute one deterministic workspace trust decision over project MCP + project plugin executables.
-        let mut trust_files = collect_project_mcp_files(&cfg.workspace);
-        for bundle in &candidates {
-            if bundle.origin == PluginOrigin::Project {
-                trust_files.extend(collect_bundle_trust_files(bundle));
-            }
-        }
-        trust_files.sort();
-        trust_files.dedup();
+        let trust_files = collect_trust_files_for_bundles(&cfg.workspace, &candidates);
         let project_trust = ProjectTrustStore::from_env().check(&cfg.workspace, &trust_files);
 
         let mut seen_ids = HashMap::new();

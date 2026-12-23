@@ -113,6 +113,11 @@ pub fn assemble_host(
     let mut spine = if profile == HostProfile::Bridge {
         let mut spine = AgentSpineConfig::new(workspace);
         loaded.apply_jobs(&mut spine);
+        #[cfg(feature = "plugins")]
+        if let Some(dst) = spine.plugins.as_mut() {
+            let workspace = spine.workspace.clone();
+            loaded.apply_plugins_config(dst, &workspace);
+        }
         spine
     } else {
         let mut spine = AgentSpineConfig::coding(workspace);

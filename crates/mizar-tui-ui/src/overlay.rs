@@ -381,6 +381,9 @@ impl OverlayState {
             ..
         }) = &mut self.active
         {
+            let prev_tab = list::collect_setting_tabs(items)
+                .get(*active_tab)
+                .map(|s| (*s).to_string());
             let prev_key = visible_setting_indices(items, *active_tab, query)
                 .get(*selected)
                 .and_then(|&idx| items.get(idx))
@@ -389,6 +392,10 @@ impl OverlayState {
             let tabs = list::collect_setting_tabs(items);
             if tabs.is_empty() {
                 *active_tab = 0;
+            } else if let Some(prev) = prev_tab.as_deref()
+                && let Some(pos) = tabs.iter().position(|&tab| tab == prev)
+            {
+                *active_tab = pos;
             } else {
                 *active_tab = (*active_tab).min(tabs.len() - 1);
             }

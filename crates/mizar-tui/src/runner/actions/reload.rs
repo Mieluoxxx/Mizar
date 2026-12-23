@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mizar_agent_spine::host::{ResolvedToolSettings, approval_requested, resolve_tool_settings};
 use mizar_agent_spine::{
     EnvLlmOverride, HandoffConfig, HandoffContextExt, LoadedMizarConfig, ModelPromptsContextExt,
-    SessionTitleConfig, SpinePluginsContextExt, UiSettings, load_mizar_config_isolated,
-    load_mizar_config_with_global, normalize_disabled_plugins,
+    SessionTitleConfig, SpinePlugins, SpinePluginsContextExt, UiSettings,
+    load_mizar_config_isolated, load_mizar_config_with_global, normalize_disabled_plugins,
     normalize_session_title_thinking_level,
 };
 use mizar_client::events::LoopClientMsg;
@@ -550,17 +550,26 @@ impl ActionCtx<'_> {
         if let Some(registry) = self.ctx.get::<SkillRegistry>("skills") {
             if settings_valid {
                 let skills = loaded.settings.skills.as_ref();
+                let custom_skill_dirs = skills.map(|s| s.custom_dirs.clone()).unwrap_or_default();
+                let bundled_skill_dir = skills.and_then(|s| s.bundled_dir.clone());
+                let max_len = skills
+                    .and_then(|s| s.catalog_description_max_length)
+                    .unwrap_or(DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH);
+                let disabled = skills.map(|s| s.disabled.clone()).unwrap_or_default();
                 registry.apply_provider_settings(&SkillProviderSettings {
-                    custom_skill_dirs: skills.map(|s| s.custom_dirs.clone()).unwrap_or_default(),
-                    bundled_skill_dir: skills.and_then(|s| s.bundled_dir.clone()),
+                    custom_skill_dirs: custom_skill_dirs.clone(),
+                    bundled_skill_dir: bundled_skill_dir.clone(),
                 });
-                registry.set_catalog_description_max_length(
-                    skills
-                        .and_then(|s| s.catalog_description_max_length)
-                        .unwrap_or(DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH),
-                );
-                registry
-                    .set_disabled_skills(skills.map(|s| s.disabled.clone()).unwrap_or_default());
+                registry.set_catalog_description_max_length(max_len);
+                registry.set_disabled_skills(disabled.clone());
+                if let Some(sp) = self.ctx.get::<SpinePlugins>("spinePlugins") {
+                    sp.update_skills_config(|cfg| {
+                        cfg.custom_skill_dirs = custom_skill_dirs;
+                        cfg.bundled_skill_dir = bundled_skill_dir;
+                        cfg.catalog_description_max_length = max_len;
+                        cfg.disabled = disabled;
+                    });
+                }
             }
             registry.invalidate_cache();
             summary.push(ui_text("技能", "skills").to_string());
@@ -756,6 +765,9 @@ impl ActionCtx<'_> {
         }
         if let Some(mgr) = self.ctx.get::<mizar_agent_spine::PluginManager>("plugins") {
             let pl_cfg = loaded.build_plugins_config(&self.config.workspace);
+            if let Some(sp) = self.ctx.get::<SpinePlugins>("spinePlugins") {
+                sp.update_plugins_config(pl_cfg.clone());
+            }
             let snap = mgr.reload(Some(pl_cfg)).await;
             summary.push(ui_format!("插件({})", "plugins({})", snap.plugins.len()));
             for err in snap.errors {

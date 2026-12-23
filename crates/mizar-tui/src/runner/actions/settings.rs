@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use cordis::Context;
 use mizar_agent_spine::{
-    EnvLlmOverride, LoadedMizarConfig, PluginManager, ResolvedLlmRouter,
+    EnvLlmOverride, LoadedMizarConfig, PluginManager, ResolvedLlmRouter, SpinePlugins,
     load_mizar_config_isolated, load_mizar_config_with_global, persist_string_list_toggle,
 };
 use mizar_client::events::LoopClientMsg;
@@ -13,6 +13,7 @@ use mizar_client::settings::{
     apply_runtime_setting_change, persist_setting_change_to, toggle_spine_module,
 };
 use mizar_llm::LlmContextExt;
+use mizar_llm_router::LlmRouter;
 use mizar_mcp::config::edit::{McpScope, set_mcp_enabled};
 use mizar_mcp::{McpConfigOrigin, McpConnectionState, McpManager};
 use mizar_skills::SkillRegistry;
@@ -72,61 +73,60 @@ impl ActionCtx<'_> {
         }
     }
 
-    fn resolve_effective_default_model(
-        &self,
+    fn apply_effective_default_model(
+        &mut self,
         clear_default_fields: bool,
-    ) -> Result<Option<(String, Option<String>)>, String> {
-        if self.config.mock {
+    ) -> Result<(String, Option<String>), String> {
+        let (provider, model) = if self.config.mock {
             let resolved = ResolvedLlmRouter::mock();
-            return Ok(Some((resolved.active_provider, resolved.active_model)));
+            (resolved.active_provider, resolved.active_model)
+        } else {
+            let mut loaded = self.load_current_config();
+            if !loaded.errors.is_empty() {
+                return Err(loaded.errors.join("; "));
+            }
+            if clear_default_fields {
+                loaded.settings.default_provider = None;
+                loaded.settings.default_model = None;
+            }
+            let env =
+                EnvLlmOverride::from_env(&self.config.llm_override).map_err(|e| e.to_string())?;
+            let resolved = loaded
+                .resolve_llm_router_with_cli(env, self.config.llm_override.clone())
+                .map_err(|e| e.to_string())?;
+            let Some(router) = self.ctx.get::<LlmRouter>("llmRouter") else {
+                return Err(ui_text(
+                    "llmRouter 服务不可用，无法应用默认模型路由",
+                    "llmRouter unavailable; could not apply default model route",
+                )
+                .to_string());
+            };
+            let active_provider = resolved.active_provider;
+            let active_model = resolved.active_model;
+            router
+                .apply_config(resolved.router)
+                .map_err(|e| e.to_string())?;
+            (active_provider, active_model)
+        };
+        if let Ok(llm) = self.ctx.llm() {
+            llm.set_default_provider(Some(provider.clone()));
+            self.app.providers = llm.provider_infos();
         }
-        let mut loaded = self.load_current_config();
-        if !loaded.errors.is_empty() {
-            return Err(loaded.errors.join("; "));
-        }
-        if clear_default_fields {
-            loaded.settings.default_provider = None;
-            loaded.settings.default_model = None;
-        }
-        let env = EnvLlmOverride::from_env(&self.config.llm_override).map_err(|e| e.to_string())?;
-        let resolved = loaded
-            .resolve_llm_router_with_cli(env, self.config.llm_override.clone())
-            .map_err(|e| e.to_string())?;
-        let registered = self.ctx.llm().ok().is_some_and(|llm| {
-            llm.provider_infos()
-                .iter()
-                .any(|p| p.id == resolved.active_provider)
-        });
-        if !registered {
-            return Err(ui_format!(
-                "默认提供方 `{}` 尚未装配，请先执行 /reload",
-                "Default provider `{}` is not mounted; run /reload first",
-                resolved.active_provider
-            ));
-        }
-        Ok(Some((resolved.active_provider, resolved.active_model)))
+        self.app.provider = Some(provider.clone());
+        self.app.model = model.clone();
+        self.app.revisions.bump_welcome();
+        Ok((provider, model))
     }
 
     pub(super) fn apply_default_model_for_new_session(&mut self) {
-        match self.resolve_effective_default_model(false) {
-            Ok(Some((provider, model))) => {
-                if let Ok(llm) = self.ctx.llm() {
-                    llm.set_default_provider(Some(provider.clone()));
-                }
-                self.app.provider = Some(provider);
-                self.app.model = model;
-                self.app.revisions.bump_welcome();
-            }
-            Ok(None) => {}
-            Err(err) => {
-                self.app.push_notice(
-                    NoticeLevel::Warn,
-                    ui_format!(
-                        "未能应用默认模型（保留当前选择）：{err}",
-                        "Could not apply default model (kept current selection): {err}"
-                    ),
-                );
-            }
+        if let Err(err) = self.apply_effective_default_model(false) {
+            self.app.push_notice(
+                NoticeLevel::Warn,
+                ui_format!(
+                    "未能应用默认模型（保留当前选择）：{err}",
+                    "Could not apply default model (kept current selection): {err}"
+                ),
+            );
         }
     }
 
@@ -310,29 +310,44 @@ impl ActionCtx<'_> {
                     (NoticeLevel::Warn, text.clone(), format!("⚠ {text}"))
                 }
                 Ok(report) => {
+                    let other_failed: Vec<String> = report
+                        .statuses
+                        .iter()
+                        .filter(|s| {
+                            s.name != server_name
+                                && matches!(s.state, McpConnectionState::Failed(_))
+                        })
+                        .map(|s| s.name.clone())
+                        .collect();
                     let status = report.statuses.iter().find(|s| s.name == server_name);
-                    match status.map(|s| &s.state) {
-                        Some(McpConnectionState::Failed(err)) => {
-                            let text = ui_format!(
-                                "MCP `{server_name}` 连接失败：{err}",
-                                "MCP `{server_name}` failed to connect: {err}"
-                            );
-                            (NoticeLevel::Warn, format!("⚠ {text}"), format!("⚠ {text}"))
-                        }
-                        Some(McpConnectionState::Connected { .. }) if enabled => {
-                            let text = ui_format!(
-                                "已启用并连接 MCP `{server_name}`",
-                                "Enabled and connected MCP `{server_name}`"
-                            );
-                            (NoticeLevel::Info, format!("✓ {text}"), format!("✓ {text}"))
-                        }
-                        Some(McpConnectionState::Disabled) if !enabled => {
-                            let text = ui_format!(
-                                "已禁用 MCP `{server_name}`",
-                                "Disabled MCP `{server_name}`"
-                            );
-                            (NoticeLevel::Info, format!("✓ {text}"), format!("✓ {text}"))
-                        }
+                    let (mut level, mut text) = match status.map(|s| &s.state) {
+                        Some(McpConnectionState::Failed(err)) => (
+                            NoticeLevel::Warn,
+                            format!(
+                                "⚠ {}",
+                                ui_format!(
+                                    "MCP `{server_name}` 连接失败：{err}",
+                                    "MCP `{server_name}` failed to connect: {err}"
+                                )
+                            ),
+                        ),
+                        Some(McpConnectionState::Connected { .. }) if enabled => (
+                            NoticeLevel::Info,
+                            format!(
+                                "✓ {}",
+                                ui_format!(
+                                    "已启用并连接 MCP `{server_name}`",
+                                    "Enabled and connected MCP `{server_name}`"
+                                )
+                            ),
+                        ),
+                        Some(McpConnectionState::Disabled) if !enabled => (
+                            NoticeLevel::Info,
+                            format!(
+                                "✓ {}",
+                                ui_format!("已禁用 MCP `{server_name}`", "Disabled MCP `{server_name}`")
+                            ),
+                        ),
                         _ => {
                             let state_note = if enabled {
                                 ui_text(
@@ -342,10 +357,26 @@ impl ActionCtx<'_> {
                             } else {
                                 ui_text("已保存禁用配置", "Saved disabled state")
                             };
-                            let text = format!("MCP `{server_name}`: {state_note}");
-                            (NoticeLevel::Info, text.clone(), text)
+                            (NoticeLevel::Info, format!("MCP `{server_name}`: {state_note}"))
                         }
+                    };
+                    if !other_failed.is_empty() {
+                        level = NoticeLevel::Warn;
+                        let list = other_failed.join(", ");
+                        let suffix = if scope == McpScope::Project {
+                            ui_format!(
+                                "；其他 MCP 服务连接失败：{list}（修改项目 mcp.json 会重置信任摘要，请运行 `mizar trust approve` 后重试）",
+                                "; other MCP servers failed: {list} (editing project mcp.json invalidated the trust digest; run `mizar trust approve`)"
+                            )
+                        } else {
+                            ui_format!(
+                                "；其他 MCP 服务连接失败：{list}",
+                                "; other MCP servers failed: {list}"
+                            )
+                        };
+                        text.push_str(&suffix);
                     }
+                    (level, text.clone(), text)
                 }
                 Err(err) => {
                     let text = ui_format!(
@@ -413,21 +444,25 @@ impl ActionCtx<'_> {
             return;
         }
         let loaded = self.load_current_config();
-        let next_disabled = if loaded.errors.is_empty() && self.config.settings_path.is_some() {
-            loaded
-                .settings
-                .skills
-                .map(|s| s.disabled)
-                .unwrap_or_default()
-        } else {
-            let mut disabled = reg.disabled_skills();
-            disabled.retain(|s| s.trim() != name);
-            if !enabled {
-                disabled.push(name.to_owned());
-            }
-            disabled
-        };
-        reg.set_disabled_skills(next_disabled);
+        let next_disabled =
+            if loaded.settings_errors.is_empty() && self.config.settings_path.is_some() {
+                loaded
+                    .settings
+                    .skills
+                    .map(|s| s.disabled)
+                    .unwrap_or_default()
+            } else {
+                let mut disabled = reg.disabled_skills();
+                disabled.retain(|s| s.trim() != name);
+                if !enabled {
+                    disabled.push(name.to_owned());
+                }
+                disabled
+            };
+        reg.set_disabled_skills(next_disabled.clone());
+        if let Some(sp) = self.ctx.get::<SpinePlugins>("spinePlugins") {
+            sp.update_skills_config(|cfg| cfg.disabled = next_disabled);
+        }
         self.app.revisions.skills = self.app.revisions.skills.wrapping_add(1);
         let items = build_settings_entries_async(self.ctx, self.app, &self.config.workspace).await;
         self.app.overlay.refresh_settings(items);
@@ -469,6 +504,20 @@ impl ActionCtx<'_> {
             ));
             return;
         }
+        let pre_loaded = self.load_current_config();
+        if !pre_loaded.settings_errors.is_empty() {
+            self.app
+                .overlay
+                .set_setting_toggle(&format!("agentPlugin.{id}"), !enabled);
+            let msg = ui_format!(
+                "settings.json 解析失败，未写入更改并保留当前插件状态：{}",
+                "settings.json parse failed; did not save and kept current plugin state: {}",
+                pre_loaded.settings_errors.join("; ")
+            );
+            self.app.push_notice(NoticeLevel::Error, msg.clone());
+            self.app.set_flash(format!("⚠ {msg}"));
+            return;
+        }
         if let Some(path) = self.config.settings_path.as_deref()
             && let Err(err) =
                 persist_string_list_toggle(path, Some("plugins"), "disabledPlugins", id, enabled)
@@ -486,20 +535,23 @@ impl ActionCtx<'_> {
             return;
         }
         let loaded = self.load_current_config();
-        if !loaded.errors.is_empty() {
+        if !loaded.settings_errors.is_empty() {
             self.app
                 .overlay
                 .set_setting_toggle(&format!("agentPlugin.{id}"), !enabled);
             let msg = ui_format!(
-                "配置解析失败，已保留当前插件状态：{}",
-                "Config parse failed; kept current plugin state: {}",
-                loaded.errors.join("; ")
+                "已写入配置，但重新解析 settings.json 失败，未应用变更：{}",
+                "Saved change, but re-parsing settings.json failed; not applied: {}",
+                loaded.settings_errors.join("; ")
             );
             self.app.push_notice(NoticeLevel::Error, msg.clone());
             self.app.set_flash(format!("⚠ {msg}"));
             return;
         }
         let pl_cfg = loaded.build_plugins_config(&self.config.workspace);
+        if let Some(sp) = self.ctx.get::<SpinePlugins>("spinePlugins") {
+            sp.update_plugins_config(pl_cfg.clone());
+        }
         let snap = mgr.reload(Some(pl_cfg)).await;
         self.app.revisions.skills = self.app.revisions.skills.wrapping_add(1);
         if self.app.features.side_panel {
@@ -609,7 +661,7 @@ impl ActionCtx<'_> {
             }
             let clear_fields = !persisted || self.config.settings_path.is_none();
             let mut loaded = self.load_current_config();
-            if loaded.errors.is_empty() {
+            if loaded.settings_errors.is_empty() {
                 if clear_fields {
                     loaded.settings.default_provider = None;
                     loaded.settings.default_model = None;
@@ -617,10 +669,13 @@ impl ActionCtx<'_> {
                 self.app.default_provider = loaded.settings.default_provider;
                 self.app.default_model = loaded.settings.default_model;
             }
-            if let Ok(llm) = self.ctx.llm()
-                && let Ok(next) = self.resolve_effective_default_model(clear_fields)
-            {
-                llm.set_default_provider(next.map(|(provider, _)| provider));
+            if let Err(err) = self.apply_effective_default_model(clear_fields) {
+                let msg = ui_format!(
+                    "已清除 defaultModel，但未能切换当前会话模型：{err}",
+                    "Cleared defaultModel, but could not switch current session model: {err}"
+                );
+                self.app.push_notice(NoticeLevel::Warn, msg.clone());
+                self.app.set_flash(format!("⚠ {msg}"));
             }
             if self.app.overlay.is_settings_open() {
                 let items =

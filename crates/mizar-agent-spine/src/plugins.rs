@@ -601,6 +601,26 @@ impl SpinePlugins {
         }
     }
 
+    #[cfg(feature = "coding")]
+    pub fn update_skills_config(&self, update: impl FnOnce(&mut SkillsConfig)) {
+        let mut slots = self.slots.lock().unwrap();
+        if let Some(slot) = slots.iter_mut().find(|s| s.id() == "skills")
+            && let ModuleSpec::Skills(cfg) = &mut slot.spec
+        {
+            update(cfg);
+        }
+    }
+
+    #[cfg(feature = "plugins")]
+    pub fn update_plugins_config(&self, config: PluginsConfig) {
+        let mut slots = self.slots.lock().unwrap();
+        if let Some(slot) = slots.iter_mut().find(|s| s.id() == "plugins")
+            && let ModuleSpec::Plugins(cfg) = &mut slot.spec
+        {
+            *cfg = config;
+        }
+    }
+
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<bool, SpinePluginError> {
         if is_protected_module_id(id) {
             if !self.is_protected_mounted(id) {
