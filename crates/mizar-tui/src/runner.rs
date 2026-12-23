@@ -162,7 +162,7 @@ pub struct TuiConfig {
     pub host_disabled_plugins: Vec<String>,
     pub host_options: HostOptions,
     pub cli_theme: Option<ThemePreset>,
-    pub project_plugin_paths: Arc<RwLock<Vec<PathBuf>>>,
+    pub trust_files: mizar_agent_spine::WorkspaceTrustFiles,
     pub mcp_reload_in_flight: Arc<AtomicBool>,
     pub llm_override: CliLlmOverride,
     pub mock: bool,
@@ -194,15 +194,6 @@ pub struct TuiConfig {
 }
 
 impl TuiConfig {
-    pub fn update_project_plugin_paths(&self, loaded: &mizar_agent_spine::LoadedMizarConfig) {
-        if loaded.settings_errors.is_empty() {
-            self.project_plugin_paths
-                .write()
-                .unwrap()
-                .clone_from(&loaded.project_plugins_extra_paths);
-        }
-    }
-
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
         Self {
             workspace: workspace.into(),
@@ -215,7 +206,7 @@ impl TuiConfig {
             host_disabled_plugins: Vec::new(),
             host_options: HostOptions::default(),
             cli_theme: None,
-            project_plugin_paths: Arc::default(),
+            trust_files: Default::default(),
             mcp_reload_in_flight: Arc::new(AtomicBool::new(false)),
             llm_override: CliLlmOverride::default(),
             mock: false,

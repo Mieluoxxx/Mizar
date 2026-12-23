@@ -64,7 +64,9 @@ impl ActionCtx<'_> {
             summary.push(ui_text("人格：保持不变", "personality: kept current").to_string());
         } else {
             // Update before any module can remount or reconnect with the new settings.
-            self.config.update_project_plugin_paths(&loaded);
+            self.config
+                .trust_files
+                .set_project_paths(&loaded.project_plugins_extra_paths);
             self.apply_settings_reload(&loaded, &mut summary, &mut errors, &mut module_changed)
                 .await;
             self.apply_personality_reload(&loaded);

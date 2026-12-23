@@ -13,15 +13,15 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::manifest::{
     DiscoveredBundle, GLOBAL_PLUGIN_SKILL_RANK, PROJECT_PLUGIN_SKILL_RANK, PluginComponentFilter,
-    PluginOrigin, PluginsConfig, collect_bundle_trust_files, collect_project_files, load_bundle,
-    project_extra_paths,
+    PluginOrigin, PluginsConfig, collect_bundle_trust_files, collect_workspace_trust_files,
+    load_bundle,
 };
 
 /// Approval may cover a subset, but a running group of fibers must still
 /// match the files from which it was mounted.
 struct ProjectMount {
     workspace: PathBuf,
-    extra_paths: Vec<PathBuf>,
+    trust_files_provider: Option<mizar_mcp::TrustFilesCallback>,
     files: Vec<PathBuf>,
     fingerprint: String,
 }
@@ -35,7 +35,7 @@ impl ProjectMount {
         let (fingerprint, _) = fingerprint_files(&config.workspace, &files)?;
         Ok(Self {
             workspace: config.workspace.clone(),
-            extra_paths: config.project_extra_paths.clone(),
+            trust_files_provider: config.trust_files_provider.clone(),
             files,
             fingerprint,
         })
@@ -61,9 +61,10 @@ impl ProjectMount {
     }
 
     fn validate(&self) -> Result<(), &'static str> {
-        let paths =
-            project_extra_paths(&self.workspace).unwrap_or_else(|| self.extra_paths.clone());
-        let live = collect_project_files(&self.workspace, paths);
+        let live = match &self.trust_files_provider {
+            Some(provider) => provider.collect(&self.workspace),
+            None => collect_workspace_trust_files(&self.workspace),
+        };
         let status = ProjectTrustStore::from_env().check(&self.workspace, &live);
         if !status.is_allowed() {
             return Err(status.label());

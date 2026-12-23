@@ -191,6 +191,10 @@ pub(crate) async fn start_runtime(
             .map_err(|e| format!("failed to create bridge scope: {e}"))?;
         let scope_ctx = bridge_scope.ctx();
 
+        let trust_files = mizar_agent_spine::WorkspaceTrustFiles::default();
+        if !cfg.isolated {
+            trust_files.set_project_paths(&host.loaded.project_plugins_extra_paths);
+        }
         let mcp_cfg = McpPluginConfig {
             workspace: workspace.clone(),
             global_config_dir: None,
@@ -200,9 +204,7 @@ pub(crate) async fn start_runtime(
             servers: Default::default(),
             auto_enable_codemode: true,
             background_connect: true,
-            trust_files_provider: Some(mizar_mcp::TrustFilesCallback::new(
-                mizar_agent_spine::collect_workspace_trust_files,
-            )),
+            trust_files_provider: (!cfg.isolated).then(|| trust_files.provider()),
         };
         let mcp_fiber = mount_plugin(&scope_ctx, "McpManager", McpManager::plugin(), mcp_cfg)?;
 
@@ -211,6 +213,7 @@ pub(crate) async fn start_runtime(
             scope_ctx.clone(),
             peer,
             workspace,
+            trust_files,
             cfg.isolated,
             cfg.tools_mode,
             route,

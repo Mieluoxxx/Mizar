@@ -3,8 +3,9 @@
 ## 发现目录（按优先级）
 
 1. 项目级：`<workspace>/.mizar/plugins/<id>/plugin.json`
-2. 全局级：`~/.mizar/plugins/<id>/plugin.json`（遵循 `MIZAR_HOME`）
-3. 显式配置：`settings.json` 中的 `plugins.extraPaths`
+2. 项目 `.mizar/settings.json` 中的 `plugins.extraPaths`，相对路径以工作区根目录为基准
+3. 全局目录 `~/.mizar/plugins/<id>/plugin.json`（遵循 `MIZAR_HOME`）
+4. 全局 `settings.json` 中的 `plugins.extraPaths`，相对路径以全局配置目录为基准
 
 同 `id` 重复出现时，先发现的生效，后者被忽略并写入 `errors`。
 
