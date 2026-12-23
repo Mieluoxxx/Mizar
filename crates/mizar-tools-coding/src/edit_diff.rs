@@ -1,10 +1,10 @@
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::{self, Write};
 
 use mizar_tools::truncate::truncate_line;
 use similar::{DiffTag, TextDiff};
 use unicode_normalization::UnicodeNormalization;
+use unicode_segmentation::UnicodeSegmentation;
 
 pub const EDIT_DIFF_MAX_LINES: usize = 80;
 pub const EDIT_DIFF_MAX_BYTES: usize = 4 * 1024;
@@ -73,45 +73,81 @@ pub fn normalize_for_fuzzy_match(text: &str) -> String {
         .join("\n")
 }
 
-#[derive(Debug, Clone, Copy)]
-struct LineSpan {
-    start: usize,
-    end: usize,
+struct FuzzyView {
+    text: String,
+    // Only non-identity spans need a mapping. Empty spans cover trimmed whitespace.
+    changes: Vec<(std::ops::Range<usize>, usize)>,
 }
 
-fn split_line_spans(content: &str) -> Vec<LineSpan> {
-    let mut spans = Vec::new();
-    let mut start = 0usize;
-    for idx in memchr::memchr_iter(b'\n', content.as_bytes()) {
-        let end = idx + 1;
-        spans.push(LineSpan { start, end });
-        start = end;
+impl FuzzyView {
+    fn new(content: &str) -> Result<Self, &'static str> {
+        let mut text = String::with_capacity(content.len());
+        let mut changes = Vec::new();
+        let mut offset = 0;
+        let mut mapped = String::new();
+        for line in content.split_inclusive('\n') {
+            let body = line.strip_suffix('\n').unwrap_or(line);
+            let normalized = normalize_for_fuzzy_match(body);
+            let line_start = text.len();
+            text.push_str(&normalized);
+            let mut cursor = 0;
+            // A trailing space can share a grapheme with a preceding Prepend character.
+            let visible = body.trim_end();
+            let mut clusters = visible.grapheme_indices(true);
+            while let Some((i, cluster)) = clusters.next() {
+                if cluster.is_ascii() && normalized[cursor..].starts_with(cluster) {
+                    cursor += cluster.len();
+                    continue;
+                }
+                // Compatibility normalization can compose adjacent graphemes
+                // (e.g. Hangul jamo). Only split at a prefix of the whole line.
+                let mut end = i + cluster.len();
+                loop {
+                    mapped.clear();
+                    mapped.extend(body[i..end].nfkc().map(map_fuzzy_char));
+                    if normalized[cursor..].starts_with(&mapped) {
+                        break;
+                    }
+                    let (next, part) = clusters.next().ok_or(
+                        "Cannot map the fuzzy match safely. Provide the exact original text.",
+                    )?;
+                    end = next + part.len();
+                }
+                let start = line_start + cursor;
+                if mapped != body[i..end] {
+                    changes.push((start..start + mapped.len(), offset + end));
+                }
+                cursor += mapped.len();
+            }
+            if visible.len() < body.len() {
+                changes.push((text.len()..text.len(), offset + body.len()));
+            }
+            if line.ends_with('\n') {
+                text.push('\n');
+            }
+            offset += line.len();
+        }
+        Ok(Self { text, changes })
     }
-    if start < content.len() {
-        spans.push(LineSpan {
-            start,
-            end: content.len(),
+
+    fn original_offset(&self, pos: usize, is_start: bool) -> Result<usize, String> {
+        // A match ending before a newline must leave trailing spaces untouched.
+        let count = self.changes.partition_point(|(range, _)| {
+            range.start < pos || (is_start && range.is_empty() && range.start == pos)
         });
+        let Some((range, original_end)) = self.changes[..count].last() else {
+            return Ok(pos);
+        };
+        let delta = pos
+            .checked_sub(range.end)
+            .ok_or("Fuzzy match splits a normalized character. Provide the exact original text.")?;
+        Ok(original_end + delta)
     }
-    spans
-}
-
-fn get_replacement_line_range(
-    lines: &[LineSpan],
-    rep: &TextReplacement<impl AsRef<str>>,
-) -> Result<(usize, usize), String> {
-    let start = lines.partition_point(|line| line.end <= rep.match_index);
-    let end = lines.partition_point(|line| line.end < rep.match_index + rep.match_length);
-    if end >= lines.len() {
-        return Err("Replacement range is outside the base content.".into());
-    }
-    Ok((start, end + 1))
 }
 
 fn apply_replacements(
     content: &str,
     replacements: &[TextReplacement<impl AsRef<str>>],
-    offset: usize,
 ) -> Result<String, String> {
     let retained = content.len() - replacements.iter().map(|r| r.match_length).sum::<usize>();
     let size = replacements
@@ -122,71 +158,13 @@ fn apply_replacements(
     result.try_reserve_exact(size).map_err(|e| e.to_string())?;
     let mut cursor = 0;
     for rep in replacements {
-        let start = rep.match_index - offset;
+        let start = rep.match_index;
         result.push_str(&content[cursor..start]);
         result.push_str(rep.new_text.as_ref());
         cursor = start + rep.match_length;
     }
     result.push_str(&content[cursor..]);
     Ok(result)
-}
-
-fn widen_replacements_to_lines<'a>(
-    original_content: &str,
-    base_content: &str,
-    replacements: Vec<TextReplacement<Cow<'a, str>>>,
-) -> Result<Vec<TextReplacement<Cow<'a, str>>>, String> {
-    let original_lines = split_line_spans(original_content);
-    let base_lines = split_line_spans(base_content);
-    if original_lines.len() != base_lines.len() {
-        return Err(
-            "Cannot preserve unchanged lines because the base content has a different line count."
-                .into(),
-        );
-    }
-
-    struct Group<'a> {
-        start_line: usize,
-        end_line: usize,
-        replacements: Vec<TextReplacement<Cow<'a, str>>>,
-    }
-
-    let mut groups: Vec<Group> = Vec::new();
-    for rep in replacements {
-        let (start_line, end_line) = get_replacement_line_range(&base_lines, &rep)?;
-        if let Some(cur) = groups.last_mut()
-            && start_line < cur.end_line
-        {
-            cur.end_line = cur.end_line.max(end_line);
-            cur.replacements.push(rep);
-            continue;
-        }
-        groups.push(Group {
-            start_line,
-            end_line,
-            replacements: vec![rep],
-        });
-    }
-
-    groups
-        .into_iter()
-        .map(|g| {
-            let base_start = base_lines[g.start_line].start;
-            let base_end = base_lines[g.end_line - 1].end;
-            let orig_start = original_lines[g.start_line].start;
-            let orig_end = original_lines[g.end_line - 1].end;
-            let rewritten = apply_replacements(
-                &base_content[base_start..base_end],
-                &g.replacements,
-                base_start,
-            )?;
-            Ok(TextReplacement {
-                match_index: orig_start,
-                match_length: orig_end - orig_start,
-                new_text: Cow::Owned(rewritten),
-            })
-        })
-        .collect()
 }
 
 fn extract_tokens(text: &str) -> HashSet<String> {
@@ -387,81 +365,55 @@ pub fn apply_edits_to_normalized_content(
     }
 
     let mut fuzzy_view = None;
-    let mut need_fuzzy = false;
-    let mut matched: Vec<Matched> = Vec::with_capacity(total);
-    let mut first_exact_err: Option<String> = None;
-
+    let mut matched = Vec::with_capacity(total);
     for (i, edit) in normalized_edits.iter().enumerate() {
         let mut hits = normalized_content.match_indices(edit.old_text.as_str());
-        let Some((first, _)) = hits.next() else {
-            let fuzzy_content =
-                fuzzy_view.get_or_insert_with(|| normalize_for_fuzzy_match(normalized_content));
-            let fuzzy_old = normalize_for_fuzzy_match(&edit.old_text);
-            if !fuzzy_old.is_empty() && fuzzy_content.contains(&fuzzy_old) {
-                need_fuzzy = true;
-                break;
-            }
-            if first_exact_err.is_none() {
-                first_exact_err = Some(not_found_err(i, &edit.old_text));
-            }
-            continue;
-        };
-
-        if first_exact_err.is_some() {
-            continue;
-        }
-
-        if !edit.replace_all
-            && let Some((second, _)) = hits.next()
-        {
-            first_exact_err = Some(multi_err(i, normalized_content, first, second, hits));
-            continue;
-        }
-
-        for idx in std::iter::once(first).chain(hits.map(|(idx, _)| idx)) {
-            matched.push(Matched {
-                edit_index: i,
-                match_index: idx,
-                match_length: edit.old_text.len(),
-            });
-        }
-    }
-
-    let search_space = if need_fuzzy {
-        matched.clear();
-        let fuzzy_space = fuzzy_view.as_deref().unwrap();
-        for (i, edit) in normalized_edits.iter().enumerate() {
-            let needle = normalize_for_fuzzy_match(&edit.old_text);
+        let needle;
+        let (first, space, view, len) = if let Some((first, _)) = hits.next() {
+            (first, normalized_content, None, edit.old_text.len())
+        } else {
+            let view = fuzzy_view
+                .get_or_insert_with(|| FuzzyView::new(normalized_content))
+                .as_ref()
+                .map_err(|err| *err)?;
+            needle = normalize_for_fuzzy_match(&edit.old_text);
             if needle.is_empty() {
                 return Err(empty_err(i));
             }
-
-            let mut hits = fuzzy_space.match_indices(needle.as_str());
+            hits = view.text.match_indices(needle.as_str());
             let Some((first, _)) = hits.next() else {
                 return Err(not_found_err(i, &edit.old_text));
             };
-
-            if !edit.replace_all
-                && let Some((second, _)) = hits.next()
-            {
-                return Err(multi_err(i, fuzzy_space, first, second, hits));
-            }
-
-            for idx in std::iter::once(first).chain(hits.map(|(idx, _)| idx)) {
-                matched.push(Matched {
-                    edit_index: i,
-                    match_index: idx,
-                    match_length: needle.len(),
-                });
-            }
+            (first, view.text.as_str(), Some(view), needle.len())
+        };
+        if !edit.replace_all
+            && let Some((second, _)) = hits.next()
+        {
+            return Err(multi_err(i, space, first, second, hits));
         }
-        fuzzy_space
-    } else {
-        if let Some(err) = first_exact_err {
-            return Err(err);
+        for idx in std::iter::once(first).chain(hits.map(|(idx, _)| idx)) {
+            let (start, end) = if let Some(view) = view {
+                let start = view.original_offset(idx, true)?;
+                let mut end = view.original_offset(idx + len, false)?;
+                // Only consume trailing spaces explicitly present in oldText.
+                let trimmed = edit
+                    .old_text
+                    .trim_end_matches(|c: char| c != '\n' && c.is_whitespace());
+                let suffix = &edit.old_text[trimmed.len()..];
+                if normalized_content[end..].starts_with(suffix) {
+                    end += suffix.len();
+                }
+                (start, end)
+            } else {
+                (idx, idx + len)
+            };
+            matched.push(Matched {
+                edit_index: i,
+                match_index: start,
+                match_length: end - start,
+            });
         }
-        normalized_content
-    };
+    }
 
     matched.sort_by_key(|m| (m.match_index, m.match_length));
     for pair in matched.windows(2) {
@@ -481,17 +433,11 @@ pub fn apply_edits_to_normalized_content(
         .map(|m| TextReplacement {
             match_index: m.match_index,
             match_length: m.match_length,
-            new_text: Cow::Borrowed(normalized_edits[m.edit_index].new_text.as_str()),
+            new_text: normalized_edits[m.edit_index].new_text.as_str(),
         })
         .collect();
 
-    let final_replacements = if need_fuzzy {
-        widen_replacements_to_lines(normalized_content, search_space, raw_replacements)?
-    } else {
-        raw_replacements
-    };
-
-    let new_content = apply_replacements(normalized_content, &final_replacements, 0)?;
+    let new_content = apply_replacements(normalized_content, &raw_replacements)?;
     if new_content == normalized_content {
         return Err(if total == 1 {
             format!("No changes made to {path}. The replacement produced identical content.")
@@ -503,7 +449,7 @@ pub fn apply_edits_to_normalized_content(
     Ok(AppliedEditsResult {
         base_content: normalized_content.to_string(),
         new_content,
-        used_fuzzy_match: need_fuzzy,
+        used_fuzzy_match: fuzzy_view.is_some(),
         replacements_applied,
     })
 }
