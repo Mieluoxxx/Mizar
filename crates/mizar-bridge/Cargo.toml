@@ -19,17 +19,23 @@ mizar-agent-loop = { workspace = true }
 mizar-agent-spine = { workspace = true }
 mizar-codemode = { workspace = true }
 mizar-handoff = { workspace = true }
+mizar-hooks = { workspace = true }
+mizar-instructions = { workspace = true }
 mizar-llm = { workspace = true }
 mizar-llm-router = { workspace = true }
 mizar-llm-types = { workspace = true }
 mizar-mcp = { workspace = true }
+mizar-plugins = { workspace = true }
+mizar-schedule = { workspace = true }
 mizar-session = { workspace = true }
 mizar-skills = { workspace = true }
+mizar-subagent = { workspace = true }
 mizar-system-prompt = { workspace = true }
 mizar-tool-search = { workspace = true }
 mizar-tools = { workspace = true }
-mizar-jobs = { workspace = true }
 mizar-tools-coding = { workspace = true }
+mizar-trajectory = { workspace = true }
+mizar-jobs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi-thread", "signal", "sync", "time"] }

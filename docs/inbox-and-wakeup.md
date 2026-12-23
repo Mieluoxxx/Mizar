@@ -150,8 +150,8 @@ Idle ──(run / wake)─────────▶ Running
    - **不允许时**，消息保留在 `next_turn`。宿主在条件满足时调用 `agent_loop.try_wake(session_id)`，例如 TUI 切回该会话时。
 2. **默认 `RunOptions` 解析顺序**：
    - 优先使用该 `InboxMessage.run_options`；
-   - 缺失字段回落到 `session.latest_selection()`（`provider` / `model` / `reasoning_effort`）；
-   - 再回落到 `AgentLoopConfig`（`max_steps` / `max_tokens` / `temperature` / 默认路由）。
+   - 缺失字段回落到 `session.latest_selection()`（`provider` / `model` / `reasoning_effort`；若历史 provider 或其模型已不可用，则整体回落到当前默认路由）；
+   - 再回落到 `AgentLoop` 的运行时默认路由（初值来自 `AgentLoopConfig`，支持宿主经 `set_default_route` 随 `router.reload` 动态更新）及 `max_steps` / `max_tokens` / `temperature`。
 3. **工具环境兜底**：驱动启动前通过 `sessions.get_loaded(session_id)` 确认会话仍驻留；若需要恢复头信息 `cwd`，沿用现有会话加载时的 `ToolRuntime` 配置同步路径。
 
 ### 3.4 四大宿主对接矩阵
@@ -173,7 +173,7 @@ Idle ──(run / wake)─────────▶ Running
 - 子会话只能通过父会话的 `/agents` 或 `subagent` 工具的 `send` 操作继续。普通 `/resume`、`--session` 和 ACP 恢复入口会拒绝子会话 ID。归档状态取最后一轮的结束原因，缺少结束记录时显示为已中断。
 - **子代理**。输入 `/agents 检查 README 中的运行说明` 启动只读子代理。`/agents` 打开列表，N 新建，Enter 看详情，M 向选中的代理追问，K 后按 Y 停止。代理使用独立持久化的子 `Session`（`owner_session_id` / `root_session_id`），默认隐藏于用户会话列表、不继承父历史，仅可调用父会话可用的内置只读文件工具（`read`/`grep`/`find`/`ls`）。无常驻协程，统一经 `agentLoop.followup` 按需唤醒；支持 `spawn` 时可选指定 `<provider>/<model>` 与 `reasoningEffort`（换模型重置继承档位，严格校验不静默降级）。每个父会话最多同时运行 4 个子代理（空闲不占槽位），切换前台父会话不会阻断已启动子代理完成排队追问，父会话卸载时会同步关闭并卸载所属子会话以释放写锁与内存。父会话接收最多 8192 个字符的报告或脱敏错误诊断；子代理不暴露手动 `handoff` 工具，保留运行时溢出/自动压缩保护并跳过 `idle_seal`。
 - **定时提醒**。`/schedule 5m 检查编译结果` 设置一次提醒，`/schedule every 1h 汇总进度` 每小时提醒一次。支持整数 `s`、`m`、`h`、`d`。最短延迟 1 秒，最短重复间隔 10 秒，最长 366 天。每个会话同时最多 32 个提醒。每个计划只保留一条未领取消息，跨过多个周期不补发积压。`/schedule` 面板用 N 新建、Enter 查看、K 后按 Y 取消。
-- **宿主**。两个插件由交互式 TUI 挂载。模型工具分别为 `subagent`（`spawn` / `send` / `list` / `status` / `stop` / `models`，`prompt` 为统一指令字段）和 `schedule`（`create` / `list` / `cancel`）。工具调用受会话工具策略和审批约束。切换会话不会停止正在执行的子代理或计时器。退出、卸载会话或通过 `disabledPlugins` 禁用对应插件会清理任务。提醒不跨进程恢复；子代理会话已持久化，重启后可经 `list` / `send` 按 ID 继续追问，已经领取的通知随父会话保存。自动唤醒会发起模型请求，`jobs.maxConsecutiveWakes` 只限制 Bash 作业。
+- **宿主**。交互式 TUI 和 Bridge 都挂载这两个插件。Bridge 在等待 Direct MCP 首轮目录后恢复会话唤醒，宿主可通过 `subagent.*` 与 `schedule.*` RPC 管理任务。模型工具分别为 `subagent`（`spawn` / `send` / `list` / `status` / `stop` / `models`，`prompt` 为统一指令字段）和 `schedule`（`create` / `list` / `cancel`）。工具调用受会话工具策略和审批约束。切换会话不会停止正在执行的子代理或计时器。退出、卸载会话或通过 `disabledPlugins` 禁用对应插件会清理任务。提醒不跨进程恢复；子代理会话已持久化，重启后可经 `list` / `send` 按 ID 继续追问，已经领取的通知随父会话保存。自动唤醒会发起模型请求，`jobs.maxConsecutiveWakes` 只限制 Bash 作业。
 
 ## 4. 对齐 jobs（`mizar-jobs`）
 

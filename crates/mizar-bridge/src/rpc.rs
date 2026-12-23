@@ -54,9 +54,14 @@ impl RpcError {
         Self::from_diagnostic(-32603, diag)
     }
 
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::app(-32003, message)
+    }
+
     pub fn app(code: i64, message: impl Into<String>) -> Self {
         let err_code = match code {
             -32001 => "rpc.timeout",
+            -32003 => "rpc.forbidden",
             -32004 => "rpc.not_found",
             -32005 => "rpc.tool_error",
             -32006 => "rpc.busy",

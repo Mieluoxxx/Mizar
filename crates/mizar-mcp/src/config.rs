@@ -225,15 +225,9 @@ pub fn mcp_tool_name(server_name: &str, tool_name: &str) -> String {
     format!("{}__{}", mcp_namespace(server_name), tool_name)
 }
 
-fn read_mcp_file(path: &Path) -> Result<Option<RawMcpFile>, String> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let no_bom = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
-    let parsed: RawMcpFile =
-        serde_json::from_str(no_bom).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(Some(parsed))
+fn parse_raw_mcp_file(path: &Path, bytes: &[u8]) -> Result<RawMcpFile, String> {
+    serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 pub fn load_mcp_file(
@@ -241,9 +235,20 @@ pub fn load_mcp_file(
     server_prefix: &str,
     origin: McpConfigOrigin,
 ) -> Result<Vec<LoadedMcpEntry>, String> {
-    let Some(file) = read_mcp_file(path)? else {
+    if !path.exists() {
         return Ok(Vec::new());
-    };
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_mcp_file(path, server_prefix, origin, &bytes)
+}
+
+pub fn parse_mcp_file(
+    path: &Path,
+    server_prefix: &str,
+    origin: McpConfigOrigin,
+    bytes: &[u8],
+) -> Result<Vec<LoadedMcpEntry>, String> {
+    let file = parse_raw_mcp_file(path, bytes)?;
     let mut entries = Vec::new();
     for (name, raw_entry) in file.mcp_servers {
         let cfg = raw_entry.into_full_config();
@@ -271,10 +276,18 @@ pub fn load_mcp_file(
 }
 
 pub fn load_mcp_config_with_global(workspace: &Path, global_dir: Option<&Path>) -> LoadedMcpConfig {
+    load_mcp_config_with_project_bytes(workspace, global_dir).0
+}
+
+pub fn load_mcp_config_with_project_bytes(
+    workspace: &Path,
+    global_dir: Option<&Path>,
+) -> (LoadedMcpConfig, Option<(PathBuf, Vec<u8>)>) {
     let mut map: HashMap<String, LoadedMcpEntry> = HashMap::new();
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
     let mut auto_enable_codemode = true;
+    let mut project_bytes: Option<(PathBuf, Vec<u8>)> = None;
 
     let mut files = Vec::new();
     if let Some(dir) = global_dir {
@@ -286,7 +299,18 @@ pub fn load_mcp_config_with_global(workspace: &Path, global_dir: Option<&Path>) 
     ));
 
     for (origin, path) in files {
-        match read_mcp_file(&path) {
+        let parsed = match std::fs::read(&path) {
+            Ok(bytes) => {
+                let res = parse_raw_mcp_file(&path, &bytes);
+                if origin == McpConfigOrigin::Project && res.is_ok() {
+                    project_bytes = Some((path.clone(), bytes));
+                }
+                res.map(Some)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(format!("{}: {err}", path.display())),
+        };
+        match parsed {
             Ok(Some(file)) => {
                 if let Some(auto) = file.auto_enable_codemode {
                     if origin == McpConfigOrigin::Project {
@@ -352,10 +376,13 @@ pub fn load_mcp_config_with_global(workspace: &Path, global_dir: Option<&Path>) 
     let mut entries: Vec<LoadedMcpEntry> = map.into_values().collect();
     entries.sort_by(|a, b| a.name.cmp(&b.name));
 
-    LoadedMcpConfig {
-        entries,
-        auto_enable_codemode,
-        errors,
-        warnings,
-    }
+    (
+        LoadedMcpConfig {
+            entries,
+            auto_enable_codemode,
+            errors,
+            warnings,
+        },
+        project_bytes,
+    )
 }

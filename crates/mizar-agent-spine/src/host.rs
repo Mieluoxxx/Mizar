@@ -118,6 +118,22 @@ pub fn assemble_host(
     let mut spine = if profile == HostProfile::Bridge {
         let mut spine = AgentSpineConfig::new(workspace);
         loaded.apply_jobs(&mut spine);
+        // Mirror mizar-bridge's isolated mode, which also skips project mcp.json.
+        #[cfg(feature = "hooks")]
+        if opts.isolated {
+            spine.hooks = None;
+        }
+        #[cfg(feature = "model-prompts")]
+        if let Some(dst) = spine.model_prompts.as_mut() {
+            dst.mizar_home = loaded.global_dir.clone();
+            dst.include_default_global = !opts.isolated;
+        }
+        #[cfg(feature = "plugins")]
+        if opts.isolated {
+            spine.plugins = None;
+        } else if let Some(dst) = spine.plugins.as_mut() {
+            loaded.apply_plugins_config(dst, workspace);
+        }
         spine
     } else {
         let mut spine = AgentSpineConfig::coding(workspace);

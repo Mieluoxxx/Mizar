@@ -360,60 +360,44 @@ fn run_plugins_cli(workspace: Option<std::path::PathBuf>) -> i32 {
     println!("workspace trust: {}", trust_status.label());
 
     let mut found = 0usize;
-    let mut errors = Vec::new();
-    let roots = [
-        (
-            mizar_agent_spine::PluginOrigin::Project,
-            ws.join(mizar_tools::config::CONFIG_DIR_NAME)
-                .join("plugins"),
-        ),
-        (
-            mizar_agent_spine::PluginOrigin::Global,
-            mizar_tools::config::resolve_global_config_dir()
-                .map(|d| d.join("plugins"))
-                .unwrap_or_default(),
-        ),
-    ];
-    for (origin, dir) in roots {
-        if dir.as_os_str().is_empty() || !dir.is_dir() {
-            continue;
-        }
-        for path in mizar_agent_spine::discover_plugin_dirs(&dir) {
-            match mizar_agent_spine::load_bundle(&path, origin) {
-                Ok(bundle) => {
-                    found += 1;
-                    let mut parts = Vec::new();
-                    if bundle.skills_dir.is_some() {
-                        parts.push("skills");
-                    }
-                    if bundle.mcp_file.is_some() {
-                        parts.push("mcp");
-                    }
-                    if bundle.hooks_file.is_some() {
-                        parts.push("hooks");
-                    }
-                    if bundle.has_mizar_ext {
-                        parts.push("dev.mizar");
-                    }
-                    let trust = match origin {
-                        mizar_agent_spine::PluginOrigin::Project => trust_status.label(),
-                        _ => "trusted",
-                    };
-                    let ver = bundle.manifest.version.as_deref().unwrap_or("-");
-                    println!(
-                        "  - {} ({ver}) [{} | {trust} | {}] {}",
-                        bundle.id,
-                        origin.as_str(),
-                        if parts.is_empty() {
-                            "empty".to_string()
-                        } else {
-                            parts.join(",")
-                        },
-                        bundle.root.display()
-                    );
+    let loaded = mizar_agent_spine::load_mizar_config(&ws);
+    let config = loaded.plugins_config(&ws);
+    let mut errors = loaded.errors;
+    for (origin, path) in config.candidates() {
+        match mizar_agent_spine::load_bundle(&path, origin) {
+            Ok(bundle) => {
+                found += 1;
+                let mut parts = Vec::new();
+                if bundle.skills_dir.is_some() {
+                    parts.push("skills");
                 }
-                Err(err) => errors.push(err),
+                if bundle.mcp_file.is_some() {
+                    parts.push("mcp");
+                }
+                if bundle.hooks_file.is_some() {
+                    parts.push("hooks");
+                }
+                if bundle.has_mizar_ext {
+                    parts.push("dev.mizar");
+                }
+                let trust = match origin {
+                    mizar_agent_spine::PluginOrigin::Project => trust_status.label(),
+                    _ => "trusted",
+                };
+                let ver = bundle.manifest.version.as_deref().unwrap_or("-");
+                println!(
+                    "  - {} ({ver}) [{} | {trust} | {}] {}",
+                    bundle.id,
+                    origin.as_str(),
+                    if parts.is_empty() {
+                        "empty".to_string()
+                    } else {
+                        parts.join(",")
+                    },
+                    bundle.root.display()
+                );
             }
+            Err(err) => errors.push(err),
         }
     }
     if found == 0 {

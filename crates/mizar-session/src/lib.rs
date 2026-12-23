@@ -1668,6 +1668,24 @@ impl SessionStore {
         self.sessions.lock().unwrap().get(id).cloned()
     }
 
+    /// Reads an in-memory or archived session without residing it in memory,
+    /// emitting load events, or appending crash-recovery entries.
+    pub fn load_readonly(&self, id: &str) -> PersistenceResult<Option<Arc<Session>>> {
+        if let Some(existing) = self.get_loaded(id) {
+            return Ok(Some(existing));
+        }
+        let Some(backend) = self.ctx.session_persistence() else {
+            return Ok(None);
+        };
+        let Some(loaded) = backend.load_session(id)? else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(Session::from_loaded(
+            self.ctx.clone(),
+            loaded,
+        ))))
+    }
+
     pub fn unload(&self, id: &str) -> PersistenceResult<bool> {
         let Some(session) = self.sessions.lock().unwrap().get(id).cloned() else {
             return Ok(false);

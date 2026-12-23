@@ -61,6 +61,7 @@ pub struct PluginsConfig {
     pub include_project_plugins: bool,
     pub include_global_plugins: bool,
     pub extra_paths: Vec<PathBuf>,
+    pub project_extra_paths: Vec<PathBuf>,
     pub disabled_plugins: Vec<String>,
     pub component_filters: BTreeMap<String, PluginComponentFilter>,
 }
@@ -147,13 +148,67 @@ pub fn collect_bundle_trust_files(bundle: &DiscoveredBundle) -> Vec<PathBuf> {
     files
 }
 
+impl PluginsConfig {
+    pub fn candidates(&self) -> Vec<(PluginOrigin, PathBuf)> {
+        let mut paths = Vec::new();
+        if self.include_project_plugins {
+            let dir = self
+                .workspace
+                .join(mizar_tools::config::CONFIG_DIR_NAME)
+                .join("plugins");
+            paths.extend(
+                discover_plugin_dirs(&dir)
+                    .into_iter()
+                    .chain(self.project_extra_paths.iter().cloned())
+                    .map(|path| (PluginOrigin::Project, path)),
+            );
+        }
+        if self.include_global_plugins {
+            if let Some(dir) = self.global_plugins_dir.clone().or_else(|| {
+                mizar_tools::config::resolve_global_config_dir().map(|d| d.join("plugins"))
+            }) {
+                paths.extend(
+                    discover_plugin_dirs(&dir)
+                        .into_iter()
+                        .map(|path| (PluginOrigin::Global, path)),
+                );
+            }
+            paths.extend(
+                self.extra_paths
+                    .iter()
+                    .cloned()
+                    .map(|path| (PluginOrigin::Configured, path)),
+            );
+        }
+        paths
+    }
+}
+
 /// Collects all executable workspace files (project mcp.json and project plugin manifests/scripts).
 pub fn collect_workspace_trust_files(workspace: &Path) -> Vec<PathBuf> {
     let mut files = mizar_tools::trust::collect_project_mcp_files(workspace);
-    let proj_plugins_dir = workspace
+    // Trust checks must discover the current project layer even after the settings
+    // file changes. Never add the user's global extraPaths to the approval set.
+    let settings = workspace
         .join(mizar_tools::config::CONFIG_DIR_NAME)
-        .join("plugins");
-    for path in discover_plugin_dirs(&proj_plugins_dir) {
+        .join("settings.json");
+    let project_extra_paths = std::fs::read_to_string(settings)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok())
+        .and_then(|v| {
+            serde_json::from_value::<Vec<PathBuf>>(v.pointer("/plugins/extraPaths")?.clone()).ok()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|path| workspace.join(path))
+        .collect();
+    let project = PluginsConfig {
+        workspace: workspace.to_owned(),
+        include_project_plugins: true,
+        project_extra_paths,
+        ..Default::default()
+    };
+    for (_, path) in project.candidates() {
         if let Ok(bundle) = load_bundle(&path, PluginOrigin::Project) {
             files.extend(collect_bundle_trust_files(&bundle));
         }

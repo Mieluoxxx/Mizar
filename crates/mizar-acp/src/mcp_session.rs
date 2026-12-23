@@ -99,6 +99,7 @@ pub async fn mount_session_mcp_fiber(
         servers,
         auto_enable_codemode: true,
         background_connect: true,
+        trust_files_provider: None,
     };
     let fiber = isolated.try_scope(&scope_name).map_err(|e| {
         Error::internal_error().data(format!("failed to create session MCP scope: {e}"))

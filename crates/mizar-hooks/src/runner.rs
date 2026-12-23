@@ -11,6 +11,8 @@ use crate::config::{HookEvent, HookHandlerConfig, HookSource, expand_hook_arg};
 
 #[derive(Debug, Error)]
 pub enum HookRunError {
+    #[error("hook source no longer authorized")]
+    Untrusted,
     #[error("failed to prepare PLUGIN_DATA `{0}`: {1}")]
     DataDir(String, String),
     #[error("failed to spawn hook `{0}`: {1}")]
@@ -97,6 +99,21 @@ pub async fn run_hook(
     limits: HookRunLimits,
     cancel: &CancellationToken,
 ) -> Result<HookOutcome, HookRunError> {
+    run_checked_hook(source, event, handler, payload, limits, cancel, None).await
+}
+
+pub(crate) async fn run_checked_hook(
+    source: &HookSource,
+    event: HookEvent,
+    handler: &HookHandlerConfig,
+    payload: &Value,
+    limits: HookRunLimits,
+    cancel: &CancellationToken,
+    validate: Option<&crate::broker::HookValidator>,
+) -> Result<HookOutcome, HookRunError> {
+    if !source.trusted {
+        return Err(HookRunError::Untrusted);
+    }
     if !source.plugin_data.as_os_str().is_empty() {
         tokio::fs::create_dir_all(&source.plugin_data)
             .await
@@ -153,6 +170,10 @@ pub async fn run_hook(
         });
     }
 
+    // Validate after async preparation, without holding the broker registry lock.
+    if validate.is_some_and(|check| !check()) {
+        return Err(HookRunError::Untrusted);
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| HookRunError::Spawn(handler.command.clone(), e.to_string()))?;

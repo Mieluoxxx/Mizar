@@ -167,11 +167,19 @@ impl AgentSpineConfig {
     #[cfg(feature = "coding")]
     pub fn coding(workspace: impl Into<PathBuf>) -> Self {
         let ws = workspace.into();
+        #[cfg_attr(not(feature = "plugins"), allow(unused_mut))]
+        let mut mcp = McpPluginConfig::new(&ws);
+        #[cfg(feature = "plugins")]
+        {
+            mcp.trust_files_provider = Some(mizar_mcp::TrustFilesCallback::new(
+                crate::collect_workspace_trust_files,
+            ));
+        }
         let tools_mode = AgentToolsMode::Coding {
             coding: CodingToolsConfig::new(&ws),
             tool_search: ToolSearchConfig::default(),
             codemode: CodemodeConfig::default(),
-            mcp: McpPluginConfig::new(&ws),
+            mcp,
             skills: SkillsConfig::new(&ws),
             instructions: InstructionsConfig::new(&ws),
         };
