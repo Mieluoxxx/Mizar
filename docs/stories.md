@@ -809,6 +809,8 @@ flowchart TD
 
 ## S53. Agent Plugins 1.1 插件包、Hooks Broker 与项目信任门控（Agent + Computer Use）
 
+独立 Agent 在干净工作区运行 `cargo check --locked -p mizar-agent-spine --no-default-features --features hooks --all-targets`，确认只启用 Hooks 就能编译。再去掉 `--features hooks`，确认最小构建仍然通过。
+
 - **前置**：使用隔离 `MIZAR_HOME` 与临时工作区，准备一个含 `plugin.json`、`skills/demo/SKILL.md`、`mcp.json`、`hooks.json` 与脚本的项目插件（`.mizar/plugins/demo/`），以及一个同名 `<project>/.agents/skills/demo/SKILL.md`；在项目和全局设置中分别声明相对路径 `plugins.extraPaths`，额外插件包含 `hooks.json`。另在宿主机环境设置 `OPENAI_API_KEY=sk-test-secret`。
 - **操作**：
   1. 未授权信任时运行 `mizar trust status -C <ws>`、`mizar plugins -C <ws>` 与 `mizar exec -C <ws> -p "hi"`。
