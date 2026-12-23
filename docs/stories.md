@@ -253,6 +253,13 @@
 
 ## S16. 长驻 stdio JSON-RPC 2.0 桥接协议（`mizar bridge`）（Agent）
 
+独立 Agent 启动共享会话目录的两个 Bridge 进程 A 和 B，分别验证以下场景。
+
+- A 创建空会话后，B 对同一 ID 调用 `session.create` 或 `turn.run` 均应在回合开始前返回冲突。A 完成首轮并卸载后，B 仍不能重建同 ID，但可用 `turn.run` 追加第二轮。重启后两轮消息均存在。
+- A 持有已落盘的父会话写锁时，B 调用 `turn.resume` 应返回 `persistence.session_busy`，不产生 runId。对已落盘的子会话应返回 `rpc.forbidden`。
+- A 卸载后，B 尝试恢复已完成的回合应返回不可恢复，释放新取得的锁。A 能继续追加对话，B 再查历史能看到最新消息。 让 A 更改 cwd 后卸载，B 再用 `turn.run` 执行 `pwd`，应输出新目录。
+- A 对未使用的 ID 调用 `turn.resume` 应返回不可恢复。B 无需等待即可用该 ID 创建会话。
+
 独立上下文的 Agent 使用本地构建的 `mizar bridge`，通过管道驱动 stdin/stdout（逐行按 `\n` 解析 NDJSON 帧并独立采集 stderr）。
 
 | 操作 | 可观测结果 |
