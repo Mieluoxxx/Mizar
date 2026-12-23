@@ -149,7 +149,14 @@ pub fn expand_hook_arg(raw: &str, plugin_root: &Path, plugin_data: &Path) -> Str
 
 /// Collects local executable/script paths referenced by a hooks manifest for trust fingerprinting.
 pub fn referenced_hook_files(plugin_root: &Path, manifest: &HooksManifest) -> Vec<PathBuf> {
-    let data_placeholder = Path::new("");
+    referenced_hook_files_with_data(plugin_root, Path::new(""), manifest)
+}
+
+pub fn referenced_hook_files_with_data(
+    plugin_root: &Path,
+    plugin_data: &Path,
+    manifest: &HooksManifest,
+) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for handlers in manifest.hooks.values() {
         for handler in handlers {
@@ -160,10 +167,10 @@ pub fn referenced_hook_files(plugin_root: &Path, manifest: &HooksManifest) -> Ve
             for arg in &handler.args {
                 // Interpreters resolve bare script arguments from the same
                 // working directory as the hook process.
-                if arg.contains("${PLUGIN_DATA}") {
+                if plugin_data.as_os_str().is_empty() && arg.contains("${PLUGIN_DATA}") {
                     continue;
                 }
-                let expanded = expand_hook_arg(arg, plugin_root, data_placeholder);
+                let expanded = expand_hook_arg(arg, plugin_root, plugin_data);
                 // An interpreter can load a script through an option such as
                 // node --require=./setup.js as well as a standalone argument.
                 let option_value = expanded

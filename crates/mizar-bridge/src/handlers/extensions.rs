@@ -6,7 +6,7 @@ use mizar_codemode::{CodemodeRuntime, SERVICE_CODEMODE};
 use mizar_hooks::{HooksBroker, SERVICE_HOOKS};
 use mizar_llm_types::ReasoningEffort;
 use mizar_mcp::McpManager;
-use mizar_plugins::{PluginManager, SERVICE_PLUGINS, collect_workspace_trust_files};
+use mizar_plugins::{PluginManager, SERVICE_PLUGINS};
 use mizar_schedule::{SERVICE_SCHEDULE, ScheduleRuntime};
 use mizar_skills::{SkillLookupOptions, SkillRegistry};
 use mizar_subagent::{SERVICE_SUBAGENT, SubagentRuntime};
@@ -448,7 +448,7 @@ pub(super) async fn handle_trust_approve(state: Arc<BridgeState>) -> Result<Valu
             "cannot approve project trust in --isolated mode",
         ));
     }
-    let files = collect_workspace_trust_files(&state.workspace);
+    let files = state.trust_files.collect(&state.workspace);
     let rec = ProjectTrustStore::from_env()
         .approve(&state.workspace, &files)
         .map_err(RpcError::internal)?;

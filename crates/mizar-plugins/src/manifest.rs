@@ -66,6 +66,7 @@ pub struct PluginsConfig {
     pub include_global_plugins: bool,
     pub extra_paths: Vec<PathBuf>,
     pub project_extra_paths: Vec<PathBuf>,
+    pub trust_files_provider: Option<mizar_mcp::TrustFilesCallback>,
     pub disabled_plugins: Vec<String>,
     pub inherited_disabled_plugins: Vec<String>,
     pub component_filters: BTreeMap<String, PluginComponentFilter>,
@@ -180,7 +181,12 @@ pub fn collect_bundle_trust_files(bundle: &DiscoveredBundle) -> Vec<PathBuf> {
     if let Some(ref hooks) = bundle.hooks_file {
         files.push(hooks.clone());
         if let Ok(manifest) = mizar_hooks::parse_hooks_manifest(hooks) {
-            files.extend(mizar_hooks::referenced_hook_files(&bundle.root, &manifest));
+            let data_dir = mizar_hooks::resolve_plugin_data_dir(&bundle.id).unwrap_or_default();
+            files.extend(mizar_hooks::referenced_hook_files_with_data(
+                &bundle.root,
+                &data_dir,
+                &manifest,
+            ));
         }
     }
     if let Some(ref js_entry) = bundle.js_entry {
@@ -229,7 +235,6 @@ impl PluginsConfig {
 
 /// Collects all executable workspace files (project mcp.json and project plugin manifests/scripts).
 pub fn collect_workspace_trust_files(workspace: &Path) -> Vec<PathBuf> {
-    let mut files = mizar_tools::trust::collect_project_mcp_files(workspace);
     // Trust checks must discover the current project layer even after the settings
     // file changes. Never add the user's global extraPaths to the approval set.
     let settings = workspace
@@ -245,6 +250,14 @@ pub fn collect_workspace_trust_files(workspace: &Path) -> Vec<PathBuf> {
         .into_iter()
         .map(|path| workspace.join(path))
         .collect();
+    collect_workspace_trust_files_with_extra_paths(workspace, project_extra_paths)
+}
+
+pub fn collect_workspace_trust_files_with_extra_paths(
+    workspace: &Path,
+    project_extra_paths: Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut files = mizar_tools::trust::collect_project_mcp_files(workspace);
     let project = PluginsConfig {
         workspace: workspace.to_owned(),
         include_project_plugins: true,

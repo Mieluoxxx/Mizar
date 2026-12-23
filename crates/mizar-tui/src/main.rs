@@ -3,7 +3,7 @@ mod mcp_cli;
 use cli::{Cli, Command, ExecArgs, Launch, TrustAction};
 use cordis::{Context, Service};
 use mizar_agent_spine::{
-    AgentSpinePlugin,
+    AgentSpinePlugin, AgentToolsMode,
     host::{HostConfig, HostProfile, assemble_host, cli_disabled_plugins},
 };
 use mizar_llm_router::LlmRouter;
@@ -180,6 +180,12 @@ async fn tui(
         spine.with_ensure_bin(interactive_bin_resolver(&app))
     };
     let mut tui_cfg = TuiConfig::new(workspace);
+    if let AgentToolsMode::Coding { mcp, .. } = &mut spine_cfg.tools_mode {
+        tui_cfg
+            .trust_files
+            .set_project_paths(&loaded_cfg.project_plugins_extra_paths);
+        mcp.trust_files_provider = Some(tui_cfg.trust_files.provider());
+    }
     tui_cfg.startup_logs = startup_logs;
     tui_cfg.isolated = host.isolated;
     tui_cfg.global_dir = loaded_cfg.global_dir.clone();
@@ -292,7 +298,7 @@ fn run_trust_cli(action: TrustAction, workspace: Option<std::path::PathBuf>) -> 
             match status {
                 mizar_tools::trust::TrustStatus::NotRequired => {
                     println!(
-                        "not-required (no executable .mizar/mcp.json or .mizar/plugins files)"
+                        "not-required (no executable .mizar/mcp.json, .mizar/plugins, or project plugins.extraPaths files)"
                     );
                     0
                 }
@@ -387,11 +393,11 @@ fn run_plugins_cli(workspace: Option<std::path::PathBuf>) -> i32 {
     let loaded = mizar_agent_spine::load_mizar_config(&ws);
     let config = loaded.plugins_config(&ws);
     let mut errors = loaded.errors;
-    let mut seen_ids = std::collections::HashMap::new();
+    let mut seen_ids = std::collections::HashMap::<String, mizar_agent_spine::PluginOrigin>::new();
     for (origin, path) in config.candidates() {
         match mizar_agent_spine::load_bundle(&path, origin) {
             Ok(bundle) => {
-                if let Some(prev_origin) = seen_ids.insert(bundle.id.clone(), origin) {
+                if let Some(prev_origin) = seen_ids.get(&bundle.id) {
                     errors.push(format!(
                         "plugin `{}` from {} ignored: already loaded from {}",
                         bundle.id,
@@ -400,6 +406,7 @@ fn run_plugins_cli(workspace: Option<std::path::PathBuf>) -> i32 {
                     ));
                     continue;
                 }
+                seen_ids.insert(bundle.id.clone(), origin);
                 found += 1;
                 let mut parts = Vec::new();
                 if bundle.skills_dir.is_some() {

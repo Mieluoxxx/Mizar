@@ -5,6 +5,8 @@ pub use route::*;
 pub use settings::*;
 
 use std::path::{Path, PathBuf};
+#[cfg(feature = "plugins")]
+use std::sync::{Arc, RwLock};
 
 #[cfg(feature = "router")]
 use mizar_llm_router::{ProviderRouteConfig, RouterConfig};
@@ -131,6 +133,45 @@ pub fn load_mizar_config_with_global(
     global_dir: Option<&Path>,
 ) -> LoadedMizarConfig {
     load_config_layers(workspace, global_dir, false)
+}
+
+#[cfg(feature = "plugins")]
+/// Shared by the host's MCP instances and trust queries, including across remounts.
+#[derive(Clone, Debug, Default)]
+pub struct WorkspaceTrustFiles {
+    active_paths: Arc<RwLock<Vec<PathBuf>>>,
+}
+
+#[cfg(feature = "plugins")]
+impl WorkspaceTrustFiles {
+    pub fn set_project_paths(&self, paths: &[PathBuf]) {
+        *self.active_paths.write().unwrap() = paths.to_vec();
+    }
+
+    pub fn collect(&self, workspace: &Path) -> Vec<PathBuf> {
+        // Use the same typed parser as reload. A malformed value in another
+        // field must not silently turn the active plugin list into an empty one.
+        let settings = resolve_project_config_dir(workspace).join("settings.json");
+        let paths = match read_json_file::<SettingsConfig>(&settings) {
+            Ok(config) => config
+                .and_then(|cfg| cfg.plugins)
+                .map(|plugins| {
+                    plugins
+                        .extra_paths
+                        .into_iter()
+                        .map(|path| workspace.join(path))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Err(_) => self.active_paths.read().unwrap().clone(),
+        };
+        mizar_plugins::manifest::collect_workspace_trust_files_with_extra_paths(workspace, paths)
+    }
+
+    pub fn provider(&self) -> mizar_mcp::TrustFilesCallback {
+        let files = self.clone();
+        mizar_mcp::TrustFilesCallback::new(move |workspace| files.collect(workspace))
+    }
 }
 
 #[cfg(feature = "plugins")]
@@ -499,6 +540,9 @@ impl LoadedMizarConfig {
         dst.include_global_plugins = !self.isolated;
         dst.project_extra_paths
             .clone_from(&self.project_plugins_extra_paths);
+        let files = WorkspaceTrustFiles::default();
+        files.set_project_paths(&dst.project_extra_paths);
+        dst.trust_files_provider = Some(files.provider());
         if let Some(pl) = &self.settings.plugins {
             apply_if_some(&mut dst.enabled, pl.enabled);
             apply_if_some(&mut dst.include_project_plugins, pl.include_project_plugins);

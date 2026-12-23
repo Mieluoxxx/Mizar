@@ -5,6 +5,8 @@ pub mod plugins;
 
 use std::path::PathBuf;
 
+#[cfg(feature = "plugins")]
+pub use config::WorkspaceTrustFiles;
 pub use config::{
     CONFIG_DIR_NAME, CliLlmOverride, CodemodeSettings, DEFAULT_MAX_SOUL_BYTES, EnvLlmOverride,
     EnvProviderKind, HandoffSettings, InstructionsSettings, JobsSettings, LoadedMizarConfig,

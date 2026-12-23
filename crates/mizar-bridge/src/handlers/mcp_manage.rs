@@ -362,19 +362,20 @@ pub(super) async fn handle_mcp_probe(
             return status;
         }
         let pair_canon = std::fs::canonicalize(&pair.0).ok();
-        let extra_files: Vec<PathBuf> =
-            mizar_agent_spine::collect_workspace_trust_files(&state.workspace)
-                .into_iter()
-                .filter(|p| {
-                    if p == &pair.0 {
-                        return false;
-                    }
-                    match (&pair_canon, std::fs::canonicalize(p).ok()) {
-                        (Some(a), Some(b)) => a != &b,
-                        _ => true,
-                    }
-                })
-                .collect();
+        let extra_files: Vec<PathBuf> = state
+            .trust_files
+            .collect(&state.workspace)
+            .into_iter()
+            .filter(|p| {
+                if p == &pair.0 {
+                    return false;
+                }
+                match (&pair_canon, std::fs::canonicalize(p).ok()) {
+                    (Some(a), Some(b)) => a != &b,
+                    _ => true,
+                }
+            })
+            .collect();
         if !extra_files.is_empty() {
             let extra_status = store.check(&state.workspace, &extra_files);
             if !matches!(extra_status, TrustStatus::NotRequired) && !extra_status.is_allowed() {

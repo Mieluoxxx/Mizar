@@ -15,9 +15,7 @@ use mizar_llm_types::{ErrorDiagnostic, ImageAttachment, ReasoningEffort, env_sec
 use mizar_mcp::{
     McpConnectionState, McpManager, McpPluginConfig, McpServerConfig, McpServerStatus,
 };
-use mizar_plugins::{
-    PluginManager, PluginSnapshot, SERVICE_PLUGINS, collect_workspace_trust_files,
-};
+use mizar_plugins::{PluginManager, PluginSnapshot, SERVICE_PLUGINS};
 use mizar_session::{
     HistoryPage, PersistenceError, SegmentDetail, Session, SessionContextExt, SessionCreateOptions,
     SessionEvent, SessionHeader, SessionListQuery, SessionPersistenceContextExt, SessionStore,
@@ -1333,9 +1331,7 @@ async fn handle_mcp_reload(state: Arc<BridgeState>, params: Value) -> Result<Val
         servers: p.servers.unwrap_or_default(),
         auto_enable_codemode: p.auto_enable_codemode.unwrap_or(true),
         background_connect: !wait_ready,
-        trust_files_provider: (!state.isolated).then(|| {
-            mizar_mcp::TrustFilesCallback::new(mizar_agent_spine::collect_workspace_trust_files)
-        }),
+        trust_files_provider: (!state.isolated).then(|| state.trust_files.provider()),
     };
 
     let fiber = state
@@ -1419,23 +1415,31 @@ async fn handle_plugins_reload(state: Arc<BridgeState>) -> Result<Value, RpcErro
     let Some(mgr) = state.ctx.get::<PluginManager>(SERVICE_PLUGINS) else {
         return Ok(serialize_plugin_snapshot(PluginSnapshot::default()));
     };
-    let config = if state.isolated {
-        None
-    } else {
-        Some(
-            mizar_agent_spine::config::load_plugins_config(&state.workspace).map_err(|err| {
-                RpcError::app(-32000, format!("cannot reload plugin settings: {err}"))
-            })?,
-        )
-    };
-    let snapshot = mgr.reload(config).await;
-    if !state.isolated {
-        let _mcp_guard = state.mcp_fiber.lock().await;
-        if let Some(mcp) = state.ctx.get::<McpManager>("mcp") {
-            mcp.revalidate_project_trust(false).await;
-        }
+    if state.isolated {
+        return Ok(serialize_plugin_snapshot(mgr.reload(None).await));
     }
-    Ok(serialize_plugin_snapshot(snapshot))
+    // Serialize with MCP replacement and revocation. A parse error keeps the
+    // previous paths, but must not prevent rechecking already running services.
+    let _mcp_guard = state.mcp_fiber.lock().await;
+    let result = match mizar_agent_spine::config::load_plugins_config(&state.workspace) {
+        Ok(config) => {
+            state
+                .trust_files
+                .set_project_paths(&config.project_extra_paths);
+            Ok(serialize_plugin_snapshot(mgr.reload(Some(config)).await))
+        }
+        Err(err) => {
+            mgr.revalidate_project_trust().await;
+            Err(RpcError::app(
+                -32000,
+                format!("cannot reload plugin settings: {err}"),
+            ))
+        }
+    };
+    if let Some(mcp) = state.ctx.get::<McpManager>("mcp") {
+        mcp.revalidate_project_trust(false).await;
+    }
+    result
 }
 
 async fn handle_trust_status(state: Arc<BridgeState>) -> Result<Value, RpcError> {
@@ -1450,7 +1454,7 @@ async fn handle_trust_status(state: Arc<BridgeState>) -> Result<Value, RpcError>
             "error": null,
         }));
     }
-    let files = collect_workspace_trust_files(&state.workspace);
+    let files = state.trust_files.collect(&state.workspace);
     let status = ProjectTrustStore::from_env().check(&state.workspace, &files);
     let body = match status {
         TrustStatus::NotRequired => json!({

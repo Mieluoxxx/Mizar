@@ -21,6 +21,7 @@ use crate::manifest::{
 /// match the files from which it was mounted.
 struct ProjectMount {
     workspace: PathBuf,
+    trust_files_provider: Option<mizar_mcp::TrustFilesCallback>,
     files: Vec<PathBuf>,
     fingerprint: String,
 }
@@ -30,10 +31,11 @@ impl ProjectMount {
         std::fs::canonicalize(&self.workspace).unwrap_or_else(|_| self.workspace.clone())
     }
 
-    fn capture(workspace: &Path, files: Vec<PathBuf>) -> Result<Self, String> {
-        let (fingerprint, _) = fingerprint_files(workspace, &files)?;
+    fn capture(config: &PluginsConfig, files: Vec<PathBuf>) -> Result<Self, String> {
+        let (fingerprint, _) = fingerprint_files(&config.workspace, &files)?;
         Ok(Self {
-            workspace: workspace.to_owned(),
+            workspace: config.workspace.clone(),
+            trust_files_provider: config.trust_files_provider.clone(),
             files,
             fingerprint,
         })
@@ -59,7 +61,10 @@ impl ProjectMount {
     }
 
     fn validate(&self) -> Result<(), &'static str> {
-        let live = collect_workspace_trust_files(&self.workspace);
+        let live = match &self.trust_files_provider {
+            Some(provider) => provider.collect(&self.workspace),
+            None => collect_workspace_trust_files(&self.workspace),
+        };
         let status = ProjectTrustStore::from_env().check(&self.workspace, &live);
         if !status.is_allowed() {
             return Err(status.label());
@@ -408,12 +413,12 @@ impl PluginManager {
         trust_files.dedup();
         let project_trust = ProjectTrustStore::from_env().check(&cfg.workspace, &trust_files);
 
-        let mut seen_ids = HashMap::new();
+        let mut seen_ids = HashMap::<String, PluginOrigin>::new();
         let mut statuses = Vec::new();
         let mut prepared = Vec::new();
 
         for bundle in candidates {
-            if let Some(prev_origin) = seen_ids.insert(bundle.id.clone(), bundle.origin) {
+            if let Some(prev_origin) = seen_ids.get(&bundle.id) {
                 let msg = format!(
                     "plugin `{}` from {} ignored: already loaded from {}",
                     bundle.id,
@@ -424,6 +429,7 @@ impl PluginManager {
                 errors.push(msg);
                 continue;
             }
+            seen_ids.insert(bundle.id.clone(), bundle.origin);
             let enabled = !disabled.contains(&bundle.id);
             let filter = cfg
                 .component_filters
@@ -623,7 +629,7 @@ impl PluginManager {
         let mount = if files.is_empty() {
             None
         } else {
-            match ProjectMount::capture(&cfg.workspace, files) {
+            match ProjectMount::capture(&cfg, files) {
                 Ok(m) => Some(Arc::new(m)),
                 Err(err) => {
                     logger.warn(err.clone());
