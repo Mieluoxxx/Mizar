@@ -23,6 +23,8 @@ order: 10
 
 `mizar bridge` 通过 `stdout` 严格按 `\n` 输出 NDJSON 帧，内部日志全部进入 `stderr`。就绪后自动推送 `bridge.ready` 握手事件（包含 `protocolVersion: "2.0"`、`bridgeVersion`、`workspace`、`toolsMode`、`activeProvider` 与 `activeModel`）。
 
+发送 `bridge.ready` 前，Bridge 会等待含 Direct 工具的 MCP 服务完成首次握手，包括插件提供的服务。握手失败可通过 `mcp.status` 查看。仅使用 Codemode 时，服务在后台连接。
+
 ```sh title="以 coding 模式启动长驻 Bridge"
 mizar bridge --tools-mode coding -C /path/to/workspace
 ```

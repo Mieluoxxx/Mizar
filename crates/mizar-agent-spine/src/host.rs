@@ -132,7 +132,7 @@ pub fn assemble_host(
         if opts.isolated {
             spine.plugins = None;
         } else if let Some(dst) = spine.plugins.as_mut() {
-            dst.global_plugins_dir = loaded.global_dir.as_ref().map(|d| d.join("plugins"));
+            loaded.apply_plugins_config(dst, workspace);
         }
         spine
     } else {

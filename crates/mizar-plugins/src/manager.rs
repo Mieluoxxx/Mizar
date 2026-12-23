@@ -6,7 +6,6 @@ use cordis::{BoxFuture, Cleanup, Context, CordisError, Fiber, Inject, Service};
 use mizar_hooks::{HookSource, HooksBroker, parse_hooks_manifest, resolve_plugin_data_dir};
 use mizar_mcp::{McpConfigOrigin, McpManager, load_mcp_file};
 use mizar_skills::{FilesystemSkillConfig, FilesystemSkillProvider, SkillRegistry, SkillSource};
-use mizar_tools::config::{CONFIG_DIR_NAME, resolve_global_config_dir};
 use mizar_tools::trust::{
     ProjectTrustStore, TrustStatus, collect_project_mcp_files, fingerprint_files,
 };
@@ -15,7 +14,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::manifest::{
     DiscoveredBundle, GLOBAL_PLUGIN_SKILL_RANK, PROJECT_PLUGIN_SKILL_RANK, PluginComponentFilter,
     PluginOrigin, PluginsConfig, collect_bundle_trust_files, collect_workspace_trust_files,
-    discover_plugin_dirs, load_bundle,
+    load_bundle,
 };
 
 /// Approval may cover a subset, but a running group of fibers must still
@@ -34,6 +33,25 @@ impl ProjectMount {
             files,
             fingerprint,
         })
+    }
+
+    fn read_approved(&self, path: &Path) -> Result<Vec<u8>, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let pair = (path.to_owned(), bytes);
+        if self.files.contains(&pair.0)
+            && matches!(
+                ProjectTrustStore::from_env()
+                    .check_contents(&self.workspace, std::slice::from_ref(&pair)),
+                TrustStatus::Trusted(_)
+            )
+        {
+            Ok(pair.1)
+        } else {
+            Err(format!(
+                "{} no longer covered by project approval",
+                path.display()
+            ))
+        }
     }
 
     fn validate(&self) -> Result<(), &'static str> {
@@ -180,6 +198,12 @@ impl PluginManager {
             .is_some_and(|current| Arc::ptr_eq(current, mount))
     }
 
+    fn validator(self: &Arc<Self>, mount: &Arc<ProjectMount>) -> mizar_mcp::SourceValidator {
+        let weak = Arc::downgrade(self);
+        let mount = mount.clone();
+        Arc::new(move || weak.upgrade().is_some_and(|mgr| mgr.validate_mount(&mount)))
+    }
+
     fn validate_mount(self: &Arc<Self>, mount: &Arc<ProjectMount>) -> bool {
         if !self.is_current(mount) {
             return false;
@@ -272,37 +296,8 @@ impl PluginManager {
         let mut errors = Vec::new();
         let mut candidates = Vec::new();
 
-        if cfg.include_project_plugins {
-            let proj_dir = cfg.workspace.join(CONFIG_DIR_NAME).join("plugins");
-            for path in discover_plugin_dirs(&proj_dir) {
-                match load_bundle(&path, PluginOrigin::Project) {
-                    Ok(bundle) => candidates.push(bundle),
-                    Err(err) => {
-                        logger.warn(err.clone());
-                        errors.push(err);
-                    }
-                }
-            }
-        }
-        if cfg.include_global_plugins {
-            let global_dir = cfg
-                .global_plugins_dir
-                .clone()
-                .or_else(|| resolve_global_config_dir().map(|d| d.join("plugins")));
-            if let Some(dir) = global_dir {
-                for path in discover_plugin_dirs(&dir) {
-                    match load_bundle(&path, PluginOrigin::Global) {
-                        Ok(bundle) => candidates.push(bundle),
-                        Err(err) => {
-                            logger.warn(err.clone());
-                            errors.push(err);
-                        }
-                    }
-                }
-            }
-        }
-        for path in &cfg.extra_paths {
-            match load_bundle(path, PluginOrigin::Configured) {
+        for (origin, path) in cfg.candidates() {
+            match load_bundle(&path, origin) {
                 Ok(bundle) => candidates.push(bundle),
                 Err(err) => {
                     logger.warn(err.clone());
@@ -584,24 +579,27 @@ impl PluginManager {
                                     McpConfigOrigin::Global
                                 }
                             };
-                            match load_mcp_file(mcp_file, &item.bundle.id, mcp_origin) {
+                            let loaded = match &project {
+                                Some(mount) => mount.read_approved(mcp_file).and_then(|bytes| {
+                                    mizar_mcp::config::parse_mcp_file(
+                                        mcp_file,
+                                        &item.bundle.id,
+                                        mcp_origin,
+                                        &bytes,
+                                    )
+                                }),
+                                None => load_mcp_file(mcp_file, &item.bundle.id, mcp_origin),
+                            };
+                            match loaded {
                                 Ok(entries) if !entries.is_empty() => {
-                                    let validate = project.clone().map(|mount| {
-                                        let weak = Arc::downgrade(&mgr);
-                                        Arc::new(move || {
-                                            weak.upgrade()
-                                                .is_some_and(|mgr| mgr.validate_mount(&mount))
-                                        })
-                                            as mizar_mcp::SourceValidator
-                                    });
-                                    let names: Vec<String> =
-                                        entries.iter().map(|e| e.name.clone()).collect();
+                                    let validate =
+                                        project.as_ref().map(|mount| mgr.validator(mount));
                                     match mcp_mgr.register_checked_source(
                                         &format!("plugin:{}", item.bundle.id),
                                         entries,
                                         validate,
                                     ) {
-                                        Ok(cleanup) => {
+                                        Ok((cleanup, names)) => {
                                             cleanups.push(cleanup);
                                             mounted_ids.push(item.bundle.id.clone());
                                             mgr.update_entry(&item.bundle.id, |e| {
@@ -695,7 +693,16 @@ impl PluginManager {
                                 return Ok::<_, CordisError>(());
                             }
                             match (
-                                parse_hooks_manifest(hooks_file),
+                                match &project {
+                                    Some(mount) => {
+                                        mount.read_approved(hooks_file).and_then(|bytes| {
+                                            mizar_hooks::config::parse_hooks_bytes(
+                                                hooks_file, &bytes,
+                                            )
+                                        })
+                                    }
+                                    None => parse_hooks_manifest(hooks_file),
+                                },
                                 resolve_plugin_data_dir(&item.bundle.id),
                             ) {
                                 (Ok(manifest), Ok(data_dir)) => {
@@ -712,9 +719,10 @@ impl PluginManager {
                                         trusted: item.trusted,
                                         manifest,
                                     };
-                                    match broker.register_source(
+                                    match broker.register_checked_source(
                                         format!("plugin:{}", item.bundle.id),
                                         source,
+                                        project.as_ref().map(|mount| mgr.validator(mount)),
                                     ) {
                                         Ok(cleanup) => {
                                             cleanups.push(cleanup);

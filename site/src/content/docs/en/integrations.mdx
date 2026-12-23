@@ -23,6 +23,8 @@ Beyond the fullscreen TUI and one-shot `mizar exec`, Mizar ships two long-lived 
 
 `mizar bridge` emits strict `\n`-delimited NDJSON frames on `stdout` while routing all internal logs to `stderr`. Once initialized, it emits `bridge.ready` containing `protocolVersion: "2.0"`, `bridgeVersion`, `workspace`, `toolsMode`, `activeProvider`, and `activeModel`.
 
+Before emitting `bridge.ready`, Bridge waits for MCP servers with Direct tools to finish their initial handshake, including plugin servers. A failed handshake is reported in `mcp.status`. A Codemode-only setup connects in the background.
+
 ```sh title="Start a long-lived Bridge in coding mode"
 mizar bridge --tools-mode coding -C /path/to/workspace
 ```

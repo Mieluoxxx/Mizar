@@ -728,38 +728,7 @@ impl ActionCtx<'_> {
             broker.set_config(hk_cfg);
         }
         if let Some(mgr) = self.ctx.get::<mizar_agent_spine::PluginManager>("plugins") {
-            let mut pl_cfg = mizar_agent_spine::PluginsConfig {
-                workspace: self.config.workspace.clone(),
-                global_plugins_dir: loaded.global_dir.as_ref().map(|d| d.join("plugins")),
-                enabled: true,
-                include_project_plugins: true,
-                include_global_plugins: !loaded.isolated,
-                ..Default::default()
-            };
-            if let Some(pl) = &loaded.settings.plugins {
-                if let Some(v) = pl.enabled {
-                    pl_cfg.enabled = v;
-                }
-                if let Some(v) = pl.include_project_plugins {
-                    pl_cfg.include_project_plugins = v;
-                }
-                if let Some(v) = pl.include_global_plugins {
-                    pl_cfg.include_global_plugins = v;
-                }
-                pl_cfg.extra_paths = pl.extra_paths.clone();
-                pl_cfg.disabled_plugins = pl.disabled_plugins.clone();
-                for (id, filter) in &pl.component_filters {
-                    pl_cfg.component_filters.insert(
-                        id.clone(),
-                        mizar_agent_spine::PluginComponentFilter {
-                            skills: filter.skills,
-                            mcp: filter.mcp,
-                            hooks: filter.hooks,
-                        },
-                    );
-                }
-            }
-            pl_cfg.include_global_plugins &= !loaded.isolated;
+            let pl_cfg = loaded.plugins_config(&self.config.workspace);
             let snap = mgr.reload(Some(pl_cfg)).await;
             summary.push(ui_format!("插件({})", "plugins({})", snap.plugins.len()));
             for err in snap.errors {

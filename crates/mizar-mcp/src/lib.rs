@@ -303,7 +303,8 @@ pub struct McpManager {
     plugin_config: McpPluginConfig,
     auto_enable_codemode: AtomicBool,
     publishers: Mutex<HashMap<String, Arc<mizar_tools::NamespacePublisher>>>,
-    publisher_owners: Mutex<HashMap<String, String>>,
+    // Includes Direct handshakes, which have no pending namespace publisher.
+    server_owners: Mutex<HashMap<String, String>>,
     primary_project_bytes: Mutex<Option<(PathBuf, Vec<u8>)>>,
     workspace: PathBuf,
     background_connect: bool,
@@ -361,6 +362,42 @@ fn assign_namespaces_in(
         };
         used.insert(chosen.clone());
         map.insert(name.to_string(), chosen);
+    }
+}
+
+// Claim each enabled name before its handshake. Losing candidates are not
+// scheduled, so they cannot silently take over if the owner is later removed.
+fn reserve_servers(
+    source: &str,
+    entries: &mut Vec<LoadedMcpEntry>,
+    assigned: &mut HashMap<String, String>,
+    publishers: &mut HashMap<String, Arc<mizar_tools::NamespacePublisher>>,
+    owners: &mut HashMap<String, String>,
+    tools: &mizar_tools::ToolRuntime,
+    logger: &Logger,
+) {
+    entries.retain(|entry| {
+        if owners.get(&entry.name).is_some_and(|owner| owner != source) {
+            logger.warn(format!(
+                "MCP server `{}` from source `{source}` ignored: name already owned by another source",
+                entry.name
+            ));
+            return false;
+        }
+        if entry.config.enabled {
+            owners.insert(entry.name.clone(), source.to_owned());
+        }
+        true
+    });
+    assign_namespaces_in(assigned, entries, logger);
+    for entry in entries {
+        if entry.config.uses_exposure(McpExposure::Codemode)
+            || entry.config.uses_exposure(McpExposure::Deferred)
+        {
+            publishers
+                .entry(entry.name.clone())
+                .or_insert_with(|| tools.pending_namespace(assigned[&entry.name].clone()));
+        }
     }
 }
 
@@ -473,18 +510,12 @@ impl McpManager {
         list
     }
 
-    // Use the owner of the real connection or pending namespace. A disabled
-    // entry (or its old status) cannot claim a name for catalog purposes.
     fn catalog_entries<'a>(
         &self,
         config: &'a LoadedMcpConfig,
         sources: &'a HashMap<String, Vec<LoadedMcpEntry>>,
     ) -> Vec<(&'a str, &'a LoadedMcpEntry)> {
-        let mut owners = self.publisher_owners.lock().unwrap().clone();
-        for (name, server) in self.servers.lock().unwrap().iter() {
-            owners.insert(name.clone(), server.source_id.clone());
-        }
-        let mut seen = HashSet::new();
+        let owners = self.server_owners.lock().unwrap();
         config
             .entries
             .iter()
@@ -495,9 +526,7 @@ impl McpManager {
                     .flat_map(|(sid, entries)| entries.iter().map(move |e| (sid.as_str(), e))),
             )
             .filter(|(sid, e)| {
-                e.config.enabled
-                    && owners.get(&e.name).is_none_or(|owner| owner == *sid)
-                    && seen.insert(e.name.as_str())
+                e.config.enabled && owners.get(&e.name).is_some_and(|owner| owner == *sid)
             })
             .collect()
     }
@@ -642,37 +671,66 @@ impl McpManager {
         self.auto_enable_codemode.store(enabled, Ordering::SeqCst);
     }
 
+    fn reserve_source(
+        &self,
+        source: &str,
+        entries: &mut Vec<LoadedMcpEntry>,
+    ) -> Result<(), CordisError> {
+        let tools = self.ctx.tools()?;
+        let mut assigned = self.assigned_namespaces.lock().unwrap();
+        let mut publishers = self.publishers.lock().unwrap();
+        let mut owners = self.server_owners.lock().unwrap();
+        reserve_servers(
+            source,
+            entries,
+            &mut assigned,
+            &mut publishers,
+            &mut owners,
+            &tools,
+            &self.logger(),
+        );
+        Ok(())
+    }
+
     pub fn register_source(
         self: &Arc<Self>,
         source_id: &str,
         entries: Vec<LoadedMcpEntry>,
     ) -> Result<Cleanup, CordisError> {
         self.register_checked_source(source_id, entries, None)
+            .map(|(cleanup, _)| cleanup)
     }
 
     pub fn register_checked_source(
         self: &Arc<Self>,
         source_id: &str,
-        entries: Vec<LoadedMcpEntry>,
+        mut entries: Vec<LoadedMcpEntry>,
         validate: Option<SourceValidator>,
-    ) -> Result<Cleanup, CordisError> {
+    ) -> Result<(Cleanup, Vec<String>), CordisError> {
+        if source_id == PRIMARY_MCP_SOURCE {
+            return Err(CordisError::Message("reserved MCP source id".into()));
+        }
+        if let Some(only) = &self.plugin_config.only_servers {
+            entries.retain(|e| only.contains(&e.name));
+        }
+        if entries.iter().any(|e| e.origin == McpConfigOrigin::Project)
+            && validate.as_ref().is_none_or(|check| !check())
+        {
+            return Err(CordisError::Message(
+                "project MCP source requires valid workspace approval".into(),
+            ));
+        }
+        self.reserve_source(source_id, &mut entries)?;
+        let names: Vec<_> = entries.iter().map(|e| e.name.clone()).collect();
         let mgr = Arc::clone(self);
         let sid = source_id.to_string();
         let cancel = self.connect_cancel.child_token();
         let source_gen = self.next_source_gen.fetch_add(1, Ordering::SeqCst);
-        let logger = self.logger();
-        {
-            let mut assigned = self.assigned_namespaces.lock().unwrap();
-            assign_namespaces_in(&mut assigned, &entries, &logger);
-        }
         let old_names: Vec<String> = self
             .source_servers
             .lock()
             .unwrap()
-            .insert(
-                sid.clone(),
-                entries.iter().map(|e| e.name.clone()).collect(),
-            )
+            .insert(sid.clone(), names.clone())
             .unwrap_or_default();
         self.source_entries
             .lock()
@@ -682,35 +740,6 @@ impl McpManager {
             .lock()
             .unwrap()
             .insert(sid.clone(), source_gen);
-        if let Ok(tools) = self.ctx.tools() {
-            let assigned = self.assigned_namespaces.lock().unwrap();
-            let servers = self.servers.lock().unwrap();
-            let mut pubs = self.publishers.lock().unwrap();
-            let mut owners = self.publisher_owners.lock().unwrap();
-            for e in &entries {
-                if !e.config.enabled {
-                    continue;
-                }
-                if servers.get(&e.name).is_some_and(|s| s.source_id != sid) {
-                    continue;
-                }
-                if owners.get(&e.name).is_some_and(|o| o != &sid) {
-                    continue;
-                }
-                if e.config.uses_exposure(McpExposure::Codemode)
-                    || e.config.uses_exposure(McpExposure::Deferred)
-                {
-                    let ns = assigned
-                        .get(&e.name)
-                        .cloned()
-                        .unwrap_or_else(|| mcp_namespace(&e.name));
-                    if !pubs.contains_key(&e.name) {
-                        pubs.insert(e.name.clone(), tools.pending_namespace(ns));
-                        owners.insert(e.name.clone(), sid.clone());
-                    }
-                }
-            }
-        }
         self.sync_indirect_catalog_state();
         if let Some(prev_cancel) = self
             .source_cancels
@@ -721,6 +750,7 @@ impl McpManager {
             prev_cancel.cancel();
         }
         let names_for_cleanup = sid.clone();
+        let registration = cancel.clone();
         let mgr_for_connect = Arc::clone(self);
         let sid_for_connect = sid.clone();
         tokio::spawn(async move {
@@ -738,6 +768,10 @@ impl McpManager {
                 mgr_for_connect
                     .disconnect_source(&sid_for_connect, Some(&old_names))
                     .await;
+                if let Err(err) = mgr_for_connect.reserve_source(&sid_for_connect, &mut entries) {
+                    mgr_for_connect.logger().warn(err.to_string());
+                    entries.clear();
+                }
             }
             mgr_for_connect
                 .connect_entries(&sid_for_connect, entries, None, validate)
@@ -750,9 +784,14 @@ impl McpManager {
             }
             mgr_for_connect.ready_notify.notify_waiters();
         });
-        Ok(Cleanup::async_fn(move || async move {
-            mgr.unregister_source(&names_for_cleanup).await;
-        }))
+        Ok((
+            Cleanup::async_fn(move || async move {
+                if !registration.is_cancelled() {
+                    mgr.unregister_source(&names_for_cleanup).await;
+                }
+            }),
+            names,
+        ))
     }
 
     async fn unregister_source(&self, source_id: &str) {
@@ -812,49 +851,10 @@ impl McpManager {
         }
         self.disconnect_source(PRIMARY_MCP_SOURCE, old_primary.as_deref())
             .await;
-        {
-            let logger = self.logger();
-            let assigned_snapshot = {
-                let mut assigned = self.assigned_namespaces.lock().unwrap();
-                assign_namespaces_in(&mut assigned, &loaded.entries, &logger);
-                assigned.clone()
-            };
-            let other_servers: HashSet<String> = self
-                .servers
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(_, s)| s.source_id != PRIMARY_MCP_SOURCE)
-                .map(|(k, _)| k.clone())
-                .collect();
-            {
-                let mut config = self.config.lock().unwrap();
-                if let Ok(tools) = self.ctx.tools() {
-                    let mut pubs = self.publishers.lock().unwrap();
-                    let mut owners = self.publisher_owners.lock().unwrap();
-                    for e in &loaded.entries {
-                        if !e.config.enabled || other_servers.contains(&e.name) {
-                            continue;
-                        }
-                        if owners.get(&e.name).is_some_and(|o| o != PRIMARY_MCP_SOURCE) {
-                            continue;
-                        }
-                        if e.config.uses_exposure(McpExposure::Codemode)
-                            || e.config.uses_exposure(McpExposure::Deferred)
-                        {
-                            let ns = assigned_snapshot
-                                .get(&e.name)
-                                .cloned()
-                                .unwrap_or_else(|| mcp_namespace(&e.name));
-                            pubs.insert(e.name.clone(), tools.pending_namespace(ns));
-                            owners.insert(e.name.clone(), PRIMARY_MCP_SOURCE.to_string());
-                        }
-                    }
-                }
-                *config = loaded;
-            }
-            self.sync_indirect_catalog_state();
-        }
+        self.reserve_source(PRIMARY_MCP_SOURCE, &mut loaded.entries)
+            .map_err(|e| e.to_string())?;
+        *self.config.lock().unwrap() = loaded;
+        self.sync_indirect_catalog_state();
         let entries = self.config.lock().unwrap().entries.clone();
         self.connect_entries(PRIMARY_MCP_SOURCE, entries, project_bytes.as_ref(), None)
             .await;
@@ -914,9 +914,9 @@ impl McpManager {
                 .map(|(k, _)| k.clone())
                 .collect()
         };
-        let other_pub_owners: HashSet<String> = {
+        let other_name_owners: HashSet<String> = {
             let mut pubs = self.publishers.lock().unwrap();
-            let mut owners = self.publisher_owners.lock().unwrap();
+            let mut owners = self.server_owners.lock().unwrap();
             let removed_pubs: Vec<(String, _)> = revoked_names
                 .iter()
                 .filter_map(|name| {
@@ -955,7 +955,7 @@ impl McpManager {
                     .get(&entry.name)
                     .is_some_and(|o| o != PRIMARY_MCP_SOURCE);
                 if other_servers.contains(&entry.name)
-                    || other_pub_owners.contains(&entry.name)
+                    || other_name_owners.contains(&entry.name)
                     || other_status_owner
                 {
                     continue;
@@ -1030,46 +1030,34 @@ impl McpManager {
                 entries.iter().map(|e| e.name.clone()).collect(),
             );
         }
+        // A rejected batch may cancel its tools without invalidating the
+        // registration token that guards cleanup of this source.
         let source_cancel = {
             let mut cancels = self.source_cancels.lock().unwrap();
-            cancels
-                .entry(source_id.to_string())
-                .or_insert_with(|| self.connect_cancel.child_token())
-                .clone()
+            if source_id == PRIMARY_MCP_SOURCE {
+                cancels
+                    .entry(source_id.to_string())
+                    .or_insert_with(|| self.connect_cancel.child_token())
+                    .child_token()
+            } else if let Some(registration) = cancels.get(source_id) {
+                registration.child_token()
+            } else {
+                return;
+            }
         };
 
-        let other_owned: HashSet<String> = {
-            let mut set: HashSet<String> = self
-                .servers
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(_, srv)| srv.source_id != source_id)
-                .map(|(k, _)| k.clone())
-                .collect();
-            set.extend(
-                self.publisher_owners
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|(_, o)| o.as_str() != source_id)
-                    .map(|(k, _)| k.clone()),
-            );
-            set
-        };
+        let owners = self.server_owners.lock().unwrap().clone();
         let mut enabled = Vec::new();
         let mut blocked_names = Vec::new();
         {
             let mut st = self.statuses.lock().unwrap();
             let mut st_owners = self.status_owners.lock().unwrap();
             for entry in entries {
-                let collision = other_owned.contains(&entry.name);
-                if collision {
-                    let msg = format!(
-                        "MCP server `{}` from source `{source_id}` ignored: name already owned by another source",
-                        entry.name
-                    );
-                    self.logger().warn(msg.clone());
+                if owners
+                    .get(&entry.name)
+                    .is_some_and(|owner| owner != source_id)
+                    || (entry.config.enabled && !owners.contains_key(&entry.name))
+                {
                     continue;
                 }
                 if enforce_project_trust
@@ -1135,7 +1123,7 @@ impl McpManager {
             }
             let removed_pubs: Vec<(String, _)> = {
                 let mut pubs = self.publishers.lock().unwrap();
-                let mut owners = self.publisher_owners.lock().unwrap();
+                let mut owners = self.server_owners.lock().unwrap();
                 blocked_names
                     .iter()
                     .filter_map(|name| {
@@ -1240,6 +1228,15 @@ impl McpManager {
         }
 
         if !self.is_closing_or_closed() {
+            if let Some(check) = validate
+                && !check()
+            {
+                // A failed final handshake still ends the batch. Drop previously
+                // published tools now, before the plugin fiber finishes revocation.
+                source_cancel.cancel();
+                let names: Vec<_> = enabled.iter().map(|e| e.name.clone()).collect();
+                self.disconnect_source(source_id, Some(&names)).await;
+            }
             if project_trust.is_some() {
                 // A sibling handshake may have outlived a previously published server's approval.
                 self.revalidate_primary_locked(false).await;
@@ -1279,10 +1276,10 @@ impl McpManager {
                 }
             }
         }
-        let other_pub_owners: HashSet<String> = {
+        let other_name_owners: HashSet<String> = {
             // Drain publishers before locking assigned_namespaces to match register_source lock order.
             let mut pubs = self.publishers.lock().unwrap();
-            let mut owners = self.publisher_owners.lock().unwrap();
+            let mut owners = self.server_owners.lock().unwrap();
             let removed_pubs: Vec<(String, _)> = remove_names
                 .iter()
                 .filter_map(|name| {
@@ -1315,7 +1312,7 @@ impl McpManager {
                 let owned_by_other_status =
                     st_owners.get(name).is_some_and(|o| o.as_str() != source_id);
                 if !owned_by_other.contains(name)
-                    && !other_pub_owners.contains(name)
+                    && !other_name_owners.contains(name)
                     && !owned_by_other_status
                 {
                     st.remove(name);
@@ -1332,7 +1329,7 @@ impl McpManager {
             let mut assigned = self.assigned_namespaces.lock().unwrap();
             for name in &remove_names {
                 if !owned_by_other.contains(name)
-                    && !other_pub_owners.contains(name)
+                    && !other_name_owners.contains(name)
                     && !other_status_owners.contains(name)
                 {
                     assigned.remove(name);
@@ -1362,7 +1359,7 @@ impl McpManager {
         self.source_servers.lock().unwrap().clear();
         self.source_entries.lock().unwrap().clear();
         self.source_pending.lock().unwrap().clear();
-        self.publisher_owners.lock().unwrap().clear();
+        self.server_owners.lock().unwrap().clear();
         self.status_owners.lock().unwrap().clear();
         self.assigned_namespaces.lock().unwrap().clear();
         self.ready_notify.notify_waiters();
@@ -1528,7 +1525,7 @@ impl McpManager {
         self.connect_cancel.cancel();
         let old_publishers = {
             let mut pubs = self.publishers.lock().unwrap();
-            self.publisher_owners.lock().unwrap().clear();
+            self.server_owners.lock().unwrap().clear();
             std::mem::take(&mut *pubs)
         };
         for publisher in old_publishers.values() {
@@ -1947,33 +1944,26 @@ impl Service for McpManager {
         );
         let logger = ctx.logger_named("mcp");
         let mut assigned_namespaces = HashMap::new();
-        assign_namespaces_in(&mut assigned_namespaces, &loaded.entries, &logger);
+        let mut publishers = HashMap::new();
+        let mut server_owners = HashMap::new();
+        let tools = ctx.tools()?;
+        reserve_servers(
+            PRIMARY_MCP_SOURCE,
+            &mut loaded.entries,
+            &mut assigned_namespaces,
+            &mut publishers,
+            &mut server_owners,
+            &tools,
+            &logger,
+        );
         let servers_section = Arc::new(RwLock::new(Self::render_servers_section_for(
             loaded.entries.iter().filter(|e| e.config.enabled),
             &assigned_namespaces,
         )));
-        let mut publishers = HashMap::new();
-        let mut publisher_owners = HashMap::new();
-        {
-            let tools = ctx.tools()?;
-            for e in &loaded.entries {
-                if e.config.enabled
-                    && (e.config.uses_exposure(McpExposure::Codemode)
-                        || e.config.uses_exposure(McpExposure::Deferred))
-                {
-                    let ns = assigned_namespaces
-                        .get(&e.name)
-                        .cloned()
-                        .unwrap_or_else(|| mcp_namespace(&e.name));
-                    publishers.insert(e.name.clone(), tools.pending_namespace(ns));
-                    publisher_owners.insert(e.name.clone(), PRIMARY_MCP_SOURCE.to_string());
-                }
-            }
-        }
         Ok(Arc::new(Self {
             ctx: ctx.clone(),
             publishers: Mutex::new(publishers),
-            publisher_owners: Mutex::new(publisher_owners),
+            server_owners: Mutex::new(server_owners),
             primary_project_bytes: Mutex::new(project_bytes),
             auto_enable_codemode: AtomicBool::new(config.auto_enable_codemode),
             plugin_config: config,

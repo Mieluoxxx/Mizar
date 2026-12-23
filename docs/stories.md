@@ -814,6 +814,10 @@ flowchart TD
   4. 复用该会话（或新会话）调用 `subagent.spawn`、`subagent.list`、`subagent.send`、`subagent.stop` 与 `schedule.create`、`schedule.list`、`schedule.cancel`，观察推送事件后发送 `runtime.shutdown`。
   5. 同时批准项目主 MCP 与带 Stop 钩子的插件。移走插件清单后调用 `mcp.reload`，恢复清单并重新批准、重载插件，再移走主配置并调用 `plugins.reload`。另在慢速 MCP 握手期间移走主配置，分别验证等待和后台连接。
   6. 在主配置中禁用 `demo:s`，同时让全局插件 `demo` 提供启用的 `s`，分别以 Codemode 与 Direct 暴露启动。
+  7. 在项目 `settings.json` 中用 `plugins.extraPaths` 引入工作区相对路径的插件，从其他目录用 `-C` 启动。检查未授权状态，批准并重载，触发一次 `UserPromptSubmit`，修改钩子引用的脚本后直接再次发送输入。分别用 `${PLUGIN_ROOT}/check.py` 和 `check.py` 作为脚本参数。
+  8. 让一个项目插件提供两个 MCP 服务。第一个成功发布后改动插件 `mcp.json`，让第二个握手失败。随后重新批准并重载插件。
+  9. 使用 `mizar exec` 分别指定 `--only-mcp a` 和 `--only-mcp demo:s`，检查主配置与插件进程启动记录。
+  10. 让项目主配置中的 Direct 服务 `demo:s` 延迟握手，全局插件提供同名 Codemode 服务。收到 `bridge.ready` 后立即检查首轮工具，再撤销项目授权并新建会话。
 - **验收**：
   1. `mcp.add/disable/enable/remove` 原子更新对应作用域 `mcp.json` 且不丢失未知字段；未授权时 `mcp.probe` 返回结构化 `status: "failed"` 且不启动项目进程，`trust.approve` 后 `mcp.probe` 返回结构化 `toolsCount` 与 `status: "ok"` 且不污染 `stdout`。
   2. 非隔离下 `trust.approve` 后 `mcp.reload` 与 `plugins.reload` 成功挂载项目 MCP 与项目插件；`trust.revoke` 返回 `revoked: true` 并同步注销已挂载的项目工具、hooks 与项目 MCP（不影响全局/程序化源）；`--isolated` 下写全局 MCP、软链逃逸写入与 `trust.approve/revoke` 均被拒绝（`rpc.forbidden`，`retryable: false`），`mcp.probe` 返回空列表。
@@ -821,3 +825,7 @@ flowchart TD
   4. `subagent.list` 返回扁平 `models` 数组（`{ id, reasoningEfforts }[]`）；子代理与定时提醒的状态变更触发 `subagent.changed` / `schedule.changed` 推送事件；`runtime.shutdown` 按顺序回收 `agentLoop`、`schedule`、`subagent`、`jobs` 与 `mcp` 并以退出码 `0` 结束。
   5. 清单消失后 `plugins.status` 的旧钩子为空。重新挂载后旧的自动撤销不能清掉新钩子。主配置消失后项目 MCP 不再提供工具，未完成握手的项目工具不能发布，其他来源仍可用。
   6. 同名禁用项不遮蔽插件服务。Codemode 模式下新会话自动激活沙箱且提示列出插件命名空间，Direct 模式下首轮等待插件服务就绪。
+  7. CLI 与 Bridge 都将该插件识别为项目来源。批准前不执行钩子，批准后正常执行。修改后无需重载即可阻止执行，失效挂载被撤销。
+  8. 最后一个握手失败时仍复核授权，同批已发布的工具和目录随之清除。重新批准并重载后，第一个服务可以重新发布。
+  9. 每次仅启动指定名称对应的服务，其他来源不连接也不占用命名空间。
+  10. 首轮包含主配置的 Direct 工具，插件不抢占同名服务。撤销后新会话不会因未连接的插件服务自动激活 Codemode，也不展示该命名空间。

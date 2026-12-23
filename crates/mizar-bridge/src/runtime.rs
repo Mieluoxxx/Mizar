@@ -211,6 +211,11 @@ pub(crate) async fn start_runtime(
         .map_err(|_| "timed out waiting for core services".to_string())?
         .map_err(|e| format!("core services failed to become ready: {e}"))?;
         app.wait_all_settled().await;
+        // Resolve Direct declarations before restoring wakeups or announcing
+        // bridge.ready. Indirect-only servers remain on the background path.
+        if let Some(mcp) = state.ctx.get::<McpManager>("mcp") {
+            mcp.wait_for_initial_catalog(None).await;
+        }
         if let Ok(agent_loop) = app.agent_loop() {
             agent_loop.set_wake_policy(Some(Arc::new(|_| true)));
             agent_loop.set_record_selection(true);
