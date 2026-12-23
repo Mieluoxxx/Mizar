@@ -152,6 +152,47 @@ pub fn referenced_hook_files(plugin_root: &Path, manifest: &HooksManifest) -> Ve
     referenced_hook_files_with_data(plugin_root, Path::new(""), manifest)
 }
 
+// An interpreter can execute a data-directory argument, even without a script
+// extension. Only omit operands with known write-only semantics, per invocation.
+fn is_data_output(handler: &HookHandlerConfig, index: usize, data: &Path, file: &Path) -> bool {
+    if !cfg!(unix) || !handler.args[index].starts_with("${PLUGIN_DATA}/") || !data.is_absolute() {
+        return false;
+    }
+    let Ok(relative) = file.strip_prefix(data) else {
+        return false;
+    };
+    if !relative
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return false;
+    }
+    // A linked output can redirect writes outside the approved data directory.
+    // Check the file, nested directories, plugin id and plugin-data itself.
+    let base = data.parent().and_then(Path::parent);
+    if !file
+        .ancestors()
+        .take_while(|p| Some(*p) != base)
+        .all(|p| p.symlink_metadata().is_ok_and(|meta| !meta.is_symlink()))
+    {
+        return false;
+    }
+    // Bare command names can resolve to arbitrary wrappers via PATH.
+    match handler.command.as_str() {
+        "/bin/tee" | "/usr/bin/tee" => true,
+        "/bin/cp" | "/usr/bin/cp" => {
+            let args = handler.args.as_slice();
+            let operands = if args.first().is_some_and(|arg| arg == "--") {
+                &args[1..]
+            } else {
+                args
+            };
+            index + 1 == args.len() && operands.len() == 2 && !operands[0].starts_with('-')
+        }
+        _ => false,
+    }
+}
+
 pub fn referenced_hook_files_with_data(
     plugin_root: &Path,
     plugin_data: &Path,
@@ -164,7 +205,7 @@ pub fn referenced_hook_files_with_data(
             if command.is_file() {
                 files.push(command);
             }
-            for arg in &handler.args {
+            for (index, arg) in handler.args.iter().enumerate() {
                 // Interpreters resolve bare script arguments from the same
                 // working directory as the hook process.
                 if plugin_data.as_os_str().is_empty() && arg.contains("${PLUGIN_DATA}") {
@@ -179,7 +220,9 @@ pub fn referenced_hook_files_with_data(
                     .map(|(_, value)| value);
                 for path in std::iter::once(expanded.as_str()).chain(option_value) {
                     let candidate = plugin_root.join(path);
-                    if candidate.is_file() {
+                    if candidate.is_file()
+                        && !is_data_output(handler, index, plugin_data, &candidate)
+                    {
                         files.push(candidate);
                     }
                 }

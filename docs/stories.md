@@ -40,6 +40,10 @@
 
 ## S3. 会话持久化、恢复与分叉（Agent + Computer Use）
 
+独立 Agent 在目录 A 完成一轮，将 `session.configure` 的 cwd 改为 B 后卸载。重启 Bridge，按 A 查询无该会话，按 B 查询及不带过滤条件查询均只出现一次。对旧版本留下的同类会话重复检查。在 A 创建 cwd 为 `.` 的会话，再从 B 启动进程，按 B 查询不应看到该会话。再创建 `proj` 和 ` proj ` 两个目录，用后者作为相对 cwd，重启后仅按带空格的目录查询能命中，恢复的路径保留首尾空格。
+
+在 A 传入尚不存在的相对工作目录 `missing-proj`，完成首轮并卸载。保持目录不存在，在重启前后分别用原相对路径和对应绝对路径调用 `session.list`，均应只命中该会话一次。从 B 启动后用同名相对路径不应命中。
+
 - **前置条件**：使用真实 JSONL 会话存储目录。
 - **操作步骤**：
   1. 运行一轮包含工具调用的对话后正常退出 `mizar`。
@@ -90,6 +94,12 @@
 分别用预算 1、2、4 回放。预算 1 无工具正常完成，有工具执行后即停。后两组持续请求工具直到最后一步，检查系统段与声明不因预算变化，预警和收尾仅追加到请求尾部。最后一步三协议均禁止工具；即使网关同时返回正文和调用也不执行，JSONL 仅有真实正文与告警，无临时指令或悬空调用。额外回放 max_tokens 截断，退出 3 且 stdout、JSON text、输出文件均保留正文。
 
 ## S5. 编码工具链、安全边界与插件热开关（Agent）
+
+独立 Agent 在本地回放端点让 `edit` 将 `old-name` 改为 `new-name`，原文为 `const label = "Ａ"; // old—name`。应仅改变注释，保留全角 Ａ 和行尾空格。再混合一条精确编辑，确认两处都按原始区间替换。显式包含两个行尾空格时，替换后仍应只有两个空格。对两行 `ㄱㅏ—x` 和 `가—x` 搜索 `ㄱㅏ-x` 应报告两处命中并保持文件不变。另在文件首行放置 U+0600 和一个行尾空格，第二行的破折号模糊替换应成功且首行不变。
+
+在第一行写入 `x` 和两个空格，第二行写入 `old—name`。将 `  \nold-name` 替换为 `  \nnew-name`（`\n` 表示实际换行）。再分别用一个和零个前导空格重复操作，每次都从原文件开始。三次的第一行均应保留恰好两个空格，第二行应为 `new-name`。
+
+将行末仅带一个不换行空格（U+00A0）的 `foo` 用带一个普通空格的 `foo ` 匹配并改为 `bar `。文件应只剩一个普通空格。再用跨行编辑覆盖首个换行前的全角空格（U+3000），确认不会重复写入，未指定的相邻空白应保持原字节。
 
 - **前置条件**：准备包含普通文件与指向工作区外部的 symlink 的临时目录。在项目设置中选用 `toolsPreset: "all"`，使独立 `grep` 工具参与本故事。
 - **操作步骤**：
@@ -253,6 +263,14 @@
 
 ## S16. 长驻 stdio JSON-RPC 2.0 桥接协议（`mizar bridge`）（Agent）
 
+独立 Agent 启动共享会话目录的两个 Bridge 进程 A 和 B，分别验证以下场景。
+
+- A 创建空会话后，B 对同一 ID 调用 `session.create` 或 `turn.run` 均应在回合开始前返回冲突。A 完成首轮并卸载后，B 仍不能重建同 ID，但可用 `turn.run` 追加第二轮。重启后两轮消息均存在。
+- A 调用 `session.create` 时省略 `id`，指定工作目录和标题。首轮前 A 对返回的 ID 调用 `turn.resume` 应提示不可恢复。恢复失败前后 B 使用该 ID 新建会话均应返回 `persistence.session_busy`。A 完成首轮并卸载后，B 读取历史和检查 JSONL 文件头，工作目录与标题均应保留。
+- A 持有已落盘的父会话写锁时，B 调用 `turn.resume` 应返回 `persistence.session_busy`，不产生 runId。对已落盘的子会话应返回 `rpc.forbidden`。
+- A 卸载后，B 尝试恢复已完成的回合应返回不可恢复，释放新取得的锁。A 能继续追加对话，B 再查历史能看到最新消息。 让 A 更改 cwd 后卸载，B 再用 `turn.run` 执行 `pwd`，应输出新目录。
+- A 对未使用的 ID 调用 `turn.resume` 应返回不可恢复。B 无需等待即可用该 ID 创建会话。
+
 独立上下文的 Agent 使用本地构建的 `mizar bridge`，通过管道驱动 stdin/stdout（逐行按 `\n` 解析 NDJSON 帧并独立采集 stderr）。
 
 | 操作 | 可观测结果 |
@@ -390,6 +408,8 @@ Computer Use 在真实终端中启用写日志的 Hook 并使用 `minimal` 工�
 
 ## S26. 会话卸载、取消与资源回收（Agent + Computer Use）
 
+独立 Agent 在空 ACP 会话目录中提交 `content` 为空数组的追加系统提示。创建请求应返回 `-32602`，会话列表保持为空。再附带唯一标记创建并运行一轮，关闭后在相同进程里恢复同 ID 且省略提示，确认本地模型端点只在首轮系统提示里收到标记。
+
 - **前置**：Agent 使用专用 JSONL 目录、mock Bridge、可响应与延迟响应的本地 MCP 服务；Computer Use 在真实终端启动启用持久化、审批和 CodeMode 的交互会话，另备无持久化会话。
 - **Agent**：创建 A、B，分别写入会话提示段、历史和工具配置，并保留全局段。并行发起同名工具替换，确认只保留最后成功注册的一份。运行中卸载 A 应被拒绝；回合结束后卸载两次，依次返回 true、false。冷读能看到历史，另一进程可取得写租约；重新载入 A 不再使用旧的专属提示段，B 与全局段不变。重复创建、卸载空会话，确认无空归档。切换 MCP、取消请求和关闭宿主后，检查受管子进程与读任务不再积累。
 - **Agent**：在 CodeMode 中分批写入 256 个小键，下一次再写一个新键或超过 4 MiB 的值，确认未捕获错误时整次修改回滚；删除键后能继续写。卸载后重新载入同一 ID，旧键不可见。重复多轮，检查内存不随已卸载会话的轨迹和存储总量持续线性增长。
@@ -456,6 +476,8 @@ Computer Use 在真实终端中启用写日志的 Hook 并使用 `minimal` 工�
 - **验收**：两种请求路径上限均为 16384；截断后切换较短转写，成功只追加一次摘要。持续失败有界停止，压缩前的消息仍可继续使用。
 
 ## S31. ACP v2 协议宿主端到端交互、重放与审批（Agent）
+
+独立 Agent 使用本地回放端点编辑 `中文 项目/label.txt`。对比 ACP v2 返回的结构化文件路径和补丁中的 `diff --git`、`---`、`+++`，解码后路径应完全一致。
 
 - **前置**：构建启用 mock 的 `mizar` 二进制并准备临时 JSONL 会话目录。
 - **操作**：
@@ -799,6 +821,8 @@ flowchart TD
 
 ## S53. Agent Plugins 1.1 插件包、Hooks Broker 与项目信任门控（Agent + Computer Use）
 
+独立 Agent 在干净工作区运行 `cargo check --locked -p mizar-agent-spine --no-default-features --features hooks --all-targets`，确认只启用 Hooks 就能编译。再去掉 `--features hooks`，确认最小构建仍然通过。
+
 - **前置**：使用隔离 `MIZAR_HOME` 与临时工作区，准备一个含 `plugin.json`、`skills/demo/SKILL.md`、`mcp.json`、`hooks.json` 与脚本的项目插件（`.mizar/plugins/demo/`），以及一个同名 `<project>/.agents/skills/demo/SKILL.md`；在项目和全局设置中分别声明相对路径 `plugins.extraPaths`，额外插件包含 `hooks.json`。另在宿主机环境设置 `OPENAI_API_KEY=sk-test-secret`。
 - **操作**：
   1. 未授权信任时运行 `mizar trust status -C <ws>`、`mizar plugins -C <ws>` 与 `mizar exec -C <ws> -p "hi"`。
@@ -807,6 +831,9 @@ flowchart TD
   4. TUI 中成功 `/reload` 一次后，分别在项目 `settings.json` 中写入不完整的 JSON 和类型错误的 `{"plugins":{"enabled":"broken"}}`，再次 `/reload`。分别在脚本未变、项目额外插件脚本被修改、执行 `mizar trust revoke -C <ws>` 后检查 MCP 与钩子。修复设置并移除该路径，再批准、刷新。
   5. 在已信任且含全局/项目插件（含 `hooks.json` 与 `mcp.json`）、全局 `~/.mizar/prompt/*.md` 与项目 `AGENTS.md` 的工作区分别启动 `mizar bridge --mock -C <ws>` 与 `mizar bridge --isolated --mock -C <ws>`，调用 `plugins.status`、`plugins.reload`、`trust.status`、`runtime.info` 与 `tools.list`；另在项目 `.mizar/settings.json` 写入 `"plugins": { "includeGlobalPlugins": true }` 后分别以 `--isolated` 启动 Bridge 和 TUI，并在隔离 TUI 中执行 `/reload`。
   6. 非隔离 Bridge 中先批准并挂载项目额外插件和主 MCP。写坏项目设置，再替换额外插件的已批准脚本。依次调用 `plugins.reload`、`trust.status`、`mcp.reload({ loadConfigFiles: true })` 和 `mcp.probe`。修复设置并切换到另一额外路径，批准、成功加载后重复上述操作。
+
+独立 Agent 在项目插件的 `UserPromptSubmit` 中用 `/usr/bin/cp` 将 `/dev/stdin` 写到 `${PLUGIN_DATA}/events.log`。批准一次后多次运行，确认日志更新且信任保持有效。再让解释器加载该路径，重新批准后单独改动文件，应显示 `modified`。 将日志路径改为指向其他目录内现有文件的符号链接，信任状态也应变化。对仅写裸命令名 `cp` 的配置，仍需检查其文件参数。
+
 - **验收**：
   1. 未信任或文件指纹已变更（`modified`）时，`mizar trust status` 退出码非 0，项目级 `.mizar/mcp.json` 与项目插件（含 `extraPaths`）的 `mcp.json` / `hooks.json` 均不执行，全局额外插件仍显示为 `configured`；纯文本 `.agents/skills` 与 `AGENTS.md` 不受阻拦。
   2. 同名技能下 `<project>/.agents/skills/demo`（rank `200`）胜过项目插件（rank `280`），并产生 Info 级遮蔽日志与 `ShadowedSkill` 记录。
@@ -816,6 +843,8 @@ flowchart TD
   6. 配置错误时 `plugins.reload` 返回解析错误并复核原有挂载。脚本变化后 `trust.status` 为 `modified`，项目 MCP 的重载和探测均拒绝连接。切换路径后只复核新配置中的额外插件，全局插件不受影响。
 
 ## S54. `mizar bridge` + `@mizar/sdk` 全量扩展 RPC 与事件（独立 Agent）
+
+独立 Agent 在 Linux 用 SDK 的 `binaryPath` 指向暂时无执行权限的二进制。首次启动收到 `EACCES` 后恢复执行权限，直接在同一实例重试，确认可完成一轮 mock 对话并正常停止。
 
 - **前置**：隔离 `MIZAR_HOME` 与临时工作区，准备一个可握手的最小 stdio MCP 脚本与含 `plugin.json` / `hooks.json` 的项目插件。
 - **操作**：

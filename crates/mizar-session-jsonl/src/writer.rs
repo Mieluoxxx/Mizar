@@ -38,6 +38,10 @@ impl BarrierReply {
 }
 
 pub enum WriteCmd {
+    ReserveNew {
+        id: String,
+        reply: mpsc::SyncSender<PersistenceResult<Option<SessionHeader>>>,
+    },
     CreateSession(SessionHeader),
     AppendEvents {
         session_id: String,
@@ -56,6 +60,10 @@ pub enum WriteCmd {
     Flush {
         session_id: Option<String>,
         reply: BarrierReply,
+    },
+    AcquireLock {
+        session_id: String,
+        reply: mpsc::SyncSender<PersistenceResult<bool>>,
     },
     ReleaseLock {
         session_id: String,
@@ -483,6 +491,8 @@ fn stops_batch_collection(cmd: &WriteCmd) -> bool {
     matches!(
         cmd,
         WriteCmd::Flush { .. }
+            | WriteCmd::ReserveNew { .. }
+            | WriteCmd::AcquireLock { .. }
             | WriteCmd::ReleaseLock { .. }
             | WriteCmd::DeleteSession { .. }
             | WriteCmd::ForkSession { .. }
@@ -583,6 +593,27 @@ pub(crate) fn run_indexed_writer(
 
         if let Some(action) = tail_action {
             match action {
+                WriteCmd::ReserveNew { id, reply } => {
+                    let result = resolve_busy(write_res, &mut busy_errors, Some(id.clone()))
+                        .and_then(|()| {
+                            if state.pending.contains_key(&id) || state.leases.contains_key(&id) {
+                                return Err(PersistenceError::SessionBusy(id));
+                            }
+                            // Empty sessions have no JSONL yet. Hold the lease across
+                            // the existence check and the deferred first write.
+                            let lease = SessionWriteLease::acquire(&state.sessions_dir, &id)?;
+                            if let Some((_, summary, _)) = state.index.find(
+                                &state.sessions_dir,
+                                state.blobs.blobs_dir(),
+                                &id,
+                            )? {
+                                return Ok(Some(summary.header));
+                            }
+                            state.leases.insert(id, lease);
+                            Ok(None)
+                        });
+                    let _ = reply.send(result);
+                }
                 WriteCmd::ForkSession {
                     from_id,
                     up_to_seq,
@@ -609,6 +640,16 @@ pub(crate) fn run_indexed_writer(
                 }
                 WriteCmd::Flush { session_id, reply } => {
                     reply.send(resolve_busy(write_res, &mut busy_errors, session_id));
+                }
+                WriteCmd::AcquireLock { session_id, reply } => {
+                    let result =
+                        resolve_busy(write_res, &mut busy_errors, Some(session_id.clone()))
+                            .and_then(|()| {
+                                let held = state.leases.contains_key(&session_id);
+                                state.ensure_lease(&session_id)?;
+                                Ok(!held)
+                            });
+                    let _ = reply.send(result);
                 }
                 WriteCmd::ReleaseLock { session_id, reply } => {
                     state.pending.remove(&session_id);
