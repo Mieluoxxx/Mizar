@@ -805,6 +805,9 @@ flowchart TD
   4. TUI 中成功 `/reload` 一次后，分别在项目 `settings.json` 中写入不完整的 JSON 和类型错误的 `{"plugins":{"enabled":"broken"}}`，再次 `/reload`。分别在脚本未变、项目额外插件脚本被修改、执行 `mizar trust revoke -C <ws>` 后检查 MCP 与钩子。修复设置并移除该路径，再批准、刷新。
   5. 在已信任且含全局/项目插件（含 `hooks.json` 与 `mcp.json`）、全局 `~/.mizar/prompt/*.md` 与项目 `AGENTS.md` 的工作区分别启动 `mizar bridge --mock -C <ws>` 与 `mizar bridge --isolated --mock -C <ws>`，调用 `plugins.status`、`plugins.reload`、`trust.status`、`runtime.info` 与 `tools.list`；另在项目 `.mizar/settings.json` 写入 `"plugins": { "includeGlobalPlugins": true }` 后分别以 `--isolated` 启动 Bridge 和 TUI，并在隔离 TUI 中执行 `/reload`。
   6. 非隔离 Bridge 中先批准并挂载项目额外插件和主 MCP。写坏项目设置，再替换额外插件的已批准脚本。依次调用 `plugins.reload`、`trust.status`、`mcp.reload({ loadConfigFiles: true })` 和 `mcp.probe`。修复设置并切换到另一额外路径，批准、成功加载后重复上述操作。
+
+独立 Agent 在项目插件的 `UserPromptSubmit` 中用 `/usr/bin/cp` 将 `/dev/stdin` 写到 `${PLUGIN_DATA}/events.log`。批准一次后多次运行，确认日志更新且信任保持有效。再让解释器加载该路径，重新批准后单独改动文件，应显示 `modified`。
+
 - **验收**：
   1. 未信任或文件指纹已变更（`modified`）时，`mizar trust status` 退出码非 0，项目级 `.mizar/mcp.json` 与项目插件（含 `extraPaths`）的 `mcp.json` / `hooks.json` 均不执行，全局额外插件仍显示为 `configured`；纯文本 `.agents/skills` 与 `AGENTS.md` 不受阻拦。
   2. 同名技能下 `<project>/.agents/skills/demo`（rank `200`）胜过项目插件（rank `280`），并产生 Info 级遮蔽日志与 `ShadowedSkill` 记录。

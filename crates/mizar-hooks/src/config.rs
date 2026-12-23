@@ -152,6 +152,33 @@ pub fn referenced_hook_files(plugin_root: &Path, manifest: &HooksManifest) -> Ve
     referenced_hook_files_with_data(plugin_root, Path::new(""), manifest)
 }
 
+// An interpreter can execute a data-directory argument, even without a script
+// extension. Only omit operands with known write-only semantics, per invocation.
+fn is_data_output(handler: &HookHandlerConfig, index: usize) -> bool {
+    let Some(relative) = handler.args[index].strip_prefix("${PLUGIN_DATA}/") else {
+        return false;
+    };
+    if !Path::new(relative)
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return false;
+    }
+    match handler.command.as_str() {
+        "tee" | "/bin/tee" | "/usr/bin/tee" => true,
+        "cp" | "/bin/cp" | "/usr/bin/cp" => {
+            let args = handler.args.as_slice();
+            let operands = if args.first().is_some_and(|arg| arg == "--") {
+                &args[1..]
+            } else {
+                args
+            };
+            index + 1 == args.len() && operands.len() == 2 && !operands[0].starts_with('-')
+        }
+        _ => false,
+    }
+}
+
 pub fn referenced_hook_files_with_data(
     plugin_root: &Path,
     plugin_data: &Path,
@@ -164,7 +191,10 @@ pub fn referenced_hook_files_with_data(
             if command.is_file() {
                 files.push(command);
             }
-            for arg in &handler.args {
+            for (index, arg) in handler.args.iter().enumerate() {
+                if is_data_output(handler, index) {
+                    continue;
+                }
                 // Interpreters resolve bare script arguments from the same
                 // working directory as the hook process.
                 if plugin_data.as_os_str().is_empty() && arg.contains("${PLUGIN_DATA}") {
