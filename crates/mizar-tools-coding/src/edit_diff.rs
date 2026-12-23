@@ -369,6 +369,8 @@ pub fn apply_edits_to_normalized_content(
     for (i, edit) in normalized_edits.iter().enumerate() {
         let mut hits = normalized_content.match_indices(edit.old_text.as_str());
         let needle;
+        let mut leading = "";
+        let mut trailing = "";
         let (first, space, view, len) = if let Some((first, _)) = hits.next() {
             (first, normalized_content, None, edit.old_text.len())
         } else {
@@ -384,6 +386,16 @@ pub fn apply_edits_to_normalized_content(
             let Some((first, _)) = hits.next() else {
                 return Err(not_found_err(i, &edit.old_text));
             };
+            // A whitespace-only first line loses its spaces before the first newline.
+            if needle.starts_with('\n')
+                && let Some((line, _)) = edit.old_text.split_once('\n')
+            {
+                leading = line;
+            }
+            let trimmed = edit
+                .old_text
+                .trim_end_matches(|c: char| c != '\n' && c.is_whitespace());
+            trailing = &edit.old_text[trimmed.len()..];
             (first, view.text.as_str(), Some(view), needle.len())
         };
         if !edit.replace_all
@@ -393,15 +405,14 @@ pub fn apply_edits_to_normalized_content(
         }
         for idx in std::iter::once(first).chain(hits.map(|(idx, _)| idx)) {
             let (start, end) = if let Some(view) = view {
-                let start = view.original_offset(idx, true)?;
+                let mut start = view.original_offset(idx, true)?;
                 let mut end = view.original_offset(idx + len, false)?;
-                // Only consume trailing spaces explicitly present in oldText.
-                let trimmed = edit
-                    .old_text
-                    .trim_end_matches(|c: char| c != '\n' && c.is_whitespace());
-                let suffix = &edit.old_text[trimmed.len()..];
-                if normalized_content[end..].starts_with(suffix) {
-                    end += suffix.len();
+                // Only consume boundary whitespace explicitly present in oldText.
+                if normalized_content[..start].ends_with(leading) {
+                    start -= leading.len();
+                }
+                if normalized_content[end..].starts_with(trailing) {
+                    end += trailing.len();
                 }
                 (start, end)
             } else {
