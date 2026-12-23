@@ -60,9 +60,21 @@ fn map_fuzzy_char(ch: char) -> char {
         '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
         '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
         | '\u{2212}' => '-',
-        '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+        '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
         other => other,
     }
+}
+
+// Count source bytes, since equivalent spaces can have different UTF-8 widths.
+fn matched_space_bytes(
+    source: impl Iterator<Item = char>,
+    requested: impl Iterator<Item = char>,
+) -> usize {
+    source
+        .zip(requested)
+        .take_while(|&(a, b)| a.is_whitespace() && map_fuzzy_char(a) == map_fuzzy_char(b))
+        .map(|(ch, _)| ch.len_utf8())
+        .sum()
 }
 
 pub fn normalize_for_fuzzy_match(text: &str) -> String {
@@ -408,12 +420,11 @@ pub fn apply_edits_to_normalized_content(
                 let mut start = view.original_offset(idx, true)?;
                 let mut end = view.original_offset(idx + len, false)?;
                 // Only consume boundary whitespace explicitly present in oldText.
-                if normalized_content[..start].ends_with(leading) {
-                    start -= leading.len();
-                }
-                if normalized_content[end..].starts_with(trailing) {
-                    end += trailing.len();
-                }
+                start -= matched_space_bytes(
+                    normalized_content[..start].chars().rev(),
+                    leading.chars().rev(),
+                );
+                end += matched_space_bytes(normalized_content[end..].chars(), trailing.chars());
                 (start, end)
             } else {
                 (idx, idx + len)
