@@ -40,6 +40,8 @@
 
 ## S3. 会话持久化、恢复与分叉（Agent + Computer Use）
 
+独立 Agent 在目录 A 完成一轮，将 `session.configure` 的 cwd 改为 B 后卸载。重启 Bridge，按 A 查询无该会话，按 B 查询及不带过滤条件查询均只出现一次。对旧版本留下的同类会话重复检查。在 A 创建 cwd 为 `.` 的会话，再从 B 启动进程，按 B 查询不应看到该会话。再创建 `proj` 和 ` proj ` 两个目录，用后者作为相对 cwd，重启后仅按带空格的目录查询能命中，恢复的路径保留首尾空格。
+
 - **前置条件**：使用真实 JSONL 会话存储目录。
 - **操作步骤**：
   1. 运行一轮包含工具调用的对话后正常退出 `mizar`。
@@ -90,6 +92,8 @@
 分别用预算 1、2、4 回放。预算 1 无工具正常完成，有工具执行后即停。后两组持续请求工具直到最后一步，检查系统段与声明不因预算变化，预警和收尾仅追加到请求尾部。最后一步三协议均禁止工具；即使网关同时返回正文和调用也不执行，JSONL 仅有真实正文与告警，无临时指令或悬空调用。额外回放 max_tokens 截断，退出 3 且 stdout、JSON text、输出文件均保留正文。
 
 ## S5. 编码工具链、安全边界与插件热开关（Agent）
+
+独立 Agent 在本地回放端点让 `edit` 将 `old-name` 改为 `new-name`，原文为 `const label = "Ａ"; // old—name`。应仅改变注释，保留全角 Ａ 和行尾空格。再混合一条精确编辑，确认两处都按原始区间替换。显式包含两个行尾空格时，替换后仍应只有两个空格。对两行 `ㄱㅏ—x` 和 `가—x` 搜索 `ㄱㅏ-x` 应报告两处命中并保持文件不变。另在文件首行放置 U+0600 和一个行尾空格，第二行的破折号模糊替换应成功且首行不变。
 
 - **前置条件**：准备包含普通文件与指向工作区外部的 symlink 的临时目录。在项目设置中选用 `toolsPreset: "all"`，使独立 `grep` 工具参与本故事。
 - **操作步骤**：
@@ -252,6 +256,14 @@
 | 将 `MIZAR_SESSIONS_DIR` 指向不可写路径启动 TUI；另在合法目录启动后将目标会话目录改为只读并继续运行及退出。 | 启动不可写时 TUI 立即显式注入 `NoticeLevel::Error`（「会话持久化初始化失败，当前会话未落盘」），`mizar exec` 以 `storage` 退出码 1 失败；运行期或退出 `flush` 失败（含 `last_error()` 非空）时 TUI 与 CLI 均显式报错退出，绝不静默丢数据。 |
 
 ## S16. 长驻 stdio JSON-RPC 2.0 桥接协议（`mizar bridge`）（Agent）
+
+独立 Agent 启动共享会话目录的两个 Bridge 进程 A 和 B，分别验证以下场景。
+
+- A 创建空会话后，B 对同一 ID 调用 `session.create` 或 `turn.run` 均应在回合开始前返回冲突。A 完成首轮并卸载后，B 仍不能重建同 ID，但可用 `turn.run` 追加第二轮。重启后两轮消息均存在。
+- A 调用 `session.create` 时省略 `id`，指定工作目录和标题。首轮前 A 对返回的 ID 调用 `turn.resume` 应提示不可恢复。恢复失败前后 B 使用该 ID 新建会话均应返回 `persistence.session_busy`。A 完成首轮并卸载后，B 读取历史和检查 JSONL 文件头，工作目录与标题均应保留。
+- A 持有已落盘的父会话写锁时，B 调用 `turn.resume` 应返回 `persistence.session_busy`，不产生 runId。对已落盘的子会话应返回 `rpc.forbidden`。
+- A 卸载后，B 尝试恢复已完成的回合应返回不可恢复，释放新取得的锁。A 能继续追加对话，B 再查历史能看到最新消息。 让 A 更改 cwd 后卸载，B 再用 `turn.run` 执行 `pwd`，应输出新目录。
+- A 对未使用的 ID 调用 `turn.resume` 应返回不可恢复。B 无需等待即可用该 ID 创建会话。
 
 独立上下文的 Agent 使用本地构建的 `mizar bridge`，通过管道驱动 stdin/stdout（逐行按 `\n` 解析 NDJSON 帧并独立采集 stderr）。
 
@@ -796,6 +808,8 @@ flowchart TD
   6. 10 次并发 `add` 全部成功且最终 `mcp.json` 完整保留全部 10 个服务无丢失；软链接共享 `.mizar` 目录无自死锁且不误报跨 scope 提示；只读项目 `.mizar` 下仍可修改全局配置且不在项目目录创建 `.mcp.json.lock`；`https://`、`https://localhost:invalid` 和未闭合占位符均被拒绝并返回退出码 1。
 
 ## S53. Agent Plugins 1.1 插件包、Hooks Broker 与项目信任门控（Agent + Computer Use）
+
+独立 Agent 在干净工作区运行 `cargo check --locked -p mizar-agent-spine --no-default-features --features hooks --all-targets`，确认只启用 Hooks 就能编译。再去掉 `--features hooks`，确认最小构建仍然通过。
 
 - **前置**：使用隔离 `MIZAR_HOME` 与临时工作区，准备一个含 `plugin.json`、`skills/demo/SKILL.md`、`mcp.json`、`hooks.json` 与脚本的项目插件（`.mizar/plugins/demo/`），以及一个同名 `<project>/.agents/skills/demo/SKILL.md`；在项目和全局设置中分别声明相对路径 `plugins.extraPaths`，额外插件包含 `hooks.json`。另在宿主机环境设置 `OPENAI_API_KEY=sk-test-secret`。
 - **操作**：

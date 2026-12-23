@@ -34,13 +34,12 @@ pub fn validate_session_id(session_id: &str) -> PersistenceResult<()> {
 }
 
 pub fn canonicalize_cwd(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.is_empty() {
         return String::new();
     }
-    match std::fs::canonicalize(trimmed) {
+    match std::fs::canonicalize(raw) {
         Ok(canon) => normalize_path_text(&canon.to_string_lossy()),
-        Err(_) => normalize_lexical_path(trimmed),
+        Err(_) => normalize_lexical_path(raw),
     }
 }
 
@@ -84,7 +83,7 @@ fn normalize_lexical_path(raw: &str) -> String {
 }
 
 pub fn encode_cwd_bucket(cwd: Option<&str>) -> String {
-    let Some(raw) = cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(raw) = cwd.filter(|s| !s.is_empty()) else {
         return GLOBAL_BUCKET.to_string();
     };
     let canon = canonicalize_cwd(raw);
