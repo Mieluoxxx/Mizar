@@ -107,11 +107,7 @@ jobs:
   clippy:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -128,7 +124,6 @@ jobs:
           components: clippy
 
       - name: Install Linux fast linker (mold)
-        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y mold clang
 
       - name: Configure sccache
@@ -139,14 +134,46 @@ jobs:
           echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
           echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
           echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold -C split-debuginfo=unpacked" >> "$GITHUB_ENV"
-          fi
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold -C split-debuginfo=unpacked" >> "$GITHUB_ENV"
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
       - name: Clippy check
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  clippy-macos:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read Rust toolchain version
+        id: rust-version
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml | head -n 1)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust-version.outputs.channel }}
+          components: clippy
+
+      - name: Configure sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Set build optimization env
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy check (macOS)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   sdk-ts:

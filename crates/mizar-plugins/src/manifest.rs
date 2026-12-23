@@ -148,92 +148,72 @@ pub fn collect_bundle_trust_files(bundle: &DiscoveredBundle) -> Vec<PathBuf> {
     files
 }
 
-/// Discovers plugin bundles in canonical runtime priority order.
-///
-/// Project extra paths are gated by `cfg.include_project_plugins` so disabling
-/// project plugin discovery covers every project-origin source.
-pub fn discover_plugin_candidates(cfg: &PluginsConfig) -> (Vec<DiscoveredBundle>, Vec<String>) {
-    let mut candidates = Vec::new();
-    let mut errors = Vec::new();
-
-    if cfg.include_project_plugins {
-        let proj_dir = cfg
-            .workspace
-            .join(mizar_tools::config::CONFIG_DIR_NAME)
-            .join("plugins");
-        for path in discover_plugin_dirs(&proj_dir) {
-            match load_bundle(&path, PluginOrigin::Project) {
-                Ok(bundle) => candidates.push(bundle),
-                Err(err) => errors.push(err),
+impl PluginsConfig {
+    pub fn candidates(&self) -> Vec<(PluginOrigin, PathBuf)> {
+        let mut paths = Vec::new();
+        if self.include_project_plugins {
+            let dir = self
+                .workspace
+                .join(mizar_tools::config::CONFIG_DIR_NAME)
+                .join("plugins");
+            paths.extend(
+                discover_plugin_dirs(&dir)
+                    .into_iter()
+                    .chain(self.project_extra_paths.iter().cloned())
+                    .map(|path| (PluginOrigin::Project, path)),
+            );
+        }
+        if self.include_global_plugins {
+            if let Some(dir) = self.global_plugins_dir.clone().or_else(|| {
+                mizar_tools::config::resolve_global_config_dir().map(|d| d.join("plugins"))
+            }) {
+                paths.extend(
+                    discover_plugin_dirs(&dir)
+                        .into_iter()
+                        .map(|path| (PluginOrigin::Global, path)),
+                );
             }
+            paths.extend(
+                self.extra_paths
+                    .iter()
+                    .cloned()
+                    .map(|path| (PluginOrigin::Configured, path)),
+            );
         }
+        paths
     }
-    if cfg.include_global_plugins {
-        let global_dir = cfg.global_plugins_dir.clone().or_else(|| {
-            mizar_tools::config::resolve_global_config_dir().map(|d| d.join("plugins"))
-        });
-        if let Some(dir) = global_dir {
-            for path in discover_plugin_dirs(&dir) {
-                match load_bundle(&path, PluginOrigin::Global) {
-                    Ok(bundle) => candidates.push(bundle),
-                    Err(err) => errors.push(err),
-                }
-            }
-        }
-    }
-    for path in &cfg.extra_paths {
-        match load_bundle(path, PluginOrigin::Configured) {
-            Ok(bundle) => candidates.push(bundle),
-            Err(err) => errors.push(err),
-        }
-    }
-    if cfg.include_project_plugins {
-        for path in &cfg.project_extra_paths {
-            match load_bundle(path, PluginOrigin::Project) {
-                Ok(bundle) => candidates.push(bundle),
-                Err(err) => errors.push(err),
-            }
-        }
-    }
-    (candidates, errors)
 }
 
-/// Collects project MCP files and executable trust files for all Project-origin bundles.
-pub fn collect_trust_files_for_bundles(
-    workspace: &Path,
-    bundles: &[DiscoveredBundle],
-) -> Vec<PathBuf> {
+/// Collects all executable workspace files (project mcp.json and project plugin manifests/scripts).
+pub fn collect_workspace_trust_files(workspace: &Path) -> Vec<PathBuf> {
     let mut files = mizar_tools::trust::collect_project_mcp_files(workspace);
-    for bundle in bundles {
-        if bundle.origin == PluginOrigin::Project {
-            files.extend(collect_bundle_trust_files(bundle));
+    // Trust checks must discover the current project layer even after the settings
+    // file changes. Never add the user's global extraPaths to the approval set.
+    let settings = workspace
+        .join(mizar_tools::config::CONFIG_DIR_NAME)
+        .join("settings.json");
+    let project_extra_paths = std::fs::read_to_string(settings)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok())
+        .and_then(|v| {
+            serde_json::from_value::<Vec<PathBuf>>(v.pointer("/plugins/extraPaths")?.clone()).ok()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|path| workspace.join(path))
+        .collect();
+    let project = PluginsConfig {
+        workspace: workspace.to_owned(),
+        include_project_plugins: true,
+        project_extra_paths,
+        ..Default::default()
+    };
+    for (_, path) in project.candidates() {
+        if let Ok(bundle) = load_bundle(&path, PluginOrigin::Project) {
+            files.extend(collect_bundle_trust_files(&bundle));
         }
     }
     files.sort();
     files.dedup();
     files
-}
-
-/// Collects executable workspace trust files matching an effective `PluginsConfig`.
-pub fn collect_trust_files_for_config(cfg: &PluginsConfig) -> Vec<PathBuf> {
-    let project_cfg = PluginsConfig {
-        workspace: cfg.workspace.clone(),
-        include_project_plugins: cfg.include_project_plugins,
-        include_global_plugins: false,
-        project_extra_paths: cfg.project_extra_paths.clone(),
-        ..Default::default()
-    };
-    let (bundles, _) = discover_plugin_candidates(&project_cfg);
-    collect_trust_files_for_bundles(&cfg.workspace, &bundles)
-}
-
-/// Collects all executable workspace files (project mcp.json and default project plugin manifests/scripts).
-pub fn collect_workspace_trust_files(workspace: &Path) -> Vec<PathBuf> {
-    let cfg = PluginsConfig {
-        workspace: workspace.to_path_buf(),
-        include_project_plugins: true,
-        include_global_plugins: false,
-        ..Default::default()
-    };
-    collect_trust_files_for_config(&cfg)
 }

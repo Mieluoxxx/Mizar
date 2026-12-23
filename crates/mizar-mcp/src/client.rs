@@ -60,6 +60,7 @@ pub struct McpClient {
     pub has_resources: bool,
     timeout: Duration,
     transport: McpTransport,
+    lifetime: CancellationToken,
     stateless: bool,
 }
 
@@ -72,6 +73,9 @@ impl McpClient {
         logger: Logger,
         cancel: &CancellationToken,
     ) -> Result<Self, McpError> {
+        if cancel.is_cancelled() {
+            return Err(McpError::Cancelled);
+        }
         let timeout = Duration::from_millis(config.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
         let transport =
             McpTransport::connect(server_name, config, origin, workspace, logger).await?;
@@ -147,6 +151,7 @@ impl McpClient {
             has_resources,
             timeout,
             transport,
+            lifetime: cancel.child_token(),
             stateless,
         })
     }
@@ -162,10 +167,13 @@ impl McpClient {
         } else {
             params
         };
-        let result = self
-            .transport
-            .request(method, params, self.timeout, cancel)
-            .await?;
+        // Tool definitions and resource lists can retain a client after removal.
+        // Check its lifetime before polling the transport, including on HTTP.
+        let result = tokio::select! {
+            biased;
+            _ = self.lifetime.cancelled() => return Err(McpError::Cancelled),
+            result = self.transport.request(method, params, self.timeout, cancel) => result?,
+        };
         if self.stateless
             && let Some(kind) = result["resultType"].as_str()
             && kind != "complete"
@@ -257,7 +265,12 @@ impl McpClient {
             .await
     }
 
+    pub(crate) fn cancel_requests(&self) {
+        self.lifetime.cancel();
+    }
+
     pub async fn close(&self) {
+        self.cancel_requests();
         self.transport.close().await;
     }
 }

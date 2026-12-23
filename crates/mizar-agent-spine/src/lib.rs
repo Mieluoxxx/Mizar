@@ -41,8 +41,7 @@ pub use mizar_model_prompts::{
 pub use mizar_plugins::{
     PluginComponentFilter, PluginEntryStatus, PluginManager, PluginOrigin, PluginSnapshot,
     PluginsConfig, PluginsContextExt, SERVICE_PLUGINS, ShadowedSkillReport,
-    collect_trust_files_for_bundles, collect_trust_files_for_config, collect_workspace_trust_files,
-    discover_plugin_candidates, discover_plugin_dirs, load_bundle,
+    collect_workspace_trust_files, discover_plugin_dirs, load_bundle,
 };
 #[cfg(feature = "session-title")]
 pub use mizar_session_title::{
@@ -168,11 +167,19 @@ impl AgentSpineConfig {
     #[cfg(feature = "coding")]
     pub fn coding(workspace: impl Into<PathBuf>) -> Self {
         let ws = workspace.into();
+        #[cfg_attr(not(feature = "plugins"), allow(unused_mut))]
+        let mut mcp = McpPluginConfig::new(&ws);
+        #[cfg(feature = "plugins")]
+        {
+            mcp.trust_files_provider = Some(mizar_mcp::TrustFilesCallback::new(
+                crate::collect_workspace_trust_files,
+            ));
+        }
         let tools_mode = AgentToolsMode::Coding {
             coding: CodingToolsConfig::new(&ws),
             tool_search: ToolSearchConfig::default(),
             codemode: CodemodeConfig::default(),
-            mcp: McpPluginConfig::new(&ws),
+            mcp,
             skills: SkillsConfig::new(&ws),
             instructions: InstructionsConfig::new(&ws),
         };

@@ -214,6 +214,7 @@ struct CachedCollect {
     entries: HashMap<String, IndexedCandidate>,
     providers: HashMap<u64, (Option<u64>, Arc<SkillProviderObservation>)>,
     summaries: Arc<[SkillSummary]>,
+    shadowed: Arc<[ShadowedSkill]>,
     filtered_summaries: Arc<[SkillSummary]>,
 }
 
@@ -538,6 +539,7 @@ impl SkillRegistry {
                 }
                 winners.insert(name, entry);
             }
+            let shadowed_arc: Arc<[ShadowedSkill]> = shadowed.clone().into();
             *self
                 .shadowed
                 .lock()
@@ -568,6 +570,7 @@ impl SkillRegistry {
                 providers: observations,
                 summaries,
                 filtered_summaries,
+                shadowed: shadowed_arc,
             });
             let current = if complete {
                 self.catalog
@@ -605,6 +608,14 @@ impl SkillRegistry {
 
     pub async fn list(&self, options: SkillLookupOptions) -> Vec<SkillSummary> {
         self.snapshot(options).await.skills
+    }
+
+    pub async fn list_with_shadowed(
+        &self,
+        options: SkillLookupOptions,
+    ) -> (Vec<SkillSummary>, Vec<ShadowedSkill>) {
+        let (collected, _) = self.collect(&options).await;
+        (collected.summaries.to_vec(), collected.shadowed.to_vec())
     }
 
     pub async fn get(

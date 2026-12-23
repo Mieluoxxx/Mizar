@@ -717,6 +717,8 @@ export interface BridgeEventMap {
   "handoff.start": HandoffStartEvent;
   "handoff.progress": HandoffProgressEvent;
   "handoff.end": HandoffEndEvent;
+  "subagent.changed": SessionChangedEvent;
+  "schedule.changed": SessionChangedEvent;
 }
 
 export type BridgeEventName = keyof BridgeEventMap;
@@ -770,4 +772,218 @@ export interface UnexpectedExitInfo {
 export interface MizarBinaryResolution {
   path: string;
   source: "explicit" | "env" | "cache" | "path";
+}
+
+export type PluginOrigin = "global" | "project" | "configured";
+
+export interface PluginEntryStatus {
+  id: string;
+  displayName: string | null;
+  version: string | null;
+  origin: PluginOrigin;
+  root: string;
+  trust: string;
+  enabled: boolean;
+  skillsMounted: boolean;
+  mcpServers: string[];
+  hooksEvents: string[];
+  hasMizarExt: boolean;
+  errors: string[];
+}
+
+export interface ShadowedSkillReport {
+  name: string;
+  winnerSource: string;
+  shadowedSource: string;
+}
+
+export interface PluginSnapshot {
+  plugins: PluginEntryStatus[];
+  shadowedSkills: ShadowedSkillReport[];
+  errors: string[];
+}
+
+export type TrustStatusState =
+  | "not-required"
+  | "trusted"
+  | "untrusted"
+  | "modified"
+  | "invalid-store";
+
+export interface TrustStatusResult {
+  status: TrustStatusState;
+  isolated: boolean;
+  canonicalRoot: string | null;
+  fingerprint: string | null;
+  expectedFingerprint: string | null;
+  files: string[];
+  error: string | null;
+}
+
+export interface TrustRevokeResult {
+  revoked: boolean;
+  canonicalRoot: string;
+}
+
+export interface SessionChangedEvent {
+  sessionId: string;
+}
+
+export interface SkillSummaryInfo {
+  name: string;
+  description: string;
+  whenToUse: string | null;
+  source: string;
+  provider: string;
+  path: string | null;
+  modelInvocable: boolean;
+}
+
+export interface SkillsListResponse {
+  skills: SkillSummaryInfo[];
+  shadowedSkills: ShadowedSkillReport[];
+}
+
+export interface TrajectoryExportParams {
+  sessionId: string;
+  format?: "json" | "jsonl";
+  mode?: "sequence" | "actual" | "duration";
+  maxResultChars?: number;
+}
+
+export interface TrajectoryExportResponse {
+  sessionId: string;
+  format: "json" | "jsonl";
+  data: unknown;
+}
+
+export interface CodemodeSetConfigParams {
+  /** @deprecated Codemode stays enabled. Passing false returns invalid params. */
+  enabled?: boolean | null;
+  onlyMode?: boolean;
+  maxWorkers?: number;
+  timeoutMs?: number;
+}
+
+export interface CodemodeConfigResponse {
+  updated: boolean;
+  enabled: boolean | null;
+  onlyMode: boolean;
+  maxWorkers: number;
+  timeoutMs: number;
+}
+
+export interface HookSourceStatus {
+  sourceId: string;
+  pluginId: string;
+  trusted: boolean;
+  counts: Record<string, number>;
+}
+
+export interface HooksSetConfigParams {
+  enabled?: boolean;
+  timeoutMs?: number;
+  maxStdoutBytes?: number;
+  maxStderrBytes?: number;
+  runNestedToolCalls?: boolean;
+}
+
+export interface HooksConfigResponse {
+  enabled: boolean;
+  timeoutMs: number;
+  maxStdoutBytes: number;
+  maxStderrBytes: number;
+  runNestedToolCalls: boolean;
+  sources: HookSourceStatus[];
+}
+
+export type SubagentState =
+  | "running"
+  | "completed"
+  | "interrupted"
+  | "cancelled"
+  | "failed";
+
+export interface SubagentInfo {
+  id: string;
+  task: string;
+  status: SubagentState;
+  action: string;
+  model: string;
+  tokens: number;
+  elapsedMs: number;
+  detail: string;
+}
+
+export interface SubagentModelInfo {
+  id: string;
+  reasoningEfforts: ReasoningEffort[];
+}
+
+export interface SubagentListResponse {
+  subagents: SubagentInfo[];
+  models: SubagentModelInfo[];
+}
+
+export interface SubagentSpawnParams {
+  sessionId: string;
+  task: string;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+}
+
+export interface ScheduleInfo {
+  id: string;
+  text: string;
+  nextAtMs: number;
+  intervalMs: number | null;
+  pending: boolean;
+}
+
+export interface ScheduleCreateParams {
+  sessionId: string;
+  text: string;
+  delayMs: number;
+  intervalMs?: number;
+}
+
+export type McpConfigScope = "project" | "global";
+
+export interface McpSaveParams {
+  name: string;
+  scope?: McpConfigScope;
+  config: McpServerConfig;
+  force?: boolean;
+}
+
+export interface McpConfigEditResponse {
+  path: string;
+  replaced: boolean;
+  warnings: string[];
+}
+
+export interface McpRemoveResponse {
+  path: string;
+  warnings: string[];
+}
+
+export interface McpSetEnabledResponse {
+  path: string;
+  createdOverride: boolean;
+  enabled: boolean;
+}
+
+export interface McpProbeEntryResult {
+  name: string;
+  origin: "global" | "project" | "programmatic";
+  status: "ok" | "disabled" | "failed" | "timed_out";
+  toolsCount?: number;
+  hasResources?: boolean;
+  error?: string;
+  timedOutMs?: number;
+}
+
+export interface McpProbeResponse {
+  results: McpProbeEntryResult[];
+  errors: string[];
 }

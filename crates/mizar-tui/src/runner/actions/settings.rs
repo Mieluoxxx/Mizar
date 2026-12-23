@@ -548,7 +548,7 @@ impl ActionCtx<'_> {
             self.app.set_flash(format!("⚠ {msg}"));
             return;
         }
-        let pl_cfg = loaded.build_plugins_config(&self.config.workspace);
+        let pl_cfg = loaded.plugins_config(&self.config.workspace);
         if let Some(sp) = self.ctx.get::<SpinePlugins>("spinePlugins") {
             sp.update_plugins_config(pl_cfg.clone());
         }

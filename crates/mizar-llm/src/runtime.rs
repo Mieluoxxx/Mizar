@@ -349,6 +349,28 @@ impl LlmRuntime {
         self.resolve_adapter(provider)?.model_route(model)
     }
 
+    pub fn default_model(&self, provider: Option<&str>) -> Option<String> {
+        self.resolve_adapter(provider)?
+            .default_model()
+            .map(ToOwned::to_owned)
+    }
+
+    pub fn is_model_live(&self, provider: &str, model: Option<&str>) -> bool {
+        let Some(adapter) = self.resolve_adapter(Some(provider)) else {
+            return false;
+        };
+        let Some(target) = model else {
+            return true;
+        };
+        if adapter.default_model() == Some(target) {
+            return true;
+        }
+        let Some(info) = adapter.info() else {
+            return true;
+        };
+        info.models.is_empty() || info.models.iter().any(|mi| mi.id == target)
+    }
+
     fn resolve_stream_adapter(
         &self,
         options: &mut GenerateOptions,

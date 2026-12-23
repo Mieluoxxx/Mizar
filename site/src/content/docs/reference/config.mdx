@@ -130,6 +130,7 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 | `tools` | `string[]` | `null` | 显式启用的工具名称列表（与 `--tools` 语义一致） |
 | `excludeTools` | `string[]` | `[]` | 屏蔽的工具通配符列表（命中即置为 `Hidden`，跨层并集叠加） |
 | `disabledPlugins` | `string[]` | `[]` | 声明式禁用的内置 Cordis 模块或宿主扩展 ID（跨层排序去重并集） |
+| `plugins.extraPaths` | `string[]` | `[]` | 额外插件目录。全局相对路径以全局配置目录为基准，项目相对路径以工作区为基准。项目插件的 MCP 和钩子需经项目授权，钩子每次启动前都会复核授权。 |
 | `restrictToWorkspace` | `boolean` | `false` | 限制内置文件工具只能访问当前工作区及规范化子路径（**不限制 `bash`**） |
 | `sessionsDir` | `string` | `~/.mizar/sessions` | JSONL 会话持久化目录；设为 `"none"` / `"off"` / `"memory"` 禁用磁盘持久化 |
 
@@ -296,7 +297,7 @@ EOF
 
 ## `mcp.json` Schema 参考
 
-加载 `~/.mizar/mcp.json` 与 `<workspace>/.mizar/mcp.json`。如果项目级同名条目省略 `command` 与 `url`，则作为局部补丁仅覆写全局同名 Server 的 `enabled`、`exposure`、`toolExposure` 等控制字段。
+加载 `~/.mizar/mcp.json` 与 `<workspace>/.mizar/mcp.json`。项目只能用 `enabled: false` 禁用全局同名服务。
 
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |

@@ -326,10 +326,15 @@ impl ActionCtx<'_> {
                 codemode.timeout_ms = v;
             }
         }
-        if let Some(runtime) = self.ctx.get::<CodemodeRuntime>(SERVICE_CODEMODE)
-            && runtime.update_config(codemode)
-        {
-            summary.push(ui_text("Codemode", "Codemode").to_string());
+        if let Some(runtime) = self.ctx.get::<CodemodeRuntime>(SERVICE_CODEMODE) {
+            match runtime.update_config(codemode).await {
+                Ok(true) => summary.push(ui_text("Codemode", "Codemode").to_string()),
+                Ok(false) => {}
+                Err(err) => warnings.push(ui_format!(
+                    "更新 Codemode 配置失败：{err}",
+                    "Could not update Codemode config: {err}"
+                )),
+            }
         }
         let mut tool_search = ToolSearchConfig::default();
         if let Some(ts) = &settings.tool_search {
@@ -764,7 +769,7 @@ impl ActionCtx<'_> {
             broker.set_config(hk_cfg);
         }
         if let Some(mgr) = self.ctx.get::<mizar_agent_spine::PluginManager>("plugins") {
-            let pl_cfg = loaded.build_plugins_config(&self.config.workspace);
+            let pl_cfg = loaded.plugins_config(&self.config.workspace);
             if let Some(sp) = self.ctx.get::<SpinePlugins>("spinePlugins") {
                 sp.update_plugins_config(pl_cfg.clone());
             }

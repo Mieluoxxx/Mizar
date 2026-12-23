@@ -55,7 +55,7 @@ The CLI and SDK use Bridge protocol 2.0. With `isolated: true` sessions stay in 
 
 ## Host Capabilities
 
-- **32 Forward RPCs & 23 Push Events**: Covers runtime lifecycle, model routing (`reloadRouter`, `llmComplete`), dynamic prompt sections (`setPromptSection` / `removePromptSection`), dynamic host tools (`registerTool` / `unregisterTool` / reverse `setToolInvokeHandler` with `yieldTurn`), turn recovery (`resumeTurn` / `resumeTurnAndWait` with `agent.turn_end.canResume`), inbox tracking (`turn.steer`, `turn.followup`, `agent.inbox_inserted` / `agent.inbox_deferred` / `agent.inbox_claimed` / `agent.inbox_discarded`), and MCP management (`reloadMcp` / `mcpStatus`).
+- **53 Forward RPCs & 25 Push Events**: Covers runtime lifecycle, model routing (`reloadRouter`, `llmComplete`), dynamic prompt sections (`setPromptSection` / `removePromptSection`), dynamic host tools (`registerTool` / `unregisterTool` / reverse `setToolInvokeHandler` with `yieldTurn`), turn recovery (`resumeTurn` / `resumeTurnAndWait` with `agent.turn_end.canResume`), inbox tracking (`turn.steer`, `turn.followup`, `agent.inbox_inserted` / `agent.inbox_deferred` / `agent.inbox_claimed` / `agent.inbox_discarded`), MCP lifecycle & atomic editing (`reloadMcp` / `mcpStatus` / `addMcpServer` / `removeMcpServer` / `enableMcpServer` / `disableMcpServer` / `probeMcpServers`), Agent Plugins & trust (`pluginsStatus` / `reloadPlugins` / `trustStatus` / `approveTrust` / `revokeTrust`), skills & trajectory (`listSkills` / `exportTrajectory`), runtime tuning (`setCodemodeConfig` / `setHooksConfig`), persistent subagents (`listSubagents` / `spawnSubagent` / `sendSubagentMessage` / `stopSubagent` + `subagent.changed`), and scheduled reminders (`createSchedule` / `listSchedules` / `cancelSchedule` + `schedule.changed`).
 - **Multi-Session Isolation & Kernel Redaction**: Call `configureSession` per session to isolate `cwd`, `restrictToWorkspace`, `extraDirs`, `env`, and `secretEnv` (scrubbed by `ToolRuntime` into `[secret:<KEY>]` across outputs, stream previews, and diagnostics, never written to disk).
 - **Delta Policies, Mid-Turn Steer & Lifecycle**: Toggle tools incrementally with `setSessionToolPolicy`, inject mid-turn instructions via `steerTurn`, queue a next turn via `followupTurn`, append notices via `appendNotice`, paginate or cold-read history with `getSessionHistory` (`beforeSeq` / `ifVersion`), monitor/tune context handoff (`getContextPressure` / `getHandoffConfig` / `setHandoffConfig`), inspect sealed chapters (`listSessionSegments` / `readSessionSegment`), and flush + release OS `flock` leases on idle sessions with `unloadSession`.
 
@@ -63,6 +63,7 @@ The CLI and SDK use Bridge protocol 2.0. With `isolated: true` sessions stay in 
 
 Bridge exposes one flat lifecycle for human, resumed, and automatically woken turns. The legacy `turn.completed` and `agent.steer_returned` events are gone:
 
+- `turn.run`, `turn.resume`, `turn.steer`, and `turn.followup` reject subagent IDs with `rpc.forbidden`, including after a restart. To continue a subagent, call `subagent.send` with the parent's `sessionId` and the child's `id`.
 - `turn.run` starts an explicit turn and rejects an active session with `session_busy`; it returns `{ runId, sessionId }`.
 - `turn.resume` continues a recoverable interrupted turn without adding a user message and returns a new response `runId` for that resume request.
 - `turn.steer` injects a user message at the next step boundary. If the turn is already closing or in maintenance, the message moves to the next turn and wakes the session.
@@ -71,7 +72,7 @@ Bridge exposes one flat lifecycle for human, resumed, and automatically woken tu
 - `agent.turn_start` carries `trigger: "user" | "resume" | "wakeup"` and `runId: string | null`. Explicit `turn.run` / `turn.resume` events use the response `runId`; all other turns use `null`.
 - `agent.turn_end` carries the same `runId`, plus `reason`, `text`, `steps`, `usage`, `lastStepOutcome`, `canResume`, and sanitized `errorDetail` (or `null`).
 - `agent.inbox_deferred` carries `sessionId` and `messageIds`. Move those pending steers to the front of `next_turn` in the given order. Their IDs remain valid for `removeInboxMessage`.
-- `agent.inbox_inserted` (`messageId`, `lane`, `source`), `agent.inbox_claimed` (`messageId`, `source`, `turn`), and `agent.inbox_discarded` (`messageIds`, `reason`) track queued messages end to end. `agent.steer_applied` still fires when a user steer is injected into an active turn.
+- `agent.inbox_inserted` (`messageId`, `lane`, `source`), `agent.inbox_claimed` (`messageId`, `source`, `turn`), and `agent.inbox_discarded` (`messageIds`, `reason: removed | cancelled | session_closed | hook_denied`) track queued messages end to end. `agent.steer_applied` still fires when a user steer is injected into an active turn.
 
 ## Background jobs
 

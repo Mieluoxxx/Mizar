@@ -128,8 +128,10 @@
 | 检查工具声明并执行 `print("hello"); return [typeof print("world"), typeof console.log("end")]` | 声明明确两个打印函数均返回 `undefined`。三条日志按顺序出现，返回数组的两项均为字符串 `"undefined"` |
 | 分别执行 `return typeof text`、`const text = "ok"; print(text)`、`const print = 1; return print` 和 `const tools = await api(); print("index", tools, 42, undefined)` | 旧全局名的类型为 `"undefined"`。局部变量可遮蔽同名沙箱绑定，返回 `1`，最后一段依次打印标签、目录、数字和 `undefined`。下一段可正常使用 `tools` 和 `print`。同一作用域两次 `const x` 仍报 JS 语法错误。 |
 | 执行 `console.log("before"); throw new Error("boom")`，再在另一段脚本中打印 `before`、成功调用 `read`、打印 `after`，最后执行 `print("marker").slice(0, 1)` | 下一条模型请求与 JSONL 中，第一段保留 `boom` 和 `before`，第二段保留 `read` 成功状态、真实的 `slice` 异常以及依次出现的 `before`、`after`、`marker` |
-| 检查工具声明和系统提示，分别让脚本返回含标题恰好 8 KiB 和超过 8 KiB 的单行文本 | 声明说明日志和返回值共用预算，系统提示给出筛选并发结果的示例。恰好达到上限时完整返回。超限时预览和路径合计不超过 8 KiB，打开路径可读到完整文本。 |
+| 检查工具声明和系统提示，分别让脚本返回含标题恰好 8 KiB 和超过 8 KiB 的单行文本 | 声明说明日志和返回值共用预算，系统提示给出筛选并发结果的示例。恰好达到上限时完整返回。允许归档时，超限预览和路径合计不超过 8 KiB，打开路径可读到完整文本。 |
 | 分别打印 3000 行短日志、超过 8 KiB 的多行日志、含中文与 emoji 的超长单行，在首尾放不同标记后抛错 | 失败回执含诊断头不超过 2000 行、8 KiB，保留子调用摘要、错误原因、首尾标记和中间省略提示。字符完整、首尾无重复，提示路径中的归档保留全部日志。改为成功返回时仍按原策略保留开头 |
+| 在 `--read-only` 下打印首尾含不同标记的超长 UTF-8 单行后抛错，再试一条超长日志后接多条短日志 | 回执保留真实首尾与中间省略提示，末尾短日志按序出现，不重复前缀，不产生归档文件 |
+| 在 Unix 让 `XDG_RUNTIME_DIR` 不可用，运行超限的 Codemode，再让缓存目录也不可用并执行输出超过 400 行的 Bash 命令 | 依次使用可用的缓存目录、系统临时目录下的用户私有子目录。完整归档可读，目录权限为 `0700`，文件权限为 `0600`，Bash 成功执行的结果仍为成功 |
 | 打印一行短日志后抛出超过 8 KiB 的异常 | 错误摘要和短日志均可见，完整异常可从归档读取，异常末尾不会被当成日志 |
 | 分别通过正常返回和 `exit()` 结束脚本 | 后续调用都能读到已提交的值 |
 | 在 `queueMicrotask` 回调中抛错（分别在 `await` 期间与返回后的微任务收尾阶段触发），或在微任务中死循环超时、调用 `exit()` | 微任务抛错不会静默丢失且返回真实 JS 错误消息，暂存值被丢弃；先吞掉 `exit()` 后微任务抛错仍按失败回滚；微任务超时报告超时错误；微任务调用 `exit()` 按正常退出提交暂存值 |
@@ -462,11 +464,15 @@
   5. 发送 `session/list`、`session/close` 后重发 `session/prompt`；随后 `session/resume`（带 `replayFrom: { "type": "start" }`），最后 `session/delete`。
   6. 以 `--approval-mode ask` 启动，触发非只读工具，验证 `session/request_permission`（`bash` 携带 `command` subject）并在 `session/cancel` 时撤销。
   7. 在慢回合中以独立 `idempotencyKey` 提交插话，领取前调用 `session/cancel`。等待空闲后用同一键重发两次。
+  8. 通过本地模型端点以 `--tools-preset all --approval-mode read_only` 启动 ACP，令 Codemode 返回 9,000 字节文本。在同一会话切换至 `ask` 再切回 `read_only`，分别重复调用。
+  9. 在 `ask` 会话中仅让一个 Codemode 调用等待嵌套 Bash 的权限请求，观察前台状态，再拒绝请求。
 - **验收**：
   1. `--protocol-version` 输出 `2`；v1 握手返回 `-32022`；v2 握手返回 `protocolVersion: 2` 与完整对象式 `capabilities.session`。
   2. `session/prompt` 立即返回 `{ messageId }`，随后按序推送同 `messageId` 的 `user_message`、`state_update(running)`、流式内容/工具/终端更新及 `state_update(idle, stopReason: "end_turn")`；同 `idempotencyKey` 重试返回相同 `messageId` 且不触发第二轮执行。
   3. `session/resume(replayFrom: start)` 按序重放完整历史、发出 `replay_complete` 与当前 `state_update(idle)` 后返回响应；`session/close` 后向已关闭会话发 prompt 返回 `-32002`；`session/delete` 成功移除会话。
   4. 尚未领取的插话请求返回 `-32800`，取消回合的历史不含这条插话。重发时两次响应的 `messageId` 一致，后续历史只新增一次对应输入。
+  5. 两次只读调用均在内存中截断，只有中间的 `ask` 调用生成完整归档。其他会话不受该会话切换影响。
+  6. 嵌套审批等待期间前台处于 `requires_action`。拒绝后恢复 `running`，Bash 未执行，回合结束时进入 `idle`。
 
 ## S32. Handoff 分段交接、`/compact` 底层交接与 `session://current` 回读（Agent）
 
@@ -797,13 +803,49 @@ flowchart TD
   2. 运行 `mizar trust approve -C <ws>`，再复查 `mizar trust status -C <ws>` 与 `mizar plugins -C <ws>`；随后修改项目 `hooks.json` 脚本内容后再次查看信任状态。
   3. 重新 `approve` 后配置 5 类 hook（`SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`Stop`）：分别验证 `PreToolUse` 输出 `allow` / `deny` / `{}` / 非 0 退出码、`UserPromptSubmit` 同时出现 `deny` 与 `additional_context`、`PostToolUse` 检查收到的 `tool_profile` 与已脱敏正文、`Stop` 请求 `continue` 并触发上限；检查子进程环境变量不含 `OPENAI_API_KEY`；在子代理派单场景验证内部派单不触发 `UserPromptSubmit`。
   4. 执行 `mizar trust revoke -C <ws>` 并检查 `/reload` 后项目插件的 MCP 与 hooks 被卸载，而全局插件与 `.agents/skills` 不受影响。
+  5. 在已信任且含全局/项目插件（含 `hooks.json` 与 `mcp.json`）、全局 `~/.mizar/prompt/*.md` 与项目 `AGENTS.md` 的工作区分别启动 `mizar bridge --mock -C <ws>` 与 `mizar bridge --isolated --mock -C <ws>`，调用 `plugins.status`、`plugins.reload`、`trust.status`、`runtime.info` 与 `tools.list`；另在项目 `.mizar/settings.json` 写入 `"plugins": { "includeGlobalPlugins": true }` 后分别以 `--isolated` 启动 Bridge 和 TUI，并在隔离 TUI 中执行 `/reload`。
 - **验收**：
   1. 未信任或文件指纹已变更（`modified`）时，`mizar trust status` 退出码非 0，项目级 `.mizar/mcp.json` 与项目插件的 `mcp.json` / `hooks.json` 均不执行；纯文本 `.agents/skills` 与 `AGENTS.md` 不受阻拦。
-  2. 同名技能下 `<project>/.agents/skills/demo`（rank `200`）胜过项目插件（rank `280`），并产生 Info 级遮蔽日志与 `ShadowedSkill` 记录。
-  3. `PreToolUse` 返回 `allow` 时仍经过人工审批（不跳过 `Ask`）；`deny` 直接短路；`{}` 与非 0 退出码均记为失败错误（Error）；`UserPromptSubmit` 任一 `deny` 拒收请求且丢弃当次全部 `additional_context`，不留空回合且不永久暂停会话，Bridge `turn.run` 收到带匹配 `runId` 的 `agent.turn_end`（`reason: "error"`、`errorDetail.code: "agent.prompt_denied"`）与 `agent.status: "idle"`，`turn.followup` 收到 `agent.inbox_discarded`（`reason: "hook_denied"`）；`UserPromptSubmit` 或 `prepare-turn` 期间取消时，已出队但未落盘的 `TurnMode::Inbox` 消息按 `keep_inbox` 语义归还到 `next_turn` 队首并发送 `agent.inbox_deferred`（`keep_inbox=false` 或会话关闭时发送 `agent.inbox_discarded`），且后续发送的 `second` 不会丢失或越过 `first`；hook 执行期间到达的并发插话严格排在原始消息之后落盘；后台子进程继承输出管道时 hook 仍按超时上限回收；`PostToolUse` 收到脱敏后结果与 `tool_profile`（`bash` 前台为 `shell`、`write`/`edit` 为 `file.modify`、`mcp` 为 `mcp`；`read`/`grep`/`find` 不发射 profile），跳过 `blocked` 与 `nested`；`Stop` 在双段步窗口锁下受连续上限保护且不丢失竞态 steer；hook 子进程环境中不存在 `OPENAI_API_KEY` 等宿主机敏感变量。
+  2. 同名技能下 `<project>/.agents/skills/demo`（rank `200`）胜过项目插件（rank `280`），并产生Info 级遮蔽日志与 `ShadowedSkill` 记录。
+  3. `PreToolUse` 返回 `allow` 时仍经过人工审批（不跳过 `Ask`）；`deny` 直接短路；`{}` 与非 0 退出码均记为失败错误（Error）；`UserPromptSubmit` 任一 `deny` 拒收请求且丢弃当次全部 `additional_context`，不留空回合且不永久暂停会话，Bridge `turn.run` 收到带匹配 `runId` 的 `agent.turn_end`（`reason: "error"`、`errorDetail.code: "agent.prompt_denied"`）且后续请求可正常执行，`turn.followup` 收到 `agent.inbox_discarded`（`reason: "hook_denied"`）；`UserPromptSubmit` 或 `prepare-turn` 期间取消时，已出队但未落盘的 `TurnMode::Inbox` 消息按 `keep_inbox` 语义归还到 `next_turn` 队首并发送 `agent.inbox_deferred`（`keep_inbox=false` 或会话关闭时发送 `agent.inbox_discarded`），且后续发送的 `second` 不会丢失或越过 `first`；hook 执行期间到达的并发插话严格排在原始消息之后落盘；后台子进程继承输出管道时 hook 仍按超时上限回收；`PostToolUse` 收到脱敏后结果与 `tool_profile`（`bash` 前台为 `shell`、`write`/`edit` 为 `file.modify`、`mcp` 为 `mcp`；`read`/`grep`/`find` 不发射 profile），跳过 `blocked` 与 `nested`；`Stop` 在双段步窗口锁下受连续上限保护且不丢失竞态 steer；hook 子进程环境中不存在 `OPENAI_API_KEY` 等宿主机敏感变量。
   4. `revoke` + `/reload` 仅撤销该项目来源句柄，不影响全局插件、其他 MCP 源或 `mizar-acp` 的隔离会话 MCP；`PluginManager` 通过 `try_inject` 响应式等待可选的 `skills` / `mcp` / `hooks` 服务就绪，重复启动不因并发装配顺序遗漏组件且禁用任一可选模块时不阻塞启动；插件注册的 Direct MCP 服务在 `mizar exec` 首轮请求前纳入 `wait_for_initial_catalog` 就绪等待；插件注册的默认 `Codemode` / `Deferred` MCP 服务写入 `<mcp_servers>` 系统提示段（`codemode` 默认激活且不可禁用）；无冲突的特殊字符 MCP 服务名保持 `mcp__<sanitized>`（如 `foo.bar` → `mcp__foo_bar`），仅在实际冲突时按确定性顺序优先保留规范名并为冲突方追加 `_<6位摘要>`，若摘要名仍被占用则继续追加 `_2`、`_3`……直到唯一。
+  5. 非隔离 `mizar bridge` 可通过 `plugins.status` / `plugins.reload` / `trust.status` 准确查看插件与项目信任状态并注入项目 `AGENTS.md`；`mizar bridge --isolated` 不挂载 `plugins` 与 `hooks`，关闭 `model-prompts` 与 `instructions` 的全局目录发现，`plugins.status` / `plugins.reload` 返回空快照，`trust.status` 返回 `not-required` 且 `isolated: true`；任意宿主（含隔离 TUI 执行 `/reload`）在 `--isolated` 下均不会被项目 `settings.json` 的 `includeGlobalPlugins: true` 重新打开全局插件。
 
-## S54. `/settings` 分页签、`defaultModel`、三类热开关与隔离重载（Computer Use + Agent）
+## S54. `mizar bridge` + `@mizar/sdk` 全量扩展 RPC 与事件（独立 Agent）
+
+- **前置**：隔离 `MIZAR_HOME` 与临时工作区，准备一个可握手的最小 stdio MCP 脚本与含 `plugin.json` / `hooks.json` 的项目插件。
+- **操作**：
+  1. 启动 `mizar bridge --mock --tools-mode coding -C <ws>`（非 `--isolated`），依次调用 `mcp.add`、`mcp.disable`、`mcp.enable`、`mcp.probe`（未授权状态）、`trust.status`、`trust.approve`、`mcp.probe`（已授权状态）。
+  2. 调用 `mcp.reload`（`loadConfigFiles: true`）与 `plugins.reload`，检查 `tools.list`、`mcp.status` 与 `plugins.status`；再调用 `trust.revoke` 并复查 `tools.list`、`mcp.status`、`plugins.status` 与全局来源，随后执行 `mcp.remove`；再在 `--isolated` 模式下调用 `trust.approve` / `trust.revoke` / `mcp.add`（`scope: "global"`，以及软链指向全局配置的 `scope: "project"`）与 `mcp.probe`。
+  3. 切回非隔离 Bridge 并先创建已知会话，再调用 `skills.list`、`codemode.set_config`、`hooks.set_config`、`trajectory.export`（`format: "json"` 与 `"jsonl"`，覆盖已知会话与未知会话）。
+  4. 复用该会话（或新会话）调用 `subagent.spawn`、`subagent.list`、`subagent.send`、`subagent.stop` 与 `schedule.create`、`schedule.list`、`schedule.cancel`，观察推送事件后发送 `runtime.shutdown`。
+  5. 同时批准项目主 MCP 与带 Stop 钩子的插件。移走插件清单后调用 `mcp.reload`，恢复清单并重新批准、重载插件，再移走主配置并调用 `plugins.reload`。另在慢速 MCP 握手期间移走主配置，分别验证等待和后台连接。
+  6. 在主配置中禁用 `demo:s`，同时让全局插件 `demo` 提供启用的 `s`，分别以 Codemode 与 Direct 暴露启动。
+  7. 在项目 `settings.json` 中用 `plugins.extraPaths` 引入工作区相对路径的插件，从其他目录用 `-C` 启动。检查未授权状态，批准并重载，触发一次 `UserPromptSubmit`，修改钩子引用的脚本后直接再次发送输入。分别用 `${PLUGIN_ROOT}/check.py` 和 `check.py` 作为脚本参数。
+  8. 让一个项目插件提供两个 MCP 服务。第一个成功发布后改动插件 `mcp.json`，让第二个握手失败。随后重新批准并重载插件。
+  9. 使用 `mizar exec` 分别指定 `--only-mcp a` 和 `--only-mcp demo:s`，检查主配置与插件进程启动记录。
+  10. 让项目主配置中的 Direct 服务 `demo:s` 延迟握手，全局插件提供同名 Codemode 服务。收到 `bridge.ready` 后立即检查首轮工具，再撤销项目授权并新建会话。
+  11. 启动非隔离 Bridge 后在项目设置中新增一个 `plugins.extraPaths` 路径，批准后调用 `plugins.reload`。再将设置改成无效 JSON 并重载，最后恢复有效设置、移除路径并重载。
+  12. 使用延迟握手的 Direct MCP，分别在握手期间关闭标准输入、发送 `runtime.shutdown` 和保持连接等待正常就绪。
+  13. 配置两个提供资源的 HTTP MCP，按名称排序让全局服务先响应、项目服务后响应。让模型调用 `list_mcp_resources`，分别在等待全局服务和等待项目服务时执行 `trust.revoke`，检查服务请求记录并再次列出资源。两轮之间重新批准并重载。
+  14. 等待 `subagent.spawn` 创建的子会话完成首轮，以子会话 ID 分别调用 `turn.run`、`turn.resume`、`turn.steer` 和 `turn.followup`。复用原会话目录重启 Bridge，重复这四次调用，再用子会话 ID 调用 `session.create`。在父会话上执行 `turn.run`，分别用其他会话和所属父会话调用 `subagent.send`。
+- **验收**：
+  1. `mcp.add/disable/enable/remove` 原子更新对应作用域 `mcp.json` 且不丢失未知字段；未授权时 `mcp.probe` 返回结构化 `status: "failed"` 且不启动项目进程，`trust.approve` 后 `mcp.probe` 返回结构化 `toolsCount` 与 `status: "ok"` 且不污染 `stdout`。
+  2. 非隔离下 `trust.approve` 后 `mcp.reload` 与 `plugins.reload` 成功挂载项目 MCP 与项目插件；`trust.revoke` 返回 `revoked: true` 并同步注销已挂载的项目工具、hooks 与项目 MCP（不影响全局/程序化源）；`--isolated` 下写全局 MCP、软链逃逸写入与 `trust.approve/revoke` 均被拒绝（`rpc.forbidden`，`retryable: false`），`mcp.probe` 返回空列表。
+  3. `skills.list` 返回与当前 `cwd` 一致的技能列表与遮蔽信息；`codemode.set_config` 与 `hooks.set_config` 原子合并进程内运行时参数并回显当前值；`trajectory.export` 对已知会话支持只读 `json`（保留会话真实路由）与 `jsonl` 字符串导出，对未知会话返回 `rpc.not_found`。
+  4. `subagent.list` 返回扁平 `models` 数组（`{ id, reasoningEfforts }[]`）；子代理与定时提醒的状态变更触发 `subagent.changed` / `schedule.changed` 推送事件；`runtime.shutdown` 按顺序回收 `agentLoop`、`schedule`、`subagent`、`jobs` 与 `mcp` 并以退出码 `0` 结束。
+  5. 清单消失后 `plugins.status` 的旧钩子为空。重新挂载后旧的自动撤销不能清掉新钩子。主配置消失后项目 MCP 不再提供工具，未完成握手的项目工具不能发布，其他来源仍可用。
+  6. 同名禁用项不遮蔽插件服务。Codemode 模式下提示列出插件命名空间，Direct 模式下首轮等待插件服务就绪。
+  7. CLI 与 Bridge 都将该插件识别为项目来源。批准前不执行钩子，批准后正常执行。修改后无需重载即可阻止执行，失效挂载被撤销。
+  8. 最后一个握手失败时仍复核授权，同批已发布的工具和目录随之清除。重新批准并重载后，第一个服务可以重新发布。
+  9. 每次仅启动指定名称对应的服务，其他来源不连接也不占用命名空间。
+  10. 首轮包含主配置的 Direct 工具，插件不抢占同名服务。撤销后新会话仍可使用 Codemode，提示不展示未连接的插件命名空间。
+  11. 无需重启即可挂载已批准的新插件。设置解析失败时返回明确错误，`plugins.status` 仍保留原快照。移除路径并重载后插件消失。
+  12. 输入关闭或收到停机请求时不等待慢速握手结束，不恢复会话唤醒也不发送 `bridge.ready`。停机请求收到 `ok: true`。正常启动仍在 Direct 工具就绪后发送 `bridge.ready`。
+  13. 等待全局服务时撤销，客户端不会再向项目服务发出资源请求。等待项目服务时撤销，客户端中止请求。两种情况下全局服务都仍可独立列出资源。
+  14. 重启前后四个回合请求均返回 `rpc.forbidden`，没有新消息入队或新回合启动。用已归档的子会话 ID 创建会话也返回 `rpc.forbidden`，原存档不变。父会话可正常运行，其他会话发送时收到 `rpc.not_found`，所属父会话发送成功并收到子会话第二轮的报告。
+
+## S55. `/settings` 分页签、`defaultModel`、三类热开关与隔离重载（Computer Use + Agent）
 
 - **前置**：准备独立 `MIZAR_HOME` 与临时工作区；全局配置含默认 `defaultProvider/defaultModel`、`skills.disabled`（含带首尾空白的技能名）、`plugins.disabledPlugins` 及一个全局 MCP / 插件；项目配置含可覆写的 `defaultModel`、项目插件 `plugins.extraPaths` 与 `plugins.includeGlobalPlugins: true`。
 - **操作**：
@@ -816,4 +858,3 @@ flowchart TD
   2. MCP 后台重载完成后，即使侧栏关闭，打开的 `/settings` 也会自动同步最新连接状态与开关；未信任项目禁用项标记为 `Disabled` 而非连接失败，启用且未信任的间接 MCP 立即发布终态错误而非一直处于 `connecting`。
   3. 全局禁用的技能（含首尾空白规范化）和插件不可在项目层重新启用；`settings.json` 解析失败时保留当前插件管理器状态并回滚开关与告警；恢复历史会话中最后一个技能被禁用时仍会发送空目录替换通知。
   4. `--isolated` 下 `/reload` 不会加载个人全局插件或全局 `extraPaths`；项目层 `plugins.extraPaths` 统一按项目来源参与信任门控。
-

@@ -55,6 +55,7 @@ pub(super) struct ScriptLogs {
     allow_disk_spill: bool,
     prefix: String,
     has_lines: bool,
+    overflowed: bool,
     spill: Option<Spill>,
     tail: VecDeque<u8>,
 }
@@ -68,9 +69,10 @@ impl ScriptLogs {
     }
 
     pub fn push(&mut self, line: String) {
-        if self.spill.is_none() {
+        if !self.overflowed {
             let separator = usize::from(self.has_lines);
             if separator + line.len() > PREFIX_BYTES - self.prefix.len() {
+                self.overflowed = true;
                 if self.allow_disk_spill {
                     self.spill = Some(Spill::new(self.prefix.clone(), self.has_lines));
                 }
@@ -82,7 +84,7 @@ impl ScriptLogs {
             self.prefix
                 .push_str(slice_utf8_head(&line, PREFIX_BYTES - self.prefix.len()));
         }
-        if self.spill.is_some() || !self.tail.is_empty() {
+        if self.overflowed {
             if self.has_lines {
                 self.tail.push_back(b'\n');
             }

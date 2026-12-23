@@ -100,8 +100,13 @@ pub fn resolve_plugin_data_dir(plugin_id: &str) -> Result<PathBuf, String> {
 }
 
 pub fn parse_hooks_manifest(path: &Path) -> Result<HooksManifest, String> {
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let no_bom = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+    let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_hooks_bytes(path, &raw)
+}
+
+pub fn parse_hooks_bytes(path: &Path, bytes: &[u8]) -> Result<HooksManifest, String> {
+    let raw = std::str::from_utf8(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let no_bom = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
     let manifest: HooksManifest =
         serde_json::from_str(no_bom).map_err(|e| format!("{}: {e}", path.display()))?;
     for (event, handlers) in &manifest.hooks {
@@ -148,22 +153,23 @@ pub fn referenced_hook_files(plugin_root: &Path, manifest: &HooksManifest) -> Ve
     let mut files = Vec::new();
     for handlers in manifest.hooks.values() {
         for handler in handlers {
-            let cmd_path = Path::new(&handler.command);
-            if cmd_path.is_absolute() && cmd_path.is_file() {
-                files.push(cmd_path.to_path_buf());
-            } else {
-                let rel = plugin_root.join(cmd_path);
-                if rel.is_file() {
-                    files.push(rel);
-                }
+            let command = plugin_root.join(&handler.command);
+            if command.is_file() {
+                files.push(command);
             }
             for arg in &handler.args {
-                if arg.contains("${PLUGIN_ROOT}") {
-                    let expanded = expand_hook_arg(arg, plugin_root, data_placeholder);
-                    let candidate = PathBuf::from(expanded);
-                    if candidate.is_file() {
-                        files.push(candidate);
-                    }
+                // Interpreters resolve bare script arguments from the same
+                // working directory as the hook process.
+                if arg.contains("${PLUGIN_DATA}") {
+                    continue;
+                }
+                let candidate = if arg.contains("${PLUGIN_ROOT}") {
+                    PathBuf::from(expand_hook_arg(arg, plugin_root, data_placeholder))
+                } else {
+                    plugin_root.join(arg)
+                };
+                if candidate.is_file() {
+                    files.push(candidate);
                 }
             }
         }
