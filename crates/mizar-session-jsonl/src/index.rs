@@ -9,8 +9,7 @@ use mizar_session::{PersistenceResult, SessionHeader, SessionListQuery};
 use serde::{Deserialize, Serialize};
 
 use crate::format::{
-    FileSummary, canonicalize_cwd, encode_cwd_bucket, scan_session_file, session_file_id,
-    validate_session_id,
+    FileSummary, canonicalize_cwd, scan_session_file, session_file_id, validate_session_id,
 };
 
 const SIDECAR: &str = ".mizar-index.json";
@@ -319,15 +318,13 @@ impl DirectoryIndex {
         &self,
         root: &Path,
         blobs: &Path,
-        cwd: Option<&str>,
         mut visit: impl FnMut(&Path, &Path, &FileSummary, Option<FileStamp>),
     ) -> PersistenceResult<()> {
         if !root.exists() {
             return Ok(());
         }
-        if let Some(cwd) = cwd {
-            return self.visit_bucket(&root.join(encode_cwd_bucket(Some(cwd))), visit);
-        }
+        // A cwd patch changes the header without moving the JSONL file.
+        // Filter by the latest indexed header after resolving duplicate IDs.
         for item in fs::read_dir(root)? {
             let dir = item?.path();
             if dir != blobs
@@ -394,7 +391,7 @@ impl DirectoryIndex {
         query: &SessionListQuery,
     ) -> PersistenceResult<Vec<SessionHeader>> {
         let mut by_id: HashMap<String, SessionHeader> = HashMap::new();
-        self.visit(root, blobs, query.cwd.as_deref(), |_, _, summary, _| {
+        self.visit(root, blobs, |_, _, summary, _| {
             let h = &summary.header;
             if by_id
                 .get(&h.id)
