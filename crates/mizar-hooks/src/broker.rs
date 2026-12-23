@@ -208,13 +208,13 @@ impl HooksBroker {
                     results.push((plugin_id, outcome));
                 }
                 Ok((plugin_id, cmd, Err(err))) => {
-                    logger.warn(format!(
+                    logger.error(format!(
                         "hook `{plugin_id}` ({} `{cmd}`) failed: {err}",
                         event.as_str()
                     ));
                 }
                 Err(err) => {
-                    logger.warn(format!("hook task panicked for {}: {err}", event.as_str()));
+                    logger.error(format!("hook task panicked for {}: {err}", event.as_str()));
                 }
             }
         }

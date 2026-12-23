@@ -11,8 +11,8 @@ pub use config::{
     SOUL_FILE_NAME, SessionTitleSettings, SettingsConfig, SkillsSettings, ToolSearchSettings,
     UiSettings, load_mizar_config, load_mizar_config_isolated, load_mizar_config_with_global,
     normalize_disabled_plugins, normalize_session_title_thinking_level, parse_context_window,
-    patch_settings_file, persist_plugin_toggle, resolve_default_sessions_dir,
-    resolve_global_config_dir, resolve_project_config_dir,
+    patch_settings_file, persist_plugin_toggle, persist_string_list_toggle,
+    resolve_default_sessions_dir, resolve_global_config_dir, resolve_project_config_dir,
 };
 #[cfg(feature = "router")]
 pub use config::{LlmRouteError, ResolvedLlmRouter};
@@ -313,9 +313,9 @@ impl Plugin for AgentSpinePlugin {
             #[cfg_attr(
                 not(any(
                     feature = "coding",
-                    feature = "handoff",
+                    feature = "hooks",
                     feature = "model-prompts",
-                    feature = "session-title",
+                    feature = "plugins",
                     feature = "trajectory"
                 )),
                 allow(unused_mut)
@@ -327,13 +327,18 @@ impl Plugin for AgentSpinePlugin {
                 specs.push(ModuleSpec::ModelPrompts(mp_cfg));
             }
 
+            #[cfg_attr(
+                not(any(feature = "coding", feature = "handoff", feature = "session-title")),
+                allow(unused_mut)
+            )]
+            let mut protected_mounted = plugins::ProtectedMountState::default();
+
             #[cfg(feature = "handoff")]
             if let Some(handoff_cfg) = config.handoff {
-                specs.push(ModuleSpec::Handoff(handoff_cfg));
+                ctx.try_plugin(HandoffRuntime::plugin(), handoff_cfg)?;
+                protected_mounted.handoff = true;
             }
 
-            #[cfg_attr(not(feature = "coding"), allow(unused_mut))]
-            let mut codemode_mounted = false;
             #[cfg(feature = "coding")]
             if let AgentToolsMode::Coding {
                 coding,
@@ -347,7 +352,7 @@ impl Plugin for AgentSpinePlugin {
                 let mut codemode = codemode;
                 codemode.allow_disk_spill &= coding.preset != CodingToolsPreset::ReadOnly;
                 ctx.try_plugin(CodemodePlugin, codemode)?;
-                codemode_mounted = true;
+                protected_mounted.codemode = true;
                 let mut jobs_cfg = config.jobs.unwrap_or_else(|| mizar_jobs::JobsConfig {
                     enabled: false,
                     ..Default::default()
@@ -375,7 +380,8 @@ impl Plugin for AgentSpinePlugin {
 
             #[cfg(feature = "session-title")]
             if let Some(st_cfg) = config.session_title {
-                specs.push(ModuleSpec::SessionTitle(st_cfg));
+                ctx.try_plugin(SessionTitleRuntime::plugin(), st_cfg)?;
+                protected_mounted.session_title = true;
             }
 
             #[cfg(feature = "trajectory")]
@@ -393,7 +399,7 @@ impl Plugin for AgentSpinePlugin {
                 ctx.clone(),
                 specs,
                 config.disabled_plugins,
-                codemode_mounted,
+                protected_mounted,
             )?;
             ctx.provide(SERVICE_SPINE_PLUGINS, controller)?;
             Ok(None)

@@ -509,13 +509,13 @@ impl Plugin for BashRateLimitPlugin {
 | `"spinePlugins"` | `SpinePlugins` | `mizar-agent-spine` | `SpinePluginsContextExt::spine_plugins()` | 核心（受保护） |
 | `"sessionPersistence"` | `SessionPersistenceHandle` | `mizar-session` | `SessionPersistenceContextExt::session_persistence()` | 可选（持久化） |
 | `"llmRouter"` | `LlmRouter` | `mizar-llm-router` | `LlmRouterContextExt::llm_router()` | 路由插件 |
-| `"handoff"` | `HandoffRuntime` | `mizar-handoff` | `HandoffContextExt::handoff()` | 可选模块 |
+| `"handoff"` | `HandoffRuntime` | `mizar-handoff` | `HandoffContextExt::handoff()` | 核心（受保护，`handoff.enabled`） |
 | `"jobs"` | `JobsRuntime` | `mizar-jobs` | `JobsContextExt::jobs()` | 可选模块 |
 | `"mcp"` | `McpManager` | `mizar-mcp` | `McpContextExt::mcp()` | 可选模块 |
 | `"skills"` | `SkillRegistry` | `mizar-skills` | `SkillsContextExt::skills()` | 可选模块 |
 | `"agentInstructions"` | `AgentInstructions` | `mizar-instructions` | `InstructionsContextExt::agent_instructions()` | 可选模块 |
 | `"modelPrompts"` | `ModelPrompts` | `mizar-model-prompts` | `ModelPromptsContextExt::model_prompts()` | 可选模块 |
-| `"sessionTitle"` | `SessionTitleRuntime` | `mizar-session-title` | `SessionTitleContextExt::session_title()` | 可选模块 |
+| `"sessionTitle"` | `SessionTitleRuntime` | `mizar-session-title` | `SessionTitleContextExt::session_title()` | 核心（受保护，`sessionTitle.enabled`） |
 | `"trajectory"` | `TrajectoryRuntime` | `mizar-trajectory` | `TrajectoryContextExt::trajectory()` | 可选模块 |
 
 **强依赖 vs 可选依赖的区分**：
@@ -625,7 +625,7 @@ Cordis 的核心价值之一是**可插拔替换**：只要摸清原组件的**�
 由此衍生出**两种替换路线**：
 
 1. **路线 A：旁路事件替换（零侵入，适合自有宿主 / 策略实验）**
-   - 启动时关闭内置 `handoff`（`AgentSpineConfig.handoff = None` 或 `disabledPlugins: ["handoff"]`，或在运行期调 `ctx.spine_plugins()?.set_enabled("handoff", false).await?`）；
+   - 启动时关闭内置 `handoff`（`AgentSpineConfig.handoff = None`，若仅关闭交接行为可在配置中设 `handoff.enabled = false`）；
    - 挂载你自己的 `CustomHandoffService::plugin()`（服务名设为 `"customHandoff"`，不与 `HandoffRuntime` 抢 `"handoff"` 类型槽），通过 `agent/prepare-turn`、`agent/pre-step`、`agent/post-tools`、`agent/context-overflow` 与 `Session::handoff_at` 接管自动分段与溢出恢复；
    - 如宿主需要手动触发交接，直接调你自研服务的入口方法。
 2. **路线 B：工作区原地替换（需要完整兼容 Mizar TUI `/compact`、ACP `/compact` 与 `mizar bridge` RPC）**
@@ -863,24 +863,21 @@ async fn boot_with_custom_handoff(workspace: PathBuf) -> Result<(), Box<dyn std:
 }
 ```
 
-#### 方式 2：运行期热替换（不停机切换）
+#### 方式 2：启动装配期替换（禁止运行期卸载受保护模块）
 
-利用 Cordis 的两拍卸载屏障（`L-Unload`）和 `SpinePlugins` 控制器，可以在进程运行中途热切上下文引擎：
+`handoff` 属于 `SpinePlugins` Gate 2 受保护模块，运行期调用 `set_enabled("handoff", false)` 或写入 `disabledPlugins: ["handoff"]` 会被拒绝（仅关闭交接行为可在配置中设 `handoff.enabled = false`）。如需完整替换交接实现，请在宿主装配阶段设置 `AgentSpineConfig.handoff = None`，再挂载自定义服务：
 
 ```rust
-use mizar_agent_spine::SpinePluginsContextExt;
-
-// 先热卸载内置 mizar-handoff（自动撤销其 prepare-turn / pre-step / post-tools / overflow / write-guard 钩子与 handoff 工具）
-ctx.spine_plugins()?.set_enabled("handoff", false).await?;
-
-// 再挂载新的 CustomHandoffService
+let mut spine_cfg = AgentSpineConfig::new(workspace);
+spine_cfg.handoff = None;
+// 装配 spine_cfg 后再挂载 CustomHandoffService
 let fiber = ctx.try_plugin(CustomHandoffService::plugin(), CustomHandoffConfig::default())?;
 fiber.wait_settled().await?;
 ```
 
 > **替换 `handoff` 时的两个注意点**
 > 1. **绝不要让两套交接插件同时处于 `Active` 状态**：二者都会监听 `agent/pre-step` 和 `agent/context-overflow`，同时开启会导致重复封段或状态冲突。
-> 2. **注意顺带卸载的附属守卫**：内置 `mizar-handoff` 同时在 `tools/pre-execute` / `tools/post-execute` 挂载了「未读或封存后 `>50` 行整文件 `write` 写前读守卫」。关闭内置 `handoff` 后该守卫会一并下线；若新策略仍需该保护，请在插件 `init()` 中按第 5 节的 `tools/pre-execute` 瀑布流自行挂回。
+> 2. **注意顺带卸载的附属守卫**：内置 `mizar-handoff` 同时在 `tools/pre-execute` / `tools/post-execute` 挂载了「未读或封存后 `>50` 行整文件 `write` 写前读守卫」。关闭内置 `handoff` 后该守卫不会挂载；若新策略仍需该保护，请在插件 `init()` 中按第 5 节的 `tools/pre-execute` 瀑布流自行挂回。
 
 ---
 

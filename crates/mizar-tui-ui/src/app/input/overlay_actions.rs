@@ -78,6 +78,7 @@ impl AppState {
         self.overlay.active = Some(OverlayKind::SettingsModal {
             items: pending.items,
             query: pending.query,
+            active_tab: pending.active_tab,
             selected: pending.selected,
             save_path_hint: pending.save_path_hint,
         });
@@ -149,12 +150,17 @@ impl AppState {
             }
             OverlayAction::SelectModel { provider, model } => {
                 if let Some(mut pending) = self.pending_settings_model_pick.take() {
+                    let is_default_model = pending.setting_key == "defaultModel";
                     let (next_p, next_m, raw_val, flash_val) = if model.trim().is_empty() {
                         (
                             None,
                             None,
                             String::new(),
-                            ui_text("跟随会话模型", "Use session model").to_string(),
+                            if is_default_model {
+                                ui_text("路由默认", "Router default").to_string()
+                            } else {
+                                ui_text("跟随会话模型", "Use session model").to_string()
+                            },
                         )
                     } else if provider.trim().is_empty() {
                         (None, Some(model.clone()), model.clone(), model)
@@ -271,6 +277,7 @@ impl AppState {
                 if let Some(OverlayKind::SettingsModal {
                     items,
                     query,
+                    active_tab,
                     selected,
                     save_path_hint,
                 }) = self.overlay.active.take()
@@ -289,30 +296,58 @@ impl AppState {
                                 }
                                 _ => None,
                             });
+                    let is_default_model = key == "defaultModel";
                     self.pending_settings_model_pick = Some(PendingSettingsModelPick {
                         setting_key: key,
                         items,
                         query,
+                        active_tab,
                         selected,
                         save_path_hint,
                     });
-                    self.overlay
-                        .open_setting_model_picker(&self.providers, current_hint.as_deref());
+                    let empty_option = if is_default_model {
+                        (
+                            ui_text("路由默认", "Router default"),
+                            ui_text(
+                                "按模型路由配置自动选择 (default)",
+                                "Use the router default model (default)",
+                            ),
+                        )
+                    } else {
+                        (
+                            ui_text("跟随会话模型", "Use session model"),
+                            ui_text(
+                                "随会话当前模型自动切换 (default)",
+                                "Follow the current session model (default)",
+                            ),
+                        )
+                    };
+                    self.overlay.open_setting_model_picker(
+                        &self.providers,
+                        current_hint.as_deref(),
+                        empty_option,
+                    );
                 }
                 AppAction::None
             }
             OverlayAction::UpdateSetting { key, value } => {
-                if key.starts_with("plugin.") {
+                if key.starts_with("plugin.")
+                    || key.starts_with("agentPlugin.")
+                    || key.starts_with("mcp.")
+                {
                     if self.is_running_activity() {
                         self.overlay.set_setting_toggle(&key, value != "true");
                         let msg = ui_text(
-                            "当前有正在执行的任务，请等待完成后再切换模块",
-                            "Wait for the task to finish before changing plugins",
+                            "当前有正在执行的任务，请等待完成后再切换",
+                            "Wait for the task to finish before changing this setting",
                         );
                         self.push_notice(NoticeLevel::Warn, msg);
                         self.set_flash(msg);
                         return AppAction::None;
                     }
+                    return AppAction::ApplySetting { key, value };
+                }
+                if key.starts_with("skill.") {
                     return AppAction::ApplySetting { key, value };
                 }
                 match key.as_str() {
@@ -339,8 +374,11 @@ impl AppState {
                         self.verbose_expanded = value == "true";
                         self.item_cache.invalidate_layout();
                     }
-                    "ui.showDiagnostics" => {
-                        self.show_diagnostics = value == "true";
+                    "ui.logLevel" => {
+                        let Some(level) = mizar_client_core::UiLogFilter::parse(&value) else {
+                            return AppAction::None;
+                        };
+                        self.log_level = level;
                     }
                     "ui.sidePanelOpen" => {
                         self.side_panel.open = self.features.side_panel && value == "true";
@@ -356,6 +394,15 @@ impl AppState {
                         } else {
                             ApprovalMode::Auto
                         };
+                    }
+                    "defaultModel" => {
+                        if value.trim().is_empty() {
+                            self.set_flash(ui_format!(
+                                "✓ 已清除默认模型（恢复路由默认）",
+                                "Cleared default model (router default)"
+                            ));
+                            return AppAction::ApplySetting { key, value };
+                        }
                     }
                     "reasoningEffort" => {
                         if value == "default" {

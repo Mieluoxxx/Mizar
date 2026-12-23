@@ -122,7 +122,7 @@ All JSON keys use **camelCase**:
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `defaultProvider` | `string` | `null` | Default provider ID (built-in or `models.json` key) |
-| `defaultModel` | `string` | `null` | Default model ID |
+| `defaultModel` | `string` | `null` | Default model ID. Changes in `/settings` apply to the current and new sessions, subject to CLI and environment overrides. |
 | `reasoningEffort` | `string` | `null` | Default effort (`off`, `low`, `medium`, `high`, `xhigh`, `max`) |
 | `maxSteps` | `number` | `null` (unlimited) | Max tool steps per turn |
 | `personality` | `string` | `null` | Optional communication style inserted after `identity` (omitted/blank = `0` bytes) |
@@ -134,13 +134,13 @@ All JSON keys use **camelCase**:
 | `restrictToWorkspace` | `boolean` | `false` | Scope built-in file tools to canonical workspace tree (**does NOT restrict `bash`**) |
 | `sessionsDir` | `string` | `~/.mizar/sessions` | JSONL sessions directory; `"none"`, `"off"`, or `"memory"` disables disk persistence |
 
-### `codemode` — Built-In QuickJS Sandbox
+### `codemode` — On-Demand QuickJS Sandbox
 
 `codemode` is always enabled as a protected built-in module; `codemode.enabled` and `disabledPlugins: ["codemode"]` are no longer supported:
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `codemode.onlyMode` | `boolean` | `false` | Hide `tool_search` and sandbox-callable tools from top-level declarations, exposing only `codemode` (auto-handoff and `/compact` run independently) |
+| `codemode.onlyMode` | `boolean` | `false` | Hide `tool_search` and all sandbox-callable tools from top-level declarations, leaving only `codemode` directly declared (`mizar-handoff` appends its private schema only on out-of-band handoff calls) |
 | `codemode.maxWorkers` | `number` | `2` | Process-wide QuickJS concurrency cap; `MIZAR_CODEMODE_MAX_WORKERS` takes precedence. |
 | `codemode.timeoutMs` | `number` | `120000` | QuickJS execution timeout in milliseconds |
 
@@ -159,6 +159,7 @@ All JSON keys use **camelCase**:
 | `skills.customDirs` | `string[]` | `[]` | Additional skill root directories (union-merged) |
 | `skills.bundledDir` | `string` | `null` | Override bundled skills directory path |
 | `skills.catalogDescriptionMaxLength` | `number` | `500` | Max chars per skill description in catalog |
+| `skills.disabled` | `string[]` | `[]` | Skill names to disable (union-merged and trimmed across layers; project settings cannot re-enable globally disabled skills) |
 
 ### `instructions` — Startup-Static Instructions
 
@@ -175,7 +176,7 @@ All JSON keys use **camelCase**:
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `handoff.enabled` | `boolean` | `true` | Enable handoff runtime and `FileGuardTracker` |
+| `handoff.enabled` | `boolean` | `true` | Controls automatic handoff and manual `/compact`. The read-before-write guard stays active when this is off. |
 | `handoff.autoHandoff` | `boolean` | `true` | Trigger an out-of-band `auto-budget` handoff when primary sessions reach `softTriggerRatio` (default 75%) |
 | `handoff.defaultContextWindow` | `number` | `128000` | Default context window fallback when catalog, env var, and CLI override are unset |
 | `handoff.maxContextTokens` | `number` | `null` | Optional ceiling capping computed `effective_window` |
@@ -205,7 +206,7 @@ All JSON keys use **camelCase**:
 | `sessionTitle.thinkingLevel` | `string` | `"low"` | Title generation effort. Missing or unrecognized values use `"low"`. Use `"default"` for the model default. |
 | `ui.theme` | `string` | `"auto"` | Active TUI theme |
 | `ui.interactionMode` | `string` | `"copy-friendly"` | `"copy-friendly"` shows code without line prefixes. `"normal"` restores the vertical border. |
-| `ui.showDiagnostics` | `boolean` | `false` | Show all trace alerts and internal error diagnostics in chat. When off, alerts remain available in Stats and `/trace`, and tool results still show errors. |
+| `ui.logLevel` | `string` | `"error"` | Control which runtime logs and trace alerts appear in chat: `hidden` (hide all), `error` (errors only, default; hides `agent-loop` diagnostics and all warnings), or `warn` (warnings and errors). Alerts remain available in Stats and `/trace`, and tool results still show errors. |
 | `ui.showThinking` | `boolean` | `true` | Expand reasoning blocks by default (`Ctrl+O`) |
 | `ui.verboseExpanded` | `boolean` | `false` | Render tiered tool arguments, outputs, and diff previews in transcript (toggled via `/settings`) |
 | `ui.sidePanelOpen` | `boolean` | `false` | Open split side panel on startup when terminal is wide enough |
@@ -272,11 +273,11 @@ EOF
 
 ## Complete `disabledPlugins` IDs
 
-### 1. Optional Built-In Cordis Modules (13 IDs)
+### 1. Optional Built-In Cordis Modules (11 IDs)
 
 Can be toggled at startup via `settings.json` or live in `/settings`:
 
-`model-prompts`, `handoff`, `jobs`, `tools-coding`, `tool-search`, `mcp`, `skills`, `instructions`, `hooks`, `plugins`, `session-title`, `trajectory`, `repeat-guard`
+`jobs`, `tools-coding`, `tool-search`, `mcp`, `skills`, `instructions`, `hooks`, `plugins`, `model-prompts`, `trajectory`, `repeat-guard`
 
 > Note: `mizar-model-prompts` bundles official defaults (e.g. `deepseek.md`, updated via `mizar update`) and overlays `$MIZAR_HOME/prompt/<id>.md` (non-empty same-name files override built-ins; empty files mask them; loaded once at startup with no hot reload, injected at `order = 10` via boundary-prefix longest-match override). See [Static Prompts & Instructions](/en/context/).
 
@@ -286,11 +287,11 @@ Controlled by `mizar-client` and `mizar-tui` (`"tui"` cascades to all `tui-*` UI
 
 `subagent`, `schedule`, `file-mentions`, `local-bash`, `approval-gate`, `tui`, `tui-emphasis`, `tui-side-panel`, `tui-timeline-rail`, `tui-trajectory-view`, `tui-selection`, `tui-clipboard`
 
-### 3. Protected Core Modules (7 IDs — Cannot Be Disabled)
+### 3. Protected Core Modules (9 IDs — Cannot Be Disabled)
 
-Protected by Gate 2 inside `SpinePlugins`:
+Protected by Gate 2 inside `SpinePlugins` (`handoff` and `session-title` behavior is toggled via `handoff.enabled` and `sessionTitle.enabled` instead):
 
-`llm`, `sessions`, `tools`, `systemPrompt`, `agentLoop`, `spinePlugins`, `codemode`
+`llm`, `sessions`, `tools`, `systemPrompt`, `agentLoop`, `spinePlugins`, `codemode`, `handoff`, `session-title`
 
 ## Complete `mcp.json` Schema
 

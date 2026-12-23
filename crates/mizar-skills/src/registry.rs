@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -215,6 +215,7 @@ struct CachedCollect {
     providers: HashMap<u64, (Option<u64>, Arc<SkillProviderObservation>)>,
     summaries: Arc<[SkillSummary]>,
     shadowed: Arc<[ShadowedSkill]>,
+    filtered_summaries: Arc<[SkillSummary]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,6 +234,7 @@ pub struct SkillRegistry {
     ctx: Context,
     next_id: AtomicU64,
     catalog_description_max_length: AtomicUsize,
+    disabled_skills: Mutex<HashSet<String>>,
     shadowed: Mutex<Vec<ShadowedSkill>>,
     catalog:
         VersionedCatalog<RegisteredProvider, RuntimeEntry, Option<PathBuf>, Arc<CachedCollect>>,
@@ -350,6 +352,49 @@ impl SkillRegistry {
     pub fn set_catalog_description_max_length(&self, value: usize) {
         self.catalog_description_max_length
             .store(value.max(3), Ordering::Release);
+    }
+
+    pub fn set_disabled_skills(&self, names: impl IntoIterator<Item = String>) -> bool {
+        let next: HashSet<String> = names
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let changed = {
+            let mut slot = self
+                .disabled_skills
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *slot == next {
+                false
+            } else {
+                *slot = next;
+                true
+            }
+        };
+        if changed {
+            self.invalidate_cache();
+        }
+        changed
+    }
+
+    pub fn disabled_skills(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .disabled_skills
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    }
+
+    pub fn is_disabled(&self, name: &str) -> bool {
+        self.disabled_skills
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(name)
     }
 
     pub fn catalog_description_max_length(&self) -> usize {
@@ -475,9 +520,14 @@ impl SkillRegistry {
             for entry in all_candidates {
                 let name = entry.candidate.summary.name.clone();
                 if let Some(winner) = winners.get(&name) {
+                    if winner.candidate.summary.path.is_some()
+                        && winner.candidate.summary.path == entry.candidate.summary.path
+                    {
+                        continue;
+                    }
                     let winner_source = winner.candidate.summary.source.as_str().to_string();
                     let shadowed_source = entry.candidate.summary.source.as_str().to_string();
-                    self.ctx.logger_named("skills").warn(format!(
+                    self.ctx.logger_named("skills").info(format!(
                         "skill \"{name}\" from {shadowed_source} ignored because {winner_source} has higher priority"
                     ));
                     shadowed.push(ShadowedSkill {
@@ -489,22 +539,38 @@ impl SkillRegistry {
                 }
                 winners.insert(name, entry);
             }
-            let shadowed_arc: Arc<[ShadowedSkill]> = shadowed.clone().into();
-            *self
-                .shadowed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = shadowed;
 
             let mut summaries: Vec<_> = winners
                 .values()
                 .map(|e| e.candidate.summary.clone())
                 .collect();
             summaries.sort_by(|a, b| a.name.cmp(&b.name));
+            let summaries: Arc<[SkillSummary]> = summaries.into();
+            let disabled = self
+                .disabled_skills
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            shadowed.retain(|entry| !disabled.contains(&entry.name));
+            *self
+                .shadowed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = shadowed.clone();
+            let filtered_summaries = if disabled.is_empty() {
+                summaries.clone()
+            } else {
+                summaries
+                    .iter()
+                    .filter(|s| !disabled.contains(&s.name))
+                    .cloned()
+                    .collect()
+            };
             let collected = Arc::new(CachedCollect {
                 entries: winners,
                 providers: observations,
-                summaries: summaries.into(),
-                shadowed: shadowed_arc,
+                summaries,
+                filtered_summaries,
+                shadowed: shadowed.into(),
             });
             let current = if complete {
                 self.catalog
@@ -524,7 +590,12 @@ impl SkillRegistry {
         options: &SkillLookupOptions,
     ) -> (Arc<[SkillSummary]>, bool) {
         let (collected, complete) = self.collect(options).await;
-        (collected.summaries.clone(), complete)
+        (collected.filtered_summaries.clone(), complete)
+    }
+
+    pub async fn all_summaries(&self, options: SkillLookupOptions) -> Vec<SkillSummary> {
+        let (collected, _) = self.collect(&options).await;
+        collected.summaries.to_vec()
     }
 
     pub async fn snapshot(&self, options: SkillLookupOptions) -> SkillCatalogSnapshot {
@@ -544,7 +615,10 @@ impl SkillRegistry {
         options: SkillLookupOptions,
     ) -> (Vec<SkillSummary>, Vec<ShadowedSkill>) {
         let (collected, _) = self.collect(&options).await;
-        (collected.summaries.to_vec(), collected.shadowed.to_vec())
+        (
+            collected.filtered_summaries.to_vec(),
+            collected.shadowed.to_vec(),
+        )
     }
 
     pub async fn get(
@@ -552,7 +626,7 @@ impl SkillRegistry {
         name: &str,
         options: SkillLookupOptions,
     ) -> Result<Option<SkillDefinition>, String> {
-        if !is_skill_name(name) {
+        if !is_skill_name(name) || self.is_disabled(name) {
             return Ok(None);
         }
         let (entries, _) = self.collect(&options).await;
@@ -607,6 +681,7 @@ impl Service for SkillRegistry {
             catalog_description_max_length: AtomicUsize::new(
                 crate::plugin::DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH,
             ),
+            disabled_skills: Mutex::new(HashSet::new()),
             shadowed: Mutex::new(Vec::new()),
             catalog: VersionedCatalog::new(cache_max),
         }))

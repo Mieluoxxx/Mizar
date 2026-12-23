@@ -53,9 +53,14 @@ pub struct LoadedMizarConfig {
     pub soul: Option<String>,
     pub soul_path: Option<PathBuf>,
     pub inherited_disabled_plugins: Vec<String>,
+    pub inherited_disabled_skills: Vec<String>,
+    pub inherited_disabled_agent_plugins: Vec<String>,
     #[cfg(feature = "router")]
     pub router: RouterConfig,
     pub loaded_files: Vec<PathBuf>,
+    pub settings_errors: Vec<String>,
+    #[cfg(feature = "router")]
+    pub models_errors: Vec<String>,
     pub errors: Vec<String>,
 }
 
@@ -158,11 +163,31 @@ fn load_config_layers(
 
     for dir in dirs_in_order {
         let settings_path = dir.join("settings.json");
-        if dir == out.project_dir && (settings_path.exists() || global_dir.is_none()) {
+        if dir == out.project_dir {
+            if settings_path.exists() || global_dir.is_none() {
+                out.settings_path = Some(settings_path.clone());
+            }
             if global_dir != Some(dir.as_path()) {
                 out.inherited_disabled_plugins = out.settings.disabled_plugins.clone();
+                out.inherited_disabled_skills = out
+                    .settings
+                    .skills
+                    .as_ref()
+                    .map(|s| {
+                        s.disabled
+                            .iter()
+                            .map(|n| n.trim().to_string())
+                            .filter(|n| !n.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.inherited_disabled_agent_plugins = out
+                    .settings
+                    .plugins
+                    .as_ref()
+                    .map(|p| p.disabled_plugins.clone())
+                    .unwrap_or_default();
             }
-            out.settings_path = Some(settings_path.clone());
         }
         match read_json_file::<SettingsConfig>(&settings_path) {
             Ok(Some(mut cfg)) => {
@@ -184,7 +209,10 @@ fn load_config_layers(
                 out.loaded_files.push(settings_path);
             }
             Ok(None) => {}
-            Err(err) => out.errors.push(err),
+            Err(err) => {
+                out.settings_errors.push(err.clone());
+                out.errors.push(err);
+            }
         }
 
         if settings_only {
@@ -212,7 +240,10 @@ fn load_config_layers(
                     out.loaded_files.push(models_path);
                 }
                 Ok(None) => {}
-                Err(err) => out.errors.push(err),
+                Err(err) => {
+                    out.models_errors.push(err.clone());
+                    out.errors.push(err);
+                }
             }
         }
     }
@@ -375,6 +406,7 @@ impl LoadedMizarConfig {
                     &mut skills.catalog_description_max_length,
                     sk.catalog_description_max_length,
                 );
+                settings::push_unique(&mut skills.disabled, sk.disabled.iter().cloned());
             }
             if let Some(preset_str) = &self.settings.tools_preset {
                 coding.preset = match preset_str.trim().to_ascii_lowercase().as_str() {

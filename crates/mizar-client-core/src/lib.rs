@@ -35,7 +35,8 @@ pub use types::{
     LocalBashOutput, McpSummaryRow, ModelPickerItem, NoticeLevel, PendingApproval, QueuedPrompt,
     SessionPickerItem, SessionReplayItem, SessionSelection, SessionTreeEntry, SessionViewData,
     SettingEntry, SettingItemKind, SidePanelData, SkillPickerItem, ToolExtraMeta, ToolState,
-    ToolSummaryRow, UiAgentStatus, UiLogLevel, UiLogRecord, UiStepOutcome, UiTurnEndReason,
+    ToolSummaryRow, UiAgentStatus, UiLogFilter, UiLogLevel, UiLogRecord, UiStepOutcome,
+    UiTurnEndReason,
 };
 pub use workspace_cache::{
     WorkspaceFileCache, expand_home_dir_prefix, list_path_candidates, rank_mention_candidates,

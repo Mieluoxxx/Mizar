@@ -300,7 +300,7 @@ impl PluginManager {
             match load_bundle(&path, origin) {
                 Ok(bundle) => candidates.push(bundle),
                 Err(err) => {
-                    logger.warn(err.clone());
+                    logger.error(err.clone());
                     errors.push(err);
                 }
             }
@@ -329,7 +329,7 @@ impl PluginManager {
                     bundle.origin.as_str(),
                     prev_origin.as_str()
                 );
-                logger.warn(msg.clone());
+                logger.info(msg.clone());
                 errors.push(msg);
                 continue;
             }
@@ -476,7 +476,7 @@ impl PluginManager {
                             }
                             Err(err) => {
                                 let msg = format!("skills: {err}");
-                                log.warn(format!(
+                                log.error(format!(
                                     "plugin `{}` skills error: {err}",
                                     item.bundle.id
                                 ));
@@ -502,7 +502,7 @@ impl PluginManager {
                     }
                     new_fibers.push(fiber);
                 }
-                Err(err) => logger.warn(format!("plugin skills mount fiber failed: {err}")),
+                Err(err) => logger.error(format!("plugin skills mount fiber failed: {err}")),
             }
         }
 
@@ -608,7 +608,7 @@ impl PluginManager {
                                         }
                                         Err(err) => {
                                             let msg = format!("mcp: {err}");
-                                            log.warn(format!(
+                                            log.error(format!(
                                                 "plugin `{}` mcp register error: {err}",
                                                 item.bundle.id
                                             ));
@@ -621,7 +621,7 @@ impl PluginManager {
                                 Ok(_) => {}
                                 Err(err) => {
                                     let msg = format!("mcp: {err}");
-                                    log.warn(format!(
+                                    log.error(format!(
                                         "plugin `{}` mcp.json error: {err}",
                                         item.bundle.id
                                     ));
@@ -651,7 +651,7 @@ impl PluginManager {
                             new_fibers.push(fiber);
                         }
                     }
-                    Err(err) => logger.warn(format!("plugin mcp mount fiber failed: {err}")),
+                    Err(err) => logger.error(format!("plugin mcp mount fiber failed: {err}")),
                 }
             }
 
@@ -733,7 +733,7 @@ impl PluginManager {
                                         }
                                         Err(err) => {
                                             let msg = format!("hooks: {err}");
-                                            log.warn(format!(
+                                            log.error(format!(
                                                 "plugin `{}` hooks register error: {err}",
                                                 item.bundle.id
                                             ));
@@ -745,7 +745,7 @@ impl PluginManager {
                                 }
                                 (Err(err), _) | (_, Err(err)) => {
                                     let msg = format!("hooks: {err}");
-                                    log.warn(format!(
+                                    log.error(format!(
                                         "plugin `{}` hooks error: {err}",
                                         item.bundle.id
                                     ));
@@ -775,7 +775,7 @@ impl PluginManager {
                             new_fibers.push(fiber);
                         }
                     }
-                    Err(err) => logger.warn(format!("plugin hooks mount fiber failed: {err}")),
+                    Err(err) => logger.error(format!("plugin hooks mount fiber failed: {err}")),
                 }
             }
         }
@@ -791,7 +791,7 @@ impl PluginManager {
 
         for fiber in settle_now {
             if let Err(err) = fiber.wait_settled().await {
-                logger.warn(format!("plugin mount fiber failed to settle: {err}"));
+                logger.error(format!("plugin mount fiber failed to settle: {err}"));
             }
         }
     }

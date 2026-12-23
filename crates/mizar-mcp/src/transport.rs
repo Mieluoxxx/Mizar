@@ -331,7 +331,7 @@ impl StdioTransport {
                         }
                     }
                     Err(err) => {
-                        log_reader.warn(format!("mcp[{srv_name}] stdout read error: {err}"));
+                        log_reader.error(format!("mcp[{srv_name}] stdout read error: {err}"));
                         break;
                     }
                 }

@@ -52,7 +52,7 @@ impl ActionCtx<'_> {
         let mut summary = Vec::new();
         let mut module_changed = HashSet::new();
 
-        let settings_valid = !loaded.errors.iter().any(|e| e.contains("settings.json"));
+        let settings_valid = loaded.settings_errors.is_empty();
         if !settings_valid {
             summary.push(
                 ui_text(
@@ -70,7 +70,7 @@ impl ActionCtx<'_> {
         }
 
         self.apply_router_reload(&loaded, &mut summary, &mut errors);
-        self.apply_skills_reload(&loaded, settings_valid, &mut summary);
+        self.apply_skills_reload(&mut summary);
         self.apply_instructions_reload(&loaded, settings_valid, &mut summary, &mut errors);
         self.apply_model_prompts_reload(&module_changed, &mut summary, &mut errors);
         self.apply_mcp_reload(&module_changed, &mut summary, &mut errors);
@@ -78,7 +78,9 @@ impl ActionCtx<'_> {
             .await;
 
         self.app.revisions.bump_welcome();
-        let items = crate::runner::build_settings_entries(self.ctx, self.app);
+        let items =
+            crate::runner::build_settings_entries_async(self.ctx, self.app, &self.config.workspace)
+                .await;
         self.app.overlay.refresh_settings(items);
         if self.app.features.side_panel {
             populate_tools_and_mcps(self.ctx, self.app);
@@ -123,7 +125,28 @@ impl ActionCtx<'_> {
             desired.retain(|id| id != "approval-gate");
         }
         let desired = normalize_disabled_plugins(desired);
+        // set_enabled mounts a copy of the stored spec, even after a reload while disabled.
+        let skills = settings.skills.clone().unwrap_or_default();
+        let max_len = skills
+            .catalog_description_max_length
+            .unwrap_or(DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH);
+        if let Some(registry) = self.ctx.get::<SkillRegistry>("skills") {
+            registry.apply_provider_settings(&SkillProviderSettings {
+                custom_skill_dirs: skills.custom_dirs.clone(),
+                bundled_skill_dir: skills.bundled_dir.clone(),
+            });
+            registry.set_catalog_description_max_length(max_len);
+            registry.set_disabled_skills(skills.disabled.clone());
+        }
         if let Ok(plugins) = self.ctx.spine_plugins() {
+            plugins.update_skills_config(|cfg| {
+                cfg.enabled = skills.enabled.unwrap_or(true);
+                cfg.custom_skill_dirs = skills.custom_dirs;
+                cfg.bundled_skill_dir = skills.bundled_dir;
+                cfg.catalog_description_max_length = max_len;
+                cfg.disabled = skills.disabled;
+            });
+            plugins.update_plugins_config(loaded.plugins_config(&self.config.workspace));
             for module in plugins.optional_modules() {
                 let want = !desired.contains(&module.id);
                 if module.enabled == want {
@@ -182,6 +205,8 @@ impl ActionCtx<'_> {
         }
 
         self.apply_ui_settings(settings.ui.as_ref(), warnings);
+        self.app.default_provider = settings.default_provider.clone();
+        self.app.default_model = settings.default_model.clone();
         self.app.reasoning_effort = opts.llm.reasoning_effort.or(settings.reasoning_effort);
         self.app.max_steps = opts.max_steps.or(settings
             .max_steps
@@ -248,8 +273,35 @@ impl ActionCtx<'_> {
 
         self.apply_tool_runtime_settings(&resolved, loaded, summary, warnings)
             .await;
-        *self.config.inherited_disabled_plugins.write().unwrap() =
-            loaded.inherited_disabled_plugins.clone();
+        let writing_project = self.config.settings_path.as_deref()
+            == Some(loaded.project_dir.join("settings.json").as_path());
+        if writing_project {
+            *self.config.inherited_disabled_plugins.write().unwrap() =
+                loaded.inherited_disabled_plugins.clone();
+            *self.config.inherited_disabled_skills.write().unwrap() =
+                loaded.inherited_disabled_skills.clone();
+            *self
+                .config
+                .inherited_disabled_agent_plugins
+                .write()
+                .unwrap() = loaded.inherited_disabled_agent_plugins.clone();
+        } else {
+            self.config
+                .inherited_disabled_plugins
+                .write()
+                .unwrap()
+                .clear();
+            self.config
+                .inherited_disabled_skills
+                .write()
+                .unwrap()
+                .clear();
+            self.config
+                .inherited_disabled_agent_plugins
+                .write()
+                .unwrap()
+                .clear();
+        }
     }
 
     async fn apply_tool_runtime_settings(
@@ -378,7 +430,10 @@ impl ActionCtx<'_> {
             self.app.verbose_expanded = verbose_expanded;
             self.app.refresh_transcript_layout();
         }
-        self.app.show_diagnostics = ui.and_then(|ui| ui.show_diagnostics).unwrap_or(false);
+        self.app.log_level = ui
+            .and_then(|ui| ui.log_level.as_deref())
+            .and_then(mizar_client_core::UiLogFilter::parse)
+            .unwrap_or_default();
         let side_panel_open =
             ui.and_then(|ui| ui.side_panel_open).unwrap_or(false) && self.app.features.side_panel;
         if self.app.side_panel.open != side_panel_open {
@@ -426,7 +481,7 @@ impl ActionCtx<'_> {
         summary: &mut Vec<String>,
         warnings: &mut Vec<String>,
     ) {
-        if loaded.errors.iter().any(|e| e.contains("models.json")) {
+        if !loaded.models_errors.is_empty() {
             summary.push(
                 ui_text(
                     "模型：配置解析失败，保留当前路由",
@@ -511,26 +566,9 @@ impl ActionCtx<'_> {
         ));
     }
 
-    fn apply_skills_reload(
-        &mut self,
-        loaded: &LoadedMizarConfig,
-        settings_valid: bool,
-        summary: &mut Vec<String>,
-    ) {
+    fn apply_skills_reload(&mut self, summary: &mut Vec<String>) {
         self.app.revisions.skills = self.app.revisions.skills.wrapping_add(1);
         if let Some(registry) = self.ctx.get::<SkillRegistry>("skills") {
-            if settings_valid {
-                let skills = loaded.settings.skills.as_ref();
-                registry.apply_provider_settings(&SkillProviderSettings {
-                    custom_skill_dirs: skills.map(|s| s.custom_dirs.clone()).unwrap_or_default(),
-                    bundled_skill_dir: skills.and_then(|s| s.bundled_dir.clone()),
-                });
-                registry.set_catalog_description_max_length(
-                    skills
-                        .and_then(|s| s.catalog_description_max_length)
-                        .unwrap_or(DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH),
-                );
-            }
             registry.invalidate_cache();
             summary.push(ui_text("技能", "skills").to_string());
         } else {

@@ -122,7 +122,7 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `defaultProvider` | `string` | `null` | 默认提供方 ID（对应内置名或 `models.json` 键名） |
-| `defaultModel` | `string` | `null` | 默认模型 ID |
+| `defaultModel` | `string` | `null` | 默认模型 ID。在 `/settings` 中修改时会更新当前会话和新会话，仍遵循命令行与环境变量的优先级。 |
 | `reasoningEffort` | `string` | `null` | 默认思考强度，可选 `off`、`low`、`medium`、`high`、`xhigh`、`max` |
 | `maxSteps` | `number` | `null`（不限） | 单轮内最大工具步数上限 |
 | `personality` | `string` | `null` | 在身份定位之后插入显式配置的沟通风格文本（省略、空串或纯空白均占 `0` 字节） |
@@ -140,7 +140,7 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `codemode.onlyMode` | `boolean` | `false` | 隐藏 `tool_search` 和所有沙箱可调用工具的顶层声明，仅保留 `codemode`（自动交接与 `/compact` 独立运行） |
+| `codemode.onlyMode` | `boolean` | `false` | 隐藏 `tool_search` 和所有沙箱可调用工具的顶层声明，仅保留 `codemode` 直接声明（`mizar-handoff` 仅在带外交接请求中追加私有 schema） |
 | `codemode.maxWorkers` | `number` | `2` | 全进程共享 QuickJS 并发上限，环境变量 `MIZAR_CODEMODE_MAX_WORKERS` 优先。 |
 | `codemode.timeoutMs` | `number` | `120000` | 单段 QuickJS 沙箱脚本的执行超时毫秒数 |
 
@@ -159,6 +159,7 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 | `skills.customDirs` | `string[]` | `[]` | 额外自定义技能扫描目录列表（跨层并集去重） |
 | `skills.bundledDir` | `string` | `null` | 显式覆盖内置技能包根目录 |
 | `skills.catalogDescriptionMaxLength` | `number` | `500` | 合成技能目录中每项描述截断上限 |
+| `skills.disabled` | `string[]` | `[]` | 按技能名禁用（跨层合并去重且 trim 规范化，项目层不能重新启用全局已禁用的技能） |
 
 ### `instructions` — 启动期静态指令加载
 
@@ -175,7 +176,7 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `handoff.enabled` | `boolean` | `true` | 交接与写前护栏模块开关 |
+| `handoff.enabled` | `boolean` | `true` | 控制自动交接和手动 `/compact`。关闭后仍保留写前读守卫。 |
 | `handoff.autoHandoff` | `boolean` | `true` | 当主会话估算输入达到 `softTriggerRatio`（默认 75%）时是否自动发起带外交接 |
 | `handoff.defaultContextWindow` | `number` | `128000` | 模型目录及 CLI/环境变量均缺失时的默认上下文窗口（`>= 1`） |
 | `handoff.maxContextTokens` | `number` | `null` | 人为限制计算 `effective_window` 的上限（为 `null` 时取生效窗口） |
@@ -205,7 +206,7 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 | `sessionTitle.thinkingLevel` | `string` | `"low"` | 标题摘要思考强度。缺省或无法识别时使用 `"low"`，`"default"` 表示由模型决定 |
 | `ui.theme` | `string` | `"auto"` | 默认 TUI 主题 |
 | `ui.interactionMode` | `string` | `"copy-friendly"` | `"copy-friendly"` 显示无行首装饰的源码，`"normal"` 恢复常规模式的竖线 |
-| `ui.showDiagnostics` | `boolean` | `false` | 在对话流中显示所有轨迹告警和内部错误诊断日志。关闭时仍可在统计侧栏和 `/trace` 查看告警，工具错误仍显示在工具结果中。 |
+| `ui.logLevel` | `string` | `"error"` | 控制对话流中显示的后台日志与轨迹告警级别：`hidden`（隐藏全部）、`error`（仅错误，默认，隐藏 `agent-loop` 内部错误与所有告警）、`warn`（告警与错误）。侧栏和 `/trace` 仍保留轨迹告警，工具错误仍显示在工具结果中。 |
 | `ui.showThinking` | `boolean` | `true` | 默认是否展开模型思考块（快捷键 `Ctrl+O`） |
 | `ui.verboseExpanded` | `boolean` | `false` | 在对话流中按类型分级展开工具参数、输出摘要与 diff 预览（通过 `/settings` 切换） |
 | `ui.sidePanelOpen` | `boolean` | `false` | 终端够宽时是否默认展开右侧分栏面板 |
@@ -274,11 +275,11 @@ EOF
 
 ## `disabledPlugins` 全量模块 ID
 
-### 1. 内置可选 Cordis 模块（13 个）
+### 1. 内置可选 Cordis 模块（11 个）
 
 加入 `disabledPlugins` 后会在装配或运行期停止对应 Fiber（可在 TUI `/settings` 实时热启停）：
 
-`model-prompts`、`handoff`、`jobs`、`tools-coding`、`tool-search`、`mcp`、`skills`、`instructions`、`hooks`、`plugins`、`session-title`、`trajectory`、`repeat-guard`
+`jobs`、`tools-coding`、`tool-search`、`mcp`、`skills`、`instructions`、`hooks`、`plugins`、`model-prompts`、`trajectory`、`repeat-guard`
 
 > 提示：`mizar-model-prompts` 内置官方默认模型提示词（如 `deepseek.md`，随 `mizar update` 更新），并叠加读取 `$MIZAR_HOME/prompt/<id>.md`（同名非空文件覆写内置、空文件屏蔽内置；启动期静态加载不热刷新，按边界前缀最长匹配覆盖注入到 `order = 10`）；详见 [静态提示词与指令发现](/context/)。
 
@@ -288,11 +289,11 @@ EOF
 
 `subagent`、`schedule`、`file-mentions`、`local-bash`、`approval-gate`、`tui`、`tui-emphasis`、`tui-side-panel`、`tui-timeline-rail`、`tui-trajectory-view`、`tui-selection`、`tui-clipboard`
 
-### 3. 受 Gate 2 自保护的核心模块（7 个，严禁禁用）
+### 3. 受 Gate 2 自保护的核心模块（9 个，严禁禁用）
 
-以下七个核心服务与内置模块任何配置都不可关闭，传入 `disabledPlugins` 时会被控制器强制拒绝：
+以下九个核心服务与内置模块任何配置都不可关闭，传入 `disabledPlugins` 时会被控制器强制拒绝（其中 `handoff` 与 `session-title` 的功能开关分别在 `handoff.enabled` / `sessionTitle.enabled` 中控制）：
 
-`llm`、`sessions`、`tools`、`systemPrompt`、`agentLoop`、`spinePlugins`、`codemode`
+`llm`、`sessions`、`tools`、`systemPrompt`、`agentLoop`、`spinePlugins`、`codemode`、`handoff`、`session-title`
 
 ## `mcp.json` Schema 参考
 
