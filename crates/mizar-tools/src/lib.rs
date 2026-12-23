@@ -117,6 +117,9 @@ pub struct ToolExecution {
     pub session_id: Option<String>,
     #[serde(default)]
     pub call_id: String,
+    /// Session cwd captured for this call before any asynchronous hooks or approvals.
+    #[serde(skip)]
+    pub execution_cwd: Option<PathBuf>,
     /// Foreground item that owns a nested call, separate from its display ID.
     #[serde(skip)]
     pub parent_call_id: Option<String>,
@@ -133,10 +136,15 @@ impl ToolExecution {
             args,
             session_id,
             call_id: String::new(),
+            execution_cwd: None,
             parent_call_id: None,
             nested: false,
             tool_profile: None,
         }
+    }
+
+    pub fn matches_workspace(&self, root: &Path) -> bool {
+        matches_workspace(self.execution_cwd.as_deref(), root)
     }
 
     pub fn with_call_id(mut self, call_id: impl Into<String>) -> Self {
@@ -448,12 +456,14 @@ pub struct SessionToolConfig {
 
 const MIN_SECRET_REDACTION_LEN: usize = 4;
 
+/// An absent cwd uses the host's workspace.
+fn matches_workspace(cwd: Option<&Path>, root: &Path) -> bool {
+    cwd.is_none_or(|cwd| cwd == root || std::fs::canonicalize(cwd).is_ok_and(|p| p == root))
+}
+
 impl SessionToolConfig {
-    /// An absent cwd uses the host's workspace.
     pub fn matches_workspace(&self, root: &Path) -> bool {
-        self.cwd
-            .as_deref()
-            .is_none_or(|cwd| cwd == root || std::fs::canonicalize(cwd).is_ok_and(|p| p == root))
+        matches_workspace(self.cwd.as_deref(), root)
     }
 
     pub fn redaction_pairs(&self) -> Vec<(String, String)> {
@@ -1938,10 +1948,9 @@ impl ToolRuntime {
             .session_id
             .as_deref()
             .and_then(|sid| self.session_config(sid));
+        exec.execution_cwd = session_cfg.as_ref().and_then(|cfg| cfg.cwd.clone());
         if let Some(root) = workspace
-            && session_cfg
-                .as_ref()
-                .is_some_and(|cfg| !cfg.matches_workspace(root))
+            && !exec.matches_workspace(root)
         {
             return ToolResult::denied_diagnostic(attach_exec_ctx(
                 ErrorDiagnostic::new(

@@ -704,6 +704,7 @@ pub(crate) async fn mount_js_plugin(
                         let log = log.clone();
                         Box::pin(async move {
                             if exec.nested
+                                || auth_ws.as_ref().is_some_and(|scope| !exec.matches_workspace(&scope.workspace))
                                 || !session_matches_workspace(
                                     &tools_for_ev,
                                     exec.session_id.as_deref(),
@@ -780,6 +781,7 @@ pub(crate) async fn mount_js_plugin(
                         Box::pin(async move {
                             if input.result.blocked
                                 || input.exec.nested
+                                || auth_ws.as_ref().is_some_and(|scope| !input.exec.matches_workspace(&scope.workspace))
                                 || !session_matches_workspace(
                                     &tools_for_ev,
                                     input.exec.session_id.as_deref(),

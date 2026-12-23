@@ -187,6 +187,7 @@ impl HooksBroker {
         &self,
         event: HookEvent,
         payload: Value,
+        execution: Option<&ToolExecution>,
         cancel: &CancellationToken,
     ) -> Vec<(String, HookOutcome)> {
         let Some((cfg, items)) = self.collect_handlers(event) else {
@@ -204,6 +205,7 @@ impl HooksBroker {
         for (entry, handler) in items {
             if let Some(root) = &entry.workspace
                 && (tools.is_none()
+                    || execution.is_some_and(|exec| !exec.matches_workspace(root))
                     || config
                         .as_ref()
                         .is_some_and(|cfg| !cfg.matches_workspace(root)))
@@ -305,7 +307,7 @@ impl Service for HooksBroker {
                             });
                         }
                         let cancel = CancellationToken::new();
-                        let outcomes = broker.dispatch(HookEvent::PreToolUse, payload, &cancel).await;
+                        let outcomes = broker.dispatch(HookEvent::PreToolUse, payload, Some(&exec), &cancel).await;
                         if let Some((plugin_id, deny)) = outcomes
                             .into_iter()
                             .find(|(_, o)| o.decision.as_deref() == Some("deny"))
@@ -368,7 +370,7 @@ impl Service for HooksBroker {
                         }
                         let cancel = input.cancel.clone();
                         let outcomes = broker
-                            .dispatch(HookEvent::PostToolUse, payload, &cancel)
+                            .dispatch(HookEvent::PostToolUse, payload, Some(&input.exec), &cancel)
                             .await;
                         let mut result = next.call(input).await;
                         for (plugin_id, out) in outcomes {
@@ -400,7 +402,7 @@ impl Service for HooksBroker {
                             "session_id": ev.session.id,
                         });
                         let outcomes = broker
-                            .dispatch(HookEvent::SessionStart, payload, &ev.cancel)
+                            .dispatch(HookEvent::SessionStart, payload, None, &ev.cancel)
                             .await;
                         let mut ctx_notes = ev
                             .contexts
@@ -437,7 +439,7 @@ impl Service for HooksBroker {
                             "is_subagent": ev.is_subagent,
                         });
                         let outcomes = broker
-                            .dispatch(HookEvent::UserPromptSubmit, payload, &ev.cancel)
+                            .dispatch(HookEvent::UserPromptSubmit, payload, None, &ev.cancel)
                             .await;
                         let mut decision = ev
                             .decision
@@ -474,35 +476,36 @@ impl Service for HooksBroker {
             })?;
 
             let broker_stop = Arc::clone(&self);
-            let stop_handle = ctx.on_serial::<AgentStopEvent, (), _, _>(
-                EVENT_AGENT_STOP,
-                move |ev: AgentStopEvent| {
-                    let broker = Arc::clone(&broker_stop);
-                    async move {
-                        let payload = json!({
-                            "event": "Stop",
-                            "session_id": ev.session.id,
-                            "turn": ev.turn,
-                            "continuation_active": ev.continuation_active,
-                        });
-                        let outcomes = broker.dispatch(HookEvent::Stop, payload, &ev.cancel).await;
-                        let mut decision = ev
-                            .decision
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        for (plugin_id, out) in outcomes {
-                            if out.decision.as_deref() == Some("continue") {
-                                decision
-                                    .continue_reasons
-                                    .push(out.reason.unwrap_or_else(|| {
-                                        format!("continue requested by `{plugin_id}`")
-                                    }));
+            let stop_handle =
+                ctx.on_serial::<AgentStopEvent, (), _, _>(
+                    EVENT_AGENT_STOP,
+                    move |ev: AgentStopEvent| {
+                        let broker = Arc::clone(&broker_stop);
+                        async move {
+                            let payload = json!({
+                                "event": "Stop",
+                                "session_id": ev.session.id,
+                                "turn": ev.turn,
+                                "continuation_active": ev.continuation_active,
+                            });
+                            let outcomes = broker
+                                .dispatch(HookEvent::Stop, payload, None, &ev.cancel)
+                                .await;
+                            let mut decision = ev
+                                .decision
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            for (plugin_id, out) in outcomes {
+                                if out.decision.as_deref() == Some("continue") {
+                                    decision.continue_reasons.push(out.reason.unwrap_or_else(
+                                        || format!("continue requested by `{plugin_id}`"),
+                                    ));
+                                }
                             }
+                            None
                         }
-                        None
-                    }
-                },
-            )?;
+                    },
+                )?;
             ctx.effect("hooks.stop", move || {
                 Ok::<_, CordisError>(Some(Cleanup::async_fn(move || async move {
                     stop_handle.dispose().await;

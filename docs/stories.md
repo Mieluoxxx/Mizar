@@ -800,7 +800,7 @@ flowchart TD
 - **前置**：使用隔离 `MIZAR_HOME` 与临时工作区，准备一个含 `plugin.json`、`skills/demo/SKILL.md`、`mcp.json`、`hooks.json` 与脚本的项目插件（`.mizar/plugins/demo/`），以及一个同名 `<project>/.agents/skills/demo/SKILL.md`；另在宿主机环境设置 `OPENAI_API_KEY=sk-test-secret`。
 - **操作**：
   1. 未授权信任时运行 `mizar trust status -C <ws>`、`mizar plugins -C <ws>` 与 `mizar exec -C <ws> -p "hi"`。
-  2. 运行 `mizar trust approve -C <ws>`，再复查 `mizar trust status -C <ws>` 与 `mizar plugins -C <ws>`；随后修改项目 `hooks.json` 脚本内容后再次查看信任状态。
+  2. 运行 `mizar trust approve -C <ws>`，再复查 `mizar trust status -C <ws>` 与 `mizar plugins -C <ws>`；分别用普通相对路径和 `--require=./index.js` 引用本地脚本，每次批准后只修改脚本内容，再检查信任状态。
   3. 重新 `approve` 后配置 5 类 hook（`SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`Stop`）：分别验证 `PreToolUse` 输出 `allow` / `deny` / `{}` / 非 0 退出码、`UserPromptSubmit` 同时出现 `deny` 与 `additional_context`、`PostToolUse` 检查收到的 `tool_profile` 与已脱敏正文、`Stop` 请求 `continue` 并触发上限；检查子进程环境变量不含 `OPENAI_API_KEY`；在子代理派单场景验证内部派单不触发 `UserPromptSubmit`。
   4. 执行 `mizar trust revoke -C <ws>` 并检查 `/reload` 后项目插件的 MCP 与 hooks 被卸载，而全局插件与 `.agents/skills` 不受影响。
   5. 在已信任且含全局/项目插件（含 `hooks.json` 与 `mcp.json`）、全局 `~/.mizar/prompt/*.md` 与项目 `AGENTS.md` 的工作区分别启动 `mizar bridge --mock -C <ws>` 与 `mizar bridge --isolated --mock -C <ws>`，调用 `plugins.status`、`plugins.reload`、`trust.status`、`runtime.info` 与 `tools.list`；另在项目 `.mizar/settings.json` 写入 `"plugins": { "includeGlobalPlugins": true }` 后分别以 `--isolated` 启动 Bridge 和 TUI，并在隔离 TUI 中执行 `/reload`。
@@ -828,7 +828,7 @@ flowchart TD
   11. 启动非隔离 Bridge 后在项目设置中新增一个 `plugins.extraPaths` 路径，批准后调用 `plugins.reload`。再将设置改成无效 JSON 并重载，最后恢复有效设置、移除路径并重载。
   12. 使用延迟握手的 Direct MCP，分别在握手期间关闭标准输入、发送 `runtime.shutdown` 和保持连接等待正常就绪。
   13. 配置两个提供资源的 HTTP MCP，按名称排序让全局服务先响应、项目服务后响应。让模型调用 `list_mcp_resources`，分别在等待全局服务和等待项目服务时执行 `trust.revoke`，检查服务请求记录并再次列出资源。两轮之间重新批准并重载。
-  14. 等待 `subagent.spawn` 创建的子会话完成首轮，以子会话 ID 分别调用 `turn.run`、`turn.resume`、`turn.steer` 和 `turn.followup`。再用该子会话 ID 分别创建一次性和周期提醒，在父会话上创建一秒后到期的提醒。复用原会话目录重启 Bridge，重复这四次调用，再用子会话 ID 调用 `session.create`。在父会话上执行 `turn.run`，分别用其他会话和所属父会话调用 `subagent.send`。
+  14. 等待 `subagent.spawn` 创建的子会话完成首轮，以子会话 ID 分别调用 `turn.run`、`turn.resume`、`turn.steer` 和 `turn.followup`。在运行中和重启后，用子会话 ID 调用 `tools.set_session_active`、`session.set_tool_policy` 请求启用 `bash`，并通过 `session.configure` 修改工作目录。再用该子会话 ID 分别创建一次性和周期提醒，在父会话上创建一秒后到期的提醒。复用原会话目录重启 Bridge，重复这四次调用，再用子会话 ID 调用 `session.create`。在父会话上执行 `turn.run`，分别用其他会话和所属父会话调用 `subagent.send`。
 - **验收**：
   1. `mcp.add/disable/enable/remove` 原子更新对应作用域 `mcp.json` 且不丢失未知字段；未授权时 `mcp.probe` 返回结构化 `status: "failed"` 且不启动项目进程，`trust.approve` 后 `mcp.probe` 返回结构化 `toolsCount` 与 `status: "ok"` 且不污染 `stdout`。
   2. 非隔离下 `trust.approve` 后 `mcp.reload` 与 `plugins.reload` 成功挂载项目 MCP 与项目插件；`trust.revoke` 返回 `revoked: true` 并同步注销已挂载的项目工具、hooks 与项目 MCP（不影响全局/程序化源）；`--isolated` 下写全局 MCP、软链逃逸写入与 `trust.approve/revoke` 均被拒绝（`rpc.forbidden`，`retryable: false`），`mcp.probe` 返回空列表。
@@ -843,7 +843,7 @@ flowchart TD
   11. 无需重启即可挂载已批准的新插件。设置解析失败时返回明确错误，`plugins.status` 仍保留原快照。移除路径并重载后插件消失。
   12. 输入关闭或收到停机请求时不等待慢速握手结束，不恢复会话唤醒也不发送 `bridge.ready`。停机请求收到 `ok: true`。正常启动仍在 Direct 工具就绪后发送 `bridge.ready`。
   13. 等待全局服务时撤销，客户端不会再向项目服务发出资源请求。等待项目服务时撤销，客户端中止请求。两种情况下全局服务都仍可独立列出资源。
-  14. 重启前后四个回合请求均返回 `rpc.forbidden`，没有新消息入队或新回合启动。向子会话创建提醒返回 `rpc.not_found`，只有父会话收到自己的提醒。用已归档的子会话 ID 创建会话也返回 `rpc.forbidden`，原存档不变。父会话可正常运行，其他会话发送时收到 `rpc.not_found`，所属父会话发送成功并收到子会话第二轮的报告。
+  14. 重启前后四个回合请求及三种配置修改请求均返回 `rpc.forbidden`，子代理保留从父会话派生的工具权限和目录，没有新消息入队或新回合启动。向子会话创建提醒返回 `rpc.not_found`，只有父会话收到自己的提醒。用已归档的子会话 ID 创建会话也返回 `rpc.forbidden`，原存档不变。父会话可正常运行，其他会话发送时收到 `rpc.not_found`，所属父会话发送成功并收到子会话第二轮的报告。
 
 ## S55. `/settings` 分页签、`defaultModel`、三类热开关与隔离重载（Computer Use + Agent）
 
@@ -874,11 +874,11 @@ flowchart TD
   1. 调用 `plugin_manage({ action: "validate", path: "<resolved-mizar-home>/plugins/demo-js" })`（传入解析后的实际路径），故意先写一段语法错误或不支持的事件名，修正后再次 `validate`。
   2. 调用 `plugin_manage({ action: "reload" })` 与 `plugin_manage({ action: "list" })`，随后直接调用插件注册的新工具（并在其中通过 `ctx.tools.read` 读工作区文件）。
   3. 在 TUI `/settings` 的 `[插件]` Tab 查看 `demo-js` 的 `js(1)` 标记并切换关闭/重新启用；再将同类插件放到项目 `.mizar/plugins/proj-js/`，未 `mizar trust approve` 时检查不会被挂载。
-  4. 在同一 Bridge 中为 A、B 分别设置工作目录。仅在 A 授权含 JS、`UserPromptSubmit` 外部钩子的项目插件。比较两个会话的模型请求和沙箱工具列表，在 A 的 JS 等待期间把该会话切到 B，再触发 `ctx.tools.read`。
+  4. 在同一 Bridge 中为 A、B 分别设置工作目录。仅在 A 授权含 JS、`UserPromptSubmit` 外部钩子的项目插件。比较两个会话的模型请求和沙箱工具列表，在 A 的 JS 等待期间把该会话切到 B，再触发 `ctx.tools.read`。反过来，在 B 的工具调用开始后切到 A，检查 A 的 `PostToolUse` 和 JS 后置事件。调用 `plugins.status` 与 `plugins.reload` 核对挂载清单。
   5. 重启 Bridge，在两个持久化会话首次 `turn.run` 前分别调用 `tools.set_session_active` 仅允许 `read`、`session.set_tool_policy` 禁用 `bash`。另恢复一个普通会话，新增 JS 插件并执行 `plugin_manage reload`，用 `tool_search` 搜索未激活的 Deferred MCP 工具。
 - **验收**：
   1. `validate` 在隔离 `rquickjs` 沙箱中拦截语法错误、非法工具名、路径穿越及不支持的事件名，返回清晰错误；修正后返回 `jsTools` 与 `jsEvents` 清单。
   2. `reload` 后新工具立即可调用，`ctx.tools.<name>` 经由 `ToolRuntime::execute_nested` 执行并受审批与权限约束；三类事件按约定生效（`deny` 拦截、`context`/`note` 附加），异常或超时仅记错误日志而不崩溃主进程。
   3. `/settings` `[插件]` Tab 显示 `js(N)` 组件并支持热卸载/启用且写回 `settings.json` 的 `plugins.disabledPlugins`；项目级 `entry` 脚本纳入 SHA-256 信任门控，未信任或修改后均跳过挂载（验证快照字节与批准摘要一致，防止 TOCTOU）。
-  4. 补充验证：B 的请求、沙箱和事件均不包含 A 的项目工具或钩子输出，全局插件仍可用。切换工作区后 A 的嵌套读取被拒绝；JS 工具递归或循环调用受深度限制拦截；永不结算的 JS Promise 取消时可立即退出并取消子调用；`mizar plugins` 同时展示全局与项目 `extraPaths`；普通会话恢复后仍可在沙箱中发现并调用未激活的 `Codemode` / `Deferred` MCP 工具。
+  4. 补充验证：B 的请求、沙箱和事件均不包含 A 的项目工具或钩子输出，全局插件仍可用。切换工作区后 A 的新嵌套读取被拒绝，B 已在执行的调用不会向 A 的钩子发送结果。两个 RPC 均列出 `jsTools` 与 `jsEvents`。JS 工具递归或循环调用受深度限制拦截；永不结算的 JS Promise 取消时可立即退出并取消子调用；`mizar plugins` 同时展示全局与项目 `extraPaths`；普通会话恢复后仍可在沙箱中发现并调用未激活的 `Codemode` / `Deferred` MCP 工具。
   5. 首轮模型请求分别只声明 `read` 和排除 `bash`。普通会话热加载后可立即调用新 JS 工具，搜索及时返回并激活匹配工具，受限会话仍遵守各自的工具策略。

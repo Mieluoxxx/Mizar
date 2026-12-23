@@ -166,23 +166,32 @@ fn require_session(sessions: &SessionStore, session_id: &str) -> Result<Arc<Sess
         .ok_or_else(|| RpcError::app(-32004, format!("session not found: {session_id}")))
 }
 
-fn check_turn_target(header: &SessionHeader) -> Result<(), RpcError> {
+fn check_parent_session(header: &SessionHeader) -> Result<(), RpcError> {
     if header.is_subagent() {
         return Err(RpcError::forbidden(
-            "Cannot drive a subagent directly. Use subagent.send with its parent session ID.",
+            "Cannot drive or reconfigure a subagent directly. Use subagent.send with its parent session ID.",
         ));
     }
     Ok(())
 }
 
-fn check_archived_turn_target(state: &BridgeState, id: &str) -> Result<(), RpcError> {
+fn check_archived_parent_session(state: &BridgeState, id: &str) -> Result<(), RpcError> {
     // Reject archived children before loading them triggers replay or crash repair.
     if let Some(storage) = state.ctx.session_persistence()
         && let Some(header) = storage.load_header(id).map_err(persistence_rpc_error)?
     {
-        check_turn_target(&header)?;
+        check_parent_session(&header)?;
     }
     Ok(())
+}
+
+// Inspect persisted metadata without loading a cold session or changing its tool policy.
+fn check_session_config_target(state: &BridgeState, id: &str) -> Result<(), RpcError> {
+    if let Some(session) = sessions_service(state)?.get_loaded(id) {
+        check_parent_session(&session.header())
+    } else {
+        check_archived_parent_session(state, id)
+    }
 }
 
 fn turn_session(state: &BridgeState, id: String) -> Result<Arc<Session>, RpcError> {
@@ -190,11 +199,11 @@ fn turn_session(state: &BridgeState, id: String) -> Result<Arc<Session>, RpcErro
     let session = match sessions.get_loaded(&id) {
         Some(session) => session,
         None => {
-            check_archived_turn_target(state, &id)?;
+            check_archived_parent_session(state, &id)?;
             sessions.get_or_create(Some(id))
         }
     };
-    check_turn_target(&session.header())?;
+    check_parent_session(&session.header())?;
     Ok(session)
 }
 
@@ -525,7 +534,7 @@ async fn handle_session_create(state: Arc<BridgeState>, params: Value) -> Result
                 format!("session {id} already loaded"),
             ));
         }
-        check_archived_turn_target(&state, id)?;
+        check_archived_parent_session(&state, id)?;
     }
     let session = sessions.create_with(SessionCreateOptions {
         id: p.id,
@@ -578,6 +587,7 @@ async fn handle_session_configure(
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: SessionConfigureParams = parse_params(params)?;
+    check_session_config_target(&state, &p.session_id)?;
     let sessions = sessions_service(&state)?;
     let tools = tools_service(&state)?;
     let session = require_session(&sessions, &p.session_id)?;
@@ -1047,6 +1057,7 @@ async fn handle_session_set_tool_policy(
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: SessionSetToolPolicyParams = parse_params(params)?;
+    check_session_config_target(&state, &p.session_id)?;
     let tools = tools_service(&state)?;
     let active =
         tools.set_session_tool_policy(&p.session_id, p.enable.as_deref(), p.disable.as_deref());
@@ -1256,6 +1267,7 @@ async fn handle_tools_set_session_active(
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: SetSessionActiveToolsParams = parse_params(params)?;
+    check_session_config_target(&state, &p.session_id)?;
     let tools = tools_service(&state)?;
     let active = tools.set_active_tools(&p.session_id, &p.names);
     Ok(json!({ "activeTools": active }))
@@ -1369,6 +1381,8 @@ fn serialize_plugin_snapshot(snapshot: PluginSnapshot) -> Value {
                 "skillsMounted": entry.skills_mounted,
                 "mcpServers": entry.mcp_servers,
                 "hooksEvents": entry.hooks_events,
+                "jsTools": entry.js_tools,
+                "jsEvents": entry.js_events,
                 "hasMizarExt": entry.has_mizar_ext,
                 "errors": entry.errors,
             })

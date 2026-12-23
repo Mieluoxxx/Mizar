@@ -63,7 +63,7 @@ The CLI and SDK use Bridge protocol 2.0. With `isolated: true` sessions stay in 
 
 Bridge exposes one flat lifecycle for human, resumed, and automatically woken turns. The legacy `turn.completed` and `agent.steer_returned` events are gone:
 
-- `turn.run`, `turn.resume`, `turn.steer`, and `turn.followup` reject subagent IDs with `rpc.forbidden`, including after a restart. To continue a subagent, call `subagent.send` with the parent's `sessionId` and the child's `id`.
+- `turn.run`, `turn.resume`, `turn.steer`, `turn.followup`, `session.configure`, `session.set_tool_policy`, and `tools.set_session_active` reject subagent IDs with `rpc.forbidden`, including after a restart. To continue a subagent, call `subagent.send` with the parent's `sessionId` and the child's `id`.
 - `turn.run` starts an explicit turn and rejects an active session with `session_busy`; it returns `{ runId, sessionId }`.
 - `turn.resume` continues a recoverable interrupted turn without adding a user message and returns a new response `runId` for that resume request.
 - `turn.steer` injects a user message at the next step boundary. If the turn is already closing or in maintenance, the message moves to the next turn and wakes the session.
