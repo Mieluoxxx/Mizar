@@ -996,12 +996,43 @@ impl McpManager {
                 .clone()
         };
 
+        let other_owned: HashSet<String> = {
+            let mut set: HashSet<String> = self
+                .servers
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, srv)| srv.source_id != source_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            set.extend(
+                self.publisher_owners
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, o)| o.as_str() != source_id)
+                    .map(|(k, _)| k.clone()),
+            );
+            set
+        };
         let mut enabled = Vec::new();
         let mut blocked_names = Vec::new();
         {
             let mut st = self.statuses.lock().unwrap();
             let mut st_owners = self.status_owners.lock().unwrap();
             for entry in entries {
+                let collision = other_owned.contains(&entry.name)
+                    || st_owners
+                        .get(&entry.name)
+                        .is_some_and(|o| o.as_str() != source_id);
+                if collision {
+                    let msg = format!(
+                        "MCP server `{}` from source `{source_id}` ignored: name already owned by another source",
+                        entry.name
+                    );
+                    self.logger().warn(msg.clone());
+                    continue;
+                }
                 if enforce_project_trust
                     && entry.origin == McpConfigOrigin::Project
                     && let Some(ref trust) = project_trust
@@ -1027,20 +1058,6 @@ impl McpManager {
                         },
                     );
                     st_owners.insert(entry.name.clone(), source_id.to_string());
-                    continue;
-                }
-                let collision = self
-                    .servers
-                    .lock()
-                    .unwrap()
-                    .get(&entry.name)
-                    .is_some_and(|srv| srv.source_id != source_id);
-                if collision {
-                    let msg = format!(
-                        "MCP server `{}` from source `{source_id}` ignored: name already owned by another source",
-                        entry.name
-                    );
-                    self.logger().warn(msg.clone());
                     continue;
                 }
                 let state = if entry.config.enabled {

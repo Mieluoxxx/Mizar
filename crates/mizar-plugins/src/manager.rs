@@ -443,7 +443,7 @@ impl PluginManager {
                     async move {
                         let mcp_mgr = c.service::<McpManager>("mcp")?;
                         let mut cleanups = Vec::new();
-                        let mut mounted_ids = Vec::new();
+                        let mut mounted_ids: Vec<String> = Vec::new();
                         for item in &bundles {
                             let Some(ref mcp_file) = item.bundle.mcp_file else {
                                 continue;
@@ -469,6 +469,10 @@ impl PluginManager {
                                             .revoke_project_trust_with_label(&revoke_label)
                                             .await;
                                     });
+                                    for id in &mounted_ids {
+                                        mgr.update_entry(id, |e| e.mcp_servers.clear());
+                                    }
+                                    run_cleanups(cleanups).await;
                                     return Ok::<_, CordisError>(());
                                 }
                             }
@@ -564,7 +568,7 @@ impl PluginManager {
                     async move {
                         let broker = c.service::<HooksBroker>("hooks")?;
                         let mut cleanups = Vec::new();
-                        let mut mounted_ids = Vec::new();
+                        let mut mounted_ids: Vec<String> = Vec::new();
                         for item in &bundles {
                             let Some(ref hooks_file) = item.bundle.hooks_file else {
                                 continue;
@@ -590,6 +594,10 @@ impl PluginManager {
                                             .revoke_project_trust_with_label(&revoke_label)
                                             .await;
                                     });
+                                    for id in &mounted_ids {
+                                        mgr.update_entry(id, |e| e.hooks_events.clear());
+                                    }
+                                    run_cleanups(cleanups).await;
                                     return Ok::<_, CordisError>(());
                                 }
                             }

@@ -1288,9 +1288,9 @@ async fn handle_mcp_reload(state: Arc<BridgeState>, params: Value) -> Result<Val
         servers: p.servers.unwrap_or_default(),
         auto_enable_codemode: p.auto_enable_codemode.unwrap_or(true),
         background_connect: !wait_ready,
-        trust_files_provider: Some(mizar_mcp::TrustFilesCallback::new(
-            mizar_agent_spine::collect_workspace_trust_files,
-        )),
+        trust_files_provider: (!state.isolated).then(|| {
+            mizar_mcp::TrustFilesCallback::new(mizar_agent_spine::collect_workspace_trust_files)
+        }),
     };
 
     let fiber = state
@@ -1300,6 +1300,16 @@ async fn handle_mcp_reload(state: Arc<BridgeState>, params: Value) -> Result<Val
     let _ = fiber.wait_settled().await;
     if wait_ready && let Some(mgr) = state.ctx.get::<McpManager>("mcp") {
         mgr.wait_ready().await;
+    }
+    if !state.isolated {
+        let trust_files = collect_workspace_trust_files(&state.workspace);
+        let trust = ProjectTrustStore::from_env().check(&state.workspace, &trust_files);
+        if !matches!(trust, TrustStatus::NotRequired)
+            && !trust.is_allowed()
+            && let Some(plugins) = state.ctx.get::<PluginManager>(SERVICE_PLUGINS)
+        {
+            let _ = plugins.revoke_project_trust().await;
+        }
     }
 
     let statuses = collect_mcp_statuses(&state);
@@ -1364,6 +1374,12 @@ async fn handle_plugins_reload(state: Arc<BridgeState>) -> Result<Value, RpcErro
         return Ok(serialize_plugin_snapshot(PluginSnapshot::default()));
     };
     let snapshot = mgr.reload(None).await;
+    if !state.isolated {
+        let _mcp_guard = state.mcp_fiber.lock().await;
+        if let Some(mcp) = state.ctx.get::<McpManager>("mcp") {
+            mcp.revalidate_project_trust(false).await;
+        }
+    }
     Ok(serialize_plugin_snapshot(snapshot))
 }
 

@@ -341,16 +341,50 @@ pub(super) async fn handle_mcp_probe(
     if let Some(ref target) = p.name {
         entries.retain(|e| e.name == *target);
     }
+    let check_probe_project_trust = |pair: Option<&(PathBuf, Vec<u8>)>| -> TrustStatus {
+        let Some(pair) = pair else {
+            return TrustStatus::Untrusted {
+                canonical_root: mizar_tools::trust::canonical_project_root(&state.workspace),
+                fingerprint: String::new(),
+                files: Vec::new(),
+            };
+        };
+        let store = ProjectTrustStore::from_env();
+        let status = store.check_contents(&state.workspace, std::slice::from_ref(pair));
+        if matches!(status, TrustStatus::NotRequired) {
+            return TrustStatus::Untrusted {
+                canonical_root: mizar_tools::trust::canonical_project_root(&state.workspace),
+                fingerprint: String::new(),
+                files: Vec::new(),
+            };
+        }
+        if !status.is_allowed() {
+            return status;
+        }
+        let pair_canon = std::fs::canonicalize(&pair.0).ok();
+        let extra_files: Vec<PathBuf> =
+            mizar_agent_spine::collect_workspace_trust_files(&state.workspace)
+                .into_iter()
+                .filter(|p| {
+                    if p == &pair.0 {
+                        return false;
+                    }
+                    match (&pair_canon, std::fs::canonicalize(p).ok()) {
+                        (Some(a), Some(b)) => a != &b,
+                        _ => true,
+                    }
+                })
+                .collect();
+        if !extra_files.is_empty() {
+            let extra_status = store.check(&state.workspace, &extra_files);
+            if !matches!(extra_status, TrustStatus::NotRequired) && !extra_status.is_allowed() {
+                return extra_status;
+            }
+        }
+        status
+    };
     let has_project = entries.iter().any(|e| e.origin == McpConfigOrigin::Project);
-    let project_trust = has_project.then(|| match project_bytes.as_ref() {
-        Some(pair) => ProjectTrustStore::from_env()
-            .check_contents(&state.workspace, std::slice::from_ref(pair)),
-        None => TrustStatus::Untrusted {
-            canonical_root: mizar_tools::trust::canonical_project_root(&state.workspace),
-            fingerprint: String::new(),
-            files: Vec::new(),
-        },
-    });
+    let project_trust = has_project.then(|| check_probe_project_trust(project_bytes.as_ref()));
     let mut results = Vec::with_capacity(entries.len());
     let mut to_probe = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -408,15 +442,11 @@ pub(super) async fn handle_mcp_probe(
                     active: Arc::clone(&state.project_probe_active),
                     done: Arc::clone(&state.project_probe_done),
                 };
-                let live_trust = project_bytes.as_ref().map(|pair| {
-                    ProjectTrustStore::from_env()
-                        .check_contents(&state.workspace, std::slice::from_ref(pair))
-                });
-                let still_allowed = live_trust
-                    .as_ref()
-                    .is_some_and(|t| !matches!(t, TrustStatus::NotRequired) && t.is_allowed());
+                let live_trust = check_probe_project_trust(project_bytes.as_ref());
+                let still_allowed =
+                    !matches!(live_trust, TrustStatus::NotRequired) && live_trust.is_allowed();
                 if !still_allowed {
-                    let label = live_trust.as_ref().map_or("untrusted", TrustStatus::label);
+                    let label = live_trust.label();
                     results.push(json!({
                         "name": entry.name,
                         "origin": origin_label(entry.origin),
