@@ -466,6 +466,7 @@
   7. 在慢回合中以独立 `idempotencyKey` 提交插话，领取前调用 `session/cancel`。等待空闲后用同一键重发两次。
   8. 通过本地模型端点以 `--tools-preset all --approval-mode read_only` 启动 ACP，令 Codemode 返回 9,000 字节文本。在同一会话切换至 `ask` 再切回 `read_only`，分别重复调用。
   9. 在 `ask` 会话中仅让一个 Codemode 调用等待嵌套 Bash 的权限请求，观察前台状态，再拒绝请求。
+  10. 独立 Agent 在临时目录中通过 Bridge 为带绝对 cwd 的父会话启动子代理。等待子会话落盘并退出 Bridge，记录子会话 ID、标题和 JSONL 校验值。用共享该目录的 ACP 进程尝试恢复、改名和清空子会话标题，检查 `session/list`。再用新 ACP 进程直接删除该子会话。另用普通空会话和已归档的普通会话验证列表、改名与删除。
 - **验收**：
   1. `--protocol-version` 输出 `2`；v1 握手返回 `-32022`；v2 握手返回 `protocolVersion: 2` 与完整对象式 `capabilities.session`。
   2. `session/prompt` 立即返回 `{ messageId }`，随后按序推送同 `messageId` 的 `user_message`、`state_update(running)`、流式内容/工具/终端更新及 `state_update(idle, stopReason: "end_turn")`；同 `idempotencyKey` 重试返回相同 `messageId` 且不触发第二轮执行。
@@ -473,6 +474,7 @@
   4. 尚未领取的插话请求返回 `-32800`，取消回合的历史不含这条插话。重发时两次响应的 `messageId` 一致，后续历史只新增一次对应输入。
   5. 两次只读调用均在内存中截断，只有中间的 `ask` 调用生成完整归档。其他会话不受该会话切换影响。
   6. 嵌套审批等待期间前台处于 `requires_action`。拒绝后恢复 `running`，Bash 未执行，回合结束时进入 `idle`。
+  7. 子会话始终不出现在 ACP 普通列表中，恢复、改名、清空标题和删除均返回 `-32002`。Bridge 仍可通过 `session.list(includeSubagents=true)` 找到该子会话，归属、标题和文件校验值不变。普通空会话和已归档的普通会话均可列出、改名和删除。
 
 ## S32. Handoff 分段交接、`/compact` 底层交接与 `session://current` 回读（Agent）
 
