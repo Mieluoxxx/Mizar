@@ -173,6 +173,11 @@ pub fn register_approval_hook(
 }
 
 fn tool_is_read_only(ctx: &Context, name: &str, args: &serde_json::Value) -> bool {
+    // Outer codemode is an orchestrator; every nested host call runs through execute_nested()
+    // and is gated individually by this approval hook (which does not skip exec.nested).
+    if name == "codemode" {
+        return true;
+    }
     let Ok(tools) = ctx.tools() else {
         return false;
     };

@@ -24,7 +24,6 @@ Mizar 默认只向模型暴露最精简的核心工具，以降低上下文占�
 | `write` | 同路径串行 | 新建或覆写文件并自动创建父目录（覆写未读或交接前的既有大文件会触发先读校验） |
 | `bash` | 可并发 | 执行 Shell 命令，超时参数为 `timeoutMs`（默认 `120000` ms，上限 `600000` ms，超时后默认按 `jobs.promoteOnTimeout` 原地转为后台任务）；内联返回上限 `400` 行 / `20 KB`（完整日志落盘）；支持 `allowFailure`、`background: true` 或 `yieldMs`（`0..=30000`）转为后台任务 |
 | `job` | 串行 | 管理本会话后台任务：`list` / `status` / `read`（脱敏日志分页） / `wait`（`timeoutMs` 范围 `0..=60000`，默认 `30000`，支持 `match` 关键词与步间插话唤醒） / `kill`；终态默认按 `jobs.notify: "wakeup"` 主动唤醒并内联短输出（`jobs.inlineOutputBytes`） |
-| `handoff` | 串行 | 主动封存阶段工作段（记录 `title`、`tags`、`summary` 与 `next_step`），并保留 `session://current` 供后续回读 |
 | `grep` | 可并发（默认休眠） | 基于 `rg` 的正则代码搜索（遵守 `.gitignore`，上限 `100` 条 / `50 KB`），在 `all` / `--read-only` 下启用 |
 | `find` | 可并发（默认休眠） | 基于 `fd` / 内置遍历的文件查找（上限 `1000` 条 / `50 KB`），在 `all` / `--read-only` 下启用 |
 
@@ -58,7 +57,7 @@ Mizar 默认只向模型暴露最精简的核心工具，以降低上下文占�
 
 | 等级 | 直接声明给模型 | 可在 `codemode` 中调用 | 典型用途 |
 | :--- | :--- | :--- | :--- |
-| `Direct` | ✓ | ✓ | 核心内置工具（`read`/`bash`/`edit`/`write`/`job`/`handoff`）及显式提升的常用工具 |
+| `Direct` | ✓ | ✓ | 核心内置工具（`read`/`bash`/`edit`/`write`/`job`）及显式提升的常用工具 |
 | `ModelOnly` | ✓ | ✗ | `codemode`、`tool_search` 等元工具（防止在沙箱内递归套娃） |
 | `Codemode` | ✗ | ✓ | 外部 MCP 工具默认等级，在沙箱内按需发现与批量调用 |
 | `Deferred` | ✗ | ✓ | 大规模工具池可选项，仅在被 `tool_search` 检索命中后按需激活 |

@@ -336,6 +336,8 @@ impl Plugin for AgentSpinePlugin {
                 instructions,
             } = config.tools_mode
             {
+                let mut codemode = codemode;
+                codemode.allow_disk_spill &= coding.preset != CodingToolsPreset::ReadOnly;
                 ctx.try_plugin(CodemodePlugin, codemode)?;
                 codemode_mounted = true;
                 let mut jobs_cfg = config.jobs.unwrap_or_else(|| mizar_jobs::JobsConfig {

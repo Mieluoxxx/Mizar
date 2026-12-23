@@ -82,7 +82,6 @@ impl McpPluginConfig {
                 ..Default::default()
             }
         };
-        loaded.auto_enable_codemode &= self.auto_enable_codemode;
         loaded
             .entries
             .retain(|entry| !self.servers.contains_key(&entry.name));
@@ -627,8 +626,7 @@ impl McpManager {
         if self.is_closing_or_closed() {
             return Err("MCP manager closed".to_string());
         }
-        let plugin_config = self.plugin_config.clone();
-        let mut loaded = plugin_config.load_servers();
+        let mut loaded = self.plugin_config.load_servers();
         for warning in loaded.warnings.drain(..) {
             self.logger().warn(warning);
         }

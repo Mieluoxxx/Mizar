@@ -280,7 +280,10 @@ impl ActionCtx<'_> {
                 )),
             }
         }
-        let mut codemode = CodemodeConfig::default();
+        let mut codemode = CodemodeConfig {
+            allow_disk_spill: resolved.preset != mizar_tools_coding::CodingToolsPreset::ReadOnly,
+            ..CodemodeConfig::default()
+        };
         if let Some(cm) = &settings.codemode {
             if let Some(v) = cm.only_mode {
                 codemode.only_mode = v;

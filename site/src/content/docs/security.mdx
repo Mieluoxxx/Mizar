@@ -32,8 +32,8 @@ Mizar 通过三条独立防线管理执行边界：**工作区路径锁（`restr
 
 | 分类 | 工具清单 | 审批行为 |
 | :--- | :--- | :--- |
-| **只读放行** | `read`、`grep`、`find`、`handoff`、`tool_search`，以及 `job`（`list`/`status`/`read`/`wait`）、`subagent`（`list`/`status`/`models`）、`schedule`（`list`） | 直接执行，不弹窗 |
-| **高危拦截** | `write`、`edit`、`bash`（含后台模式，提示中标明后台意图与限时）、`job.kill`、`subagent`（`spawn`/`send`/`stop`）、`schedule`（`create`/`cancel`）、`codemode`（及其内部嵌套写调用）、非只读外部 MCP 工具 | TUI 弹出确认框；无头 `mizar exec` 直接拒绝 |
+| **只读 / 编排放行** | `read`、`grep`、`find`、`tool_search`、`codemode`（外层编排器），以及 `job`（`list`/`status`/`read`/`wait`）、`subagent`（`list`/`status`/`models`）、`schedule`（`list`） | 直接执行，不弹窗（`codemode` 内嵌套调用仍逐次经过审批钩子） |
+| **高危拦截** | `write`、`edit`、`bash`（含后台模式，提示中标明后台意图与限时）、`job.kill`、`subagent`（`spawn`/`send`/`stop`）、`schedule`（`create`/`cancel`）、`codemode` 内嵌套的非只读调用、非只读外部 MCP 工具 | TUI 弹出确认框；无头 `mizar exec` 直接拒绝 |
 
 </div>
 

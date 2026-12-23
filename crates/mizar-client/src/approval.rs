@@ -107,6 +107,11 @@ pub fn tool_needs_approval(ctx: &Context, tool_name: &str) -> bool {
 }
 
 pub fn tool_call_needs_approval(ctx: &Context, tool_name: &str, args: &serde_json::Value) -> bool {
+    // Outer codemode is an orchestrator; every nested host call runs through execute_nested()
+    // and is gated individually by this approval hook (which does not skip exec.nested).
+    if tool_name == "codemode" {
+        return false;
+    }
     !ctx.get::<ToolRuntime>("tools")
         .is_some_and(|rt| rt.is_tool_call_read_only(tool_name, args))
 }

@@ -24,7 +24,6 @@ Select the built-in toolset via `toolsPreset` in `settings.json` or CLI flags:
 | `write` | Serial per path | Create or overwrite files with automatic parent directory creation (guards unread or pre-handoff overwrites) |
 | `bash` | Parallel | Shell execution with `timeoutMs` (default `120000` ms, max `600000` ms; auto-promoted to a background job on timeout when `jobs.promoteOnTimeout` is enabled); inline summary up to `400` lines / `20 KB` with full log archived; supports `allowFailure`, `background: true`, and `yieldMs` (`0..=30000`) |
 | `job` | Serial | Session-scoped background job control: `list`, `status`, `read` (redacted log pagination), `wait` (`timeoutMs` `0..=60000`, default `30000`, literal `match` and steer wakeups), `kill`; settles via `jobs.notify: "wakeup"` with inline short output (`jobs.inlineOutputBytes`) by default |
-| `handoff` | Serial | Seal a completed work segment (`title`, `tags`, `summary`, `next_step`) while keeping `session://current` readable |
 | `grep` | Parallel (dormant by default) | Regex search backed by `rg` (`.gitignore`-aware, up to `100` matches / `50 KB`); enabled under `all` or `--read-only` |
 | `find` | Parallel (dormant by default) | File discovery backed by `fd` / built-in walker (up to `1000` entries / `50 KB`); enabled under `all` or `--read-only` |
 
@@ -58,7 +57,7 @@ Connecting multiple MCP servers can easily introduce dozens or hundreds of tools
 
 | Tier | Declared to Model | Callable in `codemode` | Typical Use |
 | :--- | :--- | :--- | :--- |
-| `Direct` | ✓ | ✓ | Core built-ins (`read`, `bash`, `edit`, `write`, `job`, `handoff`) and promoted tools |
+| `Direct` | ✓ | ✓ | Core built-ins (`read`, `bash`, `edit`, `write`, `job`) and promoted tools |
 | `ModelOnly` | ✓ | ✗ | Meta tools (`codemode`, `tool_search`) — cannot recurse inside the sandbox |
 | `Codemode` | ✗ | ✓ | Default tier for external MCP tools; discovered and batched inside `codemode` |
 | `Deferred` | ✗ | ✓ | Large optional tool pools activated on demand when matched by `tool_search` |

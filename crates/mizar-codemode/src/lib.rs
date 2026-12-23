@@ -28,6 +28,7 @@ pub struct CodemodeConfig {
     pub only_mode: bool,
     pub max_workers: usize,
     pub timeout_ms: u64,
+    pub allow_disk_spill: bool,
 }
 
 impl Default for CodemodeConfig {
@@ -36,6 +37,7 @@ impl Default for CodemodeConfig {
             only_mode: false,
             max_workers: 2,
             timeout_ms: DEFAULT_CODEMODE_TIMEOUT_MS,
+            allow_disk_spill: true,
         }
     }
 }
@@ -52,6 +54,7 @@ pub struct CodemodeRuntime {
     tools: Arc<ToolRuntime>,
     timeout_ms: Arc<AtomicU64>,
     only_mode: Arc<AtomicBool>,
+    allow_disk_spill: Arc<AtomicBool>,
     worker_sem: Arc<Semaphore>,
     worker_limit: Mutex<usize>,
 }
@@ -62,17 +65,24 @@ impl CodemodeRuntime {
     }
 
     pub fn set_only_mode(&self, enabled: bool) {
-        if self.only_mode.swap(enabled, Ordering::Relaxed) != enabled {
+        let changed = {
+            let _guard = self.worker_limit.lock().unwrap();
+            self.only_mode.swap(enabled, Ordering::Relaxed) != enabled
+        };
+        if changed {
             self.tools.invalidate_declarations();
         }
     }
 
     pub fn update_config(&self, next: CodemodeConfig) -> bool {
-        let prev_timeout = self.timeout_ms.swap(next.timeout_ms, Ordering::Relaxed);
-        let prev_only = self.only_mode.swap(next.only_mode, Ordering::Relaxed);
         let next_limit = effective_worker_limit(&next);
-        let prev_limit = {
+        let (prev_timeout, prev_only, prev_spill, prev_limit) = {
             let mut limit = self.worker_limit.lock().unwrap();
+            let prev_timeout = self.timeout_ms.swap(next.timeout_ms, Ordering::Relaxed);
+            let prev_only = self.only_mode.swap(next.only_mode, Ordering::Relaxed);
+            let prev_spill = self
+                .allow_disk_spill
+                .swap(next.allow_disk_spill, Ordering::Relaxed);
             let prev = *limit;
             if next_limit > prev {
                 self.worker_sem.add_permits(next_limit - prev);
@@ -80,12 +90,15 @@ impl CodemodeRuntime {
                 self.worker_sem.forget_permits(prev - next_limit);
             }
             *limit = next_limit;
-            prev
+            (prev_timeout, prev_only, prev_spill, prev)
         };
         if prev_only != next.only_mode {
             self.tools.invalidate_declarations();
         }
-        prev_timeout != next.timeout_ms || prev_only != next.only_mode || prev_limit != next_limit
+        prev_timeout != next.timeout_ms
+            || prev_only != next.only_mode
+            || prev_spill != next.allow_disk_spill
+            || prev_limit != next_limit
     }
 }
 
@@ -96,6 +109,7 @@ fn register_codemode_tool(
     sem_for_exec: Arc<Semaphore>,
     only_mode: Arc<AtomicBool>,
     timeout_ms: Arc<AtomicU64>,
+    allow_disk_spill: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let def = ToolDefinition::async_rich_tool(
         CODEMODE_TOOL_NAME,
@@ -114,6 +128,7 @@ fn register_codemode_tool(
             let store = Arc::clone(&store_for_exec);
             let sem = Arc::clone(&sem_for_exec);
             let timeout_ms = timeout_ms.load(Ordering::Relaxed);
+            let allow_spill = allow_disk_spill.load(Ordering::Relaxed);
             async move {
                 let code = args
                     .get("code")
@@ -121,17 +136,18 @@ fn register_codemode_tool(
                     .ok_or("缺少 code 参数")?
                     .to_string();
                 let rt = call_ctx.ctx.tools()?;
-                sandbox::run_script(code, call_ctx, rt, store, sem, timeout_ms).await
+                sandbox::run_script(code, call_ctx, rt, store, sem, timeout_ms, allow_spill).await
             }
         },
     )
     .with_exposure(ToolExposure::ModelOnly)
     .with_default_active(true)
     .with_execution_mode(ToolExecutionMode::Sequential)
-    // Pure in-memory QuickJS orchestrator: no direct fs/network/process side effects.
-    // Every host action goes through execute_nested() and is gated by approval hooks.
+    // Keep public readOnlyHint conservative because codemode can orchestrate mutating nested calls
+    // (and Bridge hosts do not install a built-in approval gate). Hosts that enforce nested approval
+    // via tools/pre-execute exempt the outer orchestrator directly in their approval hooks.
     .with_annotations(ToolAnnotations {
-        read_only: true,
+        read_only: false,
         destructive: false,
         idempotent: false,
         open_world: false,
@@ -197,6 +213,7 @@ impl Plugin for CodemodePlugin {
             };
             let timeout_ms = Arc::new(AtomicU64::new(config.timeout_ms));
             let only_mode = Arc::new(AtomicBool::new(config.only_mode));
+            let allow_disk_spill = Arc::new(AtomicBool::new(config.allow_disk_spill));
             register_codemode_tool(
                 &ctx,
                 Arc::clone(&tools),
@@ -204,11 +221,13 @@ impl Plugin for CodemodePlugin {
                 Arc::clone(&worker_sem),
                 Arc::clone(&only_mode),
                 Arc::clone(&timeout_ms),
+                Arc::clone(&allow_disk_spill),
             )?;
             let runtime = Arc::new(CodemodeRuntime {
                 tools,
                 timeout_ms,
                 only_mode,
+                allow_disk_spill,
                 worker_limit: Mutex::new(effective_worker_limit(&config)),
                 worker_sem,
             });

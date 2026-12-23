@@ -607,6 +607,9 @@ impl SpinePlugins {
 
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<bool, SpinePluginError> {
         if is_protected_module_id(id) {
+            if !self.is_protected_mounted(id) {
+                return Err(SpinePluginError::UnknownModule(id.to_string()));
+            }
             if !enabled {
                 return Err(SpinePluginError::ProtectedModule(id.to_string()));
             }

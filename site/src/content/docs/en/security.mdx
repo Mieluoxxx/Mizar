@@ -32,8 +32,8 @@ Enable approval via `--approve`, `ui.approvalMode: "ask"` in `settings.json`, or
 
 | Category | Covered Tools | Behavior |
 | :--- | :--- | :--- |
-| **Auto-allowed (read-only)** | `read`, `grep`, `find`, `handoff`, `tool_search`, `job` (`list`/`status`/`read`/`wait`), `subagent` (`list`/`status`/`models`), and `schedule` (`list`) | Runs immediately without prompting |
-| **Gated (mutating / shell)** | `write`, `edit`, `bash` (including background mode, displaying background intent & deadline), `job.kill`, `subagent` (`spawn`/`send`/`stop`), `schedule` (`create`/`cancel`), `codemode` (plus nested mutating calls inside scripts), and non-read-only external MCP tools | Prompts in TUI; automatically denied in headless `mizar exec` |
+| **Auto-allowed (read-only / orchestrator)** | `read`, `grep`, `find`, `tool_search`, outer `codemode` orchestrator, `job` (`list`/`status`/`read`/`wait`), `subagent` (`list`/`status`/`models`), and `schedule` (`list`) | Runs immediately without prompting (every nested call inside `codemode` still goes through the approval gate) |
+| **Gated (mutating / shell)** | `write`, `edit`, `bash` (including background mode, displaying background intent & deadline), `job.kill`, `subagent` (`spawn`/`send`/`stop`), `schedule` (`create`/`cancel`), nested non-read-only calls inside `codemode`, and non-read-only external MCP tools | Prompts in TUI; automatically denied in headless `mizar exec` |
 
 </div>
 

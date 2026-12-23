@@ -409,6 +409,7 @@ pub(crate) async fn run_script(
     session_store: Arc<SessionStore>,
     worker_sem: Arc<Semaphore>,
     default_timeout_ms: u64,
+    allow_disk_spill: bool,
 ) -> Result<ToolOutput, cordis::BoxError> {
     let permit = tokio::select! {
         _ = call_ctx.cancel.cancelled() => return Err("Operation aborted".into()),
@@ -419,7 +420,7 @@ pub(crate) async fn run_script(
     let session_key = call_ctx.session_id().unwrap_or("__default__").to_string();
 
     let store_state = Arc::new(Mutex::new(session_store.begin(&session_key)));
-    let logs = Arc::new(Mutex::new(ScriptLogs::default()));
+    let logs = Arc::new(Mutex::new(ScriptLogs::new(allow_disk_spill)));
     let nested_calls = Arc::new(Mutex::new(Vec::<CodemodeNestedCall>::new()));
     let attachments = Arc::new(Mutex::new(Vec::new()));
     let nested_seq = Arc::new(AtomicUsize::new(0));

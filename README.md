@@ -100,7 +100,7 @@ cargo run -p mizar-tui --bin mizar -- --mock --read-only
 ### KV-Cache-First Context Engineering & Segment Handoff
 - Strict prompt-prefix stability across OpenAI Completions, OpenAI Responses, and Anthropic Messages adapters (`cache_control` breakpoints, `developer` role alignment, and 18 `compat` flags).
 - Startup-static `AGENTS.md` / `CLAUDE.md` discovery (`64 KiB` budget, furthest-ancestor eviction) and progressive `<available_skills>` (`SKILL.md` `<location>` pointers + `/<skill>` expansion).
-- **`mizar-handoff`** replaces sidecar summarization with a native `handoff` tool: hot-cache-aware tail pruning (`8k` warm suffix), `75%` soft / `90%` forced hot-cache handoffs, `60`-minute 0-LLM `IdleSeal`, 0-LLM overflow recovery, `session://current` segment recall, and post-handoff stale-write guards.
+- **`mizar-handoff`** replaces sidecar summarization with out-of-band warm-prefix handoffs (appending a private schema only during handoff calls): hot-cache-aware tail pruning (`8k` warm suffix), `75%` `softTriggerRatio` auto-budget handoffs (subagents locally emergency-seal at `90%` `hardTriggerRatio`), `60`-minute 0-LLM `IdleSeal`, 0-LLM overflow recovery, `session://current` segment recall, and post-handoff stale-write guards.
 
 ### Lean Tools, Background Jobs, MCP & QuickJS `codemode`
 - `MinimalCoding` exposes `read`, `bash`, `edit`, and `write` by default (keeping `grep` and `find` dormant until requested or in `--read-only`).

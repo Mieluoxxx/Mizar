@@ -388,35 +388,100 @@ pub fn visit_utf8(
     }
 }
 
+fn temp_output_dir() -> PathBuf {
+    #[cfg(unix)]
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(runtime_dir).join("mizar");
+    }
+    if let Some(cache_dir) = dirs::cache_dir() {
+        return cache_dir.join("mizar").join("tmp");
+    }
+    std::env::temp_dir().join("mizar")
+}
+
+fn ensure_private_temp_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if let Ok(meta) = std::fs::symlink_metadata(dir) {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing symlinked temp directory: {}", dir.display()),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("temp path is not a directory: {}", dir.display()),
+                ));
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o700);
+                std::fs::set_permissions(dir, perms)?;
+            }
+            return Ok(());
+        }
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        let mut perms = std::fs::metadata(dir)?.permissions();
+        if perms.mode() & 0o777 != 0o700 {
+            perms.set_mode(0o700);
+            std::fs::set_permissions(dir, perms)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
 fn temp_output_path(prefix: &str) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join("mizar");
+    let dir = temp_output_dir();
     let path = dir.join(format!("{prefix}{}.log", uuid::Uuid::new_v4()));
     (dir, path)
 }
 
 pub fn create_temp_output_file_sync(prefix: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
     let (dir, path) = temp_output_path(prefix);
-    std::fs::create_dir_all(&dir)?;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
+    ensure_private_temp_dir(&dir)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&path)?;
     Ok((path, file))
 }
 
 pub async fn create_temp_output_file(prefix: &str) -> std::io::Result<(PathBuf, tokio::fs::File)> {
-    let (dir, path) = temp_output_path(prefix);
-    tokio::fs::create_dir_all(&dir).await?;
-    let file = tokio::fs::File::create(&path).await?;
-    Ok((path, file))
+    let prefix = prefix.to_owned();
+    let (path, file) =
+        tokio::task::spawn_blocking(move || create_temp_output_file_sync(&prefix)).await??;
+    Ok((path, tokio::fs::File::from_std(file)))
 }
 
 pub async fn write_temp_bytes(prefix: &str, content: &[u8]) -> std::io::Result<PathBuf> {
-    let (dir, path) = temp_output_path(prefix);
-    tokio::fs::create_dir_all(&dir).await?;
-    tokio::fs::write(&path, content).await?;
-    Ok(path)
+    let prefix = prefix.to_owned();
+    let bytes = content.to_vec();
+    tokio::task::spawn_blocking(move || -> std::io::Result<PathBuf> {
+        use std::io::Write;
+        let (path, mut file) = create_temp_output_file_sync(&prefix)?;
+        if let Err(err) = file.write_all(&bytes).and_then(|()| file.flush()) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(err);
+        }
+        Ok(path)
+    })
+    .await?
 }
 
 pub async fn write_temp_output(prefix: &str, content: &str) -> std::io::Result<PathBuf> {

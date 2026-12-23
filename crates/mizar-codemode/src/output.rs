@@ -52,6 +52,7 @@ impl Spill {
 
 #[derive(Default)]
 pub(super) struct ScriptLogs {
+    allow_disk_spill: bool,
     prefix: String,
     has_lines: bool,
     spill: Option<Spill>,
@@ -59,11 +60,20 @@ pub(super) struct ScriptLogs {
 }
 
 impl ScriptLogs {
+    pub fn new(allow_disk_spill: bool) -> Self {
+        Self {
+            allow_disk_spill,
+            ..Self::default()
+        }
+    }
+
     pub fn push(&mut self, line: String) {
         if self.spill.is_none() {
             let separator = usize::from(self.has_lines);
             if separator + line.len() > PREFIX_BYTES - self.prefix.len() {
-                self.spill = Some(Spill::new(self.prefix.clone(), self.has_lines));
+                if self.allow_disk_spill {
+                    self.spill = Some(Spill::new(self.prefix.clone(), self.has_lines));
+                }
                 self.tail.extend(self.prefix.as_bytes());
             }
             if self.has_lines && self.prefix.len() < PREFIX_BYTES {
@@ -72,7 +82,7 @@ impl ScriptLogs {
             self.prefix
                 .push_str(slice_utf8_head(&line, PREFIX_BYTES - self.prefix.len()));
         }
-        if let Some(spill) = &self.spill {
+        if self.spill.is_some() || !self.tail.is_empty() {
             if self.has_lines {
                 self.tail.push_back(b'\n');
             }
@@ -80,7 +90,9 @@ impl ScriptLogs {
             self.tail.drain(..self.tail.len().saturating_sub(keep));
             self.tail
                 .extend(&line.as_bytes()[line.len().saturating_sub(MAX_INLINE_BYTES)..]);
-            let _ = spill.sender.send(line);
+            if let Some(spill) = &self.spill {
+                let _ = spill.sender.send(line);
+            }
         }
         self.has_lines = true;
     }
@@ -120,16 +132,20 @@ impl ScriptLogs {
             };
         }
         let spill = self.spill.take();
-        let prefix = if spill.is_none() {
-            self.prefix.clone()
+        let footer = if self.allow_disk_spill {
+            let prefix = if spill.is_none() {
+                self.prefix.clone()
+            } else {
+                String::new()
+            };
+            let path = archive(before.clone(), prefix, spill, after).await;
+            let saved = path
+                .map(|p| format!(" Full output saved to: {}", p.display()))
+                .unwrap_or_default();
+            format!("\n\n[Truncated.{saved}]")
         } else {
-            String::new()
+            "\n\n[Truncated in memory; disk archiving disabled in read-only mode.]".to_string()
         };
-        let path = archive(before.clone(), prefix, spill, after).await;
-        let saved = path
-            .map(|p| format!(" Full output saved to: {}", p.display()))
-            .unwrap_or_default();
-        let footer = format!("\n\n[Truncated.{saved}]");
         let lines = max_lines - footer.matches('\n').count();
         if !failed {
             let preview = slice_utf8_head(&head, max_bytes.saturating_sub(footer.len()));

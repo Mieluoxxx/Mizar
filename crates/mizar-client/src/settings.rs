@@ -322,8 +322,8 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
                 ui_text("交接", "Context"),
                 ui_text("自动水位交接引导", "Auto handoff"),
                 ui_text(
-                    "上下文达到 75% 时提醒交接，90% 时强制交接并释放窗口",
-                    "Remind at 75% and require handoff at 90% of the context window",
+                    "上下文达到 softTriggerRatio（默认 75%）时发起带外自动交接（子代理在 hardTriggerRatio 执行本地应急封段）",
+                    "Run out-of-band handoff at softTriggerRatio (default 75%; subagents emergency-seal locally at hardTriggerRatio)",
                 ),
                 cfg.auto_handoff,
             ),

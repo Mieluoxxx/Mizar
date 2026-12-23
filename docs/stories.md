@@ -81,7 +81,7 @@
 
 ### S4b. 资源隔离与审批（独立 Agent）
 
-前置：全局 ask、项目 auto 且指定 sessionsDir，项目配置两个可观测启动的 MCP 服务。运行 `exec --mock --read-only -t '*' --isolated 目录`，只有 read、grep、find、codemode 可见，两服务均未启动，未写 JSONL。叠加 --only-mcp a 只启动 a，codemode 仍保留但沙箱内同样受白名单约束。撤掉隔离和只读，问「读取 README」应放行，问「执行 pwd」应拒绝并提示 --no-approve；显式传该参数后 pwd 成功，两个 settings 文件不变。
+前置：全局 ask、项目 auto 且指定 sessionsDir，项目配置两个可观测启动的 MCP 服务（先 `mizar trust approve` 批准项目信任）。运行 `exec --mock --read-only -t '*' --isolated 目录`，只有 read、grep、find、codemode 可见，两服务均未启动，未写 JSONL。叠加 --only-mcp a 只启动 a，codemode 仍保留但沙箱内同样受白名单约束。撤掉隔离和只读，问「读取 README」应放行，问「执行 pwd」应拒绝并提示 --no-approve；显式传该参数后 pwd 成功，两个 settings 文件不变。
 
 ### S4c. 预算交接与恢复（独立 Agent + Computer Use）
 
@@ -495,14 +495,14 @@
 - **操作** 对手动 `/compact` 的摘要请求分别注入 HTML 响应、认证错误、连接错误、上下文超限与模型服务不可用，并另行取消一次请求。
 - **验收** 请求失败时在本地生成 `kind: "emergency"` 的交接段，交接说明包含回退原因，保留原始历史与 digest，正常推送成功的 `handoff.end`；用户取消时不生成应急交接段。
 
-### S32c. Codemode onlyMode 与强制交接带外 schema（独立 Agent）
+### S32c. Codemode onlyMode 与自动交接带外 schema（独立 Agent）
 
 - **前置**：使用本地构建的 `mizar exec`、临时会话目录与可记录请求 JSON 并回放工具调用的本地 HTTP 端点，配置较小上下文窗口与 `codemode.onlyMode: true`。
 - **操作**：
-  1. 在正常启用 `handoff` 时运行多步对话直至触发 90% 强制交接水位；
-  2. 保持 `codemode.onlyMode: true` 与 `autoHandoff: true`，检查常规请求与强制交接请求的 `tools` 列表。
+  1. 在正常启用 `handoff` 时运行多步对话直至主会话达到 `softTriggerRatio`（默认 `75%`）交接水位；
+  2. 保持 `codemode.onlyMode: true` 与 `autoHandoff: true`，检查常规请求与 `auto-budget` 带外交接请求的 `tools` 列表。
 - **验收**：
-  1. `onlyMode` 常规请求仅直接暴露 `codemode`（其余沙箱可调用工具与 `tool_search` 保持隐藏）；达到 90% 水位时，带外交接请求仅在该请求内追加私有 `handoff` schema 并携带 `tool_choice: Named("handoff")`，完成后恢复仅暴露 `codemode`。
+  1. `onlyMode` 常规请求仅直接暴露 `codemode`（其余沙箱可调用工具与 `tool_search` 保持隐藏）；达到 `softTriggerRatio` 水位时，`auto-budget` 带外交接请求仅在该请求内追加私有 `handoff` schema 并携带 `tool_choice: Named("handoff")`，完成后恢复仅暴露 `codemode`。
 
 ## S33. Unix 作业控制挂起恢复与子进程控制终端隔离（Agent + Computer Use）
 
