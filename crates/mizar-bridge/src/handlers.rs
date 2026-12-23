@@ -184,7 +184,7 @@ fn check_archived_parent_session(state: &BridgeState, id: &str) -> Result<(), Rp
 }
 
 // Inspect persisted metadata without loading a cold session or changing its tool policy.
-fn check_session_config_target(state: &BridgeState, id: &str) -> Result<(), RpcError> {
+fn check_parent_session_target(state: &BridgeState, id: &str) -> Result<(), RpcError> {
     if let Some(session) = sessions_service(state)?.get_loaded(id) {
         check_parent_session(&session.header())
     } else {
@@ -613,7 +613,7 @@ async fn handle_session_configure(
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: SessionConfigureParams = parse_params(params)?;
-    check_session_config_target(&state, &p.session_id)?;
+    check_parent_session_target(&state, &p.session_id)?;
     let sessions = sessions_service(&state)?;
     let tools = tools_service(&state)?;
     let session = require_session(&sessions, &p.session_id)?;
@@ -1083,7 +1083,7 @@ async fn handle_session_set_tool_policy(
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: SessionSetToolPolicyParams = parse_params(params)?;
-    check_session_config_target(&state, &p.session_id)?;
+    check_parent_session_target(&state, &p.session_id)?;
     let tools = tools_service(&state)?;
     let active =
         tools.set_session_tool_policy(&p.session_id, p.enable.as_deref(), p.disable.as_deref());
@@ -1293,7 +1293,7 @@ async fn handle_tools_set_session_active(
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: SetSessionActiveToolsParams = parse_params(params)?;
-    check_session_config_target(&state, &p.session_id)?;
+    check_parent_session_target(&state, &p.session_id)?;
     let tools = tools_service(&state)?;
     let active = tools.set_active_tools(&p.session_id, &p.names);
     Ok(json!({ "activeTools": active }))
@@ -1632,7 +1632,18 @@ async fn spawn_bridge_turn(
         return Err(RpcError::app(-32006, "bridge is shutting down"));
     }
     let agent_loop = agent_loop_service(&state)?;
-    let session = turn_session(&state, session_id)?;
+    let session = if input.is_some() {
+        turn_session(&state, session_id)?
+    } else {
+        // A failed resume must not create an empty session or reserve its ID.
+        check_parent_session_target(&state, &session_id)?;
+        let session = sessions_service(&state)?.get(&session_id).ok_or_else(|| {
+            let err = mizar_agent_loop::AgentError::not_recoverable(session_id);
+            RpcError::app(-32006, err.to_string())
+        })?;
+        check_parent_session(&session.header())?;
+        session
+    };
 
     if let Some(header_cwd) = session.header().cwd
         && let Ok(tools) = state.ctx.tools()
