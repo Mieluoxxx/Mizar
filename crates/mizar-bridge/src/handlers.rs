@@ -532,7 +532,17 @@ async fn handle_session_create(state: Arc<BridgeState>, params: Value) -> Result
                 format!("session {id} already loaded"),
             ));
         }
-        check_archived_parent_session(&state, id)?;
+        if let Some(storage) = state.ctx.session_persistence()
+            && let Some(header) = storage
+                .reserve_new_session(id)
+                .map_err(persistence_rpc_error)?
+        {
+            check_parent_session(&header)?;
+            return Err(RpcError::app(
+                -32006,
+                format!("session {id} already exists"),
+            ));
+        }
     }
     let session = sessions.create_with(SessionCreateOptions {
         id: p.id,

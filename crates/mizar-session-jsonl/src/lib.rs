@@ -208,6 +208,14 @@ impl Drop for JsonlSessionPersistence {
 }
 
 impl SessionPersistence for JsonlSessionPersistence {
+    fn reserve_new_session(&self, id: &str) -> PersistenceResult<Option<SessionHeader>> {
+        validate_session_id(id)?;
+        self.request_sync(|reply| WriteCmd::ReserveNew {
+            id: id.to_owned(),
+            reply,
+        })
+    }
+
     fn create_session(&self, header: &SessionHeader) -> PersistenceResult<()> {
         validate_session_id(&header.id)?;
         self.send_cmd(WriteCmd::CreateSession(header.clone()))

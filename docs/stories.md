@@ -253,6 +253,8 @@
 
 ## S16. 长驻 stdio JSON-RPC 2.0 桥接协议（`mizar bridge`）（Agent）
 
+独立 Agent 在两个共享会话目录的 Bridge 进程中使用同一指定 ID。第一个进程新建空会话后，第二个进程创建同 ID 应返回冲突。完成首轮并卸载，重建同 ID 仍应失败。用 `turn.run` 恢复并追加第二轮，重启后两轮消息均存在。
+
 独立上下文的 Agent 使用本地构建的 `mizar bridge`，通过管道驱动 stdin/stdout（逐行按 `\n` 解析 NDJSON 帧并独立采集 stderr）。
 
 | 操作 | 可观测结果 |

@@ -102,6 +102,12 @@ impl ArchivedHistory {
 }
 
 pub trait SessionPersistence: Send + Sync + 'static {
+    /// Check a caller-supplied ID before creating it. Shared writers should hold
+    /// the write lease until release_session_lock if no existing header is returned.
+    fn reserve_new_session(&self, id: &str) -> PersistenceResult<Option<SessionHeader>> {
+        self.load_header(id)
+    }
+
     fn create_session(&self, header: &SessionHeader) -> PersistenceResult<()>;
 
     fn update_header(&self, session_id: &str, patch: SessionHeaderPatch) -> PersistenceResult<()>;
