@@ -3,7 +3,7 @@ mod mcp_cli;
 use cli::{Cli, Command, ExecArgs, Launch, TrustAction};
 use cordis::{Context, Service};
 use mizar_agent_spine::{
-    AgentSpinePlugin,
+    AgentSpinePlugin, AgentToolsMode, collect_workspace_trust_files_with_extra_paths,
     host::{HostConfig, HostProfile, assemble_host, cli_disabled_plugins},
 };
 use mizar_llm_router::LlmRouter;
@@ -180,6 +180,14 @@ async fn tui(
         spine.with_ensure_bin(interactive_bin_resolver(&app))
     };
     let mut tui_cfg = TuiConfig::new(workspace);
+    if let AgentToolsMode::Coding { mcp, .. } = &mut spine_cfg.tools_mode {
+        tui_cfg.update_project_plugin_paths(&loaded_cfg);
+        let paths = Arc::clone(&tui_cfg.project_plugin_paths);
+        mcp.trust_files_provider = Some(mizar_mcp::TrustFilesCallback::new(move |workspace| {
+            let active = paths.read().unwrap().clone();
+            collect_workspace_trust_files_with_extra_paths(workspace, &active)
+        }));
+    }
     tui_cfg.startup_logs = startup_logs;
     tui_cfg.isolated = host.isolated;
     tui_cfg.global_dir = loaded_cfg.global_dir.clone();

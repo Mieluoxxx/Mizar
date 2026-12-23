@@ -13,14 +13,15 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::manifest::{
     DiscoveredBundle, GLOBAL_PLUGIN_SKILL_RANK, PROJECT_PLUGIN_SKILL_RANK, PluginComponentFilter,
-    PluginOrigin, PluginsConfig, collect_bundle_trust_files, collect_workspace_trust_files,
-    load_bundle,
+    PluginOrigin, PluginsConfig, collect_bundle_trust_files, collect_project_files, load_bundle,
+    project_extra_paths,
 };
 
 /// Approval may cover a subset, but a running group of fibers must still
 /// match the files from which it was mounted.
 struct ProjectMount {
     workspace: PathBuf,
+    extra_paths: Vec<PathBuf>,
     files: Vec<PathBuf>,
     fingerprint: String,
 }
@@ -30,10 +31,11 @@ impl ProjectMount {
         std::fs::canonicalize(&self.workspace).unwrap_or_else(|_| self.workspace.clone())
     }
 
-    fn capture(workspace: &Path, files: Vec<PathBuf>) -> Result<Self, String> {
-        let (fingerprint, _) = fingerprint_files(workspace, &files)?;
+    fn capture(config: &PluginsConfig, files: Vec<PathBuf>) -> Result<Self, String> {
+        let (fingerprint, _) = fingerprint_files(&config.workspace, &files)?;
         Ok(Self {
-            workspace: workspace.to_owned(),
+            workspace: config.workspace.clone(),
+            extra_paths: config.project_extra_paths.clone(),
             files,
             fingerprint,
         })
@@ -59,7 +61,9 @@ impl ProjectMount {
     }
 
     fn validate(&self) -> Result<(), &'static str> {
-        let live = collect_workspace_trust_files(&self.workspace);
+        let paths =
+            project_extra_paths(&self.workspace).unwrap_or_else(|| self.extra_paths.clone());
+        let live = collect_project_files(&self.workspace, paths);
         let status = ProjectTrustStore::from_env().check(&self.workspace, &live);
         if !status.is_allowed() {
             return Err(status.label());
@@ -624,7 +628,7 @@ impl PluginManager {
         let mount = if files.is_empty() {
             None
         } else {
-            match ProjectMount::capture(&cfg.workspace, files) {
+            match ProjectMount::capture(&cfg, files) {
                 Ok(m) => Some(Arc::new(m)),
                 Err(err) => {
                     logger.warn(err.clone());

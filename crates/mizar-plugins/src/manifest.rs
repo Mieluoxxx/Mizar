@@ -234,22 +234,46 @@ impl PluginsConfig {
 
 /// Collects all executable workspace files (project mcp.json and project plugin manifests/scripts).
 pub fn collect_workspace_trust_files(workspace: &Path) -> Vec<PathBuf> {
-    let mut files = mizar_tools::trust::collect_project_mcp_files(workspace);
-    // Trust checks must discover the current project layer even after the settings
-    // file changes. Never add the user's global extraPaths to the approval set.
+    collect_workspace_trust_files_with_extra_paths(workspace, &[])
+}
+
+/// Include the host's active project directories even when settings on disk
+/// are invalid. Only paths are retained, never approval or file contents.
+pub fn collect_workspace_trust_files_with_extra_paths(
+    workspace: &Path,
+    active_paths: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut paths = project_extra_paths(workspace).unwrap_or_default();
+    for path in active_paths {
+        if !paths.contains(path) {
+            paths.push(path.clone());
+        }
+    }
+    collect_project_files(workspace, paths)
+}
+
+pub(crate) fn project_extra_paths(workspace: &Path) -> Option<Vec<PathBuf>> {
     let settings = workspace
         .join(mizar_tools::config::CONFIG_DIR_NAME)
         .join("settings.json");
-    let project_extra_paths = std::fs::read_to_string(settings)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok())
-        .and_then(|v| {
-            serde_json::from_value::<Vec<PathBuf>>(v.pointer("/plugins/extraPaths")?.clone()).ok()
-        })
-        .unwrap_or_default()
-        .into_iter()
-        .map(|path| workspace.join(path))
-        .collect();
+    let raw = match std::fs::read_to_string(settings) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let settings = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok()?;
+    let Some(paths) = settings.pointer("/plugins/extraPaths") else {
+        return Some(Vec::new());
+    };
+    let paths = serde_json::from_value::<Vec<PathBuf>>(paths.clone()).ok()?;
+    Some(paths.into_iter().map(|path| workspace.join(path)).collect())
+}
+
+pub(crate) fn collect_project_files(
+    workspace: &Path,
+    project_extra_paths: Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut files = mizar_tools::trust::collect_project_mcp_files(workspace);
     let project = PluginsConfig {
         workspace: workspace.to_owned(),
         include_project_plugins: true,

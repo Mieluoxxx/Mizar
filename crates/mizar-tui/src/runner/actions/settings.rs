@@ -538,6 +538,7 @@ impl ActionCtx<'_> {
             self.app.set_flash(format!("⚠ {msg}"));
             return;
         }
+        self.config.update_project_plugin_paths(&loaded);
         let pl_cfg = loaded.plugins_config_for_target(
             &self.config.workspace,
             self.config.settings_path.as_deref(),

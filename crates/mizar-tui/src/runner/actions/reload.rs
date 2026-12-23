@@ -63,6 +63,8 @@ impl ActionCtx<'_> {
             );
             summary.push(ui_text("人格：保持不变", "personality: kept current").to_string());
         } else {
+            // Update before any module can remount or reconnect with the new settings.
+            self.config.update_project_plugin_paths(&loaded);
             self.apply_settings_reload(&loaded, &mut summary, &mut errors, &mut module_changed)
                 .await;
             self.apply_personality_reload(&loaded);
@@ -741,6 +743,9 @@ impl ActionCtx<'_> {
         errors: &mut Vec<String>,
     ) {
         if !settings_valid {
+            if let Some(mgr) = self.ctx.get::<mizar_agent_spine::PluginManager>("plugins") {
+                mgr.revalidate_project_trust().await;
+            }
             return;
         }
         if let Some(broker) = self.ctx.get::<mizar_agent_spine::HooksBroker>("hooks") {
