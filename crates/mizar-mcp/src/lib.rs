@@ -906,6 +906,7 @@ impl McpManager {
                     .is_some_and(|s| s.source_id == PRIMARY_MCP_SOURCE)
                     && let Some(srv) = srvs.remove(name)
                 {
+                    srv.client.cancel_requests();
                     drained.push(srv);
                 }
             }
@@ -1260,6 +1261,7 @@ impl McpManager {
             let mut srvs = self.servers.lock().unwrap();
             for key in &keys {
                 if let Some(srv) = srvs.remove(key) {
+                    srv.client.cancel_requests();
                     drained.push(srv);
                 }
             }
@@ -1435,7 +1437,6 @@ impl McpManager {
                 namespace.clone(),
                 exposure,
                 client.clone(),
-                source_cancel.clone(),
             )
             .with_default_active(exposure == ToolExposure::Direct);
             def.declarable = declarable;
@@ -1580,7 +1581,6 @@ fn make_mcp_tool_def(
     namespace: ToolNamespace,
     exposure: ToolExposure,
     client: Arc<McpClient>,
-    source_cancel: CancellationToken,
 ) -> ToolDefinition {
     let mut params = remote
         .input_schema
@@ -1607,12 +1607,10 @@ fn make_mcp_tool_def(
     ToolDefinition::async_rich_tool(full_name, desc, params, move |args, call_ctx| {
         let client = Arc::clone(&client);
         let remote_name = remote_name.clone();
-        let source_cancel = source_cancel.clone();
         async move {
             let call_cancel = call_ctx.cancel.clone();
             let res = tokio::select! {
                 biased;
-                _ = source_cancel.cancelled() => return Err(transport::McpError::Cancelled.into()),
                 _ = call_cancel.cancelled() => return Err(transport::McpError::Cancelled.into()),
                 r = client.call_tool(&remote_name, args, &call_cancel) => r?,
             };

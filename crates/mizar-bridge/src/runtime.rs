@@ -66,6 +66,26 @@ pub(crate) struct StartedRuntime {
     pub(crate) state: Arc<BridgeState>,
 }
 
+impl StartedRuntime {
+    pub(crate) async fn wait_for_initial_catalog(&self) {
+        if let Some(mcp) = self.state.ctx.get::<McpManager>("mcp") {
+            mcp.wait_for_initial_catalog(None).await;
+        }
+    }
+
+    pub(crate) fn restore_wakeups(&self) {
+        if let Ok(agent_loop) = self.app.agent_loop() {
+            agent_loop.set_wake_policy(Some(Arc::new(|_| true)));
+            agent_loop.set_record_selection(true);
+            if let Some(sessions) = self.app.get::<mizar_session::SessionStore>("sessions") {
+                for session in sessions.list() {
+                    agent_loop.try_wake(&session.id);
+                }
+            }
+        }
+    }
+}
+
 fn mount_plugin<P: cordis::Plugin>(
     ctx: &Context,
     name: &str,
@@ -211,21 +231,6 @@ pub(crate) async fn start_runtime(
         .map_err(|_| "timed out waiting for core services".to_string())?
         .map_err(|e| format!("core services failed to become ready: {e}"))?;
         app.wait_all_settled().await;
-        // Resolve Direct declarations before restoring wakeups or announcing
-        // bridge.ready. Indirect-only servers remain on the background path.
-        if let Some(mcp) = state.ctx.get::<McpManager>("mcp") {
-            mcp.wait_for_initial_catalog(None).await;
-        }
-        if let Ok(agent_loop) = app.agent_loop() {
-            agent_loop.set_wake_policy(Some(Arc::new(|_| true)));
-            agent_loop.set_record_selection(true);
-            if let Some(sessions) = app.get::<mizar_session::SessionStore>("sessions") {
-                for session in sessions.list() {
-                    agent_loop.try_wake(&session.id);
-                }
-            }
-        }
-
         if let Some(ref dir) = sessions_dir
             && app
                 .get::<SessionPersistenceHandle>(SERVICE_SESSION_PERSISTENCE)

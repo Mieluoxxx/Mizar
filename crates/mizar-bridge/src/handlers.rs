@@ -62,7 +62,6 @@ pub async fn dispatch_rpc(
     };
     let res = match method.as_str() {
         "runtime.info" => handle_runtime_info(state).await,
-        "runtime.shutdown" => Ok(json!({ "ok": true })),
         "router.reload" => handle_router_reload(state, params).await,
         "llm.complete" => handle_llm_complete(state, params).await,
         "session.create" => handle_session_create(state, params).await,
@@ -1372,7 +1371,16 @@ async fn handle_plugins_reload(state: Arc<BridgeState>) -> Result<Value, RpcErro
     let Some(mgr) = state.ctx.get::<PluginManager>(SERVICE_PLUGINS) else {
         return Ok(serialize_plugin_snapshot(PluginSnapshot::default()));
     };
-    let snapshot = mgr.reload(None).await;
+    let config = if state.isolated {
+        None
+    } else {
+        Some(
+            mizar_agent_spine::config::load_plugins_config(&state.workspace).map_err(|err| {
+                RpcError::app(-32000, format!("cannot reload plugin settings: {err}"))
+            })?,
+        )
+    };
+    let snapshot = mgr.reload(config).await;
     if !state.isolated {
         let _mcp_guard = state.mcp_fiber.lock().await;
         if let Some(mcp) = state.ctx.get::<McpManager>("mcp") {

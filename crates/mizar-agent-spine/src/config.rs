@@ -125,6 +125,23 @@ pub fn load_mizar_config_with_global(
     workspace: &Path,
     global_dir: Option<&Path>,
 ) -> LoadedMizarConfig {
+    load_config_layers(workspace, global_dir, false)
+}
+
+#[cfg(feature = "plugins")]
+pub fn load_plugins_config(workspace: &Path) -> Result<mizar_plugins::PluginsConfig, String> {
+    let loaded = load_config_layers(workspace, resolve_global_config_dir().as_deref(), true);
+    if !loaded.errors.is_empty() {
+        return Err(loaded.errors.join("\n"));
+    }
+    Ok(loaded.plugins_config(workspace))
+}
+
+fn load_config_layers(
+    workspace: &Path,
+    global_dir: Option<&Path>,
+    settings_only: bool,
+) -> LoadedMizarConfig {
     let mut out = LoadedMizarConfig {
         global_dir: global_dir.map(Path::to_path_buf),
         project_dir: resolve_project_config_dir(workspace),
@@ -170,6 +187,9 @@ pub fn load_mizar_config_with_global(
             Err(err) => out.errors.push(err),
         }
 
+        if settings_only {
+            continue;
+        }
         let soul_path = dir.join(SOUL_FILE_NAME);
         match read_soul_file(&soul_path) {
             Ok(Some(content)) => {

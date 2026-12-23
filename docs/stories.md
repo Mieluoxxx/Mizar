@@ -818,6 +818,9 @@ flowchart TD
   8. 让一个项目插件提供两个 MCP 服务。第一个成功发布后改动插件 `mcp.json`，让第二个握手失败。随后重新批准并重载插件。
   9. 使用 `mizar exec` 分别指定 `--only-mcp a` 和 `--only-mcp demo:s`，检查主配置与插件进程启动记录。
   10. 让项目主配置中的 Direct 服务 `demo:s` 延迟握手，全局插件提供同名 Codemode 服务。收到 `bridge.ready` 后立即检查首轮工具，再撤销项目授权并新建会话。
+  11. 启动非隔离 Bridge 后在项目设置中新增一个 `plugins.extraPaths` 路径，批准后调用 `plugins.reload`。再将设置改成无效 JSON 并重载，最后恢复有效设置、移除路径并重载。
+  12. 使用延迟握手的 Direct MCP，分别在握手期间关闭标准输入、发送 `runtime.shutdown` 和保持连接等待正常就绪。
+  13. 配置两个提供资源的 HTTP MCP，按名称排序让全局服务先响应、项目服务后响应。让模型调用 `list_mcp_resources`，分别在等待全局服务和等待项目服务时执行 `trust.revoke`，检查服务请求记录并再次列出资源。两轮之间重新批准并重载。
 - **验收**：
   1. `mcp.add/disable/enable/remove` 原子更新对应作用域 `mcp.json` 且不丢失未知字段；未授权时 `mcp.probe` 返回结构化 `status: "failed"` 且不启动项目进程，`trust.approve` 后 `mcp.probe` 返回结构化 `toolsCount` 与 `status: "ok"` 且不污染 `stdout`。
   2. 非隔离下 `trust.approve` 后 `mcp.reload` 与 `plugins.reload` 成功挂载项目 MCP 与项目插件；`trust.revoke` 返回 `revoked: true` 并同步注销已挂载的项目工具、hooks 与项目 MCP（不影响全局/程序化源）；`--isolated` 下写全局 MCP、软链逃逸写入与 `trust.approve/revoke` 均被拒绝（`rpc.forbidden`，`retryable: false`），`mcp.probe` 返回空列表。
@@ -829,3 +832,6 @@ flowchart TD
   8. 最后一个握手失败时仍复核授权，同批已发布的工具和目录随之清除。重新批准并重载后，第一个服务可以重新发布。
   9. 每次仅启动指定名称对应的服务，其他来源不连接也不占用命名空间。
   10. 首轮包含主配置的 Direct 工具，插件不抢占同名服务。撤销后新会话不会因未连接的插件服务自动激活 Codemode，也不展示该命名空间。
+  11. 无需重启即可挂载已批准的新插件。设置解析失败时返回明确错误，`plugins.status` 仍保留原快照。移除路径并重载后插件消失。
+  12. 输入关闭或收到停机请求时不等待慢速握手结束，不恢复会话唤醒也不发送 `bridge.ready`。停机请求收到 `ok: true`。正常启动仍在 Direct 工具就绪后发送 `bridge.ready`。
+  13. 等待全局服务时撤销，客户端不会再向项目服务发出资源请求。等待项目服务时撤销，客户端中止请求。两种情况下全局服务都仍可独立列出资源。
