@@ -192,14 +192,37 @@ fn check_session_config_target(state: &BridgeState, id: &str) -> Result<(), RpcE
     }
 }
 
+// Both explicit and implicit creation must reserve an unused ID before
+// publishing an empty session. Never recreate a known archive after a load error.
+fn reserve_or_find_parent(
+    state: &BridgeState,
+    id: &str,
+) -> Result<Option<SessionHeader>, RpcError> {
+    let Some(storage) = state.ctx.session_persistence() else {
+        return Ok(None);
+    };
+    match storage.reserve_new_session(id) {
+        Ok(header) => {
+            if let Some(existing) = &header {
+                check_parent_session(existing)?;
+            }
+            Ok(header)
+        }
+        Err(err @ PersistenceError::SessionBusy(_)) => {
+            // A completed child may still be locked by its parent process.
+            check_archived_parent_session(state, id)?;
+            Err(persistence_rpc_error(err))
+        }
+        Err(err) => Err(persistence_rpc_error(err)),
+    }
+}
+
 fn turn_session(state: &BridgeState, id: String) -> Result<Arc<Session>, RpcError> {
     let sessions = sessions_service(state)?;
     let session = match sessions.get_loaded(&id) {
         Some(session) => session,
-        None => {
-            check_archived_parent_session(state, &id)?;
-            sessions.get_or_create(Some(id))
-        }
+        None if reserve_or_find_parent(state, &id)?.is_some() => require_session(&sessions, &id)?,
+        None => sessions.create(Some(id)),
     };
     check_parent_session(&session.header())?;
     Ok(session)
@@ -532,12 +555,7 @@ async fn handle_session_create(state: Arc<BridgeState>, params: Value) -> Result
                 format!("session {id} already loaded"),
             ));
         }
-        if let Some(storage) = state.ctx.session_persistence()
-            && let Some(header) = storage
-                .reserve_new_session(id)
-                .map_err(persistence_rpc_error)?
-        {
-            check_parent_session(&header)?;
+        if reserve_or_find_parent(&state, id)?.is_some() {
             return Err(RpcError::app(
                 -32006,
                 format!("session {id} already exists"),
