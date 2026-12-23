@@ -815,6 +815,8 @@ flowchart TD
 
 ## S54. `mizar bridge` + `@mizar/sdk` 全量扩展 RPC 与事件（独立 Agent）
 
+独立 Agent 在 Linux 用 SDK 的 `binaryPath` 指向暂时无执行权限的二进制。首次启动收到 `EACCES` 后恢复执行权限，直接在同一实例重试，确认可完成一轮 mock 对话并正常停止。
+
 - **前置**：隔离 `MIZAR_HOME` 与临时工作区，准备一个可握手的最小 stdio MCP 脚本与含 `plugin.json` / `hooks.json` 的项目插件。
 - **操作**：
   1. 启动 `mizar bridge --mock --tools-mode coding -C <ws>`（非 `--isolated`），依次调用 `mcp.add`、`mcp.disable`、`mcp.enable`、`mcp.probe`（未授权状态）、`trust.status`、`trust.approve`、`mcp.probe`（已授权状态）。
