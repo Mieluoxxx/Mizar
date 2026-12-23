@@ -34,19 +34,23 @@ pub const ALLOWED_JS_EVENTS: &[&str] = &[
     EVENT_TOOLS_POST_EXECUTE,
 ];
 
+#[derive(Clone)]
+pub(crate) struct ProjectScope {
+    pub workspace: PathBuf,
+    pub validate: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
 fn session_matches_workspace(
     tools_rt: &ToolRuntime,
     session_id: Option<&str>,
-    authorized: Option<&std::path::Path>,
+    project: Option<&ProjectScope>,
 ) -> bool {
-    let Some(expected) = authorized else {
-        return true;
-    };
-    let effective = session_id
-        .and_then(|sid| tools_rt.session_config(sid))
-        .and_then(|cfg| cfg.cwd.clone())
-        .unwrap_or_else(|| expected.to_path_buf());
-    std::fs::canonicalize(&effective).unwrap_or(effective) == expected
+    project.is_none_or(|scope| {
+        session_id
+            .and_then(|sid| tools_rt.session_config(sid))
+            .is_none_or(|cfg| cfg.matches_workspace(&scope.workspace))
+            && (scope.validate)()
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -352,6 +356,7 @@ async fn invoke_js_export(
     session_id: Option<String>,
     parent_ctx: Context,
     tools_rt: Arc<ToolRuntime>,
+    project: Option<ProjectScope>,
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<Value, String> {
@@ -395,6 +400,7 @@ async fn invoke_js_export(
                 Async(move |name: String, args_json: String| {
                     let rt = Arc::clone(&tools_for_cb);
                     let sid = sid_for_cb.clone();
+                    let scope = project.clone();
                     let cancel = cancel_for_cb.clone();
                     async move {
                         let args: Value = match serde_json::from_str(&args_json) {
@@ -404,8 +410,16 @@ async fn invoke_js_export(
                                     .to_string();
                             }
                         };
+                        if scope.as_ref().is_some_and(|scope| !(scope.validate)()) {
+                            return json!({"__error": "Plugin approval is no longer valid"})
+                                .to_string();
+                        }
                         let res = rt
-                            .execute_nested(ToolExecution::new(name, args, sid), cancel, None)
+                            .execute_nested_in_workspace(
+                                ToolExecution::new(name, args, sid),
+                                cancel,
+                                scope.as_ref().map(|s| s.workspace.as_path()),
+                            )
                             .await;
                         if res.is_error {
                             json!({ "__error": res.content }).to_string()
@@ -509,11 +523,11 @@ async fn invoke_js_export(
     }
 }
 
-pub async fn mount_js_plugin(
+pub(crate) async fn mount_js_plugin(
     ctx: &Context,
     tools_rt: Arc<ToolRuntime>,
     spec: ValidatedJsPlugin,
-    authorized_workspace: Option<PathBuf>,
+    project: Option<ProjectScope>,
 ) -> Result<Vec<Cleanup>, String> {
     let mut cleanups = Vec::new();
     let logger = ctx.logger_named(format!("plugin:{}", spec.plugin_id));
@@ -524,8 +538,8 @@ pub async fn mount_js_plugin(
         let source = Arc::clone(&spec.source);
         let tool_name = tool.name.clone();
         let tools_for_exec = Arc::clone(&tools_rt);
-        let auth_ws = authorized_workspace.clone();
-        let def = ToolDefinition::async_rich_tool(
+        let auth_ws = project.clone();
+        let mut def = ToolDefinition::async_rich_tool(
             tool.name.clone(),
             tool.description.clone(),
             tool.parameters.clone(),
@@ -540,7 +554,7 @@ pub async fn mount_js_plugin(
                     if !session_matches_workspace(
                         &tools_for_exec,
                         call_ctx.exec.session_id.as_deref(),
-                        auth_ws.as_deref(),
+                        auth_ws.as_ref(),
                     ) {
                         return Err(format!(
                             "project JS plugin `{plugin_id}` is not authorized for this session workspace"
@@ -557,6 +571,7 @@ pub async fn mount_js_plugin(
                         call_ctx.exec.session_id.clone(),
                         call_ctx.ctx.clone(),
                         tools_for_exec,
+                        auth_ws,
                         JS_TOOL_TIMEOUT,
                         call_ctx.cancel.clone(),
                     )
@@ -575,6 +590,7 @@ pub async fn mount_js_plugin(
         .with_execution_mode(ToolExecutionMode::Sequential)
         .with_annotations(ToolAnnotations::default());
 
+        def.authorized_workspace = project.as_ref().map(|scope| scope.workspace.clone());
         match tools_rt.register_stable_loadout(def) {
             Ok(cleanup) => cleanups.push(cleanup),
             Err(e) => {
@@ -592,7 +608,7 @@ pub async fn mount_js_plugin(
                 let source = Arc::clone(&spec.source);
                 let pctx = ctx.clone();
                 let tools_for_ev = Arc::clone(&tools_rt);
-                let auth_ws = authorized_workspace.clone();
+                let auth_ws = project.clone();
                 let log = logger.clone();
                 ctx.on_serial::<AgentUserPromptSubmitEvent, (), _, _>(
                     EVENT_AGENT_USER_PROMPT_SUBMIT,
@@ -608,7 +624,7 @@ pub async fn mount_js_plugin(
                             if !session_matches_workspace(
                                 &tools_for_ev,
                                 Some(ev.session.id.as_str()),
-                                auth_ws.as_deref(),
+                                auth_ws.as_ref(),
                             ) {
                                 return None;
                             }
@@ -628,6 +644,7 @@ pub async fn mount_js_plugin(
                                 Some(ev.session.id.clone()),
                                 pctx,
                                 tools_for_ev,
+                                auth_ws,
                                 JS_EVENT_TIMEOUT,
                                 ev.cancel.clone(),
                             )
@@ -672,7 +689,7 @@ pub async fn mount_js_plugin(
                 let source = Arc::clone(&spec.source);
                 let pctx = ctx.clone();
                 let tools_for_ev = Arc::clone(&tools_rt);
-                let auth_ws = authorized_workspace.clone();
+                let auth_ws = project.clone();
                 let log = logger.clone();
                 ctx.on_waterfall_with(
                     EVENT_TOOLS_PRE_EXECUTE,
@@ -690,7 +707,7 @@ pub async fn mount_js_plugin(
                                 || !session_matches_workspace(
                                     &tools_for_ev,
                                     exec.session_id.as_deref(),
-                                    auth_ws.as_deref(),
+                                    auth_ws.as_ref(),
                                 )
                             {
                                 return next.call(exec).await;
@@ -712,6 +729,7 @@ pub async fn mount_js_plugin(
                                 exec.session_id.clone(),
                                 pctx,
                                 tools_for_ev,
+                                auth_ws,
                                 JS_EVENT_TIMEOUT,
                                 CancellationToken::new(),
                             )
@@ -746,7 +764,7 @@ pub async fn mount_js_plugin(
                 let source = Arc::clone(&spec.source);
                 let pctx = ctx.clone();
                 let tools_for_ev = Arc::clone(&tools_rt);
-                let auth_ws = authorized_workspace.clone();
+                let auth_ws = project.clone();
                 let log = logger.clone();
                 ctx.on_waterfall(
                     EVENT_TOOLS_POST_EXECUTE,
@@ -765,7 +783,7 @@ pub async fn mount_js_plugin(
                                 || !session_matches_workspace(
                                     &tools_for_ev,
                                     input.exec.session_id.as_deref(),
-                                    auth_ws.as_deref(),
+                                    auth_ws.as_ref(),
                                 )
                             {
                                 return next.call(input).await;
@@ -791,6 +809,7 @@ pub async fn mount_js_plugin(
                                 input.exec.session_id.clone(),
                                 pctx,
                                 tools_for_ev,
+                                auth_ws,
                                 JS_EVENT_TIMEOUT,
                                 input.cancel.clone(),
                             )

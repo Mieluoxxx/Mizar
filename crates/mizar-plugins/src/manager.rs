@@ -26,6 +26,10 @@ struct ProjectMount {
 }
 
 impl ProjectMount {
+    fn canonical_workspace(&self) -> PathBuf {
+        std::fs::canonicalize(&self.workspace).unwrap_or_else(|_| self.workspace.clone())
+    }
+
     fn capture(workspace: &Path, files: Vec<PathBuf>) -> Result<Self, String> {
         let (fingerprint, _) = fingerprint_files(workspace, &files)?;
         Ok(Self {
@@ -819,9 +823,10 @@ impl PluginManager {
                                         trusted: item.trusted,
                                         manifest,
                                     };
-                                    match broker.register_checked_source(
+                                    match broker.register_scoped_source(
                                         format!("plugin:{}", item.bundle.id),
                                         source,
+                                        project.as_ref().map(|m| m.canonical_workspace()),
                                         project.as_ref().map(|mount| mgr.validator(mount)),
                                     ) {
                                         Ok(cleanup) => {
@@ -938,9 +943,9 @@ impl PluginManager {
                                         &c,
                                         Arc::clone(&tools_rt),
                                         spec,
-                                        project.as_ref().map(|m| {
-                                            std::fs::canonicalize(&m.workspace)
-                                                .unwrap_or_else(|_| m.workspace.clone())
+                                        project.as_ref().map(|m| crate::js::ProjectScope {
+                                            workspace: m.canonical_workspace(),
+                                            validate: mgr.validator(m),
                                         }),
                                     )
                                     .await

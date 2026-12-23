@@ -874,8 +874,11 @@ flowchart TD
   1. 调用 `plugin_manage({ action: "validate", path: "<resolved-mizar-home>/plugins/demo-js" })`（传入解析后的实际路径），故意先写一段语法错误或不支持的事件名，修正后再次 `validate`。
   2. 调用 `plugin_manage({ action: "reload" })` 与 `plugin_manage({ action: "list" })`，随后直接调用插件注册的新工具（并在其中通过 `ctx.tools.read` 读工作区文件）。
   3. 在 TUI `/settings` 的 `[插件]` Tab 查看 `demo-js` 的 `js(1)` 标记并切换关闭/重新启用；再将同类插件放到项目 `.mizar/plugins/proj-js/`，未 `mizar trust approve` 时检查不会被挂载。
+  4. 在同一 Bridge 中为 A、B 分别设置工作目录。仅在 A 授权含 JS、`UserPromptSubmit` 外部钩子的项目插件。比较两个会话的模型请求和沙箱工具列表，在 A 的 JS 等待期间把该会话切到 B，再触发 `ctx.tools.read`。
+  5. 重启 Bridge，在两个持久化会话首次 `turn.run` 前分别调用 `tools.set_session_active` 仅允许 `read`、`session.set_tool_policy` 禁用 `bash`。另恢复一个普通会话，新增 JS 插件并执行 `plugin_manage reload`，用 `tool_search` 搜索未激活的 Deferred MCP 工具。
 - **验收**：
   1. `validate` 在隔离 `rquickjs` 沙箱中拦截语法错误、非法工具名、路径穿越及不支持的事件名，返回清晰错误；修正后返回 `jsTools` 与 `jsEvents` 清单。
   2. `reload` 后新工具立即可调用，`ctx.tools.<name>` 经由 `ToolRuntime::execute_nested` 执行并受审批与权限约束；三类事件按约定生效（`deny` 拦截、`context`/`note` 附加），异常或超时仅记错误日志而不崩溃主进程。
   3. `/settings` `[插件]` Tab 显示 `js(N)` 组件并支持热卸载/启用且写回 `settings.json` 的 `plugins.disabledPlugins`；项目级 `entry` 脚本纳入 SHA-256 信任门控，未信任或修改后均跳过挂载（验证快照字节与批准摘要一致，防止 TOCTOU）。
-  4. 补充验证：项目 A 授权的 JS 插件不会接收项目 B 会话的事件或允许被 B 会话调用；JS 工具递归或循环调用受深度限制拦截；永不结算的 JS Promise 取消时可立即退出并取消子调用；`mizar plugins` 同时展示全局与项目 `extraPaths`；普通会话恢复后仍可在沙箱中发现并调用未激活的 `Codemode` / `Deferred` MCP 工具。
+  4. 补充验证：B 的请求、沙箱和事件均不包含 A 的项目工具或钩子输出，全局插件仍可用。切换工作区后 A 的嵌套读取被拒绝；JS 工具递归或循环调用受深度限制拦截；永不结算的 JS Promise 取消时可立即退出并取消子调用；`mizar plugins` 同时展示全局与项目 `extraPaths`；普通会话恢复后仍可在沙箱中发现并调用未激活的 `Codemode` / `Deferred` MCP 工具。
+  5. 首轮模型请求分别只声明 `read` 和排除 `bash`。普通会话热加载后可立即调用新 JS 工具，搜索及时返回并激活匹配工具，受限会话仍遵守各自的工具策略。

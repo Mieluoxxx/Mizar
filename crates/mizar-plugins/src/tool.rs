@@ -177,6 +177,14 @@ pub fn register_plugin_manage_tool(
                     .get("action")
                     .and_then(Value::as_str)
                     .ok_or("missing `action` parameter")?;
+                let activate = |snapshot: &crate::PluginSnapshot, id: Option<&str>| {
+                    if let Some(sid) = call_ctx.exec.session_id.as_deref() {
+                        let names: Vec<_> = snapshot.plugins.iter()
+                            .filter(|p| p.enabled && id.is_none_or(|id| p.id == id))
+                            .flat_map(|p| p.js_tools.iter().cloned()).collect();
+                        tools_rt_for_exec.activate_restored_tools(sid, &names);
+                    }
+                };
                 let payload = match action {
                     "list" => {
                         let snap = mgr.snapshot();
@@ -232,6 +240,7 @@ pub fn register_plugin_manage_tool(
                         let Some(actual) = actual_enabled else {
                             return Err(format!("plugin `{id}` not found after reload").into());
                         };
+                        if enable && actual { activate(&snap, Some(id)); }
                         json!({
                             "ok": actual == enable,
                             "id": id,
@@ -242,6 +251,7 @@ pub fn register_plugin_manage_tool(
                     }
                     "reload" => {
                         let snap = mgr.reload(None).await;
+                        activate(&snap, None);
                         json!({
                             "ok": true,
                             "plugins": snap.plugins,

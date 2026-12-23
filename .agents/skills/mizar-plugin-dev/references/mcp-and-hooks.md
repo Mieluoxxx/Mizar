@@ -22,5 +22,6 @@
 
 - 跨进程隔离执行，非 shell 启动（`command` + `args` 分离，仅在 `args` 单次非递归展开 `${PLUGIN_ROOT}` / `${PLUGIN_DATA}`）。
 - 最小环境变量白名单，不透传 `OPENAI_API_KEY` 等宿主机敏感变量；有硬超时与进程组 `killpg` 清理。
-- 支持五类事件：`agent/session-start`、`agent/user-prompt-submit`、`tools/pre-execute`、`tools/post-execute`、`agent/stop`。
+- `hooks.json` 支持 `SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`Stop`。
+- `index.js` 的 `events` 使用 `agent/user-prompt-submit`、`tools/pre-execute`、`tools/post-execute`。
 - 适合需要调用外部语言/二进制工具的钩子；轻量逻辑优先用 `entry: "index.js"`。

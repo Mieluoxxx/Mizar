@@ -5,7 +5,7 @@ group: getting-started
 order: 1
 ---
 
-Mizar 是基于自研 **Cordis 微内核（37 个 Cargo Crate，含 32 个运行时/插件 + 5 个纯核心）** 构建的 Rust 终端 AI 编程 Agent，唯一可执行入口为 `mizar`。
+Mizar 是基于自研 **Cordis 微内核（39 个 Cargo Crate，含 34 个运行时/插件 + 5 个纯核心）** 构建的 Rust 终端 AI 编程 Agent，唯一可执行入口为 `mizar`。
 
 系统围绕「流式推理 → 并行/串行工具执行 → 只追加 JSONL 会话持久化 → KV Cache 前缀稳定」主循环设计，同时提供交互式全屏 TUI 工作台、确定性无头 `exec` 模式、长驻 stdio JSON-RPC 2.0 桥接模式 `mizar bridge` 以及原生 ACP v2 宿主模式 `mizar acp`。
 
