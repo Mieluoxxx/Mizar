@@ -71,7 +71,7 @@ impl ScheduleRuntime {
         let owner = self
             .sessions
             .get_loaded(sid)
-            .filter(|s| !s.is_ephemeral())
+            .filter(|s| !s.is_ephemeral() && !s.header().is_subagent())
             .ok_or("No active parent session")?;
         let max = Duration::from_secs(MAX_DELAY_SECS);
         if text.trim().is_empty() || text.len() > MAX_TEXT_BYTES {

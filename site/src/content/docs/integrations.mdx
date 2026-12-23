@@ -1,6 +1,6 @@
 ---
 title: Bridge、SDK 与 ACP
-description: 使用 mizar bridge（JSON-RPC 2.0 v2.0 / 32 RPC / 23 事件）、零依赖 @mizar/sdk 与原生 mizar acp（ACP v2）将 Mizar 嵌入桌面端、IDE 或自动化系统。
+description: 使用 mizar bridge（JSON-RPC 2.0 v2.0 / 53 RPC / 25 事件）、零依赖 @mizar/sdk 与原生 mizar acp（ACP v2）将 Mizar 嵌入桌面端、IDE 或自动化系统。
 group: reference
 order: 10
 ---
@@ -13,7 +13,7 @@ order: 10
 
 | 方式 | 传输协议 | 适用场景 | 核心能力 |
 | :--- | :--- | :--- | :--- |
-| **`mizar bridge` + `@mizar/sdk`** | Stdio NDJSON · JSON-RPC 2.0（`v2.0`） | 外围应用与机器人（如 megrez bot）、Web 后端、多会话编排 | 32 个正向 RPC、23 个推送事件、反向 `tool.invoke`、信箱排队与自动唤醒、每会话目录与 `secretEnv` 隔离、动态路由热重载 |
+| **`mizar bridge` + `@mizar/sdk`** | Stdio NDJSON · JSON-RPC 2.0（`v2.0`） | 外围应用与机器人（如 megrez bot）、Web 后端、多会话编排 | 53 个正向 RPC、25 个推送事件、反向 `tool.invoke`、信箱排队与自动唤醒、每会话目录与 `secretEnv` 隔离、动态路由热重载、子代理与定时提醒、插件/信任/MCP 全链路管理 |
 | **`mizar acp`** | Stdio JSON-RPC 2.0 · 原生 **ACP v2** | Zed、Neovim 等支持 ACP 的 IDE 与编辑器 | 标准会话生命周期、实时 `configOptions`、交互审批、`git_patch` diff、只读终端流、会话级 MCP 隔离 |
 | **`mizar exec`** | 单次进程 CLI（`text` / `json` / `ndjson`） | CI/CD 流水线、批处理脚本 | 分层退出码（`0`/`1`/`2`/`3`/`124`/`130`）与 `--trace-out` 轨迹导出 |
 
@@ -23,15 +23,19 @@ order: 10
 
 `mizar bridge` 通过 `stdout` 严格按 `\n` 输出 NDJSON 帧，内部日志全部进入 `stderr`。就绪后自动推送 `bridge.ready` 握手事件（包含 `protocolVersion: "2.0"`、`bridgeVersion`、`workspace`、`toolsMode`、`activeProvider` 与 `activeModel`）。
 
+发送 `bridge.ready` 前，Bridge 会等待含 Direct 工具的 MCP 服务完成首次握手，包括插件提供的服务。握手失败可通过 `mcp.status` 查看。仅使用 Codemode 时，服务在后台连接。
+
+通过 `codemode.set_config` 可更新 `onlyMode`、`maxWorkers` 和 `timeoutMs`。Codemode 常驻启用。兼容字段 `enabled` 接受 `true` 或 `null`，返回值为 `true`。传入 `false` 会拒绝整次更新。可用会话工具过滤器排除 Codemode。
+
 ```sh title="以 coding 模式启动长驻 Bridge"
 mizar bridge --tools-mode coding -C /path/to/workspace
 ```
 
 - `--tools-mode none`（默认）：不挂载内置编码工具与 `job`，适合宿主通过 `tools.register` 完全接管工具执行。
 - `--tools-mode coding`：额外挂载内置 `read`、`bash`、`edit`、`write`、`grep`、`find` 与后台任务 `job`。
-- 收到 `runtime.shutdown`、关闭 `stdin`（EOF）或收到 `SIGINT`/`SIGTERM` 时自动取消在途回合、关闭 AgentLoop、回收后台任务与 MCP 子进程并退出（码 `0`）。
+- 收到 `runtime.shutdown`、关闭 `stdin`（EOF）或收到 `SIGINT`/`SIGTERM` 时自动取消在途回合、关闭 AgentLoop、停止定时提醒与子代理、回收后台任务与 MCP 子进程并退出（码 `0`）。
 
-### 32 个正向 RPC
+### 53 个正向 RPC
 
 <div data-table-nowrap="first-column">
 
@@ -41,23 +45,25 @@ mizar bridge --tools-mode coding -C /path/to/workspace
 | **会话管理** | `session.create`、`session.configure`、`session.append_notice`、`session.list`、`session.history`、`session.fork`、`session.unload` | 创建/列举/分叉会话；配置每会话 `cwd`、`restrictToWorkspace`、`extraDirs`、`env` 与自动脱敏 `secretEnv`；倒序分页冷读历史；空闲刷盘并释放 OS `flock` 锁 |
 | **上下文与交接** | `session.compact`、`session.context_pressure`、`session.list_segments`、`session.read_segment`、`handoff.set_config` | 手动交接、查询水位、列举与冷读分段（不解码图片 Blob）、调整进程内交接参数（Bridge 不隐式继承 `settings.json` 中的 `handoff` 配置） |
 | **提示词与策略** | `prompt.set_section`、`prompt.remove_section`、`session.set_tool_policy` | 动态增删系统提示词段落，以及按会话差量开关工具 |
-| **动态工具与 MCP** | `tools.register`、`tools.unregister`、`tools.list`、`tools.set_session_active`、`tool.emit_update`、`mcp.reload`、`mcp.status` | 注册宿主侧反向工具、推送中间进度、热重载与查询 MCP 状态 |
+| **动态工具与 MCP** | `tools.register`、`tools.unregister`、`tools.list`、`tools.set_session_active`、`tool.emit_update`、`mcp.reload`、`mcp.status`、`mcp.add`、`mcp.remove`、`mcp.enable`、`mcp.disable`、`mcp.probe` | 注册宿主侧反向工具、推送中间进度、热重载与查询 MCP 状态、原子增删启停 `mcp.json`（含 `--isolated` 下禁改全局）与限并发握手探测 |
+| **插件、信任与调参** | `plugins.status`、`plugins.reload`、`trust.status`、`trust.approve`、`trust.revoke`、`skills.list`、`trajectory.export`、`codemode.set_config`、`hooks.set_config` | 查询/热重载 Agent Plugins 1.1 状态；查询/授权/撤销项目信任指纹（`--isolated` 下禁写且不读全局）；列出技能与遮蔽报告；导出轨迹（`json` / `jsonl`）；进程内热调 `codemode` 与 `hooks` 参数 |
+| **子代理与定时提醒** | `subagent.list`、`subagent.spawn`、`subagent.send`、`subagent.stop`、`schedule.create`、`schedule.list`、`schedule.cancel` | 管理持久化只读子代理（含可用模型列表）与会话级定时提醒，配合 `subagent.changed` / `schedule.changed` 事件刷新 |
 | **回合控制** | `turn.run`、`turn.resume`、`turn.steer`、`turn.followup`、`turn.remove_inbox`、`turn.cancel` | 显式启动新回合（支持持久化 `metadata`）；沿原回合恢复可恢复的中断或取消回合（不追加用户消息）；步间插话或排入下一轮（返回 `messageId`）；取消运行中回合并保留排队消息；显式 `run`/`resume` 返回 `{ runId, sessionId }`，活跃会话上的新 `run`/`resume` 返回 `session_busy` |
 
 </div>
 
-### 23 个推送事件与反向 `tool.invoke`
+### 25 个推送事件与反向 `tool.invoke`
 
 - **握手（1）**：`bridge.ready`。
 - **Agent 回合与流式（13）**：`agent.turn_start`、`agent.turn_end`、`agent.turn_notice`、`agent.steer_applied`（步间插话注入上下文时触发）、`agent.step_start`、`agent.step_end`、`agent.text_delta`、`agent.reasoning_delta`、`agent.tool_call`、`agent.tool_update`、`agent.tool_result`、`agent.retry`、`agent.usage`。
-- **会话信箱（4）**：`agent.inbox_inserted`（`messageId`、`lane`、`source`）、`agent.inbox_claimed`（`messageId`、`source`、`turn`）、`agent.inbox_discarded`（`messageIds`、`reason: removed | cancelled | session_closed`）。收到 `agent.inbox_deferred` 时，将 `messageIds` 对应的插话按顺序移到 `next_turn` 队首，保留原 ID。
-- **后台任务与交接（5）**：`job.started`、`job.finished`、`handoff.start`、`handoff.progress`、`handoff.end`。
+- **会话信箱（4）**：`agent.inbox_inserted`（`messageId`、`lane`、`source`）、`agent.inbox_claimed`（`messageId`、`source`、`turn`）、`agent.inbox_discarded`（`messageIds`、`reason: removed | cancelled | session_closed | hook_denied`）。收到 `agent.inbox_deferred` 时，将 `messageIds` 对应的插话按顺序移到 `next_turn` 队首，保留原 ID。
+- **后台任务、交接与扩展（7）**：`job.started`、`job.finished`、`handoff.start`、`handoff.progress`、`handoff.end`、`subagent.changed`、`schedule.changed`。
 - **统一回合生命周期**：`agent.turn_start` 携带 `trigger: "user" | "resume" | "wakeup"` 与 `runId: string | null`；`agent.turn_end` 携带相同 `runId`、`reason`、`text`、`steps`、`usage`、`lastStepOutcome`、`canResume`、脱敏的 `errorDetail`（无错误为 `null`）及 `tsMs`。显式 `turn.run` / `turn.resume` 的回合事件使用对应响应中的 `runId`，排队 follow-up 与后台任务唤醒等自动回合的 `runId` 为 `null`。旧的 `turn.completed` 与 `agent.steer_returned` 已移除。
 - **反向 `tool.invoke` RPC**：模型调用通过 `tools.register` 注册的宿主工具时，Bridge 反向请求宿主执行；返回 `{ yieldTurn: true }` 可平滑让出当前回合（`agent.turn_end.reason` 为 `"yielded"`），便于前端接管表单或审批。
 
 ## 官方 TypeScript SDK（`@mizar/sdk`）
 
-`@mizar/sdk` 位于 `sdk/ts/`，零外部运行时依赖，随每次 Release 发布 `mizar-sdk-v<version>.tgz`，完整封装全部 32 个 RPC、23 个强类型事件（`BridgeEventMap`）、崩溃监听 `onUnexpectedExit` 与带 SHA-256 校验的二进制下载器。`runTurnAndWait` / `resumeTurnAndWait` 仅匹配显式响应 `runId` 对应的 `agent.turn_end`；自动唤醒回合通过事件流观察。
+`@mizar/sdk` 位于 `sdk/ts/`，零外部运行时依赖，随每次 Release 发布 `mizar-sdk-v<version>.tgz`，完整封装全部 53 个 RPC、25 个强类型事件（`BridgeEventMap`）、崩溃监听 `onUnexpectedExit` 与带 SHA-256 校验的二进制下载器。`runTurnAndWait` / `resumeTurnAndWait` 仅匹配显式响应 `runId` 对应的 `agent.turn_end`；自动唤醒回合通过事件流观察。
 
 ```sh title="安装 @mizar/sdk 并预下载匹配版本的 mizar"
 pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.4.2/mizar-sdk-v0.4.2.tgz

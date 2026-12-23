@@ -3,11 +3,9 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(any(
     feature = "coding",
-    feature = "handoff",
     feature = "hooks",
     feature = "model-prompts",
     feature = "plugins",
-    feature = "session-title",
     feature = "trajectory"
 ))]
 use cordis::Service;
@@ -15,10 +13,6 @@ use cordis::{Context, CordisError, Fiber};
 use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
 
-#[cfg(feature = "coding")]
-use mizar_codemode::{CodemodeConfig, CodemodePlugin};
-#[cfg(feature = "handoff")]
-use mizar_handoff::{HandoffConfig, HandoffRuntime};
 #[cfg(feature = "hooks")]
 use mizar_hooks::{HooksBroker, HooksConfig};
 #[cfg(feature = "coding")]
@@ -31,8 +25,6 @@ use mizar_mcp::{McpManager, McpPluginConfig};
 use mizar_model_prompts::{ModelPrompts, ModelPromptsConfig};
 #[cfg(feature = "plugins")]
 use mizar_plugins::{PluginManager, PluginsConfig};
-#[cfg(feature = "session-title")]
-use mizar_session_title::{SessionTitleConfig, SessionTitleRuntime};
 #[cfg(feature = "coding")]
 use mizar_skills::{SkillRegistry, SkillRegistryConfig, SkillsConfig, SkillsPlugin};
 #[cfg(feature = "coding")]
@@ -80,21 +72,33 @@ const PROTECTED_MODULES: &[(&str, &str, &str)] = &[
         "模块控制器",
         "管理内置 Cordis 模块热启停与自保护策略（核心内核服务）",
     ),
+    (
+        "codemode",
+        "脚本执行沙箱",
+        "默认内置的 QuickJS 沙箱工具编排运行时（核心受保护模块）",
+    ),
+    (
+        "handoff",
+        "上下文交接",
+        "分段交接、缓存感知去重清理与写前读守卫（开关在 [交接] 中控制）",
+    ),
+    (
+        "session-title",
+        "会话标题",
+        "后台自动概括与维护会话标题（开关在 [标题] 中控制）",
+    ),
 ];
 
 const KNOWN_OPTIONAL_IDS: &[&str] = &[
     "jobs",
     "tools-coding",
     "tool-search",
-    "codemode",
     "mcp",
     "skills",
     "instructions",
     "hooks",
     "plugins",
     "model-prompts",
-    "handoff",
-    "session-title",
     "trajectory",
     "repeat-guard",
 ];
@@ -150,8 +154,6 @@ pub(crate) enum ModuleSpec {
     #[cfg(feature = "coding")]
     ToolSearch(ToolSearchConfig),
     #[cfg(feature = "coding")]
-    Codemode(CodemodeConfig),
-    #[cfg(feature = "coding")]
     Mcp(McpPluginConfig),
     #[cfg(feature = "coding")]
     Skills(SkillsConfig),
@@ -163,10 +165,6 @@ pub(crate) enum ModuleSpec {
     Plugins(PluginsConfig),
     #[cfg(feature = "model-prompts")]
     ModelPrompts(ModelPromptsConfig),
-    #[cfg(feature = "handoff")]
-    Handoff(HandoffConfig),
-    #[cfg(feature = "session-title")]
-    SessionTitle(SessionTitleConfig),
     #[cfg(feature = "trajectory")]
     Trajectory(TrajectoryConfig),
     #[cfg(feature = "trajectory")]
@@ -189,12 +187,6 @@ impl ModuleSpec {
                 "tool-search",
                 "延迟工具检索",
                 "按需检索与激活延迟工具及 MCP 工具 (tool_search)",
-            ),
-            #[cfg(feature = "coding")]
-            Self::Codemode(_) => (
-                "codemode",
-                "脚本执行沙箱",
-                "按需通过 QuickJS 沙箱编排工具调用",
             ),
             #[cfg(feature = "coding")]
             Self::Mcp(_) => (
@@ -224,25 +216,13 @@ impl ModuleSpec {
             Self::Plugins(_) => (
                 "plugins",
                 "统一插件包管理",
-                "发现并按信任门控挂载 Agent Plugins 1.1 插件包（skills / mcp / hooks）",
+                "发现并按信任门控挂载 Agent Plugins 1.1 插件包（skills / mcp / hooks / QuickJS）",
             ),
             #[cfg(feature = "model-prompts")]
             Self::ModelPrompts(_) => (
                 "model-prompts",
                 "模型提示词",
                 "按模型 ID 前缀最长匹配注入 ~/.mizar/prompt/<id>.md 高权重提示词",
-            ),
-            #[cfg(feature = "handoff")]
-            Self::Handoff(_) => (
-                "handoff",
-                "上下文交接",
-                "handoff 分段交接、缓存感知去重清理与写前读守卫",
-            ),
-            #[cfg(feature = "session-title")]
-            Self::SessionTitle(_) => (
-                "session-title",
-                "会话标题",
-                "后台基于用户输入生成与维护会话标题",
             ),
             #[cfg(feature = "trajectory")]
             Self::Trajectory(_) => (
@@ -322,8 +302,6 @@ fn mount_module_spawn(ctx: &Context, spec: &ModuleSpec) -> Result<Vec<Fiber>, Co
         #[cfg(feature = "coding")]
         ModuleSpec::ToolSearch(ref cfg) => Ok(vec![ctx.try_plugin(ToolSearchPlugin, cfg.clone())?]),
         #[cfg(feature = "coding")]
-        ModuleSpec::Codemode(ref cfg) => Ok(vec![ctx.try_plugin(CodemodePlugin, cfg.clone())?]),
-        #[cfg(feature = "coding")]
         ModuleSpec::Mcp(ref cfg) => Ok(vec![ctx.try_plugin(McpManager::plugin(), cfg.clone())?]),
         #[cfg(feature = "coding")]
         ModuleSpec::Skills(ref cfg) => {
@@ -352,14 +330,6 @@ fn mount_module_spawn(ctx: &Context, spec: &ModuleSpec) -> Result<Vec<Fiber>, Co
         ModuleSpec::ModelPrompts(ref cfg) => {
             Ok(vec![ctx.try_plugin(ModelPrompts::plugin(), cfg.clone())?])
         }
-        #[cfg(feature = "handoff")]
-        ModuleSpec::Handoff(ref cfg) => {
-            Ok(vec![ctx.try_plugin(HandoffRuntime::plugin(), cfg.clone())?])
-        }
-        #[cfg(feature = "session-title")]
-        ModuleSpec::SessionTitle(ref cfg) => Ok(vec![
-            ctx.try_plugin(SessionTitleRuntime::plugin(), cfg.clone())?,
-        ]),
         #[cfg(feature = "trajectory")]
         ModuleSpec::Trajectory(ref cfg) => Ok(vec![
             ctx.try_plugin(TrajectoryRuntime::plugin(), cfg.clone())?,
@@ -423,10 +393,29 @@ async fn mount_module_and_wait(
     Ok(fibers)
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ProtectedMountState {
+    pub(crate) codemode: bool,
+    pub(crate) handoff: bool,
+    pub(crate) session_title: bool,
+}
+
+impl ProtectedMountState {
+    fn is_mounted(self, id: &str) -> bool {
+        match id {
+            "codemode" => self.codemode,
+            "handoff" => self.handoff,
+            "session-title" => self.session_title,
+            _ => true,
+        }
+    }
+}
+
 pub struct SpinePlugins {
     ctx: Context,
     slots: Mutex<Vec<ModuleSlot>>,
     startup_errors: Vec<String>,
+    protected_mounted: ProtectedMountState,
     op_lock: AsyncMutex<()>,
 }
 
@@ -435,6 +424,7 @@ impl SpinePlugins {
         ctx: Context,
         specs: Vec<ModuleSpec>,
         raw_disabled: Vec<String>,
+        protected_mounted: ProtectedMountState,
     ) -> Result<Arc<Self>, CordisError> {
         let normalized_disabled = normalize_disabled_plugins(raw_disabled);
         let available_ids: HashSet<&str> = specs.iter().map(|s| s.meta().0).collect();
@@ -444,10 +434,13 @@ impl SpinePlugins {
 
         for id in normalized_disabled {
             if is_protected_module_id(&id) {
-                let msg =
-                    format!("核心受保护模块 `{id}` 禁止禁用，已忽略 disabledPlugins 中的屏蔽项");
-                logger.warn(msg.clone());
-                startup_errors.push(msg);
+                if protected_mounted.is_mounted(&id) {
+                    let msg = format!(
+                        "核心受保护模块 `{id}` 禁止禁用，已忽略 disabledPlugins 中的屏蔽项"
+                    );
+                    logger.warn(msg.clone());
+                    startup_errors.push(msg);
+                }
             } else if available_ids.contains(id.as_str()) {
                 disabled_set.insert(id);
             } else if !is_known_optional_id(&id) && !KNOWN_HOST_EXTENSION_IDS.contains(&id.as_str())
@@ -469,12 +462,30 @@ impl SpinePlugins {
             slots.push(ModuleSlot { meta, spec, fibers });
         }
 
-        Ok(Arc::new(Self {
-            ctx,
+        let this = Arc::new(Self {
+            ctx: ctx.clone(),
             slots: Mutex::new(slots),
             startup_errors,
+            protected_mounted,
             op_lock: AsyncMutex::new(()),
-        }))
+        });
+        #[cfg(feature = "plugins")]
+        {
+            let weak = Arc::downgrade(&this);
+            let _ = ctx.on::<PluginsConfig, _>(
+                mizar_plugins::EVENT_PLUGINS_CONFIG_CHANGED,
+                move |cfg: &PluginsConfig| {
+                    if let Some(sp) = weak.upgrade() {
+                        sp.update_plugins_config(cfg.clone());
+                    }
+                },
+            )?;
+        }
+        Ok(this)
+    }
+
+    fn is_protected_mounted(&self, id: &str) -> bool {
+        self.protected_mounted.is_mounted(id)
     }
 
     pub fn startup_errors(&self) -> Vec<String> {
@@ -484,6 +495,7 @@ impl SpinePlugins {
     pub fn list(&self) -> Vec<SpineModuleStatus> {
         let mut out: Vec<SpineModuleStatus> = PROTECTED_MODULES
             .iter()
+            .filter(|(pid, _, _)| self.is_protected_mounted(pid))
             .map(|&m| module_status(m, true, true))
             .collect();
         let slots = self.slots.lock().unwrap();
@@ -498,7 +510,9 @@ impl SpinePlugins {
 
     pub fn get(&self, id: &str) -> Option<SpineModuleStatus> {
         if let Some(&entry) = PROTECTED_MODULES.iter().find(|(pid, _, _)| *pid == id) {
-            return Some(module_status(entry, true, true));
+            return self
+                .is_protected_mounted(id)
+                .then(|| module_status(entry, true, true));
         }
         let slots = self.slots.lock().unwrap();
         slots.iter().find(|s| s.id() == id).map(ModuleSlot::status)
@@ -510,7 +524,7 @@ impl SpinePlugins {
 
     pub fn is_enabled(&self, id: &str) -> bool {
         if is_protected_module_id(id) {
-            return true;
+            return self.is_protected_mounted(id);
         }
         self.slots
             .lock()
@@ -539,7 +553,7 @@ impl SpinePlugins {
             LiveUpdate,
             Remount {
                 old_fibers: Vec<Fiber>,
-                spec: ModuleSpec,
+                spec: Box<ModuleSpec>,
             },
         }
 
@@ -565,7 +579,7 @@ impl SpinePlugins {
                 } else {
                     Change::Remount {
                         old_fibers: std::mem::take(&mut slot.fibers),
-                        spec: slot.spec.clone(),
+                        spec: Box::new(slot.spec.clone()),
                     }
                 }
             }
@@ -600,8 +614,31 @@ impl SpinePlugins {
         }
     }
 
+    #[cfg(feature = "coding")]
+    pub fn update_skills_config(&self, update: impl FnOnce(&mut SkillsConfig)) {
+        let mut slots = self.slots.lock().unwrap();
+        if let Some(slot) = slots.iter_mut().find(|s| s.id() == "skills")
+            && let ModuleSpec::Skills(cfg) = &mut slot.spec
+        {
+            update(cfg);
+        }
+    }
+
+    #[cfg(feature = "plugins")]
+    pub fn update_plugins_config(&self, config: PluginsConfig) {
+        let mut slots = self.slots.lock().unwrap();
+        if let Some(slot) = slots.iter_mut().find(|s| s.id() == "plugins")
+            && let ModuleSpec::Plugins(cfg) = &mut slot.spec
+        {
+            *cfg = config;
+        }
+    }
+
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<bool, SpinePluginError> {
         if is_protected_module_id(id) {
+            if !self.is_protected_mounted(id) {
+                return Err(SpinePluginError::UnknownModule(id.to_string()));
+            }
             if !enabled {
                 return Err(SpinePluginError::ProtectedModule(id.to_string()));
             }
@@ -633,18 +670,6 @@ impl SpinePlugins {
                 };
                 Action::Noop(stale)
             } else if !enabled {
-                #[cfg(feature = "handoff")]
-                if id == "handoff"
-                    && let Some(handoff) = self.ctx.get::<HandoffRuntime>("handoff")
-                {
-                    slot.spec = ModuleSpec::Handoff(handoff.config());
-                }
-                #[cfg(feature = "session-title")]
-                if id == "session-title"
-                    && let Some(st) = self.ctx.get::<SessionTitleRuntime>("sessionTitle")
-                {
-                    slot.spec = ModuleSpec::SessionTitle(st.config());
-                }
                 Action::Disable(std::mem::take(&mut slot.fibers))
             } else {
                 Action::Enable {

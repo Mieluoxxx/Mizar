@@ -5,7 +5,7 @@ group: getting-started
 order: 1
 ---
 
-Mizar is a Rust terminal AI coding agent built on the **37-crate Cordis microkernel** (`32` runtime/plugin + `5` pure core crates, `mizar` binary).
+Mizar is a Rust terminal AI coding agent built on the **39-crate Cordis microkernel** (`34` runtime/plugin + `5` pure core crates, `mizar` binary).
 
 It pairs a streaming inference loop (`stream → tools → append-only JSONL session persistence`) with strict KV-cache prefix stability, offering an interactive fullscreen TUI workbench, a deterministic headless `exec` runner, a long-lived stdio JSON-RPC 2.0 `mizar bridge` host, and a native ACP v2 host (`mizar acp`).
 
@@ -85,7 +85,7 @@ mizar exec "Explain workspace layout in Cargo.toml"`,
 | :--- | :--- | :--- | :--- |
 | `mizar [OPTIONS]` | Daily coding, multi-turn refactors, reviews | Fullscreen TUI, Mermaid previews, auto-scrolling mouse selection, OSC 8 links, `!` / `!!` local Bash, `--approve` prompts, `/agents` read-only subagents, and `/schedule` reminders | Lazily persists per-`cwd` JSONL logs under `~/.mizar/sessions/` (OS `flock` single-writer lease; `--no-persist` disables) |
 | `mizar exec [OPTIONS] [<prompt>]` | CI pipelines, eval harnesses, batch scripts | Headless single-turn run; outputs text, single-object JSON (`--output-format json`) or live-flushed NDJSON (`--json`) to `stdout` | Supports `--isolated`, `--timeout`, `--context-window`, `--trace-out`, and explicit exit codes |
-| `mizar bridge [OPTIONS]` | Desktop apps & custom multi-session hosts (`@mizar/sdk`) | Strictly `\n`-delimited NDJSON JSON-RPC 2.0 (v2.0): 32 RPCs, 23 events, reverse `tool.invoke` / `yieldTurn`, unified inbox `turn.steer` / `turn.followup` / `turn.resume`, and automatic wakeup (see [Bridge, SDK & ACP](/en/integrations/)) | Supports `--tools-mode`, per-session `cwd`/`env` isolation, kernel `secretEnv` redaction, delta tool policies, and idle `session.unload` |
+| `mizar bridge [OPTIONS]` | Desktop apps & custom multi-session hosts (`@mizar/sdk`) | Strictly `\n`-delimited NDJSON JSON-RPC 2.0 (v2.0): 53 RPCs, 25 events, reverse `tool.invoke` / `yieldTurn`, unified inbox `turn.steer` / `turn.followup` / `turn.resume`, subagents & schedules, plugin/trust/MCP management, and automatic wakeup (see [Bridge, SDK & ACP](/en/integrations/)) | Supports `--tools-mode`, per-session `cwd`/`env` isolation, kernel `secretEnv` redaction, delta tool policies, and idle `session.unload` |
 | `mizar acp [OPTIONS]` | ACP v2 IDE & editor clients | Native Agent Client Protocol v2 over stdio JSON-RPC 2.0: `configOptions` (`mode`/`model`/`thought_level`), permission prompts, in-turn steer, streamed read-only terminal, and per-session MCP (see [Bridge, SDK & ACP](/en/integrations/)) | Reuses JSONL persistence with `ReplayGate` history replay, `--tools-preset`, and `--approval-mode` |
 
 <Callout type="tip" title="Behavior When No Route Is Configured">
@@ -101,8 +101,8 @@ mizar exec "Explain workspace layout in Cargo.toml"`,
     slug="workbench"
   />
   <DocCard
-    title="Tools & On-Demand Codemode"
-    description="Explore 5-tier ToolExposure, MinimalCoding tools + background jobs, on-demand QuickJS codemode, tool_search, MCP, and SKILL.md."
+    title="Tools & Codemode"
+    description="Explore 5-tier ToolExposure, MinimalCoding tools + background jobs, always-on QuickJS codemode, tool_search, MCP, and SKILL.md."
     slug="tools"
   />
   <DocCard
@@ -117,7 +117,7 @@ mizar exec "Explain workspace layout in Cargo.toml"`,
   />
   <DocCard
     title="Bridge, SDK & ACP Integrations"
-    description="Embed Mizar into desktop apps, IDEs, or orchestrators via mizar bridge (v2.0 / 32 RPCs / 23 events), @mizar/sdk, or native ACP v2."
+    description="Embed Mizar into desktop apps, IDEs, or orchestrators via mizar bridge (v2.0 / 53 RPCs / 25 events), @mizar/sdk, or native ACP v2."
     slug="integrations"
   />
 </CardGroup>

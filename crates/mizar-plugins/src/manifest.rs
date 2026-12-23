@@ -42,6 +42,8 @@ pub struct PluginManifest {
     #[serde(default)]
     pub terms_of_service_url: Option<String>,
     #[serde(default)]
+    pub entry: Option<String>,
+    #[serde(default)]
     pub extensions: BTreeMap<String, Value>,
 }
 
@@ -51,18 +53,21 @@ pub struct PluginComponentFilter {
     pub skills: Option<bool>,
     pub mcp: Option<bool>,
     pub hooks: Option<bool>,
+    pub js: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct PluginsConfig {
     pub workspace: PathBuf,
     pub global_plugins_dir: Option<PathBuf>,
+    pub settings_path: Option<PathBuf>,
     pub enabled: bool,
     pub include_project_plugins: bool,
     pub include_global_plugins: bool,
     pub extra_paths: Vec<PathBuf>,
     pub project_extra_paths: Vec<PathBuf>,
     pub disabled_plugins: Vec<String>,
+    pub inherited_disabled_plugins: Vec<String>,
     pub component_filters: BTreeMap<String, PluginComponentFilter>,
 }
 
@@ -75,6 +80,7 @@ pub struct DiscoveredBundle {
     pub skills_dir: Option<PathBuf>,
     pub mcp_file: Option<PathBuf>,
     pub hooks_file: Option<PathBuf>,
+    pub js_entry: Option<PathBuf>,
     pub has_mizar_ext: bool,
 }
 
@@ -103,6 +109,7 @@ pub fn load_bundle(root: &Path, origin: PluginOrigin) -> Result<DiscoveredBundle
     let skills_dir = Some(canon.join("skills")).filter(|p| p.is_dir());
     let mcp_file = Some(canon.join("mcp.json")).filter(|p| p.is_file());
     let hooks_file = Some(canon.join("hooks.json")).filter(|p| p.is_file());
+    let js_entry = resolve_js_entry(&canon, manifest.entry.as_deref())?;
     let has_mizar_ext =
         manifest.extensions.contains_key("dev.mizar") || canon.join("dev.mizar").is_dir();
     Ok(DiscoveredBundle {
@@ -113,8 +120,41 @@ pub fn load_bundle(root: &Path, origin: PluginOrigin) -> Result<DiscoveredBundle
         skills_dir,
         mcp_file,
         hooks_file,
+        js_entry,
         has_mizar_ext,
     })
+}
+
+fn resolve_js_entry(root: &Path, entry: Option<&str>) -> Result<Option<PathBuf>, String> {
+    let Some(raw) = entry.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let rel = Path::new(raw);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "plugin entry `{raw}` must be a relative path inside {}",
+            root.display()
+        ));
+    }
+    let candidate = root.join(rel);
+    if !candidate.is_file() {
+        return Err(format!(
+            "plugin entry `{raw}` not found in {}",
+            root.display()
+        ));
+    }
+    let canon_entry = std::fs::canonicalize(&candidate).map_err(|e| format!("{raw}: {e}"))?;
+    if !canon_entry.starts_with(root) {
+        return Err(format!(
+            "plugin entry `{raw}` escapes plugin root {}",
+            root.display()
+        ));
+    }
+    Ok(Some(canon_entry))
 }
 
 pub fn discover_plugin_dirs(parent: &Path) -> Vec<PathBuf> {
@@ -148,44 +188,80 @@ pub fn collect_bundle_trust_files(bundle: &DiscoveredBundle) -> Vec<PathBuf> {
             ));
         }
     }
+    if let Some(ref js_entry) = bundle.js_entry {
+        files.push(js_entry.clone());
+    }
     files.sort();
     files.dedup();
     files
 }
 
-/// Collects executable workspace files (project mcp.json, project plugins,
-/// and caller-resolved project settings.json plugins.extraPaths manifests/scripts).
-pub fn collect_workspace_trust_files_with_extra_paths(
-    workspace: &Path,
-    project_extra_paths: &[PathBuf],
-) -> Vec<PathBuf> {
+impl PluginsConfig {
+    pub fn candidates(&self) -> Vec<(PluginOrigin, PathBuf)> {
+        let mut paths = Vec::new();
+        if self.include_project_plugins {
+            let dir = self
+                .workspace
+                .join(mizar_tools::config::CONFIG_DIR_NAME)
+                .join("plugins");
+            paths.extend(
+                discover_plugin_dirs(&dir)
+                    .into_iter()
+                    .chain(self.project_extra_paths.iter().cloned())
+                    .map(|path| (PluginOrigin::Project, path)),
+            );
+        }
+        if self.include_global_plugins {
+            if let Some(dir) = self.global_plugins_dir.clone().or_else(|| {
+                mizar_tools::config::resolve_global_config_dir().map(|d| d.join("plugins"))
+            }) {
+                paths.extend(
+                    discover_plugin_dirs(&dir)
+                        .into_iter()
+                        .map(|path| (PluginOrigin::Global, path)),
+                );
+            }
+            paths.extend(
+                self.extra_paths
+                    .iter()
+                    .cloned()
+                    .map(|path| (PluginOrigin::Configured, path)),
+            );
+        }
+        paths
+    }
+}
+
+/// Collects all executable workspace files (project mcp.json and project plugin manifests/scripts).
+pub fn collect_workspace_trust_files(workspace: &Path) -> Vec<PathBuf> {
     let mut files = mizar_tools::trust::collect_project_mcp_files(workspace);
-    let proj_plugins_dir = workspace
+    // Trust checks must discover the current project layer even after the settings
+    // file changes. Never add the user's global extraPaths to the approval set.
+    let settings = workspace
         .join(mizar_tools::config::CONFIG_DIR_NAME)
-        .join("plugins");
-    for path in discover_plugin_dirs(&proj_plugins_dir) {
+        .join("settings.json");
+    let project_extra_paths = std::fs::read_to_string(settings)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok())
+        .and_then(|v| {
+            serde_json::from_value::<Vec<PathBuf>>(v.pointer("/plugins/extraPaths")?.clone()).ok()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|path| workspace.join(path))
+        .collect();
+    let project = PluginsConfig {
+        workspace: workspace.to_owned(),
+        include_project_plugins: true,
+        project_extra_paths,
+        ..Default::default()
+    };
+    for (_, path) in project.candidates() {
         if let Ok(bundle) = load_bundle(&path, PluginOrigin::Project) {
             files.extend(collect_bundle_trust_files(&bundle));
         }
     }
-    for path in project_extra_paths {
-        let resolved = if path.is_absolute() {
-            path.clone()
-        } else {
-            workspace.join(path)
-        };
-        if let Ok(bundle) = load_bundle(&resolved, PluginOrigin::Project) {
-            files.extend(collect_bundle_trust_files(&bundle));
-        }
-    }
     files.sort();
     files.dedup();
     files
-}
-
-/// Collects executable files from default project `.mizar/mcp.json` and `.mizar/plugins`.
-/// Callers with parsed settings should use [`collect_workspace_trust_files_with_extra_paths`]
-/// (or `mizar_agent_spine::collect_workspace_trust_files`) to include project `extraPaths`.
-pub fn collect_workspace_trust_files(workspace: &Path) -> Vec<PathBuf> {
-    collect_workspace_trust_files_with_extra_paths(workspace, &[])
 }

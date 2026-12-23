@@ -61,8 +61,8 @@ Context window size resolves in order: `--context-window` → `MIZAR_CONTEXT_WIN
 
 | Trigger | Behavior |
 | :--- | :--- |
-| **Model-initiated handoff** | The model calls the resident `handoff` tool at milestone boundaries with title, tags, summary, and next step |
-| **Watermark guidance & forced seal** | Injects a soft reminder at `75%` usage and forces a single-step `handoff` call at `90%` (disabling thinking for that step to stay 100% on the warm prefix). `/compact [focus]` uses the same warm-prefix path and falls back to a local `emergency` seal if the request fails (except on user cancellation) |
+| **Manual compaction (`/compact`)** | Users run `/compact [focus]` to trigger an out-of-band handoff call (appending the private `handoff` schema only for that request); falls back to a local `emergency` seal if the request fails (except on user cancellation) |
+| **Automatic watermark handoff (`auto-budget`)** | Primary sessions trigger an out-of-band handoff call at `softTriggerRatio` (default `75%`, disabling thinking to stay on the warm prefix); subagents perform a local emergency seal at `hardTriggerRatio` (default `90%`) |
 | **0-LLM idle sealing (`IdleSeal`)** | After `handoff.idleSealMinutes` idle time (default `60`, `0` to disable) with at least `handoff.idleSealMinTokens` unsealed tokens (default `20,000`), seals old history before the next turn with zero LLM calls |
 | **Overflow emergency (`Emergency`)** | On HTTP 400 context overflow, endpoints ignoring forced tool choice, or failed manual `/compact` requests, generates a deterministic local handoff immediately with zero LLM calls |
 

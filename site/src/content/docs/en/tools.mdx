@@ -11,9 +11,9 @@ Mizar exposes a minimal core toolset by default to keep context lean and prompt 
 
 Select the built-in toolset via `toolsPreset` in `settings.json` or CLI flags:
 
-- **`minimal` (default)**: Activates `read`, `bash`, `edit`, `write`, background `job`, and `handoff`. Routine search runs through `rg` / `fd` via `bash`.
+- **`minimal` (default)**: Activates `read`, `bash`, `edit`, `write`, background `job`, and always-on `codemode`. Routine search runs through `rg` / `fd` via `bash`.
 - **`all`**: Additionally exposes standalone `grep` and `find` tools.
-- **`read-only` (`--read-only`)**: Exposes read-only tools only (`read`, `grep`, `find`, `handoff`) and omits `bash`, `edit`, `write`, and `job` — ideal for audits or zero-approval exploration.
+- **`read-only` (`--read-only`)**: Exposes read-only tools only (`read`, `grep`, `find`) plus the `codemode` orchestrator, omitting `bash`, `edit`, `write`, and `job` — ideal for audits or zero-approval exploration.
 
 <div data-table-nowrap="first-column">
 
@@ -24,7 +24,6 @@ Select the built-in toolset via `toolsPreset` in `settings.json` or CLI flags:
 | `write` | Serial per path | Create or overwrite files with automatic parent directory creation (guards unread or pre-handoff overwrites) |
 | `bash` | Parallel | Shell execution with `timeoutMs` (default `120000` ms, max `600000` ms; auto-promoted to a background job on timeout when `jobs.promoteOnTimeout` is enabled); inline summary up to `400` lines / `20 KB` with full log archived; supports `allowFailure`, `background: true`, and `yieldMs` (`0..=30000`) |
 | `job` | Serial | Session-scoped background job control: `list`, `status`, `read` (redacted log pagination), `wait` (`timeoutMs` `0..=60000`, default `30000`, literal `match` and steer wakeups), `kill`; settles via `jobs.notify: "wakeup"` with inline short output (`jobs.inlineOutputBytes`) by default |
-| `handoff` | Serial | Seal a completed work segment (`title`, `tags`, `summary`, `next_step`) while keeping `session://current` readable |
 | `grep` | Parallel (dormant by default) | Regex search backed by `rg` (`.gitignore`-aware, up to `100` matches / `50 KB`); enabled under `all` or `--read-only` |
 | `find` | Parallel (dormant by default) | File discovery backed by `fd` / built-in walker (up to `1000` entries / `50 KB`); enabled under `all` or `--read-only` |
 
@@ -49,7 +48,7 @@ Connecting multiple MCP servers can easily introduce dozens or hundreds of tools
 
 <DiagramEmbed
   id="tool-exposure"
-  caption="FIG 02: Five-tier ToolExposure matrix, on-demand QuickJS codemode sandbox, and lazy BM25 MCP tool search."
+  caption="FIG 02: Five-tier ToolExposure matrix, built-in QuickJS codemode sandbox, and lazy BM25 MCP tool search."
 />
 
 ### Five-Tier Exposure (`ToolExposure`)
@@ -58,7 +57,7 @@ Connecting multiple MCP servers can easily introduce dozens or hundreds of tools
 
 | Tier | Declared to Model | Callable in `codemode` | Typical Use |
 | :--- | :--- | :--- | :--- |
-| `Direct` | ✓ | ✓ | Core built-ins (`read`, `bash`, `edit`, `write`, `job`, `handoff`) and promoted tools |
+| `Direct` | ✓ | ✓ | Core built-ins (`read`, `bash`, `edit`, `write`, `job`) and promoted tools |
 | `ModelOnly` | ✓ | ✗ | Meta tools (`codemode`, `tool_search`) — cannot recurse inside the sandbox |
 | `Codemode` | ✗ | ✓ | Default tier for external MCP tools; discovered and batched inside `codemode` |
 | `Deferred` | ✗ | ✓ | Large optional tool pools activated on demand when matched by `tool_search` |
@@ -72,7 +71,7 @@ When searchable `Codemode` / `Deferred` tools exist and `toolSearch.autoEnable` 
 
 ### QuickJS Sandbox (`codemode`)
 
-`codemode` stays **dormant by default** and activates only when an enabled MCP server uses `codemode` exposure, when `codemode.enabled: true` / `onlyMode: true` is set, or when `--tools codemode` is passed. Set `codemode.enabled: false` or add `"codemode"` to `disabledPlugins` to disable it completely.
+`codemode` is **always active by default** as a protected built-in module (`codemode.enabled` and `disabledPlugins: ["codemode"]` are no longer supported); set `codemode.onlyMode: true` to hide top-level declarations for other sandbox-callable tools.
 
 Inside `codemode`, the model can batch multiple tool calls in parallel, filter large payloads in memory, and return only concise results:
 
@@ -89,9 +88,9 @@ return { readme, status };
 ```
 
 - **Discovery helpers**: Call `await api()` to list namespaces and tools, `await api("tools.job")` for concise parameter/return signatures, or `await describeTool("job")` for the raw JSON Schema.
-- **Output & logs**: `return` supplies the main result while `print(...)` / `console.log(...)` append logs. Inline output is capped at `2000` lines / `8 KiB` (larger outputs archive to a temporary file), and image attachments pass through to vision-capable models.
+- **Output & logs**: `return` supplies the main result while `print(...)` / `console.log(...)` append logs. Inline output is capped at `2000` lines / `8 KiB`. The read-only preset and read-only ACP sessions truncate output in memory and retain both ends of failure logs. In other modes, use the archive path in the result when available. Image attachments pass through to vision-capable models.
 - **Transactional state**: `store(key, value)` / `load(key)` provide session-scoped scratch storage (`256` keys / `4 MiB` cap) that commits only on clean completion; errors, timeouts, or cancellations discard uncommitted writes and surface a concise failure summary at the top of the result.
-- **Sandbox limits**: Embedded QuickJS enforces `256 MiB` memory, `1 MiB` stack, `2` workers, and a `120000 ms` default timeout (overridable via `codemode.timeoutMs` or a leading `// @options` comment), with **no Node, filesystem, or network APIs**. Setting `codemode.onlyMode: true` hides top-level declarations for sandbox-callable tools (except builtin `handoff`) so orchestration stays inside `codemode` while keeping direct handoff available.
+- **Sandbox limits**: Embedded QuickJS enforces `256 MiB` memory, `1 MiB` stack, `2` workers, and a `120000 ms` default timeout (overridable via `codemode.timeoutMs` or a leading `// @options` comment), with **no Node, filesystem, or network APIs**. Setting `codemode.onlyMode: true` hides top-level declarations for sandbox-callable tools so orchestration stays inside `codemode` (auto-handoff and `/compact` run independently). `codemode` advertises `readOnlyHint: false`. The built-in client and ACP approval gates allow the outer orchestrator and check each nested host tool call individually.
 
 ## Execution Pipeline & Guardrails
 

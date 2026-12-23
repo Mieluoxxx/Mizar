@@ -11,8 +11,8 @@ pub use config::{
     SOUL_FILE_NAME, SessionTitleSettings, SettingsConfig, SkillsSettings, ToolSearchSettings,
     UiSettings, load_mizar_config, load_mizar_config_isolated, load_mizar_config_with_global,
     normalize_disabled_plugins, normalize_session_title_thinking_level, parse_context_window,
-    patch_settings_file, persist_plugin_toggle, resolve_default_sessions_dir,
-    resolve_global_config_dir, resolve_project_config_dir,
+    patch_settings_file, persist_plugin_toggle, persist_string_list_toggle,
+    resolve_default_sessions_dir, resolve_global_config_dir, resolve_project_config_dir,
 };
 #[cfg(feature = "router")]
 pub use config::{LlmRouteError, ResolvedLlmRouter};
@@ -39,31 +39,10 @@ pub use mizar_model_prompts::{
 };
 #[cfg(feature = "plugins")]
 pub use mizar_plugins::{
-    PluginComponentFilter, PluginEntryStatus, PluginManager, PluginOrigin, PluginSnapshot,
-    PluginsConfig, PluginsContextExt, SERVICE_PLUGINS, ShadowedSkillReport, discover_plugin_dirs,
-    load_bundle,
+    EVENT_PLUGINS_CONFIG_CHANGED, PluginComponentFilter, PluginEntryStatus, PluginManager,
+    PluginOrigin, PluginSnapshot, PluginsConfig, PluginsContextExt, SERVICE_PLUGINS,
+    ShadowedSkillReport, collect_workspace_trust_files, discover_plugin_dirs, load_bundle,
 };
-
-#[cfg(feature = "plugins")]
-pub fn collect_workspace_trust_files_with_global(
-    workspace: &std::path::Path,
-    global_dir: Option<&std::path::Path>,
-) -> Vec<PathBuf> {
-    let loaded = config::load_mizar_config_with_global(workspace, global_dir);
-    mizar_plugins::collect_workspace_trust_files_with_extra_paths(
-        workspace,
-        &loaded.project_plugin_extra_paths,
-    )
-}
-
-#[cfg(feature = "plugins")]
-pub fn collect_workspace_trust_files(workspace: &std::path::Path) -> Vec<PathBuf> {
-    let loaded = config::load_mizar_config(workspace);
-    mizar_plugins::collect_workspace_trust_files_with_extra_paths(
-        workspace,
-        &loaded.project_plugin_extra_paths,
-    )
-}
 #[cfg(feature = "session-title")]
 pub use mizar_session_title::{
     DEFAULT_REFRESH_INTERVAL_TURNS, ParsedModelTitle, SERVICE_SESSION_TITLE, SessionTitleConfig,
@@ -79,7 +58,7 @@ pub use plugins::{
 use cordis::{BoxError, BoxFuture, Cleanup, Context, Plugin, Service};
 use mizar_agent_loop::{AgentLoop, AgentLoopConfig};
 #[cfg(feature = "coding")]
-use mizar_codemode::CodemodeConfig;
+use mizar_codemode::{CodemodeConfig, CodemodePlugin};
 use mizar_llm::LlmRuntime;
 #[cfg(feature = "coding")]
 use mizar_mcp::McpPluginConfig;
@@ -188,11 +167,19 @@ impl AgentSpineConfig {
     #[cfg(feature = "coding")]
     pub fn coding(workspace: impl Into<PathBuf>) -> Self {
         let ws = workspace.into();
+        #[cfg_attr(not(feature = "plugins"), allow(unused_mut))]
+        let mut mcp = McpPluginConfig::new(&ws);
+        #[cfg(feature = "plugins")]
+        {
+            mcp.trust_files_provider = Some(mizar_mcp::TrustFilesCallback::new(
+                crate::collect_workspace_trust_files,
+            ));
+        }
         let tools_mode = AgentToolsMode::Coding {
             coding: CodingToolsConfig::new(&ws),
             tool_search: ToolSearchConfig::default(),
             codemode: CodemodeConfig::default(),
-            mcp: McpPluginConfig::new(&ws),
+            mcp,
             skills: SkillsConfig::new(&ws),
             instructions: InstructionsConfig::new(&ws),
         };
@@ -326,9 +313,9 @@ impl Plugin for AgentSpinePlugin {
             #[cfg_attr(
                 not(any(
                     feature = "coding",
-                    feature = "handoff",
+                    feature = "hooks",
                     feature = "model-prompts",
-                    feature = "session-title",
+                    feature = "plugins",
                     feature = "trajectory"
                 )),
                 allow(unused_mut)
@@ -340,9 +327,16 @@ impl Plugin for AgentSpinePlugin {
                 specs.push(ModuleSpec::ModelPrompts(mp_cfg));
             }
 
+            #[cfg_attr(
+                not(any(feature = "coding", feature = "handoff", feature = "session-title")),
+                allow(unused_mut)
+            )]
+            let mut protected_mounted = plugins::ProtectedMountState::default();
+
             #[cfg(feature = "handoff")]
             if let Some(handoff_cfg) = config.handoff {
-                specs.push(ModuleSpec::Handoff(handoff_cfg));
+                ctx.try_plugin(HandoffRuntime::plugin(), handoff_cfg)?;
+                protected_mounted.handoff = true;
             }
 
             #[cfg(feature = "coding")]
@@ -355,6 +349,10 @@ impl Plugin for AgentSpinePlugin {
                 instructions,
             } = config.tools_mode
             {
+                let mut codemode = codemode;
+                codemode.allow_disk_spill &= coding.preset != CodingToolsPreset::ReadOnly;
+                ctx.try_plugin(CodemodePlugin, codemode)?;
+                protected_mounted.codemode = true;
                 let mut jobs_cfg = config.jobs.unwrap_or_else(|| mizar_jobs::JobsConfig {
                     enabled: false,
                     ..Default::default()
@@ -364,7 +362,6 @@ impl Plugin for AgentSpinePlugin {
                 specs.extend([
                     ModuleSpec::ToolsCoding(coding),
                     ModuleSpec::ToolSearch(tool_search),
-                    ModuleSpec::Codemode(codemode),
                     ModuleSpec::Mcp(mcp),
                     ModuleSpec::Skills(skills),
                     ModuleSpec::Instructions(instructions),
@@ -383,7 +380,8 @@ impl Plugin for AgentSpinePlugin {
 
             #[cfg(feature = "session-title")]
             if let Some(st_cfg) = config.session_title {
-                specs.push(ModuleSpec::SessionTitle(st_cfg));
+                ctx.try_plugin(SessionTitleRuntime::plugin(), st_cfg)?;
+                protected_mounted.session_title = true;
             }
 
             #[cfg(feature = "trajectory")]
@@ -397,7 +395,12 @@ impl Plugin for AgentSpinePlugin {
             }
 
             specs.retain(|spec| !config.blocked_modules.contains(&spec.meta().0));
-            let controller = SpinePlugins::initialize(ctx.clone(), specs, config.disabled_plugins)?;
+            let controller = SpinePlugins::initialize(
+                ctx.clone(),
+                specs,
+                config.disabled_plugins,
+                protected_mounted,
+            )?;
             ctx.provide(SERVICE_SPINE_PLUGINS, controller)?;
             Ok(None)
         })

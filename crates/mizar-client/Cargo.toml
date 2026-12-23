@@ -15,6 +15,7 @@ futures = { workspace = true }
 mizar-agent-loop = { workspace = true }
 mizar-agent-spine = { workspace = true }
 mizar-client-core = { workspace = true }
+mizar-codemode = { workspace = true }
 mizar-image = { workspace = true }
 mizar-instructions = { workspace = true }
 mizar-llm = { workspace = true }

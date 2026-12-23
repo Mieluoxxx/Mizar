@@ -189,6 +189,7 @@ impl ActionCtx<'_> {
             self.app.reset_for_new_session(next.id.clone(), title);
             let next_id = next.id.clone();
             *self.active_session = next;
+            self.apply_default_model_for_new_session();
             if let Ok(agent_loop) = self.ctx.agent_loop() {
                 agent_loop.try_wake(&next_id);
             }

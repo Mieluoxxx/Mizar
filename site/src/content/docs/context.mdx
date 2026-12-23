@@ -49,8 +49,8 @@ order: 5
 
 工具 Schema 直接参与前缀缓存计算，因此 Mizar 避免在轮次中途随意增删工具声明：
 
-- **`MinimalCoding` 默认精简集**：默认只声明 `read`、`bash`、`edit`、`write`、后台任务 `job` 与常驻 `handoff`；后台任务的启停不会改动工具声明表。
-- **`codemode` 首轮稳定**：默认休眠；启用时在首轮即固定声明，且在后台 MCP 握手前后保持声明内容与 `<mcp_servers>` 摘要字节完全一致。
+- **`MinimalCoding` 默认精简集**：默认只声明 `read`、`bash`、`edit`、`write`、后台任务 `job` 与常驻 `codemode`；后台任务的启停不会改动工具声明表。
+- **`codemode` 首轮稳定**：默认常驻激活，首轮即固定声明，且在后台 MCP 握手前后保持声明内容与 `<mcp_servers>` 摘要字节完全一致。
 - **零冗余省略**：未配置 MCP 服务时不声明 `tool_search`；技能采用 `<available_skills>` 路径指针按需 `read`，不额外占用工具槽位。
 
 ## 协议层缓存断点与视觉降级

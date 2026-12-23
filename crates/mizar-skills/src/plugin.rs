@@ -31,6 +31,7 @@ pub struct SkillsConfig {
     pub custom_skill_dirs: Vec<PathBuf>,
     pub bundled_skill_dir: Option<PathBuf>,
     pub catalog_description_max_length: usize,
+    pub disabled: Vec<String>,
 }
 
 impl SkillsConfig {
@@ -44,6 +45,7 @@ impl SkillsConfig {
             custom_skill_dirs: Vec::new(),
             bundled_skill_dir: None,
             catalog_description_max_length: DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH,
+            disabled: Vec::new(),
         }
     }
 }
@@ -348,7 +350,7 @@ async fn collect_catalog_notice(
 
     let should_emit = match prev_state {
         Some(ref prev) => !Arc::ptr_eq(prev, &next_state) && *prev != next_state,
-        None => !next_state.entries.is_empty() || next_state.incomplete,
+        None => latest_catalog.is_some() || !next_state.entries.is_empty() || next_state.incomplete,
     };
     if !should_emit {
         return None;
@@ -496,6 +498,7 @@ impl Plugin for SkillsPlugin {
 
             let registry = ctx.skills()?;
             registry.set_catalog_description_max_length(config.catalog_description_max_length);
+            registry.set_disabled_skills(config.disabled.clone());
 
             let fs_provider = Arc::new(FilesystemSkillProvider::new(
                 ctx.clone(),

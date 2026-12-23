@@ -100,8 +100,13 @@ pub fn resolve_plugin_data_dir(plugin_id: &str) -> Result<PathBuf, String> {
 }
 
 pub fn parse_hooks_manifest(path: &Path) -> Result<HooksManifest, String> {
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let no_bom = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+    let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_hooks_bytes(path, &raw)
+}
+
+pub fn parse_hooks_bytes(path: &Path, bytes: &[u8]) -> Result<HooksManifest, String> {
+    let raw = std::str::from_utf8(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let no_bom = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
     let manifest: HooksManifest =
         serde_json::from_str(no_bom).map_err(|e| format!("{}: {e}", path.display()))?;
     for (event, handlers) in &manifest.hooks {
@@ -142,8 +147,11 @@ pub fn expand_hook_arg(raw: &str, plugin_root: &Path, plugin_data: &Path) -> Str
     out
 }
 
-/// Collects local executable/script paths referenced by a hooks manifest for trust fingerprinting,
-/// expanding `${PLUGIN_ROOT}` and `${PLUGIN_DATA}` with the same paths used at execution time.
+/// Collects local executable/script paths referenced by a hooks manifest for trust fingerprinting.
+pub fn referenced_hook_files(plugin_root: &Path, manifest: &HooksManifest) -> Vec<PathBuf> {
+    referenced_hook_files_with_data(plugin_root, Path::new(""), manifest)
+}
+
 pub fn referenced_hook_files_with_data(
     plugin_root: &Path,
     plugin_data: &Path,
@@ -152,31 +160,28 @@ pub fn referenced_hook_files_with_data(
     let mut files = Vec::new();
     for handlers in manifest.hooks.values() {
         for handler in handlers {
-            let cmd_path = Path::new(&handler.command);
-            if cmd_path.is_absolute() && cmd_path.is_file() {
-                files.push(cmd_path.to_path_buf());
-            } else {
-                let rel = plugin_root.join(cmd_path);
-                if rel.is_file() {
-                    files.push(rel);
-                }
+            let command = plugin_root.join(&handler.command);
+            if command.is_file() {
+                files.push(command);
             }
             for arg in &handler.args {
+                // Interpreters resolve bare script arguments from the same
+                // working directory as the hook process.
                 if plugin_data.as_os_str().is_empty() && arg.contains("${PLUGIN_DATA}") {
                     continue;
                 }
                 let expanded = expand_hook_arg(arg, plugin_root, plugin_data);
-                if expanded.is_empty() {
-                    continue;
-                }
-                let path = Path::new(&expanded);
-                let candidate = if path.is_absolute() {
-                    path.to_path_buf()
-                } else {
-                    plugin_root.join(path)
-                };
-                if candidate.is_file() {
-                    files.push(candidate);
+                // An interpreter can load a script through an option such as
+                // node --require=./setup.js as well as a standalone argument.
+                let option_value = expanded
+                    .strip_prefix("--")
+                    .and_then(|arg| arg.split_once('='))
+                    .map(|(_, value)| value);
+                for path in std::iter::once(expanded.as_str()).chain(option_value) {
+                    let candidate = plugin_root.join(path);
+                    if candidate.is_file() {
+                        files.push(candidate);
+                    }
                 }
             }
         }
@@ -184,9 +189,4 @@ pub fn referenced_hook_files_with_data(
     files.sort();
     files.dedup();
     files
-}
-
-/// Collects local executable/script paths referenced by a hooks manifest for trust fingerprinting.
-pub fn referenced_hook_files(plugin_root: &Path, manifest: &HooksManifest) -> Vec<PathBuf> {
-    referenced_hook_files_with_data(plugin_root, Path::new(""), manifest)
 }

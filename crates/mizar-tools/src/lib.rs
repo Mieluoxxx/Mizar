@@ -117,6 +117,12 @@ pub struct ToolExecution {
     pub session_id: Option<String>,
     #[serde(default)]
     pub call_id: String,
+    /// Session cwd captured for this call before any asynchronous hooks or approvals.
+    #[serde(skip)]
+    pub execution_cwd: Option<PathBuf>,
+    /// Foreground item that owns a nested call, separate from its display ID.
+    #[serde(skip)]
+    pub parent_call_id: Option<String>,
     #[serde(default)]
     pub nested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,9 +136,15 @@ impl ToolExecution {
             args,
             session_id,
             call_id: String::new(),
+            execution_cwd: None,
+            parent_call_id: None,
             nested: false,
             tool_profile: None,
         }
+    }
+
+    pub fn matches_workspace(&self, root: &Path) -> bool {
+        matches_workspace(self.execution_cwd.as_deref(), root)
     }
 
     pub fn with_call_id(mut self, call_id: impl Into<String>) -> Self {
@@ -434,6 +446,7 @@ pub type ToolUpdateCallback = Arc<dyn Fn(ToolUpdate) + Send + Sync>;
 
 #[derive(Debug, Clone, Default)]
 pub struct SessionToolConfig {
+    pub disable_codemode_disk_spill: bool,
     pub cwd: Option<PathBuf>,
     pub restrict_to_workspace: Option<bool>,
     pub extra_dirs: Vec<PathBuf>,
@@ -443,7 +456,16 @@ pub struct SessionToolConfig {
 
 const MIN_SECRET_REDACTION_LEN: usize = 4;
 
+/// An absent cwd uses the host's workspace.
+fn matches_workspace(cwd: Option<&Path>, root: &Path) -> bool {
+    cwd.is_none_or(|cwd| cwd == root || std::fs::canonicalize(cwd).is_ok_and(|p| p == root))
+}
+
 impl SessionToolConfig {
+    pub fn matches_workspace(&self, root: &Path) -> bool {
+        matches_workspace(self.cwd.as_deref(), root)
+    }
+
     pub fn redaction_pairs(&self) -> Vec<(String, String)> {
         let mut pairs: Vec<(&str, &str)> = self
             .secret_env
@@ -731,6 +753,8 @@ pub type ReadOnlyWithFn = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
 
 #[derive(Clone)]
 pub struct ToolDefinition {
+    /// A project tool is visible only within its canonical workspace.
+    pub authorized_workspace: Option<PathBuf>,
     pub name: String,
     pub description: String,
     pub parameters: Value,
@@ -753,6 +777,12 @@ pub struct ToolDefinition {
 }
 
 impl ToolDefinition {
+    fn visible_in(&self, config: Option<&SessionToolConfig>) -> bool {
+        self.authorized_workspace
+            .as_deref()
+            .is_none_or(|root| config.is_none_or(|cfg| cfg.matches_workspace(root)))
+    }
+
     pub fn async_tool<F, Fut, E>(
         name: impl Into<String>,
         description: impl Into<String>,
@@ -808,6 +838,7 @@ impl ToolDefinition {
             execution_mode: ToolExecutionMode::Sequential,
             annotations: ToolAnnotations::default(),
             trusted_annotations: true,
+            authorized_workspace: None,
             namespace: None,
             default_active: None,
             prompt_snippet: None,
@@ -974,6 +1005,7 @@ pub fn resolve_canonical_target(target: &Path) -> std::io::Result<Option<PathBuf
 enum SessionToolPolicy {
     IncrementalAdded(Vec<String>),
     Explicit(Vec<String>),
+    Restored(Vec<String>),
     Delta {
         enable: HashSet<String>,
         disable: HashSet<String>,
@@ -1070,9 +1102,18 @@ impl ToolState {
         !excluded && tool.declarable && tool.exposure != ToolExposure::Hidden
     }
 
-    fn is_activatable_name(&self, name: &str) -> bool {
-        self.find(name)
-            .is_some_and(|t| Self::is_activatable(t, self.is_excluded(name)))
+    fn visible(&self, session_id: Option<&str>, tool: &ToolDefinition) -> bool {
+        tool.visible_in(
+            session_id
+                .and_then(|sid| self.session_configs.get(sid))
+                .map(Arc::as_ref),
+        )
+    }
+
+    fn is_activatable_name(&self, session_id: &str, name: &str) -> bool {
+        self.find(name).is_some_and(|t| {
+            Self::is_activatable(t, self.is_excluded(name)) && self.visible(Some(session_id), t)
+        })
     }
 
     fn is_default_active(&self, tool: &ToolDefinition) -> bool {
@@ -1102,7 +1143,9 @@ impl ToolState {
             && let Some(policy) = self.session_policies.get(sid)
         {
             return match policy {
-                SessionToolPolicy::Explicit(names) => names.iter().any(|n| n == &tool.name),
+                SessionToolPolicy::Explicit(names) | SessionToolPolicy::Restored(names) => {
+                    names.iter().any(|n| n == &tool.name)
+                }
                 SessionToolPolicy::IncrementalAdded(added) => {
                     self.is_default_active(tool) || added.iter().any(|n| n == &tool.name)
                 }
@@ -1139,7 +1182,7 @@ impl ToolState {
         let mut seen = HashSet::new();
         let policy = session_id.and_then(|sid| self.session_policies.get(sid));
         match policy {
-            Some(SessionToolPolicy::Explicit(explicit)) => {
+            Some(SessionToolPolicy::Explicit(explicit) | SessionToolPolicy::Restored(explicit)) => {
                 self.push_named_defs(explicit, &mut seen, &mut out);
             }
             Some(SessionToolPolicy::Delta { enable, disable }) => {
@@ -1172,6 +1215,7 @@ impl ToolState {
                 }
             }
         }
+        out.retain(|tool| self.visible(session_id, tool));
         out
     }
 
@@ -1195,18 +1239,28 @@ impl ToolState {
         let Some(tool) = self.find(tool_name) else {
             return false;
         };
-        if self.is_excluded(tool_name) {
+        if self.is_excluded(tool_name) || !self.visible(session_id, tool) {
             return false;
         }
         match tool.exposure {
             ToolExposure::Direct => self.is_tool_active_for_session(session_id, tool),
             ToolExposure::Codemode | ToolExposure::Deferred => {
-                if let Some(sid) = session_id
-                    && let Some(SessionToolPolicy::Delta { disable, .. }) =
-                        self.session_policies.get(sid)
-                    && disable.contains(tool_name)
-                {
-                    return false;
+                if let Some(sid) = session_id {
+                    match self.session_policies.get(sid) {
+                        Some(SessionToolPolicy::Explicit(allowed)) => {
+                            if !allowed.iter().any(|name| name == tool_name) {
+                                return false;
+                            }
+                        }
+                        Some(SessionToolPolicy::Delta { disable, .. }) => {
+                            if disable.contains(tool_name) {
+                                return false;
+                            }
+                        }
+                        Some(SessionToolPolicy::Restored(_))
+                        | Some(SessionToolPolicy::IncrementalAdded(_))
+                        | None => {}
+                    }
                 }
                 true
             }
@@ -1377,6 +1431,13 @@ impl ToolRuntime {
         self.state.lock().unwrap().policy_version
     }
 
+    pub fn invalidate_declarations(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.policy_changed();
+        drop(st);
+        self.ctx.emit(EVENT_TOOLS_CHANGE, ());
+    }
+
     pub fn catalog(&self) -> Arc<ToolCatalog> {
         self.state.lock().unwrap().catalog()
     }
@@ -1463,22 +1524,31 @@ impl ToolRuntime {
 
     pub fn restore_active_tools(&self, session_id: &str, names: Vec<String>) {
         self.update_policy(|st| {
-            st.session_policies
-                .insert(session_id.to_owned(), SessionToolPolicy::Explicit(names));
-            true
+            // A host may have set a policy before the first disk load.
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                st.session_policies.entry(session_id.to_owned())
+            {
+                slot.insert(SessionToolPolicy::Restored(names));
+                true
+            } else {
+                false
+            }
         });
     }
 
     pub fn active_tool_snapshot(&self, session_id: &str) -> Vec<String> {
         let st = self.state.lock().unwrap();
-        if let Some(SessionToolPolicy::Explicit(names)) = st.session_policies.get(session_id) {
+        if let Some(SessionToolPolicy::Explicit(names) | SessionToolPolicy::Restored(names)) =
+            st.session_policies.get(session_id)
+        {
             return names
                 .iter()
                 .filter(|name| {
                     !st.is_excluded(name)
-                        && st
-                            .find(name)
-                            .is_none_or(|def| ToolState::is_activatable(def, false))
+                        && st.find(name).is_none_or(|def| {
+                            ToolState::is_activatable(def, false)
+                                && st.visible(Some(session_id), def)
+                        })
                 })
                 .cloned()
                 .collect();
@@ -1518,7 +1588,7 @@ impl ToolRuntime {
             }
             let valid: Vec<String> = merged
                 .into_iter()
-                .filter(|n| st.is_activatable_name(n))
+                .filter(|n| st.is_activatable_name(session_id, n))
                 .collect();
             if !matches!(st.session_policies.get(session_id), Some(SessionToolPolicy::Explicit(old)) if *old == valid)
             {
@@ -1588,6 +1658,7 @@ impl ToolRuntime {
         let mut st = self.state.lock().unwrap();
         st.session_configs
             .insert(session_id.into(), Arc::new(config));
+        st.policy_changed();
     }
 
     pub fn update_session_config(
@@ -1605,6 +1676,7 @@ impl ToolRuntime {
         let arc = Arc::new(next);
         st.session_configs
             .insert(session_id.to_string(), Arc::clone(&arc));
+        st.policy_changed();
         arc
     }
 
@@ -1618,17 +1690,37 @@ impl ToolRuntime {
     }
 
     pub fn clear_session_config(&self, session_id: &str) -> bool {
-        self.state
-            .lock()
-            .unwrap()
-            .session_configs
-            .remove(session_id)
-            .is_some()
+        let mut st = self.state.lock().unwrap();
+        let removed = st.session_configs.remove(session_id).is_some();
+        if removed {
+            st.policy_changed();
+        }
+        removed
     }
 
     pub fn activate_tools(&self, session_id: &str, names: &[String]) -> Vec<String> {
+        self.activate_matching_tools(session_id, names, false)
+    }
+
+    /// Extend a restored loadout after explicit plugin management without changing host policies.
+    pub fn activate_restored_tools(&self, session_id: &str, names: &[String]) {
+        self.activate_matching_tools(session_id, names, true);
+    }
+
+    fn activate_matching_tools(
+        &self,
+        session_id: &str,
+        names: &[String],
+        restored_only: bool,
+    ) -> Vec<String> {
         let added = {
             let mut st = self.state.lock().unwrap();
+            let policy = st.session_policies.get(session_id);
+            if matches!(policy, Some(SessionToolPolicy::Explicit(_)))
+                || (restored_only && !matches!(policy, Some(SessionToolPolicy::Restored(_))))
+            {
+                return Vec::new();
+            }
             let current_set: HashSet<String> = st
                 .resolve_active_defs(Some(session_id))
                 .into_iter()
@@ -1639,7 +1731,13 @@ impl ToolRuntime {
                 if current_set.contains(name) {
                     continue;
                 }
-                if st.is_activatable_name(name) && !newly_added.contains(name) {
+                if let Some(SessionToolPolicy::Delta { disable, .. }) =
+                    st.session_policies.get(session_id)
+                    && disable.contains(name)
+                {
+                    continue;
+                }
+                if st.is_activatable_name(session_id, name) && !newly_added.contains(name) {
                     newly_added.push(name.clone());
                 }
             }
@@ -1650,15 +1748,15 @@ impl ToolRuntime {
                     .entry(session_id.to_string())
                     .or_insert_with(|| SessionToolPolicy::IncrementalAdded(Vec::new()));
                 match policy {
-                    SessionToolPolicy::Explicit(list)
+                    SessionToolPolicy::Explicit(_) => {
+                        return Vec::new();
+                    }
+                    SessionToolPolicy::Restored(list)
                     | SessionToolPolicy::IncrementalAdded(list) => {
                         list.extend(newly_added.iter().cloned());
                     }
-                    SessionToolPolicy::Delta { enable, disable } => {
-                        for name in &newly_added {
-                            disable.remove(name);
-                            enable.insert(name.clone());
-                        }
+                    SessionToolPolicy::Delta { enable, .. } => {
+                        enable.extend(newly_added.iter().cloned());
                     }
                 }
             }
@@ -1712,7 +1810,11 @@ impl ToolRuntime {
             } else {
                 (
                     st.resolve_callable_infos(session_id),
-                    st.tools.iter().map(|t| t.info()).collect(),
+                    st.tools
+                        .iter()
+                        .filter(|t| st.visible(session_id, t))
+                        .map(|t| t.info())
+                        .collect(),
                 )
             };
             (
@@ -1808,7 +1910,8 @@ impl ToolRuntime {
         cancel: CancellationToken,
         on_update: Option<ToolUpdateCallback>,
     ) -> ToolResult {
-        self.execute_internal(exec, cancel, on_update, false).await
+        self.execute_internal(exec, cancel, on_update, false, None)
+            .await
     }
 
     pub async fn execute_nested(
@@ -1817,7 +1920,18 @@ impl ToolRuntime {
         cancel: CancellationToken,
         on_update: Option<ToolUpdateCallback>,
     ) -> ToolResult {
-        self.execute_internal(exec, cancel, on_update, true).await
+        self.execute_internal(exec, cancel, on_update, true, None)
+            .await
+    }
+
+    pub async fn execute_nested_in_workspace(
+        self: &Arc<Self>,
+        exec: ToolExecution,
+        cancel: CancellationToken,
+        workspace: Option<&Path>,
+    ) -> ToolResult {
+        self.execute_internal(exec, cancel, None, true, workspace)
+            .await
     }
 
     async fn execute_internal(
@@ -1826,6 +1940,7 @@ impl ToolRuntime {
         cancel: CancellationToken,
         on_update: Option<ToolUpdateCallback>,
         nested: bool,
+        workspace: Option<&Path>,
     ) -> ToolResult {
         let is_nested = nested || exec.nested;
         exec.nested = is_nested;
@@ -1833,6 +1948,18 @@ impl ToolRuntime {
             .session_id
             .as_deref()
             .and_then(|sid| self.session_config(sid));
+        exec.execution_cwd = session_cfg.as_ref().and_then(|cfg| cfg.cwd.clone());
+        if let Some(root) = workspace
+            && !exec.matches_workspace(root)
+        {
+            return ToolResult::denied_diagnostic(attach_exec_ctx(
+                ErrorDiagnostic::new(
+                    "tool.blocked",
+                    "Plugin workspace does not match the current session",
+                ),
+                &exec,
+            ));
+        }
         let redaction_pairs: Arc<[(String, String)]> = Arc::from(
             session_cfg
                 .as_ref()
@@ -1915,7 +2042,7 @@ impl ToolRuntime {
                         Box::pin(async move {
                             let Some(tool) = runtime
                                 .find_tool(&exec.name)
-                                .filter(|t| t.exposure != ToolExposure::Hidden)
+                                .filter(|t| t.exposure != ToolExposure::Hidden && t.visible_in(session_config.as_deref()))
                             else {
                                 return ToolResult::from_diagnostic(attach_exec_ctx(
                                     ErrorDiagnostic::new(

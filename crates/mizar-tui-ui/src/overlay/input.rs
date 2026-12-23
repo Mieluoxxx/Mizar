@@ -2,8 +2,9 @@ use mizar_client_core::{ApprovalDecision, SettingEntry, SettingItemKind};
 use termina::event::{KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use super::list::{
-    ListNavOutcome, SessionMatches, all_efforts, edit_query_key, filter_models,
-    filter_setting_indices, filter_skills, filter_slash, handle_searchable_list_key, move_sel_down,
+    ListNavOutcome, SETTINGS_TAB_HIT_BASE, SessionMatches, all_efforts, collect_setting_tabs,
+    edit_query_key, filter_models, filter_skills, filter_slash, handle_searchable_list_key,
+    move_sel_down, visible_setting_indices,
 };
 use super::{OverlayAction, OverlayKind, OverlayState, ProviderSwitchDecision};
 use crate::selection::rect_contains;
@@ -139,9 +140,10 @@ impl OverlayState {
             OverlayKind::SettingsModal {
                 items,
                 query,
+                active_tab,
                 selected,
                 ..
-            } => handle_settings_key(key, items, query, selected),
+            } => handle_settings_key(key, items, query, active_tab, selected),
             OverlayKind::Jobs => Some(self.jobs.key(key.code)),
             OverlayKind::Tasks(kind) => Some(self.tasks.key(*kind, key)),
             OverlayKind::Approval(ap) => handle_approval_key(key, ap),
@@ -259,11 +261,21 @@ impl OverlayState {
                 OverlayKind::SettingsModal {
                     items,
                     query,
+                    active_tab,
                     selected,
                     ..
                 } => {
-                    let filtered_indices = filter_setting_indices(items, query);
-                    let &item_idx = filtered_indices.get(idx)?;
+                    if let Some(tab_idx) = idx.checked_sub(SETTINGS_TAB_HIT_BASE) {
+                        let tabs = collect_setting_tabs(items);
+                        if tab_idx < tabs.len() {
+                            query.clear();
+                            *active_tab = tab_idx;
+                            *selected = 0;
+                        }
+                        return Some(OverlayAction::None);
+                    }
+                    let visible_indices = visible_setting_indices(items, *active_tab, query);
+                    let &item_idx = visible_indices.get(idx)?;
                     *selected = idx;
                     Some(activate_setting(&mut items[item_idx]))
                 }
@@ -419,9 +431,11 @@ fn handle_settings_key(
     key: KeyEvent,
     items: &mut [SettingEntry],
     query: &mut String,
+    active_tab: &mut usize,
     selected: &mut usize,
 ) -> Option<OverlayAction> {
-    let filtered_indices = filter_setting_indices(items, query);
+    let tabs = collect_setting_tabs(items);
+    let visible_indices = visible_setting_indices(items, *active_tab, query);
     match key.code {
         KeyCode::Escape if !query.is_empty() => {
             query.clear();
@@ -429,24 +443,37 @@ fn handle_settings_key(
             Some(OverlayAction::None)
         }
         KeyCode::Escape => Some(OverlayAction::Close),
+        KeyCode::Tab if !tabs.is_empty() => {
+            if !query.is_empty() {
+                query.clear();
+            } else {
+                *active_tab = (*active_tab + 1) % tabs.len();
+            }
+            *selected = 0;
+            Some(OverlayAction::None)
+        }
+        KeyCode::BackTab if !tabs.is_empty() => {
+            if !query.is_empty() {
+                query.clear();
+            } else {
+                *active_tab = (*active_tab + tabs.len() - 1) % tabs.len();
+            }
+            *selected = 0;
+            Some(OverlayAction::None)
+        }
         KeyCode::Up => {
             *selected = selected.saturating_sub(1);
             Some(OverlayAction::None)
         }
         KeyCode::Down => {
-            move_sel_down(selected, filtered_indices.len());
+            move_sel_down(selected, visible_indices.len());
             Some(OverlayAction::None)
         }
         KeyCode::Left => {
-            if let Some(&item_idx) = filtered_indices.get(*selected) {
+            if let Some(&item_idx) = visible_indices.get(*selected) {
                 let item = &mut items[item_idx];
-                if let SettingItemKind::Model { provider, model } = &mut item.kind {
-                    *provider = None;
-                    *model = None;
-                    Some(OverlayAction::UpdateSetting {
-                        key: item.key.clone(),
-                        value: String::new(),
-                    })
+                if matches!(item.kind, SettingItemKind::Model { .. }) {
+                    Some(OverlayAction::None)
                 } else {
                     let value = item.step_value(-1);
                     Some(OverlayAction::UpdateSetting {
@@ -458,15 +485,32 @@ fn handle_settings_key(
                 Some(OverlayAction::None)
             }
         }
+        KeyCode::Delete | KeyCode::Backspace
+            if matches!(key.code, KeyCode::Delete) || query.is_empty() =>
+        {
+            if let Some(&item_idx) = visible_indices.get(*selected)
+                && let item = &mut items[item_idx]
+                && let SettingItemKind::Model { provider, model } = &mut item.kind
+            {
+                *provider = None;
+                *model = None;
+                Some(OverlayAction::UpdateSetting {
+                    key: item.key.clone(),
+                    value: String::new(),
+                })
+            } else {
+                Some(OverlayAction::None)
+            }
+        }
         KeyCode::Right | KeyCode::Enter => Some(
-            filtered_indices
+            visible_indices
                 .get(*selected)
                 .map_or(OverlayAction::None, |&item_idx| {
                     activate_setting(&mut items[item_idx])
                 }),
         ),
         KeyCode::Char(' ') if query.is_empty() => Some(
-            filtered_indices
+            visible_indices
                 .get(*selected)
                 .map_or(OverlayAction::None, |&item_idx| {
                     activate_setting(&mut items[item_idx])

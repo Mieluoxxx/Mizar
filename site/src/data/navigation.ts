@@ -113,8 +113,8 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'Tools & Extensions',
         },
         description: {
-          zh: '五级 ToolExposure 模型、MinimalCoding 默认工具与后台任务 job、按需 QuickJS codemode、tool_search、MCP 与 SKILL.md 目录注入。',
-          en: 'Five-tier ToolExposure model, MinimalCoding defaults + background jobs, on-demand QuickJS codemode, tool_search, MCP, and SKILL.md <location> catalog.',
+          zh: '五级 ToolExposure 模型、MinimalCoding 默认工具与后台任务 job、内置 QuickJS codemode、tool_search、MCP 与 SKILL.md 目录注入。',
+          en: 'Five-tier ToolExposure model, MinimalCoding defaults + background jobs, built-in QuickJS codemode, tool_search, MCP, and SKILL.md <location> catalog.',
         },
       },
       {

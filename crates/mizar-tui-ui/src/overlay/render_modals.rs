@@ -5,7 +5,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::list::filter_setting_indices;
+use super::list::{SETTINGS_TAB_HIT_BASE, collect_setting_tabs, visible_setting_indices};
 use super::render::{centered_rect, list_window, render_modal_frame};
 use super::{OverlayGeometry, SettingEntry, SettingItemKind};
 use crate::editor::display_width;
@@ -17,27 +17,24 @@ pub(super) fn render_settings_modal(
     full_area: Rect,
     items: &[SettingEntry],
     query: &str,
+    active_tab: usize,
     selected: usize,
     save_path_hint: &str,
     theme: &Theme,
     state: &mut OverlayGeometry,
 ) {
-    let filtered = filter_setting_indices(items, query);
+    let tabs = collect_setting_tabs(items);
+    let clamped_tab = active_tab.min(tabs.len().saturating_sub(1));
+    let filtering = !query.trim().is_empty();
+    let visible = visible_setting_indices(items, clamped_tab, query);
     let box_w = full_area.width.saturating_sub(4).clamp(44, 86);
-    let box_h = full_area.height.saturating_sub(4).clamp(11, 22);
+    let box_h = full_area.height.saturating_sub(4).clamp(13, 22);
     let rect = centered_rect(full_area, box_w, box_h);
 
-    let title = if query.is_empty() {
-        ui_text(
-            " ⚙ 设置中心 (/settings · ↑↓ 移动 · ←/→/Enter 切换 · Esc 关闭) ",
-            " Settings (Up/Down: move, Left/Right/Enter: change, Esc: close) ",
-        )
-        .to_string()
+    let title = if filtering {
+        ui_format!(" 设置中心 [过滤: {query}] ", " Settings [filter: {query}] ")
     } else {
-        ui_format!(
-            " ⚙ 设置中心 [过滤: {query}] (Esc 清空过滤) ",
-            " Settings [filter: {query}] (Esc: clear) "
-        )
+        ui_text(" 设置中心 ", " Settings ").to_string()
     };
     let inner = render_modal_frame(
         frame,
@@ -49,25 +46,98 @@ pub(super) fn render_settings_modal(
         state,
     );
 
-    if inner.height < 4 || inner.width < 16 {
+    if inner.height < 6 || inner.width < 20 {
         return;
     }
 
-    let list_h = (inner.height as usize).saturating_sub(3).max(1);
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(inner.height as usize);
+    let tab_area = Rect::new(inner.x, inner.y, inner.width, 1);
+    if filtering {
+        let count_hint = ui_format!(
+            " ⌕ 匹配 {} 项  (Esc 清空过滤)",
+            " ⌕ {} matching  (Esc: clear)",
+            visible.len()
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                count_hint,
+                Style::default().fg(theme.accent),
+            ))),
+            tab_area,
+        );
+    } else {
+        let total_label_w: usize = tabs.iter().map(|t| display_width(t) + 2).sum();
+        let avail_w = usize::from(tab_area.width);
+        let gap: u16 = if tabs.len() > 1 && total_label_w + (tabs.len() - 1) * 2 + 2 <= avail_w {
+            2
+        } else if tabs.len() > 1 && total_label_w + (tabs.len() - 1) <= avail_w {
+            1
+        } else {
+            0
+        };
+        let mut x = tab_area.x.saturating_add(u16::from(gap >= 2));
+        let max_x = tab_area.right();
+        for (idx, tab_name) in tabs.iter().enumerate() {
+            let is_active = idx == clamped_tab;
+            let label = if gap == 0 {
+                (*tab_name).to_string()
+            } else {
+                format!(" {tab_name} ")
+            };
+            let w = display_width(&label) as u16;
+            if x.saturating_add(w) > max_x {
+                break;
+            }
+            let style = if is_active {
+                Style::default()
+                    .fg(theme.accent)
+                    .bg(theme.panel_bg)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else {
+                Style::default().fg(theme.text_muted).bg(theme.panel_bg)
+            };
+            let hit = Rect::new(x, tab_area.y, w, 1);
+            frame.render_widget(Line::styled(label, style), hit);
+            state.item_rects.push((SETTINGS_TAB_HIT_BASE + idx, hit));
+            x = hit.right().saturating_add(gap);
+        }
+        let hint = ui_text("Tab 切页 ", "Tab: next ");
+        let hint_w = display_width(hint) as u16;
+        if x.saturating_add(hint_w) <= max_x {
+            frame.render_widget(
+                Line::styled(hint, Style::default().fg(theme.text_dim)).right_aligned(),
+                tab_area,
+            );
+        }
+    }
 
-    if filtered.is_empty() {
+    let body_y = inner.y + 2;
+    let body_top_pad = u16::from(inner.height >= 9);
+    let list_y = body_y + body_top_pad;
+    let list_h = (inner.height as usize)
+        .saturating_sub(5 + body_top_pad as usize)
+        .max(1);
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(inner.height as usize);
+    lines.push(Line::from(Span::styled(
+        "─".repeat(inner.width as usize),
+        Style::default().fg(theme.border),
+    )));
+    if body_top_pad > 0 {
+        lines.push(Line::default());
+    }
+
+    if visible.is_empty() {
         lines.push(Line::from(Span::styled(
             ui_text("  (没有匹配的配置项)", "  (No matching settings)"),
             Style::default().fg(theme.text_dim),
         )));
     } else {
-        let (sel, start, end) = list_window(filtered.len(), selected, list_h);
-        for (offset, &item_idx) in filtered[start..end].iter().enumerate() {
+        let (sel, start, end) = list_window(visible.len(), selected, list_h);
+        for (offset, &item_idx) in visible[start..end].iter().enumerate() {
             let abs = start + offset;
             let is_sel = abs == sel;
             let item = &items[item_idx];
-            let row_rect = Rect::new(inner.x, inner.y + offset as u16, inner.width, 1);
+            let row_rect = Rect::new(inner.x, list_y + offset as u16, inner.width, 1);
             state.item_rects.push((abs, row_rect));
 
             let bg = if is_sel {
@@ -75,8 +145,12 @@ pub(super) fn render_settings_modal(
             } else {
                 theme.panel_bg
             };
-            let ptr = if is_sel { "▸ " } else { "  " };
-            let cat_tag = format!("[{}] ", item.category);
+            let ptr = if is_sel { "  ▸ " } else { "    " };
+            let cat_tag = if filtering {
+                format!("[{}] ", item.category)
+            } else {
+                String::new()
+            };
             let val_str = item.display_value();
             let val_style = match &item.kind {
                 SettingItemKind::Toggle { value: true } => Style::default()
@@ -104,38 +178,43 @@ pub(super) fn render_settings_modal(
                 }
             };
 
-            let left_w = 2 + display_width(&cat_tag) + display_width(&item.label);
-            let right_w = display_width(&val_str) + 1;
+            let left_w = display_width(ptr) + display_width(&cat_tag) + display_width(&item.label);
+            let right_w = display_width(&val_str) + 2;
             let pad = (inner.width as usize)
                 .saturating_sub(left_w + right_w)
                 .max(2);
 
-            lines.push(Line::from(vec![
-                Span::styled(
-                    ptr,
-                    Style::default()
-                        .fg(if is_sel { theme.accent } else { theme.text_dim })
-                        .bg(bg),
-                ),
-                Span::styled(cat_tag, Style::default().fg(theme.info).bg(bg)),
-                Span::styled(
-                    item.label.clone(),
-                    Style::default()
-                        .fg(if is_sel { theme.accent } else { theme.text })
-                        .bg(bg)
-                        .add_modifier(if is_sel {
-                            Modifier::BOLD
-                        } else {
-                            Modifier::empty()
-                        }),
-                ),
-                Span::styled(" ".repeat(pad), Style::default().bg(bg)),
-                Span::styled(val_str, val_style),
-                Span::styled(" ", Style::default().bg(bg)),
-            ]));
+            let mut spans = vec![Span::styled(
+                ptr,
+                Style::default()
+                    .fg(if is_sel { theme.accent } else { theme.text_dim })
+                    .bg(bg),
+            )];
+            if !cat_tag.is_empty() {
+                spans.push(Span::styled(
+                    cat_tag,
+                    Style::default().fg(theme.info).bg(bg),
+                ));
+            }
+            spans.push(Span::styled(
+                item.label.clone(),
+                Style::default()
+                    .fg(if is_sel { theme.accent } else { theme.text })
+                    .bg(bg)
+                    .add_modifier(if is_sel {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ));
+            spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
+            spans.push(Span::styled(val_str, val_style));
+            spans.push(Span::styled("  ", Style::default().bg(bg)));
+            lines.push(Line::from(spans));
         }
     }
-    while lines.len() < list_h {
+    let body_target = 1 + body_top_pad as usize + list_h;
+    while lines.len() < body_target {
         lines.push(Line::default());
     }
 
@@ -143,26 +222,52 @@ pub(super) fn render_settings_modal(
         "─".repeat(inner.width as usize),
         Style::default().fg(theme.border),
     )));
-    let desc = filtered
-        .get(selected.min(filtered.len().saturating_sub(1)))
+    let desc = visible
+        .get(selected.min(visible.len().saturating_sub(1)))
         .map(|&idx| items[idx].description.as_str())
         .unwrap_or(ui_text(
-            "输入关键词快速搜索配置项",
-            "Type to filter settings",
+            "直接输入关键词可跨分类搜索配置项",
+            "Type to search across all settings",
         ));
     lines.push(Line::from(Span::styled(
         format!(" {desc}"),
         Style::default().fg(theme.text_muted),
     )));
-    lines.push(Line::from(Span::styled(
-        ui_format!(
-            " 自动即时生效并保存至: {save_path_hint}",
-            " Saved automatically to: {save_path_hint}"
-        ),
-        Style::default().fg(theme.text_dim),
-    )));
 
-    frame.render_widget(Paragraph::new(lines), inner);
+    let keys_hint = ui_text(
+        " ↑↓ 移动 · ←→/Enter 修改 · Esc 关闭",
+        " ↑↓ Move · ←→/Enter Change · Esc Close",
+    );
+    let mcp_hint = ui_text("按作用域写入 mcp.json", "Saves to scoped mcp.json");
+    let effective_hint = if !filtering
+        && tabs
+            .get(active_tab.min(tabs.len().saturating_sub(1)))
+            .copied()
+            == Some("MCP")
+    {
+        mcp_hint
+    } else {
+        save_path_hint
+    };
+    let path_str = format!("{effective_hint} ");
+    let avail = inner.width as usize;
+    let footer_line = if display_width(keys_hint) + display_width(&path_str) + 2 <= avail {
+        let gap = avail - display_width(keys_hint) - display_width(&path_str);
+        Line::from(vec![
+            Span::styled(keys_hint, Style::default().fg(theme.text_dim)),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(path_str, Style::default().fg(theme.text_dim)),
+        ])
+    } else {
+        Line::from(Span::styled(
+            format!(" {effective_hint}"),
+            Style::default().fg(theme.text_dim),
+        ))
+    };
+    lines.push(footer_line);
+
+    let rest = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
+    frame.render_widget(Paragraph::new(lines), rest);
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CodemodeSettings {
-    pub enabled: Option<bool>,
     pub only_mode: Option<bool>,
     pub max_workers: Option<usize>,
     pub timeout_ms: Option<u64>,
@@ -27,6 +26,8 @@ pub struct SkillsSettings {
     pub custom_dirs: Vec<PathBuf>,
     pub bundled_dir: Option<PathBuf>,
     pub catalog_description_max_length: Option<usize>,
+    #[serde(default)]
+    pub disabled: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -90,7 +91,7 @@ pub struct UiSettings {
     pub interaction_mode: Option<String>,
     pub show_thinking: Option<bool>,
     pub verbose_expanded: Option<bool>,
-    pub show_diagnostics: Option<bool>,
+    pub log_level: Option<String>,
     pub side_panel_open: Option<bool>,
     pub mouse_capture: Option<bool>,
     pub approval_mode: Option<String>,
@@ -134,6 +135,7 @@ pub struct PluginComponentFilterSettings {
     pub skills: Option<bool>,
     pub mcp: Option<bool>,
     pub hooks: Option<bool>,
+    pub js: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -238,9 +240,6 @@ impl SettingsConfig {
         }
         overlay_opt(&mut self.sessions_dir, other.sessions_dir);
         overlay_nested(&mut self.codemode, other.codemode, |dst, cm| {
-            if dst.enabled != Some(false) {
-                overlay_opt(&mut dst.enabled, cm.enabled);
-            }
             overlay_opt(&mut dst.only_mode, cm.only_mode);
             overlay_opt(&mut dst.max_workers, cm.max_workers);
             overlay_opt(&mut dst.timeout_ms, cm.timeout_ms);
@@ -259,6 +258,12 @@ impl SettingsConfig {
                 &mut dst.catalog_description_max_length,
                 sk.catalog_description_max_length,
             );
+            let normalized = sk
+                .disabled
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            push_unique(&mut dst.disabled, normalized);
         });
         overlay_nested(&mut self.instructions, other.instructions, |dst, inst| {
             if dst.enabled != Some(false) {
@@ -332,6 +337,9 @@ impl SettingsConfig {
                 if entry.hooks != Some(false) {
                     overlay_opt(&mut entry.hooks, incoming.hooks);
                 }
+                if entry.js != Some(false) {
+                    overlay_opt(&mut entry.js, incoming.js);
+                }
             }
         });
         overlay_nested(&mut self.ui, other.ui, |dst, ui| {
@@ -339,7 +347,7 @@ impl SettingsConfig {
             overlay_opt(&mut dst.interaction_mode, ui.interaction_mode);
             overlay_opt(&mut dst.show_thinking, ui.show_thinking);
             overlay_opt(&mut dst.verbose_expanded, ui.verbose_expanded);
-            overlay_opt(&mut dst.show_diagnostics, ui.show_diagnostics);
+            overlay_opt(&mut dst.log_level, ui.log_level);
             overlay_opt(&mut dst.side_panel_open, ui.side_panel_open);
             overlay_opt(&mut dst.mouse_capture, ui.mouse_capture);
             if !dst
@@ -400,22 +408,42 @@ pub fn patch_settings_file(
     Ok(())
 }
 
-pub fn persist_plugin_toggle(path: &Path, id: &str, enabled: bool) -> Result<(), String> {
+pub fn persist_string_list_toggle(
+    path: &Path,
+    section: Option<&str>,
+    field: &str,
+    id: &str,
+    enabled: bool,
+) -> Result<(), String> {
     patch_settings_file(path, |root| {
-        let mut ids = root
-            .remove("disabledPlugins")
+        let target = if let Some(section_name) = section {
+            let entry = root
+                .entry(section_name.to_owned())
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            entry
+                .as_object_mut()
+                .ok_or_else(|| format!("{section_name}: expected JSON object"))?
+        } else {
+            root
+        };
+        let mut ids = target
+            .remove(field)
             .map(serde_json::from_value::<Vec<String>>)
             .transpose()
-            .map_err(|e| format!("disabledPlugins: {e}"))?
+            .map_err(|e| format!("{field}: {e}"))?
             .unwrap_or_default();
         ids.retain(|s| s.trim() != id);
         if !enabled {
             ids.push(id.to_owned());
         }
-        root.insert(
-            "disabledPlugins".into(),
-            serde_json::json!(normalize_disabled_plugins(ids)),
-        );
+        let normalized = normalize_disabled_plugins(ids);
+        if !normalized.is_empty() || section.is_none() {
+            target.insert(field.into(), serde_json::json!(normalized));
+        }
         Ok(())
     })
+}
+
+pub fn persist_plugin_toggle(path: &Path, id: &str, enabled: bool) -> Result<(), String> {
+    persist_string_list_toggle(path, None, "disabledPlugins", id, enabled)
 }

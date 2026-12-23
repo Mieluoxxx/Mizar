@@ -56,7 +56,7 @@ order: 10
 ## 4. MCP、`codemode`、指令与模型提示词
 
 - **MCP 工具未出现在首轮工具列表**：默认预设为 `MinimalCoding`，外部 MCP 工具默认走 `Codemode` 懒加载。可用 `/mcp` 与 `/tools` 确认实时状态，或在 `mcp.json` 将高频工具设为 `"exposure": "direct"`。
-- **`codemode` 沙箱 120s 超时**：脚本内嵌套运行了过长的构建或测试命令。耗时任务请改用独立 `bash`（前台上限 `600s`，超时默认自动转后台并可用 `job` 查看），也可调大 `codemode.timeoutMs` 或在 `disabledPlugins` 中禁用 `"codemode"`。
+- **`codemode` 沙箱 120s 超时**：脚本内嵌套运行了过长的构建或测试命令。耗时任务请改用独立 `bash`（前台上限 `600s`，超时默认自动转后台并可用 `job` 查看），也可调大 `codemode.timeoutMs`。
 - **修改 `AGENTS.md`、`~/.mizar/prompt/<id>.md` 或配置未立即生效**：为保住 KV Cache 前缀稳定，运行期间不做每步磁盘轮询；在 TUI 内执行 `/reload` 可一键刷新配置、路由、MCP、技能、`AGENTS.md`、模型提示词以及 `subagent`/`schedule` 开关（无头模式重启进程生效），并可用 `/instructions` 查看已注入的指令列表。
 
 ## 5. 终端显示、划词复制与配置文件

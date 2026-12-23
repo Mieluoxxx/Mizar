@@ -164,13 +164,23 @@ async fn tui(
             .join("; ")
     })?;
     let app = Context::new();
-    app.logger().set_silent();
+    let startup_logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let startup_logs_sink = std::sync::Arc::clone(&startup_logs);
+    app.logger().set_handler(move |record| {
+        if record.level >= cordis::LogLevel::Warn {
+            startup_logs_sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(mizar_client::events::to_ui_log_record(record));
+        }
+    });
     let mut spine_cfg = if host.isolated {
         spine
     } else {
         spine.with_ensure_bin(interactive_bin_resolver(&app))
     };
     let mut tui_cfg = TuiConfig::new(workspace);
+    tui_cfg.startup_logs = startup_logs;
     tui_cfg.isolated = host.isolated;
     tui_cfg.global_dir = loaded_cfg.global_dir.clone();
     tui_cfg.llm_override = host.llm.clone();
@@ -182,15 +192,25 @@ async fn tui(
     tui_cfg.sessions_dir = spine_cfg.sessions_dir.clone();
     tui_cfg.provider = spine_cfg.agent.provider.take();
     tui_cfg.model = spine_cfg.agent.model.take();
+    tui_cfg.default_provider = loaded_cfg.settings.default_provider.clone();
+    tui_cfg.default_model = loaded_cfg.settings.default_model.clone();
     tui_cfg.reasoning_effort = spine_cfg.agent.reasoning_effort.take();
     tui_cfg.reasoning_effort_from_settings = loaded_cfg.settings.reasoning_effort.is_some();
     tui_cfg.model_from_env = host.has_route_override();
     tui_cfg.effort_from_cli = host.llm.reasoning_effort.is_some();
     tui_cfg.model_from_settings = loaded_cfg.settings.default_model.is_some();
     tui_cfg.disabled_plugins = spine_cfg.disabled_plugins.clone();
+    let writing_project = loaded_cfg.settings_path.as_deref()
+        == Some(loaded_cfg.project_dir.join("settings.json").as_path());
     tui_cfg.settings_path = loaded_cfg.settings_path;
-    tui_cfg.inherited_disabled_plugins =
-        Arc::new(RwLock::new(loaded_cfg.inherited_disabled_plugins));
+    if writing_project {
+        tui_cfg.inherited_disabled_plugins =
+            Arc::new(RwLock::new(loaded_cfg.inherited_disabled_plugins));
+        tui_cfg.inherited_disabled_skills =
+            Arc::new(RwLock::new(loaded_cfg.inherited_disabled_skills));
+        tui_cfg.inherited_disabled_agent_plugins =
+            Arc::new(RwLock::new(loaded_cfg.inherited_disabled_agent_plugins));
+    }
     if let Some(ui) = &loaded_cfg.settings.ui {
         if let Some(ref theme_name) = ui.theme {
             tui_cfg.theme_preset = mizar_tui_ui::theme::ThemePreset::parse(theme_name);
@@ -202,7 +222,11 @@ async fn tui(
             .unwrap_or_default();
         tui_cfg.show_thinking = ui.show_thinking;
         tui_cfg.verbose_expanded = ui.verbose_expanded;
-        tui_cfg.show_diagnostics = ui.show_diagnostics;
+        tui_cfg.log_level = ui
+            .log_level
+            .as_deref()
+            .and_then(mizar_client_core::UiLogFilter::parse)
+            .unwrap_or_default();
         tui_cfg.side_panel_open = ui.side_panel_open;
         tui_cfg.mouse_capture = ui.mouse_capture;
     }
@@ -360,67 +384,23 @@ fn run_plugins_cli(workspace: Option<std::path::PathBuf>) -> i32 {
     println!("workspace trust: {}", trust_status.label());
 
     let mut found = 0usize;
-    let mut errors = Vec::new();
-    let loaded_cfg = mizar_agent_spine::load_mizar_config(&ws);
-    let include_project = loaded_cfg
-        .settings
-        .plugins
-        .as_ref()
-        .and_then(|p| p.include_project_plugins)
-        .unwrap_or(true);
-    let include_global = loaded_cfg
-        .settings
-        .plugins
-        .as_ref()
-        .and_then(|p| p.include_global_plugins)
-        .unwrap_or(true);
-    let mut bundles = Vec::new();
-    if include_project {
-        let proj_dir = ws
-            .join(mizar_tools::config::CONFIG_DIR_NAME)
-            .join("plugins");
-        if proj_dir.is_dir() {
-            for path in mizar_agent_spine::discover_plugin_dirs(&proj_dir) {
-                bundles.push((mizar_agent_spine::PluginOrigin::Project, path));
-            }
-        }
-    }
-    if include_global && let Some(global_dir) = mizar_tools::config::resolve_global_config_dir() {
-        let dir = global_dir.join("plugins");
-        if dir.is_dir() {
-            for path in mizar_agent_spine::discover_plugin_dirs(&dir) {
-                bundles.push((mizar_agent_spine::PluginOrigin::Global, path));
-            }
-        }
-    }
-    for path in loaded_cfg.global_plugin_extra_paths {
-        bundles.push((mizar_agent_spine::PluginOrigin::Configured, path));
-    }
-    if include_project {
-        for path in loaded_cfg.project_plugin_extra_paths {
-            bundles.push((mizar_agent_spine::PluginOrigin::Project, path));
-        }
-    }
-    let mut seen_ids: std::collections::HashMap<String, mizar_agent_spine::PluginOrigin> =
-        std::collections::HashMap::new();
-    for (origin, path) in bundles {
+    let loaded = mizar_agent_spine::load_mizar_config(&ws);
+    let config = loaded.plugins_config(&ws);
+    let mut errors = loaded.errors;
+    let mut seen_ids = std::collections::HashMap::<String, mizar_agent_spine::PluginOrigin>::new();
+    for (origin, path) in config.candidates() {
         match mizar_agent_spine::load_bundle(&path, origin) {
             Ok(bundle) => {
-                match seen_ids.entry(bundle.id.clone()) {
-                    std::collections::hash_map::Entry::Occupied(entry) => {
-                        let prev_origin = *entry.get();
-                        errors.push(format!(
-                            "plugin `{}` from {} ignored: already loaded from {}",
-                            bundle.id,
-                            origin.as_str(),
-                            prev_origin.as_str()
-                        ));
-                        continue;
-                    }
-                    std::collections::hash_map::Entry::Vacant(slot) => {
-                        slot.insert(origin);
-                    }
+                if let Some(prev_origin) = seen_ids.get(&bundle.id) {
+                    errors.push(format!(
+                        "plugin `{}` from {} ignored: already loaded from {}",
+                        bundle.id,
+                        origin.as_str(),
+                        prev_origin.as_str()
+                    ));
+                    continue;
                 }
+                seen_ids.insert(bundle.id.clone(), origin);
                 found += 1;
                 let mut parts = Vec::new();
                 if bundle.skills_dir.is_some() {
@@ -431,6 +411,9 @@ fn run_plugins_cli(workspace: Option<std::path::PathBuf>) -> i32 {
                 }
                 if bundle.hooks_file.is_some() {
                     parts.push("hooks");
+                }
+                if bundle.js_entry.is_some() {
+                    parts.push("js");
                 }
                 if bundle.has_mizar_ext {
                     parts.push("dev.mizar");

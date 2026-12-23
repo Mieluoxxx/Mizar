@@ -32,8 +32,8 @@ Enable approval via `--approve`, `ui.approvalMode: "ask"` in `settings.json`, or
 
 | Category | Covered Tools | Behavior |
 | :--- | :--- | :--- |
-| **Auto-allowed (read-only)** | `read`, `grep`, `find`, `handoff`, `tool_search`, `job` (`list`/`status`/`read`/`wait`), `subagent` (`list`/`status`/`models`), and `schedule` (`list`) | Runs immediately without prompting |
-| **Gated (mutating / shell)** | `write`, `edit`, `bash` (including background mode, displaying background intent & deadline), `job.kill`, `subagent` (`spawn`/`send`/`stop`), `schedule` (`create`/`cancel`), `codemode` (plus nested mutating calls inside scripts), and non-read-only external MCP tools | Prompts in TUI; automatically denied in headless `mizar exec` |
+| **Auto-allowed (read-only / orchestrator)** | `read`, `grep`, `find`, `tool_search`, outer `codemode` orchestrator, `job` (`list`/`status`/`read`/`wait`), `subagent` (`list`/`status`/`models`), and `schedule` (`list`) | Runs immediately without prompting (every nested call inside `codemode` still goes through the approval gate) |
+| **Gated (mutating / shell)** | `write`, `edit`, `bash` (including background mode, displaying background intent & deadline), `job.kill`, `subagent` (`spawn`/`send`/`stop`), `schedule` (`create`/`cancel`), nested non-read-only calls inside `codemode`, and non-read-only external MCP tools | Prompts in TUI; automatically denied in headless `mizar exec` |
 
 </div>
 
@@ -45,7 +45,7 @@ Interactive prompts offer four choices:
 4. **Deny with reason**: abort execution and feed your constraint text directly back to the model so it can adjust its plan.
 
 <Callout type="note" title="Local ! / !! Commands & Read-Only Exceptions">
-  Commands prefixed with <code>!</code> or <code>!!</code> in the TUI input are executed explicitly by the user and bypass the approval gate. <code>--read-only</code> disables <code>codemode</code> and default MCP servers, though passing an explicit <code>--only-mcp &lt;server&gt;</code> still loads tools from the selected server.
+  Commands prefixed with <code>!</code> or <code>!!</code> in the TUI input are executed explicitly by the user and bypass the approval gate. <code>--read-only</code> disables write tools and default MCP servers while keeping <code>codemode</code> available (still constrained by the read-only allowlist inside the sandbox); passing an explicit <code>--only-mcp &lt;server&gt;</code> still loads tools from the selected server.
 </Callout>
 
 ## Multi-Session Isolation & Secret Scrubbing
@@ -62,8 +62,8 @@ Data-plane protections across `mizar bridge`, headless `exec`, and interactive T
 
 | Scenario | Recommended Command / Config | Protection |
 | :--- | :--- | :--- |
-| **Auditing an untrusted repo** | `mizar --approve -C /path/to/repo` + `restrictToWorkspace: true` | Locks file tools to the repo and requires confirmation for every edit, `bash`, and `codemode` call |
-| **Zero-write code review** | `mizar --read-only -C /path/to/repo` | Exposes only `read`, `grep`, `find`, and `handoff`; omits shell, write tools, and default MCP |
+| **Auditing an untrusted repo** | `mizar --approve -C /path/to/repo` + `restrictToWorkspace: true` | Locks file tools to the repo and requires confirmation for every edit, `bash`, and mutating nested call inside `codemode` |
+| **Zero-write code review** | `mizar --read-only -C /path/to/repo` | Exposes only `read`, `grep`, `find`, and the side-effect-free `codemode` orchestrator; omits shell, write tools, and default MCP |
 | **Code edits without Shell** | `"restrictToWorkspace": true, "excludeTools": ["bash"]` | Keeps scoped file editing with 40-hop symlink protection while eliminating shell escape paths |
 | **Blocking risky MCP tools** | `"excludeTools": ["mcp__prod__*", "*_drop_*"]` | Marks matching tools `Hidden` in both top-level declarations and the `codemode` sandbox |
 | **Clean throwaway sandbox** | `mizar --isolated --no-persist -C /tmp/sandbox` | Skips `~/.mizar` globals and writes no JSONL history to disk |

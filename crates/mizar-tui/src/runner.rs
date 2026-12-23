@@ -12,7 +12,7 @@ use mizar_agent_spine::host::HostOptions;
 use mizar_agent_spine::{CliLlmOverride, HandoffContextExt, SpinePluginsContextExt};
 use mizar_client::approval::{ApprovalSnapshot, register_approval_hook_with};
 use mizar_client::mentions::{FileMentionsConfig, FileMentionsPlugin};
-use mizar_client_core::{HostExtensionFlags, InteractionMode, PLUGIN_TUI_EMPHASIS};
+use mizar_client_core::{HostExtensionFlags, InteractionMode, PLUGIN_TUI_EMPHASIS, UiLogFilter};
 use mizar_llm::{LlmContextExt, ReasoningEffort};
 use mizar_session::{
     Session, SessionContextExt, SessionListQuery, SessionPersistenceContextExt, SessionStore,
@@ -157,6 +157,8 @@ pub struct TuiConfig {
     pub global_dir: Option<PathBuf>,
     pub settings_path: Option<PathBuf>,
     pub inherited_disabled_plugins: Arc<RwLock<Vec<String>>>,
+    pub inherited_disabled_skills: Arc<RwLock<Vec<String>>>,
+    pub inherited_disabled_agent_plugins: Arc<RwLock<Vec<String>>>,
     pub host_disabled_plugins: Vec<String>,
     pub host_options: HostOptions,
     pub cli_theme: Option<ThemePreset>,
@@ -166,6 +168,8 @@ pub struct TuiConfig {
     pub max_steps: Option<usize>,
     pub provider: Option<String>,
     pub model: Option<String>,
+    pub default_provider: Option<String>,
+    pub default_model: Option<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub model_from_env: bool,
     pub model_from_settings: bool,
@@ -176,7 +180,7 @@ pub struct TuiConfig {
     pub interaction_mode: InteractionMode,
     pub show_thinking: Option<bool>,
     pub verbose_expanded: Option<bool>,
-    pub show_diagnostics: Option<bool>,
+    pub log_level: UiLogFilter,
     pub side_panel_open: Option<bool>,
     pub mouse_capture: Option<bool>,
     pub resume_session: Option<ResumeTarget>,
@@ -185,6 +189,7 @@ pub struct TuiConfig {
     pub check_for_updates: bool,
     pub disabled_plugins: Vec<String>,
     pub startup_notices: Vec<(NoticeLevel, String)>,
+    pub startup_logs: Arc<std::sync::Mutex<Vec<mizar_client_core::UiLogRecord>>>,
 }
 
 impl TuiConfig {
@@ -195,6 +200,8 @@ impl TuiConfig {
             global_dir: None,
             settings_path: None,
             inherited_disabled_plugins: Arc::new(RwLock::new(Vec::new())),
+            inherited_disabled_skills: Arc::new(RwLock::new(Vec::new())),
+            inherited_disabled_agent_plugins: Arc::new(RwLock::new(Vec::new())),
             host_disabled_plugins: Vec::new(),
             host_options: HostOptions::default(),
             cli_theme: None,
@@ -204,6 +211,8 @@ impl TuiConfig {
             max_steps: None,
             provider: None,
             model: None,
+            default_provider: None,
+            default_model: None,
             reasoning_effort: None,
             model_from_env: false,
             model_from_settings: false,
@@ -214,7 +223,7 @@ impl TuiConfig {
             interaction_mode: InteractionMode::default(),
             show_thinking: None,
             verbose_expanded: None,
-            show_diagnostics: None,
+            log_level: UiLogFilter::default(),
             side_panel_open: None,
             mouse_capture: None,
             resume_session: None,
@@ -223,6 +232,7 @@ impl TuiConfig {
             check_for_updates: false,
             disabled_plugins: Vec::new(),
             startup_notices: Vec::new(),
+            startup_logs: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 }
@@ -517,23 +527,77 @@ fn apply_selection(
     inherited
 }
 
-fn settings_snapshot_from_app(app: &AppState) -> SettingsViewSnapshot {
+fn settings_snapshot_from_app(
+    app: &AppState,
+    skills: Vec<mizar_client::settings::SkillSettingItem>,
+) -> SettingsViewSnapshot {
     SettingsViewSnapshot {
         interaction_mode: app.interaction_mode,
         show_thinking: app.show_thinking,
         verbose_expanded: app.verbose_expanded,
-        show_diagnostics: app.show_diagnostics,
+        log_level: app.log_level,
         side_panel_open: app.side_panel.open,
         mouse_capture_enabled: app.viewport.mouse_capture_enabled,
         approval_mode: app.approval_mode,
+        default_provider: app.default_provider.clone(),
+        default_model: app.default_model.clone(),
         reasoning_effort: app.reasoning_effort,
         theme_preset_id: app.theme_preset.name().to_string(),
+        skills,
     }
 }
 
 pub fn build_settings_entries(ctx: &Context, app: &AppState) -> Vec<SettingEntry> {
-    let mut entries =
-        mizar_client::settings::build_settings_entries(ctx, &settings_snapshot_from_app(app));
+    let mut entries = mizar_client::settings::build_settings_entries(
+        ctx,
+        &settings_snapshot_from_app(app, Vec::new()),
+    );
+    if is_linux_console() {
+        entries.retain(|entry| entry.key != "ui.mouseCapture");
+    }
+    entries
+}
+
+pub async fn build_settings_entries_async(
+    ctx: &Context,
+    app: &AppState,
+    workspace: &Path,
+) -> Vec<SettingEntry> {
+    let mut skills = Vec::new();
+    if let Some(reg) = ctx.get::<mizar_skills::SkillRegistry>("skills") {
+        let disabled: std::collections::HashSet<String> =
+            reg.disabled_skills().into_iter().collect();
+        let all = reg
+            .all_summaries(mizar_skills::SkillLookupOptions {
+                cwd: Some(workspace.to_path_buf()),
+                ..Default::default()
+            })
+            .await;
+        for s in all {
+            if matches!(&s.source, mizar_skills::SkillSource::Other(id) if id.starts_with("plugin:"))
+            {
+                continue;
+            }
+            let source = match &s.source {
+                mizar_skills::SkillSource::ProjectAgents => ui_text("项目", "project").to_string(),
+                mizar_skills::SkillSource::UserAgents => ui_text("全局", "global").to_string(),
+                mizar_skills::SkillSource::Custom => ui_text("自定义", "custom").to_string(),
+                mizar_skills::SkillSource::Bundled => ui_text("内置", "bundled").to_string(),
+                mizar_skills::SkillSource::Runtime => ui_text("运行时", "runtime").to_string(),
+                mizar_skills::SkillSource::Other(other) => other.clone(),
+            };
+            skills.push(mizar_client::settings::SkillSettingItem {
+                enabled: !disabled.contains(&s.name),
+                name: s.name,
+                description: s.description,
+                source,
+            });
+        }
+    }
+    let mut entries = mizar_client::settings::build_settings_entries(
+        ctx,
+        &settings_snapshot_from_app(app, skills),
+    );
     if is_linux_console() {
         entries.retain(|entry| entry.key != "ui.mouseCapture");
     }
@@ -567,11 +631,7 @@ pub(super) fn process_loop_ui_msg(
     };
 
     if matches!(event, UiEvent::ToolsUpdated) {
-        return if app.features.side_panel {
-            AppAction::RefreshSidePanelTools
-        } else {
-            AppAction::None
-        };
+        return AppAction::RefreshSidePanelTools;
     }
 
     if matches!(
@@ -897,6 +957,8 @@ async fn bootstrap_tui_session(
     }
 
     app.approval_mode = config.approval_mode;
+    app.default_provider = config.default_provider.clone();
+    app.default_model = config.default_model.clone();
     app.restrict_to_workspace = config.restrict_to_workspace;
     app.max_steps = config.max_steps;
     app.interaction_mode = config.interaction_mode;
@@ -906,8 +968,17 @@ async fn bootstrap_tui_session(
     if let Some(v) = config.verbose_expanded {
         app.verbose_expanded = v;
     }
-    if let Some(v) = config.show_diagnostics {
-        app.show_diagnostics = v;
+    app.log_level = config.log_level;
+    {
+        let buffered: Vec<_> = config
+            .startup_logs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        for record in buffered {
+            let _ = ui_tx.send(UiEvent::Log(record));
+        }
     }
     if let Some(v) = config.side_panel_open {
         app.side_panel.open = v && app.features.side_panel;

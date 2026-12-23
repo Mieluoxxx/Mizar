@@ -34,7 +34,7 @@ pub use session_view::{
     resolve_model_switch, resolve_selection, to_ui_selection,
 };
 pub use settings::{
-    ModuleToggleOutcome, SettingsViewSnapshot, apply_runtime_setting_change,
+    ModuleToggleOutcome, SettingsViewSnapshot, SkillSettingItem, apply_runtime_setting_change,
     build_settings_entries, persist_setting_change_to, toggle_spine_module,
 };
 pub use workspace::{

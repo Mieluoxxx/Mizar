@@ -3,25 +3,39 @@ use std::path::Path;
 
 use cordis::Context;
 use mizar_agent_spine::{
-    HandoffContextExt, SpinePluginsContextExt, patch_settings_file, persist_plugin_toggle,
+    HandoffContextExt, PluginManager, PluginOrigin, SpinePluginsContextExt, patch_settings_file,
+    persist_plugin_toggle,
 };
 use mizar_client_core::{
-    ApprovalMode, InteractionMode, NoticeLevel, SettingEntry, SettingItemKind,
+    ApprovalMode, InteractionMode, NoticeLevel, SettingEntry, SettingItemKind, UiLogFilter,
 };
+use mizar_codemode::{CodemodeRuntime, SERVICE_CODEMODE};
 use mizar_llm::ReasoningEffort;
+use mizar_mcp::{McpConfigOrigin, McpConnectionState, McpManager};
 use mizar_session_title::{SessionTitleContextExt, parse_model_ref};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillSettingItem {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub enabled: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsViewSnapshot {
     pub interaction_mode: InteractionMode,
     pub show_thinking: bool,
     pub verbose_expanded: bool,
-    pub show_diagnostics: bool,
+    pub log_level: UiLogFilter,
     pub side_panel_open: bool,
     pub mouse_capture_enabled: bool,
     pub approval_mode: ApprovalMode,
+    pub default_provider: Option<String>,
+    pub default_model: Option<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub theme_preset_id: String,
+    pub skills: Vec<SkillSettingItem>,
 }
 
 impl Default for SettingsViewSnapshot {
@@ -30,12 +44,15 @@ impl Default for SettingsViewSnapshot {
             interaction_mode: InteractionMode::default(),
             show_thinking: true,
             verbose_expanded: false,
-            show_diagnostics: false,
+            log_level: UiLogFilter::default(),
             side_panel_open: false,
             mouse_capture_enabled: true,
             approval_mode: ApprovalMode::Auto,
+            default_provider: None,
+            default_model: None,
             reasoning_effort: None,
             theme_preset_id: "auto".to_string(),
+            skills: Vec::new(),
         }
     }
 }
@@ -58,21 +75,53 @@ fn choice_index(options: &[&str], current: &str) -> usize {
         .unwrap_or(0)
 }
 
-fn format_max_context_tokens_label(cap: Option<u64>) -> &'static str {
+fn format_max_context_tokens_value(cap: Option<u64>) -> String {
     match cap {
-        None | Some(0) => "off",
-        Some(1..=260_000) => "200k",
-        _ => "400k",
+        None | Some(0) => "off".to_owned(),
+        Some(tokens) if tokens >= 1_000 && tokens.is_multiple_of(1_000) => {
+            format!("{}k", tokens / 1_000)
+        }
+        Some(tokens) => tokens.to_string(),
     }
 }
 
-fn parse_max_context_tokens_label(label: &str) -> Option<u64> {
-    match label {
-        "off" | "0" => None,
-        "200k" => Some(200_000),
-        "400k" => Some(400_000),
-        _ => None,
+fn build_max_context_tokens_options(cap: Option<u64>) -> (Vec<String>, String) {
+    let current = cap.unwrap_or(0);
+    let mut presets = vec![0u64, 200_000, 400_000];
+    if !presets.contains(&current) {
+        presets.push(current);
+        presets.sort_unstable();
     }
+    let options = presets
+        .into_iter()
+        .map(|v| format_max_context_tokens_value((v > 0).then_some(v)))
+        .collect();
+    (
+        options,
+        format_max_context_tokens_value((current > 0).then_some(current)),
+    )
+}
+
+fn parse_max_context_tokens_label(label: &str) -> Option<u64> {
+    let normalized = label.trim().to_ascii_lowercase();
+    if matches!(normalized.as_str(), "" | "off" | "0") {
+        return None;
+    }
+    if let Some(m) = normalized.strip_suffix('m') {
+        return m
+            .parse::<f64>()
+            .ok()
+            .map(|v| (v * 1_000_000.0).round() as u64)
+            .filter(|&v| v > 0);
+    }
+    if let Some(k) = normalized.strip_suffix('k') {
+        return k
+            .parse::<f64>()
+            .ok()
+            .map(|v| (v * 1_000.0).round() as u64)
+            .filter(|&v| v > 0);
+    }
+    normalized.parse::<u64>().ok().filter(|&v| v > 0)
 }
 
 fn idle_seal_minutes_from_ms(idle_seal_ms: u128) -> u64 {
@@ -200,8 +249,8 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
             ui_text("界面", "UI"),
             ui_text("交互模式", "Interaction mode"),
             ui_text(
-                "复制友好模式保留源码缩进和换行，常规模式显示行首竖线",
-                "Copy-friendly preserves code spacing. Normal shows the left border.",
+                "复制友好保留源码缩进与换行便于复制，常规模式显示对话左侧竖线",
+                "Copy-friendly keeps code indentation easy to copy; normal shows a left border",
             ),
             &InteractionMode::ALL.map(InteractionMode::as_str),
             snap.interaction_mode.as_str(),
@@ -226,18 +275,16 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
             ),
             snap.verbose_expanded,
         ),
-        toggle_entry(
-            "ui.showDiagnostics",
+        choice_entry(
+            "ui.logLevel",
             ui_text("界面", "UI"),
+            ui_text("日志显示级别", "Log display level"),
             ui_text(
-                "显示轨迹告警和诊断日志",
-                "Show trace alerts and diagnostics",
+                "控制对话流中显示哪些后台日志与轨迹告警（侧栏和 /trace 不受影响）",
+                "Control which runtime logs and trace alerts appear in chat",
             ),
-            ui_text(
-                "在对话流中显示所有轨迹告警，以及工具和回合错误的诊断日志",
-                "Show all trace alerts and diagnostics for tool and agent loop errors in chat",
-            ),
-            snap.show_diagnostics,
+            &UiLogFilter::ALL.map(UiLogFilter::as_str),
+            snap.log_level.as_str(),
         ),
         toggle_entry(
             "ui.sidePanelOpen",
@@ -270,6 +317,20 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
             APPROVAL_OPTS,
             snap.approval_mode.as_str(),
         ),
+        SettingEntry {
+            key: "defaultModel".into(),
+            category: ui_text("运行", "Run").into(),
+            label: ui_text("默认模型", "Default model").into(),
+            description: ui_text(
+                "设置启动与新会话的默认模型，并同步切换当前会话（Enter 选择，Delete 重置）",
+                "Default model for startup and new sessions; also switches current session (Enter: pick, Delete: reset)",
+            )
+            .into(),
+            kind: SettingItemKind::Model {
+                provider: snap.default_provider.clone(),
+                model: snap.default_model.clone(),
+            },
+        },
         choice_entry(
             "reasoningEffort",
             ui_text("运行", "Run"),
@@ -283,6 +344,19 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
         ),
     ];
 
+    if let Some(cm) = ctx.get::<CodemodeRuntime>(SERVICE_CODEMODE) {
+        items.push(toggle_entry(
+            "codemode.onlyMode",
+            ui_text("运行", "Run"),
+            ui_text("Codemode Only 模式", "Codemode only mode"),
+            ui_text(
+                "仅向模型暴露 codemode 工具，其余工具经脚本按需调用",
+                "Expose only the codemode tool; call other tools from scripts",
+            ),
+            cm.only_mode(),
+        ));
+    }
+
     if let Ok(hf) = ctx.handoff() {
         let cfg = hf.config();
         let (idle_seal_options, idle_seal_current) =
@@ -292,38 +366,47 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
             .position(|opt| opt.eq_ignore_ascii_case(&idle_seal_current))
             .unwrap_or(0);
         let min_tokens_label = format_token_threshold_label(cfg.idle_seal_min_tokens);
+        let (max_ctx_options, max_ctx_current) =
+            build_max_context_tokens_options(cfg.max_context_tokens);
+        let max_ctx_selected = max_ctx_options
+            .iter()
+            .position(|opt| opt.eq_ignore_ascii_case(&max_ctx_current))
+            .unwrap_or(0);
         items.extend([
             toggle_entry(
                 "handoff.enabled",
                 ui_text("交接", "Context"),
                 ui_text("启用上下文交接", "Enable handoff"),
                 ui_text(
-                    "总开关：关闭后不会执行自动交接或 /compact",
-                    "Turn off to disable automatic handoff and /compact",
+                    "控制自动交接与 /compact（关闭后仍保留写前读守卫）",
+                    "Toggle automatic handoff and /compact (keeps read-before-write guard)",
                 ),
                 cfg.enabled,
             ),
             toggle_entry(
                 "handoff.autoHandoff",
                 ui_text("交接", "Context"),
-                ui_text("自动水位交接引导", "Auto handoff"),
+                ui_text("自动水位交接", "Auto handoff"),
                 ui_text(
-                    "上下文达到 75% 时提醒交接，90% 时强制交接并释放窗口",
-                    "Remind at 75% and require handoff at 90% of the context window",
+                    "上下文达到 softTriggerRatio（默认 75%）时发起带外自动交接（子代理在 hardTriggerRatio 执行本地应急封段）",
+                    "Run out-of-band handoff at softTriggerRatio (default 75%; subagents emergency-seal locally at hardTriggerRatio)",
                 ),
                 cfg.auto_handoff,
             ),
-            choice_entry(
-                "handoff.maxContextTokens",
-                ui_text("交接", "Context"),
-                ui_text("上下文软上限", "Context cap"),
-                ui_text(
-                    "为超大窗口模型设置可选上限（默认 off，使用真实可用窗口）",
+            SettingEntry {
+                key: "handoff.maxContextTokens".to_string(),
+                category: ui_text("交接", "Context").to_string(),
+                label: ui_text("上下文软上限", "Context cap").to_string(),
+                description: ui_text(
+                    "为超大窗口模型设置可选上限（off 使用真实可用窗口，保留自定义值）",
                     "Optional limit for large contexts (off uses the model window)",
-                ),
-                &["off", "200k", "400k"],
-                format_max_context_tokens_label(cfg.max_context_tokens),
-            ),
+                )
+                .to_string(),
+                kind: SettingItemKind::Choice {
+                    options: max_ctx_options,
+                    selected: max_ctx_selected,
+                },
+            },
             SettingEntry {
                 key: "handoff.idleSealMinutes".to_string(),
                 category: ui_text("交接", "Context").to_string(),
@@ -345,7 +428,7 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
         items.extend([
             toggle_entry(
                 "sessionTitle.enabled",
-                ui_text("会话标题", "Titles"),
+                ui_text("标题", "Titles"),
                 ui_text("自动生成会话标题", "Generate titles"),
                 ui_text(
                     "首轮输入及周期性自动概括会话主题，人工改名后不自动覆盖",
@@ -355,11 +438,11 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
             ),
             SettingEntry {
                 key: "sessionTitle.model".into(),
-                category: ui_text("会话标题", "Titles").into(),
+                category: ui_text("标题", "Titles").into(),
                 label: ui_text("标题生成模型", "Title model").into(),
                 description: ui_text(
-                    "指定生成会话标题所用模型（Enter 选择，← 恢复跟随会话模型）",
-                    "Enter: choose a model; Left: follow session model",
+                    "指定生成会话标题所用模型（Enter 选择，Delete 重置为跟随会话模型）",
+                    "Enter: choose a model; Delete: follow session model",
                 )
                 .into(),
                 kind: SettingItemKind::Model {
@@ -369,11 +452,11 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
             },
             choice_entry(
                 "sessionTitle.thinkingLevel",
-                ui_text("会话标题", "Titles"),
+                ui_text("标题", "Titles"),
                 ui_text("标题生成思考强度", "Title reasoning effort"),
                 ui_text(
-                    "控制后台生成标题时的推理强度，默认 low 兼顾速度与成本",
-                    "Reasoning effort for title generation (default: low)",
+                    "控制后台生成标题时的推理强度（推荐 low；default 使用模型默认）",
+                    "Reasoning effort for title generation (recommended: low; default uses model default)",
                 ),
                 &effort_options,
                 cfg.reasoning_effort
@@ -382,21 +465,90 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
         ]);
     }
 
+    if let Some(mcp) = ctx.get::<McpManager>("mcp") {
+        let statuses = mcp.statuses();
+        let status_map: std::collections::HashMap<&str, &mizar_mcp::McpServerStatus> =
+            statuses.iter().map(|s| (s.name.as_str(), s)).collect();
+        for entry in mcp.loaded_entries() {
+            let scope = match entry.origin {
+                McpConfigOrigin::Global => ui_text("全局", "global"),
+                McpConfigOrigin::Project => ui_text("项目", "project"),
+                McpConfigOrigin::Programmatic => ui_text("内置", "runtime"),
+            };
+            let transport = if entry.config.url.is_some() {
+                "http"
+            } else {
+                "stdio"
+            };
+            let state_text = match status_map.get(entry.name.as_str()).map(|s| &s.state) {
+                Some(McpConnectionState::Connected { tools_count, .. }) => {
+                    ui_format!(
+                        "已连接 {tools_count} tools",
+                        "connected, {tools_count} tools"
+                    )
+                }
+                Some(McpConnectionState::Connecting) => ui_text("连接中", "connecting").to_string(),
+                Some(McpConnectionState::Failed(err)) => {
+                    let brief = err.lines().next().unwrap_or(err.as_str());
+                    ui_format!("失败: {brief}", "failed: {brief}")
+                }
+                Some(McpConnectionState::Disabled) | None => {
+                    if entry.config.enabled {
+                        ui_text("待连接", "idle").to_string()
+                    } else {
+                        ui_text("已禁用", "disabled").to_string()
+                    }
+                }
+            };
+            let mut meta = format!("{scope} · {transport} · {state_text}");
+            if entry.override_source.is_some() {
+                meta.push_str(ui_text(" · 项目覆盖", " · project override"));
+            }
+            let description = match entry.config.description.as_deref().map(str::trim) {
+                Some(desc) if !desc.is_empty() => format!("[{meta}] {desc}"),
+                _ => format!("[{meta}]"),
+            };
+            items.push(toggle_entry(
+                format!("mcp.{}", entry.name),
+                ui_text("MCP", "MCP"),
+                entry.name,
+                description,
+                entry.config.enabled,
+            ));
+        }
+    }
+
+    for skill in &snap.skills {
+        let description = if skill.description.trim().is_empty() {
+            format!("[{}]", skill.source)
+        } else {
+            format!("[{}] {}", skill.source, skill.description.trim())
+        };
+        items.push(toggle_entry(
+            format!("skill.{}", skill.name),
+            ui_text("Skills", "Skills"),
+            skill.name.clone(),
+            description,
+            skill.enabled,
+        ));
+    }
+
     if let Ok(plugins) = ctx.spine_plugins() {
         items.extend(plugins.optional_modules().into_iter().map(|module| {
             let (label, description) = if english {
                 let description = match module.id.as_str() {
+                    "jobs" => "Manage background shell jobs",
                     "tools-coding" => "Built-in file and shell tools",
                     "tool-search" => "Discover and activate tools on demand",
-                    "codemode" => "Run tool workflows in QuickJS",
                     "mcp" => "Connect external MCP servers",
                     "skills" => "Discover global and project skills",
                     "instructions" => "Load AGENTS.md and CLAUDE.md",
-                    "handoff" => "Seal context segments via handoff tool",
-                    "session-title" => "Generate titles in the background",
+                    "hooks" => "Run Agent Plugins lifecycle hooks",
+                    "plugins" => "Discover and mount Agent Plugins",
+                    "model-prompts" => "Inject per-model prompt overrides from ~/.mizar/prompt",
                     "trajectory" => "Collect model and tool traces",
                     "repeat-guard" => "Stop repeated failed calls",
-                    _ => "Toggle this plugin",
+                    _ => "Toggle this module",
                 };
                 (module.id.clone(), description.to_owned())
             } else {
@@ -407,12 +559,62 @@ pub fn build_settings_entries(ctx: &Context, snap: &SettingsViewSnapshot) -> Vec
             };
             toggle_entry(
                 format!("plugin.{}", module.id),
-                ui_text("模块", "Plugins"),
+                ui_text("插件", "Plugins"),
                 label,
                 description,
                 module.enabled,
             )
         }));
+    }
+
+    if let Some(mgr) = ctx.get::<PluginManager>("plugins") {
+        let snap = mgr.snapshot();
+        for p in snap.plugins {
+            let base = p.display_name.as_deref().unwrap_or(p.id.as_str());
+            let label = match p.version.as_deref().filter(|v| !v.trim().is_empty()) {
+                Some(ver) => format!("{base}@{ver}"),
+                None => base.to_string(),
+            };
+            let origin = match p.origin {
+                PluginOrigin::Global => ui_text("全局", "global"),
+                PluginOrigin::Project => ui_text("项目", "project"),
+                PluginOrigin::Configured => ui_text("自定义", "custom"),
+            };
+            let mut comps = Vec::new();
+            if !p.js_tools.is_empty() || !p.js_events.is_empty() {
+                comps.push(format!("js({})", p.js_tools.len()));
+            }
+            if p.skills_mounted {
+                comps.push("skills".to_string());
+            }
+            if !p.mcp_servers.is_empty() {
+                comps.push("mcp".to_string());
+            }
+            if !p.hooks_events.is_empty() {
+                comps.push("hooks".to_string());
+            }
+            let mut parts = vec![origin.to_string()];
+            if !comps.is_empty() {
+                parts.push(comps.join(", "));
+            }
+            if !p.trust.trim().is_empty() {
+                parts.push(p.trust.clone());
+            }
+            let mut desc = format!("[{}]", parts.join(" · "));
+            if let Some(first_err) = p.errors.first() {
+                desc.push(' ');
+                desc.push_str(first_err);
+            } else if p.origin == PluginOrigin::Project && p.trust == "untrusted" {
+                desc.push_str(ui_text(" 运行 `mizar trust` 信任", " Run `mizar trust`"));
+            }
+            items.push(toggle_entry(
+                format!("agentPlugin.{}", p.id),
+                ui_text("插件", "Plugins"),
+                label,
+                desc,
+                p.enabled,
+            ));
+        }
     }
 
     items
@@ -512,7 +714,11 @@ pub async fn toggle_spine_module(
 }
 
 pub fn apply_runtime_setting_change(ctx: &Context, key: &str, value: &str) {
-    if key.starts_with("handoff.")
+    if key == "codemode.onlyMode"
+        && let Some(cm) = ctx.get::<CodemodeRuntime>(SERVICE_CODEMODE)
+    {
+        cm.set_only_mode(value == "true");
+    } else if key.starts_with("handoff.")
         && let Ok(hf) = ctx.handoff()
     {
         let flag = value == "true";
@@ -596,8 +802,30 @@ pub fn persist_setting_change_to(path: &Path, key: &str, value: &str) -> Result<
             "Unknown effort `{value}`"
         ));
     }
+    if key == "ui.logLevel" && UiLogFilter::parse(value).is_none() {
+        return Err(ui_format!(
+            "未知日志显示级别 `{value}`",
+            "Unknown log level `{value}`"
+        ));
+    }
     patch_settings_file(path, |root| {
         match key {
+            "defaultModel" => {
+                if let Some((provider, model)) = parse_model_ref(value) {
+                    match provider {
+                        Some(p) => {
+                            root.insert("defaultProvider".to_string(), Value::String(p));
+                        }
+                        None => {
+                            root.remove("defaultProvider");
+                        }
+                    }
+                    root.insert("defaultModel".to_string(), Value::String(model));
+                } else {
+                    root.remove("defaultProvider");
+                    root.remove("defaultModel");
+                }
+            }
             "reasoningEffort" if value == "default" => {
                 root.remove("reasoningEffort");
             }
@@ -607,7 +835,7 @@ pub fn persist_setting_change_to(path: &Path, key: &str, value: &str) -> Result<
                     Value::String(value.to_string()),
                 );
             }
-            "ui.theme" | "ui.approvalMode" | "ui.interactionMode" => {
+            "ui.theme" | "ui.approvalMode" | "ui.interactionMode" | "ui.logLevel" => {
                 upsert_nested_json(
                     root,
                     "ui",
@@ -615,14 +843,16 @@ pub fn persist_setting_change_to(path: &Path, key: &str, value: &str) -> Result<
                     Value::String(value.to_string()),
                 );
             }
-            "ui.showThinking" | "ui.verboseExpanded" | "ui.showDiagnostics"
-            | "ui.sidePanelOpen" | "ui.mouseCapture" => {
+            "ui.showThinking" | "ui.verboseExpanded" | "ui.sidePanelOpen" | "ui.mouseCapture" => {
                 upsert_nested_json(
                     root,
                     "ui",
                     &key["ui.".len()..],
                     Value::Bool(value == "true"),
                 );
+            }
+            "codemode.onlyMode" => {
+                upsert_nested_json(root, "codemode", "onlyMode", Value::Bool(value == "true"));
             }
             "handoff.maxContextTokens" => match parse_max_context_tokens_label(value) {
                 Some(cap) => upsert_nested_json(root, "handoff", "maxContextTokens", cap.into()),

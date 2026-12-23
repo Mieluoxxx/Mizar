@@ -253,7 +253,7 @@ impl StdioTransport {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        // Defense in depth before project_trust lands: avoid leaking common host credentials to project MCP processes.
+        // Keep host credentials out of the inherited environment even after project approval.
         if origin == McpConfigOrigin::Project {
             for (k, _) in std::env::vars_os() {
                 if is_sensitive_env_name(&k.to_string_lossy()) {
@@ -331,7 +331,7 @@ impl StdioTransport {
                         }
                     }
                     Err(err) => {
-                        log_reader.warn(format!("mcp[{srv_name}] stdout read error: {err}"));
+                        log_reader.error(format!("mcp[{srv_name}] stdout read error: {err}"));
                         break;
                     }
                 }

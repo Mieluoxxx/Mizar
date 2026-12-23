@@ -9,6 +9,7 @@ use mizar_agent_spine::{
     host::{HostOptions, HostProfile, assemble_host},
 };
 use mizar_codemode::CodemodePlugin;
+use mizar_instructions::{AgentInstructions, InstructionsConfig};
 use mizar_jobs::JobsPlugin;
 use mizar_llm::LlmRuntime;
 use mizar_llm_router::LlmRouter;
@@ -63,6 +64,26 @@ pub(crate) struct StartedRuntime {
     pub(crate) app: Context,
     pub(crate) bridge_scope: Fiber,
     pub(crate) state: Arc<BridgeState>,
+}
+
+impl StartedRuntime {
+    pub(crate) async fn wait_for_initial_catalog(&self) {
+        if let Some(mcp) = self.state.ctx.get::<McpManager>("mcp") {
+            mcp.wait_for_initial_catalog(None).await;
+        }
+    }
+
+    pub(crate) fn restore_wakeups(&self) {
+        if let Ok(agent_loop) = self.app.agent_loop() {
+            agent_loop.set_wake_policy(Some(Arc::new(|_| true)));
+            agent_loop.set_record_selection(true);
+            if let Some(sessions) = self.app.get::<mizar_session::SessionStore>("sessions") {
+                for session in sessions.list() {
+                    agent_loop.try_wake(&session.id);
+                }
+            }
+        }
+    }
 }
 
 fn mount_plugin<P: cordis::Plugin>(
@@ -148,7 +169,22 @@ pub(crate) async fn start_runtime(
 
         let mut skills_cfg = SkillsConfig::new(&workspace);
         skills_cfg.include_user_roots = !cfg.isolated;
+        if let Some(skills) = &host.loaded.settings.skills {
+            skills_cfg.disabled.clone_from(&skills.disabled);
+        }
         mount_plugin(&app, "SkillsPlugin", SkillsPlugin, skills_cfg)?;
+
+        let mut instructions_cfg = InstructionsConfig::new(&workspace);
+        instructions_cfg.mizar_home = host.loaded.global_dir.clone();
+        instructions_cfg.include_default_global = !cfg.isolated;
+        mount_plugin(
+            &app,
+            "AgentInstructions",
+            AgentInstructions::plugin(),
+            instructions_cfg,
+        )?;
+        mount_plugin(&app, "SubagentPlugin", mizar_subagent::SubagentPlugin, ())?;
+        mount_plugin(&app, "SchedulePlugin", mizar_schedule::SchedulePlugin, ())?;
 
         let bridge_scope = app
             .try_scope("bridge-connection")
@@ -164,9 +200,9 @@ pub(crate) async fn start_runtime(
             servers: Default::default(),
             auto_enable_codemode: true,
             background_connect: true,
-            trust_files_provider: (!cfg.isolated).then(|| {
-                mizar_mcp::TrustFilesCallback::new(mizar_agent_spine::collect_workspace_trust_files)
-            }),
+            trust_files_provider: Some(mizar_mcp::TrustFilesCallback::new(
+                mizar_agent_spine::collect_workspace_trust_files,
+            )),
         };
         let mcp_fiber = mount_plugin(&scope_ctx, "McpManager", McpManager::plugin(), mcp_cfg)?;
 
@@ -198,15 +234,6 @@ pub(crate) async fn start_runtime(
         .map_err(|_| "timed out waiting for core services".to_string())?
         .map_err(|e| format!("core services failed to become ready: {e}"))?;
         app.wait_all_settled().await;
-        if let Ok(agent_loop) = app.agent_loop() {
-            agent_loop.set_wake_policy(Some(Arc::new(|_| true)));
-            if let Some(sessions) = app.get::<mizar_session::SessionStore>("sessions") {
-                for session in sessions.list() {
-                    agent_loop.try_wake(&session.id);
-                }
-            }
-        }
-
         if let Some(ref dir) = sessions_dir
             && app
                 .get::<SessionPersistenceHandle>(SERVICE_SESSION_PERSISTENCE)

@@ -266,7 +266,7 @@ impl AppState {
                 self.side_panel_data.findings.push(summary.clone());
                 self.side_panel
                     .tab_changed(crate::side_panel::SidePanelTab::Stats);
-                if self.show_diagnostics {
+                if self.log_level == mizar_client_core::UiLogFilter::Warn {
                     self.push_notice(
                         NoticeLevel::Warn,
                         ui_format!("轨迹告警：{summary}", "Trace warning: {summary}"),
@@ -289,9 +289,16 @@ impl AppState {
             }
             UiEvent::ToolsUpdated => {}
             UiEvent::Log(record) => {
-                let is_internal_diag = (record.level == UiLogLevel::Warn && record.name == "tools")
-                    || (record.level == UiLogLevel::Error && record.name == "agent-loop");
-                if is_internal_diag && !self.show_diagnostics {
+                let show = match self.log_level {
+                    mizar_client_core::UiLogFilter::Off => false,
+                    mizar_client_core::UiLogFilter::Error => {
+                        record.level == UiLogLevel::Error && record.name != "agent-loop"
+                    }
+                    mizar_client_core::UiLogFilter::Warn => {
+                        matches!(record.level, UiLogLevel::Warn | UiLogLevel::Error)
+                    }
+                };
+                if !show {
                     return;
                 }
                 let level = match record.level {

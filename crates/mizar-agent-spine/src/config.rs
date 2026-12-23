@@ -48,15 +48,19 @@ pub struct LoadedMizarConfig {
     pub project_dir: PathBuf,
     pub isolated: bool,
     pub settings: SettingsConfig,
+    pub project_plugins_extra_paths: Vec<PathBuf>,
     pub settings_path: Option<PathBuf>,
     pub soul: Option<String>,
     pub soul_path: Option<PathBuf>,
     pub inherited_disabled_plugins: Vec<String>,
-    pub global_plugin_extra_paths: Vec<PathBuf>,
-    pub project_plugin_extra_paths: Vec<PathBuf>,
+    pub inherited_disabled_skills: Vec<String>,
+    pub inherited_disabled_agent_plugins: Vec<String>,
     #[cfg(feature = "router")]
     pub router: RouterConfig,
     pub loaded_files: Vec<PathBuf>,
+    pub settings_errors: Vec<String>,
+    #[cfg(feature = "router")]
+    pub models_errors: Vec<String>,
     pub errors: Vec<String>,
 }
 
@@ -126,6 +130,23 @@ pub fn load_mizar_config_with_global(
     workspace: &Path,
     global_dir: Option<&Path>,
 ) -> LoadedMizarConfig {
+    load_config_layers(workspace, global_dir, false)
+}
+
+#[cfg(feature = "plugins")]
+pub fn load_plugins_config(workspace: &Path) -> Result<mizar_plugins::PluginsConfig, String> {
+    let loaded = load_config_layers(workspace, resolve_global_config_dir().as_deref(), true);
+    if !loaded.errors.is_empty() {
+        return Err(loaded.errors.join("\n"));
+    }
+    Ok(loaded.plugins_config(workspace))
+}
+
+fn load_config_layers(
+    workspace: &Path,
+    global_dir: Option<&Path>,
+    settings_only: bool,
+) -> LoadedMizarConfig {
     let mut out = LoadedMizarConfig {
         global_dir: global_dir.map(Path::to_path_buf),
         project_dir: resolve_project_config_dir(workspace),
@@ -140,56 +161,63 @@ pub fn load_mizar_config_with_global(
     }
     dirs_in_order.push(out.project_dir.clone());
 
-    let abs_ws = if workspace.is_absolute() {
-        workspace.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(workspace))
-            .unwrap_or_else(|_| workspace.to_path_buf())
-    };
-    let same_dir = |a: &Path, b: &Path| {
-        a == b
-            || std::fs::canonicalize(a)
-                .ok()
-                .zip(std::fs::canonicalize(b).ok())
-                .is_some_and(|(ca, cb)| ca == cb)
-    };
     for dir in dirs_in_order {
-        let is_global_dir = global_dir.is_some_and(|g| same_dir(g, &dir));
-        let is_project_dir = dir == out.project_dir;
         let settings_path = dir.join("settings.json");
-        if is_project_dir && (settings_path.exists() || global_dir.is_none()) {
-            if !is_global_dir {
-                out.inherited_disabled_plugins = out.settings.disabled_plugins.clone();
+        if dir == out.project_dir {
+            if settings_path.exists() || global_dir.is_none() {
+                out.settings_path = Some(settings_path.clone());
             }
-            out.settings_path = Some(settings_path.clone());
+            if global_dir != Some(dir.as_path()) {
+                out.inherited_disabled_plugins = out.settings.disabled_plugins.clone();
+                out.inherited_disabled_skills = out
+                    .settings
+                    .skills
+                    .as_ref()
+                    .map(|s| {
+                        s.disabled
+                            .iter()
+                            .map(|n| n.trim().to_string())
+                            .filter(|n| !n.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.inherited_disabled_agent_plugins = out
+                    .settings
+                    .plugins
+                    .as_ref()
+                    .map(|p| p.disabled_plugins.clone())
+                    .unwrap_or_default();
+            }
         }
         match read_json_file::<SettingsConfig>(&settings_path) {
-            Ok(Some(cfg)) => {
-                if let Some(pl) = &cfg.plugins {
-                    if is_project_dir && !is_global_dir {
-                        let resolved = pl.extra_paths.iter().map(|path| {
-                            if path.is_absolute() {
-                                path.clone()
-                            } else {
-                                abs_ws.join(path)
-                            }
-                        });
-                        settings::push_unique(&mut out.project_plugin_extra_paths, resolved);
+            Ok(Some(mut cfg)) => {
+                // Keep workspace input out of the host-trusted configured paths.
+                if let Some(pl) = cfg.plugins.as_mut() {
+                    if dir == out.project_dir {
+                        out.project_plugins_extra_paths = pl
+                            .extra_paths
+                            .drain(..)
+                            .map(|p| workspace.join(p))
+                            .collect();
                     } else {
-                        settings::push_unique(
-                            &mut out.global_plugin_extra_paths,
-                            pl.extra_paths.iter().cloned(),
-                        );
+                        for path in &mut pl.extra_paths {
+                            *path = dir.join(&*path);
+                        }
                     }
                 }
                 out.settings.merge_overlay(cfg);
                 out.loaded_files.push(settings_path);
             }
             Ok(None) => {}
-            Err(err) => out.errors.push(err),
+            Err(err) => {
+                out.settings_errors.push(err.clone());
+                out.errors.push(err);
+            }
         }
 
+        if settings_only {
+            continue;
+        }
         let soul_path = dir.join(SOUL_FILE_NAME);
         match read_soul_file(&soul_path) {
             Ok(Some(content)) => {
@@ -212,7 +240,10 @@ pub fn load_mizar_config_with_global(
                     out.loaded_files.push(models_path);
                 }
                 Ok(None) => {}
-                Err(err) => out.errors.push(err),
+                Err(err) => {
+                    out.models_errors.push(err.clone());
+                    out.errors.push(err);
+                }
             }
         }
     }
@@ -342,10 +373,9 @@ impl LoadedMizarConfig {
             mcp.skip_global_config = self.isolated;
             #[cfg(feature = "plugins")]
             {
-                let global_dir = self.global_dir.clone();
-                mcp.trust_files_provider = Some(mizar_mcp::TrustFilesCallback::new(move |ws| {
-                    crate::collect_workspace_trust_files_with_global(ws, global_dir.as_deref())
-                }));
+                mcp.trust_files_provider = Some(mizar_mcp::TrustFilesCallback::new(
+                    crate::collect_workspace_trust_files,
+                ));
             }
             coding.managed_bins = !self.isolated;
             skills.include_user_roots = !self.isolated;
@@ -376,6 +406,7 @@ impl LoadedMizarConfig {
                     &mut skills.catalog_description_max_length,
                     sk.catalog_description_max_length,
                 );
+                settings::push_unique(&mut skills.disabled, sk.disabled.iter().cloned());
             }
             if let Some(preset_str) = &self.settings.tools_preset {
                 coding.preset = match preset_str.trim().to_ascii_lowercase().as_str() {
@@ -390,7 +421,6 @@ impl LoadedMizarConfig {
                 self.settings.restrict_to_workspace,
             );
             if let Some(cm) = &self.settings.codemode {
-                apply_opt_clone(&mut codemode.enabled, &cm.enabled);
                 apply_if_some(&mut codemode.only_mode, cm.only_mode);
                 apply_if_some(&mut codemode.max_workers, cm.max_workers);
                 apply_if_some(&mut codemode.timeout_ms, cm.timeout_ms);
@@ -414,32 +444,78 @@ impl LoadedMizarConfig {
 
         #[cfg(feature = "plugins")]
         if let Some(dst) = spine.plugins.as_mut() {
-            dst.workspace = spine.workspace.clone();
-            dst.global_plugins_dir = self.global_dir.as_ref().map(|d| d.join("plugins"));
-            dst.include_global_plugins = !self.isolated;
-            if let Some(pl) = &self.settings.plugins {
-                apply_if_some(&mut dst.enabled, pl.enabled);
-                apply_if_some(&mut dst.include_project_plugins, pl.include_project_plugins);
-                apply_if_some(&mut dst.include_global_plugins, pl.include_global_plugins);
-                settings::push_unique(
-                    &mut dst.disabled_plugins,
-                    pl.disabled_plugins.iter().cloned(),
-                );
-                for (id, filter) in &pl.component_filters {
-                    let entry = dst.component_filters.entry(id.clone()).or_default();
-                    apply_opt_clone(&mut entry.skills, &filter.skills);
-                    apply_opt_clone(&mut entry.mcp, &filter.mcp);
-                    apply_opt_clone(&mut entry.hooks, &filter.hooks);
-                }
-            }
-            settings::push_unique(
-                &mut dst.extra_paths,
-                self.global_plugin_extra_paths.iter().cloned(),
-            );
-            settings::push_unique(
-                &mut dst.project_extra_paths,
-                self.project_plugin_extra_paths.iter().cloned(),
-            );
+            self.apply_plugins_config(dst, &spine.workspace);
         }
+    }
+
+    #[cfg(feature = "plugins")]
+    pub fn plugins_config(&self, workspace: &Path) -> mizar_plugins::PluginsConfig {
+        self.plugins_config_for_target(workspace, self.settings_path.as_deref())
+    }
+
+    #[cfg(feature = "plugins")]
+    pub fn plugins_config_for_target(
+        &self,
+        workspace: &Path,
+        settings_path: Option<&Path>,
+    ) -> mizar_plugins::PluginsConfig {
+        let mut config = mizar_plugins::PluginsConfig {
+            enabled: true,
+            include_project_plugins: true,
+            ..Default::default()
+        };
+        self.apply_plugins_config_for_target(&mut config, workspace, settings_path);
+        config
+    }
+
+    #[cfg(feature = "plugins")]
+    pub(crate) fn apply_plugins_config(
+        &self,
+        dst: &mut mizar_plugins::PluginsConfig,
+        workspace: &Path,
+    ) {
+        self.apply_plugins_config_for_target(dst, workspace, self.settings_path.as_deref());
+    }
+
+    #[cfg(feature = "plugins")]
+    fn apply_plugins_config_for_target(
+        &self,
+        dst: &mut mizar_plugins::PluginsConfig,
+        workspace: &Path,
+        settings_path: Option<&Path>,
+    ) {
+        dst.workspace = workspace.to_owned();
+        dst.settings_path = settings_path.map(Path::to_path_buf);
+        let writing_global = self
+            .global_dir
+            .as_ref()
+            .is_some_and(|g| settings_path == Some(g.join("settings.json").as_path()));
+        if writing_global {
+            dst.inherited_disabled_plugins.clear();
+        } else {
+            dst.inherited_disabled_plugins = self.inherited_disabled_agent_plugins.clone();
+        }
+        dst.global_plugins_dir = self.global_dir.as_ref().map(|d| d.join("plugins"));
+        dst.include_global_plugins = !self.isolated;
+        dst.project_extra_paths
+            .clone_from(&self.project_plugins_extra_paths);
+        if let Some(pl) = &self.settings.plugins {
+            apply_if_some(&mut dst.enabled, pl.enabled);
+            apply_if_some(&mut dst.include_project_plugins, pl.include_project_plugins);
+            apply_if_some(&mut dst.include_global_plugins, pl.include_global_plugins);
+            settings::push_unique(&mut dst.extra_paths, pl.extra_paths.iter().cloned());
+            settings::push_unique(
+                &mut dst.disabled_plugins,
+                pl.disabled_plugins.iter().cloned(),
+            );
+            for (id, filter) in &pl.component_filters {
+                let entry = dst.component_filters.entry(id.clone()).or_default();
+                apply_opt_clone(&mut entry.skills, &filter.skills);
+                apply_opt_clone(&mut entry.mcp, &filter.mcp);
+                apply_opt_clone(&mut entry.hooks, &filter.hooks);
+                apply_opt_clone(&mut entry.js, &filter.js);
+            }
+        }
+        dst.include_global_plugins &= !self.isolated;
     }
 }
