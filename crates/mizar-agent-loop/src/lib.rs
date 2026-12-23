@@ -1508,6 +1508,8 @@ const RESUME_INTERRUPTED_REMINDER: &str = "<system-reminder>当前回合因意�
 pub struct AgentLoop {
     ctx: Context,
     config: AgentLoopConfig,
+    default_route: Mutex<(Option<String>, Option<String>)>,
+    record_selection_enabled: AtomicBool,
     sessions: Arc<mizar_session::SessionStore>,
     slots: Arc<Mutex<HashMap<String, Arc<Mutex<SessionSlot>>>>>,
     next_slot_generation: AtomicU64,
@@ -1612,6 +1614,18 @@ impl AgentLoop {
             .wake_policy
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    pub fn set_default_route(&self, provider: Option<String>, model: Option<String>) {
+        *self
+            .default_route
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (provider, model);
+    }
+
+    pub fn set_record_selection(&self, enabled: bool) {
+        self.record_selection_enabled
+            .store(enabled, Ordering::Relaxed);
     }
 
     fn prepare_driver_start(
@@ -2658,18 +2672,50 @@ impl AgentLoop {
             metadata: option_metadata,
         } = options;
         let selection = session.latest_selection().unwrap_or_default();
-        let provider = option_provider
-            .or(selection.provider)
-            .or_else(|| self.config.provider.clone());
-        let model = option_model
-            .or(selection.model)
-            .or_else(|| self.config.model.clone());
+        let (default_provider, default_model) = self
+            .default_route
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let selection_live = self.ctx.llm().ok().is_some_and(|llm| {
+            selection
+                .provider
+                .as_deref()
+                .is_some_and(|p| llm.is_model_live(p, selection.model.as_deref()))
+        });
+        let (provider, model, reasoning_effort) = match option_provider {
+            Some(opt_prov) => {
+                let same_provider =
+                    selection_live && selection.provider.as_deref() == Some(opt_prov.as_str());
+                let model = option_model.or_else(|| {
+                    same_provider
+                        .then_some(selection.model.as_ref())
+                        .flatten()
+                        .cloned()
+                });
+                let same_model = same_provider && model == selection.model;
+                let effort = option_reasoning_effort
+                    .or_else(|| same_model.then_some(selection.reasoning_effort).flatten())
+                    .or(self.config.reasoning_effort);
+                (Some(opt_prov), model, effort)
+            }
+            None if selection_live => {
+                let same_model = option_model.is_none() || option_model == selection.model;
+                let model = option_model.or(selection.model);
+                let effort = option_reasoning_effort
+                    .or_else(|| same_model.then_some(selection.reasoning_effort).flatten())
+                    .or(self.config.reasoning_effort);
+                (selection.provider, model, effort)
+            }
+            None => {
+                let model = option_model.or(default_model);
+                let effort = option_reasoning_effort.or(self.config.reasoning_effort);
+                (default_provider, model, effort)
+            }
+        };
         let max_steps = option_max_steps.or(self.config.max_steps).map(|n| n.max(1));
         let max_tokens = option_max_tokens.or(self.config.max_tokens);
         let temperature = option_temperature.or(self.config.temperature);
-        let reasoning_effort = option_reasoning_effort
-            .or(selection.reasoning_effort)
-            .or(self.config.reasoning_effort);
 
         let mut prompt_contexts = Vec::new();
         let (turn, base_step, is_resume, turn_guard) = match mode {
@@ -2898,10 +2944,29 @@ impl AgentLoop {
         );
 
         let prompt_provider = provider.clone().or_else(|| llm.default_provider());
-        let prompt_model = llm
-            .model_route(provider.as_deref(), model.as_deref())
-            .and_then(|route| route.model.map(|m| m.id))
-            .or_else(|| model.clone());
+        let prompt_model = model
+            .clone()
+            .or_else(|| llm.default_model(prompt_provider.as_deref()))
+            .or_else(|| {
+                llm.model_route(provider.as_deref(), model.as_deref())
+                    .and_then(|route| route.model.map(|m| m.id))
+            });
+        let current_sel = session.latest_selection();
+        let selection_changed = match current_sel {
+            Some(prev) => {
+                prev.provider != prompt_provider
+                    || prev.model != prompt_model
+                    || prev.reasoning_effort != reasoning_effort
+            }
+            None => prompt_provider.is_some() || prompt_model.is_some(),
+        };
+        if self.record_selection_enabled.load(Ordering::Relaxed) && selection_changed {
+            session.record_selection(
+                prompt_provider.clone(),
+                prompt_model.clone(),
+                reasoning_effort,
+            );
+        }
         let mut history = mizar_session::TurnHistory::default();
         let build_prompt = || {
             let mut prompt = system_prompt.build_for_model(
@@ -2955,8 +3020,8 @@ impl AgentLoop {
                         session: Arc::clone(&session),
                         turn,
                         step,
-                        provider: provider.clone(),
-                        model: model.clone(),
+                        provider: prompt_provider.clone(),
+                        model: prompt_model.clone(),
                         directives: Arc::clone(&step_directives),
                         cancel: cancel.clone(),
                     },
@@ -2994,8 +3059,8 @@ impl AgentLoop {
                 EVENT_AGENT_STEP_START,
                 AgentStepStartEvent {
                     session: Arc::clone(&session),
-                    provider: provider.clone(),
-                    model: model.clone(),
+                    provider: prompt_provider.clone(),
+                    model: prompt_model.clone(),
                     turn,
                     step,
                     system_prompt_chars,
@@ -3008,8 +3073,8 @@ impl AgentLoop {
                 session: Arc::clone(&session),
                 turn,
                 step,
-                provider: provider.clone(),
-                model: model.clone(),
+                provider: prompt_provider.clone(),
+                model: prompt_model.clone(),
                 outcome: StepOutcome::Cancelled,
                 usage: None,
                 request_ms: None,
@@ -3061,8 +3126,8 @@ impl AgentLoop {
                     tool_choice: effective_tool_choice,
                     messages,
                     tools: tool_list.clone(),
-                    model: model.clone(),
-                    provider: provider.clone(),
+                    model: prompt_model.clone(),
+                    provider: prompt_provider.clone(),
                     system: None,
                     supports_images: None,
                     max_tokens,
@@ -3140,8 +3205,8 @@ impl AgentLoop {
                                 session: Arc::clone(&session),
                                 turn,
                                 step,
-                                provider: provider.clone(),
-                                model: model.clone(),
+                                provider: prompt_provider.clone(),
+                                model: prompt_model.clone(),
                                 reason: error.as_ref().map_or_else(
                                     || {
                                         "suspected context overflow after max_tokens cutoff"
@@ -3864,9 +3929,12 @@ impl Service for AgentLoop {
     fn create(ctx: &Context, config: Self::Config) -> Result<Arc<Self>, CordisError> {
         let sessions = ctx.service::<SessionStore>("sessions")?;
         let wake_policy = Arc::new(Mutex::new(config.wake_policy.clone()));
+        let default_route = Mutex::new((config.provider.clone(), config.model.clone()));
         let service = Arc::new(Self {
             ctx: ctx.clone(),
             config,
+            default_route,
+            record_selection_enabled: AtomicBool::new(false),
             sessions,
             slots: Arc::new(Mutex::new(HashMap::new())),
             next_slot_generation: AtomicU64::new(0),

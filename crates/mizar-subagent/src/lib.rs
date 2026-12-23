@@ -157,7 +157,7 @@ impl SubagentRuntime {
     fn parent(&self, sid: &str) -> Result<Arc<Session>, String> {
         self.sessions
             .get_loaded(sid)
-            .filter(|s| !s.is_ephemeral())
+            .filter(|s| !s.is_ephemeral() && !s.header().is_subagent())
             .ok_or_else(|| "A loaded parent session is required".into())
     }
 
@@ -276,14 +276,34 @@ impl SubagentRuntime {
                 )
             }
             None => {
-                let info = self
-                    .find_model_info(parent_sel.provider.as_deref(), parent_sel.model.as_deref());
-                (
-                    parent_sel.provider.clone(),
-                    parent_sel.model.clone(),
-                    false,
-                    info,
-                )
+                let providers = self.llm.provider_infos();
+                let live = parent_sel
+                    .provider
+                    .as_deref()
+                    .is_some_and(|p| self.llm.is_model_live(p, parent_sel.model.as_deref()));
+                if live {
+                    let info = self.find_model_info(
+                        parent_sel.provider.as_deref(),
+                        parent_sel.model.as_deref(),
+                    );
+                    (
+                        parent_sel.provider.clone(),
+                        parent_sel.model.clone(),
+                        false,
+                        info,
+                    )
+                } else {
+                    let default_prov = self
+                        .llm
+                        .default_provider()
+                        .or_else(|| providers.first().map(|p| p.id.clone()));
+                    let default_model_info = self.find_model_info(default_prov.as_deref(), None);
+                    let default_model = self
+                        .llm
+                        .default_model(default_prov.as_deref())
+                        .or_else(|| default_model_info.as_ref().map(|m| m.id.clone()));
+                    (default_prov, default_model, true, default_model_info)
+                }
             }
         };
 

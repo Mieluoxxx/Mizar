@@ -815,6 +815,33 @@ impl TrajectoryRuntime {
         Some(out)
     }
 
+    pub fn export_jsonl_readonly(&self, session_id: &str) -> Result<Option<String>, String> {
+        let session = self
+            .ctx
+            .get::<SessionStore>("sessions")
+            .map(|s| s.load_readonly(session_id))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .flatten();
+        let events = if let Some(session) = session {
+            trace_events_from_session(&session)
+        } else {
+            let buffers = self.buffers.lock().unwrap();
+            let Some(buf) = buffers.get(session_id) else {
+                return Ok(None);
+            };
+            buf.standalone_events.clone()
+        };
+        let mut out = String::new();
+        for ev in events {
+            if let Ok(line) = serde_json::to_string(&ev) {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        Ok(Some(out))
+    }
+
     pub fn build_trace_export(
         &self,
         session_id: &str,
@@ -832,6 +859,77 @@ impl TrajectoryRuntime {
             });
         }
         build_trajectory_export(report, None, meta, max_result_chars)
+    }
+
+    pub fn build_trace_export_readonly(
+        &self,
+        session_id: &str,
+        mode: TimelineMode,
+        mut meta: TraceExportMeta,
+        max_result_chars: usize,
+    ) -> Result<Option<TrajectoryExport>, String> {
+        let session = self
+            .ctx
+            .get::<SessionStore>("sessions")
+            .map(|s| s.load_readonly(session_id))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .flatten();
+        if let Some(session) = session {
+            if let Some(sel) = session.latest_selection() {
+                meta.provider = sel.provider;
+                meta.model = sel.model;
+            }
+            let report = session.with_all_entries(|entries| {
+                let mut folder = IncrementalFolder::new(&session.id);
+                let mut detector = IncrementalDetector::new(self.config.detector.clone());
+                let mut blocked = HashSet::new();
+                for entry in entries {
+                    if let Some(update) = project_entry(&session.id, entry)
+                        && let Some(event) = update.apply(&mut blocked)
+                    {
+                        folder.push_event(&event);
+                        detector.push_event(&event, folder.records());
+                    }
+                }
+                let findings = detector.findings_with_guards(folder.records());
+                let snapshot = folder.snapshot();
+                let timeline = derive_timeline(&snapshot.records, mode);
+                let report = TrajectoryReport {
+                    snapshot,
+                    timeline,
+                    findings,
+                };
+                build_trajectory_export(report, Some(entries), meta, max_result_chars)
+            });
+            return Ok(Some(report));
+        }
+        let report = {
+            let mut buffers = self.buffers.lock().unwrap();
+            let Some(buf) = buffers.get_mut(session_id) else {
+                return Ok(None);
+            };
+            buf.sync_standalone(session_id, &self.config.detector);
+            let folder = buf.inc_folder.as_ref().expect("folder initialized");
+            let findings = buf
+                .inc_detector
+                .as_ref()
+                .expect("detector initialized")
+                .findings_with_guards(folder.records());
+            let snapshot = folder.snapshot();
+            let timeline = derive_timeline(&snapshot.records, mode);
+            TrajectoryReport {
+                snapshot,
+                timeline,
+                findings,
+            }
+        };
+        Ok(Some(build_trajectory_export(
+            report,
+            None,
+            meta,
+            max_result_chars,
+        )))
     }
 
     pub fn parse_jsonl(input: &str) -> Result<Vec<TraceEvent>, String> {

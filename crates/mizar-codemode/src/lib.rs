@@ -56,7 +56,7 @@ pub struct CodemodeRuntime {
     only_mode: Arc<AtomicBool>,
     allow_disk_spill: Arc<AtomicBool>,
     worker_sem: Arc<Semaphore>,
-    worker_limit: Mutex<usize>,
+    config: Mutex<CodemodeConfig>,
 }
 
 impl CodemodeRuntime {
@@ -65,40 +65,74 @@ impl CodemodeRuntime {
     }
 
     pub fn set_only_mode(&self, enabled: bool) {
-        let changed = {
-            let _guard = self.worker_limit.lock().unwrap();
-            self.only_mode.swap(enabled, Ordering::Relaxed) != enabled
-        };
-        if changed {
+        let mut config = self.config.lock().unwrap();
+        if config.only_mode != enabled {
+            config.only_mode = enabled;
+            self.only_mode.store(enabled, Ordering::Relaxed);
+            drop(config);
             self.tools.invalidate_declarations();
         }
     }
 
-    pub fn update_config(&self, next: CodemodeConfig) -> bool {
-        let next_limit = effective_worker_limit(&next);
-        let (prev_timeout, prev_only, prev_spill, prev_limit) = {
-            let mut limit = self.worker_limit.lock().unwrap();
-            let prev_timeout = self.timeout_ms.swap(next.timeout_ms, Ordering::Relaxed);
-            let prev_only = self.only_mode.swap(next.only_mode, Ordering::Relaxed);
-            let prev_spill = self
-                .allow_disk_spill
-                .swap(next.allow_disk_spill, Ordering::Relaxed);
-            let prev = *limit;
-            if next_limit > prev {
-                self.worker_sem.add_permits(next_limit - prev);
-            } else if next_limit < prev {
-                self.worker_sem.forget_permits(prev - next_limit);
+    fn adjust_workers(&self, previous: usize, next: usize) -> Result<(), String> {
+        if next > previous {
+            self.worker_sem.add_permits(next - previous);
+        } else if next < previous {
+            let need = previous - next;
+            let removed = self.worker_sem.forget_permits(need);
+            if removed < need {
+                if removed > 0 {
+                    self.worker_sem.add_permits(removed);
+                }
+                return Err(format!(
+                    "cannot shrink maxWorkers from {previous} to {next} while {} worker(s) are active",
+                    need - removed
+                ));
             }
-            *limit = next_limit;
-            (prev_timeout, prev_only, prev_spill, prev)
-        };
-        if prev_only != next.only_mode {
+        }
+        Ok(())
+    }
+
+    pub fn config(&self) -> CodemodeConfig {
+        self.config.lock().unwrap().clone()
+    }
+
+    pub async fn patch_config(
+        &self,
+        patch: impl FnOnce(&mut CodemodeConfig) -> Result<(), String>,
+    ) -> Result<(bool, CodemodeConfig), String> {
+        let mut current = self.config.lock().unwrap();
+        let mut next = current.clone();
+        patch(&mut next)?;
+        if *current == next {
+            return Ok((false, next));
+        }
+
+        // A busy pool must reject the whole patch before publishing any settings.
+        self.adjust_workers(
+            effective_worker_limit(&current),
+            effective_worker_limit(&next),
+        )?;
+        let declarations_changed = current.only_mode != next.only_mode;
+        self.timeout_ms.store(next.timeout_ms, Ordering::Relaxed);
+        self.allow_disk_spill
+            .store(next.allow_disk_spill, Ordering::Relaxed);
+        self.only_mode.store(next.only_mode, Ordering::Relaxed);
+        *current = next.clone();
+        drop(current);
+        if declarations_changed {
             self.tools.invalidate_declarations();
         }
-        prev_timeout != next.timeout_ms
-            || prev_only != next.only_mode
-            || prev_spill != next.allow_disk_spill
-            || prev_limit != next_limit
+        Ok((true, next))
+    }
+
+    pub async fn update_config(&self, next: CodemodeConfig) -> Result<bool, String> {
+        self.patch_config(|cfg| {
+            *cfg = next;
+            Ok(())
+        })
+        .await
+        .map(|(updated, _)| updated)
     }
 }
 
@@ -228,7 +262,7 @@ impl Plugin for CodemodePlugin {
                 timeout_ms,
                 only_mode,
                 allow_disk_spill,
-                worker_limit: Mutex::new(effective_worker_limit(&config)),
+                config: Mutex::new(config),
                 worker_sem,
             });
             ctx.provide(SERVICE_CODEMODE, runtime)?;

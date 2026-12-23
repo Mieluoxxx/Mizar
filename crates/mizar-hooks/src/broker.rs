@@ -16,7 +16,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{HookEvent, HookHandlerConfig, HookSource, HooksConfig};
-use crate::runner::{HookOutcome, HookRunLimits, run_hook};
+use crate::runner::{HookOutcome, HookRunLimits, run_checked_hook};
 
 pub const SERVICE_HOOKS: &str = "hooks";
 
@@ -28,13 +28,29 @@ pub struct RegisteredHookSourceStatus {
     pub counts: HashMap<String, usize>,
 }
 
+pub type HookValidator = Arc<dyn Fn() -> bool + Send + Sync>;
+
+struct RegisteredSource {
+    source: HookSource,
+    validate: Option<HookValidator>,
+}
+
+type PendingHook = (Arc<RegisteredSource>, HookHandlerConfig);
+
 pub struct HooksBroker {
     ctx: Context,
     config: Mutex<HooksConfig>,
-    sources: Mutex<HashMap<String, HookSource>>,
+    sources: Mutex<HashMap<String, Arc<RegisteredSource>>>,
 }
 
 impl HooksBroker {
+    pub fn config(&self) -> HooksConfig {
+        self.config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     pub fn set_config(&self, config: HooksConfig) {
         *self
             .config
@@ -42,23 +58,52 @@ impl HooksBroker {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = config;
     }
 
+    pub fn patch_config(
+        &self,
+        patch: impl FnOnce(&mut HooksConfig) -> Result<(), String>,
+    ) -> Result<HooksConfig, String> {
+        let mut guard = self
+            .config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next = guard.clone();
+        patch(&mut next)?;
+        *guard = next.clone();
+        Ok(next)
+    }
+
     pub fn register_source(
         self: &Arc<Self>,
         source_id: impl Into<String>,
         source: HookSource,
     ) -> Result<Cleanup, CordisError> {
+        self.register_checked_source(source_id, source, None)
+    }
+
+    pub fn register_checked_source(
+        self: &Arc<Self>,
+        source_id: impl Into<String>,
+        source: HookSource,
+        validate: Option<HookValidator>,
+    ) -> Result<Cleanup, CordisError> {
         let id = source_id.into();
+        let entry = Arc::new(RegisteredSource { source, validate });
         self.sources
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id.clone(), source);
+            .insert(id.clone(), entry.clone());
         let broker = Arc::clone(self);
         Ok(Cleanup::sync(move || {
-            broker
+            let mut registry = broker
                 .sources
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&id);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if registry
+                .get(&id)
+                .is_some_and(|current| Arc::ptr_eq(current, &entry))
+            {
+                registry.remove(&id);
+            }
         }))
     }
 
@@ -69,7 +114,8 @@ impl HooksBroker {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut out: Vec<_> = guard
             .iter()
-            .map(|(source_id, src)| {
+            .map(|(source_id, entry)| {
+                let src = &entry.source;
                 let mut counts = HashMap::new();
                 for (ev, handlers) in &src.manifest.hooks {
                     if !handlers.is_empty() {
@@ -88,10 +134,7 @@ impl HooksBroker {
         out
     }
 
-    fn collect_handlers(
-        &self,
-        event: HookEvent,
-    ) -> Option<(HooksConfig, Vec<(HookSource, HookHandlerConfig)>)> {
+    fn collect_handlers(&self, event: HookEvent) -> Option<(HooksConfig, Vec<PendingHook>)> {
         let cfg = self
             .config
             .lock()
@@ -105,13 +148,14 @@ impl HooksBroker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut items = Vec::new();
-        for src in guard.values() {
+        for entry in guard.values() {
+            let src = &entry.source;
             if !src.trusted {
                 continue;
             }
             if let Some(handlers) = src.manifest.hooks.get(&event) {
                 for handler in handlers {
-                    items.push((src.clone(), handler.clone()));
+                    items.push((entry.clone(), handler.clone()));
                 }
             }
         }
@@ -137,12 +181,22 @@ impl HooksBroker {
             max_stdout_bytes: cfg.max_stdout_bytes,
             max_stderr_bytes: cfg.max_stderr_bytes,
         };
-        for (source, handler) in items {
+        for (entry, handler) in items {
             let payload = payload.clone();
             let cancel = cancel.clone();
             set.spawn(async move {
+                let source = &entry.source;
                 let plugin_id = source.plugin_id.clone();
-                let res = run_hook(&source, event, &handler, &payload, limits, &cancel).await;
+                let res = run_checked_hook(
+                    source,
+                    event,
+                    &handler,
+                    &payload,
+                    limits,
+                    &cancel,
+                    entry.validate.as_ref(),
+                )
+                .await;
                 (plugin_id, handler.command, res)
             });
         }

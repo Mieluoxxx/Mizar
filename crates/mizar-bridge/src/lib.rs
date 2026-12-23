@@ -58,6 +58,9 @@ pub async fn run_bridge(cfg: BridgeCliConfig) -> Result<(), String> {
     let (peer, mut reader_handle) = RpcPeer::spawn_stdio(move |method, params| {
         let slot = Arc::clone(&dispatch_slot);
         async move {
+            if method == "runtime.shutdown" {
+                return Ok(serde_json::json!({ "ok": true }));
+            }
             let Some(state) = slot.get().cloned() else {
                 return Err(RpcError::app(-32000, "bridge is still initializing"));
             };
@@ -73,30 +76,42 @@ pub async fn run_bridge(cfg: BridgeCliConfig) -> Result<(), String> {
             return Err(err);
         }
     };
-    let route = started.state.route.read().unwrap().clone();
-    let _ = state_slot.set(Arc::clone(&started.state));
+    // Keep the reader and shutdown signals live during Direct MCP discovery.
+    let mut signal = std::pin::pin!(wait_for_shutdown_signal());
+    let reader_result = loop {
+        tokio::select! {
+            biased;
+            result = &mut reader_handle => break Some(result),
+            _ = peer.shutdown.notified() => break None,
+            _ = &mut signal => break None,
+            _ = started.wait_for_initial_catalog(), if state_slot.get().is_none() => {
+                started.restore_wakeups();
+                let route = started.state.route.read().unwrap().clone();
+                let _ = state_slot.set(Arc::clone(&started.state));
 
-    peer.notify_params(
-        "bridge.ready",
-        rpc_params! {
-            protocol_version: BRIDGE_PROTOCOL_VERSION,
-            bridge_version: bridge_version(),
-            workspace: started.state.workspace.to_string_lossy(),
-            isolated: started.state.isolated,
-            mock_mode: route.mock_mode,
-            tools_mode: started.state.tools_mode.as_str(),
-            active_provider: &route.provider,
-            active_model: &route.model,
-        },
-    );
-
-    let reader_result = tokio::select! {
-        result = &mut reader_handle => Some(result),
-        _ = peer.shutdown.notified() => None,
-        _ = wait_for_shutdown_signal() => None,
+                peer.notify_params(
+                    "bridge.ready",
+                    rpc_params! {
+                        protocol_version: BRIDGE_PROTOCOL_VERSION,
+                        bridge_version: bridge_version(),
+                        workspace: started.state.workspace.to_string_lossy(),
+                        isolated: started.state.isolated,
+                        mock_mode: route.mock_mode,
+                        tools_mode: started.state.tools_mode.as_str(),
+                        active_provider: &route.provider,
+                        active_model: &route.model,
+                    },
+                );
+            }
+        }
     };
     peer.stop_reading.cancel();
     started.state.stop_runs.cancel();
+    if state_slot.get().is_none()
+        && let Some(mcp) = started.state.ctx.get::<mizar_mcp::McpManager>("mcp")
+    {
+        mcp.close_all().await;
+    }
     let reader_result = match reader_result {
         Some(result) => result,
         None => reader_handle.await,
@@ -106,6 +121,18 @@ pub async fn run_bridge(cfg: BridgeCliConfig) -> Result<(), String> {
     }
     let mut runs = std::mem::take(&mut *started.state.run_tasks.lock().unwrap());
     while runs.join_next().await.is_some() {}
+    if let Some(schedule) = started
+        .app
+        .get::<mizar_schedule::ScheduleRuntime>(mizar_schedule::SERVICE_SCHEDULE)
+    {
+        schedule.shutdown();
+    }
+    if let Some(subagent) = started
+        .app
+        .get::<mizar_subagent::SubagentRuntime>(mizar_subagent::SERVICE_SUBAGENT)
+    {
+        subagent.shutdown().await;
+    }
     if let Some(jobs) = started
         .app
         .get::<mizar_jobs::JobsRuntime>(mizar_jobs::SERVICE_JOBS)

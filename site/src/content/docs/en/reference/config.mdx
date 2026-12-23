@@ -130,6 +130,7 @@ All JSON keys use **camelCase**:
 | `tools` | `string[]` | `null` | Explicit tool allowlist (same as `--tools`) |
 | `excludeTools` | `string[]` | `[]` | Glob patterns forced to `Hidden` (union-merged across layers) |
 | `disabledPlugins` | `string[]` | `[]` | Cordis module or host extension IDs to disable (sorted/deduped union) |
+| `plugins.extraPaths` | `string[]` | `[]` | Additional plugin directories. Global paths resolve from the global config directory. Project paths resolve from the workspace and require project approval for MCP and hooks. Hooks recheck approval before launch. |
 | `restrictToWorkspace` | `boolean` | `false` | Scope built-in file tools to canonical workspace tree (**does NOT restrict `bash`**) |
 | `sessionsDir` | `string` | `~/.mizar/sessions` | JSONL sessions directory; `"none"`, `"off"`, or `"memory"` disables disk persistence |
 
@@ -293,7 +294,7 @@ Protected by Gate 2 inside `SpinePlugins`:
 
 ## Complete `mcp.json` Schema
 
-Loads `~/.mizar/mcp.json` and `<workspace>/.mizar/mcp.json`. Workspace entries that omit both `command` and `url` merge as partial overrides (`enabled`, `exposure`, `toolExposure`, etc.) on top of matching global entries.
+Loads `~/.mizar/mcp.json` and `<workspace>/.mizar/mcp.json`. A project can only disable a matching global server with `enabled: false`.
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
