@@ -544,6 +544,46 @@ impl SpinePlugins {
         )
     }
 
+    #[cfg(feature = "hooks")]
+    pub async fn update_hooks_config(&self, config: HooksConfig) {
+        let _op = self.op_lock.lock().await;
+        if let Some(broker) = self.ctx.get::<HooksBroker>(mizar_hooks::SERVICE_HOOKS) {
+            broker.set_config(config.clone());
+        }
+        for slot in self.slots.lock().unwrap().iter_mut() {
+            if let ModuleSpec::Hooks(stored) = &mut slot.spec {
+                *stored = config;
+                break;
+            }
+        }
+    }
+
+    #[cfg(feature = "coding")]
+    pub async fn update_coding_config(
+        &self,
+        preset: mizar_tools_coding::CodingToolsPreset,
+        restrict: bool,
+    ) -> Result<bool, String> {
+        let _op = self.op_lock.lock().await;
+        let changed = if let Some(runtime) = self
+            .ctx
+            .get::<mizar_tools_coding::CodingToolsRuntime>(mizar_tools_coding::SERVICE_CODING_TOOLS)
+        {
+            runtime.update_settings(preset, restrict).await?
+        } else {
+            false
+        };
+        // Keep the workspace and host-provided tool installers across remounts.
+        for slot in self.slots.lock().unwrap().iter_mut() {
+            if let ModuleSpec::ToolsCoding(stored) = &mut slot.spec {
+                stored.preset = preset;
+                stored.restrict_to_workspace = restrict;
+                break;
+            }
+        }
+        Ok(changed)
+    }
+
     #[cfg(feature = "coding")]
     pub async fn update_jobs_config(&self, config: JobsConfig) -> Result<bool, SpinePluginError> {
         let _op = self.op_lock.lock().await;
