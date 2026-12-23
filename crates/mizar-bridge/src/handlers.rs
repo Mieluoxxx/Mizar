@@ -551,22 +551,22 @@ struct SessionCreateParams {
 async fn handle_session_create(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
     let p: SessionCreateParams = parse_params(params)?;
     let sessions = sessions_service(&state)?;
-    if let Some(id) = &p.id {
-        if sessions.contains_in_memory(id) {
-            return Err(RpcError::app(
-                -32006,
-                format!("session {id} already loaded"),
-            ));
-        }
-        if reserve_or_find_parent(&state, id)?.is_some() {
-            return Err(RpcError::app(
-                -32006,
-                format!("session {id} already exists"),
-            ));
-        }
+    // Reserve generated IDs too: the caller can share one before the first write.
+    let id = p.id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if sessions.contains_in_memory(&id) {
+        return Err(RpcError::app(
+            -32006,
+            format!("session {id} already loaded"),
+        ));
+    }
+    if reserve_or_find_parent(&state, &id)?.is_some() {
+        return Err(RpcError::app(
+            -32006,
+            format!("session {id} already exists"),
+        ));
     }
     let session = sessions.create_with(SessionCreateOptions {
-        id: p.id,
+        id: Some(id),
         cwd: p.cwd.clone(),
         title: p.title,
         parent_id: None,
