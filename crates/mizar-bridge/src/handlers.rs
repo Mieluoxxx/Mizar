@@ -1688,6 +1688,14 @@ async fn spawn_bridge_turn(
         session
     };
 
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let cancel = state.stop_runs.child_token();
+
+    let turn = agent_loop
+        .prepare_explicit_turn(Arc::clone(&session), input, cancel, opts)
+        .map_err(|err| RpcError::app(-32006, err.to_string()))?;
+
+    // A rejected cold resume must not pin the archived cwd for a later turn.
     if let Some(header_cwd) = session.header().cwd
         && let Ok(tools) = state.ctx.tools()
         && tools.session_config(&session.id).is_none()
@@ -1699,12 +1707,6 @@ async fn spawn_bridge_turn(
         });
     }
 
-    let run_id = uuid::Uuid::new_v4().to_string();
-    let cancel = state.stop_runs.child_token();
-
-    let turn = agent_loop
-        .prepare_explicit_turn(Arc::clone(&session), input, cancel, opts)
-        .map_err(|err| RpcError::app(-32006, err.to_string()))?;
     let run_id_ret = run_id.clone();
     let session_id_ret = session.id.clone();
     let state_task = Arc::clone(&state);
