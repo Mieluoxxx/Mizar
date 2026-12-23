@@ -477,6 +477,8 @@ Computer Use 在真实终端中启用写日志的 Hook 并使用 `minimal` 工�
 
 ## S31. ACP v2 协议宿主端到端交互、重放与审批（Agent）
 
+独立 Agent 用本地回放端点配置窗口为 65,536、最大输出为 2,048 的模型。回放合计 1,290 tokens 的响应，核对 ACP `usage_update` 的 `used` 为 1,290，`size` 与 Bridge `session.context_pressure` 的 `contextWindow` 同为 65,536，不扣除输出预算。通过 `session/set_config_option` 切换模型，下一轮及 `/compact` 的用量更新应使用新模型的窗口。模型未声明窗口时应使用 Handoff 默认值，设置 `MIZAR_CONTEXT_WINDOW` 重启后应优先使用覆盖值。
+
 独立 Agent 使用本地回放端点编辑 `中文 项目/label.txt`。对比 ACP v2 返回的结构化文件路径和补丁中的 `diff --git`、`---`、`+++`，解码后路径应完全一致。
 
 - **前置**：构建启用 mock 的 `mizar` 二进制并准备临时 JSONL 会话目录。

@@ -154,6 +154,12 @@ impl HandoffRuntime {
         })
     }
 
+    /// Total window for a model route, before reserving output or applying the input cap.
+    pub fn context_window(&self, provider: Option<&str>, model: Option<&str>) -> u64 {
+        self.compute_session_budget(provider, model, &self.config())
+            .context_window
+    }
+
     fn compute_session_budget(
         &self,
         provider: Option<&str>,

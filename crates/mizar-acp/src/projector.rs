@@ -14,7 +14,8 @@ use mizar_agent_loop::{
     EVENT_AGENT_TOOL_UPDATE, EVENT_AGENT_TURN_INPUT, EVENT_AGENT_USAGE,
 };
 use mizar_handoff::{
-    EVENT_HANDOFF_END, EVENT_HANDOFF_START, HandoffEndEvent, HandoffOutcome, HandoffStartEvent,
+    EVENT_HANDOFF_END, EVENT_HANDOFF_START, HandoffEndEvent, HandoffOutcome, HandoffRuntime,
+    HandoffStartEvent,
 };
 use mizar_skills::EVENT_SKILLS_CHANGE;
 use uuid::Uuid;
@@ -28,10 +29,17 @@ use crate::terminal::TerminalStreamState;
 
 #[derive(Default)]
 struct StreamStepState {
+    step_window: Option<u64>,
+    compaction: Option<ActiveCompaction>,
     text_message_id: Option<String>,
     thought_message_id: Option<String>,
     announced_tool_calls: HashSet<String>,
     bash_calls: HashSet<String>,
+}
+
+struct ActiveCompaction {
+    id: String,
+    context_window: u64,
 }
 
 pub type ActiveSessionLookup =
@@ -52,14 +60,19 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
         Arc::new(Mutex::new(HashMap::new()));
     let terminals: Arc<Mutex<HashMap<String, TerminalStreamState>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    let compactions: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
 
     {
         let streams = Arc::clone(&streams);
+        let app_ctx = deps.app_ctx.clone();
         deps.scope_ctx
             .on(EVENT_AGENT_STEP_START, move |ev: &AgentStepStartEvent| {
+                // The selected model can change while this request is in flight.
+                let window = app_ctx.get::<HandoffRuntime>("handoff").map(|handoff| {
+                    handoff.context_window(ev.provider.as_deref(), ev.model.as_deref())
+                });
                 let mut map = streams.lock().unwrap();
                 let st = map.entry(ev.session.id.clone()).or_default();
+                st.step_window = window;
                 st.text_message_id = None;
                 st.thought_message_id = None;
             })?;
@@ -417,7 +430,7 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
     {
         let replay = deps.replay.clone();
         let lookup = Arc::clone(&deps.lookup_session);
-        let app_ctx = deps.app_ctx.clone();
+        let streams = Arc::clone(&streams);
         deps.scope_ctx
             .on(EVENT_AGENT_USAGE, move |ev: &AgentUsageEvent| {
                 if lookup(&ev.session.id).is_none() {
@@ -425,9 +438,13 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
                 }
                 let sid = schema::SessionId::new(ev.session.id.clone());
                 let used = ev.usage.total_tokens;
-                let size = app_ctx
-                    .get::<mizar_handoff::HandoffRuntime>("handoff")
-                    .map(|c| c.config().default_context_window);
+                // Manual compaction can emit usage without an agent step.
+                let size = streams.lock().unwrap().get(&ev.session.id).and_then(|st| {
+                    st.compaction
+                        .as_ref()
+                        .map(|c| c.context_window)
+                        .or(st.step_window)
+                });
                 let mut upd = schema::UsageUpdate::new().used(used);
                 if let Some(window) = size {
                     upd = upd.size(window);
@@ -437,7 +454,7 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
     }
 
     {
-        let compactions = Arc::clone(&compactions);
+        let streams = Arc::clone(&streams);
         let replay = deps.replay.clone();
         let lookup = Arc::clone(&deps.lookup_session);
         deps.scope_ctx
@@ -446,10 +463,16 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
                     return;
                 }
                 let cid = format!("mizar-handoff-{}", Uuid::new_v4());
-                compactions
+                let compaction = ActiveCompaction {
+                    id: cid.clone(),
+                    context_window: ev.context_window,
+                };
+                streams
                     .lock()
                     .unwrap()
-                    .insert(ev.session_id.clone(), cid.clone());
+                    .entry(ev.session_id.clone())
+                    .or_default()
+                    .compaction = Some(compaction);
                 let sid = schema::SessionId::new(ev.session_id.clone());
                 replay.emit(
                     &sid,
@@ -461,7 +484,7 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
             })?;
     }
     {
-        let compactions = Arc::clone(&compactions);
+        let streams = Arc::clone(&streams);
         let replay = deps.replay.clone();
         let lookup = Arc::clone(&deps.lookup_session);
         deps.scope_ctx
@@ -469,10 +492,12 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
                 if lookup(&ev.session_id).is_none() {
                     return;
                 }
-                let cid = compactions
+                let cid = streams
                     .lock()
                     .unwrap()
-                    .remove(&ev.session_id)
+                    .get_mut(&ev.session_id)
+                    .and_then(|st| st.compaction.take())
+                    .map(|c| c.id)
                     .unwrap_or_else(|| format!("mizar-handoff-{}", Uuid::new_v4()));
                 let sid = schema::SessionId::new(ev.session_id.clone());
                 let status = match ev.outcome {
@@ -539,13 +564,11 @@ pub fn attach_event_projector(deps: ProjectorDeps) -> Result<(), CordisError> {
     {
         let streams = Arc::clone(&streams);
         let terminals = Arc::clone(&terminals);
-        let compactions = Arc::clone(&compactions);
         deps.scope_ctx.on(
             mizar_session::EVENT_SESSION_UNLOADED,
             move |ev: &mizar_session::SessionUnloadedPayload| {
                 streams.lock().unwrap().remove(&ev.session_id);
                 terminals.lock().unwrap().remove(&ev.session_id);
-                compactions.lock().unwrap().remove(&ev.session_id);
             },
         )?;
     }
