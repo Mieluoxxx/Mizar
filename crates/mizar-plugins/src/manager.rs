@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use cordis::{BoxFuture, Cleanup, Context, CordisError, Fiber, Inject, Service};
@@ -6,7 +7,9 @@ use mizar_hooks::{HookSource, HooksBroker, parse_hooks_manifest, resolve_plugin_
 use mizar_mcp::{McpConfigOrigin, McpManager, load_mcp_file};
 use mizar_skills::{FilesystemSkillConfig, FilesystemSkillProvider, SkillRegistry, SkillSource};
 use mizar_tools::config::{CONFIG_DIR_NAME, resolve_global_config_dir};
-use mizar_tools::trust::{ProjectTrustStore, TrustStatus, collect_project_mcp_files};
+use mizar_tools::trust::{
+    ProjectTrustStore, TrustStatus, collect_project_mcp_files, fingerprint_files,
+};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::manifest::{
@@ -14,6 +17,47 @@ use crate::manifest::{
     PluginOrigin, PluginsConfig, collect_bundle_trust_files, collect_workspace_trust_files,
     discover_plugin_dirs, load_bundle,
 };
+
+/// Approval may cover a subset, but a running group of fibers must still
+/// match the files from which it was mounted.
+struct ProjectMount {
+    workspace: PathBuf,
+    files: Vec<PathBuf>,
+    fingerprint: String,
+}
+
+impl ProjectMount {
+    fn capture(workspace: &Path, files: Vec<PathBuf>) -> Result<Self, String> {
+        let (fingerprint, _) = fingerprint_files(workspace, &files)?;
+        Ok(Self {
+            workspace: workspace.to_owned(),
+            files,
+            fingerprint,
+        })
+    }
+
+    fn validate(&self) -> Result<(), &'static str> {
+        let live = collect_workspace_trust_files(&self.workspace);
+        let status = ProjectTrustStore::from_env().check(&self.workspace, &live);
+        if !status.is_allowed() {
+            return Err(status.label());
+        }
+        let discovered: HashSet<_> = live.iter().collect();
+        if self
+            .files
+            .iter()
+            .any(|p| !discovered.contains(p) || !p.is_file())
+        {
+            return Err("untrusted");
+        }
+        if !fingerprint_files(&self.workspace, &self.files)
+            .is_ok_and(|(fp, _)| fp == self.fingerprint)
+        {
+            return Err("modified");
+        }
+        Ok(())
+    }
+}
 
 pub const SERVICE_PLUGINS: &str = "plugins";
 
@@ -69,6 +113,7 @@ pub struct PluginManager {
     snapshot: Mutex<PluginSnapshot>,
     mounted_fibers: Mutex<Vec<Fiber>>,
     project_exec_fibers: Mutex<Vec<Fiber>>,
+    project_mount: Mutex<Option<Arc<ProjectMount>>>,
     op_lock: AsyncMutex<()>,
 }
 
@@ -113,6 +158,53 @@ impl PluginManager {
 
     pub async fn revoke_project_trust_with_label(self: &Arc<Self>, label: &str) -> PluginSnapshot {
         let _guard = self.op_lock.lock().await;
+        self.revoke_locked(label).await;
+        self.snapshot()
+    }
+
+    pub async fn revalidate_project_trust(&self) {
+        let _guard = self.op_lock.lock().await;
+        let mount = self.project_mount.lock().unwrap().clone();
+        if let Some(mount) = mount
+            && let Err(label) = mount.validate()
+        {
+            self.revoke_locked(label).await;
+        }
+    }
+
+    fn is_current(&self, mount: &Arc<ProjectMount>) -> bool {
+        self.project_mount
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, mount))
+    }
+
+    fn validate_mount(self: &Arc<Self>, mount: &Arc<ProjectMount>) -> bool {
+        if !self.is_current(mount) {
+            return false;
+        }
+        let Err(label) = mount.validate() else {
+            return true;
+        };
+        // A reactive fiber cannot dispose itself inline. A newer reload or explicit
+        // revoke may have won the lock by the time this deferred cleanup runs.
+        self.ctx.logger_named("plugins").warn(format!(
+            "project plugins no longer match workspace approval ({label}); scheduling cleanup"
+        ));
+        let mgr = self.clone();
+        let expected = mount.clone();
+        tokio::spawn(async move {
+            let _guard = mgr.op_lock.lock().await;
+            if mgr.is_current(&expected) {
+                mgr.revoke_locked(label).await;
+            }
+        });
+        false
+    }
+
+    async fn revoke_locked(&self, label: &str) {
+        self.project_mount.lock().unwrap().take();
         let fibers: Vec<Fiber> = self
             .project_exec_fibers
             .lock()
@@ -135,10 +227,10 @@ impl PluginManager {
                 }
             }
         }
-        self.snapshot()
     }
 
     async fn teardown_mounted(&self) {
+        self.project_mount.lock().unwrap().take();
         let mut fibers: Vec<Fiber> = self
             .project_exec_fibers
             .lock()
@@ -420,7 +512,35 @@ impl PluginManager {
         }
 
         let mut new_project_exec_fibers = Vec::new();
+        let executable = prepared.iter().filter(|item| {
+            item.trusted
+                && item.bundle.origin == PluginOrigin::Project
+                && ((item.bundle.mcp_file.is_some() && item.filter.mcp.unwrap_or(true))
+                    || (item.bundle.hooks_file.is_some() && item.filter.hooks.unwrap_or(true)))
+        });
+        let files: Vec<_> = executable
+            .flat_map(|p| collect_bundle_trust_files(&p.bundle))
+            .collect();
+        let mount = if files.is_empty() {
+            None
+        } else {
+            match ProjectMount::capture(&cfg.workspace, files) {
+                Ok(m) => Some(Arc::new(m)),
+                Err(err) => {
+                    logger.warn(err.clone());
+                    self.snapshot.lock().unwrap().errors.push(err);
+                    None
+                }
+            }
+        };
+        *self.project_mount.lock().unwrap() = mount.clone();
         for is_project in [false, true] {
+            let project = if is_project {
+                let Some(m) = &mount else { continue };
+                Some(m.clone())
+            } else {
+                None
+            };
             let group_mcp: Vec<PreparedBundle> = prepared
                 .iter()
                 .filter(|p| {
@@ -434,12 +554,12 @@ impl PluginManager {
             if !group_mcp.is_empty() {
                 let mgr = Arc::clone(self);
                 let log = logger.clone();
-                let workspace = cfg.workspace.clone();
+                let project = project.clone();
                 match ctx.try_inject(["mcp"], move |c| {
                     let mgr = Arc::clone(&mgr);
                     let bundles = group_mcp.clone();
                     let log = log.clone();
-                    let workspace = workspace.clone();
+                    let project = project.clone();
                     async move {
                         let mcp_mgr = c.service::<McpManager>("mcp")?;
                         let mut cleanups = Vec::new();
@@ -448,33 +568,15 @@ impl PluginManager {
                             let Some(ref mcp_file) = item.bundle.mcp_file else {
                                 continue;
                             };
-                            if is_project {
-                                let trust = ProjectTrustStore::from_env()
-                                    .check(&workspace, &collect_workspace_trust_files(&workspace));
-                                if matches!(trust, TrustStatus::NotRequired) || !trust.is_allowed()
-                                {
-                                    let label = trust.label().to_string();
-                                    log.warn(format!(
-                                        "plugin `{}` mcp skipped on mount: workspace is {label}; revoking project executable components",
-                                        item.bundle.id
-                                    ));
-                                    let revoke_label = label.clone();
-                                    mgr.update_entry(&item.bundle.id, |e| {
-                                        e.trust = label;
-                                        e.mcp_servers.clear();
-                                    });
-                                    let mgr_revoke = Arc::clone(&mgr);
-                                    tokio::spawn(async move {
-                                        let _ = mgr_revoke
-                                            .revoke_project_trust_with_label(&revoke_label)
-                                            .await;
-                                    });
-                                    for id in &mounted_ids {
-                                        mgr.update_entry(id, |e| e.mcp_servers.clear());
-                                    }
-                                    run_cleanups(cleanups).await;
-                                    return Ok::<_, CordisError>(());
+                            if project
+                                .as_ref()
+                                .is_some_and(|mount| !mgr.validate_mount(mount))
+                            {
+                                for id in &mounted_ids {
+                                    mgr.update_entry(id, |e| e.mcp_servers.clear());
                                 }
+                                run_cleanups(cleanups).await;
+                                return Ok::<_, CordisError>(());
                             }
                             let mcp_origin = match item.bundle.origin {
                                 PluginOrigin::Project => McpConfigOrigin::Project,
@@ -484,11 +586,20 @@ impl PluginManager {
                             };
                             match load_mcp_file(mcp_file, &item.bundle.id, mcp_origin) {
                                 Ok(entries) if !entries.is_empty() => {
+                                    let validate = project.clone().map(|mount| {
+                                        let weak = Arc::downgrade(&mgr);
+                                        Arc::new(move || {
+                                            weak.upgrade()
+                                                .is_some_and(|mgr| mgr.validate_mount(&mount))
+                                        })
+                                            as mizar_mcp::SourceValidator
+                                    });
                                     let names: Vec<String> =
                                         entries.iter().map(|e| e.name.clone()).collect();
-                                    match mcp_mgr.register_source(
+                                    match mcp_mgr.register_checked_source(
                                         &format!("plugin:{}", item.bundle.id),
                                         entries,
+                                        validate,
                                     ) {
                                         Ok(cleanup) => {
                                             cleanups.push(cleanup);
@@ -559,12 +670,12 @@ impl PluginManager {
             if !group_hooks.is_empty() {
                 let mgr = Arc::clone(self);
                 let log = logger.clone();
-                let workspace = cfg.workspace.clone();
+                let project = project.clone();
                 match ctx.try_inject(["hooks"], move |c| {
                     let mgr = Arc::clone(&mgr);
                     let bundles = group_hooks.clone();
                     let log = log.clone();
-                    let workspace = workspace.clone();
+                    let project = project.clone();
                     async move {
                         let broker = c.service::<HooksBroker>("hooks")?;
                         let mut cleanups = Vec::new();
@@ -573,33 +684,15 @@ impl PluginManager {
                             let Some(ref hooks_file) = item.bundle.hooks_file else {
                                 continue;
                             };
-                            if is_project {
-                                let trust = ProjectTrustStore::from_env()
-                                    .check(&workspace, &collect_workspace_trust_files(&workspace));
-                                if matches!(trust, TrustStatus::NotRequired) || !trust.is_allowed()
-                                {
-                                    let label = trust.label().to_string();
-                                    log.warn(format!(
-                                        "plugin `{}` hooks skipped on mount: workspace is {label}; revoking project executable components",
-                                        item.bundle.id
-                                    ));
-                                    let revoke_label = label.clone();
-                                    mgr.update_entry(&item.bundle.id, |e| {
-                                        e.trust = label;
-                                        e.hooks_events.clear();
-                                    });
-                                    let mgr_revoke = Arc::clone(&mgr);
-                                    tokio::spawn(async move {
-                                        let _ = mgr_revoke
-                                            .revoke_project_trust_with_label(&revoke_label)
-                                            .await;
-                                    });
-                                    for id in &mounted_ids {
-                                        mgr.update_entry(id, |e| e.hooks_events.clear());
-                                    }
-                                    run_cleanups(cleanups).await;
-                                    return Ok::<_, CordisError>(());
+                            if project
+                                .as_ref()
+                                .is_some_and(|mount| !mgr.validate_mount(mount))
+                            {
+                                for id in &mounted_ids {
+                                    mgr.update_entry(id, |e| e.hooks_events.clear());
                                 }
+                                run_cleanups(cleanups).await;
+                                return Ok::<_, CordisError>(());
                             }
                             match (
                                 parse_hooks_manifest(hooks_file),
@@ -718,6 +811,7 @@ impl Service for PluginManager {
             snapshot: Mutex::new(PluginSnapshot::default()),
             mounted_fibers: Mutex::new(Vec::new()),
             project_exec_fibers: Mutex::new(Vec::new()),
+            project_mount: Mutex::new(None),
             op_lock: AsyncMutex::new(()),
         }))
     }
@@ -728,9 +822,11 @@ impl Service for PluginManager {
         Box::pin(async move {
             ctx.effect("plugins.teardown", move || {
                 Ok::<_, CordisError>(Some(Cleanup::async_fn(move || async move {
+                    let _guard = mgr_unload.op_lock.lock().await;
                     mgr_unload.teardown_mounted().await;
                 })))
             })?;
+            let _guard = self.op_lock.lock().await;
             self.mount_all(&ctx).await;
             Ok(())
         })

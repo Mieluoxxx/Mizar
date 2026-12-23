@@ -1302,17 +1302,12 @@ async fn handle_mcp_reload(state: Arc<BridgeState>, params: Value) -> Result<Val
         mgr.wait_ready().await;
     }
     if !state.isolated {
-        let trust_files = collect_workspace_trust_files(&state.workspace);
-        let trust = ProjectTrustStore::from_env().check(&state.workspace, &trust_files);
-        if (matches!(trust, TrustStatus::NotRequired) || !trust.is_allowed())
-            && let Some(plugins) = state.ctx.get::<PluginManager>(SERVICE_PLUGINS)
-        {
-            let label = if matches!(trust, TrustStatus::NotRequired) {
-                "untrusted"
-            } else {
-                trust.label()
-            };
-            let _ = plugins.revoke_project_trust_with_label(label).await;
+        if let Some(plugins) = state.ctx.get::<PluginManager>(SERVICE_PLUGINS) {
+            plugins.revalidate_project_trust().await;
+        }
+        // Background batches validate before publication and again when they settle.
+        if wait_ready && let Some(mgr) = state.ctx.get::<McpManager>("mcp") {
+            mgr.revalidate_project_trust(false).await;
         }
     }
 
