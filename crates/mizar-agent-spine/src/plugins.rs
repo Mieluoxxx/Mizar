@@ -550,11 +550,9 @@ impl SpinePlugins {
         if let Some(broker) = self.ctx.get::<HooksBroker>(mizar_hooks::SERVICE_HOOKS) {
             broker.set_config(config.clone());
         }
-        for slot in self.slots.lock().unwrap().iter_mut() {
-            if let ModuleSpec::Hooks(stored) = &mut slot.spec {
-                *stored = config;
-                break;
-            }
+        let mut slots = self.slots.lock().unwrap();
+        if let Some(slot) = slots.iter_mut().find(|s| s.id() == "hooks") {
+            slot.spec = ModuleSpec::Hooks(config);
         }
     }
 
