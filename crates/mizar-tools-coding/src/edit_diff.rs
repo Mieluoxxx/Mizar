@@ -91,12 +91,10 @@ impl FuzzyView {
             let line_start = text.len();
             text.push_str(&normalized);
             let mut cursor = 0;
-            let mut clusters = body.grapheme_indices(true);
+            // A trailing space can share a grapheme with a preceding Prepend character.
+            let visible = body.trim_end();
+            let mut clusters = visible.grapheme_indices(true);
             while let Some((i, cluster)) = clusters.next() {
-                if cursor == normalized.len() {
-                    changes.push((text.len()..text.len(), offset + body.len()));
-                    break;
-                }
                 if cluster.is_ascii() && normalized[cursor..].starts_with(cluster) {
                     cursor += cluster.len();
                     continue;
@@ -120,6 +118,9 @@ impl FuzzyView {
                     changes.push((start..start + mapped.len(), offset + end));
                 }
                 cursor += mapped.len();
+            }
+            if visible.len() < body.len() {
+                changes.push((text.len()..text.len(), offset + body.len()));
             }
             if line.ends_with('\n') {
                 text.push('\n');
