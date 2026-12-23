@@ -298,7 +298,12 @@ fn apply_opt_clone<T: Clone>(dst: &mut Option<T>, src: &Option<T>) {
     }
 }
 
-#[cfg(any(feature = "handoff", feature = "session-title", feature = "coding"))]
+#[cfg(any(
+    feature = "handoff",
+    feature = "session-title",
+    feature = "coding",
+    feature = "hooks"
+))]
 fn apply_if_some<T>(dst: &mut T, src: Option<T>) {
     if let Some(v) = src {
         *dst = v;

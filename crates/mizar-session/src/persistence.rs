@@ -102,6 +102,12 @@ impl ArchivedHistory {
 }
 
 pub trait SessionPersistence: Send + Sync + 'static {
+    /// Check a caller-supplied ID before creating it. Shared writers should hold
+    /// the write lease until release_session_lock if no existing header is returned.
+    fn reserve_new_session(&self, id: &str) -> PersistenceResult<Option<SessionHeader>> {
+        self.load_header(id)
+    }
+
     fn create_session(&self, header: &SessionHeader) -> PersistenceResult<()>;
 
     fn update_header(&self, session_id: &str, patch: SessionHeaderPatch) -> PersistenceResult<()>;
@@ -170,6 +176,12 @@ pub trait SessionPersistence: Send + Sync + 'static {
     fn flush(&self, session_id: Option<&str>) -> PersistenceResult<()>;
 
     fn flush_async(&self, session_id: Option<String>) -> BoxFuture<'static, PersistenceResult<()>>;
+
+    /// Return true if this call acquired a new lease, so a failed resume can
+    /// release it without dropping the lease of a session already being driven.
+    fn acquire_session_lock(&self, _session_id: &str) -> PersistenceResult<bool> {
+        Ok(false)
+    }
 
     fn release_session_lock(&self, _session_id: &str) -> PersistenceResult<()> {
         Ok(())
