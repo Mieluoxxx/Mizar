@@ -373,6 +373,8 @@
 
 ## S24. 热重载、设置分层与工具输入（Agent + Computer Use）
 
+Computer Use 在真实终端中启用写日志的 Hook 并使用 `minimal` 工具预设。将 `hooks.enabled` 改为 `false`、`toolsPreset` 改为 `all` 后执行 `/reload`，再分别关闭并打开 `hooks`、`tools-coding` 模块。发送消息应无新增日志，`/tools` 中 `grep` 和 `find` 仍处于启用状态。 再从 `read-only` 和注册 `write` 的插件开始，同时禁用 `plugins` 并切换到 `all`。一次刷新后内置 `write` 应可用，无工具重名警告。
+
 前置：独立 Agent 使用临时 HOME、MIZAR_HOME 和项目目录，清空路由环境变量。默认构建启用 mock，另备可控本地回放端点。
 
 | 操作 | 可观测结果 |
