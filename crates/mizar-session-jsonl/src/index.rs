@@ -9,7 +9,8 @@ use mizar_session::{PersistenceResult, SessionHeader, SessionListQuery};
 use serde::{Deserialize, Serialize};
 
 use crate::format::{
-    FileSummary, canonicalize_cwd, scan_session_file, session_file_id, validate_session_id,
+    FileSummary, canonicalize_cwd, encode_cwd_bucket, scan_session_file, session_file_id,
+    validate_session_id,
 };
 
 const SIDECAR: &str = ".mizar-index.json";
@@ -390,17 +391,22 @@ impl DirectoryIndex {
         blobs: &Path,
         query: &SessionListQuery,
     ) -> PersistenceResult<Vec<SessionHeader>> {
-        let mut by_id: HashMap<String, SessionHeader> = HashMap::new();
-        self.visit(root, blobs, |_, _, summary, _| {
+        let target = query
+            .cwd
+            .as_deref()
+            .map(|cwd| root.join(encode_cwd_bucket(Some(cwd))));
+        let mut by_id: HashMap<String, (SessionHeader, bool)> = HashMap::new();
+        self.visit(root, blobs, |dir, _, summary, _| {
             let h = &summary.header;
             if by_id
                 .get(&h.id)
-                .is_none_or(|prev| prev.updated_at_ms <= h.updated_at_ms)
+                .is_none_or(|(prev, _)| prev.updated_at_ms <= h.updated_at_ms)
             {
-                by_id.insert(h.id.clone(), h.clone());
+                let in_target = target.as_deref().is_none_or(|path| dir == path);
+                by_id.insert(h.id.clone(), (h.clone(), in_target));
             }
         })?;
-        by_id.retain(|_, h| {
+        by_id.retain(|_, (h, _)| {
             if let Some(owner_id) = query.owner_session_id.as_deref() {
                 h.owner_session_id.as_deref() == Some(owner_id)
             } else {
@@ -410,17 +416,21 @@ impl DirectoryIndex {
         if let Some(cwd) = query.cwd.as_deref().map(str::trim) {
             let canon = canonicalize_cwd(cwd);
             let mut matches = HashMap::new();
-            by_id.retain(|_, h| {
+            by_id.retain(|_, (h, in_target)| {
                 let raw = h.cwd.as_deref().unwrap_or_default();
                 if cwd.is_empty() {
                     return raw.trim().is_empty();
+                }
+                // Legacy relative paths have no stable base outside the original bucket.
+                if !*in_target && Path::new(raw.trim()).is_relative() {
+                    return false;
                 }
                 *matches
                     .entry(raw.to_owned())
                     .or_insert_with(|| canonicalize_cwd(raw) == canon)
             });
         }
-        let mut headers: Vec<_> = by_id.into_values().collect();
+        let mut headers: Vec<_> = by_id.into_values().map(|(header, _)| header).collect();
         headers.sort_by(|a, b| {
             b.updated_at_ms
                 .cmp(&a.updated_at_ms)
