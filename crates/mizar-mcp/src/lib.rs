@@ -848,11 +848,27 @@ impl McpManager {
             return;
         }
         let project_bytes = self.primary_project_bytes.lock().unwrap().clone();
-        let trust = evaluate_project_trust(
+        let mut trust = evaluate_project_trust(
             &self.workspace,
             project_bytes.as_ref(),
             self.plugin_config.trust_files_provider.as_ref(),
         );
+        if !force_revoke && trust.is_allowed() {
+            let disk_files = match &self.plugin_config.trust_files_provider {
+                Some(provider) => provider.collect(&self.workspace),
+                None => mizar_tools::trust::collect_project_mcp_files(&self.workspace),
+            };
+            let disk_trust = ProjectTrustStore::from_env().check(&self.workspace, &disk_files);
+            if matches!(disk_trust, TrustStatus::NotRequired) {
+                trust = TrustStatus::Untrusted {
+                    canonical_root: mizar_tools::trust::canonical_project_root(&self.workspace),
+                    fingerprint: String::new(),
+                    files: Vec::new(),
+                };
+            } else {
+                trust = disk_trust;
+            }
+        }
         if !force_revoke && trust.is_allowed() {
             return;
         }
@@ -1021,10 +1037,7 @@ impl McpManager {
             let mut st = self.statuses.lock().unwrap();
             let mut st_owners = self.status_owners.lock().unwrap();
             for entry in entries {
-                let collision = other_owned.contains(&entry.name)
-                    || st_owners
-                        .get(&entry.name)
-                        .is_some_and(|o| o.as_str() != source_id);
+                let collision = other_owned.contains(&entry.name);
                 if collision {
                     let msg = format!(
                         "MCP server `{}` from source `{source_id}` ignored: name already owned by another source",

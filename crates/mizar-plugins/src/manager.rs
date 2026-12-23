@@ -111,7 +111,7 @@ impl PluginManager {
         self.revoke_project_trust_with_label("untrusted").await
     }
 
-    async fn revoke_project_trust_with_label(self: &Arc<Self>, label: &str) -> PluginSnapshot {
+    pub async fn revoke_project_trust_with_label(self: &Arc<Self>, label: &str) -> PluginSnapshot {
         let _guard = self.op_lock.lock().await;
         let fibers: Vec<Fiber> = self
             .project_exec_fibers

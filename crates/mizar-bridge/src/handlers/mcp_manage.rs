@@ -389,9 +389,7 @@ pub(super) async fn handle_mcp_probe(
     let mut to_probe = Vec::with_capacity(entries.len());
     for entry in entries {
         if entry.origin == McpConfigOrigin::Project {
-            let allowed = project_trust
-                .as_ref()
-                .is_some_and(|t| !matches!(t, TrustStatus::NotRequired) && t.is_allowed());
+            let allowed = project_trust.as_ref().is_some_and(TrustStatus::is_allowed);
             if !allowed {
                 let label = project_trust
                     .as_ref()
@@ -442,10 +440,22 @@ pub(super) async fn handle_mcp_probe(
                     active: Arc::clone(&state.project_probe_active),
                     done: Arc::clone(&state.project_probe_done),
                 };
-                let live_trust = check_probe_project_trust(project_bytes.as_ref());
-                let still_allowed =
-                    !matches!(live_trust, TrustStatus::NotRequired) && live_trust.is_allowed();
-                if !still_allowed {
+                let disk_matches = project_bytes
+                    .as_ref()
+                    .is_some_and(|(path, bytes)| std::fs::read(path).ok().as_ref() == Some(bytes));
+                let live_trust = if disk_matches {
+                    check_probe_project_trust(project_bytes.as_ref())
+                } else {
+                    TrustStatus::Modified {
+                        canonical_root: mizar_tools::trust::canonical_project_root(
+                            &state.workspace,
+                        ),
+                        expected: String::new(),
+                        actual: String::new(),
+                        files: Vec::new(),
+                    }
+                };
+                if !live_trust.is_allowed() {
                     let label = live_trust.label();
                     results.push(json!({
                         "name": entry.name,

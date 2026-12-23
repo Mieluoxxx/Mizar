@@ -3020,8 +3020,8 @@ impl AgentLoop {
                         session: Arc::clone(&session),
                         turn,
                         step,
-                        provider: provider.clone(),
-                        model: model.clone(),
+                        provider: prompt_provider.clone(),
+                        model: prompt_model.clone(),
                         directives: Arc::clone(&step_directives),
                         cancel: cancel.clone(),
                     },
@@ -3205,8 +3205,8 @@ impl AgentLoop {
                                 session: Arc::clone(&session),
                                 turn,
                                 step,
-                                provider: provider.clone(),
-                                model: model.clone(),
+                                provider: prompt_provider.clone(),
+                                model: prompt_model.clone(),
                                 reason: error.as_ref().map_or_else(
                                     || {
                                         "suspected context overflow after max_tokens cutoff"
