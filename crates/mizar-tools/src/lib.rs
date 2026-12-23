@@ -117,6 +117,9 @@ pub struct ToolExecution {
     pub session_id: Option<String>,
     #[serde(default)]
     pub call_id: String,
+    /// Foreground item that owns a nested call, separate from its display ID.
+    #[serde(skip)]
+    pub parent_call_id: Option<String>,
     #[serde(default)]
     pub nested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,6 +133,7 @@ impl ToolExecution {
             args,
             session_id,
             call_id: String::new(),
+            parent_call_id: None,
             nested: false,
             tool_profile: None,
         }
@@ -434,6 +438,7 @@ pub type ToolUpdateCallback = Arc<dyn Fn(ToolUpdate) + Send + Sync>;
 
 #[derive(Debug, Clone, Default)]
 pub struct SessionToolConfig {
+    pub disable_codemode_disk_spill: bool,
     pub cwd: Option<PathBuf>,
     pub restrict_to_workspace: Option<bool>,
     pub extra_dirs: Vec<PathBuf>,
@@ -1375,6 +1380,13 @@ impl ToolRuntime {
     }
     pub fn policy_version(&self) -> u64 {
         self.state.lock().unwrap().policy_version
+    }
+
+    pub fn invalidate_declarations(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.policy_changed();
+        drop(st);
+        self.ctx.emit(EVENT_TOOLS_CHANGE, ());
     }
 
     pub fn catalog(&self) -> Arc<ToolCatalog> {

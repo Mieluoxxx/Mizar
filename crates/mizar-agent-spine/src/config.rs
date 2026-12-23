@@ -389,7 +389,6 @@ impl LoadedMizarConfig {
                 self.settings.restrict_to_workspace,
             );
             if let Some(cm) = &self.settings.codemode {
-                apply_opt_clone(&mut codemode.enabled, &cm.enabled);
                 apply_if_some(&mut codemode.only_mode, cm.only_mode);
                 apply_if_some(&mut codemode.max_workers, cm.max_workers);
                 apply_if_some(&mut codemode.timeout_ms, cm.timeout_ms);

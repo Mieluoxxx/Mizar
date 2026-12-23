@@ -858,6 +858,7 @@ export interface TrajectoryExportResponse {
 }
 
 export interface CodemodeSetConfigParams {
+  /** @deprecated Codemode stays enabled. Passing false returns invalid params. */
   enabled?: boolean | null;
   onlyMode?: boolean;
   maxWorkers?: number;

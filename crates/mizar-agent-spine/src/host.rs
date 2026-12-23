@@ -26,7 +26,6 @@ pub struct HostOptions {
     pub exclude_tools: Vec<String>,
     pub no_mcp: bool,
     pub only_mcp: Vec<String>,
-    pub no_codemode: bool,
     pub no_skills: bool,
     pub no_mentions: bool,
     pub no_instructions: bool,
@@ -71,7 +70,6 @@ pub fn cli_disabled_plugins(opts: &HostOptions) -> Vec<String> {
     let read_only = opts.preset == Some(CodingToolsPreset::ReadOnly);
     if read_only {
         out.push("local-bash".to_string());
-        out.push("codemode".to_string());
         if opts.only_mcp.is_empty() {
             out.push("mcp".to_string());
         }
@@ -81,9 +79,6 @@ pub fn cli_disabled_plugins(opts: &HostOptions) -> Vec<String> {
     }
     if opts.no_mcp {
         out.push("mcp".to_string());
-    }
-    if opts.no_codemode {
-        out.push("codemode".to_string());
     }
     if opts.no_skills {
         out.push("skills".to_string());
@@ -203,7 +198,6 @@ pub struct ResolvedToolSettings {
     pub exclude_tools: Vec<String>,
     pub enable_tools: Vec<String>,
     pub read_only: bool,
-    pub auto_enable_codemode: bool,
 }
 
 pub fn resolve_tool_settings(
@@ -243,7 +237,7 @@ pub fn resolve_tool_settings(
         include_tools = Some(opts.tools.clone());
     }
     if read_only {
-        let mut allowed: Vec<_> = ["read", "grep", "find"]
+        let mut allowed: Vec<_> = ["read", "grep", "find", "codemode"]
             .into_iter()
             .filter(|name| {
                 include_tools.as_ref().is_none_or(|patterns| {
@@ -268,7 +262,6 @@ pub fn resolve_tool_settings(
         exclude_tools,
         enable_tools,
         read_only,
-        auto_enable_codemode: !(read_only || opts.no_codemode),
     }
 }
 
@@ -282,7 +275,6 @@ fn apply_resources(spine: &mut AgentSpineConfig, loaded: &LoadedMizarConfig, opt
             mcp.only_servers = Some(opts.only_mcp.clone());
         }
         coding.preset = resolved.preset;
-        mcp.auto_enable_codemode = resolved.auto_enable_codemode;
     }
     spine.include_tools = resolved.include_tools;
     spine.exclude_tools = resolved.exclude_tools;
@@ -293,9 +285,6 @@ fn apply_resources(spine: &mut AgentSpineConfig, loaded: &LoadedMizarConfig, opt
     }
     if resolved.read_only {
         spine.disabled_plugins.push("local-bash".into());
-        if !opts.no_codemode {
-            spine.disabled_plugins.push("codemode".into());
-        }
         if !opts.no_mcp && opts.only_mcp.is_empty() {
             spine.disabled_plugins.push("mcp".into());
         }
@@ -305,7 +294,6 @@ fn apply_resources(spine: &mut AgentSpineConfig, loaded: &LoadedMizarConfig, opt
     }
     for (id, blocked) in [
         ("mcp", opts.no_mcp),
-        ("codemode", opts.no_codemode),
         ("skills", opts.no_skills),
         ("instructions", opts.no_instructions),
     ] {

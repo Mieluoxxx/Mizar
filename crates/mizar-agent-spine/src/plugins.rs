@@ -15,8 +15,6 @@ use cordis::{Context, CordisError, Fiber};
 use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
 
-#[cfg(feature = "coding")]
-use mizar_codemode::{CodemodeConfig, CodemodePlugin};
 #[cfg(feature = "handoff")]
 use mizar_handoff::{HandoffConfig, HandoffRuntime};
 #[cfg(feature = "hooks")]
@@ -80,13 +78,17 @@ const PROTECTED_MODULES: &[(&str, &str, &str)] = &[
         "模块控制器",
         "管理内置 Cordis 模块热启停与自保护策略（核心内核服务）",
     ),
+    (
+        "codemode",
+        "脚本执行沙箱",
+        "默认内置的 QuickJS 沙箱工具编排运行时（核心受保护模块）",
+    ),
 ];
 
 const KNOWN_OPTIONAL_IDS: &[&str] = &[
     "jobs",
     "tools-coding",
     "tool-search",
-    "codemode",
     "mcp",
     "skills",
     "instructions",
@@ -150,8 +152,6 @@ pub(crate) enum ModuleSpec {
     #[cfg(feature = "coding")]
     ToolSearch(ToolSearchConfig),
     #[cfg(feature = "coding")]
-    Codemode(CodemodeConfig),
-    #[cfg(feature = "coding")]
     Mcp(McpPluginConfig),
     #[cfg(feature = "coding")]
     Skills(SkillsConfig),
@@ -189,12 +189,6 @@ impl ModuleSpec {
                 "tool-search",
                 "延迟工具检索",
                 "按需检索与激活延迟工具及 MCP 工具 (tool_search)",
-            ),
-            #[cfg(feature = "coding")]
-            Self::Codemode(_) => (
-                "codemode",
-                "脚本执行沙箱",
-                "按需通过 QuickJS 沙箱编排工具调用",
             ),
             #[cfg(feature = "coding")]
             Self::Mcp(_) => (
@@ -322,8 +316,6 @@ fn mount_module_spawn(ctx: &Context, spec: &ModuleSpec) -> Result<Vec<Fiber>, Co
         #[cfg(feature = "coding")]
         ModuleSpec::ToolSearch(ref cfg) => Ok(vec![ctx.try_plugin(ToolSearchPlugin, cfg.clone())?]),
         #[cfg(feature = "coding")]
-        ModuleSpec::Codemode(ref cfg) => Ok(vec![ctx.try_plugin(CodemodePlugin, cfg.clone())?]),
-        #[cfg(feature = "coding")]
         ModuleSpec::Mcp(ref cfg) => Ok(vec![ctx.try_plugin(McpManager::plugin(), cfg.clone())?]),
         #[cfg(feature = "coding")]
         ModuleSpec::Skills(ref cfg) => {
@@ -427,6 +419,7 @@ pub struct SpinePlugins {
     ctx: Context,
     slots: Mutex<Vec<ModuleSlot>>,
     startup_errors: Vec<String>,
+    codemode_mounted: bool,
     op_lock: AsyncMutex<()>,
 }
 
@@ -435,6 +428,7 @@ impl SpinePlugins {
         ctx: Context,
         specs: Vec<ModuleSpec>,
         raw_disabled: Vec<String>,
+        codemode_mounted: bool,
     ) -> Result<Arc<Self>, CordisError> {
         let normalized_disabled = normalize_disabled_plugins(raw_disabled);
         let available_ids: HashSet<&str> = specs.iter().map(|s| s.meta().0).collect();
@@ -444,10 +438,13 @@ impl SpinePlugins {
 
         for id in normalized_disabled {
             if is_protected_module_id(&id) {
-                let msg =
-                    format!("核心受保护模块 `{id}` 禁止禁用，已忽略 disabledPlugins 中的屏蔽项");
-                logger.warn(msg.clone());
-                startup_errors.push(msg);
+                if id != "codemode" || codemode_mounted {
+                    let msg = format!(
+                        "核心受保护模块 `{id}` 禁止禁用，已忽略 disabledPlugins 中的屏蔽项"
+                    );
+                    logger.warn(msg.clone());
+                    startup_errors.push(msg);
+                }
             } else if available_ids.contains(id.as_str()) {
                 disabled_set.insert(id);
             } else if !is_known_optional_id(&id) && !KNOWN_HOST_EXTENSION_IDS.contains(&id.as_str())
@@ -473,8 +470,13 @@ impl SpinePlugins {
             ctx,
             slots: Mutex::new(slots),
             startup_errors,
+            codemode_mounted,
             op_lock: AsyncMutex::new(()),
         }))
+    }
+
+    fn is_protected_mounted(&self, id: &str) -> bool {
+        id != "codemode" || self.codemode_mounted
     }
 
     pub fn startup_errors(&self) -> Vec<String> {
@@ -484,6 +486,7 @@ impl SpinePlugins {
     pub fn list(&self) -> Vec<SpineModuleStatus> {
         let mut out: Vec<SpineModuleStatus> = PROTECTED_MODULES
             .iter()
+            .filter(|(pid, _, _)| self.is_protected_mounted(pid))
             .map(|&m| module_status(m, true, true))
             .collect();
         let slots = self.slots.lock().unwrap();
@@ -498,7 +501,9 @@ impl SpinePlugins {
 
     pub fn get(&self, id: &str) -> Option<SpineModuleStatus> {
         if let Some(&entry) = PROTECTED_MODULES.iter().find(|(pid, _, _)| *pid == id) {
-            return Some(module_status(entry, true, true));
+            return self
+                .is_protected_mounted(id)
+                .then(|| module_status(entry, true, true));
         }
         let slots = self.slots.lock().unwrap();
         slots.iter().find(|s| s.id() == id).map(ModuleSlot::status)
@@ -510,7 +515,7 @@ impl SpinePlugins {
 
     pub fn is_enabled(&self, id: &str) -> bool {
         if is_protected_module_id(id) {
-            return true;
+            return self.is_protected_mounted(id);
         }
         self.slots
             .lock()
@@ -602,6 +607,9 @@ impl SpinePlugins {
 
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<bool, SpinePluginError> {
         if is_protected_module_id(id) {
+            if !self.is_protected_mounted(id) {
+                return Err(SpinePluginError::UnknownModule(id.to_string()));
+            }
             if !enabled {
                 return Err(SpinePluginError::ProtectedModule(id.to_string()));
             }

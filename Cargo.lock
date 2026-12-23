@@ -2040,6 +2040,7 @@ dependencies = [
  "mizar-agent-loop",
  "mizar-agent-spine",
  "mizar-client-core",
+ "mizar-codemode",
  "mizar-image",
  "mizar-instructions",
  "mizar-llm",
@@ -2420,6 +2421,7 @@ version = "0.4.2"
 dependencies = [
  "cordis",
  "dirs",
+ "libc",
  "mizar-llm",
  "serde",
  "serde_json",

@@ -25,6 +25,8 @@ Beyond the fullscreen TUI and one-shot `mizar exec`, Mizar ships two long-lived 
 
 Before emitting `bridge.ready`, Bridge waits for MCP servers with Direct tools to finish their initial handshake, including plugin servers. A failed handshake is reported in `mcp.status`. A Codemode-only setup connects in the background.
 
+Use `codemode.set_config` to update `onlyMode`, `maxWorkers`, or `timeoutMs`. Codemode stays enabled. The legacy `enabled` field accepts `true` or `null` and returns `true`. Passing `false` rejects the whole update. Use session tool filters to exclude Codemode.
+
 ```sh title="Start a long-lived Bridge in coding mode"
 mizar bridge --tools-mode coding -C /path/to/workspace
 ```

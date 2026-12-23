@@ -69,7 +69,10 @@ impl ActionCtx<'_> {
                     request_panel_refresh(self.app);
                 }
             }
-            k if k.starts_with("handoff.") || k.starts_with("sessionTitle.") => {
+            k if k == "codemode.onlyMode"
+                || k.starts_with("handoff.")
+                || k.starts_with("sessionTitle.") =>
+            {
                 apply_runtime_setting_change(self.ctx, key, value);
             }
             _ => {}

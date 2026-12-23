@@ -115,7 +115,6 @@ impl ActionCtx<'_> {
         desired.extend(settings.disabled_plugins.iter().cloned());
         if resolved.read_only {
             desired.push("local-bash".to_string());
-            desired.push("codemode".to_string());
             if opts.only_mcp.is_empty() {
                 desired.push("mcp".to_string());
             }
@@ -249,9 +248,6 @@ impl ActionCtx<'_> {
 
         self.apply_tool_runtime_settings(&resolved, loaded, summary, warnings)
             .await;
-        if let Some(manager) = self.ctx.get::<McpManager>("mcp") {
-            manager.set_auto_enable_codemode(resolved.auto_enable_codemode);
-        }
         *self.config.inherited_disabled_plugins.write().unwrap() =
             loaded.inherited_disabled_plugins.clone();
     }
@@ -284,11 +280,11 @@ impl ActionCtx<'_> {
                 )),
             }
         }
-        let mut codemode = CodemodeConfig::default();
+        let mut codemode = CodemodeConfig {
+            allow_disk_spill: resolved.preset != mizar_tools_coding::CodingToolsPreset::ReadOnly,
+            ..CodemodeConfig::default()
+        };
         if let Some(cm) = &settings.codemode {
-            if let Some(v) = cm.enabled {
-                codemode.enabled = Some(v);
-            }
             if let Some(v) = cm.only_mode {
                 codemode.only_mode = v;
             }

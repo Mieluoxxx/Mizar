@@ -18,9 +18,9 @@ Mizar 由自研 `cordis` 微内核驱动，将全部能力拆分为 **37 个职�
 
 | 层级 | Crate 清单（数量） | 职责与边界 |
 | :--- | :--- | :--- |
-| **L1 宿主、桥接、ACP 与装配**（5） | `mizar-tui`、`mizar-bridge`、`mizar-acp`、`mizar-client`、`mizar-agent-spine` | 唯一可执行入口 `mizar`（含 `exec` / `bridge` / `acp`）、零终端依赖的 Bridge 与 ACP v2 宿主、跨端客户端运行时，以及管理 12 个可选模块的 `"spinePlugins"` 控制器 |
+| **L1 宿主、桥接、ACP 与装配**（5） | `mizar-tui`、`mizar-bridge`、`mizar-acp`、`mizar-client`、`mizar-agent-spine` | 唯一可执行入口 `mizar`（含 `exec` / `bridge` / `acp`）、零终端依赖的 Bridge 与 ACP v2 宿主、跨端客户端运行时，以及管理 13 个可选模块（含 `hooks` / `plugins`）的 `"spinePlugins"` 控制器 |
 | **L2 编排、观测与存储**（4） | `mizar-agent-loop`、`mizar-trajectory`、`mizar-session-jsonl`、`mizar-session-title` | `"agentLoop"` 主循环（含统一会话信箱与按需唤醒）、轨迹采集与重复调用守卫、按 `cwd` 分桶与 SHA-256 Blob 外置的宽容 JSONL 存储、后台标题总结 |
-| **L3 工具与扩展插件**（11） | `mizar-tools-coding`、`mizar-jobs`、`mizar-subagent`、`mizar-schedule`、`mizar-tool-search`、`mizar-codemode`、`mizar-mcp`、`mizar-skills`、`mizar-instructions`、`mizar-model-prompts`、`mizar-handoff` | 可按配置启停的功能插件：`mizar-subagent` 与 `mizar-schedule` 由交互式 TUI 挂载并向会话信箱投递结果；`mizar-instructions` 与 `mizar-model-prompts` 仅注入 `"systemPrompt"` 不注册工具；`mizar-skills` 仅按需注入技能目录；`mizar-handoff` 注册常驻 `handoff` 工具并管理分段交接 |
+| **L3 工具与扩展插件**（11） | `mizar-tools-coding`、`mizar-jobs`、`mizar-subagent`、`mizar-schedule`、`mizar-tool-search`、`mizar-codemode`、`mizar-mcp`、`mizar-skills`、`mizar-instructions`、`mizar-model-prompts`、`mizar-handoff` | `mizar-codemode` 为受保护内置无副作用编排器，其余为可按配置启停的功能插件：`mizar-subagent` 与 `mizar-schedule` 由交互式 TUI 挂载并向会话信箱投递结果；`mizar-instructions` 与 `mizar-model-prompts` 仅注入 `"systemPrompt"` 不注册工具；`mizar-skills` 仅按需注入技能目录；`mizar-handoff` 管理分段交接（仅在带外交接请求追加私有 schema） |
 | **L4 基础服务与 LLM 协议栈**（11） | 核心服务（4）：`mizar-llm`、`mizar-session`、`mizar-system-prompt`、`mizar-tools`；传输与协议（7）：`mizar-llm-http`、`mizar-llm-retry`、`mizar-llm-router`、`mizar-llm-completions`、`mizar-llm-responses`、`mizar-llm-messages`、`mizar-llm-mock` | 核心抽象层零 HTTP 依赖；全部 `reqwest` TLS/SSE 传输统一收口在 `mizar-llm-http`，协议适配器均注入 `"llm"` |
 | **L5 微内核底座**（1） | `cordis` | 上下文树 `Context`、`Fiber` 生命周期状态机、`ctx.effect` 倒序清理、服务注入与事件分发 |
 | **纯核心孤岛**（5） | `mizar-client-core`、`mizar-tui-ui`、`mizar-trajectory-core`、`mizar-image`、`mizar-llm-types` | 零异步/网络重运行时依赖，负责纯状态机、TUI 前端渲染、轨迹建模、图片处理与协议类型 |

@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CodemodeSettings {
-    pub enabled: Option<bool>,
     pub only_mode: Option<bool>,
     pub max_workers: Option<usize>,
     pub timeout_ms: Option<u64>,
@@ -238,9 +237,6 @@ impl SettingsConfig {
         }
         overlay_opt(&mut self.sessions_dir, other.sessions_dir);
         overlay_nested(&mut self.codemode, other.codemode, |dst, cm| {
-            if dst.enabled != Some(false) {
-                overlay_opt(&mut dst.enabled, cm.enabled);
-            }
             overlay_opt(&mut dst.only_mode, cm.only_mode);
             overlay_opt(&mut dst.max_workers, cm.max_workers);
             overlay_opt(&mut dst.timeout_ms, cm.timeout_ms);

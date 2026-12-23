@@ -163,9 +163,7 @@ init_defaults() (
   set -C
   if [ ! -e "$config_dir/settings.json" ] && [ ! -L "$config_dir/settings.json" ]; then
     cat > "$config_dir/settings.json" <<'SETTINGS'
-{
-  "codemode": { "enabled": true }
-}
+{}
 SETTINGS
     echo "Created $config_dir/settings.json"
   fi

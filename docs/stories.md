@@ -81,7 +81,7 @@
 
 ### S4b. 资源隔离与审批（独立 Agent）
 
-前置：全局 ask、项目 auto 且指定 sessionsDir，项目配置两个可观测启动的 MCP 服务。运行 `exec --mock --read-only -t '*' --isolated 目录`，只有 read、grep、find 可见，两服务均未启动，未写 JSONL。叠加 --only-mcp a 只启动 a，codemode 仍禁用。撤掉隔离和只读，问「读取 README」应放行，问「执行 pwd」应拒绝并提示 --no-approve；显式传该参数后 pwd 成功，两个 settings 文件不变。
+前置：全局 ask、项目 auto 且指定 sessionsDir，项目配置两个可观测启动的 MCP 服务（先 `mizar trust approve` 批准项目信任）。运行 `exec --mock --read-only -t '*' --isolated 目录`，只有 read、grep、find、codemode 可见，两服务均未启动，未写 JSONL。叠加 --only-mcp a 只启动 a，codemode 仍保留但沙箱内同样受白名单约束。撤掉隔离和只读，问「读取 README」应放行，问「执行 pwd」应拒绝并提示 --no-approve；显式传该参数后 pwd 成功，两个 settings 文件不变。
 
 ### S4c. 预算交接与恢复（独立 Agent + Computer Use）
 
@@ -95,10 +95,10 @@
 - **操作步骤**：
   1. 让 Agent 端到端串联使用 `read`、`write`、`edit`、`grep`、`bash` 完成一次文件创建与精确修改。
   2. 开启 `restrictToWorkspace`，让工具尝试通过 `..` 或外部 symlink 读写工作区外文件。
-  3. 分别尝试禁用受保护的 `tools` 服务和可选的 `codemode` 模块，再启用 `codemode`，重启或刷新后检查各项状态。
+  3. 分别尝试禁用受保护的 `tools` / `codemode` 模块和可选的 `jobs` 模块，再重新启用 `jobs`，重启或刷新后检查各项状态。
 - **可观测结果**：
   - 正常文件读写与局部编辑成功且内容精确；工作区外路径与 symlink 逃逸被拒绝并返回明确错误。
-  - 核心保护插件禁止被关闭，可选插件禁用后对应能力消失、重新启用后恢复可用。
+  - 受保护模块（含 `codemode`）禁止被关闭，可选模块禁用后对应能力消失、重新启用后恢复可用。
 
 ## S6. 长会话自动 Compaction 压缩（Agent）
 
@@ -128,8 +128,10 @@
 | 检查工具声明并执行 `print("hello"); return [typeof print("world"), typeof console.log("end")]` | 声明明确两个打印函数均返回 `undefined`。三条日志按顺序出现，返回数组的两项均为字符串 `"undefined"` |
 | 分别执行 `return typeof text`、`const text = "ok"; print(text)`、`const print = 1; return print` 和 `const tools = await api(); print("index", tools, 42, undefined)` | 旧全局名的类型为 `"undefined"`。局部变量可遮蔽同名沙箱绑定，返回 `1`，最后一段依次打印标签、目录、数字和 `undefined`。下一段可正常使用 `tools` 和 `print`。同一作用域两次 `const x` 仍报 JS 语法错误。 |
 | 执行 `console.log("before"); throw new Error("boom")`，再在另一段脚本中打印 `before`、成功调用 `read`、打印 `after`，最后执行 `print("marker").slice(0, 1)` | 下一条模型请求与 JSONL 中，第一段保留 `boom` 和 `before`，第二段保留 `read` 成功状态、真实的 `slice` 异常以及依次出现的 `before`、`after`、`marker` |
-| 检查工具声明和系统提示，分别让脚本返回含标题恰好 8 KiB 和超过 8 KiB 的单行文本 | 声明说明日志和返回值共用预算，系统提示给出筛选并发结果的示例。恰好达到上限时完整返回。超限时预览和路径合计不超过 8 KiB，打开路径可读到完整文本。 |
+| 检查工具声明和系统提示，分别让脚本返回含标题恰好 8 KiB 和超过 8 KiB 的单行文本 | 声明说明日志和返回值共用预算，系统提示给出筛选并发结果的示例。恰好达到上限时完整返回。允许归档时，超限预览和路径合计不超过 8 KiB，打开路径可读到完整文本。 |
 | 分别打印 3000 行短日志、超过 8 KiB 的多行日志、含中文与 emoji 的超长单行，在首尾放不同标记后抛错 | 失败回执含诊断头不超过 2000 行、8 KiB，保留子调用摘要、错误原因、首尾标记和中间省略提示。字符完整、首尾无重复，提示路径中的归档保留全部日志。改为成功返回时仍按原策略保留开头 |
+| 在 `--read-only` 下打印首尾含不同标记的超长 UTF-8 单行后抛错，再试一条超长日志后接多条短日志 | 回执保留真实首尾与中间省略提示，末尾短日志按序出现，不重复前缀，不产生归档文件 |
+| 在 Unix 让 `XDG_RUNTIME_DIR` 不可用，运行超限的 Codemode，再让缓存目录也不可用并执行输出超过 400 行的 Bash 命令 | 依次使用可用的缓存目录、系统临时目录下的用户私有子目录。完整归档可读，目录权限为 `0700`，文件权限为 `0600`，Bash 成功执行的结果仍为成功 |
 | 打印一行短日志后抛出超过 8 KiB 的异常 | 错误摘要和短日志均可见，完整异常可从归档读取，异常末尾不会被当成日志 |
 | 分别通过正常返回和 `exit()` 结束脚本 | 后续调用都能读到已提交的值 |
 | 在 `queueMicrotask` 回调中抛错（分别在 `await` 期间与返回后的微任务收尾阶段触发），或在微任务中死循环超时、调用 `exit()` | 微任务抛错不会静默丢失且返回真实 JS 错误消息，暂存值被丢弃；先吞掉 `exit()` 后微任务抛错仍按失败回滚；微任务超时报告超时错误；微任务调用 `exit()` 按正常退出提交暂存值 |
@@ -140,7 +142,7 @@
 
 | 操作 | 可观测结果 |
 | --- | --- |
-| 以默认设置发送请求。让模型读取文件，比较两步的系统提示。 | 身份以 `You are a coding assistant running inside Mizar` 开头，并要求跟随用户语言。默认提示中没有工程哲学、性格段或 `codemode`。`<tools>` 列出已声明工具，`<rules>` 含 bash 文件操作建议、read 和 write 的使用范围、edit 的批量编辑与精确唯一匹配要求。结尾依次为并行执行独立调用、简洁回复、写清路径。声明相同时，两步提示逐字节相同。 |
+| 以默认设置发送请求。让模型读取文件，比较两步的系统提示。 | 身份以 `You are a coding assistant running inside Mizar` 开头，并要求跟随用户语言。默认提示中没有工程哲学或性格段，但默认声明并包含 `codemode`。`<tools>` 列出已声明工具，`<rules>` 含 bash 文件操作建议、read 和 write 的使用范围、edit 的批量编辑与精确唯一匹配要求。结尾依次为并行执行独立调用、简洁回复、写清路径。声明相同时，两步提示逐字节相同。 |
 | 在项目 `settings.json` 中分别省略 `personality`、设为空串、设为纯空白，再设为一段可识别的文字。 | 前三次系统提示逐字节相同。第四次的文字仅出现一次，介于身份与 `<tools>` 之间。四组均在 `</rules>` 之后说明 `<environment_context>`、`<project_instructions>`、`<skill_content>`、`<mizar-handoff>`，再出现项目文件的实际标记。 |
 | 用 `--tools read,bash,grep,find`、`--read-only`、`--tools codemode` 分别启动。 | 同时声明 shell 和独立搜索时，规则允许用 grep/find 单独搜索，也允许用 bash 写管道。只读预设仍含 read 指南。仅声明 codemode 时，`<rules>` 含其 `Promise.allSettled` 编排指南。每条规则只出现一次。 |
 
@@ -166,8 +168,8 @@
 
 | 操作 | 可观测结果 |
 | --- | --- |
-| 空配置启动，记录首个模型请求。依次改用 `toolsPreset: "all"`、`--tools read,bash,grep`、`--read-only` 和 `--tools codemode`。 | 默认声明的编码工具只有 `read`、`bash`、`edit`、`write`，声明和系统提示均无 `codemode`。引导允许用 bash 执行 `ls`、`rg`、`find`。`all` 增加两个独立搜索工具，显式名单只声明所选项，只读预设提供 `read`、`grep`、`find`。提供独立搜索工具时仍允许 shell 管道。显式选中沙箱后，模型可传 `code` 执行 JavaScript。 |
-| 配置一个默认 `codemode` 服务，另一个服务仅用 `toolExposure` 将某个工具设为 `codemode`。等待模型首个请求再让这两个服务完成握手，第二步用沙箱检索并调用新工具。分别设置 `codemode.enabled: false`、`disabledPlugins: ["codemode"]`、`autoEnableCodemode: false` 再启动。 | 无须等待握手，首个请求已声明 `codemode`。连接前后，该工具完整 JSON 声明和按配置名排序的 `<mcp_servers>` 段落逐字节相同。第二步可取得远端结果。三种显式关闭配置下，MCP 均未自动激活沙箱。单独开启 `onlyMode` 后，除启用状态的 `handoff` 外，其余直连声明隐藏，沙箱说明不变。系统提示按会话可调用范围展示常用本地工具，`await api()` 仍可发现完整目录。 |
+| 空配置启动，记录首个模型请求。依次改用 `toolsPreset: "all"`、`--tools read,bash,grep`、`--read-only`。 | 默认声明的编码工具为 `read`、`bash`、`edit`、`write` 与默认激活的 `codemode`。引导允许用 bash 执行 `ls`、`rg`、`find`。`all` 增加两个独立搜索工具，显式名单只声明所选项，只读预设提供 `read`、`grep`、`find`（`codemode` 仍保留可用）。提供独立搜索工具时仍允许 shell 管道。 |
+| 配置一个默认 `codemode` 服务，另一个服务仅用 `toolExposure` 将某个工具设为 `codemode`。等待模型首个请求再让这两个服务完成握手，第二步用沙箱检索并调用新工具。在 `settings.json` 写入 `disabledPlugins: ["codemode"]` 或在 TUI `/settings` 切换 `[运行]` 下的「Codemode Only 模式」（`codemode.onlyMode`）。 | 无须等待握手，首个请求已声明 `codemode`。连接前后，该工具完整 JSON 声明和按配置名排序的 `<mcp_servers>` 段落逐字节相同。第二步可取得远端结果。`disabledPlugins: ["codemode"]` 作为受保护模块被忽略并产生告警；`/settings` 的 `[模块]` 中不再出现 `codemode`。开启 `codemode.onlyMode` 后，其余直连声明隐藏，仅保留 `codemode`，沙箱说明不变，并即时生效且持久化到 `settings.json`。系统提示按会话可调用范围展示常用本地工具，`await api()` 仍可发现完整目录。 |
 | 直接和通过 `codemode` 分别调用 `bash`，生成含首中尾标记的多行输出、超长单行、非 UTF-8 字节（≤ 64 KiB 但触发展示截断）、跨过 1 MiB 边界的 UTF-8 字符以及被信号终止的命令（如 `kill -9 $$`）；另让模型直调未在当前步声明的工具。 | 模型直读保留首尾和省略提示，显示预算为 20 KiB、400 行、每行 768 字节。脚本能取到显示中省略的文字和原始末尾换行，最多 1,048,576 字节，边界上的半个字符被舍弃。落盘文件（含 ≤ 64 KiB 截断场景）与完整命令输出逐字节一致；信号终止时 `exit_code` 为 `128 + sig`、`is_error` 为真且显示信号提示。未声明的直调工具直接返回错误而不执行，不影响 `codemode` 内部嵌套调用。 |
 | 让视觉模型在一批调用里读取无扩展名 PNG、文本文件并调用返回图片的 MCP 工具。分别使用 Messages、Responses 和 Chat Completions，并换成目录未登记的模型。 | Messages 的 `tool_result.content` 依次为文本块和 base64 图块，Responses 的 `function_call_output.output` 依次为 `input_text` 和 `input_image`。Completions 按调用顺序先写完所有 `tool` 字符串回执，有图的回执结尾为 `(see attached image)`。紧接的一条合成 `user` 按相同顺序携带全部图像。三种协议的纯文本回执均为字符串，未知模型也收到图片。 |
 | 读取旋转 JPEG、动图和长边超过 2048 像素的图片，再读超 32 MiB、超 1 亿像素和非图片二进制文件。让 MCP 返回损坏图片、超过 20 张不同图片，再由沙箱并行调用读图工具。 | 方向、首帧、原始和最终尺寸可核对。超限或非图片二进制返回错误。MCP 损坏块变为简短说明，多图只保留前 20 张并提示截断。沙箱读到文本或元数据，模型在外层回执中收到相应附件，脚本结果和工具说明中均无图片 base64。 |
@@ -423,8 +425,8 @@
 
 | 操作 | 可观测结果 |
 |---|---|
-| 启用 codemode、bash、read、write、edit、job、handoff、grep、find，再排除 write、edit 重试。 | 除 `handoff` 外其余直连工具保持隐藏。系统提示按固定顺序展示可调用核心工具的输入签名、读写规则、独立读取的并发示例和扩展工具的单行用途。find 保留 `.gitignore`。排除工具的签名和指南一并消失。关闭 onlyMode 后没有额外的沙箱签名。 |
-| 配置包含 Codemode 和 Deferred 工具的 MCP 服务，使用 `-t '*'` 显式激活所有工具。比较握手前后、沙箱查询后和直接请求 `tool_search` 后的请求。 | 顶层只有 `codemode` 与启用状态的 `handoff`，工具声明和系统提示逐字节相同。未声明的搜索调用被拒绝，提示通过沙箱发现工具。系统提示含 JS 计算与尽早渲染、截图迭代的指南。 |
+| 启用 codemode、bash、read、write、edit、job、grep、find，再排除 write、edit 重试。 | 其余直连工具保持隐藏，仅保留 `codemode`。系统提示按固定顺序展示可调用核心工具的输入签名、读写规则、独立读取的并发示例和扩展工具的单行用途。find 保留 `.gitignore`。排除工具的签名和指南一并消失。关闭 onlyMode 后没有额外的沙箱签名。 |
+| 配置包含 Codemode 和 Deferred 工具的 MCP 服务，使用 `-t '*'` 显式激活所有工具。比较握手前后、沙箱查询后和直接请求 `tool_search` 后的请求。 | 顶层只有 `codemode`，工具声明和系统提示逐字节相同。未声明的搜索调用被拒绝，提示通过沙箱发现工具。系统提示含 JS 计算与尽早渲染、截图迭代的指南。 |
 | 依次用 `await api()`、命名空间和工具名查询，再查询不存在的名称、歧义别名和连接失败的服务。 | 成功返回字符串，失败可捕获 `Error`。在沙箱内查找 MCP 工具不改变顶层声明。 |
 | 关闭 onlyMode，撤销显式激活。在 MCP 服务 demo 就绪后，用 `tool_search` 搜索 `mcp__demo__nonexistent`，再按确切的工具名搜索。 | 只有命名空间命中时，下一次请求保留 `No matching tools found.` 且无新增声明。精确命中只加载同名工具。 |
 | 同一脚本两次向内置 bash 传入未声明的 cwd，运行 pwd。 | 两次均返回会话工作目录，回执只出现一次忽略 cwd 的提示。 |
@@ -435,7 +437,7 @@
 
 - **前置**：有记录请求的旧版、拒绝 initialize 的新版、显式 2026-07-28 HTTP 服务。工具有合法属性和嵌套 StartTime< 属性两种；另准备全局与项目级 `.mizar/mcp.json`（含同名覆盖、`${...}` 环境变量引用、敏感继承环境变量，以及自报 `readOnlyHint: true` 的远端工具）。
 - **操作**：Bridge 执行 mcp.reload，再查看 tools.list、首轮请求与 Codemode 查询结果；在 `Ask` 审批模式下调用自报 `readOnlyHint: true` 的远端工具，并检查项目级 HTTP/stdio 收到的 URL/headers/环境与覆盖后的全局配置。
-- **验收**：旧版收到 initialized；自动协商在拒绝后 discover，显式新版直接 discover。无状态请求带版本元数据，HTTP 带 Mcp-Protocol-Version、无会话头。非法工具不可声明、可经脚本调用，其他工具不受影响。项目级配置对全局同名服务仅允许 `enabled: false` 收窄、`autoEnableCodemode` 仅允许收窄；项目级 stdio/HTTP 不展开 `${...}` 且 stdio 剥离常见宿主机敏感环境变量，忽略项产生警告日志；自报 `readOnlyHint: true` 的远端工具仍保持展示元数据，但在 `Ask` 模式下不得免审且按 `Sequential` 串行执行。
+- **验收**：旧版收到 initialized；自动协商在拒绝后 discover，显式新版直接 discover。无状态请求带版本元数据，HTTP 带 Mcp-Protocol-Version、无会话头。非法工具不可声明、可经脚本调用，其他工具不受影响。项目级配置对全局同名服务仅允许 `enabled: false` 收窄、`autoEnableCodemode` 仅允许收窄（兼容保留解析，运行期已不再改变 `codemode` 激活状态）；项目级 stdio/HTTP 不展开 `${...}` 且 stdio 剥离常见宿主机敏感环境变量，忽略项产生警告日志；自报 `readOnlyHint: true` 的远端工具仍保持展示元数据，但在 `Ask` 模式下不得免审且按 `Sequential` 串行执行。
 
 ## S29. 请求回放、工具恢复与缓存计量（Agent + Computer Use）
 
@@ -460,11 +462,15 @@
   5. 发送 `session/list`、`session/close` 后重发 `session/prompt`；随后 `session/resume`（带 `replayFrom: { "type": "start" }`），最后 `session/delete`。
   6. 以 `--approval-mode ask` 启动，触发非只读工具，验证 `session/request_permission`（`bash` 携带 `command` subject）并在 `session/cancel` 时撤销。
   7. 在慢回合中以独立 `idempotencyKey` 提交插话，领取前调用 `session/cancel`。等待空闲后用同一键重发两次。
+  8. 通过本地模型端点以 `--tools-preset all --approval-mode read_only` 启动 ACP，令 Codemode 返回 9,000 字节文本。在同一会话切换至 `ask` 再切回 `read_only`，分别重复调用。
+  9. 在 `ask` 会话中仅让一个 Codemode 调用等待嵌套 Bash 的权限请求，观察前台状态，再拒绝请求。
 - **验收**：
   1. `--protocol-version` 输出 `2`；v1 握手返回 `-32022`；v2 握手返回 `protocolVersion: 2` 与完整对象式 `capabilities.session`。
   2. `session/prompt` 立即返回 `{ messageId }`，随后按序推送同 `messageId` 的 `user_message`、`state_update(running)`、流式内容/工具/终端更新及 `state_update(idle, stopReason: "end_turn")`；同 `idempotencyKey` 重试返回相同 `messageId` 且不触发第二轮执行。
   3. `session/resume(replayFrom: start)` 按序重放完整历史、发出 `replay_complete` 与当前 `state_update(idle)` 后返回响应；`session/close` 后向已关闭会话发 prompt 返回 `-32002`；`session/delete` 成功移除会话。
   4. 尚未领取的插话请求返回 `-32800`，取消回合的历史不含这条插话。重发时两次响应的 `messageId` 一致，后续历史只新增一次对应输入。
+  5. 两次只读调用均在内存中截断，只有中间的 `ask` 调用生成完整归档。其他会话不受该会话切换影响。
+  6. 嵌套审批等待期间前台处于 `requires_action`。拒绝后恢复 `running`，Bash 未执行，回合结束时进入 `idle`。
 
 ## S32. Handoff 分段交接、`/compact` 底层交接与 `session://current` 回读（Agent）
 
@@ -495,15 +501,14 @@
 - **操作** 对手动 `/compact` 的摘要请求分别注入 HTML 响应、认证错误、连接错误、上下文超限与模型服务不可用，并另行取消一次请求。
 - **验收** 请求失败时在本地生成 `kind: "emergency"` 的交接段，交接说明包含回退原因，保留原始历史与 digest，正常推送成功的 `handoff.end`；用户取消时不生成应急交接段。
 
-### S32c. Codemode onlyMode 保留 handoff 声明与具名 tool_choice 发前校验（独立 Agent）
+### S32c. Codemode onlyMode 与自动交接带外 schema（独立 Agent）
 
 - **前置**：使用本地构建的 `mizar exec`、临时会话目录与可记录请求 JSON 并回放工具调用的本地 HTTP 端点，配置较小上下文窗口与 `codemode.onlyMode: true`。
 - **操作**：
-  1. 在正常启用 `handoff` 时运行多步对话直至触发 90% 强制交接水位，同时在沙箱脚本中调用 `await api()` 与 `await tools.handoff(...)` 验证嵌套入口；
-  2. 保持 `codemode.onlyMode: true` 与 `autoHandoff: true`，通过 `excludeTools: ["handoff"]` 排除 `handoff` 工具后再次触发 90% 强制交接水位。
+  1. 在正常启用 `handoff` 时运行多步对话直至主会话达到 `softTriggerRatio`（默认 `75%`）交接水位；
+  2. 保持 `codemode.onlyMode: true` 与 `autoHandoff: true`，检查常规请求与 `auto-budget` 带外交接请求的 `tools` 列表。
 - **验收**：
-  1. `onlyMode` 常规请求与强制交接请求的 `tools` 均保留 `codemode` 与 `handoff`（其余沙箱可调用工具与 `tool_search` 保持隐藏）；达到 90% 水位时请求携带 `tool_choice: Named("handoff")` 且可正常执行并完成封存，封存后后续请求维持同样声明，`await api()` 仍可发现 `tools.handoff`；
-  2. 排除 `handoff` 工具后触发强制交接时，本地发前校验在发出上游 HTTP 请求前直接返回明确的 `invalid_request` 错误，零上游请求且不触发重试。
+  1. `onlyMode` 常规请求仅直接暴露 `codemode`（其余沙箱可调用工具与 `tool_search` 保持隐藏）；达到 `softTriggerRatio` 水位时，`auto-budget` 带外交接请求仅在该请求内追加私有 `handoff` schema 并携带 `tool_choice: Named("handoff")`，完成后恢复仅暴露 `codemode`。
 
 ## S33. Unix 作业控制挂起恢复与子进程控制终端隔离（Agent + Computer Use）
 
@@ -591,7 +596,7 @@ if requested == ReasoningEffort::Off {
 
 ### S39a. 输入框上方的后台任务计数与 `/jobs`（Computer Use）
 
-在中英文界面的宽、窄终端分别启动 `mizar --isolated --mock --no-codemode --no-mcp`。
+在中英文界面的宽、窄终端分别启动 `mizar --isolated --mock --no-mcp`。
 
 - 输入 `/jobs` 验证空列表。连续两次提交 `background job`，按需批准。回合结束后输入框上方只显示旋转图标和任务数量，第二次启动后显示 `⠹ 2 个后台任务`。
 - 点击计数或输入 `/jobs`，用方向键选择任务，按 `Enter` 查看 `ready`。上滚后暂停跟随，按 `F` 或 `End` 恢复。按 `K` 再按 `N` 取消，任务仍运行。再次按 `K` 并按 `Y` 确认，只有所选任务停止，计数减为 1。剩余任务自然结束后计数行消失，列表仍能查看已结束的任务和退出码。
@@ -801,7 +806,7 @@ flowchart TD
   1. 未信任或文件指纹已变更（`modified`）时，`mizar trust status` 退出码非 0，项目级 `.mizar/mcp.json` 与项目插件的 `mcp.json` / `hooks.json` 均不执行；纯文本 `.agents/skills` 与 `AGENTS.md` 不受阻拦。
   2. 同名技能下 `<project>/.agents/skills/demo`（rank `200`）胜过项目插件（rank `280`），并产生警告级遮蔽日志与 `ShadowedSkill` 记录。
   3. `PreToolUse` 返回 `allow` 时仍经过人工审批（不跳过 `Ask`）；`deny` 直接短路；`{}` 与非 0 退出码均记为失败警告；`UserPromptSubmit` 任一 `deny` 拒收请求且丢弃当次全部 `additional_context`，不留空回合且不永久暂停会话，Bridge `turn.run` 收到带匹配 `runId` 的 `agent.turn_end`（`reason: "error"`、`errorDetail.code: "agent.prompt_denied"`）且后续请求可正常执行，`turn.followup` 收到 `agent.inbox_discarded`（`reason: "hook_denied"`）；`UserPromptSubmit` 或 `prepare-turn` 期间取消时，已出队但未落盘的 `TurnMode::Inbox` 消息按 `keep_inbox` 语义归还到 `next_turn` 队首并发送 `agent.inbox_deferred`（`keep_inbox=false` 或会话关闭时发送 `agent.inbox_discarded`），且后续发送的 `second` 不会丢失或越过 `first`；hook 执行期间到达的并发插话严格排在原始消息之后落盘；后台子进程继承输出管道时 hook 仍按超时上限回收；`PostToolUse` 收到脱敏后结果与 `tool_profile`（`bash` 前台为 `shell`、`write`/`edit` 为 `file.modify`、`mcp` 为 `mcp`；`read`/`grep`/`find` 不发射 profile），跳过 `blocked` 与 `nested`；`Stop` 在双段步窗口锁下受连续上限保护且不丢失竞态 steer；hook 子进程环境中不存在 `OPENAI_API_KEY` 等宿主机敏感变量。
-  4. `revoke` + `/reload` 仅撤销该项目来源句柄，不影响全局插件、其他 MCP 源或 `mizar-acp` 的隔离会话 MCP；`PluginManager` 通过 `try_inject` 响应式等待可选的 `skills` / `mcp` / `hooks` 服务就绪，重复启动不因并发装配顺序遗漏组件且禁用任一可选模块时不阻塞启动；插件注册的 Direct MCP 服务在 `mizar exec` 首轮请求前纳入 `wait_for_initial_catalog` 就绪等待；插件注册的默认 `Codemode` / `Deferred` MCP 服务同样自动激活 `codemode`（受 `--no-codemode` 与全局/项目 `autoEnableCodemode: false` 单调约束）并写入 `<mcp_servers>` 系统提示段；无冲突的特殊字符 MCP 服务名保持 `mcp__<sanitized>`（如 `foo.bar` → `mcp__foo_bar`），仅在实际冲突时按确定性顺序优先保留规范名并为冲突方追加 `_<6位摘要>`，若摘要名仍被占用则继续追加 `_2`、`_3`……直到唯一。
+  4. `revoke` + `/reload` 仅撤销该项目来源句柄，不影响全局插件、其他 MCP 源或 `mizar-acp` 的隔离会话 MCP；`PluginManager` 通过 `try_inject` 响应式等待可选的 `skills` / `mcp` / `hooks` 服务就绪，重复启动不因并发装配顺序遗漏组件且禁用任一可选模块时不阻塞启动；插件注册的 Direct MCP 服务在 `mizar exec` 首轮请求前纳入 `wait_for_initial_catalog` 就绪等待；插件注册的默认 `Codemode` / `Deferred` MCP 服务写入 `<mcp_servers>` 系统提示段（`codemode` 默认激活且不可禁用）；无冲突的特殊字符 MCP 服务名保持 `mcp__<sanitized>`（如 `foo.bar` → `mcp__foo_bar`），仅在实际冲突时按确定性顺序优先保留规范名并为冲突方追加 `_<6位摘要>`，若摘要名仍被占用则继续追加 `_2`、`_3`……直到唯一。
   5. 非隔离 `mizar bridge` 可通过 `plugins.status` / `plugins.reload` / `trust.status` 准确查看插件与项目信任状态并注入项目 `AGENTS.md`；`mizar bridge --isolated` 不挂载 `plugins` 与 `hooks`，关闭 `model-prompts` 与 `instructions` 的全局目录发现，`plugins.status` / `plugins.reload` 返回空快照，`trust.status` 返回 `not-required` 且 `isolated: true`；任意宿主（含隔离 TUI 执行 `/reload`）在 `--isolated` 下均不会被项目 `settings.json` 的 `includeGlobalPlugins: true` 重新打开全局插件。
 
 ## S54. `mizar bridge` + `@mizar/sdk` 全量扩展 RPC 与事件（独立 Agent）
@@ -821,17 +826,19 @@ flowchart TD
   11. 启动非隔离 Bridge 后在项目设置中新增一个 `plugins.extraPaths` 路径，批准后调用 `plugins.reload`。再将设置改成无效 JSON 并重载，最后恢复有效设置、移除路径并重载。
   12. 使用延迟握手的 Direct MCP，分别在握手期间关闭标准输入、发送 `runtime.shutdown` 和保持连接等待正常就绪。
   13. 配置两个提供资源的 HTTP MCP，按名称排序让全局服务先响应、项目服务后响应。让模型调用 `list_mcp_resources`，分别在等待全局服务和等待项目服务时执行 `trust.revoke`，检查服务请求记录并再次列出资源。两轮之间重新批准并重载。
+  14. 等待 `subagent.spawn` 创建的子会话完成首轮，以子会话 ID 分别调用 `turn.run`、`turn.resume`、`turn.steer` 和 `turn.followup`。复用原会话目录重启 Bridge，重复这四次调用，再用子会话 ID 调用 `session.create`。在父会话上执行 `turn.run`，分别用其他会话和所属父会话调用 `subagent.send`。
 - **验收**：
   1. `mcp.add/disable/enable/remove` 原子更新对应作用域 `mcp.json` 且不丢失未知字段；未授权时 `mcp.probe` 返回结构化 `status: "failed"` 且不启动项目进程，`trust.approve` 后 `mcp.probe` 返回结构化 `toolsCount` 与 `status: "ok"` 且不污染 `stdout`。
   2. 非隔离下 `trust.approve` 后 `mcp.reload` 与 `plugins.reload` 成功挂载项目 MCP 与项目插件；`trust.revoke` 返回 `revoked: true` 并同步注销已挂载的项目工具、hooks 与项目 MCP（不影响全局/程序化源）；`--isolated` 下写全局 MCP、软链逃逸写入与 `trust.approve/revoke` 均被拒绝（`rpc.forbidden`，`retryable: false`），`mcp.probe` 返回空列表。
   3. `skills.list` 返回与当前 `cwd` 一致的技能列表与遮蔽信息；`codemode.set_config` 与 `hooks.set_config` 原子合并进程内运行时参数并回显当前值；`trajectory.export` 对已知会话支持只读 `json`（保留会话真实路由）与 `jsonl` 字符串导出，对未知会话返回 `rpc.not_found`。
   4. `subagent.list` 返回扁平 `models` 数组（`{ id, reasoningEfforts }[]`）；子代理与定时提醒的状态变更触发 `subagent.changed` / `schedule.changed` 推送事件；`runtime.shutdown` 按顺序回收 `agentLoop`、`schedule`、`subagent`、`jobs` 与 `mcp` 并以退出码 `0` 结束。
   5. 清单消失后 `plugins.status` 的旧钩子为空。重新挂载后旧的自动撤销不能清掉新钩子。主配置消失后项目 MCP 不再提供工具，未完成握手的项目工具不能发布，其他来源仍可用。
-  6. 同名禁用项不遮蔽插件服务。Codemode 模式下新会话自动激活沙箱且提示列出插件命名空间，Direct 模式下首轮等待插件服务就绪。
+  6. 同名禁用项不遮蔽插件服务。Codemode 模式下提示列出插件命名空间，Direct 模式下首轮等待插件服务就绪。
   7. CLI 与 Bridge 都将该插件识别为项目来源。批准前不执行钩子，批准后正常执行。修改后无需重载即可阻止执行，失效挂载被撤销。
   8. 最后一个握手失败时仍复核授权，同批已发布的工具和目录随之清除。重新批准并重载后，第一个服务可以重新发布。
   9. 每次仅启动指定名称对应的服务，其他来源不连接也不占用命名空间。
-  10. 首轮包含主配置的 Direct 工具，插件不抢占同名服务。撤销后新会话不会因未连接的插件服务自动激活 Codemode，也不展示该命名空间。
+  10. 首轮包含主配置的 Direct 工具，插件不抢占同名服务。撤销后新会话仍可使用 Codemode，提示不展示未连接的插件命名空间。
   11. 无需重启即可挂载已批准的新插件。设置解析失败时返回明确错误，`plugins.status` 仍保留原快照。移除路径并重载后插件消失。
   12. 输入关闭或收到停机请求时不等待慢速握手结束，不恢复会话唤醒也不发送 `bridge.ready`。停机请求收到 `ok: true`。正常启动仍在 Direct 工具就绪后发送 `bridge.ready`。
   13. 等待全局服务时撤销，客户端不会再向项目服务发出资源请求。等待项目服务时撤销，客户端中止请求。两种情况下全局服务都仍可独立列出资源。
+  14. 重启前后四个回合请求均返回 `rpc.forbidden`，没有新消息入队或新回合启动。用已归档的子会话 ID 创建会话也返回 `rpc.forbidden`，原存档不变。父会话可正常运行，其他会话发送时收到 `rpc.not_found`，所属父会话发送成功并收到子会话第二轮的报告。

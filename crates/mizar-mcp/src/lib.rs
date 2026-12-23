@@ -7,7 +7,7 @@ pub use schema::is_mcp_input_schema_declarable;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use cordis::{BoxError, BoxFuture, Cleanup, Context, CordisError, Inject, Logger, Service};
@@ -86,7 +86,6 @@ impl McpPluginConfig {
                 None,
             )
         };
-        loaded.auto_enable_codemode &= self.auto_enable_codemode;
         loaded
             .entries
             .retain(|entry| !self.servers.contains_key(&entry.name));
@@ -301,7 +300,6 @@ pub struct McpManager {
     ctx: Context,
     config: Mutex<LoadedMcpConfig>,
     plugin_config: McpPluginConfig,
-    auto_enable_codemode: AtomicBool,
     publishers: Mutex<HashMap<String, Arc<mizar_tools::NamespacePublisher>>>,
     // Includes Direct handshakes, which have no pending namespace publisher.
     server_owners: Mutex<HashMap<String, String>>,
@@ -647,28 +645,14 @@ impl McpManager {
         if self.is_closing_or_closed() {
             return;
         }
-        let (auto, section) = {
+        let section = {
             let config = self.config.lock().unwrap();
             let source_entries = self.source_entries.lock().unwrap();
             let entries = self.catalog_entries(&config, &source_entries);
             let assigned = self.assigned_namespaces.lock().unwrap();
-            let auto = self.auto_enable_codemode.load(Ordering::SeqCst)
-                && config.auto_enable_codemode
-                && entries
-                    .iter()
-                    .any(|(_, s)| s.config.uses_exposure(McpExposure::Codemode));
-            let section =
-                Self::render_servers_section_for(entries.into_iter().map(|(_, e)| e), &assigned);
-            (auto, section)
+            Self::render_servers_section_for(entries.into_iter().map(|(_, e)| e), &assigned)
         };
         *self.servers_section.write().unwrap() = section;
-        if let Ok(tools) = self.ctx.tools() {
-            tools.set_auto_default_active("codemode", auto.then_some(true));
-        }
-    }
-
-    pub fn set_auto_enable_codemode(&self, enabled: bool) {
-        self.auto_enable_codemode.store(enabled, Ordering::SeqCst);
     }
 
     fn reserve_source(
@@ -813,9 +797,7 @@ impl McpManager {
         if self.is_closing_or_closed() {
             return Err("MCP manager closed".to_string());
         }
-        let mut plugin_config = self.plugin_config.clone();
-        plugin_config.auto_enable_codemode = self.auto_enable_codemode.load(Ordering::SeqCst);
-        let (mut loaded, project_bytes) = plugin_config.load_servers_with_bytes();
+        let (mut loaded, project_bytes) = self.plugin_config.load_servers_with_bytes();
         for warning in loaded.warnings.drain(..) {
             self.logger().warn(warning);
         }
@@ -1536,7 +1518,6 @@ impl McpManager {
             for (server, publisher) in &old_publishers {
                 tools.unpublish_namespace(&self.namespace_for(server), publisher);
             }
-            tools.set_auto_default_active("codemode", None);
         }
         self.ready_notify.notify_waiters();
         let _connect_guard = self.connect_lock.lock().await;
@@ -1963,7 +1944,6 @@ impl Service for McpManager {
             publishers: Mutex::new(publishers),
             server_owners: Mutex::new(server_owners),
             primary_project_bytes: Mutex::new(project_bytes),
-            auto_enable_codemode: AtomicBool::new(config.auto_enable_codemode),
             plugin_config: config,
             config: Mutex::new(loaded),
             workspace,

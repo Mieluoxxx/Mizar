@@ -11,9 +11,9 @@ Mizar 默认只向模型暴露最精简的核心工具，以降低上下文占�
 
 可通过 `settings.json` 的 `toolsPreset` 或启动参数控制默认挂载的工具集合：
 
-- **`minimal`（默认）**：仅启用 `read`、`bash`、`edit`、`write`、后台任务 `job` 与分段交接 `handoff`；常规代码搜索直接由 `bash` 调用 `rg` / `fd` 完成。
+- **`minimal`（默认）**：默认启用 `read`、`bash`、`edit`、`write`、后台任务 `job` 与常驻 `codemode`；常规代码搜索直接由 `bash` 调用 `rg` / `fd` 完成。
 - **`all`**：额外直接暴露独立的 `grep` 与 `find` 工具。
-- **`read-only`（`--read-only`）**：仅暴露只读工具（`read`、`grep`、`find`、`handoff`），不装配 `bash`、`edit`、`write` 与 `job`，适合只读审计或免审批检索。
+- **`read-only`（`--read-only`）**：仅暴露只读工具（`read`、`grep`、`find`）与编排器 `codemode`，不装配 `bash`、`edit`、`write` 与 `job`，适合只读审计或免审批检索。
 
 <div data-table-nowrap="first-column">
 
@@ -24,7 +24,6 @@ Mizar 默认只向模型暴露最精简的核心工具，以降低上下文占�
 | `write` | 同路径串行 | 新建或覆写文件并自动创建父目录（覆写未读或交接前的既有大文件会触发先读校验） |
 | `bash` | 可并发 | 执行 Shell 命令，超时参数为 `timeoutMs`（默认 `120000` ms，上限 `600000` ms，超时后默认按 `jobs.promoteOnTimeout` 原地转为后台任务）；内联返回上限 `400` 行 / `20 KB`（完整日志落盘）；支持 `allowFailure`、`background: true` 或 `yieldMs`（`0..=30000`）转为后台任务 |
 | `job` | 串行 | 管理本会话后台任务：`list` / `status` / `read`（脱敏日志分页） / `wait`（`timeoutMs` 范围 `0..=60000`，默认 `30000`，支持 `match` 关键词与步间插话唤醒） / `kill`；终态默认按 `jobs.notify: "wakeup"` 主动唤醒并内联短输出（`jobs.inlineOutputBytes`） |
-| `handoff` | 串行 | 主动封存阶段工作段（记录 `title`、`tags`、`summary` 与 `next_step`），并保留 `session://current` 供后续回读 |
 | `grep` | 可并发（默认休眠） | 基于 `rg` 的正则代码搜索（遵守 `.gitignore`，上限 `100` 条 / `50 KB`），在 `all` / `--read-only` 下启用 |
 | `find` | 可并发（默认休眠） | 基于 `fd` / 内置遍历的文件查找（上限 `1000` 条 / `50 KB`），在 `all` / `--read-only` 下启用 |
 
@@ -49,7 +48,7 @@ Mizar 默认只向模型暴露最精简的核心工具，以降低上下文占�
 
 <DiagramEmbed
   id="tool-exposure"
-  caption="图 02：ToolExposure 五级可见性矩阵、按需 QuickJS codemode 沙箱调度与按需触发的 MCP BM25 检索闭环。"
+  caption="图 02：ToolExposure 五级可见性矩阵、内置 QuickJS codemode 沙箱调度与按需触发的 MCP BM25 检索闭环。"
 />
 
 ### 五级可见性（`ToolExposure`）
@@ -58,7 +57,7 @@ Mizar 默认只向模型暴露最精简的核心工具，以降低上下文占�
 
 | 等级 | 直接声明给模型 | 可在 `codemode` 中调用 | 典型用途 |
 | :--- | :--- | :--- | :--- |
-| `Direct` | ✓ | ✓ | 核心内置工具（`read`/`bash`/`edit`/`write`/`job`/`handoff`）及显式提升的常用工具 |
+| `Direct` | ✓ | ✓ | 核心内置工具（`read`/`bash`/`edit`/`write`/`job`）及显式提升的常用工具 |
 | `ModelOnly` | ✓ | ✗ | `codemode`、`tool_search` 等元工具（防止在沙箱内递归套娃） |
 | `Codemode` | ✗ | ✓ | 外部 MCP 工具默认等级，在沙箱内按需发现与批量调用 |
 | `Deferred` | ✗ | ✓ | 大规模工具池可选项，仅在被 `tool_search` 检索命中后按需激活 |
@@ -72,7 +71,7 @@ Mizar 默认只向模型暴露最精简的核心工具，以降低上下文占�
 
 ### QuickJS 沙箱编排（`codemode`）
 
-`codemode` **默认休眠**，仅在启用了 `codemode` 暴露的 MCP 服务、配置 `codemode.enabled: true` / `onlyMode: true`，或显式传入 `--tools codemode` 时激活；设置 `codemode.enabled: false` 或加入 `disabledPlugins: ["codemode"]` 可彻底关闭。
+`codemode` **默认常驻激活**（受保护内置模块，不再支持 `codemode.enabled` 或 `disabledPlugins: ["codemode"]` 关闭）；可通过 `codemode.onlyMode: true` 隐藏其余可沙箱化工具的顶层声明。
 
 在 `codemode` 中，模型可以用一段短脚本并发调用多个工具、在内存中过滤大体积输出，再把精简结果返回给上下文：
 
@@ -89,9 +88,9 @@ return { readme, status };
 ```
 
 - **发现接口**：`await api()` 查看可用命名空间与工具，`await api("tools.job")` 查看参数与返回签名，`await describeTool("job")` 获取完整 JSON Schema。
-- **结果与日志**：`return` 的值作为主结果，`print(...)` / `console.log(...)` 写入附带日志；单次内联上限为 `2000` 行 / `8 KiB`（超限时自动归档到临时文件），图片附件自动透传给支持视觉的模型。
+- **结果与日志**：`return` 的值作为主结果，`print(...)` / `console.log(...)` 写入附带日志；单次内联上限为 `2000` 行 / `8 KiB`。只读预设或 ACP 只读会话中，超限输出仅在内存中截断，失败日志保留首尾。其他模式下可按回执中的归档路径读取完整输出。图片附件自动透传给支持视觉的模型。
 - **跨步暂存**：`store(key, value)` / `load(key)` 提供会话级事务存储（单会话上限 `256` 键 / `4 MiB`），仅在脚本正常结束时提交；报错、超时或中止会自动回滚未提交写入，并在顶部置顶呈现关键错误与未确认嵌套调用摘要。
-- **隔离边界**：内嵌 QuickJS 沙箱限定 `256 MiB` 内存、`1 MiB` 栈深、默认并发 `2` Worker、默认超时 `120000 ms`（可由 `codemode.timeoutMs` 或脚本首行 `// @options` 调整），**不暴露 Node、本地文件系统或网络 API**；设置 `codemode.onlyMode: true` 可隐藏除内置 `handoff` 外所有可沙箱化工具的顶层声明，让模型统一通过 `codemode` 编排并保留直接交接入口。
+- **隔离边界**：内嵌 QuickJS 沙箱限定 `256 MiB` 内存、`1 MiB` 栈深、默认并发 `2` Worker、默认超时 `120000 ms`（可由 `codemode.timeoutMs` 或脚本首行 `// @options` 调整），**不暴露 Node、本地文件系统或网络 API**；设置 `codemode.onlyMode: true` 可隐藏所有可沙箱化工具的顶层声明，让模型统一通过 `codemode` 编排（自动交接与 `/compact` 独立运行）。`codemode` 对外声明 `readOnlyHint: false`。内置客户端和 ACP 放行外层编排，脚本内的宿主工具调用仍逐次审批。
 
 ## 统一执行与安全护栏
 

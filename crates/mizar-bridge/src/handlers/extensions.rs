@@ -310,8 +310,8 @@ pub(super) async fn handle_trajectory_export(
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct CodemodeSetConfigParams {
-    #[serde(default, deserialize_with = "super::deserialize_double_option")]
-    enabled: Option<Option<bool>>,
+    #[serde(default)]
+    enabled: Option<bool>,
     #[serde(default)]
     only_mode: Option<bool>,
     #[serde(default)]
@@ -331,8 +331,11 @@ pub(super) async fn handle_codemode_set_config(
         .ok_or_else(|| RpcError::internal("codemode service unavailable"))?;
     let (updated, next) = codemode
         .patch_config(|cfg| {
-            if let Some(enabled) = p.enabled {
-                cfg.enabled = enabled;
+            if p.enabled == Some(false) {
+                return Err(
+                    "invalid: codemode is always enabled; use a session tool filter to exclude it"
+                        .into(),
+                );
             }
             if let Some(only_mode) = p.only_mode {
                 cfg.only_mode = only_mode;
@@ -363,7 +366,7 @@ pub(super) async fn handle_codemode_set_config(
         })?;
     Ok(json!({
         "updated": updated,
-        "enabled": next.enabled,
+        "enabled": true,
         "onlyMode": next.only_mode,
         "maxWorkers": next.max_workers,
         "timeoutMs": next.timeout_ms,

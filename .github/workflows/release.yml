@@ -227,7 +227,7 @@ jobs:
             fi
           else
             guide="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$TAG/README.md#upgrading-an-existing-installation"
-            notice="**Upgrading?** \`mizar update\` preserves your settings. See [how to enable Codemode, add coding instructions, and install rg and fd]($guide)."
+            notice="**Upgrading?** \`mizar update\` preserves your settings. See [how to configure Codemode \`onlyMode\`, add coding instructions, and install rg and fd]($guide)."
             flags=(--title "Mizar $TAG" --generate-notes --notes "$notice")
             if [ "$PRERELEASE" = "true" ]; then
               flags+=(--prerelease)

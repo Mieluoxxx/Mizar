@@ -58,7 +58,7 @@ pub use plugins::{
 use cordis::{BoxError, BoxFuture, Cleanup, Context, Plugin, Service};
 use mizar_agent_loop::{AgentLoop, AgentLoopConfig};
 #[cfg(feature = "coding")]
-use mizar_codemode::CodemodeConfig;
+use mizar_codemode::{CodemodeConfig, CodemodePlugin};
 use mizar_llm::LlmRuntime;
 #[cfg(feature = "coding")]
 use mizar_mcp::McpPluginConfig;
@@ -332,6 +332,8 @@ impl Plugin for AgentSpinePlugin {
                 specs.push(ModuleSpec::Handoff(handoff_cfg));
             }
 
+            #[cfg_attr(not(feature = "coding"), allow(unused_mut))]
+            let mut codemode_mounted = false;
             #[cfg(feature = "coding")]
             if let AgentToolsMode::Coding {
                 coding,
@@ -342,6 +344,10 @@ impl Plugin for AgentSpinePlugin {
                 instructions,
             } = config.tools_mode
             {
+                let mut codemode = codemode;
+                codemode.allow_disk_spill &= coding.preset != CodingToolsPreset::ReadOnly;
+                ctx.try_plugin(CodemodePlugin, codemode)?;
+                codemode_mounted = true;
                 let mut jobs_cfg = config.jobs.unwrap_or_else(|| mizar_jobs::JobsConfig {
                     enabled: false,
                     ..Default::default()
@@ -351,7 +357,6 @@ impl Plugin for AgentSpinePlugin {
                 specs.extend([
                     ModuleSpec::ToolsCoding(coding),
                     ModuleSpec::ToolSearch(tool_search),
-                    ModuleSpec::Codemode(codemode),
                     ModuleSpec::Mcp(mcp),
                     ModuleSpec::Skills(skills),
                     ModuleSpec::Instructions(instructions),
@@ -384,7 +389,12 @@ impl Plugin for AgentSpinePlugin {
             }
 
             specs.retain(|spec| !config.blocked_modules.contains(&spec.meta().0));
-            let controller = SpinePlugins::initialize(ctx.clone(), specs, config.disabled_plugins)?;
+            let controller = SpinePlugins::initialize(
+                ctx.clone(),
+                specs,
+                config.disabled_plugins,
+                codemode_mounted,
+            )?;
             ctx.provide(SERVICE_SPINE_PLUGINS, controller)?;
             Ok(None)
         })

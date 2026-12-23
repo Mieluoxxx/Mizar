@@ -134,14 +134,13 @@ All JSON keys use **camelCase**:
 | `restrictToWorkspace` | `boolean` | `false` | Scope built-in file tools to canonical workspace tree (**does NOT restrict `bash`**) |
 | `sessionsDir` | `string` | `~/.mizar/sessions` | JSONL sessions directory; `"none"`, `"off"`, or `"memory"` disables disk persistence |
 
-### `codemode` — On-Demand QuickJS Sandbox
+### `codemode` — Built-In QuickJS Sandbox
 
-`codemode` stays dormant by default and activates on demand when `--tools codemode`, `codemode.enabled: true`, `codemode.onlyMode: true`, or an enabled MCP server / `toolExposure` uses `codemode`. Set `enabled: false`, or add `"codemode"` to `disabledPlugins` / `excludeTools`, to disable it completely:
+`codemode` is always enabled as a protected built-in module; `codemode.enabled` and `disabledPlugins: ["codemode"]` are no longer supported:
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `codemode.enabled` | `boolean` | `null` (on-demand) | Explicit opt-in (`true`) or opt-out (`false`); defaults to `onlyMode` or static MCP config |
-| `codemode.onlyMode` | `boolean` | `false` | Hide `tool_search` and sandbox-callable tools (except builtin `handoff`) from top-level declarations, including activated MCP tools |
+| `codemode.onlyMode` | `boolean` | `false` | Hide `tool_search` and sandbox-callable tools from top-level declarations, exposing only `codemode` (auto-handoff and `/compact` run independently) |
 | `codemode.maxWorkers` | `number` | `2` | Process-wide QuickJS concurrency cap; `MIZAR_CODEMODE_MAX_WORKERS` takes precedence. |
 | `codemode.timeoutMs` | `number` | `120000` | QuickJS execution timeout in milliseconds |
 
@@ -176,12 +175,12 @@ All JSON keys use **camelCase**:
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `handoff.enabled` | `boolean` | `true` | Enable handoff runtime, `handoff` tool, and `FileGuardTracker` |
-| `handoff.autoHandoff` | `boolean` | `true` | Remind at 75% and force `handoff` at 90% of `effective_window` |
+| `handoff.enabled` | `boolean` | `true` | Enable handoff runtime and `FileGuardTracker` |
+| `handoff.autoHandoff` | `boolean` | `true` | Trigger an out-of-band `auto-budget` handoff when primary sessions reach `softTriggerRatio` (default 75%) |
 | `handoff.defaultContextWindow` | `number` | `128000` | Default context window fallback when catalog, env var, and CLI override are unset |
 | `handoff.maxContextTokens` | `number` | `null` | Optional ceiling capping computed `effective_window` |
-| `handoff.softTriggerRatio` | `number` | `0.75` | Soft reminder watermark encouraging the model to call `handoff` |
-| `handoff.hardTriggerRatio` | `number` | `0.90` | Hard watermark forcing `ToolChoice::Named("handoff")` on the next step |
+| `handoff.softTriggerRatio` | `number` | `0.75` | Watermark where primary sessions trigger out-of-band `auto-budget` handoff |
+| `handoff.hardTriggerRatio` | `number` | `0.90` | Watermark where subagents perform a local emergency seal |
 | `handoff.idleSealMinutes` | `number` | `60` | Idle minutes before automatic 0-LLM sealing runs ahead of the next turn (`0` disables) |
 | `handoff.idleSealMinTokens` | `number` | `20000` | Minimum unsealed estimated tokens required to trigger 0-LLM idle sealing |
 | `handoff.supersedeReads` | `boolean` | `true` | Tail-prune older `read` outputs superseded by a full re-read (protects hot cache & 8k suffix) |
@@ -273,11 +272,11 @@ EOF
 
 ## Complete `disabledPlugins` IDs
 
-### 1. Optional Built-In Cordis Modules (12 IDs)
+### 1. Optional Built-In Cordis Modules (13 IDs)
 
 Can be toggled at startup via `settings.json` or live in `/settings`:
 
-`model-prompts`, `handoff`, `jobs`, `tools-coding`, `tool-search`, `codemode`, `mcp`, `skills`, `instructions`, `session-title`, `trajectory`, `repeat-guard`
+`model-prompts`, `handoff`, `jobs`, `tools-coding`, `tool-search`, `mcp`, `skills`, `instructions`, `hooks`, `plugins`, `session-title`, `trajectory`, `repeat-guard`
 
 > Note: `mizar-model-prompts` bundles official defaults (e.g. `deepseek.md`, updated via `mizar update`) and overlays `$MIZAR_HOME/prompt/<id>.md` (non-empty same-name files override built-ins; empty files mask them; loaded once at startup with no hot reload, injected at `order = 10` via boundary-prefix longest-match override). See [Static Prompts & Instructions](/en/context/).
 
@@ -287,11 +286,11 @@ Controlled by `mizar-client` and `mizar-tui` (`"tui"` cascades to all `tui-*` UI
 
 `subagent`, `schedule`, `file-mentions`, `local-bash`, `approval-gate`, `tui`, `tui-emphasis`, `tui-side-panel`, `tui-timeline-rail`, `tui-trajectory-view`, `tui-selection`, `tui-clipboard`
 
-### 3. Protected Core Services (6 IDs — Cannot Be Disabled)
+### 3. Protected Core Modules (7 IDs — Cannot Be Disabled)
 
 Protected by Gate 2 inside `SpinePlugins`:
 
-`llm`, `sessions`, `tools`, `systemPrompt`, `agentLoop`, `spinePlugins`
+`llm`, `sessions`, `tools`, `systemPrompt`, `agentLoop`, `spinePlugins`, `codemode`
 
 ## Complete `mcp.json` Schema
 
@@ -299,7 +298,7 @@ Loads `~/.mizar/mcp.json` and `<workspace>/.mizar/mcp.json`. A project can only 
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `autoEnableCodemode` | `boolean` | `true` | Top-level toggle: auto-activates `codemode` when any enabled server or override uses `codemode` |
+| `autoEnableCodemode` | `boolean` | `true` | Legacy compatibility field: `codemode` is always active and this toggle no longer changes activation |
 | `mcpServers.<name>.command` | `string` | `null` | Stdio executable path/name (mutually exclusive with `url`) |
 | `mcpServers.<name>.args` | `string[]` | `[]` | Stdio CLI arguments |
 | `mcpServers.<name>.env` | `Record<string, string>` | `{}` | Environment variables passed to stdio child |

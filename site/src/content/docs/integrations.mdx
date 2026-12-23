@@ -25,6 +25,8 @@ order: 10
 
 发送 `bridge.ready` 前，Bridge 会等待含 Direct 工具的 MCP 服务完成首次握手，包括插件提供的服务。握手失败可通过 `mcp.status` 查看。仅使用 Codemode 时，服务在后台连接。
 
+通过 `codemode.set_config` 可更新 `onlyMode`、`maxWorkers` 和 `timeoutMs`。Codemode 常驻启用。兼容字段 `enabled` 接受 `true` 或 `null`，返回值为 `true`。传入 `false` 会拒绝整次更新。可用会话工具过滤器排除 Codemode。
+
 ```sh title="以 coding 模式启动长驻 Bridge"
 mizar bridge --tools-mode coding -C /path/to/workspace
 ```
