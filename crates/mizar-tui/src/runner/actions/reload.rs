@@ -29,6 +29,42 @@ use mizar_tui_ui::theme::ThemePreset;
 
 use super::{ActionCtx, populate_tools_and_mcps, request_panel_refresh};
 
+async fn reconcile_modules(
+    plugins: &mizar_agent_spine::SpinePlugins,
+    disabled: &[String],
+    want: bool,
+    module_changed: &mut HashSet<String>,
+    summary: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    for module in plugins.optional_modules() {
+        if module.enabled == want || disabled.contains(&module.id) == want {
+            continue;
+        }
+        match plugins.set_enabled(&module.id, want).await {
+            Ok(true) => {
+                module_changed.insert(module.id.clone());
+                let state = if want {
+                    ui_text("启用", "enabled")
+                } else {
+                    ui_text("禁用", "disabled")
+                };
+                summary.push(ui_format!(
+                    "模块 {} {state}",
+                    "Module {} {state}",
+                    module.id
+                ));
+            }
+            Ok(false) => {}
+            Err(err) => warnings.push(ui_format!(
+                "切换模块 {} 失败：{err}",
+                "Could not toggle module {}: {err}",
+                module.id
+            )),
+        }
+    }
+}
+
 impl ActionCtx<'_> {
     pub(super) async fn reload_runtime(&mut self) {
         if self.app.is_running_activity() || self.app.is_bash_running() || self.app.is_handing_off()
@@ -142,6 +178,8 @@ impl ActionCtx<'_> {
             registry.set_disabled_skills(skills.disabled.clone());
         }
         if let Ok(plugins) = self.ctx.spine_plugins() {
+            // Release tool names owned by outgoing plugins before changing the coding preset.
+            reconcile_modules(&plugins, &desired, false, module_changed, summary, warnings).await;
             let mut hk_cfg = mizar_agent_spine::HooksConfig::default();
             if let Some(hk) = &loaded.settings.hooks {
                 if let Some(v) = hk.enabled {
@@ -184,33 +222,7 @@ impl ActionCtx<'_> {
                 &self.config.workspace,
                 self.config.settings_path.as_deref(),
             ));
-            for module in plugins.optional_modules() {
-                let want = !desired.contains(&module.id);
-                if module.enabled == want {
-                    continue;
-                }
-                match plugins.set_enabled(&module.id, want).await {
-                    Ok(true) => {
-                        module_changed.insert(module.id.clone());
-                        let state = if want {
-                            ui_text("启用", "enabled")
-                        } else {
-                            ui_text("禁用", "disabled")
-                        };
-                        summary.push(ui_format!(
-                            "模块 {} {state}",
-                            "Module {} {state}",
-                            module.id
-                        ));
-                    }
-                    Ok(false) => {}
-                    Err(err) => warnings.push(ui_format!(
-                        "切换模块 {} 失败：{err}",
-                        "Could not toggle module {}: {err}",
-                        module.id
-                    )),
-                }
-            }
+            reconcile_modules(&plugins, &desired, true, module_changed, summary, warnings).await;
         }
 
         let flags = HostExtensionFlags::from_disabled_plugins(&desired);
