@@ -26,4 +26,5 @@ similar = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "sync", "time"] }
 tokio-util = { workspace = true }
 unicode-normalization = { workspace = true }
+unicode-segmentation = { workspace = true }
 mizar-jobs = { workspace = true }
