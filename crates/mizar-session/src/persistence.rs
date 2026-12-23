@@ -177,6 +177,12 @@ pub trait SessionPersistence: Send + Sync + 'static {
 
     fn flush_async(&self, session_id: Option<String>) -> BoxFuture<'static, PersistenceResult<()>>;
 
+    /// Return true if this call acquired a new lease, so a failed resume can
+    /// release it without dropping the lease of a session already being driven.
+    fn acquire_session_lock(&self, _session_id: &str) -> PersistenceResult<bool> {
+        Ok(false)
+    }
+
     fn release_session_lock(&self, _session_id: &str) -> PersistenceResult<()> {
         Ok(())
     }

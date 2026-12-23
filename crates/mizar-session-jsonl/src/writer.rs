@@ -61,6 +61,10 @@ pub enum WriteCmd {
         session_id: Option<String>,
         reply: BarrierReply,
     },
+    AcquireLock {
+        session_id: String,
+        reply: mpsc::SyncSender<PersistenceResult<bool>>,
+    },
     ReleaseLock {
         session_id: String,
         reply: mpsc::SyncSender<PersistenceResult<()>>,
@@ -488,6 +492,7 @@ fn stops_batch_collection(cmd: &WriteCmd) -> bool {
         cmd,
         WriteCmd::Flush { .. }
             | WriteCmd::ReserveNew { .. }
+            | WriteCmd::AcquireLock { .. }
             | WriteCmd::ReleaseLock { .. }
             | WriteCmd::DeleteSession { .. }
             | WriteCmd::ForkSession { .. }
@@ -635,6 +640,16 @@ pub(crate) fn run_indexed_writer(
                 }
                 WriteCmd::Flush { session_id, reply } => {
                     reply.send(resolve_busy(write_res, &mut busy_errors, session_id));
+                }
+                WriteCmd::AcquireLock { session_id, reply } => {
+                    let result =
+                        resolve_busy(write_res, &mut busy_errors, Some(session_id.clone()))
+                            .and_then(|()| {
+                                let held = state.leases.contains_key(&session_id);
+                                state.ensure_lease(&session_id)?;
+                                Ok(!held)
+                            });
+                    let _ = reply.send(result);
                 }
                 WriteCmd::ReleaseLock { session_id, reply } => {
                     state.pending.remove(&session_id);

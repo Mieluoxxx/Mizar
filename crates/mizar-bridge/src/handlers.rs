@@ -45,9 +45,12 @@ pub async fn dispatch_rpc(
     let logger = state.ctx.logger_named("bridge.rpc");
     let lifecycle = state.session_lifecycle.clone();
     let (_write, _read) = match method.as_str() {
-        "session.unload" | "session.create" => (Some(lifecycle.write().await), None),
+        // Resume may need to return a newly acquired lease after a failed
+        // preparation. Don't let another turn start using it in between.
+        "session.unload" | "session.create" | "turn.resume" => {
+            (Some(lifecycle.write().await), None)
+        }
         "turn.run"
-        | "turn.resume"
         | "turn.followup"
         | "turn.steer"
         | "turn.remove_inbox"
@@ -184,7 +187,7 @@ fn check_archived_parent_session(state: &BridgeState, id: &str) -> Result<(), Rp
 }
 
 // Inspect persisted metadata without loading a cold session or changing its tool policy.
-fn check_parent_session_target(state: &BridgeState, id: &str) -> Result<(), RpcError> {
+fn check_session_config_target(state: &BridgeState, id: &str) -> Result<(), RpcError> {
     if let Some(session) = sessions_service(state)?.get_loaded(id) {
         check_parent_session(&session.header())
     } else {
@@ -613,7 +616,7 @@ async fn handle_session_configure(
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: SessionConfigureParams = parse_params(params)?;
-    check_parent_session_target(&state, &p.session_id)?;
+    check_session_config_target(&state, &p.session_id)?;
     let sessions = sessions_service(&state)?;
     let tools = tools_service(&state)?;
     let session = require_session(&sessions, &p.session_id)?;
@@ -1083,7 +1086,7 @@ async fn handle_session_set_tool_policy(
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: SessionSetToolPolicyParams = parse_params(params)?;
-    check_parent_session_target(&state, &p.session_id)?;
+    check_session_config_target(&state, &p.session_id)?;
     let tools = tools_service(&state)?;
     let active =
         tools.set_session_tool_policy(&p.session_id, p.enable.as_deref(), p.disable.as_deref());
@@ -1293,7 +1296,7 @@ async fn handle_tools_set_session_active(
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: SetSessionActiveToolsParams = parse_params(params)?;
-    check_parent_session_target(&state, &p.session_id)?;
+    check_session_config_target(&state, &p.session_id)?;
     let tools = tools_service(&state)?;
     let active = tools.set_active_tools(&p.session_id, &p.names);
     Ok(json!({ "activeTools": active }))
@@ -1619,7 +1622,52 @@ async fn handle_turn_resume(state: Arc<BridgeState>, params: Value) -> Result<Va
         images: Vec::new(),
         metadata: None,
     };
-    spawn_bridge_turn(state, p.session_id, None, opts).await
+    let storage = state.ctx.session_persistence();
+    let sessions = sessions_service(&state)?;
+    let resident = sessions.get_loaded(&p.session_id);
+    if let Some(loaded) = &resident {
+        check_parent_session(&loaded.header())?;
+    } else {
+        let header = storage
+            .as_ref()
+            .map(|backend| backend.load_header(&p.session_id))
+            .transpose()
+            .map_err(persistence_rpc_error)?
+            .flatten()
+            .ok_or_else(|| {
+                let err = mizar_agent_loop::AgentError::not_recoverable(&p.session_id);
+                RpcError::app(-32006, err.to_string())
+            })?;
+        check_parent_session(&header)?;
+    }
+    // Replay may repair an unfinished turn. Hold the lease before replay so
+    // another process's live request cannot be mistaken for an interrupted one.
+    let lease = if let Some(backend) = storage
+        && backend
+            .acquire_session_lock(&p.session_id)
+            .map_err(persistence_rpc_error)?
+    {
+        Some(backend)
+    } else {
+        None
+    };
+    let result = spawn_bridge_turn(state, p.session_id.clone(), None, opts).await;
+    if result.is_err()
+        && let Some(backend) = lease
+    {
+        // A failed cold resume must not leave a stale snapshot once other
+        // writers can advance the archive. Unloading also returns its lease.
+        if resident.is_some()
+            || !sessions
+                .unload(&p.session_id)
+                .map_err(persistence_rpc_error)?
+        {
+            backend
+                .release_session_lock(&p.session_id)
+                .map_err(persistence_rpc_error)?;
+        }
+    }
+    result
 }
 
 async fn spawn_bridge_turn(
@@ -1635,12 +1683,7 @@ async fn spawn_bridge_turn(
     let session = if input.is_some() {
         turn_session(&state, session_id)?
     } else {
-        // A failed resume must not create an empty session or reserve its ID.
-        check_parent_session_target(&state, &session_id)?;
-        let session = sessions_service(&state)?.get(&session_id).ok_or_else(|| {
-            let err = mizar_agent_loop::AgentError::not_recoverable(session_id);
-            RpcError::app(-32006, err.to_string())
-        })?;
+        let session = require_session(sessions_service(&state)?.as_ref(), &session_id)?;
         check_parent_session(&session.header())?;
         session
     };

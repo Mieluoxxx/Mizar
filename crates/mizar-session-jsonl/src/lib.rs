@@ -331,6 +331,14 @@ impl SessionPersistence for JsonlSessionPersistence {
         })
     }
 
+    fn acquire_session_lock(&self, session_id: &str) -> PersistenceResult<bool> {
+        validate_session_id(session_id)?;
+        self.request_sync(|reply| WriteCmd::AcquireLock {
+            session_id: session_id.to_string(),
+            reply,
+        })
+    }
+
     fn release_session_lock(&self, session_id: &str) -> PersistenceResult<()> {
         validate_session_id(session_id)?;
         self.request_sync(|reply| WriteCmd::ReleaseLock {
