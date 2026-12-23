@@ -80,33 +80,53 @@ struct FuzzyView {
 }
 
 impl FuzzyView {
-    fn new(content: &str) -> Self {
+    fn new(content: &str) -> Result<Self, &'static str> {
         let mut text = String::with_capacity(content.len());
         let mut changes = Vec::new();
         let mut offset = 0;
+        let mut mapped = String::new();
         for line in content.split_inclusive('\n') {
             let body = line.strip_suffix('\n').unwrap_or(line);
-            let trimmed = body.trim_end();
-            for (i, cluster) in trimmed.grapheme_indices(true) {
-                let start = text.len();
-                if cluster.is_ascii() {
-                    text.push_str(cluster);
-                } else {
-                    text.extend(cluster.nfkc().map(map_fuzzy_char));
-                    if &text[start..] != cluster {
-                        changes.push((start..text.len(), offset + i + cluster.len()));
-                    }
+            let normalized = normalize_for_fuzzy_match(body);
+            let line_start = text.len();
+            text.push_str(&normalized);
+            let mut cursor = 0;
+            let mut clusters = body.grapheme_indices(true);
+            while let Some((i, cluster)) = clusters.next() {
+                if cursor == normalized.len() {
+                    changes.push((text.len()..text.len(), offset + body.len()));
+                    break;
                 }
-            }
-            if body.len() != trimmed.len() {
-                changes.push((text.len()..text.len(), offset + body.len()));
+                if cluster.is_ascii() && normalized[cursor..].starts_with(cluster) {
+                    cursor += cluster.len();
+                    continue;
+                }
+                // Compatibility normalization can compose adjacent graphemes
+                // (e.g. Hangul jamo). Only split at a prefix of the whole line.
+                let mut end = i + cluster.len();
+                loop {
+                    mapped.clear();
+                    mapped.extend(body[i..end].nfkc().map(map_fuzzy_char));
+                    if normalized[cursor..].starts_with(&mapped) {
+                        break;
+                    }
+                    let (next, part) = clusters.next().ok_or(
+                        "Cannot map the fuzzy match safely. Provide the exact original text.",
+                    )?;
+                    end = next + part.len();
+                }
+                let start = line_start + cursor;
+                if mapped != body[i..end] {
+                    changes.push((start..start + mapped.len(), offset + end));
+                }
+                cursor += mapped.len();
             }
             if line.ends_with('\n') {
                 text.push('\n');
             }
             offset += line.len();
         }
-        Self { text, changes }
+        Ok(Self { text, changes })
     }
 
     fn original_offset(&self, pos: usize, is_start: bool) -> Result<usize, String> {
@@ -351,7 +371,10 @@ pub fn apply_edits_to_normalized_content(
         let (first, space, view, len) = if let Some((first, _)) = hits.next() {
             (first, normalized_content, None, edit.old_text.len())
         } else {
-            let view = fuzzy_view.get_or_insert_with(|| FuzzyView::new(normalized_content));
+            let view = fuzzy_view
+                .get_or_insert_with(|| FuzzyView::new(normalized_content))
+                .as_ref()
+                .map_err(|err| *err)?;
             needle = normalize_for_fuzzy_match(&edit.old_text);
             if needle.is_empty() {
                 return Err(empty_err(i));
@@ -360,7 +383,7 @@ pub fn apply_edits_to_normalized_content(
             let Some((first, _)) = hits.next() else {
                 return Err(not_found_err(i, &edit.old_text));
             };
-            (first, view.text.as_str(), Some(&*view), needle.len())
+            (first, view.text.as_str(), Some(view), needle.len())
         };
         if !edit.replace_all
             && let Some((second, _)) = hits.next()
@@ -369,10 +392,17 @@ pub fn apply_edits_to_normalized_content(
         }
         for idx in std::iter::once(first).chain(hits.map(|(idx, _)| idx)) {
             let (start, end) = if let Some(view) = view {
-                (
-                    view.original_offset(idx, true)?,
-                    view.original_offset(idx + len, false)?,
-                )
+                let start = view.original_offset(idx, true)?;
+                let mut end = view.original_offset(idx + len, false)?;
+                // Only consume trailing spaces explicitly present in oldText.
+                let trimmed = edit
+                    .old_text
+                    .trim_end_matches(|c: char| c != '\n' && c.is_whitespace());
+                let suffix = &edit.old_text[trimmed.len()..];
+                if normalized_content[end..].starts_with(suffix) {
+                    end += suffix.len();
+                }
+                (start, end)
             } else {
                 (idx, idx + len)
             };
