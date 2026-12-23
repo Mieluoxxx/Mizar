@@ -414,7 +414,10 @@ impl DirectoryIndex {
             }
         });
         if let Some(cwd) = query.cwd.as_deref() {
-            let canon = canonicalize_cwd(cwd);
+            let mut stable_cwd = cwd.to_owned();
+            crate::stabilize_cwd(&mut stable_cwd)?;
+            let canon = canonicalize_cwd(&stable_cwd);
+            let legacy_canon = (stable_cwd != cwd).then(|| canonicalize_cwd(cwd));
             let mut matches = HashMap::new();
             by_id.retain(|_, (h, in_target)| {
                 let raw = h.cwd.as_deref().unwrap_or_default();
@@ -422,12 +425,17 @@ impl DirectoryIndex {
                     return raw.is_empty();
                 }
                 // Legacy relative paths have no stable base outside the original bucket.
-                if !*in_target && Path::new(raw).is_relative() {
-                    return false;
-                }
+                let expected = if Path::new(raw).is_relative() {
+                    if !*in_target {
+                        return false;
+                    }
+                    legacy_canon.as_ref().unwrap_or(&canon)
+                } else {
+                    &canon
+                };
                 *matches
                     .entry(raw.to_owned())
-                    .or_insert_with(|| canonicalize_cwd(raw) == canon)
+                    .or_insert_with(|| canonicalize_cwd(raw) == *expected)
             });
         }
         let mut headers: Vec<_> = by_id.into_values().map(|(header, _)| header).collect();
