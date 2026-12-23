@@ -539,11 +539,6 @@ impl SkillRegistry {
                 }
                 winners.insert(name, entry);
             }
-            let shadowed_arc: Arc<[ShadowedSkill]> = shadowed.clone().into();
-            *self
-                .shadowed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = shadowed;
 
             let mut summaries: Vec<_> = winners
                 .values()
@@ -556,6 +551,11 @@ impl SkillRegistry {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
+            shadowed.retain(|entry| !disabled.contains(&entry.name));
+            *self
+                .shadowed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = shadowed.clone();
             let filtered_summaries = if disabled.is_empty() {
                 summaries.clone()
             } else {
@@ -570,7 +570,7 @@ impl SkillRegistry {
                 providers: observations,
                 summaries,
                 filtered_summaries,
-                shadowed: shadowed_arc,
+                shadowed: shadowed.into(),
             });
             let current = if complete {
                 self.catalog
@@ -615,7 +615,10 @@ impl SkillRegistry {
         options: SkillLookupOptions,
     ) -> (Vec<SkillSummary>, Vec<ShadowedSkill>) {
         let (collected, _) = self.collect(&options).await;
-        (collected.summaries.to_vec(), collected.shadowed.to_vec())
+        (
+            collected.filtered_summaries.to_vec(),
+            collected.shadowed.to_vec(),
+        )
     }
 
     pub async fn get(

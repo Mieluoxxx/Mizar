@@ -69,6 +69,18 @@ pub struct PendingSettingsModelPick {
     pub save_path_hint: String,
 }
 
+impl PendingSettingsModelPick {
+    pub fn refresh_settings(&mut self, new_items: Vec<SettingEntry>) {
+        crate::overlay::refresh_settings_items(
+            &mut self.items,
+            &self.query,
+            &mut self.active_tab,
+            &mut self.selected,
+            new_items,
+        );
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppAction {
     None,

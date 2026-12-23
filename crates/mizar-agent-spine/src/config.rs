@@ -59,6 +59,8 @@ pub struct LoadedMizarConfig {
     pub router: RouterConfig,
     pub loaded_files: Vec<PathBuf>,
     pub settings_errors: Vec<String>,
+    #[cfg(feature = "router")]
+    pub models_errors: Vec<String>,
     pub errors: Vec<String>,
 }
 
@@ -238,7 +240,10 @@ fn load_config_layers(
                     out.loaded_files.push(models_path);
                 }
                 Ok(None) => {}
-                Err(err) => out.errors.push(err),
+                Err(err) => {
+                    out.models_errors.push(err.clone());
+                    out.errors.push(err);
+                }
             }
         }
     }

@@ -169,6 +169,9 @@ pub(crate) async fn start_runtime(
 
         let mut skills_cfg = SkillsConfig::new(&workspace);
         skills_cfg.include_user_roots = !cfg.isolated;
+        if let Some(skills) = &host.loaded.settings.skills {
+            skills_cfg.disabled.clone_from(&skills.disabled);
+        }
         mount_plugin(&app, "SkillsPlugin", SkillsPlugin, skills_cfg)?;
 
         let mut instructions_cfg = InstructionsConfig::new(&workspace);
