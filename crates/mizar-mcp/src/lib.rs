@@ -179,23 +179,22 @@ fn evaluate_project_trust(
     status
 }
 
-fn check_and_disable_untrusted_project_entries(
+// Keep blocked entries for settings and status reporting, but never reserve their
+// names or publish pending namespaces before the workspace has been approved.
+fn take_untrusted_project_entries(
     workspace: &Path,
-    entries: &mut [LoadedMcpEntry],
+    entries: &mut Vec<LoadedMcpEntry>,
     project_bytes: Option<&(PathBuf, Vec<u8>)>,
     trust_files_provider: Option<&TrustFilesCallback>,
-) {
-    if !entries.iter().any(|e| e.origin == McpConfigOrigin::Project) {
-        return;
+) -> Vec<LoadedMcpEntry> {
+    if !entries.iter().any(|e| e.origin == McpConfigOrigin::Project)
+        || evaluate_project_trust(workspace, project_bytes, trust_files_provider).is_allowed()
+    {
+        return Vec::new();
     }
-    let trust = evaluate_project_trust(workspace, project_bytes, trust_files_provider);
-    if !trust.is_allowed() {
-        for entry in entries.iter_mut() {
-            if entry.origin == McpConfigOrigin::Project {
-                entry.config.enabled = false;
-            }
-        }
-    }
+    entries
+        .extract_if(.., |entry| entry.origin == McpConfigOrigin::Project)
+        .collect()
 }
 
 impl Default for McpPluginConfig {
@@ -818,7 +817,7 @@ impl McpManager {
                 config_errors,
             });
         }
-        check_and_disable_untrusted_project_entries(
+        let blocked = take_untrusted_project_entries(
             &self.workspace,
             &mut loaded.entries,
             project_bytes.as_ref(),
@@ -842,6 +841,7 @@ impl McpManager {
             .await;
         self.reserve_source(PRIMARY_MCP_SOURCE, &mut loaded.entries)
             .map_err(|e| e.to_string())?;
+        loaded.entries.extend(blocked);
         *self.config.lock().unwrap() = loaded;
         self.sync_indirect_catalog_state();
         let entries = self.config.lock().unwrap().entries.clone();
@@ -872,15 +872,19 @@ impl McpManager {
             return;
         }
         let revoked: Vec<LoadedMcpEntry> = {
-            let mut config = self.config.lock().unwrap();
-            let mut out = Vec::new();
-            for entry in &mut config.entries {
-                if entry.origin == McpConfigOrigin::Project && entry.config.enabled {
-                    entry.config.enabled = false;
-                    out.push(entry.clone());
-                }
-            }
-            out
+            let config = self.config.lock().unwrap();
+            let owners = self.server_owners.lock().unwrap();
+            config
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.origin == McpConfigOrigin::Project
+                        && owners
+                            .get(&entry.name)
+                            .is_some_and(|owner| owner == PRIMARY_MCP_SOURCE)
+                })
+                .cloned()
+                .collect()
         };
         if revoked.is_empty() {
             return;
@@ -1046,7 +1050,6 @@ impl McpManager {
                 if owners
                     .get(&entry.name)
                     .is_some_and(|owner| owner != source_id)
-                    || (entry.config.enabled && !owners.contains_key(&entry.name))
                 {
                     continue;
                 }
@@ -1054,13 +1057,20 @@ impl McpManager {
                     && enforce_project_trust
                     && entry.origin == McpConfigOrigin::Project
                     && let Some(ref trust) = project_trust
-                    && !trust.is_allowed()
+                    && (!trust.is_allowed() || !owners.contains_key(&entry.name))
                 {
-                    let msg = format!(
-                        "project MCP server `{}` blocked: workspace is {} (approve project trust first)",
-                        entry.name,
-                        trust.label()
-                    );
+                    let msg = if trust.is_allowed() {
+                        format!(
+                            "project MCP server `{}` needs reload after workspace approval",
+                            entry.name
+                        )
+                    } else {
+                        format!(
+                            "project MCP server `{}` blocked: workspace is {} (approve project trust first)",
+                            entry.name,
+                            trust.label()
+                        )
+                    };
                     self.logger().warn(msg.clone());
                     blocked_names.push(entry.name.clone());
                     st.insert(
@@ -1076,6 +1086,9 @@ impl McpManager {
                         },
                     );
                     st_owners.insert(entry.name.clone(), source_id.to_string());
+                    continue;
+                }
+                if entry.config.enabled && !owners.contains_key(&entry.name) {
                     continue;
                 }
                 let state = if entry.config.enabled {
@@ -1102,16 +1115,6 @@ impl McpManager {
             }
         }
         if !blocked_names.is_empty() {
-            if source_id == PRIMARY_MCP_SOURCE {
-                let mut config = self.config.lock().unwrap();
-                for entry in &mut config.entries {
-                    if entry.origin == McpConfigOrigin::Project
-                        && blocked_names.contains(&entry.name)
-                    {
-                        entry.config.enabled = false;
-                    }
-                }
-            }
             let removed_pubs: Vec<(String, _)> = {
                 let mut pubs = self.publishers.lock().unwrap();
                 let mut owners = self.server_owners.lock().unwrap();
@@ -1923,7 +1926,7 @@ impl Service for McpManager {
         for error in loaded.errors.drain(..) {
             ctx.logger_named("mcp").error(error);
         }
-        check_and_disable_untrusted_project_entries(
+        let blocked = take_untrusted_project_entries(
             &workspace,
             &mut loaded.entries,
             project_bytes.as_ref(),
@@ -1947,6 +1950,7 @@ impl Service for McpManager {
             loaded.entries.iter().filter(|e| e.config.enabled),
             &assigned_namespaces,
         )));
+        loaded.entries.extend(blocked);
         Ok(Arc::new(Self {
             ctx: ctx.clone(),
             publishers: Mutex::new(publishers),

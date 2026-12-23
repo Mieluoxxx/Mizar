@@ -828,7 +828,7 @@ flowchart TD
   11. 启动非隔离 Bridge 后在项目设置中新增一个 `plugins.extraPaths` 路径，批准后调用 `plugins.reload`。再将设置改成无效 JSON 并重载，最后恢复有效设置、移除路径并重载。
   12. 使用延迟握手的 Direct MCP，分别在握手期间关闭标准输入、发送 `runtime.shutdown` 和保持连接等待正常就绪。
   13. 配置两个提供资源的 HTTP MCP，按名称排序让全局服务先响应、项目服务后响应。让模型调用 `list_mcp_resources`，分别在等待全局服务和等待项目服务时执行 `trust.revoke`，检查服务请求记录并再次列出资源。两轮之间重新批准并重载。
-  14. 等待 `subagent.spawn` 创建的子会话完成首轮，以子会话 ID 分别调用 `turn.run`、`turn.resume`、`turn.steer` 和 `turn.followup`。复用原会话目录重启 Bridge，重复这四次调用，再用子会话 ID 调用 `session.create`。在父会话上执行 `turn.run`，分别用其他会话和所属父会话调用 `subagent.send`。
+  14. 等待 `subagent.spawn` 创建的子会话完成首轮，以子会话 ID 分别调用 `turn.run`、`turn.resume`、`turn.steer` 和 `turn.followup`。再用该子会话 ID 分别创建一次性和周期提醒，在父会话上创建一秒后到期的提醒。复用原会话目录重启 Bridge，重复这四次调用，再用子会话 ID 调用 `session.create`。在父会话上执行 `turn.run`，分别用其他会话和所属父会话调用 `subagent.send`。
 - **验收**：
   1. `mcp.add/disable/enable/remove` 原子更新对应作用域 `mcp.json` 且不丢失未知字段；未授权时 `mcp.probe` 返回结构化 `status: "failed"` 且不启动项目进程，`trust.approve` 后 `mcp.probe` 返回结构化 `toolsCount` 与 `status: "ok"` 且不污染 `stdout`。
   2. 非隔离下 `trust.approve` 后 `mcp.reload` 与 `plugins.reload` 成功挂载项目 MCP 与项目插件；`trust.revoke` 返回 `revoked: true` 并同步注销已挂载的项目工具、hooks 与项目 MCP（不影响全局/程序化源）；`--isolated` 下写全局 MCP、软链逃逸写入与 `trust.approve/revoke` 均被拒绝（`rpc.forbidden`，`retryable: false`），`mcp.probe` 返回空列表。
@@ -843,14 +843,14 @@ flowchart TD
   11. 无需重启即可挂载已批准的新插件。设置解析失败时返回明确错误，`plugins.status` 仍保留原快照。移除路径并重载后插件消失。
   12. 输入关闭或收到停机请求时不等待慢速握手结束，不恢复会话唤醒也不发送 `bridge.ready`。停机请求收到 `ok: true`。正常启动仍在 Direct 工具就绪后发送 `bridge.ready`。
   13. 等待全局服务时撤销，客户端不会再向项目服务发出资源请求。等待项目服务时撤销，客户端中止请求。两种情况下全局服务都仍可独立列出资源。
-  14. 重启前后四个回合请求均返回 `rpc.forbidden`，没有新消息入队或新回合启动。用已归档的子会话 ID 创建会话也返回 `rpc.forbidden`，原存档不变。父会话可正常运行，其他会话发送时收到 `rpc.not_found`，所属父会话发送成功并收到子会话第二轮的报告。
+  14. 重启前后四个回合请求均返回 `rpc.forbidden`，没有新消息入队或新回合启动。向子会话创建提醒返回 `rpc.not_found`，只有父会话收到自己的提醒。用已归档的子会话 ID 创建会话也返回 `rpc.forbidden`，原存档不变。父会话可正常运行，其他会话发送时收到 `rpc.not_found`，所属父会话发送成功并收到子会话第二轮的报告。
 
 ## S55. `/settings` 分页签、`defaultModel`、三类热开关与隔离重载（Computer Use + Agent）
 
 - **前置**：准备独立 `MIZAR_HOME` 与临时工作区；全局配置含默认 `defaultProvider/defaultModel`、`skills.disabled`（含带首尾空白的技能名）、`plugins.disabledPlugins` 及一个全局 MCP / 插件；项目配置含可覆写的 `defaultModel`、项目插件 `plugins.extraPaths` 与 `plugins.includeGlobalPlugins: true`。
 - **操作**：
   1. 启动交互式 TUI，打开 `/settings`，在「运行 / MCP / Skills / 插件」页签间切换；在过滤输入非空时选中 `defaultModel` 并按 `Delete` 重置；随后执行 `/new`；在 `--mock` 下重复 `/new`。
-  2. 保持 `/settings` 的 `MCP` 页签打开（同时关闭侧栏），切换一个启用/禁用的 MCP 服务并等待后台重载完成；另外在未信任项目中禁用一个项目 MCP，再观察启用一个未信任项目间接 MCP 时 `codemode` 内 `api()` 的返回。
+  2. 保持 `/settings` 的 `MCP` 页签打开（同时关闭侧栏），切换一个启用/禁用的 MCP 服务并等待后台重载完成；在未信任项目中准备两个 MCP，一个开启，一个关闭。切换已开启的服务并检查磁盘配置，重新开启后检查状态、进程记录和 `codemode` 内的工具目录。
   3. 尝试在项目层启用全局已禁用的技能（即使全局配置带空格）与全局已禁用的插件；在损坏全局 `settings.json` 后尝试切换项目插件；在只剩一个技能的恢复历史会话中禁用该技能并重启恢复。
   4. 以 `--isolated` 启动（项目配置设 `plugins.includeGlobalPlugins: true` 且包含项目级 `plugins.extraPaths`），执行 `/reload` 并检查插件列表与信任状态。
   5. 禁用内置 `skills` 与 `plugins` 模块，在全局配置中禁用一个技能和一个 Agent Plugin。执行 `/reload`，然后从设置重新启用两个模块。再试一次，在同一次 `/reload` 中更新禁用名单并重新启用模块。
@@ -859,7 +859,7 @@ flowchart TD
   8. 全局与项目各禁用一个技能，留一个可用技能。分别以普通和 `--isolated` 模式启动 `mizar bridge --tools-mode coding`，对照 `skills.list` 和本地模型收到的技能目录。
 - **验收**：
   1. 「插件」页签保留全部 11 个可选内置模块开关与 Agent Plugins 开关；`Delete` 在非空过滤下可直接清除 `defaultModel`，清空后回显并应用全局继承默认值而非旧值或错误空白；`--mock` 下 `/new` 保持 `mock-v1` 模型 ID。
-  2. MCP 后台重载完成后，即使侧栏关闭，打开的 `/settings` 也会自动同步最新连接状态与开关；未信任项目禁用项标记为 `Disabled` 而非连接失败，启用且未信任的间接 MCP 立即发布终态错误而非一直处于 `connecting`。
+  2. MCP 后台重载完成后，即使侧栏关闭，打开的 `/settings` 也会自动同步最新连接状态与开关；未信任项目的开启项显示 ON 和授权失败原因，关闭项显示 OFF 和 `Disabled`。切换一次就能将 `enabled: false` 写入项目配置。重新开启后仍提示需要授权，不启动进程，工具目录中没有该服务的待连接命名空间。
   3. 全局禁用的技能（含首尾空白规范化）和插件不可在项目层重新启用；`settings.json` 解析失败时保留当前插件管理器状态并回滚开关与告警；恢复历史会话中最后一个技能被禁用时仍会发送空目录替换通知。
   4. `--isolated` 下 `/reload` 不会加载个人全局插件或全局 `extraPaths`；项目层 `plugins.extraPaths` 统一按项目来源参与信任门控。
   5. 两种重新启用方式下，禁用的技能和插件开关均为关闭状态，模型目录不列出该技能，插件未挂载。
