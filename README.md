@@ -27,7 +27,7 @@
 
 ---
 
-**Mizar** is a **34-crate Rust workspace** (`29` runtime/plugin crates + `5` pure core crates) powered by the [`cordis`](docs/cordis-paradigm.md) plugin microkernel ([`arXiv:2608.25512`](https://arxiv.org/abs/2608.25512)). A single `mizar` binary serves four first-class execution modes over the same routing, context-engineering, tool-execution, and JSONL persistence spine.
+**Mizar** is a **39-crate Rust workspace** (`34` runtime/plugin crates + `5` pure core crates) powered by the [`cordis`](docs/cordis-paradigm.md) plugin microkernel ([`arXiv:2608.25512`](https://arxiv.org/abs/2608.25512)). A single `mizar` binary serves four first-class execution modes over the same routing, context-engineering, tool-execution, and JSONL persistence spine.
 
 ## One Runtime, Four Modes
 
@@ -117,13 +117,13 @@ cargo run -p mizar-tui --bin mizar -- --mock --read-only
 
 ## Workspace Architecture
 
-Mizar enforces two strict compile-time dependency firewalls across its **34 crates**:
+Mizar enforces two strict compile-time dependency firewalls across its **39 crates**:
 
 | Layer | Crates | Role |
 | :--- | :--- | :--- |
-| **L1 · Hosts & Spine** (`5`) | `mizar-tui`, `mizar-bridge`, `mizar-acp`, `mizar-client`, `mizar-agent-spine` | Binary CLI (`exec`/`bridge`/`acp`), terminal-free embeddable runtimes, and `spinePlugins` controller (6 Cargo features) |
+| **L1 · Hosts & Spine** (`5`) | `mizar-tui`, `mizar-bridge`, `mizar-acp`, `mizar-client`, `mizar-agent-spine` | Binary CLI (`exec`/`bridge`/`acp`), terminal-free embeddable runtimes, and `spinePlugins` controller |
 | **L2 · Loop, Trace & Storage** (`4`) | `mizar-agent-loop`, `mizar-trajectory`, `mizar-session-jsonl`, `mizar-session-title` | Streaming agent loop, trajectory profiler + `RepeatToolGuard`, JSONL + `flock` persistence, async titles |
-| **L3 · Tools, Jobs & Context** (`8`) | `mizar-tools-coding`, `mizar-jobs`, `mizar-tool-search`, `mizar-codemode`, `mizar-mcp`, `mizar-skills`, `mizar-instructions`, `mizar-handoff` | Protected built-in `codemode` sandbox plus hot-toggleable coding tools, background jobs, MCP, skills, instructions & handoff |
+| **L3 · Tools, Jobs, Plugins & Context** (`13`) | `mizar-tools-coding`, `mizar-jobs`, `mizar-tool-search`, `mizar-codemode`, `mizar-mcp`, `mizar-skills`, `mizar-instructions`, `mizar-model-prompts`, `mizar-hooks`, `mizar-plugins`, `mizar-subagent`, `mizar-schedule`, `mizar-handoff` | Protected built-in `codemode` & `handoff`, coding tools, background jobs, MCP, skills, instructions, model prompts, external hooks, Agent Plugins (incl. QuickJS), subagents & schedules |
 | **L4 · Core Services & LLM** (`11`) | `mizar-llm`, `mizar-session`, `mizar-system-prompt`, `mizar-tools`, `mizar-llm-{http,retry,router,completions,responses,messages,mock}` | Core service traits, shared HTTP/SSE transport, multi-provider router, and protocol adapters |
 | **L5 · Microkernel** (`1`) | `cordis` | `Context`, `Fiber` lifecycle FSM, LIFO `ctx.effect`, `isolate` realms, and 5 event dispatch modes |
 | **Pure Core Island** (`5`) | `mizar-client-core`, `mizar-tui-ui`, `mizar-trajectory-core`, `mizar-image`, `mizar-llm-types` | Zero async/heavy runtime dependencies (`tokio`, `cordis`, `reqwest`, `rquickjs` forbidden) |
@@ -138,7 +138,7 @@ Mizar enforces two strict compile-time dependency firewalls across its **34 crat
   pnpm --dir site dev
   ```
 - **Architecture & Guides**:
-  - [`docs/plugins.md`](docs/plugins.md) — Complete 34-crate manifest, service contracts & config reference
+  - [`docs/plugins.md`](docs/plugins.md) — Complete 39-crate manifest, service contracts & config reference
   - [`docs/cordis-paradigm.md`](docs/cordis-paradigm.md) — Cordis formal invariants (`arXiv:2608.25512`) & source mapping
   - [`docs/plugin-development.md`](docs/plugin-development.md) — Native Rust Cordis plugin authoring & replacement guide
   - [`docs/background-jobs.md`](docs/background-jobs.md) — Session-scoped background job runtime design

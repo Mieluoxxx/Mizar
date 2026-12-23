@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cordis::{Cleanup, Context};
+use cordis::Cleanup;
 use mizar_tools::{
     ToolAnnotations, ToolDefinition, ToolExecutionMode, ToolExposure, ToolOutput, ToolRuntime,
 };
@@ -122,7 +122,6 @@ fn resolve_validate_target(
 }
 
 pub fn register_plugin_manage_tool(
-    ctx: &Context,
     tools_rt: Arc<ToolRuntime>,
     mgr: Arc<PluginManager>,
 ) -> Result<Cleanup, String> {
@@ -130,6 +129,7 @@ pub fn register_plugin_manage_tool(
         "Manage Mizar Agent Plugins bundles (including self-written QuickJS runtime plugins using `entry: \"index.js\"` with `export default {{ tools?: [...], events?: {{...}} }}`). Actions: list, validate (dry-run manifest and JS syntax/schema), enable, disable, reload. Supported JS events: {}.",
         ALLOWED_JS_EVENTS.join(", ")
     );
+    let tools_rt_for_exec = Arc::clone(&tools_rt);
     let def = ToolDefinition::async_rich_tool(
         PLUGIN_MANAGE_TOOL_NAME,
         description,
@@ -152,9 +152,27 @@ pub fn register_plugin_manage_tool(
             },
             "required": ["action"]
         }),
-        move |args, _call_ctx| {
+        move |args, call_ctx| {
             let mgr = Arc::clone(&mgr);
+            let tools_rt_for_exec = Arc::clone(&tools_rt_for_exec);
             async move {
+                let host_ws = mgr.workspace();
+                let canon_host =
+                    std::fs::canonicalize(&host_ws).unwrap_or_else(|_| host_ws.clone());
+                if let Some(sid) = call_ctx.exec.session_id.as_deref()
+                    && let Some(cfg) = tools_rt_for_exec.session_config(sid)
+                    && let Some(cwd) = cfg.cwd.as_ref()
+                {
+                    let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.clone());
+                    if canon_cwd != canon_host {
+                        return Err(format!(
+                            "plugin_manage refused: session workspace `{}` does not match host workspace `{}`",
+                            canon_cwd.display(),
+                            canon_host.display()
+                        )
+                        .into());
+                    }
+                }
                 let action = args
                     .get("action")
                     .and_then(Value::as_str)
@@ -242,9 +260,9 @@ pub fn register_plugin_manage_tool(
     .with_default_active(true)
     .with_execution_mode(ToolExecutionMode::Sequential)
     .with_annotations(ToolAnnotations::default())
+    .with_read_only_with(|args| args.get("action").and_then(Value::as_str) == Some("list"))
     .with_prompt_snippet("List, validate, enable, disable, or hot-reload Mizar plugins");
 
-    let _ = ctx;
     tools_rt
         .register_stable_loadout(def)
         .map_err(|e| format!("register `{PLUGIN_MANAGE_TOOL_NAME}` failed: {e}"))

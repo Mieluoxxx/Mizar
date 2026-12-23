@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use cordis::{BoxFuture, Cleanup, Context, CordisError, Fiber, Inject, Service};
@@ -14,6 +15,7 @@ use crate::manifest::{
 };
 
 pub const SERVICE_PLUGINS: &str = "plugins";
+pub const EVENT_PLUGINS_CONFIG_CHANGED: &str = "plugins/config-changed";
 
 #[derive(Debug, Clone)]
 pub struct ShadowedSkillReport {
@@ -52,8 +54,48 @@ struct PreparedBundle {
     bundle: DiscoveredBundle,
     filter: PluginComponentFilter,
     trusted: bool,
-    authorized_workspace: Option<std::path::PathBuf>,
+    authorized_workspace: Option<PathBuf>,
     expected_js_digest: Option<String>,
+    approved_digests: BTreeMap<String, String>,
+    workspace_trust_files: Vec<PathBuf>,
+}
+
+fn verify_project_files_digest(item: &PreparedBundle, files: &[PathBuf]) -> Result<(), String> {
+    if item.bundle.origin != PluginOrigin::Project {
+        return Ok(());
+    }
+    let Some(canon_root) = item.authorized_workspace.as_deref() else {
+        return Err("missing authorized workspace for project plugin".to_string());
+    };
+    if !ProjectTrustStore::from_env()
+        .check(canon_root, &item.workspace_trust_files)
+        .is_allowed()
+    {
+        return Err(
+            "workspace trust revoked or modified; re-run `mizar trust approve`".to_string(),
+        );
+    }
+    for path in files {
+        let canon = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let rel = canon
+            .strip_prefix(canon_root)
+            .unwrap_or(&canon)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let Some(expected) = item.approved_digests.get(&rel) else {
+            return Err(format!(
+                "missing approved SHA-256 digest for `{rel}` (re-run `mizar trust approve`)"
+            ));
+        };
+        let bytes = std::fs::read(&canon).map_err(|e| format!("{}: {e}", canon.display()))?;
+        let actual = mizar_tools::sha256_hex(&bytes);
+        if actual != *expected {
+            return Err(format!(
+                "SHA-256 mismatch for `{rel}` (re-run `mizar trust approve`)"
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn run_cleanups(cleanups: Vec<Cleanup>) {
@@ -70,6 +112,7 @@ pub struct PluginManager {
     config: Mutex<PluginsConfig>,
     snapshot: Mutex<PluginSnapshot>,
     mounted_fibers: Mutex<Vec<Fiber>>,
+    manage_tool_cleanup: AsyncMutex<Option<Cleanup>>,
     op_lock: AsyncMutex<()>,
 }
 
@@ -100,14 +143,15 @@ impl PluginManager {
             *self
                 .config
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = cfg;
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = cfg.clone();
+            self.ctx.emit(EVENT_PLUGINS_CONFIG_CHANGED, cfg);
         }
         self.teardown_mounted().await;
         self.mount_all(&self.ctx).await;
         self.snapshot()
     }
 
-    pub fn workspace(&self) -> std::path::PathBuf {
+    pub fn workspace(&self) -> PathBuf {
         self.config
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -115,11 +159,27 @@ impl PluginManager {
             .clone()
     }
 
+    async fn sync_manage_tool(self: &Arc<Self>, enabled: bool) {
+        let mut slot = self.manage_tool_cleanup.lock().await;
+        if enabled {
+            if slot.is_none()
+                && let Ok(tools_rt) = self.ctx.service::<mizar_tools::ToolRuntime>("tools")
+            {
+                match crate::tool::register_plugin_manage_tool(tools_rt, Arc::clone(self)) {
+                    Ok(cleanup) => *slot = Some(cleanup),
+                    Err(err) => self.ctx.logger_named("plugins").error(err),
+                }
+            }
+        } else if let Some(cleanup) = slot.take() {
+            run_cleanups(vec![cleanup]).await;
+        }
+    }
+
     pub(crate) async fn set_plugin_enabled_transactional(
         self: &Arc<Self>,
         id: &str,
         enabled: bool,
-        persist: impl FnOnce(&std::path::Path) -> Result<(), String>,
+        persist: impl FnOnce(&Path) -> Result<(), String>,
     ) -> Result<PluginSnapshot, String> {
         let _guard = self.op_lock.lock().await;
         let exists = self
@@ -152,7 +212,7 @@ impl PluginManager {
         if let Some(path) = settings_path {
             persist(&path)?;
         }
-        {
+        let next_cfg = {
             let mut cfg = self
                 .config
                 .lock()
@@ -163,7 +223,9 @@ impl PluginManager {
             }
             cfg.disabled_plugins.sort();
             cfg.disabled_plugins.dedup();
-        }
+            cfg.clone()
+        };
+        self.ctx.emit(EVENT_PLUGINS_CONFIG_CHANGED, next_cfg);
         self.teardown_mounted().await;
         self.mount_all(&self.ctx).await;
         Ok(self.snapshot())
@@ -292,11 +354,15 @@ impl PluginManager {
                 entry_status.errors.push(msg);
             }
 
-            let (authorized_workspace, expected_js_digest) = match bundle.origin {
-                PluginOrigin::Project => {
-                    let canon_root = mizar_tools::trust::canonical_project_root(&cfg.workspace);
-                    let digest = match (&trust_status, &bundle.js_entry) {
-                        (TrustStatus::Trusted(rec), Some(js_entry)) => {
+            let (authorized_workspace, expected_js_digest, approved_digests, workspace_trust_files) =
+                match bundle.origin {
+                    PluginOrigin::Project => {
+                        let canon_root = mizar_tools::trust::canonical_project_root(&cfg.workspace);
+                        let approved = match &trust_status {
+                            TrustStatus::Trusted(rec) => rec.approved_digests.clone(),
+                            _ => BTreeMap::new(),
+                        };
+                        let digest = bundle.js_entry.as_ref().and_then(|js_entry| {
                             let canon_entry = std::fs::canonicalize(js_entry)
                                 .unwrap_or_else(|_| js_entry.clone());
                             let rel = canon_entry
@@ -304,14 +370,14 @@ impl PluginManager {
                                 .unwrap_or(&canon_entry)
                                 .to_string_lossy()
                                 .replace('\\', "/");
-                            rec.approved_digests.get(&rel).cloned()
-                        }
-                        _ => None,
-                    };
-                    (Some(canon_root), digest)
-                }
-                PluginOrigin::Global | PluginOrigin::Configured => (None, None),
-            };
+                            approved.get(&rel).cloned()
+                        });
+                        (Some(canon_root), digest, approved, trust_files.clone())
+                    }
+                    PluginOrigin::Global | PluginOrigin::Configured => {
+                        (None, None, BTreeMap::new(), Vec::new())
+                    }
+                };
             statuses.push(entry_status);
             prepared.push(PreparedBundle {
                 bundle,
@@ -319,6 +385,8 @@ impl PluginManager {
                 trusted,
                 authorized_workspace,
                 expected_js_digest,
+                approved_digests,
+                workspace_trust_files,
             });
         }
 
@@ -339,6 +407,7 @@ impl PluginManager {
             .snapshot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = base_snapshot;
+        self.sync_manage_tool(cfg.enabled).await;
         if !cfg.enabled || prepared.is_empty() {
             return;
         }
@@ -462,6 +531,17 @@ impl PluginManager {
                                 McpConfigOrigin::Global
                             }
                         };
+                        if let Err(err) =
+                            verify_project_files_digest(item, std::slice::from_ref(mcp_file))
+                        {
+                            let msg = format!("mcp: {err}");
+                            log.error(format!(
+                                "plugin `{}` mcp trust error: {err}",
+                                item.bundle.id
+                            ));
+                            mgr.update_entry(&item.bundle.id, |e| e.errors.push(msg));
+                            continue;
+                        }
                         match load_mcp_file(mcp_file, &item.bundle.id, mcp_origin) {
                             Ok(entries) if !entries.is_empty() => {
                                 let names: Vec<String> =
@@ -541,11 +621,35 @@ impl PluginManager {
                         if !item.filter.hooks.unwrap_or(true) || !item.trusted {
                             continue;
                         }
+                        if let Err(err) =
+                            verify_project_files_digest(item, std::slice::from_ref(hooks_file))
+                        {
+                            let msg = format!("hooks: {err}");
+                            log.error(format!(
+                                "plugin `{}` hooks trust error: {err}",
+                                item.bundle.id
+                            ));
+                            mgr.update_entry(&item.bundle.id, |e| e.errors.push(msg));
+                            continue;
+                        }
                         match (
                             parse_hooks_manifest(hooks_file),
                             resolve_plugin_data_dir(&item.bundle.id),
                         ) {
                             (Ok(manifest), Ok(plugin_data)) => {
+                                let refs = mizar_hooks::referenced_hook_files(
+                                    &item.bundle.root,
+                                    &manifest,
+                                );
+                                if let Err(err) = verify_project_files_digest(item, &refs) {
+                                    let msg = format!("hooks: {err}");
+                                    log.error(format!(
+                                        "plugin `{}` hooks script trust error: {err}",
+                                        item.bundle.id
+                                    ));
+                                    mgr.update_entry(&item.bundle.id, |e| e.errors.push(msg));
+                                    continue;
+                                }
                                 let events: Vec<String> = manifest
                                     .hooks
                                     .iter()
@@ -784,6 +888,7 @@ impl Service for PluginManager {
             config: Mutex::new(config),
             snapshot: Mutex::new(PluginSnapshot::default()),
             mounted_fibers: Mutex::new(Vec::new()),
+            manage_tool_cleanup: AsyncMutex::new(None),
             op_lock: AsyncMutex::new(()),
         }))
     }
@@ -792,16 +897,10 @@ impl Service for PluginManager {
         let mgr_unload = Arc::clone(&self);
         let ctx = ctx.clone();
         Box::pin(async move {
-            let tools_rt = ctx.service::<mizar_tools::ToolRuntime>("tools")?;
-            let pm_cleanup =
-                crate::tool::register_plugin_manage_tool(&ctx, tools_rt, Arc::clone(&self))
-                    .map_err(|e| CordisError::from_box(e.into()))?;
-            ctx.effect("plugins.manage_tool", move || {
-                Ok::<_, CordisError>(Some(pm_cleanup))
-            })?;
             ctx.effect("plugins.teardown", move || {
                 Ok::<_, CordisError>(Some(Cleanup::async_fn(move || async move {
                     mgr_unload.teardown_mounted().await;
+                    mgr_unload.sync_manage_tool(false).await;
                 })))
             })?;
             self.mount_all(&ctx).await;

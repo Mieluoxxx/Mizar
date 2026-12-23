@@ -347,7 +347,7 @@
 
 | 操作 | 可观测结果 |
 | --- | --- |
-| Agent 用 `mizar bridge --mock --isolated` 分别省略模式、指定 `none` 或 `coding`，等 `bridge.ready` 后调用 `tools.list`，问「项目里有哪些文件」。 | 前两者报告 `none`，只有编排工具，Mock 不推荐未声明工具。`coding` 另有六个编码工具，实际调用 `find`。用 `tools.set_session_active` 只启用 `grep` 后问好，提示只举 `grep` 的例子。 |
+| Agent 用 `mizar bridge --mock --isolated` 分别省略模式、指定 `none` 或 `coding`，等 `bridge.ready` 后调用 `tools.list`，问「项目里有哪些文件」。 | 前两者报告 `none`，只有编排工具（以及 `plugins.enabled` 时的 `plugin_manage`），Mock 不推荐未声明工具。`coding` 另有六个编码工具，实际调用 `find`。用 `tools.set_session_active` 只启用 `grep` 后问好，提示只举 `grep` 的例子。 |
 | Agent 传入 `--tools-mode legacy`；再用默认模式与显式 `--sessions-dir` 调用 `session.history` 读旧会话。 | 旧参数非零退出并列出两个有效值，不启动 Bridge。旧会话保留原调用与回执，无需挂载旧插件。 |
 | Computer Use 用 `--mock --read-only` 启动 TUI，恢复旧会话并检查模块设置；Agent 在同一预设下用 `exec` 核对模型收到的声明。 | 历史回执可读，模块列表不含两个已退役模块；只读预设的编码工具仅有 `read`、`grep`、`find`。 |
 
@@ -821,7 +821,7 @@ flowchart TD
 
 - **前置**：使用隔离 `MIZAR_HOME` 与临时工作区，在 `$MIZAR_HOME/plugins/demo-js/` 写入 `plugin.json`（含 `"name": "demo-js"`、`"entry": "index.js"`）与 `index.js`（`export default { tools: [...], events: { "agent/user-prompt-submit": ..., "tools/pre-execute": ..., "tools/post-execute": ... } }`）。
 - **操作**：
-  1. 调用 `plugin_manage({ action: "validate", path: "$MIZAR_HOME/plugins/demo-js" })`，故意先写一段语法错误或不支持的事件名，修正后再次 `validate`。
+  1. 调用 `plugin_manage({ action: "validate", path: "<resolved-mizar-home>/plugins/demo-js" })`（传入解析后的实际路径），故意先写一段语法错误或不支持的事件名，修正后再次 `validate`。
   2. 调用 `plugin_manage({ action: "reload" })` 与 `plugin_manage({ action: "list" })`，随后直接调用插件注册的新工具（并在其中通过 `ctx.tools.read` 读工作区文件）。
   3. 在 TUI `/settings` 的 `[插件]` Tab 查看 `demo-js` 的 `js(1)` 标记并切换关闭/重新启用；再将同类插件放到项目 `.mizar/plugins/proj-js/`，未 `mizar trust approve` 时检查不会被挂载。
 - **验收**：

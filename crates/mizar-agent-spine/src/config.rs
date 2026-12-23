@@ -271,15 +271,27 @@ impl LoadedMizarConfig {
 
     #[cfg(feature = "plugins")]
     pub fn apply_plugins_config(&self, dst: &mut mizar_plugins::PluginsConfig, workspace: &Path) {
+        self.apply_plugins_config_for_target(dst, workspace, self.settings_path.as_deref());
+    }
+
+    #[cfg(feature = "plugins")]
+    pub fn apply_plugins_config_for_target(
+        &self,
+        dst: &mut mizar_plugins::PluginsConfig,
+        workspace: &Path,
+        settings_path: Option<&Path>,
+    ) {
         dst.workspace = workspace.to_path_buf();
         dst.global_plugins_dir = self.global_dir.as_ref().map(|d| d.join("plugins"));
-        dst.settings_path = self.settings_path.clone();
-        let writing_project =
-            self.settings_path.as_deref() == Some(self.project_dir.join("settings.json").as_path());
-        if writing_project {
-            dst.inherited_disabled_plugins = self.inherited_disabled_agent_plugins.clone();
-        } else {
+        dst.settings_path = settings_path.map(Path::to_path_buf);
+        let writing_global = self
+            .global_dir
+            .as_ref()
+            .is_some_and(|g| settings_path == Some(g.join("settings.json").as_path()));
+        if writing_global {
             dst.inherited_disabled_plugins.clear();
+        } else {
+            dst.inherited_disabled_plugins = self.inherited_disabled_agent_plugins.clone();
         }
         dst.include_global_plugins = !self.isolated;
         if let Some(pl) = &self.settings.plugins {
@@ -315,6 +327,15 @@ impl LoadedMizarConfig {
 
     #[cfg(feature = "plugins")]
     pub fn build_plugins_config(&self, workspace: &Path) -> mizar_plugins::PluginsConfig {
+        self.build_plugins_config_for_target(workspace, self.settings_path.as_deref())
+    }
+
+    #[cfg(feature = "plugins")]
+    pub fn build_plugins_config_for_target(
+        &self,
+        workspace: &Path,
+        settings_path: Option<&Path>,
+    ) -> mizar_plugins::PluginsConfig {
         let mut cfg = mizar_plugins::PluginsConfig {
             workspace: workspace.to_path_buf(),
             global_plugins_dir: self.global_dir.as_ref().map(|d| d.join("plugins")),
@@ -323,7 +344,7 @@ impl LoadedMizarConfig {
             include_global_plugins: !self.isolated,
             ..Default::default()
         };
-        self.apply_plugins_config(&mut cfg, workspace);
+        self.apply_plugins_config_for_target(&mut cfg, workspace, settings_path);
         cfg
     }
 

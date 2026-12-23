@@ -764,8 +764,10 @@ impl ActionCtx<'_> {
             broker.set_config(hk_cfg);
         }
         if let Some(mgr) = self.ctx.get::<mizar_agent_spine::PluginManager>("plugins") {
-            let mut pl_cfg = loaded.build_plugins_config(&self.config.workspace);
-            pl_cfg.settings_path = self.config.settings_path.clone();
+            let pl_cfg = loaded.build_plugins_config_for_target(
+                &self.config.workspace,
+                self.config.settings_path.as_deref(),
+            );
             if let Some(sp) = self.ctx.get::<SpinePlugins>("spinePlugins") {
                 sp.update_plugins_config(pl_cfg.clone());
             }

@@ -1648,9 +1648,32 @@ impl ToolRuntime {
             .is_some()
     }
 
+    /// Returns false when a session policy forbids activating `name` via discovery tools.
+    pub fn is_session_activatable(&self, session_id: Option<&str>, name: &str) -> bool {
+        let st = self.state.lock().unwrap();
+        if !st.is_activatable_name(name) {
+            return false;
+        }
+        let Some(sid) = session_id else {
+            return true;
+        };
+        match st.session_policies.get(sid) {
+            Some(SessionToolPolicy::Explicit(_)) => false,
+            Some(SessionToolPolicy::Delta { disable, .. }) => !disable.contains(name),
+            Some(SessionToolPolicy::Restored(_) | SessionToolPolicy::IncrementalAdded(_))
+            | None => true,
+        }
+    }
+
     pub fn activate_tools(&self, session_id: &str, names: &[String]) -> Vec<String> {
         let added = {
             let mut st = self.state.lock().unwrap();
+            if matches!(
+                st.session_policies.get(session_id),
+                Some(SessionToolPolicy::Explicit(_))
+            ) {
+                return Vec::new();
+            }
             let current_set: HashSet<String> = st
                 .resolve_active_defs(Some(session_id))
                 .into_iter()
@@ -1659,6 +1682,12 @@ impl ToolRuntime {
             let mut newly_added = Vec::new();
             for name in names {
                 if current_set.contains(name) {
+                    continue;
+                }
+                if let Some(SessionToolPolicy::Delta { disable, .. }) =
+                    st.session_policies.get(session_id)
+                    && disable.contains(name)
+                {
                     continue;
                 }
                 if st.is_activatable_name(name) && !newly_added.contains(name) {
@@ -1672,15 +1701,18 @@ impl ToolRuntime {
                     .entry(session_id.to_string())
                     .or_insert_with(|| SessionToolPolicy::IncrementalAdded(Vec::new()));
                 match policy {
-                    SessionToolPolicy::Explicit(list)
-                    | SessionToolPolicy::Restored(list)
+                    SessionToolPolicy::Explicit(_) => {
+                        return Vec::new();
+                    }
+                    SessionToolPolicy::Restored(list)
                     | SessionToolPolicy::IncrementalAdded(list) => {
                         list.extend(newly_added.iter().cloned());
                     }
                     SessionToolPolicy::Delta { enable, disable } => {
                         for name in &newly_added {
-                            disable.remove(name);
-                            enable.insert(name.clone());
+                            if !disable.contains(name) {
+                                enable.insert(name.clone());
+                            }
                         }
                     }
                 }

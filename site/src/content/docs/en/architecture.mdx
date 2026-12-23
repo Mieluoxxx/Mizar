@@ -1,18 +1,18 @@
 ---
 title: Architecture & Dev
-description: Cordis microkernel internals, 37-crate layered topology, compile-time isolation walls, plugin and tool waterfall rules, Cargo features, and CI gates.
+description: Cordis microkernel internals, 39-crate layered topology, compile-time isolation walls, plugin and tool waterfall rules, Cargo features, and CI gates.
 group: ops-internals
 order: 11
 ---
 
-Mizar runs on the `cordis` microkernel, splitting capabilities across **37 orthogonal crates** in a Virtual Workspace (**32 runtime/plugin crates + 5 pure core crates**, pinned to Rust `1.98.0` / Edition 2024). Plugins assemble deterministically via `inject` / `provide` service dependencies and five event dispatch modes (`emit`, `parallel`, `serial`, `bail`, `waterfall`).
+Mizar runs on the `cordis` microkernel, splitting capabilities across **39 orthogonal crates** in a Virtual Workspace (**34 runtime/plugin crates + 5 pure core crates**, pinned to Rust `1.98.0` / Edition 2024). Plugins assemble deterministically via `inject` / `provide` service dependencies and five event dispatch modes (`emit`, `parallel`, `serial`, `bail`, `waterfall`).
 
 <DiagramEmbed
   id="cordis-architecture"
-  caption="Cordis 37-crate layered architecture and compile-time dependency boundaries: 32 runtime/host crates on the left, 5 pure core crates on the right."
+  caption="Cordis 39-crate layered architecture and compile-time dependency boundaries: 34 runtime/host crates on the left, 5 pure core crates on the right."
 />
 
-## 37-Crate Layered Topology
+## 39-Crate Layered Topology
 
 <div data-table-nowrap="first-column">
 

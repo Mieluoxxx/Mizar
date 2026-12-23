@@ -284,9 +284,10 @@ pub async fn validate_js_plugin(
                 .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
             if !parameters.is_object()
                 || parameters.get("type").and_then(Value::as_str) != Some("object")
+                || !mizar_mcp::is_mcp_input_schema_declarable(&parameters)
             {
                 return Err(format!(
-                    "tool `{name}` parameters must be a JSON Schema with type \"object\""
+                    "tool `{name}` parameters must be a valid object JSON Schema compatible with model declarations"
                 ));
             }
             tools.push(JsToolSpec {

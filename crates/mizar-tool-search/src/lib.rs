@@ -90,8 +90,11 @@ pub fn search_inactive_tools(
             .collect(),
     };
 
-    let (catalog, candidates) =
-        tools.matching_catalog(|tool| searchable_definition(tool) && !active.contains(&tool.name));
+    let (catalog, candidates) = tools.matching_catalog(|tool| {
+        searchable_definition(tool)
+            && !active.contains(&tool.name)
+            && tools.is_session_activatable(session_id, &tool.name)
+    });
     let matches = search_index(&catalog).rank_candidates(
         &Bm25Ranker::default(),
         query,

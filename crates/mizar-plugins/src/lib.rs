@@ -5,8 +5,8 @@ pub mod tool;
 
 pub use js::{ALLOWED_JS_EVENTS, JsToolSpec, ValidatedJsPlugin, validate_js_plugin};
 pub use manager::{
-    PluginEntryStatus, PluginManager, PluginSnapshot, PluginsContextExt, SERVICE_PLUGINS,
-    ShadowedSkillReport,
+    EVENT_PLUGINS_CONFIG_CHANGED, PluginEntryStatus, PluginManager, PluginSnapshot,
+    PluginsContextExt, SERVICE_PLUGINS, ShadowedSkillReport,
 };
 pub use manifest::{
     DiscoveredBundle, GLOBAL_PLUGIN_SKILL_RANK, PROJECT_PLUGIN_SKILL_RANK, PluginComponentFilter,
