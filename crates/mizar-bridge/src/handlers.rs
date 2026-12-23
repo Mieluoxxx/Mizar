@@ -1288,6 +1288,9 @@ async fn handle_mcp_reload(state: Arc<BridgeState>, params: Value) -> Result<Val
         servers: p.servers.unwrap_or_default(),
         auto_enable_codemode: p.auto_enable_codemode.unwrap_or(true),
         background_connect: !wait_ready,
+        trust_files_provider: Some(mizar_mcp::TrustFilesCallback::new(
+            mizar_agent_spine::collect_workspace_trust_files,
+        )),
     };
 
     let fiber = state
@@ -1602,15 +1605,7 @@ async fn handle_turn_steer(state: Arc<BridgeState>, params: Value) -> Result<Val
     let agent_loop = agent_loop_service(&state)?;
     let sessions = sessions_service(&state)?;
     let _ = sessions.get_or_create(Some(p.session_id.clone()));
-    let (provider, model) = state.resolve_route(None, None);
-    let options = RunOptions {
-        provider: Some(provider),
-        model,
-        ..RunOptions::default()
-    };
-    let message = InboxMessage::user(p.input, p.images)
-        .with_metadata(p.metadata)
-        .with_run_options(Some(options));
+    let message = InboxMessage::user(p.input, p.images).with_metadata(p.metadata);
     let message_id = agent_loop
         .steer(&p.session_id, message)
         .map_err(|err| RpcError::app(-32006, err.to_string()))?;
@@ -1625,15 +1620,7 @@ async fn handle_turn_followup(state: Arc<BridgeState>, params: Value) -> Result<
     let agent_loop = agent_loop_service(&state)?;
     let sessions = sessions_service(&state)?;
     let _ = sessions.get_or_create(Some(p.session_id.clone()));
-    let (provider, model) = state.resolve_route(None, None);
-    let options = RunOptions {
-        provider: Some(provider),
-        model,
-        ..RunOptions::default()
-    };
-    let message = InboxMessage::user(p.input, p.images)
-        .with_metadata(p.metadata)
-        .with_run_options(Some(options));
+    let message = InboxMessage::user(p.input, p.images).with_metadata(p.metadata);
     let message_id = agent_loop
         .followup(&p.session_id, message)
         .map_err(|err| RpcError::app(-32006, err.to_string()))?;

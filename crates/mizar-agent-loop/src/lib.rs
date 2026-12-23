@@ -2678,18 +2678,10 @@ impl AgentLoop {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let selection_live = self.ctx.llm().ok().is_some_and(|llm| {
-            selection.provider.as_deref().is_some_and(|p| {
-                let infos = llm.provider_infos();
-                let Some(info) = infos.iter().find(|info| info.id == p) else {
-                    return false;
-                };
-                if !info.models.is_empty()
-                    && let Some(m) = selection.model.as_deref()
-                {
-                    return info.models.iter().any(|mi| mi.id == m);
-                }
-                true
-            })
+            selection
+                .provider
+                .as_deref()
+                .is_some_and(|p| llm.is_model_live(p, selection.model.as_deref()))
         });
         let (provider, model, reasoning_effort) = match option_provider {
             Some(opt_prov) => {
@@ -2952,10 +2944,13 @@ impl AgentLoop {
         );
 
         let prompt_provider = provider.clone().or_else(|| llm.default_provider());
-        let prompt_model = llm
-            .model_route(provider.as_deref(), model.as_deref())
-            .and_then(|route| route.model.map(|m| m.id))
-            .or_else(|| model.clone());
+        let prompt_model = model
+            .clone()
+            .or_else(|| llm.default_model(prompt_provider.as_deref()))
+            .or_else(|| {
+                llm.model_route(provider.as_deref(), model.as_deref())
+                    .and_then(|route| route.model.map(|m| m.id))
+            });
         let current_sel = session.latest_selection();
         let selection_changed = match current_sel {
             Some(prev) => {

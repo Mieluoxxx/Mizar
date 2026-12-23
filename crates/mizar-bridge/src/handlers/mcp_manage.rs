@@ -230,6 +230,25 @@ async fn probe_entry(
             "status": "disabled",
         });
     }
+    if shutdown.is_cancelled() {
+        return json!({
+            "name": entry.name,
+            "origin": origin,
+            "status": "failed",
+            "error": "bridge is shutting down",
+        });
+    }
+    if project_cancel
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        return json!({
+            "name": entry.name,
+            "origin": origin,
+            "status": "failed",
+            "error": "project trust revoked",
+        });
+    }
     entry.config.timeout_ms = Some(timeout_ms);
     let cancel = shutdown.child_token();
     let logger = Logger::default();
@@ -258,6 +277,7 @@ async fn probe_entry(
         }
     };
     tokio::select! {
+        biased;
         _ = shutdown.cancelled() => {
             cancel.cancel();
             json!({

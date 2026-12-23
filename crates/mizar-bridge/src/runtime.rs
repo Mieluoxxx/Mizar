@@ -177,6 +177,9 @@ pub(crate) async fn start_runtime(
             servers: Default::default(),
             auto_enable_codemode: true,
             background_connect: true,
+            trust_files_provider: Some(mizar_mcp::TrustFilesCallback::new(
+                mizar_agent_spine::collect_workspace_trust_files,
+            )),
         };
         let mcp_fiber = mount_plugin(&scope_ctx, "McpManager", McpManager::plugin(), mcp_cfg)?;
 

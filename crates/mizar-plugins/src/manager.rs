@@ -11,7 +11,8 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::manifest::{
     DiscoveredBundle, GLOBAL_PLUGIN_SKILL_RANK, PROJECT_PLUGIN_SKILL_RANK, PluginComponentFilter,
-    PluginOrigin, PluginsConfig, collect_bundle_trust_files, discover_plugin_dirs, load_bundle,
+    PluginOrigin, PluginsConfig, collect_bundle_trust_files, collect_workspace_trust_files,
+    discover_plugin_dirs, load_bundle,
 };
 
 pub const SERVICE_PLUGINS: &str = "plugins";
@@ -107,6 +108,10 @@ impl PluginManager {
 
     /// Unmounts only project-origin MCP and hooks fibers without disturbing global or configured plugins.
     pub async fn revoke_project_trust(self: &Arc<Self>) -> PluginSnapshot {
+        self.revoke_project_trust_with_label("untrusted").await
+    }
+
+    async fn revoke_project_trust_with_label(self: &Arc<Self>, label: &str) -> PluginSnapshot {
         let _guard = self.op_lock.lock().await;
         let fibers: Vec<Fiber> = self
             .project_exec_fibers
@@ -124,7 +129,7 @@ impl PluginManager {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for entry in &mut snap.plugins {
                 if entry.origin == PluginOrigin::Project {
-                    entry.trust = "untrusted".to_string();
+                    entry.trust = label.to_string();
                     entry.mcp_servers.clear();
                     entry.hooks_events.clear();
                 }
@@ -445,19 +450,26 @@ impl PluginManager {
                             };
                             if is_project {
                                 let trust = ProjectTrustStore::from_env()
-                                    .check(&workspace, &collect_bundle_trust_files(&item.bundle));
+                                    .check(&workspace, &collect_workspace_trust_files(&workspace));
                                 if matches!(trust, TrustStatus::NotRequired) || !trust.is_allowed()
                                 {
                                     let label = trust.label().to_string();
                                     log.warn(format!(
-                                        "plugin `{}` mcp skipped on mount: workspace is {label}",
+                                        "plugin `{}` mcp skipped on mount: workspace is {label}; revoking project executable components",
                                         item.bundle.id
                                     ));
+                                    let revoke_label = label.clone();
                                     mgr.update_entry(&item.bundle.id, |e| {
                                         e.trust = label;
                                         e.mcp_servers.clear();
                                     });
-                                    continue;
+                                    let mgr_revoke = Arc::clone(&mgr);
+                                    tokio::spawn(async move {
+                                        let _ = mgr_revoke
+                                            .revoke_project_trust_with_label(&revoke_label)
+                                            .await;
+                                    });
+                                    return Ok::<_, CordisError>(());
                                 }
                             }
                             let mcp_origin = match item.bundle.origin {
@@ -559,19 +571,26 @@ impl PluginManager {
                             };
                             if is_project {
                                 let trust = ProjectTrustStore::from_env()
-                                    .check(&workspace, &collect_bundle_trust_files(&item.bundle));
+                                    .check(&workspace, &collect_workspace_trust_files(&workspace));
                                 if matches!(trust, TrustStatus::NotRequired) || !trust.is_allowed()
                                 {
                                     let label = trust.label().to_string();
                                     log.warn(format!(
-                                        "plugin `{}` hooks skipped on mount: workspace is {label}",
+                                        "plugin `{}` hooks skipped on mount: workspace is {label}; revoking project executable components",
                                         item.bundle.id
                                     ));
+                                    let revoke_label = label.clone();
                                     mgr.update_entry(&item.bundle.id, |e| {
                                         e.trust = label;
                                         e.hooks_events.clear();
                                     });
-                                    continue;
+                                    let mgr_revoke = Arc::clone(&mgr);
+                                    tokio::spawn(async move {
+                                        let _ = mgr_revoke
+                                            .revoke_project_trust_with_label(&revoke_label)
+                                            .await;
+                                    });
+                                    return Ok::<_, CordisError>(());
                                 }
                             }
                             match (

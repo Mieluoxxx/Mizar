@@ -54,6 +54,7 @@ pub struct McpPluginConfig {
     pub servers: HashMap<String, McpServerConfig>,
     pub auto_enable_codemode: bool,
     pub background_connect: bool,
+    pub trust_files_provider: Option<TrustFilesCallback>,
 }
 
 impl McpPluginConfig {
@@ -106,9 +107,31 @@ impl McpPluginConfig {
     }
 }
 
+type TrustFilesFn = dyn Fn(&Path) -> Vec<PathBuf> + Send + Sync;
+
+#[derive(Clone)]
+pub struct TrustFilesCallback(Arc<TrustFilesFn>);
+
+impl TrustFilesCallback {
+    pub fn new(f: impl Fn(&Path) -> Vec<PathBuf> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub fn collect(&self, workspace: &Path) -> Vec<PathBuf> {
+        (self.0)(workspace)
+    }
+}
+
+impl std::fmt::Debug for TrustFilesCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TrustFilesCallback")
+    }
+}
+
 fn evaluate_project_trust(
     workspace: &Path,
     project_bytes: Option<&(PathBuf, Vec<u8>)>,
+    trust_files_provider: Option<&TrustFilesCallback>,
 ) -> TrustStatus {
     let Some(pair) = project_bytes else {
         return TrustStatus::Untrusted {
@@ -117,28 +140,53 @@ fn evaluate_project_trust(
             files: Vec::new(),
         };
     };
-    let status =
-        ProjectTrustStore::from_env().check_contents(workspace, std::slice::from_ref(pair));
+    let store = ProjectTrustStore::from_env();
+    let status = store.check_contents(workspace, std::slice::from_ref(pair));
     if matches!(status, TrustStatus::NotRequired) {
-        TrustStatus::Untrusted {
+        return TrustStatus::Untrusted {
             canonical_root: mizar_tools::trust::canonical_project_root(workspace),
             fingerprint: String::new(),
             files: Vec::new(),
-        }
-    } else {
-        status
+        };
     }
+    if !status.is_allowed() {
+        return status;
+    }
+    if let Some(provider) = trust_files_provider {
+        let pair_canon = std::fs::canonicalize(&pair.0).ok();
+        let extra_files: Vec<PathBuf> = provider
+            .collect(workspace)
+            .into_iter()
+            .filter(|p| {
+                if p == &pair.0 {
+                    return false;
+                }
+                match (&pair_canon, std::fs::canonicalize(p).ok()) {
+                    (Some(a), Some(b)) => a != &b,
+                    _ => true,
+                }
+            })
+            .collect();
+        if !extra_files.is_empty() {
+            let extra_status = store.check(workspace, &extra_files);
+            if !matches!(extra_status, TrustStatus::NotRequired) && !extra_status.is_allowed() {
+                return extra_status;
+            }
+        }
+    }
+    status
 }
 
 fn check_and_disable_untrusted_project_entries(
     workspace: &Path,
     entries: &mut [LoadedMcpEntry],
     project_bytes: Option<&(PathBuf, Vec<u8>)>,
+    trust_files_provider: Option<&TrustFilesCallback>,
 ) {
     if !entries.iter().any(|e| e.origin == McpConfigOrigin::Project) {
         return;
     }
-    let trust = evaluate_project_trust(workspace, project_bytes);
+    let trust = evaluate_project_trust(workspace, project_bytes, trust_files_provider);
     if !trust.is_allowed() {
         for entry in entries.iter_mut() {
             if entry.origin == McpConfigOrigin::Project {
@@ -159,6 +207,7 @@ impl Default for McpPluginConfig {
             servers: HashMap::new(),
             auto_enable_codemode: true,
             background_connect: false,
+            trust_files_provider: None,
         }
     }
 }
@@ -260,6 +309,7 @@ pub struct McpManager {
     assigned_namespaces: Mutex<HashMap<String, String>>,
     source_cancels: Mutex<HashMap<String, CancellationToken>>,
     statuses: Mutex<HashMap<String, McpServerStatus>>,
+    status_owners: Mutex<HashMap<String, String>>,
     resource_cleanups: Mutex<Vec<Cleanup>>,
     connect_lock: AsyncMutex<()>,
     connect_cancel: CancellationToken,
@@ -722,6 +772,7 @@ impl McpManager {
             &self.workspace,
             &mut loaded.entries,
             project_bytes.as_ref(),
+            self.plugin_config.trust_files_provider.as_ref(),
         );
         *self.primary_project_bytes.lock().unwrap() = project_bytes.clone();
         let old_primary = self
@@ -797,7 +848,11 @@ impl McpManager {
             return;
         }
         let project_bytes = self.primary_project_bytes.lock().unwrap().clone();
-        let trust = evaluate_project_trust(&self.workspace, project_bytes.as_ref());
+        let trust = evaluate_project_trust(
+            &self.workspace,
+            project_bytes.as_ref(),
+            self.plugin_config.trust_files_provider.as_ref(),
+        );
         if !force_revoke && trust.is_allowed() {
             return;
         }
@@ -833,14 +888,6 @@ impl McpManager {
                 .map(|(k, _)| k.clone())
                 .collect()
         };
-        let other_source_names: HashSet<String> = self
-            .source_entries
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(sid, _)| sid.as_str() != PRIMARY_MCP_SOURCE)
-            .flat_map(|(_, list)| list.iter().map(|e| e.name.clone()))
-            .collect();
         let other_pub_owners: HashSet<String> = {
             let mut pubs = self.publishers.lock().unwrap();
             let mut owners = self.publisher_owners.lock().unwrap();
@@ -876,10 +923,14 @@ impl McpManager {
                 trust.label()
             };
             let mut st = self.statuses.lock().unwrap();
+            let mut st_owners = self.status_owners.lock().unwrap();
             for entry in &revoked {
+                let other_status_owner = st_owners
+                    .get(&entry.name)
+                    .is_some_and(|o| o != PRIMARY_MCP_SOURCE);
                 if other_servers.contains(&entry.name)
-                    || other_source_names.contains(&entry.name)
                     || other_pub_owners.contains(&entry.name)
+                    || other_status_owner
                 {
                     continue;
                 }
@@ -900,6 +951,7 @@ impl McpManager {
                         instructions: None,
                     },
                 );
+                st_owners.insert(entry.name.clone(), PRIMARY_MCP_SOURCE.to_string());
             }
         }
         self.sync_indirect_catalog_state();
@@ -922,7 +974,11 @@ impl McpManager {
         let project_trust = if enforce_project_trust
             && entries.iter().any(|e| e.origin == McpConfigOrigin::Project)
         {
-            Some(evaluate_project_trust(&self.workspace, project_bytes))
+            Some(evaluate_project_trust(
+                &self.workspace,
+                project_bytes,
+                self.plugin_config.trust_files_provider.as_ref(),
+            ))
         } else {
             None
         };
@@ -944,6 +1000,7 @@ impl McpManager {
         let mut blocked_names = Vec::new();
         {
             let mut st = self.statuses.lock().unwrap();
+            let mut st_owners = self.status_owners.lock().unwrap();
             for entry in entries {
                 if enforce_project_trust
                     && entry.origin == McpConfigOrigin::Project
@@ -969,6 +1026,7 @@ impl McpManager {
                             instructions: None,
                         },
                     );
+                    st_owners.insert(entry.name.clone(), source_id.to_string());
                     continue;
                 }
                 let collision = self
@@ -1002,6 +1060,7 @@ impl McpManager {
                         instructions: None,
                     },
                 );
+                st_owners.insert(entry.name.clone(), source_id.to_string());
                 if entry.config.enabled {
                     enabled.push(entry);
                 }
@@ -1180,38 +1239,32 @@ impl McpManager {
             }
             other_owners
         };
-        let active_other_names: HashSet<String> = {
-            let mut set: HashSet<String> = self
-                .source_entries
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(sid, _)| sid.as_str() != source_id)
-                .flat_map(|(_, list)| list.iter().map(|e| e.name.clone()))
-                .collect();
-            if source_id != PRIMARY_MCP_SOURCE {
-                let config = self.config.lock().unwrap();
-                set.extend(config.entries.iter().map(|e| e.name.clone()));
-            }
-            set
-        };
-        {
+        let other_status_owners: HashSet<String> = {
             let mut st = self.statuses.lock().unwrap();
+            let mut st_owners = self.status_owners.lock().unwrap();
             for name in &remove_names {
+                let owned_by_other_status =
+                    st_owners.get(name).is_some_and(|o| o.as_str() != source_id);
                 if !owned_by_other.contains(name)
                     && !other_pub_owners.contains(name)
-                    && !active_other_names.contains(name)
+                    && !owned_by_other_status
                 {
                     st.remove(name);
+                    st_owners.remove(name);
                 }
             }
-        }
+            st_owners
+                .iter()
+                .filter(|(_, o)| o.as_str() != source_id)
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
         {
             let mut assigned = self.assigned_namespaces.lock().unwrap();
             for name in &remove_names {
                 if !owned_by_other.contains(name)
                     && !other_pub_owners.contains(name)
-                    && !active_other_names.contains(name)
+                    && !other_status_owners.contains(name)
                 {
                     assigned.remove(name);
                 }
@@ -1241,6 +1294,7 @@ impl McpManager {
         self.source_entries.lock().unwrap().clear();
         self.source_pending.lock().unwrap().clear();
         self.publisher_owners.lock().unwrap().clear();
+        self.status_owners.lock().unwrap().clear();
         self.assigned_namespaces.lock().unwrap().clear();
         self.ready_notify.notify_waiters();
         let res_cleanups: Vec<Cleanup> = self.resource_cleanups.lock().unwrap().drain(..).collect();
@@ -1820,6 +1874,7 @@ impl Service for McpManager {
             &workspace,
             &mut loaded.entries,
             project_bytes.as_ref(),
+            config.trust_files_provider.as_ref(),
         );
         let logger = ctx.logger_named("mcp");
         let mut assigned_namespaces = HashMap::new();
@@ -1865,6 +1920,7 @@ impl Service for McpManager {
             assigned_namespaces: Mutex::new(assigned_namespaces),
             source_cancels: Mutex::new(HashMap::new()),
             statuses: Mutex::new(HashMap::new()),
+            status_owners: Mutex::new(HashMap::new()),
             resource_cleanups: Mutex::new(Vec::new()),
             connect_lock: AsyncMutex::new(()),
             connect_cancel: CancellationToken::new(),

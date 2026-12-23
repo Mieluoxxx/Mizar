@@ -72,6 +72,9 @@ impl McpClient {
         logger: Logger,
         cancel: &CancellationToken,
     ) -> Result<Self, McpError> {
+        if cancel.is_cancelled() {
+            return Err(McpError::Cancelled);
+        }
         let timeout = Duration::from_millis(config.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
         let transport =
             McpTransport::connect(server_name, config, origin, workspace, logger).await?;

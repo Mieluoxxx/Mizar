@@ -305,6 +305,12 @@ impl LoadedMizarConfig {
         {
             mcp.global_config_dir = self.global_dir.clone();
             mcp.skip_global_config = self.isolated;
+            #[cfg(feature = "plugins")]
+            {
+                mcp.trust_files_provider = Some(mizar_mcp::TrustFilesCallback::new(
+                    crate::collect_workspace_trust_files,
+                ));
+            }
             coding.managed_bins = !self.isolated;
             skills.include_user_roots = !self.isolated;
             instructions.mizar_home = self.global_dir.clone();
