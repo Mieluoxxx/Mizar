@@ -78,15 +78,15 @@ fn quote_git_path(path: &str) -> String {
     }
     let mut out = String::with_capacity(path.len() + 2);
     out.push('"');
-    for byte in path.bytes() {
-        match byte {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            b'\n' => out.push_str("\\n"),
-            b'\r' => out.push_str("\\r"),
-            b'\t' => out.push_str("\\t"),
-            b if b < 0x20 || b == 0x7f => out.push_str(&format!("\\{:03o}", b)),
-            b => out.push(b as char),
+    for ch in path.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_ascii_control() => out.push_str(&format!("\\{:03o}", c as u8)),
+            c => out.push(c),
         }
     }
     out.push('"');
