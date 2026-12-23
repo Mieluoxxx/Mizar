@@ -35,7 +35,7 @@
 | :--- | :--- | :--- | :--- |
 | **TUI Workbench** | `mizar` | Interactive coding, refactoring & code review | Fullscreen TUI, native Mermaid previews, OSC 8 hyperlinks, auto-scrolling mouse selection, `!`/`!!` local Bash, `@file` mentions, `/tree`, `/trace` |
 | **Headless CLI** | `mizar exec` | CI pipelines, eval harnesses & automation | Text, single JSON (`--output-format json`) or live NDJSON (`--json`), `--trace-out`, `--timeout`, `--isolated`, deterministic exit codes |
-| **Bridge Host** | `mizar bridge` | Desktop apps & multi-session runtimes ([`@mizar/sdk`](sdk/ts/)) | Stdio NDJSON JSON-RPC 2.0 (`v1.0`): 29 RPCs, 19 events, reverse `tool.invoke` / `yieldTurn`, `turn.steer`, per-session `cwd`/`env` & `secretEnv` redaction |
+| **Bridge Host** | `mizar bridge` | Desktop apps & multi-session runtimes ([`@mizar/sdk`](sdk/ts/)) | Stdio NDJSON JSON-RPC 2.0 (`v2.0`): 53 RPCs, 25 events, reverse `tool.invoke` / `yieldTurn`, `turn.steer`, per-session `cwd`/`env` & `secretEnv` redaction |
 | **ACP v2 Host** | `mizar acp` | ACP-compatible IDEs & editors | Native Agent Client Protocol v2 (`protocolVersion: 2`), `configOptions` (`mode`/`model`/`thought_level`), `ReplayGate`, permission prompts, per-session MCP |
 
 ## Quick Start
@@ -121,7 +121,7 @@ Mizar enforces two strict compile-time dependency firewalls across its **39 crat
 
 | Layer | Crates | Role |
 | :--- | :--- | :--- |
-| **L1 · Hosts & Spine** (`5`) | `mizar-tui`, `mizar-bridge`, `mizar-acp`, `mizar-client`, `mizar-agent-spine` | Binary CLI (`exec`/`bridge`/`acp`), terminal-free embeddable runtimes, and `spinePlugins` controller |
+| **L1 · Hosts & Spine** (`5`) | `mizar-tui`, `mizar-bridge`, `mizar-acp`, `mizar-client`, `mizar-agent-spine` | Binary CLI (`exec`/`bridge`/`acp`), terminal-free embeddable runtimes, and `spinePlugins` controller (9 Cargo features) |
 | **L2 · Loop, Trace & Storage** (`4`) | `mizar-agent-loop`, `mizar-trajectory`, `mizar-session-jsonl`, `mizar-session-title` | Streaming agent loop, trajectory profiler + `RepeatToolGuard`, JSONL + `flock` persistence, async titles |
 | **L3 · Tools, Jobs, Plugins & Context** (`13`) | `mizar-tools-coding`, `mizar-jobs`, `mizar-tool-search`, `mizar-codemode`, `mizar-mcp`, `mizar-skills`, `mizar-instructions`, `mizar-model-prompts`, `mizar-hooks`, `mizar-plugins`, `mizar-subagent`, `mizar-schedule`, `mizar-handoff` | Protected built-in `codemode` & `handoff`, coding tools, background jobs, MCP, skills, instructions, model prompts, external hooks, Agent Plugins (incl. QuickJS), subagents & schedules |
 | **L4 · Core Services & LLM** (`11`) | `mizar-llm`, `mizar-session`, `mizar-system-prompt`, `mizar-tools`, `mizar-llm-{http,retry,router,completions,responses,messages,mock}` | Core service traits, shared HTTP/SSE transport, multi-provider router, and protocol adapters |

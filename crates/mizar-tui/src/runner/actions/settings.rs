@@ -73,21 +73,19 @@ impl ActionCtx<'_> {
         }
     }
 
-    fn apply_effective_default_model(
-        &mut self,
-        clear_default_fields: bool,
-    ) -> Result<(String, Option<String>), String> {
+    fn apply_effective_default_model(&mut self, loaded: &LoadedMizarConfig) -> Result<(), String> {
         let (provider, model) = if self.config.mock {
             let resolved = ResolvedLlmRouter::mock();
             (resolved.active_provider, resolved.active_model)
         } else {
-            let mut loaded = self.load_current_config();
-            if !loaded.errors.is_empty() {
-                return Err(loaded.errors.join("; "));
-            }
-            if clear_default_fields {
-                loaded.settings.default_provider = None;
-                loaded.settings.default_model = None;
+            if !loaded.settings_errors.is_empty() || !loaded.models_errors.is_empty() {
+                return Err(loaded
+                    .settings_errors
+                    .iter()
+                    .chain(&loaded.models_errors)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; "));
             }
             let env =
                 EnvLlmOverride::from_env(&self.config.llm_override).map_err(|e| e.to_string())?;
@@ -112,14 +110,14 @@ impl ActionCtx<'_> {
             llm.set_default_provider(Some(provider.clone()));
             self.app.providers = llm.provider_infos();
         }
-        self.app.provider = Some(provider.clone());
-        self.app.model = model.clone();
+        self.app.provider = Some(provider);
+        self.app.model = model;
         self.app.revisions.bump_welcome();
-        Ok((provider, model))
+        Ok(())
     }
 
     pub(super) fn apply_default_model_for_new_session(&mut self) {
-        if let Err(err) = self.apply_effective_default_model(false) {
+        if let Err(err) = self.apply_effective_default_model(&self.load_current_config()) {
             self.app.push_notice(
                 NoticeLevel::Warn,
                 ui_format!(
@@ -145,14 +143,6 @@ impl ActionCtx<'_> {
             "ui.sidePanelOpen" => {
                 if self.app.features.side_panel && self.app.side_panel.open {
                     request_panel_refresh(self.app);
-                }
-            }
-            "defaultModel" => {
-                if let Ok(llm) = self.ctx.llm()
-                    && !value.trim().is_empty()
-                    && let Some((Some(provider), _)) = mizar_session_title::parse_model_ref(value)
-                {
-                    llm.set_default_provider(Some(provider));
                 }
             }
             k if k == "codemode.onlyMode"
@@ -548,7 +538,7 @@ impl ActionCtx<'_> {
             self.app.set_flash(format!("⚠ {msg}"));
             return;
         }
-        let pl_cfg = loaded.build_plugins_config_for_target(
+        let pl_cfg = loaded.plugins_config_for_target(
             &self.config.workspace,
             self.config.settings_path.as_deref(),
         );
@@ -648,34 +638,41 @@ impl ActionCtx<'_> {
             .await;
             return;
         }
-        if key == "defaultModel" && value.trim().is_empty() {
-            let mut persisted = true;
-            if let Some(path) = self.config.settings_path.as_deref()
-                && let Err(err) = persist_setting_change_to(path, &key, &value)
-            {
-                persisted = false;
-                self.app.push_notice(
-                    NoticeLevel::Warn,
-                    ui_format!(
-                        "配置 `{key}` 已实时生效，但写入 settings.json 失败：{err}",
-                        "Applied `{key}` but could not save settings.json: {err}"
-                    ),
-                );
-            }
-            let clear_fields = !persisted || self.config.settings_path.is_none();
+        if key == "defaultModel" {
+            let saved = match self.config.settings_path.as_deref() {
+                Some(path) => match persist_setting_change_to(path, &key, &value) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        self.app.push_notice(
+                            NoticeLevel::Warn,
+                            ui_format!(
+                                "未能将默认模型写入 settings.json：{err}",
+                                "Could not save default model to settings.json: {err}"
+                            ),
+                        );
+                        false
+                    }
+                },
+                None => false,
+            };
             let mut loaded = self.load_current_config();
-            if loaded.settings_errors.is_empty() {
-                if clear_fields {
-                    loaded.settings.default_provider = None;
-                    loaded.settings.default_model = None;
-                }
-                self.app.default_provider = loaded.settings.default_provider;
-                self.app.default_model = loaded.settings.default_model;
+            if !saved {
+                let selection = mizar_session_title::parse_model_ref(&value);
+                loaded.settings.default_provider = selection.as_ref().and_then(|(p, _)| p.clone());
+                loaded.settings.default_model = selection.map(|(_, m)| m);
             }
-            if let Err(err) = self.apply_effective_default_model(clear_fields) {
+            if loaded.settings_errors.is_empty() {
+                self.app
+                    .default_provider
+                    .clone_from(&loaded.settings.default_provider);
+                self.app
+                    .default_model
+                    .clone_from(&loaded.settings.default_model);
+            }
+            if let Err(err) = self.apply_effective_default_model(&loaded) {
                 let msg = ui_format!(
-                    "已清除 defaultModel，但未能切换当前会话模型：{err}",
-                    "Cleared defaultModel, but could not switch current session model: {err}"
+                    "未能应用默认模型（保留当前选择）：{err}",
+                    "Could not apply default model (kept current selection): {err}"
                 );
                 self.app.push_notice(NoticeLevel::Warn, msg.clone());
                 self.app.set_flash(format!("⚠ {msg}"));

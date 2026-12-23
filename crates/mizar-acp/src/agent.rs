@@ -24,7 +24,9 @@ use uuid::Uuid;
 use crate::ACP_PROTOCOL_VERSION;
 use crate::approval::{ApprovalRegistry, SessionApprovalEntry, register_approval_hook};
 use crate::commands::{build_available_commands, parse_compact_command};
-use crate::config_options::{SessionRuntimeOptions, apply_config_option, build_config_options};
+use crate::config_options::{
+    AcpApprovalMode, SessionRuntimeOptions, apply_config_option, build_config_options,
+};
 use crate::foreground::ForegroundState;
 use crate::mcp_session::{mount_session_mcp_fiber, parse_and_validate_mcp_servers};
 use crate::projector::{ProjectorDeps, attach_event_projector};
@@ -193,8 +195,13 @@ impl AcpAgent {
                 )
             })
         };
-        let mut reg = self.approval_registry.lock().unwrap();
         if let Some((mode, cwd, foreground, turn_cancel)) = snapshot {
+            if let Ok(tools) = self.app_ctx.tools() {
+                tools.update_session_config(session_id, |cfg| {
+                    cfg.disable_codemode_disk_spill = mode == AcpApprovalMode::ReadOnly;
+                });
+            }
+            let mut reg = self.approval_registry.lock().unwrap();
             let entry = reg
                 .entry(session_id.to_owned())
                 .or_insert_with(|| SessionApprovalEntry {
@@ -210,7 +217,7 @@ impl AcpAgent {
             entry.foreground = foreground;
             entry.turn_cancel = turn_cancel;
         } else {
-            reg.remove(session_id);
+            self.approval_registry.lock().unwrap().remove(session_id);
         }
     }
 

@@ -27,10 +27,30 @@ import type {
   JsonRpcResponse,
   LlmCompleteParams,
   LlmCompleteResponse,
+  CodemodeConfigResponse,
+  CodemodeSetConfigParams,
+  HooksConfigResponse,
+  HooksSetConfigParams,
+  McpConfigEditResponse,
+  McpConfigScope,
+  McpProbeResponse,
   McpReloadParams,
+  McpRemoveResponse,
+  McpSaveParams,
   McpServerStatus,
+  McpSetEnabledResponse,
+  PluginSnapshot,
   ProviderInfo,
   RuntimeInfoResponse,
+  ScheduleCreateParams,
+  ScheduleInfo,
+  SkillsListResponse,
+  SubagentListResponse,
+  SubagentSpawnParams,
+  TrajectoryExportParams,
+  TrajectoryExportResponse,
+  TrustRevokeResult,
+  TrustStatusResult,
   SessionAppendNoticeParams,
   SessionAppendNoticeResponse,
   SessionConfigureParams,
@@ -631,6 +651,113 @@ export class MizarClient {
 
   mcpStatus(): Promise<{ statuses: McpServerStatus[] }> {
     return this.call("mcp.status");
+  }
+
+  addMcpServer(params: McpSaveParams): Promise<McpConfigEditResponse> {
+    return this.call("mcp.add", params);
+  }
+
+  removeMcpServer(
+    name: string,
+    scope?: McpConfigScope,
+  ): Promise<McpRemoveResponse> {
+    return this.call("mcp.remove", { name, scope });
+  }
+
+  enableMcpServer(
+    name: string,
+    scope?: McpConfigScope,
+  ): Promise<McpSetEnabledResponse> {
+    return this.call("mcp.enable", { name, scope });
+  }
+
+  disableMcpServer(
+    name: string,
+    scope?: McpConfigScope,
+  ): Promise<McpSetEnabledResponse> {
+    return this.call("mcp.disable", { name, scope });
+  }
+
+  probeMcpServers(params?: {
+    name?: string;
+    timeoutMs?: number;
+  }): Promise<McpProbeResponse> {
+    return this.call("mcp.probe", params ?? {});
+  }
+
+  pluginsStatus(): Promise<PluginSnapshot> {
+    return this.call("plugins.status");
+  }
+
+  reloadPlugins(): Promise<PluginSnapshot> {
+    return this.call("plugins.reload");
+  }
+
+  trustStatus(): Promise<TrustStatusResult> {
+    return this.call("trust.status");
+  }
+
+  approveTrust(): Promise<TrustStatusResult> {
+    return this.call("trust.approve");
+  }
+
+  revokeTrust(): Promise<TrustRevokeResult> {
+    return this.call("trust.revoke");
+  }
+
+  listSkills(cwd?: string): Promise<SkillsListResponse> {
+    return this.call("skills.list", cwd ? { cwd } : {});
+  }
+
+  exportTrajectory(
+    params: TrajectoryExportParams,
+  ): Promise<TrajectoryExportResponse> {
+    return this.call("trajectory.export", params);
+  }
+
+  setCodemodeConfig(
+    params: CodemodeSetConfigParams,
+  ): Promise<CodemodeConfigResponse> {
+    return this.call("codemode.set_config", params);
+  }
+
+  setHooksConfig(params: HooksSetConfigParams): Promise<HooksConfigResponse> {
+    return this.call("hooks.set_config", params);
+  }
+
+  listSubagents(sessionId: string): Promise<SubagentListResponse> {
+    return this.call("subagent.list", { sessionId });
+  }
+
+  spawnSubagent(params: SubagentSpawnParams): Promise<{ id: string }> {
+    return this.call("subagent.spawn", params);
+  }
+
+  sendSubagentMessage(
+    sessionId: string,
+    id: string,
+    text: string,
+  ): Promise<{ ok: boolean }> {
+    return this.call("subagent.send", { sessionId, id, text });
+  }
+
+  stopSubagent(sessionId: string, id: string): Promise<{ stopped: boolean }> {
+    return this.call("subagent.stop", { sessionId, id });
+  }
+
+  createSchedule(params: ScheduleCreateParams): Promise<{ id: string }> {
+    return this.call("schedule.create", params);
+  }
+
+  listSchedules(sessionId: string): Promise<{ schedules: ScheduleInfo[] }> {
+    return this.call("schedule.list", { sessionId });
+  }
+
+  cancelSchedule(
+    sessionId: string,
+    id: string,
+  ): Promise<{ cancelled: boolean }> {
+    return this.call("schedule.cancel", { sessionId, id });
   }
 
   runTurn(params: TurnRunParams): Promise<TurnRunAck> {

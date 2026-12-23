@@ -202,6 +202,15 @@ pub async fn validate_js_plugin(
             ));
         }
     }
+    validate_js_bytes(plugin_id, root, entry, bytes).await
+}
+
+pub(crate) async fn validate_js_bytes(
+    plugin_id: &str,
+    root: &std::path::Path,
+    entry: &std::path::Path,
+    bytes: Vec<u8>,
+) -> Result<ValidatedJsPlugin, String> {
     let source =
         String::from_utf8(bytes).map_err(|e| format!("{}: invalid UTF-8: {e}", entry.display()))?;
     let cancel = CancellationToken::new();

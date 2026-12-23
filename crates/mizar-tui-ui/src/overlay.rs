@@ -381,34 +381,7 @@ impl OverlayState {
             ..
         }) = &mut self.active
         {
-            let prev_tab = list::collect_setting_tabs(items)
-                .get(*active_tab)
-                .map(|s| (*s).to_string());
-            let prev_key = visible_setting_indices(items, *active_tab, query)
-                .get(*selected)
-                .and_then(|&idx| items.get(idx))
-                .map(|entry| entry.key.clone());
-            *items = new_items;
-            let tabs = list::collect_setting_tabs(items);
-            if tabs.is_empty() {
-                *active_tab = 0;
-            } else if let Some(prev) = prev_tab.as_deref()
-                && let Some(pos) = tabs.iter().position(|&tab| tab == prev)
-            {
-                *active_tab = pos;
-            } else {
-                *active_tab = (*active_tab).min(tabs.len() - 1);
-            }
-            let visible = visible_setting_indices(items, *active_tab, query);
-            if visible.is_empty() {
-                *selected = 0;
-            } else if let Some(prev) = prev_key
-                && let Some(pos) = visible.iter().position(|&idx| items[idx].key == prev)
-            {
-                *selected = pos;
-            } else {
-                *selected = (*selected).min(visible.len() - 1);
-            }
+            refresh_settings_items(items, query, active_tab, selected, new_items);
         }
     }
 
@@ -445,5 +418,42 @@ impl OverlayState {
 
     pub fn open_provider_switch(&mut self, req: PendingProviderSwitch) {
         self.active = Some(OverlayKind::ProviderSwitch(req));
+    }
+}
+
+pub(crate) fn refresh_settings_items(
+    items: &mut Vec<SettingEntry>,
+    query: &str,
+    active_tab: &mut usize,
+    selected: &mut usize,
+    new_items: Vec<SettingEntry>,
+) {
+    let prev_tab = list::collect_setting_tabs(items)
+        .get(*active_tab)
+        .map(|s| (*s).to_string());
+    let prev_key = visible_setting_indices(items, *active_tab, query)
+        .get(*selected)
+        .and_then(|&idx| items.get(idx))
+        .map(|entry| entry.key.clone());
+    *items = new_items;
+    let tabs = list::collect_setting_tabs(items);
+    if tabs.is_empty() {
+        *active_tab = 0;
+    } else if let Some(prev) = prev_tab.as_deref()
+        && let Some(pos) = tabs.iter().position(|&tab| tab == prev)
+    {
+        *active_tab = pos;
+    } else {
+        *active_tab = (*active_tab).min(tabs.len() - 1);
+    }
+    let visible = visible_setting_indices(items, *active_tab, query);
+    if visible.is_empty() {
+        *selected = 0;
+    } else if let Some(prev) = prev_key
+        && let Some(pos) = visible.iter().position(|&idx| items[idx].key == prev)
+    {
+        *selected = pos;
+    } else {
+        *selected = (*selected).min(visible.len() - 1);
     }
 }

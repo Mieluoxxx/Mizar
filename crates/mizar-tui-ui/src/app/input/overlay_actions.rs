@@ -168,17 +168,6 @@ impl AppState {
                         let combined = format!("{provider}/{model}");
                         (Some(provider), Some(model), combined.clone(), combined)
                     };
-                    if is_default_model {
-                        self.default_provider = next_p.clone();
-                        self.default_model = next_m.clone();
-                        if next_m.is_some() {
-                            if let Some(p) = &next_p {
-                                self.provider = Some(p.clone());
-                            }
-                            self.model = next_m.clone();
-                            self.revisions.bump_welcome();
-                        }
-                    }
                     if let Some(item) = pending
                         .items
                         .iter_mut()
@@ -408,8 +397,6 @@ impl AppState {
                     }
                     "defaultModel" => {
                         if value.trim().is_empty() {
-                            self.default_provider = None;
-                            self.default_model = None;
                             self.set_flash(ui_format!(
                                 "✓ 已清除默认模型（恢复路由默认）",
                                 "Cleared default model (router default)"

@@ -122,7 +122,7 @@ All JSON keys use **camelCase**:
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `defaultProvider` | `string` | `null` | Default provider ID (built-in or `models.json` key) |
-| `defaultModel` | `string` | `null` | Default model ID |
+| `defaultModel` | `string` | `null` | Default model ID. Changes in `/settings` apply to the current and new sessions, subject to CLI and environment overrides. |
 | `reasoningEffort` | `string` | `null` | Default effort (`off`, `low`, `medium`, `high`, `xhigh`, `max`) |
 | `maxSteps` | `number` | `null` (unlimited) | Max tool steps per turn |
 | `personality` | `string` | `null` | Optional communication style inserted after `identity` (omitted/blank = `0` bytes) |
@@ -130,6 +130,7 @@ All JSON keys use **camelCase**:
 | `tools` | `string[]` | `null` | Explicit tool allowlist (same as `--tools`) |
 | `excludeTools` | `string[]` | `[]` | Glob patterns forced to `Hidden` (union-merged across layers) |
 | `disabledPlugins` | `string[]` | `[]` | Cordis module or host extension IDs to disable (sorted/deduped union) |
+| `plugins.extraPaths` | `string[]` | `[]` | Additional plugin directories. Global paths resolve from the global config directory. Project paths resolve from the workspace and require project approval for MCP and hooks. Hooks recheck approval before launch. |
 | `restrictToWorkspace` | `boolean` | `false` | Scope built-in file tools to canonical workspace tree (**does NOT restrict `bash`**) |
 | `sessionsDir` | `string` | `~/.mizar/sessions` | JSONL sessions directory; `"none"`, `"off"`, or `"memory"` disables disk persistence |
 
@@ -175,7 +176,7 @@ All JSON keys use **camelCase**:
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `handoff.enabled` | `boolean` | `true` | Enable handoff runtime and `FileGuardTracker` |
+| `handoff.enabled` | `boolean` | `true` | Controls automatic handoff and manual `/compact`. The read-before-write guard stays active when this is off. |
 | `handoff.autoHandoff` | `boolean` | `true` | Trigger an out-of-band `auto-budget` handoff when primary sessions reach `softTriggerRatio` (default 75%) |
 | `handoff.defaultContextWindow` | `number` | `128000` | Default context window fallback when catalog, env var, and CLI override are unset |
 | `handoff.maxContextTokens` | `number` | `null` | Optional ceiling capping computed `effective_window` |
@@ -283,7 +284,7 @@ EOF
 
 ## Complete `disabledPlugins` IDs
 
-### 1. Optional Built-In Cordis Modules (13 IDs)
+### 1. Optional Built-In Cordis Modules (11 IDs)
 
 Can be toggled at startup via `settings.json` or live in `/settings`:
 
@@ -305,7 +306,7 @@ Protected by Gate 2 inside `SpinePlugins` (`handoff` and `session-title` behavio
 
 ## Complete `mcp.json` Schema
 
-Loads `~/.mizar/mcp.json` and `<workspace>/.mizar/mcp.json`. Workspace entries that omit both `command` and `url` merge as partial overrides (`enabled`, `exposure`, `toolExposure`, etc.) on top of matching global entries.
+Loads `~/.mizar/mcp.json` and `<workspace>/.mizar/mcp.json`. A project can only disable a matching global server with `enabled: false`.
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |

@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mizar_agent_spine::host::{ResolvedToolSettings, approval_requested, resolve_tool_settings};
 use mizar_agent_spine::{
     EnvLlmOverride, HandoffConfig, HandoffContextExt, LoadedMizarConfig, ModelPromptsContextExt,
-    SessionTitleConfig, SpinePlugins, SpinePluginsContextExt, UiSettings,
-    load_mizar_config_isolated, load_mizar_config_with_global, normalize_disabled_plugins,
+    SessionTitleConfig, SpinePluginsContextExt, UiSettings, load_mizar_config_isolated,
+    load_mizar_config_with_global, normalize_disabled_plugins,
     normalize_session_title_thinking_level,
 };
 use mizar_client::events::LoopClientMsg;
@@ -52,7 +52,7 @@ impl ActionCtx<'_> {
         let mut summary = Vec::new();
         let mut module_changed = HashSet::new();
 
-        let settings_valid = !loaded.errors.iter().any(|e| e.contains("settings.json"));
+        let settings_valid = loaded.settings_errors.is_empty();
         if !settings_valid {
             summary.push(
                 ui_text(
@@ -70,7 +70,7 @@ impl ActionCtx<'_> {
         }
 
         self.apply_router_reload(&loaded, &mut summary, &mut errors);
-        self.apply_skills_reload(&loaded, settings_valid, &mut summary);
+        self.apply_skills_reload(&mut summary);
         self.apply_instructions_reload(&loaded, settings_valid, &mut summary, &mut errors);
         self.apply_model_prompts_reload(&module_changed, &mut summary, &mut errors);
         self.apply_mcp_reload(&module_changed, &mut summary, &mut errors);
@@ -125,7 +125,31 @@ impl ActionCtx<'_> {
             desired.retain(|id| id != "approval-gate");
         }
         let desired = normalize_disabled_plugins(desired);
+        // set_enabled mounts a copy of the stored spec, even after a reload while disabled.
+        let skills = settings.skills.clone().unwrap_or_default();
+        let max_len = skills
+            .catalog_description_max_length
+            .unwrap_or(DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH);
+        if let Some(registry) = self.ctx.get::<SkillRegistry>("skills") {
+            registry.apply_provider_settings(&SkillProviderSettings {
+                custom_skill_dirs: skills.custom_dirs.clone(),
+                bundled_skill_dir: skills.bundled_dir.clone(),
+            });
+            registry.set_catalog_description_max_length(max_len);
+            registry.set_disabled_skills(skills.disabled.clone());
+        }
         if let Ok(plugins) = self.ctx.spine_plugins() {
+            plugins.update_skills_config(|cfg| {
+                cfg.enabled = skills.enabled.unwrap_or(true);
+                cfg.custom_skill_dirs = skills.custom_dirs;
+                cfg.bundled_skill_dir = skills.bundled_dir;
+                cfg.catalog_description_max_length = max_len;
+                cfg.disabled = skills.disabled;
+            });
+            plugins.update_plugins_config(loaded.plugins_config_for_target(
+                &self.config.workspace,
+                self.config.settings_path.as_deref(),
+            ));
             for module in plugins.optional_modules() {
                 let want = !desired.contains(&module.id);
                 if module.enabled == want {
@@ -326,10 +350,15 @@ impl ActionCtx<'_> {
                 codemode.timeout_ms = v;
             }
         }
-        if let Some(runtime) = self.ctx.get::<CodemodeRuntime>(SERVICE_CODEMODE)
-            && runtime.update_config(codemode)
-        {
-            summary.push(ui_text("Codemode", "Codemode").to_string());
+        if let Some(runtime) = self.ctx.get::<CodemodeRuntime>(SERVICE_CODEMODE) {
+            match runtime.update_config(codemode).await {
+                Ok(true) => summary.push(ui_text("Codemode", "Codemode").to_string()),
+                Ok(false) => {}
+                Err(err) => warnings.push(ui_format!(
+                    "更新 Codemode 配置失败：{err}",
+                    "Could not update Codemode config: {err}"
+                )),
+            }
         }
         let mut tool_search = ToolSearchConfig::default();
         if let Some(ts) = &settings.tool_search {
@@ -455,7 +484,7 @@ impl ActionCtx<'_> {
         summary: &mut Vec<String>,
         warnings: &mut Vec<String>,
     ) {
-        if loaded.errors.iter().any(|e| e.contains("models.json")) {
+        if !loaded.models_errors.is_empty() {
             summary.push(
                 ui_text(
                     "模型：配置解析失败，保留当前路由",
@@ -540,37 +569,9 @@ impl ActionCtx<'_> {
         ));
     }
 
-    fn apply_skills_reload(
-        &mut self,
-        loaded: &LoadedMizarConfig,
-        settings_valid: bool,
-        summary: &mut Vec<String>,
-    ) {
+    fn apply_skills_reload(&mut self, summary: &mut Vec<String>) {
         self.app.revisions.skills = self.app.revisions.skills.wrapping_add(1);
         if let Some(registry) = self.ctx.get::<SkillRegistry>("skills") {
-            if settings_valid {
-                let skills = loaded.settings.skills.as_ref();
-                let custom_skill_dirs = skills.map(|s| s.custom_dirs.clone()).unwrap_or_default();
-                let bundled_skill_dir = skills.and_then(|s| s.bundled_dir.clone());
-                let max_len = skills
-                    .and_then(|s| s.catalog_description_max_length)
-                    .unwrap_or(DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH);
-                let disabled = skills.map(|s| s.disabled.clone()).unwrap_or_default();
-                registry.apply_provider_settings(&SkillProviderSettings {
-                    custom_skill_dirs: custom_skill_dirs.clone(),
-                    bundled_skill_dir: bundled_skill_dir.clone(),
-                });
-                registry.set_catalog_description_max_length(max_len);
-                registry.set_disabled_skills(disabled.clone());
-                if let Some(sp) = self.ctx.get::<SpinePlugins>("spinePlugins") {
-                    sp.update_skills_config(|cfg| {
-                        cfg.custom_skill_dirs = custom_skill_dirs;
-                        cfg.bundled_skill_dir = bundled_skill_dir;
-                        cfg.catalog_description_max_length = max_len;
-                        cfg.disabled = disabled;
-                    });
-                }
-            }
             registry.invalidate_cache();
             summary.push(ui_text("技能", "skills").to_string());
         } else {
@@ -764,13 +765,10 @@ impl ActionCtx<'_> {
             broker.set_config(hk_cfg);
         }
         if let Some(mgr) = self.ctx.get::<mizar_agent_spine::PluginManager>("plugins") {
-            let pl_cfg = loaded.build_plugins_config_for_target(
+            let pl_cfg = loaded.plugins_config_for_target(
                 &self.config.workspace,
                 self.config.settings_path.as_deref(),
             );
-            if let Some(sp) = self.ctx.get::<SpinePlugins>("spinePlugins") {
-                sp.update_plugins_config(pl_cfg.clone());
-            }
             let snap = mgr.reload(Some(pl_cfg)).await;
             summary.push(ui_format!("插件({})", "plugins({})", snap.plugins.len()));
             for err in snap.errors {

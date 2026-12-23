@@ -284,20 +284,15 @@ fn resolve_cli_workspace(workspace: Option<std::path::PathBuf>) -> std::path::Pa
 
 fn run_trust_cli(action: TrustAction, workspace: Option<std::path::PathBuf>) -> i32 {
     let ws = resolve_cli_workspace(workspace);
-    let loaded = mizar_agent_spine::load_mizar_config(&ws);
-    for err in &loaded.errors {
-        eprintln!("warning: {err}");
-    }
-    let pl_cfg = loaded.build_plugins_config(&ws);
     let store = mizar_tools::trust::ProjectTrustStore::from_env();
-    let files = mizar_agent_spine::collect_trust_files_for_config(&pl_cfg);
+    let files = mizar_agent_spine::collect_workspace_trust_files(&ws);
     match action {
         TrustAction::Status => {
             let status = store.check(&ws, &files);
             match status {
                 mizar_tools::trust::TrustStatus::NotRequired => {
                     println!(
-                        "not-required (no executable .mizar/mcp.json or project plugin files)"
+                        "not-required (no executable .mizar/mcp.json or .mizar/plugins files)"
                     );
                     0
                 }
@@ -383,60 +378,64 @@ fn run_trust_cli(action: TrustAction, workspace: Option<std::path::PathBuf>) -> 
 
 fn run_plugins_cli(workspace: Option<std::path::PathBuf>) -> i32 {
     let ws = resolve_cli_workspace(workspace);
-    let loaded = mizar_agent_spine::load_mizar_config(&ws);
-    let pl_cfg = loaded.build_plugins_config(&ws);
-    let (candidates, mut errors) = mizar_agent_spine::discover_plugin_candidates(&pl_cfg);
-    errors.splice(0..0, loaded.errors);
     let trust_store = mizar_tools::trust::ProjectTrustStore::from_env();
-    let trust_files = mizar_agent_spine::collect_trust_files_for_bundles(&ws, &candidates);
+    let trust_files = mizar_agent_spine::collect_workspace_trust_files(&ws);
     let trust_status = trust_store.check(&ws, &trust_files);
     println!("workspace trust: {}", trust_status.label());
 
     let mut found = 0usize;
+    let loaded = mizar_agent_spine::load_mizar_config(&ws);
+    let config = loaded.plugins_config(&ws);
+    let mut errors = loaded.errors;
     let mut seen_ids = std::collections::HashMap::new();
-    for bundle in candidates {
-        if let Some(prev_origin) = seen_ids.insert(bundle.id.clone(), bundle.origin) {
-            errors.push(format!(
-                "plugin `{}` from {} ignored: already loaded from {}",
-                bundle.id,
-                bundle.origin.as_str(),
-                prev_origin.as_str()
-            ));
-            continue;
+    for (origin, path) in config.candidates() {
+        match mizar_agent_spine::load_bundle(&path, origin) {
+            Ok(bundle) => {
+                if let Some(prev_origin) = seen_ids.insert(bundle.id.clone(), origin) {
+                    errors.push(format!(
+                        "plugin `{}` from {} ignored: already loaded from {}",
+                        bundle.id,
+                        origin.as_str(),
+                        prev_origin.as_str()
+                    ));
+                    continue;
+                }
+                found += 1;
+                let mut parts = Vec::new();
+                if bundle.skills_dir.is_some() {
+                    parts.push("skills");
+                }
+                if bundle.mcp_file.is_some() {
+                    parts.push("mcp");
+                }
+                if bundle.hooks_file.is_some() {
+                    parts.push("hooks");
+                }
+                if bundle.js_entry.is_some() {
+                    parts.push("js");
+                }
+                if bundle.has_mizar_ext {
+                    parts.push("dev.mizar");
+                }
+                let trust = match origin {
+                    mizar_agent_spine::PluginOrigin::Project => trust_status.label(),
+                    _ => "trusted",
+                };
+                let ver = bundle.manifest.version.as_deref().unwrap_or("-");
+                println!(
+                    "  - {} ({ver}) [{} | {trust} | {}] {}",
+                    bundle.id,
+                    origin.as_str(),
+                    if parts.is_empty() {
+                        "empty".to_string()
+                    } else {
+                        parts.join(",")
+                    },
+                    bundle.root.display()
+                );
+            }
+            Err(err) => errors.push(err),
         }
-        found += 1;
-        let mut parts = Vec::new();
-        if bundle.skills_dir.is_some() {
-            parts.push("skills");
-        }
-        if bundle.mcp_file.is_some() {
-            parts.push("mcp");
-        }
-        if bundle.hooks_file.is_some() {
-            parts.push("hooks");
-        }
-        if bundle.js_entry.is_some() {
-            parts.push("js");
-        }
-        if bundle.has_mizar_ext {
-            parts.push("dev.mizar");
-        }
-        let trust = match bundle.origin {
-            mizar_agent_spine::PluginOrigin::Project => trust_status.label(),
-            _ => "trusted",
-        };
-        let ver = bundle.manifest.version.as_deref().unwrap_or("-");
-        println!(
-            "  - {} ({ver}) [{} | {trust} | {}] {}",
-            bundle.id,
-            bundle.origin.as_str(),
-            if parts.is_empty() {
-                "empty".to_string()
-            } else {
-                parts.join(",")
-            },
-            bundle.root.display()
-        );
     }
     if found == 0 {
         println!("(no plugins discovered)");
