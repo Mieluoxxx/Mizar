@@ -207,6 +207,24 @@ impl Drop for JsonlSessionPersistence {
     }
 }
 
+// Persist the writer's base, so a reader in a different workspace never
+// reinterprets a relative cwd against its own process directory.
+fn stabilize_cwd(raw: &mut String) -> PersistenceResult<()> {
+    let path = Path::new(raw.as_str());
+    if !path.as_os_str().is_empty() && path.is_relative() {
+        *raw = std::path::absolute(path)?.to_string_lossy().into_owned();
+    }
+    Ok(())
+}
+
+fn stable_header(header: &SessionHeader) -> PersistenceResult<SessionHeader> {
+    let mut header = header.clone();
+    if let Some(cwd) = &mut header.cwd {
+        stabilize_cwd(cwd)?;
+    }
+    Ok(header)
+}
+
 impl SessionPersistence for JsonlSessionPersistence {
     fn reserve_new_session(&self, id: &str) -> PersistenceResult<Option<SessionHeader>> {
         validate_session_id(id)?;
@@ -218,11 +236,18 @@ impl SessionPersistence for JsonlSessionPersistence {
 
     fn create_session(&self, header: &SessionHeader) -> PersistenceResult<()> {
         validate_session_id(&header.id)?;
-        self.send_cmd(WriteCmd::CreateSession(header.clone()))
+        self.send_cmd(WriteCmd::CreateSession(stable_header(header)?))
     }
 
-    fn update_header(&self, session_id: &str, patch: SessionHeaderPatch) -> PersistenceResult<()> {
+    fn update_header(
+        &self,
+        session_id: &str,
+        mut patch: SessionHeaderPatch,
+    ) -> PersistenceResult<()> {
         validate_session_id(session_id)?;
+        if let mizar_session::CwdPatch::Set(cwd) = &mut patch.cwd {
+            stabilize_cwd(cwd)?;
+        }
         self.send_cmd(WriteCmd::UpdateHeader {
             session_id: session_id.to_string(),
             patch,
@@ -363,10 +388,11 @@ impl SessionPersistence for JsonlSessionPersistence {
     ) -> PersistenceResult<LoadedSession> {
         validate_session_id(from_session_id)?;
         validate_session_id(&new_header.id)?;
+        let new_header = stable_header(new_header)?;
         self.request_sync(|reply| WriteCmd::ForkSession {
             from_id: from_session_id.to_string(),
             up_to_seq,
-            new_header: new_header.clone(),
+            new_header,
             reply,
         })
     }

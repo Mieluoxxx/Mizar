@@ -319,15 +319,13 @@ impl DirectoryIndex {
         &self,
         root: &Path,
         blobs: &Path,
-        cwd: Option<&str>,
         mut visit: impl FnMut(&Path, &Path, &FileSummary, Option<FileStamp>),
     ) -> PersistenceResult<()> {
         if !root.exists() {
             return Ok(());
         }
-        if let Some(cwd) = cwd {
-            return self.visit_bucket(&root.join(encode_cwd_bucket(Some(cwd))), visit);
-        }
+        // A cwd patch changes the header without moving the JSONL file.
+        // Filter by the latest indexed header after resolving duplicate IDs.
         for item in fs::read_dir(root)? {
             let dir = item?.path();
             if dir != blobs
@@ -393,37 +391,46 @@ impl DirectoryIndex {
         blobs: &Path,
         query: &SessionListQuery,
     ) -> PersistenceResult<Vec<SessionHeader>> {
-        let mut by_id: HashMap<String, SessionHeader> = HashMap::new();
-        self.visit(root, blobs, query.cwd.as_deref(), |_, _, summary, _| {
+        let target = query
+            .cwd
+            .as_deref()
+            .map(|cwd| root.join(encode_cwd_bucket(Some(cwd))));
+        let mut by_id: HashMap<String, (SessionHeader, bool)> = HashMap::new();
+        self.visit(root, blobs, |dir, _, summary, _| {
             let h = &summary.header;
             if by_id
                 .get(&h.id)
-                .is_none_or(|prev| prev.updated_at_ms <= h.updated_at_ms)
+                .is_none_or(|(prev, _)| prev.updated_at_ms <= h.updated_at_ms)
             {
-                by_id.insert(h.id.clone(), h.clone());
+                let in_target = target.as_deref().is_none_or(|path| dir == path);
+                by_id.insert(h.id.clone(), (h.clone(), in_target));
             }
         })?;
-        by_id.retain(|_, h| {
+        by_id.retain(|_, (h, _)| {
             if let Some(owner_id) = query.owner_session_id.as_deref() {
                 h.owner_session_id.as_deref() == Some(owner_id)
             } else {
                 query.include_subagents || !h.is_subagent()
             }
         });
-        if let Some(cwd) = query.cwd.as_deref().map(str::trim) {
+        if let Some(cwd) = query.cwd.as_deref() {
             let canon = canonicalize_cwd(cwd);
             let mut matches = HashMap::new();
-            by_id.retain(|_, h| {
+            by_id.retain(|_, (h, in_target)| {
                 let raw = h.cwd.as_deref().unwrap_or_default();
                 if cwd.is_empty() {
-                    return raw.trim().is_empty();
+                    return raw.is_empty();
+                }
+                // Legacy relative paths have no stable base outside the original bucket.
+                if !*in_target && Path::new(raw).is_relative() {
+                    return false;
                 }
                 *matches
                     .entry(raw.to_owned())
                     .or_insert_with(|| canonicalize_cwd(raw) == canon)
             });
         }
-        let mut headers: Vec<_> = by_id.into_values().collect();
+        let mut headers: Vec<_> = by_id.into_values().map(|(header, _)| header).collect();
         headers.sort_by(|a, b| {
             b.updated_at_ms
                 .cmp(&a.updated_at_ms)
