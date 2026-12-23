@@ -13,7 +13,7 @@ use mizar_handoff::{HandoffRuntime, ManualHandoffOptions};
 use mizar_llm_router::LlmRouter;
 use mizar_session::{
     Session, SessionContextExt, SessionCreateOptions, SessionEvent, SessionHeader,
-    SessionListQuery, TitleSource,
+    SessionListQuery, SessionPersistenceContextExt, TitleSource,
 };
 use mizar_system_prompt::{PromptSection, SystemPrompt};
 use mizar_tools::{SessionToolConfig, ToolsContextExt};
@@ -409,8 +409,11 @@ impl AcpAgent {
 
         let existing_ids: HashSet<String> = headers.iter().map(|h| h.id.clone()).collect();
         for s in store.list() {
+            if s.is_ephemeral() || existing_ids.contains(&s.id) {
+                continue;
+            }
             let h = s.header();
-            if existing_ids.contains(&h.id) {
+            if h.is_subagent() {
                 continue;
             }
             if let Some(filter) = &query.cwd
@@ -635,13 +638,28 @@ impl AcpAgent {
         request: schema::DeleteSessionRequest,
     ) -> Result<schema::DeleteSessionResponse> {
         let sid_str = request.session_id.0.to_string();
+        let store = self.session_store()?;
+        // Check ownership before closing anything. A cold delete must not replay
+        // the session or run crash repair just to inspect its header.
+        let visible = if let Some(session) = store.get_loaded(&sid_str) {
+            !session.is_ephemeral() && !session.header().is_subagent()
+        } else if let Some(storage) = self.app_ctx.session_persistence() {
+            storage
+                .load_header(&sid_str)
+                .map_err(|e| Error::internal_error().data(e.to_string()))?
+                .is_some_and(|header| !header.is_subagent())
+        } else {
+            false
+        };
+        if !visible {
+            return Err(session_not_found(&request.session_id));
+        }
         let is_active = self.sessions.lock().unwrap().contains_key(&sid_str);
         if is_active {
             let _ = self
                 .handle_close_session(schema::CloseSessionRequest::new(request.session_id.clone()))
                 .await?;
         }
-        let store = self.session_store()?;
         let deleted = store
             .delete(&sid_str)
             .map_err(|e| Error::internal_error().data(e.to_string()))?;
@@ -658,7 +676,7 @@ impl AcpAgent {
         let sid_str = request.session_id.0.to_string();
         let store = self.session_store()?;
         let session = store
-            .get(&sid_str)
+            .get_for_resume(&sid_str)
             .ok_or_else(|| session_not_found(&request.session_id))?;
 
         let trimmed = request.title.trim().to_owned();
