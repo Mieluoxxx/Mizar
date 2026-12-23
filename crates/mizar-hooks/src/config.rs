@@ -142,9 +142,13 @@ pub fn expand_hook_arg(raw: &str, plugin_root: &Path, plugin_data: &Path) -> Str
     out
 }
 
-/// Collects local executable/script paths referenced by a hooks manifest for trust fingerprinting.
-pub fn referenced_hook_files(plugin_root: &Path, manifest: &HooksManifest) -> Vec<PathBuf> {
-    let data_placeholder = Path::new("");
+/// Collects local executable/script paths referenced by a hooks manifest for trust fingerprinting,
+/// expanding `${PLUGIN_ROOT}` and `${PLUGIN_DATA}` with the same paths used at execution time.
+pub fn referenced_hook_files_with_data(
+    plugin_root: &Path,
+    plugin_data: &Path,
+    manifest: &HooksManifest,
+) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for handlers in manifest.hooks.values() {
         for handler in handlers {
@@ -158,7 +162,10 @@ pub fn referenced_hook_files(plugin_root: &Path, manifest: &HooksManifest) -> Ve
                 }
             }
             for arg in &handler.args {
-                let expanded = expand_hook_arg(arg, plugin_root, data_placeholder);
+                if plugin_data.as_os_str().is_empty() && arg.contains("${PLUGIN_DATA}") {
+                    continue;
+                }
+                let expanded = expand_hook_arg(arg, plugin_root, plugin_data);
                 if expanded.is_empty() {
                     continue;
                 }
@@ -177,4 +184,9 @@ pub fn referenced_hook_files(plugin_root: &Path, manifest: &HooksManifest) -> Ve
     files.sort();
     files.dedup();
     files
+}
+
+/// Collects local executable/script paths referenced by a hooks manifest for trust fingerprinting.
+pub fn referenced_hook_files(plugin_root: &Path, manifest: &HooksManifest) -> Vec<PathBuf> {
+    referenced_hook_files_with_data(plugin_root, Path::new(""), manifest)
 }

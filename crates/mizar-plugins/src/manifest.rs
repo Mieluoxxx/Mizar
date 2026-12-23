@@ -140,7 +140,12 @@ pub fn collect_bundle_trust_files(bundle: &DiscoveredBundle) -> Vec<PathBuf> {
     if let Some(ref hooks) = bundle.hooks_file {
         files.push(hooks.clone());
         if let Ok(manifest) = mizar_hooks::parse_hooks_manifest(hooks) {
-            files.extend(mizar_hooks::referenced_hook_files(&bundle.root, &manifest));
+            let data_dir = mizar_hooks::resolve_plugin_data_dir(&bundle.id).unwrap_or_default();
+            files.extend(mizar_hooks::referenced_hook_files_with_data(
+                &bundle.root,
+                &data_dir,
+                &manifest,
+            ));
         }
     }
     files.sort();

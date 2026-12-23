@@ -206,21 +206,27 @@ impl PluginManager {
         trust_files.dedup();
         let project_trust = ProjectTrustStore::from_env().check(&cfg.workspace, &trust_files);
 
-        let mut seen_ids = HashMap::new();
+        let mut seen_ids: HashMap<String, PluginOrigin> = HashMap::new();
         let mut statuses = Vec::new();
         let mut prepared = Vec::new();
 
         for bundle in candidates {
-            if let Some(prev_origin) = seen_ids.insert(bundle.id.clone(), bundle.origin) {
-                let msg = format!(
-                    "plugin `{}` from {} ignored: already loaded from {}",
-                    bundle.id,
-                    bundle.origin.as_str(),
-                    prev_origin.as_str()
-                );
-                logger.warn(msg.clone());
-                errors.push(msg);
-                continue;
+            match seen_ids.entry(bundle.id.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    let prev_origin = *entry.get();
+                    let msg = format!(
+                        "plugin `{}` from {} ignored: already loaded from {}",
+                        bundle.id,
+                        bundle.origin.as_str(),
+                        prev_origin.as_str()
+                    );
+                    logger.warn(msg.clone());
+                    errors.push(msg);
+                    continue;
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(bundle.origin);
+                }
             }
             let enabled = !disabled.contains(&bundle.id);
             let filter = cfg

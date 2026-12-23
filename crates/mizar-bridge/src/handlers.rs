@@ -1252,9 +1252,9 @@ async fn handle_mcp_reload(state: Arc<BridgeState>, params: Value) -> Result<Val
         servers: p.servers.unwrap_or_default(),
         auto_enable_codemode: p.auto_enable_codemode.unwrap_or(true),
         background_connect: !wait_ready,
-        trust_files_provider: Some(mizar_mcp::TrustFilesCallback::new(
-            mizar_agent_spine::collect_workspace_trust_files,
-        )),
+        trust_files_provider: (!state.isolated).then(|| {
+            mizar_mcp::TrustFilesCallback::new(mizar_agent_spine::collect_workspace_trust_files)
+        }),
     };
 
     let fiber = state

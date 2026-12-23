@@ -790,7 +790,7 @@ flowchart TD
 
 ## S53. Agent Plugins 1.1 插件包、Hooks Broker 与项目信任门控（Agent + Computer Use）
 
-- **前置**：使用隔离 `MIZAR_HOME` 与临时工作区，准备一个含 `plugin.json`、`skills/demo/SKILL.md`、`mcp.json`、`hooks.json` 与脚本的项目插件（`.mizar/plugins/demo/`）、一个同名 `<project>/.agents/skills/demo/SKILL.md`，以及分别通过全局 `~/.mizar/settings.json` 与项目 `.mizar/settings.json` `plugins.extraPaths` 声明的外部插件（其中项目 `extraPaths` 含普通相对路径参数如 `args: ["hook.py"]` 的 Hook 脚本）；另在宿主机环境设置 `OPENAI_API_KEY=sk-test-secret`。
+- **前置**：使用隔离 `MIZAR_HOME` 与临时工作区，准备一个含 `plugin.json`、`skills/demo/SKILL.md`、`mcp.json`、`hooks.json` 与脚本的项目插件（`.mizar/plugins/demo/`）、一个同名 `<project>/.agents/skills/demo/SKILL.md`，以及分别通过全局 `$MIZAR_HOME/settings.json` 与项目 `.mizar/settings.json` `plugins.extraPaths` 声明的外部插件（其中项目 `extraPaths` 含普通相对路径参数如 `args: ["hook.py"]` 的 Hook 脚本）；另在宿主机环境设置 `OPENAI_API_KEY=sk-test-secret`。
 - **操作**：
   1. 未授权信任时运行 `mizar trust status -C <ws>`、`mizar plugins -C <ws>` 与 `mizar exec -C <ws> -p "hi"`。
   2. 运行 `mizar trust approve -C <ws>`，再复查 `mizar trust status -C <ws>` 与 `mizar plugins -C <ws>`；随后分别修改项目 `hooks.json` 与项目 `extraPaths` 插件的相对路径脚本（如 `hook.py`）内容后再次查看信任状态并运行 `mizar exec -C <ws> -p "hi"`。

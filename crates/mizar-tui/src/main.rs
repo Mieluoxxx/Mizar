@@ -362,46 +362,64 @@ fn run_plugins_cli(workspace: Option<std::path::PathBuf>) -> i32 {
     let mut found = 0usize;
     let mut errors = Vec::new();
     let loaded_cfg = mizar_agent_spine::load_mizar_config(&ws);
+    let include_project = loaded_cfg
+        .settings
+        .plugins
+        .as_ref()
+        .and_then(|p| p.include_project_plugins)
+        .unwrap_or(true);
+    let include_global = loaded_cfg
+        .settings
+        .plugins
+        .as_ref()
+        .and_then(|p| p.include_global_plugins)
+        .unwrap_or(true);
     let mut bundles = Vec::new();
-    let roots = [
-        (
-            mizar_agent_spine::PluginOrigin::Project,
-            ws.join(mizar_tools::config::CONFIG_DIR_NAME)
-                .join("plugins"),
-        ),
-        (
-            mizar_agent_spine::PluginOrigin::Global,
-            mizar_tools::config::resolve_global_config_dir()
-                .map(|d| d.join("plugins"))
-                .unwrap_or_default(),
-        ),
-    ];
-    for (origin, dir) in roots {
-        if dir.as_os_str().is_empty() || !dir.is_dir() {
-            continue;
+    if include_project {
+        let proj_dir = ws
+            .join(mizar_tools::config::CONFIG_DIR_NAME)
+            .join("plugins");
+        if proj_dir.is_dir() {
+            for path in mizar_agent_spine::discover_plugin_dirs(&proj_dir) {
+                bundles.push((mizar_agent_spine::PluginOrigin::Project, path));
+            }
         }
-        for path in mizar_agent_spine::discover_plugin_dirs(&dir) {
-            bundles.push((origin, path));
+    }
+    if include_global && let Some(global_dir) = mizar_tools::config::resolve_global_config_dir() {
+        let dir = global_dir.join("plugins");
+        if dir.is_dir() {
+            for path in mizar_agent_spine::discover_plugin_dirs(&dir) {
+                bundles.push((mizar_agent_spine::PluginOrigin::Global, path));
+            }
         }
     }
     for path in loaded_cfg.global_plugin_extra_paths {
         bundles.push((mizar_agent_spine::PluginOrigin::Configured, path));
     }
-    for path in loaded_cfg.project_plugin_extra_paths {
-        bundles.push((mizar_agent_spine::PluginOrigin::Project, path));
+    if include_project {
+        for path in loaded_cfg.project_plugin_extra_paths {
+            bundles.push((mizar_agent_spine::PluginOrigin::Project, path));
+        }
     }
-    let mut seen_ids = std::collections::HashMap::new();
+    let mut seen_ids: std::collections::HashMap<String, mizar_agent_spine::PluginOrigin> =
+        std::collections::HashMap::new();
     for (origin, path) in bundles {
         match mizar_agent_spine::load_bundle(&path, origin) {
             Ok(bundle) => {
-                if let Some(prev_origin) = seen_ids.insert(bundle.id.clone(), origin) {
-                    errors.push(format!(
-                        "plugin `{}` from {} ignored: already loaded from {}",
-                        bundle.id,
-                        origin.as_str(),
-                        prev_origin.as_str()
-                    ));
-                    continue;
+                match seen_ids.entry(bundle.id.clone()) {
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        let prev_origin = *entry.get();
+                        errors.push(format!(
+                            "plugin `{}` from {} ignored: already loaded from {}",
+                            bundle.id,
+                            origin.as_str(),
+                            prev_origin.as_str()
+                        ));
+                        continue;
+                    }
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(origin);
+                    }
                 }
                 found += 1;
                 let mut parts = Vec::new();
