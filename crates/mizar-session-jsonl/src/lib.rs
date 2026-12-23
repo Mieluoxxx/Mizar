@@ -210,7 +210,7 @@ impl Drop for JsonlSessionPersistence {
 // Persist the writer's base, so a reader in a different workspace never
 // reinterprets a relative cwd against its own process directory.
 fn stabilize_cwd(raw: &mut String) -> PersistenceResult<()> {
-    let path = Path::new(raw.trim());
+    let path = Path::new(raw.as_str());
     if !path.as_os_str().is_empty() && path.is_relative() {
         *raw = std::path::absolute(path)?.to_string_lossy().into_owned();
     }

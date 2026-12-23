@@ -413,16 +413,16 @@ impl DirectoryIndex {
                 query.include_subagents || !h.is_subagent()
             }
         });
-        if let Some(cwd) = query.cwd.as_deref().map(str::trim) {
+        if let Some(cwd) = query.cwd.as_deref() {
             let canon = canonicalize_cwd(cwd);
             let mut matches = HashMap::new();
             by_id.retain(|_, (h, in_target)| {
                 let raw = h.cwd.as_deref().unwrap_or_default();
                 if cwd.is_empty() {
-                    return raw.trim().is_empty();
+                    return raw.is_empty();
                 }
                 // Legacy relative paths have no stable base outside the original bucket.
-                if !*in_target && Path::new(raw.trim()).is_relative() {
+                if !*in_target && Path::new(raw).is_relative() {
                     return false;
                 }
                 *matches
