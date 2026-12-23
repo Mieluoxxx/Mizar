@@ -130,7 +130,6 @@ All JSON keys use **camelCase**:
 | `tools` | `string[]` | `null` | Explicit tool allowlist (same as `--tools`) |
 | `excludeTools` | `string[]` | `[]` | Glob patterns forced to `Hidden` (union-merged across layers) |
 | `disabledPlugins` | `string[]` | `[]` | Cordis module or host extension IDs to disable (sorted/deduped union) |
-| `plugins.extraPaths` | `string[]` | `[]` | Additional plugin directories. Global paths resolve from the global config directory. Project paths resolve from the workspace and require project approval for MCP and hooks. Hooks recheck approval before launch. |
 | `restrictToWorkspace` | `boolean` | `false` | Scope built-in file tools to canonical workspace tree (**does NOT restrict `bash`**) |
 | `sessionsDir` | `string` | `~/.mizar/sessions` | JSONL sessions directory; `"none"`, `"off"`, or `"memory"` disables disk persistence |
 
@@ -212,6 +211,17 @@ All JSON keys use **camelCase**:
 | `ui.sidePanelOpen` | `boolean` | `false` | Open split side panel on startup when terminal is wide enough |
 | `ui.mouseCapture` | `boolean` | `true` (off on Linux consoles) | Capture mouse events in the TUI |
 | `ui.approvalMode` | `string` | `"auto"` | Default mutating tool gate: `"auto"` \| `"ask"` |
+
+### `plugins` — Agent Plugins 1.1 & QuickJS Runtime Plugins
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `plugins.enabled` | `boolean` | `true` | Enable the unified plugin bundle manager and `plugin_manage` tool |
+| `plugins.includeProjectPlugins` | `boolean` | `true` | Scan `<workspace>/.mizar/plugins/` (executable components require trust approval) |
+| `plugins.includeGlobalPlugins` | `boolean` | `true` | Scan `$MIZAR_HOME/plugins/` (forced off under `--isolated`) |
+| `plugins.extraPaths` | `string[]` | `[]` | Additional plugin directories. Global paths resolve from the global config directory. Project paths resolve from the workspace and require project approval for MCP, hooks, and QuickJS entries. Hooks recheck approval before launch. |
+| `plugins.disabledPlugins` | `string[]` | `[]` | Plugin IDs to disable (union-merged across layers; project settings cannot re-enable globally disabled plugins) |
+| `plugins.componentFilters.<id>` | `object` | `{}` | Per-component switches `{ skills?, mcp?, hooks?, js? }`; `false` in global config cannot be turned back on by project config |
 
 ```json title="~/.mizar/settings.json (Recommended Developer Baseline)" kind="file"
 {

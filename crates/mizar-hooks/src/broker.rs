@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use cordis::{BoxFuture, Cleanup, Context, CordisError, Inject, Next, Service};
@@ -7,6 +8,7 @@ use mizar_agent_loop::{
     EVENT_AGENT_STOP, EVENT_AGENT_USER_PROMPT_SUBMIT, HOOK_SESSION_START_SOURCE,
     HOOK_USER_PROMPT_SOURCE, HookContextNote,
 };
+use mizar_tools::ToolsContextExt;
 use mizar_tools::{
     EVENT_TOOLS_POST_EXECUTE, EVENT_TOOLS_PRE_EXECUTE, PRIORITY_PRE_EXECUTE_EXTERNAL_HOOKS,
     PostExecuteInput, PreExecuteDecision, ToolContextNote, ToolExecution, ToolResult,
@@ -31,6 +33,7 @@ pub struct RegisteredHookSourceStatus {
 pub type HookValidator = Arc<dyn Fn() -> bool + Send + Sync>;
 
 struct RegisteredSource {
+    workspace: Option<PathBuf>,
     source: HookSource,
     validate: Option<HookValidator>,
 }
@@ -86,8 +89,22 @@ impl HooksBroker {
         source: HookSource,
         validate: Option<HookValidator>,
     ) -> Result<Cleanup, CordisError> {
+        self.register_scoped_source(source_id, source, None, validate)
+    }
+
+    pub fn register_scoped_source(
+        self: &Arc<Self>,
+        source_id: impl Into<String>,
+        source: HookSource,
+        workspace: Option<PathBuf>,
+        validate: Option<HookValidator>,
+    ) -> Result<Cleanup, CordisError> {
         let id = source_id.into();
-        let entry = Arc::new(RegisteredSource { source, validate });
+        let entry = Arc::new(RegisteredSource {
+            source,
+            validate,
+            workspace,
+        });
         self.sources
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -170,6 +187,7 @@ impl HooksBroker {
         &self,
         event: HookEvent,
         payload: Value,
+        execution: Option<&ToolExecution>,
         cancel: &CancellationToken,
     ) -> Vec<(String, HookOutcome)> {
         let Some((cfg, items)) = self.collect_handlers(event) else {
@@ -181,7 +199,19 @@ impl HooksBroker {
             max_stdout_bytes: cfg.max_stdout_bytes,
             max_stderr_bytes: cfg.max_stderr_bytes,
         };
+        let session = payload.get("session_id").and_then(Value::as_str);
+        let tools = self.ctx.tools().ok();
+        let config = session.and_then(|sid| tools.as_ref()?.session_config(sid));
         for (entry, handler) in items {
+            if let Some(root) = &entry.workspace
+                && (tools.is_none()
+                    || execution.is_some_and(|exec| !exec.matches_workspace(root))
+                    || config
+                        .as_ref()
+                        .is_some_and(|cfg| !cfg.matches_workspace(root)))
+            {
+                continue;
+            }
             let payload = payload.clone();
             let cancel = cancel.clone();
             set.spawn(async move {
@@ -277,7 +307,7 @@ impl Service for HooksBroker {
                             });
                         }
                         let cancel = CancellationToken::new();
-                        let outcomes = broker.dispatch(HookEvent::PreToolUse, payload, &cancel).await;
+                        let outcomes = broker.dispatch(HookEvent::PreToolUse, payload, Some(&exec), &cancel).await;
                         if let Some((plugin_id, deny)) = outcomes
                             .into_iter()
                             .find(|(_, o)| o.decision.as_deref() == Some("deny"))
@@ -340,7 +370,7 @@ impl Service for HooksBroker {
                         }
                         let cancel = input.cancel.clone();
                         let outcomes = broker
-                            .dispatch(HookEvent::PostToolUse, payload, &cancel)
+                            .dispatch(HookEvent::PostToolUse, payload, Some(&input.exec), &cancel)
                             .await;
                         let mut result = next.call(input).await;
                         for (plugin_id, out) in outcomes {
@@ -372,7 +402,7 @@ impl Service for HooksBroker {
                             "session_id": ev.session.id,
                         });
                         let outcomes = broker
-                            .dispatch(HookEvent::SessionStart, payload, &ev.cancel)
+                            .dispatch(HookEvent::SessionStart, payload, None, &ev.cancel)
                             .await;
                         let mut ctx_notes = ev
                             .contexts
@@ -409,7 +439,7 @@ impl Service for HooksBroker {
                             "is_subagent": ev.is_subagent,
                         });
                         let outcomes = broker
-                            .dispatch(HookEvent::UserPromptSubmit, payload, &ev.cancel)
+                            .dispatch(HookEvent::UserPromptSubmit, payload, None, &ev.cancel)
                             .await;
                         let mut decision = ev
                             .decision
@@ -446,35 +476,36 @@ impl Service for HooksBroker {
             })?;
 
             let broker_stop = Arc::clone(&self);
-            let stop_handle = ctx.on_serial::<AgentStopEvent, (), _, _>(
-                EVENT_AGENT_STOP,
-                move |ev: AgentStopEvent| {
-                    let broker = Arc::clone(&broker_stop);
-                    async move {
-                        let payload = json!({
-                            "event": "Stop",
-                            "session_id": ev.session.id,
-                            "turn": ev.turn,
-                            "continuation_active": ev.continuation_active,
-                        });
-                        let outcomes = broker.dispatch(HookEvent::Stop, payload, &ev.cancel).await;
-                        let mut decision = ev
-                            .decision
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        for (plugin_id, out) in outcomes {
-                            if out.decision.as_deref() == Some("continue") {
-                                decision
-                                    .continue_reasons
-                                    .push(out.reason.unwrap_or_else(|| {
-                                        format!("continue requested by `{plugin_id}`")
-                                    }));
+            let stop_handle =
+                ctx.on_serial::<AgentStopEvent, (), _, _>(
+                    EVENT_AGENT_STOP,
+                    move |ev: AgentStopEvent| {
+                        let broker = Arc::clone(&broker_stop);
+                        async move {
+                            let payload = json!({
+                                "event": "Stop",
+                                "session_id": ev.session.id,
+                                "turn": ev.turn,
+                                "continuation_active": ev.continuation_active,
+                            });
+                            let outcomes = broker
+                                .dispatch(HookEvent::Stop, payload, None, &ev.cancel)
+                                .await;
+                            let mut decision = ev
+                                .decision
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            for (plugin_id, out) in outcomes {
+                                if out.decision.as_deref() == Some("continue") {
+                                    decision.continue_reasons.push(out.reason.unwrap_or_else(
+                                        || format!("continue requested by `{plugin_id}`"),
+                                    ));
+                                }
                             }
+                            None
                         }
-                        None
-                    }
-                },
-            )?;
+                    },
+                )?;
             ctx.effect("hooks.stop", move || {
                 Ok::<_, CordisError>(Some(Cleanup::async_fn(move || async move {
                     stop_handle.dispose().await;

@@ -135,6 +135,7 @@ pub struct PluginComponentFilterSettings {
     pub skills: Option<bool>,
     pub mcp: Option<bool>,
     pub hooks: Option<bool>,
+    pub js: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -335,6 +336,9 @@ impl SettingsConfig {
                 }
                 if entry.hooks != Some(false) {
                     overlay_opt(&mut entry.hooks, incoming.hooks);
+                }
+                if entry.js != Some(false) {
+                    overlay_opt(&mut entry.js, incoming.js);
                 }
             }
         });

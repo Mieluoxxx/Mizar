@@ -163,13 +163,18 @@ pub fn referenced_hook_files(plugin_root: &Path, manifest: &HooksManifest) -> Ve
                 if arg.contains("${PLUGIN_DATA}") {
                     continue;
                 }
-                let candidate = if arg.contains("${PLUGIN_ROOT}") {
-                    PathBuf::from(expand_hook_arg(arg, plugin_root, data_placeholder))
-                } else {
-                    plugin_root.join(arg)
-                };
-                if candidate.is_file() {
-                    files.push(candidate);
+                let expanded = expand_hook_arg(arg, plugin_root, data_placeholder);
+                // An interpreter can load a script through an option such as
+                // node --require=./setup.js as well as a standalone argument.
+                let option_value = expanded
+                    .strip_prefix("--")
+                    .and_then(|arg| arg.split_once('='))
+                    .map(|(_, value)| value);
+                for path in std::iter::once(expanded.as_str()).chain(option_value) {
+                    let candidate = plugin_root.join(path);
+                    if candidate.is_file() {
+                        files.push(candidate);
+                    }
                 }
             }
         }

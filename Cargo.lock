@@ -2300,14 +2300,16 @@ name = "mizar-plugins"
 version = "0.4.2"
 dependencies = [
  "cordis",
+ "mizar-agent-loop",
  "mizar-hooks",
  "mizar-mcp",
  "mizar-skills",
  "mizar-tools",
+ "rquickjs",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

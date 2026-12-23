@@ -450,12 +450,21 @@ impl LoadedMizarConfig {
 
     #[cfg(feature = "plugins")]
     pub fn plugins_config(&self, workspace: &Path) -> mizar_plugins::PluginsConfig {
+        self.plugins_config_for_target(workspace, self.settings_path.as_deref())
+    }
+
+    #[cfg(feature = "plugins")]
+    pub fn plugins_config_for_target(
+        &self,
+        workspace: &Path,
+        settings_path: Option<&Path>,
+    ) -> mizar_plugins::PluginsConfig {
         let mut config = mizar_plugins::PluginsConfig {
             enabled: true,
             include_project_plugins: true,
             ..Default::default()
         };
-        self.apply_plugins_config(&mut config, workspace);
+        self.apply_plugins_config_for_target(&mut config, workspace, settings_path);
         config
     }
 
@@ -465,7 +474,27 @@ impl LoadedMizarConfig {
         dst: &mut mizar_plugins::PluginsConfig,
         workspace: &Path,
     ) {
+        self.apply_plugins_config_for_target(dst, workspace, self.settings_path.as_deref());
+    }
+
+    #[cfg(feature = "plugins")]
+    fn apply_plugins_config_for_target(
+        &self,
+        dst: &mut mizar_plugins::PluginsConfig,
+        workspace: &Path,
+        settings_path: Option<&Path>,
+    ) {
         dst.workspace = workspace.to_owned();
+        dst.settings_path = settings_path.map(Path::to_path_buf);
+        let writing_global = self
+            .global_dir
+            .as_ref()
+            .is_some_and(|g| settings_path == Some(g.join("settings.json").as_path()));
+        if writing_global {
+            dst.inherited_disabled_plugins.clear();
+        } else {
+            dst.inherited_disabled_plugins = self.inherited_disabled_agent_plugins.clone();
+        }
         dst.global_plugins_dir = self.global_dir.as_ref().map(|d| d.join("plugins"));
         dst.include_global_plugins = !self.isolated;
         dst.project_extra_paths
@@ -484,6 +513,7 @@ impl LoadedMizarConfig {
                 apply_opt_clone(&mut entry.skills, &filter.skills);
                 apply_opt_clone(&mut entry.mcp, &filter.mcp);
                 apply_opt_clone(&mut entry.hooks, &filter.hooks);
+                apply_opt_clone(&mut entry.js, &filter.js);
             }
         }
         dst.include_global_plugins &= !self.isolated;

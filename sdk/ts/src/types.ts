@@ -787,6 +787,8 @@ export interface PluginEntryStatus {
   skillsMounted: boolean;
   mcpServers: string[];
   hooksEvents: string[];
+  jsTools: string[];
+  jsEvents: string[];
   hasMizarExt: boolean;
   errors: string[];
 }

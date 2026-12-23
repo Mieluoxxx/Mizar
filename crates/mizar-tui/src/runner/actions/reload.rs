@@ -146,7 +146,10 @@ impl ActionCtx<'_> {
                 cfg.catalog_description_max_length = max_len;
                 cfg.disabled = skills.disabled;
             });
-            plugins.update_plugins_config(loaded.plugins_config(&self.config.workspace));
+            plugins.update_plugins_config(loaded.plugins_config_for_target(
+                &self.config.workspace,
+                self.config.settings_path.as_deref(),
+            ));
             for module in plugins.optional_modules() {
                 let want = !desired.contains(&module.id);
                 if module.enabled == want {
@@ -762,7 +765,10 @@ impl ActionCtx<'_> {
             broker.set_config(hk_cfg);
         }
         if let Some(mgr) = self.ctx.get::<mizar_agent_spine::PluginManager>("plugins") {
-            let pl_cfg = loaded.plugins_config(&self.config.workspace);
+            let pl_cfg = loaded.plugins_config_for_target(
+                &self.config.workspace,
+                self.config.settings_path.as_deref(),
+            );
             let snap = mgr.reload(Some(pl_cfg)).await;
             summary.push(ui_format!("插件({})", "plugins({})", snap.plugins.len()));
             for err in snap.errors {

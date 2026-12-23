@@ -10,11 +10,13 @@ workspace = true
 
 [dependencies]
 cordis = { workspace = true }
+mizar-agent-loop = { workspace = true }
 mizar-hooks = { workspace = true }
 mizar-mcp = { workspace = true }
 mizar-skills = { workspace = true }
 mizar-tools = { workspace = true }
+rquickjs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-thiserror = { workspace = true }
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time"] }
+tokio-util = { workspace = true }

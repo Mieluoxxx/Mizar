@@ -216,7 +216,7 @@ impl ModuleSpec {
             Self::Plugins(_) => (
                 "plugins",
                 "统一插件包管理",
-                "发现并按信任门控挂载 Agent Plugins 1.1 插件包（skills / mcp / hooks）",
+                "发现并按信任门控挂载 Agent Plugins 1.1 插件包（skills / mcp / hooks / QuickJS）",
             ),
             #[cfg(feature = "model-prompts")]
             Self::ModelPrompts(_) => (
@@ -462,13 +462,26 @@ impl SpinePlugins {
             slots.push(ModuleSlot { meta, spec, fibers });
         }
 
-        Ok(Arc::new(Self {
-            ctx,
+        let this = Arc::new(Self {
+            ctx: ctx.clone(),
             slots: Mutex::new(slots),
             startup_errors,
             protected_mounted,
             op_lock: AsyncMutex::new(()),
-        }))
+        });
+        #[cfg(feature = "plugins")]
+        {
+            let weak = Arc::downgrade(&this);
+            let _ = ctx.on::<PluginsConfig, _>(
+                mizar_plugins::EVENT_PLUGINS_CONFIG_CHANGED,
+                move |cfg: &PluginsConfig| {
+                    if let Some(sp) = weak.upgrade() {
+                        sp.update_plugins_config(cfg.clone());
+                    }
+                },
+            )?;
+        }
+        Ok(this)
     }
 
     fn is_protected_mounted(&self, id: &str) -> bool {
@@ -540,7 +553,7 @@ impl SpinePlugins {
             LiveUpdate,
             Remount {
                 old_fibers: Vec<Fiber>,
-                spec: ModuleSpec,
+                spec: Box<ModuleSpec>,
             },
         }
 
@@ -566,7 +579,7 @@ impl SpinePlugins {
                 } else {
                     Change::Remount {
                         old_fibers: std::mem::take(&mut slot.fibers),
-                        spec: slot.spec.clone(),
+                        spec: Box::new(slot.spec.clone()),
                     }
                 }
             }

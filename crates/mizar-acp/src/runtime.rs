@@ -107,6 +107,7 @@ pub async fn start_runtime(cfg: AcpCliConfig) -> Result<StartedAcpRuntime, Strin
         .await
         .map_err(|e| format!("core services failed to become ready: {e}"))?;
 
+    app.wait_all_settled().await;
     let _ = Arc::clone(
         &app.service::<mizar_agent_loop::AgentLoop>("agentLoop")
             .map_err(|e| format!("agentLoop unavailable: {e}"))?,

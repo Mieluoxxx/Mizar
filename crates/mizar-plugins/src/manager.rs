@@ -26,6 +26,10 @@ struct ProjectMount {
 }
 
 impl ProjectMount {
+    fn canonical_workspace(&self) -> PathBuf {
+        std::fs::canonicalize(&self.workspace).unwrap_or_else(|_| self.workspace.clone())
+    }
+
     fn capture(workspace: &Path, files: Vec<PathBuf>) -> Result<Self, String> {
         let (fingerprint, _) = fingerprint_files(workspace, &files)?;
         Ok(Self {
@@ -77,6 +81,7 @@ impl ProjectMount {
     }
 }
 
+pub const EVENT_PLUGINS_CONFIG_CHANGED: &str = "plugins/config-changed";
 pub const SERVICE_PLUGINS: &str = "plugins";
 
 #[derive(Debug, Clone)]
@@ -86,7 +91,7 @@ pub struct ShadowedSkillReport {
     pub shadowed_source: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct PluginEntryStatus {
     pub id: String,
     pub display_name: Option<String>,
@@ -98,6 +103,8 @@ pub struct PluginEntryStatus {
     pub skills_mounted: bool,
     pub mcp_servers: Vec<String>,
     pub hooks_events: Vec<String>,
+    pub js_tools: Vec<String>,
+    pub js_events: Vec<String>,
     pub has_mizar_ext: bool,
     pub errors: Vec<String>,
 }
@@ -132,6 +139,7 @@ pub struct PluginManager {
     mounted_fibers: Mutex<Vec<Fiber>>,
     project_exec_fibers: Mutex<Vec<Fiber>>,
     project_mount: Mutex<Option<Arc<ProjectMount>>>,
+    manage_tool_cleanup: AsyncMutex<Option<Cleanup>>,
     op_lock: AsyncMutex<()>,
 }
 
@@ -162,14 +170,95 @@ impl PluginManager {
             *self
                 .config
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = cfg;
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = cfg.clone();
+            self.ctx.emit(EVENT_PLUGINS_CONFIG_CHANGED, cfg);
         }
         self.teardown_mounted().await;
         self.mount_all(&self.ctx).await;
         self.snapshot()
     }
 
-    /// Unmounts only project-origin MCP and hooks fibers without disturbing global or configured plugins.
+    pub fn workspace(&self) -> PathBuf {
+        self.config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .workspace
+            .clone()
+    }
+
+    async fn sync_manage_tool(self: &Arc<Self>, enabled: bool) {
+        let mut slot = self.manage_tool_cleanup.lock().await;
+        if enabled {
+            if slot.is_none()
+                && let Ok(tools_rt) = self.ctx.service::<mizar_tools::ToolRuntime>("tools")
+            {
+                match crate::tool::register_plugin_manage_tool(tools_rt, Arc::clone(self)) {
+                    Ok(cleanup) => *slot = Some(cleanup),
+                    Err(err) => self.ctx.logger_named("plugins").error(err),
+                }
+            }
+        } else if let Some(cleanup) = slot.take() {
+            run_cleanups(vec![cleanup]).await;
+        }
+    }
+
+    pub(crate) async fn set_plugin_enabled_transactional(
+        self: &Arc<Self>,
+        id: &str,
+        enabled: bool,
+        persist: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<PluginSnapshot, String> {
+        let _guard = self.op_lock.lock().await;
+        let exists = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .plugins
+            .iter()
+            .any(|p| p.id == id);
+        if !exists {
+            return Err(format!("plugin `{id}` not found"));
+        }
+        let settings_path = {
+            let cfg = self
+                .config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if enabled
+                && cfg
+                    .inherited_disabled_plugins
+                    .iter()
+                    .any(|p| p.trim() == id)
+            {
+                return Err(format!(
+                    "plugin `{id}` is disabled in global plugins.disabledPlugins; remove it from global settings first"
+                ));
+            }
+            cfg.settings_path.clone()
+        };
+        if let Some(path) = settings_path {
+            persist(&path)?;
+        }
+        let next_cfg = {
+            let mut cfg = self
+                .config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cfg.disabled_plugins.retain(|s| s.trim() != id);
+            if !enabled {
+                cfg.disabled_plugins.push(id.to_owned());
+            }
+            cfg.disabled_plugins.sort();
+            cfg.disabled_plugins.dedup();
+            cfg.clone()
+        };
+        self.ctx.emit(EVENT_PLUGINS_CONFIG_CHANGED, next_cfg);
+        self.teardown_mounted().await;
+        self.mount_all(&self.ctx).await;
+        Ok(self.snapshot())
+    }
+
+    /// Unmounts project executables without disturbing global or configured plugins.
     pub async fn revoke_project_trust(self: &Arc<Self>) -> PluginSnapshot {
         self.revoke_project_trust_with_label("untrusted").await
     }
@@ -248,6 +337,8 @@ impl PluginManager {
                     entry.trust = label.to_string();
                     entry.mcp_servers.clear();
                     entry.hooks_events.clear();
+                    entry.js_tools.clear();
+                    entry.js_events.clear();
                 }
             }
         }
@@ -360,6 +451,8 @@ impl PluginManager {
                 skills_mounted: false,
                 mcp_servers: Vec::new(),
                 hooks_events: Vec::new(),
+                js_tools: Vec::new(),
+                js_events: Vec::new(),
                 has_mizar_ext: bundle.has_mizar_ext,
                 errors: Vec::new(),
             };
@@ -380,6 +473,15 @@ impl PluginManager {
             if bundle.hooks_file.is_some() && filter.hooks.unwrap_or(true) && !trusted {
                 let msg = format!(
                     "hooks skipped: project plugin `{}` is {}",
+                    bundle.id, trust_label
+                );
+                logger.warn(msg.clone());
+                entry_status.errors.push(msg);
+            }
+
+            if bundle.js_entry.is_some() && filter.js.unwrap_or(true) && !trusted {
+                let msg = format!(
+                    "js skipped: project plugin `{}` is {}",
                     bundle.id, trust_label
                 );
                 logger.warn(msg.clone());
@@ -411,6 +513,7 @@ impl PluginManager {
             .snapshot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = base_snapshot;
+        self.sync_manage_tool(cfg.enabled).await;
         if !cfg.enabled || prepared.is_empty() {
             return;
         }
@@ -510,7 +613,8 @@ impl PluginManager {
         let executable = prepared.iter().filter(|item| {
             item.trusted
                 && item.bundle.origin == PluginOrigin::Project
-                && ((item.bundle.mcp_file.is_some() && item.filter.mcp.unwrap_or(true))
+                && ((item.bundle.js_entry.is_some() && item.filter.js.unwrap_or(true))
+                    || (item.bundle.mcp_file.is_some() && item.filter.mcp.unwrap_or(true))
                     || (item.bundle.hooks_file.is_some() && item.filter.hooks.unwrap_or(true)))
         });
         let files: Vec<_> = executable
@@ -719,9 +823,10 @@ impl PluginManager {
                                         trusted: item.trusted,
                                         manifest,
                                     };
-                                    match broker.register_checked_source(
+                                    match broker.register_scoped_source(
                                         format!("plugin:{}", item.bundle.id),
                                         source,
+                                        project.as_ref().map(|m| m.canonical_workspace()),
                                         project.as_ref().map(|mount| mgr.validator(mount)),
                                     ) {
                                         Ok(cleanup) => {
@@ -778,6 +883,164 @@ impl PluginManager {
                     Err(err) => logger.error(format!("plugin hooks mount fiber failed: {err}")),
                 }
             }
+            let bundles: Vec<_> = prepared
+                .iter()
+                .filter(|p| {
+                    (p.bundle.origin == PluginOrigin::Project) == is_project
+                        && p.bundle.js_entry.is_some()
+                        && p.filter.js.unwrap_or(true)
+                        && p.trusted
+                })
+                .cloned()
+                .collect();
+            if !bundles.is_empty() {
+                let mgr = Arc::clone(self);
+                let project = project.clone();
+                let log = logger.clone();
+                match ctx.try_inject(["tools"], move |c| {
+                    let mgr = Arc::clone(&mgr);
+                    let bundles = bundles.clone();
+                    let project = project.clone();
+                    let log = log.clone();
+                    async move {
+                        let tools_rt = c.service::<mizar_tools::ToolRuntime>("tools")?;
+                        let mut cleanups = Vec::new();
+                        let mut mounted_ids = Vec::new();
+                        for item in &bundles {
+                            let Some(ref js_entry) = item.bundle.js_entry else {
+                                continue;
+                            };
+                            let bytes = match &project {
+                                Some(mount) if mgr.validate_mount(mount) => {
+                                    mount.read_approved(js_entry)
+                                }
+                                Some(_) => break,
+                                None => std::fs::read(js_entry)
+                                    .map_err(|err| format!("{}: {err}", js_entry.display())),
+                            };
+                            let bytes = match bytes {
+                                Ok(bytes) => bytes,
+                                Err(err) => {
+                                    mgr.update_entry(&item.bundle.id, |e| {
+                                        e.errors.push(format!("js: {err}"))
+                                    });
+                                    continue;
+                                }
+                            };
+                            match crate::js::validate_js_bytes(
+                                &item.bundle.id,
+                                &item.bundle.root,
+                                js_entry,
+                                bytes,
+                            )
+                            .await
+                            {
+                                Ok(spec) => {
+                                    let tool_names: Vec<String> =
+                                        spec.tools.iter().map(|t| t.name.clone()).collect();
+                                    let event_names = spec.events.clone();
+                                    match crate::js::mount_js_plugin(
+                                        &c,
+                                        Arc::clone(&tools_rt),
+                                        spec,
+                                        project.as_ref().map(|m| crate::js::ProjectScope {
+                                            workspace: m.canonical_workspace(),
+                                            validate: mgr.validator(m),
+                                        }),
+                                    )
+                                    .await
+                                    {
+                                        Ok(js_cleanups) => {
+                                            cleanups.extend(js_cleanups);
+                                            mounted_ids.push(item.bundle.id.clone());
+                                            mgr.update_entry(&item.bundle.id, |e| {
+                                                e.js_tools = tool_names;
+                                                e.js_events = event_names;
+                                            });
+                                        }
+                                        Err(err) => {
+                                            let msg = format!("js: {err}");
+                                            log.error(format!(
+                                                "plugin `{}` js mount error: {err}",
+                                                item.bundle.id
+                                            ));
+                                            mgr.update_entry(&item.bundle.id, |e| {
+                                                e.errors.push(msg)
+                                            });
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    let msg = format!("js: {err}");
+                                    log.error(format!(
+                                        "plugin `{}` js validation error: {err}",
+                                        item.bundle.id
+                                    ));
+                                    mgr.update_entry(&item.bundle.id, |e| e.errors.push(msg));
+                                }
+                            }
+                        }
+                        let mgr_cleanup = Arc::clone(&mgr);
+                        let cleanups_slot = Arc::new(tokio::sync::Mutex::new(Some(cleanups)));
+                        let mounted_slot = Arc::new(Mutex::new(Some(mounted_ids)));
+                        let cleanups_for_effect = Arc::clone(&cleanups_slot);
+                        let mounted_for_effect = Arc::clone(&mounted_slot);
+                        let effect_res = c.effect("plugins.js", move || {
+                            let cleanups_inner = Arc::clone(&cleanups_for_effect);
+                            let mounted_inner = Arc::clone(&mounted_for_effect);
+                            let mgr_inner = Arc::clone(&mgr_cleanup);
+                            Ok::<_, CordisError>(Some(Cleanup::async_fn(move || async move {
+                                if let Some(ids) = mounted_inner
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .take()
+                                {
+                                    for id in &ids {
+                                        mgr_inner.update_entry(id, |e| {
+                                            e.js_tools.clear();
+                                            e.js_events.clear();
+                                        });
+                                    }
+                                }
+                                if let Some(pending) = cleanups_inner.lock().await.take() {
+                                    run_cleanups(pending).await;
+                                }
+                            })))
+                        });
+                        if let Err(err) = effect_res {
+                            if let Some(ids) = mounted_slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take()
+                            {
+                                for id in &ids {
+                                    mgr.update_entry(id, |e| {
+                                        e.js_tools.clear();
+                                        e.js_events.clear();
+                                    });
+                                }
+                            }
+                            if let Some(pending) = cleanups_slot.lock().await.take() {
+                                run_cleanups(pending).await;
+                            }
+                            return Err(err);
+                        }
+                        Ok::<_, CordisError>(())
+                    }
+                }) {
+                    Ok(fiber) => {
+                        if ctx.get::<mizar_tools::ToolRuntime>("tools").is_some() {
+                            settle_now.push(fiber.clone());
+                        }
+                        if is_project {
+                            new_project_exec_fibers.push(fiber);
+                        } else {
+                            new_fibers.push(fiber);
+                        }
+                    }
+                    Err(err) => logger.error(format!("plugin js mount fiber failed: {err}")),
+                }
+            }
         }
 
         self.mounted_fibers
@@ -820,6 +1083,7 @@ impl Service for PluginManager {
             mounted_fibers: Mutex::new(Vec::new()),
             project_exec_fibers: Mutex::new(Vec::new()),
             project_mount: Mutex::new(None),
+            manage_tool_cleanup: AsyncMutex::new(None),
             op_lock: AsyncMutex::new(()),
         }))
     }
@@ -832,6 +1096,7 @@ impl Service for PluginManager {
                 Ok::<_, CordisError>(Some(Cleanup::async_fn(move || async move {
                     let _guard = mgr_unload.op_lock.lock().await;
                     mgr_unload.teardown_mounted().await;
+                    mgr_unload.sync_manage_tool(false).await;
                 })))
             })?;
             let _guard = self.op_lock.lock().await;

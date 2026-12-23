@@ -39,9 +39,9 @@ pub use mizar_model_prompts::{
 };
 #[cfg(feature = "plugins")]
 pub use mizar_plugins::{
-    PluginComponentFilter, PluginEntryStatus, PluginManager, PluginOrigin, PluginSnapshot,
-    PluginsConfig, PluginsContextExt, SERVICE_PLUGINS, ShadowedSkillReport,
-    collect_workspace_trust_files, discover_plugin_dirs, load_bundle,
+    EVENT_PLUGINS_CONFIG_CHANGED, PluginComponentFilter, PluginEntryStatus, PluginManager,
+    PluginOrigin, PluginSnapshot, PluginsConfig, PluginsContextExt, SERVICE_PLUGINS,
+    ShadowedSkillReport, collect_workspace_trust_files, discover_plugin_dirs, load_bundle,
 };
 #[cfg(feature = "session-title")]
 pub use mizar_session_title::{

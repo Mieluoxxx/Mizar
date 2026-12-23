@@ -1,0 +1,7 @@
+{
+  "name": "example-js",
+  "displayName": "Example JS Plugin",
+  "version": "0.1.0",
+  "description": "Minimal QuickJS runtime plugin template for Mizar",
+  "entry": "index.js"
+}
