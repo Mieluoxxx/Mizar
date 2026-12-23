@@ -454,6 +454,7 @@ pub(crate) async fn run_script(
     let seq_host = Arc::clone(&nested_seq);
     let tools_host = Arc::clone(&tools_rt);
     let parent_session = call_ctx.exec.session_id.clone();
+    let parent_call_id = call_ctx.exec.call_id.clone();
     let updates = call_ctx.on_update.clone();
     let nested_cancel = script_cancel.clone();
     let exit_host = Arc::clone(&exit_signal);
@@ -580,6 +581,7 @@ pub(crate) async fn run_script(
                     let wait = call_wait.clone();
                     let tools = Arc::clone(&tools_host);
                     let session = parent_session.clone();
+                    let parent_call_id = parent_call_id.clone();
                     let updates = updates.clone();
 
                     let child_cancel = nested_cancel.clone();
@@ -621,15 +623,9 @@ pub(crate) async fn run_script(
                         if let (Some(cb), Some(preview)) = (&updates, preview) { cb(ToolUpdate {preview, details: None}); }
 
                         let t0 = Instant::now();
-                        let res = tools
-                            .execute_nested(
-                                ToolExecution::new(
-                                    raw_name, parsed_args, session,
-                                ),
-                                child_cancel,
-                                None,
-                            )
-                            .await;
+                        let mut exec = ToolExecution::new(raw_name, parsed_args, session);
+                        exec.parent_call_id = Some(parent_call_id);
+                        let res = tools.execute_nested(exec, child_cancel, None).await;
                         let elapsed = t0.elapsed().as_millis() as u64;
 
                         let preview = {

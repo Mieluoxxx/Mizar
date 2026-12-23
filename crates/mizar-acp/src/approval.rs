@@ -100,11 +100,15 @@ pub fn register_approval_hook(
                         turn_cancel,
                     } => (cwd, foreground, turn_cancel),
                 };
-                let call_id = exec.call_id.clone();
+                let item_id = exec
+                    .parent_call_id
+                    .as_ref()
+                    .unwrap_or(&exec.call_id)
+                    .clone();
                 let request = build_permission_request(&session_id, &exec, &cwd);
 
                 let outcome = foreground
-                    .with_user_action(Some(call_id), turn_cancel, move |cancel| async move {
+                    .with_user_action(Some(item_id), turn_cancel, move |cancel| async move {
                         let sent = connection.send_request(request);
                         let cancel_handle = sent.cancellation_handle();
                         let cancel_watcher = tokio::spawn(async move {

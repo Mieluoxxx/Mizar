@@ -85,8 +85,7 @@ impl CodemodeRuntime {
                     self.worker_sem.add_permits(removed);
                 }
                 return Err(format!(
-                    "cannot shrink maxWorkers from {previous} to {next} while {} worker(s) are active",
-                    need - removed
+                    "cannot shrink maxWorkers from {previous} to {next} while workers are busy"
                 ));
             }
         }
@@ -162,7 +161,8 @@ fn register_codemode_tool(
             let store = Arc::clone(&store_for_exec);
             let sem = Arc::clone(&sem_for_exec);
             let timeout_ms = timeout_ms.load(Ordering::Relaxed);
-            let allow_spill = allow_disk_spill.load(Ordering::Relaxed);
+            let allow_spill = allow_disk_spill.load(Ordering::Relaxed)
+                && !call_ctx.session_config.as_ref().is_some_and(|cfg| cfg.disable_codemode_disk_spill);
             async move {
                 let code = args
                     .get("code")

@@ -128,8 +128,10 @@
 | 检查工具声明并执行 `print("hello"); return [typeof print("world"), typeof console.log("end")]` | 声明明确两个打印函数均返回 `undefined`。三条日志按顺序出现，返回数组的两项均为字符串 `"undefined"` |
 | 分别执行 `return typeof text`、`const text = "ok"; print(text)`、`const print = 1; return print` 和 `const tools = await api(); print("index", tools, 42, undefined)` | 旧全局名的类型为 `"undefined"`。局部变量可遮蔽同名沙箱绑定，返回 `1`，最后一段依次打印标签、目录、数字和 `undefined`。下一段可正常使用 `tools` 和 `print`。同一作用域两次 `const x` 仍报 JS 语法错误。 |
 | 执行 `console.log("before"); throw new Error("boom")`，再在另一段脚本中打印 `before`、成功调用 `read`、打印 `after`，最后执行 `print("marker").slice(0, 1)` | 下一条模型请求与 JSONL 中，第一段保留 `boom` 和 `before`，第二段保留 `read` 成功状态、真实的 `slice` 异常以及依次出现的 `before`、`after`、`marker` |
-| 检查工具声明和系统提示，分别让脚本返回含标题恰好 8 KiB 和超过 8 KiB 的单行文本 | 声明说明日志和返回值共用预算，系统提示给出筛选并发结果的示例。恰好达到上限时完整返回。超限时预览和路径合计不超过 8 KiB，打开路径可读到完整文本。 |
+| 检查工具声明和系统提示，分别让脚本返回含标题恰好 8 KiB 和超过 8 KiB 的单行文本 | 声明说明日志和返回值共用预算，系统提示给出筛选并发结果的示例。恰好达到上限时完整返回。允许归档时，超限预览和路径合计不超过 8 KiB，打开路径可读到完整文本。 |
 | 分别打印 3000 行短日志、超过 8 KiB 的多行日志、含中文与 emoji 的超长单行，在首尾放不同标记后抛错 | 失败回执含诊断头不超过 2000 行、8 KiB，保留子调用摘要、错误原因、首尾标记和中间省略提示。字符完整、首尾无重复，提示路径中的归档保留全部日志。改为成功返回时仍按原策略保留开头 |
+| 在 `--read-only` 下打印首尾含不同标记的超长 UTF-8 单行后抛错，再试一条超长日志后接多条短日志 | 回执保留真实首尾与中间省略提示，末尾短日志按序出现，不重复前缀，不产生归档文件 |
+| 在 Unix 让 `XDG_RUNTIME_DIR` 不可用，运行超限的 Codemode，再让缓存目录也不可用并执行输出超过 400 行的 Bash 命令 | 依次使用可用的缓存目录、系统临时目录下的用户私有子目录。完整归档可读，目录权限为 `0700`，文件权限为 `0600`，Bash 成功执行的结果仍为成功 |
 | 打印一行短日志后抛出超过 8 KiB 的异常 | 错误摘要和短日志均可见，完整异常可从归档读取，异常末尾不会被当成日志 |
 | 分别通过正常返回和 `exit()` 结束脚本 | 后续调用都能读到已提交的值 |
 | 在 `queueMicrotask` 回调中抛错（分别在 `await` 期间与返回后的微任务收尾阶段触发），或在微任务中死循环超时、调用 `exit()` | 微任务抛错不会静默丢失且返回真实 JS 错误消息，暂存值被丢弃；先吞掉 `exit()` 后微任务抛错仍按失败回滚；微任务超时报告超时错误；微任务调用 `exit()` 按正常退出提交暂存值 |
@@ -460,11 +462,15 @@
   5. 发送 `session/list`、`session/close` 后重发 `session/prompt`；随后 `session/resume`（带 `replayFrom: { "type": "start" }`），最后 `session/delete`。
   6. 以 `--approval-mode ask` 启动，触发非只读工具，验证 `session/request_permission`（`bash` 携带 `command` subject）并在 `session/cancel` 时撤销。
   7. 在慢回合中以独立 `idempotencyKey` 提交插话，领取前调用 `session/cancel`。等待空闲后用同一键重发两次。
+  8. 通过本地模型端点以 `--tools-preset all --approval-mode read_only` 启动 ACP，令 Codemode 返回 9,000 字节文本。在同一会话切换至 `ask` 再切回 `read_only`，分别重复调用。
+  9. 在 `ask` 会话中仅让一个 Codemode 调用等待嵌套 Bash 的权限请求，观察前台状态，再拒绝请求。
 - **验收**：
   1. `--protocol-version` 输出 `2`；v1 握手返回 `-32022`；v2 握手返回 `protocolVersion: 2` 与完整对象式 `capabilities.session`。
   2. `session/prompt` 立即返回 `{ messageId }`，随后按序推送同 `messageId` 的 `user_message`、`state_update(running)`、流式内容/工具/终端更新及 `state_update(idle, stopReason: "end_turn")`；同 `idempotencyKey` 重试返回相同 `messageId` 且不触发第二轮执行。
   3. `session/resume(replayFrom: start)` 按序重放完整历史、发出 `replay_complete` 与当前 `state_update(idle)` 后返回响应；`session/close` 后向已关闭会话发 prompt 返回 `-32002`；`session/delete` 成功移除会话。
   4. 尚未领取的插话请求返回 `-32800`，取消回合的历史不含这条插话。重发时两次响应的 `messageId` 一致，后续历史只新增一次对应输入。
+  5. 两次只读调用均在内存中截断，只有中间的 `ask` 调用生成完整归档。其他会话不受该会话切换影响。
+  6. 嵌套审批等待期间前台处于 `requires_action`。拒绝后恢复 `running`，Bash 未执行，回合结束时进入 `idle`。
 
 ## S32. Handoff 分段交接、`/compact` 底层交接与 `session://current` 回读（Agent）
 

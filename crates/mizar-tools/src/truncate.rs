@@ -388,50 +388,26 @@ pub fn visit_utf8(
     }
 }
 
-fn temp_output_dir() -> PathBuf {
-    #[cfg(unix)]
-    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(runtime_dir).join("mizar");
-    }
-    if let Some(cache_dir) = dirs::cache_dir() {
-        return cache_dir.join("mizar").join("tmp");
-    }
-    std::env::temp_dir().join("mizar")
+#[cfg(unix)]
+fn current_uid() -> libc::uid_t {
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    unsafe { libc::geteuid() }
 }
 
 fn ensure_private_temp_dir(dir: &std::path::Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        if let Ok(meta) = std::fs::symlink_metadata(dir) {
-            if meta.file_type().is_symlink() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("refusing symlinked temp directory: {}", dir.display()),
-                ));
-            }
-            if !meta.is_dir() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    format!("temp path is not a directory: {}", dir.display()),
-                ));
-            }
-            let mode = meta.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
-                let mut perms = meta.permissions();
-                perms.set_mode(0o700);
-                std::fs::set_permissions(dir, perms)?;
-            }
-            return Ok(());
-        }
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(dir)?;
-        let mut perms = std::fs::metadata(dir)?.permissions();
-        if perms.mode() & 0o777 != 0o700 {
-            perms.set_mode(0o700);
-            std::fs::set_permissions(dir, perms)?;
+        let meta = std::fs::symlink_metadata(dir)?;
+        if !meta.is_dir() || meta.uid() != current_uid() || meta.mode() & 0o077 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("not a private output directory: {}", dir.display()),
+            ));
         }
         Ok(())
     }
@@ -441,15 +417,12 @@ fn ensure_private_temp_dir(dir: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
-fn temp_output_path(prefix: &str) -> (PathBuf, PathBuf) {
-    let dir = temp_output_dir();
+fn create_temp_output_in(
+    dir: &std::path::Path,
+    prefix: &str,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    ensure_private_temp_dir(dir)?;
     let path = dir.join(format!("{prefix}{}.log", uuid::Uuid::new_v4()));
-    (dir, path)
-}
-
-pub fn create_temp_output_file_sync(prefix: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
-    let (dir, path) = temp_output_path(prefix);
-    ensure_private_temp_dir(&dir)?;
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true).write(true).create_new(true);
     #[cfg(unix)]
@@ -459,6 +432,26 @@ pub fn create_temp_output_file_sync(prefix: &str) -> std::io::Result<(PathBuf, s
     }
     let file = opts.open(&path)?;
     Ok((path, file))
+}
+
+pub fn create_temp_output_file_sync(prefix: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
+    // Only a successful exclusive open establishes that the directory is usable.
+    #[cfg(unix)]
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty())
+        && let Ok(output) = create_temp_output_in(&PathBuf::from(runtime).join("mizar"), prefix)
+    {
+        return Ok(output);
+    }
+    if let Some(cache) = dirs::cache_dir()
+        && let Ok(output) = create_temp_output_in(&cache.join("mizar").join("tmp"), prefix)
+    {
+        return Ok(output);
+    }
+    #[cfg(unix)]
+    let fallback = std::env::temp_dir().join(format!("mizar-{}", current_uid()));
+    #[cfg(not(unix))]
+    let fallback = std::env::temp_dir().join("mizar");
+    create_temp_output_in(&fallback, prefix)
 }
 
 pub async fn create_temp_output_file(prefix: &str) -> std::io::Result<(PathBuf, tokio::fs::File)> {
