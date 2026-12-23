@@ -20,7 +20,8 @@ use mizar_plugins::{
 };
 use mizar_session::{
     HistoryPage, PersistenceError, SegmentDetail, Session, SessionContextExt, SessionCreateOptions,
-    SessionEvent, SessionHeader, SessionListQuery, SessionStore, render_segment_index_for,
+    SessionEvent, SessionHeader, SessionListQuery, SessionPersistenceContextExt, SessionStore,
+    render_segment_index_for,
 };
 use mizar_system_prompt::{PromptSection, SystemPromptContextExt};
 use mizar_tools::trust::{ProjectTrustStore, TrustStatus};
@@ -163,6 +164,38 @@ fn require_session(sessions: &SessionStore, session_id: &str) -> Result<Arc<Sess
     sessions
         .get(session_id)
         .ok_or_else(|| RpcError::app(-32004, format!("session not found: {session_id}")))
+}
+
+fn check_turn_target(header: &SessionHeader) -> Result<(), RpcError> {
+    if header.is_subagent() {
+        return Err(RpcError::forbidden(
+            "Cannot drive a subagent directly. Use subagent.send with its parent session ID.",
+        ));
+    }
+    Ok(())
+}
+
+fn check_archived_turn_target(state: &BridgeState, id: &str) -> Result<(), RpcError> {
+    // Reject archived children before loading them triggers replay or crash repair.
+    if let Some(storage) = state.ctx.session_persistence()
+        && let Some(header) = storage.load_header(id).map_err(persistence_rpc_error)?
+    {
+        check_turn_target(&header)?;
+    }
+    Ok(())
+}
+
+fn turn_session(state: &BridgeState, id: String) -> Result<Arc<Session>, RpcError> {
+    let sessions = sessions_service(state)?;
+    let session = match sessions.get_loaded(&id) {
+        Some(session) => session,
+        None => {
+            check_archived_turn_target(state, &id)?;
+            sessions.get_or_create(Some(id))
+        }
+    };
+    check_turn_target(&session.header())?;
+    Ok(session)
 }
 
 fn tools_service(state: &BridgeState) -> Result<Arc<ToolRuntime>, RpcError> {
@@ -485,13 +518,14 @@ struct SessionCreateParams {
 async fn handle_session_create(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
     let p: SessionCreateParams = parse_params(params)?;
     let sessions = sessions_service(&state)?;
-    if let Some(id) = &p.id
-        && sessions.contains_in_memory(id)
-    {
-        return Err(RpcError::app(
-            -32006,
-            format!("session {id} already loaded"),
-        ));
+    if let Some(id) = &p.id {
+        if sessions.contains_in_memory(id) {
+            return Err(RpcError::app(
+                -32006,
+                format!("session {id} already loaded"),
+            ));
+        }
+        check_archived_turn_target(&state, id)?;
     }
     let session = sessions.create_with(SessionCreateOptions {
         id: p.id,
@@ -1552,8 +1586,7 @@ async fn spawn_bridge_turn(
         return Err(RpcError::app(-32006, "bridge is shutting down"));
     }
     let agent_loop = agent_loop_service(&state)?;
-    let sessions = sessions_service(&state)?;
-    let session = sessions.get_or_create(Some(session_id));
+    let session = turn_session(&state, session_id)?;
 
     if let Some(header_cwd) = session.header().cwd
         && let Ok(tools) = state.ctx.tools()
@@ -1626,11 +1659,10 @@ async fn handle_turn_steer(state: Arc<BridgeState>, params: Value) -> Result<Val
     }
     let p: TurnSteerParams = parse_params(params)?;
     let agent_loop = agent_loop_service(&state)?;
-    let sessions = sessions_service(&state)?;
-    let _ = sessions.get_or_create(Some(p.session_id.clone()));
+    let session = turn_session(&state, p.session_id)?;
     let message = InboxMessage::user(p.input, p.images).with_metadata(p.metadata);
     let message_id = agent_loop
-        .steer(&p.session_id, message)
+        .steer(&session.id, message)
         .map_err(|err| RpcError::app(-32006, err.to_string()))?;
     Ok(json!({ "accepted": true, "messageId": message_id }))
 }
@@ -1641,11 +1673,10 @@ async fn handle_turn_followup(state: Arc<BridgeState>, params: Value) -> Result<
     }
     let p: TurnSteerParams = parse_params(params)?;
     let agent_loop = agent_loop_service(&state)?;
-    let sessions = sessions_service(&state)?;
-    let _ = sessions.get_or_create(Some(p.session_id.clone()));
+    let session = turn_session(&state, p.session_id)?;
     let message = InboxMessage::user(p.input, p.images).with_metadata(p.metadata);
     let message_id = agent_loop
-        .followup(&p.session_id, message)
+        .followup(&session.id, message)
         .map_err(|err| RpcError::app(-32006, err.to_string()))?;
     Ok(json!({ "accepted": true, "messageId": message_id }))
 }

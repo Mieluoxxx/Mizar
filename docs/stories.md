@@ -826,6 +826,7 @@ flowchart TD
   11. 启动非隔离 Bridge 后在项目设置中新增一个 `plugins.extraPaths` 路径，批准后调用 `plugins.reload`。再将设置改成无效 JSON 并重载，最后恢复有效设置、移除路径并重载。
   12. 使用延迟握手的 Direct MCP，分别在握手期间关闭标准输入、发送 `runtime.shutdown` 和保持连接等待正常就绪。
   13. 配置两个提供资源的 HTTP MCP，按名称排序让全局服务先响应、项目服务后响应。让模型调用 `list_mcp_resources`，分别在等待全局服务和等待项目服务时执行 `trust.revoke`，检查服务请求记录并再次列出资源。两轮之间重新批准并重载。
+  14. 等待 `subagent.spawn` 创建的子会话完成首轮，以子会话 ID 分别调用 `turn.run`、`turn.resume`、`turn.steer` 和 `turn.followup`。复用原会话目录重启 Bridge，重复这四次调用，再用子会话 ID 调用 `session.create`。在父会话上执行 `turn.run`，分别用其他会话和所属父会话调用 `subagent.send`。
 - **验收**：
   1. `mcp.add/disable/enable/remove` 原子更新对应作用域 `mcp.json` 且不丢失未知字段；未授权时 `mcp.probe` 返回结构化 `status: "failed"` 且不启动项目进程，`trust.approve` 后 `mcp.probe` 返回结构化 `toolsCount` 与 `status: "ok"` 且不污染 `stdout`。
   2. 非隔离下 `trust.approve` 后 `mcp.reload` 与 `plugins.reload` 成功挂载项目 MCP 与项目插件；`trust.revoke` 返回 `revoked: true` 并同步注销已挂载的项目工具、hooks 与项目 MCP（不影响全局/程序化源）；`--isolated` 下写全局 MCP、软链逃逸写入与 `trust.approve/revoke` 均被拒绝（`rpc.forbidden`，`retryable: false`），`mcp.probe` 返回空列表。
@@ -840,3 +841,4 @@ flowchart TD
   11. 无需重启即可挂载已批准的新插件。设置解析失败时返回明确错误，`plugins.status` 仍保留原快照。移除路径并重载后插件消失。
   12. 输入关闭或收到停机请求时不等待慢速握手结束，不恢复会话唤醒也不发送 `bridge.ready`。停机请求收到 `ok: true`。正常启动仍在 Direct 工具就绪后发送 `bridge.ready`。
   13. 等待全局服务时撤销，客户端不会再向项目服务发出资源请求。等待项目服务时撤销，客户端中止请求。两种情况下全局服务都仍可独立列出资源。
+  14. 重启前后四个回合请求均返回 `rpc.forbidden`，没有新消息入队或新回合启动。用已归档的子会话 ID 创建会话也返回 `rpc.forbidden`，原存档不变。父会话可正常运行，其他会话发送时收到 `rpc.not_found`，所属父会话发送成功并收到子会话第二轮的报告。
