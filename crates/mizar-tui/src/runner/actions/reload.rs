@@ -278,7 +278,7 @@ impl ActionCtx<'_> {
                 if let Some(v) = hf_settings.default_context_window {
                     next.default_context_window = v;
                 }
-                next.max_context_tokens = hf_settings.max_context_tokens;
+                next.max_context_tokens = hf_settings.max_context_tokens.flatten();
                 if let Some(v) = hf_settings.soft_trigger_ratio {
                     next.soft_trigger_ratio = v;
                 }

@@ -435,7 +435,14 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
                 "startup",
                 diagnostics
                     .into_iter()
-                    .map(|d| d.message)
+                    .filter_map(|d| {
+                        if d.is_warning {
+                            eprintln!("[{}] {}", d.source, d.message);
+                            None
+                        } else {
+                            Some(d.message)
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join("; "),
             ));

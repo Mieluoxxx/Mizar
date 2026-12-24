@@ -180,7 +180,7 @@ For TUI, exec and ACP, legacy `compaction` settings supply defaults for `enabled
 | `handoff.enabled` | `boolean` | `true` | Controls automatic handoff and manual `/compact`. The read-before-write guard stays active when this is off. |
 | `handoff.autoHandoff` | `boolean` | `true` | Trigger an out-of-band `auto-budget` handoff when primary sessions reach `softTriggerRatio` (default 75%) |
 | `handoff.defaultContextWindow` | `number` | `128000` | Default context window fallback when catalog, env var, and CLI override are unset |
-| `handoff.maxContextTokens` | `number` | `null` | Optional ceiling capping computed `effective_window` |
+| `handoff.maxContextTokens` | `number` | `null` | Optional cap on `effective_window`. Set to `null` (or choose `off` in the TUI) to clear an inherited or legacy cap. |
 | `handoff.softTriggerRatio` | `number` | `0.75` | Watermark where primary sessions trigger out-of-band `auto-budget` handoff |
 | `handoff.hardTriggerRatio` | `number` | `0.90` | Watermark where subagents perform a local emergency seal |
 | `handoff.idleSealMinutes` | `number` | `60` | Idle minutes before automatic 0-LLM sealing runs ahead of the next turn (`0` disables) |

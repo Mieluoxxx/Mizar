@@ -48,7 +48,13 @@ pub struct HandoffSettings {
     pub auto_handoff: Option<bool>,
     #[serde(deserialize_with = "deserialize_context_window")]
     pub default_context_window: Option<u64>,
-    pub max_context_tokens: Option<u64>,
+    // An explicit null clears both inherited and legacy caps.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_limit",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_context_tokens: Option<Option<u64>>,
     pub soft_trigger_ratio: Option<f64>,
     pub hard_trigger_ratio: Option<f64>,
     pub supersede_reads: Option<bool>,
@@ -123,7 +129,7 @@ pub struct JobsSettings {
     // Absence inherits the previous layer; explicit null clears its limit.
     #[serde(
         default,
-        deserialize_with = "deserialize_wake_limit",
+        deserialize_with = "deserialize_limit",
         skip_serializing_if = "Option::is_none"
     )]
     pub max_consecutive_wakes: Option<Option<usize>>,
@@ -131,10 +137,10 @@ pub struct JobsSettings {
     pub promote_on_timeout: Option<bool>,
 }
 
-fn deserialize_wake_limit<'de, D: serde::Deserializer<'de>>(
+fn deserialize_limit<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
-) -> Result<Option<Option<usize>>, D::Error> {
-    Option::<usize>::deserialize(deserializer).map(Some)
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -236,6 +242,12 @@ fn is_read_only(s: &str) -> bool {
     )
 }
 
+// Reload and trust revalidation must accept the same files. Decode the typed
+// fields directly from the input so duplicate keys remain errors.
+pub(super) fn parse_layer(raw: &str) -> serde_json::Result<(SettingsConfig, serde_json::Value)> {
+    Ok((serde_json::from_str(raw)?, serde_json::from_str(raw)?))
+}
+
 // Keep migration at the file boundary. The public settings and all writes use
 // current names; a legacy option must never override an explicit handoff field.
 pub(super) fn read_layer(
@@ -244,15 +256,7 @@ pub(super) fn read_layer(
     fallback: &mut Option<HandoffSettings>,
 ) -> Result<Option<SettingsConfig>, String> {
     use serde_json::Value;
-    // Parse current fields directly, as in WorkspaceTrustFiles. Going through
-    // Value first would silently accept duplicate settings keys.
-    let Some((mut settings, legacy)) = super::read_json_file(path, |raw| {
-        Ok((
-            serde_json::from_str::<SettingsConfig>(raw)?,
-            serde_json::from_str::<Value>(raw)?,
-        ))
-    })?
-    else {
+    let Some((mut settings, legacy)) = super::read_json_file(path, parse_layer)? else {
         return Ok(None);
     };
     let enabled = legacy.pointer("/codemode/enabled").and_then(Value::as_bool);

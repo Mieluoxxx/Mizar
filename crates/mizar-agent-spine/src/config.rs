@@ -155,20 +155,19 @@ impl WorkspaceTrustFiles {
         // Use the same typed parser as reload. A malformed value in another
         // field must not silently turn the active plugin list into an empty one.
         let settings = resolve_project_config_dir(workspace).join("settings.json");
-        let paths =
-            match read_json_file(&settings, |raw| serde_json::from_str::<SettingsConfig>(raw)) {
-                Ok(config) => config
-                    .and_then(|cfg| cfg.plugins)
-                    .map(|plugins| {
-                        plugins
-                            .extra_paths
-                            .into_iter()
-                            .map(|path| workspace.join(path))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                Err(_) => self.active_paths.read().unwrap().clone(),
-            };
+        let paths = match read_json_file(&settings, settings::parse_layer) {
+            Ok(config) => config
+                .and_then(|(cfg, _)| cfg.plugins)
+                .map(|plugins| {
+                    plugins
+                        .extra_paths
+                        .into_iter()
+                        .map(|path| workspace.join(path))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Err(_) => self.active_paths.read().unwrap().clone(),
+        };
         mizar_plugins::manifest::collect_workspace_trust_files_with_extra_paths(workspace, paths)
     }
 
@@ -393,7 +392,7 @@ impl LoadedMizarConfig {
             apply_if_some(&mut dst.enabled, hf.enabled);
             apply_if_some(&mut dst.auto_handoff, hf.auto_handoff);
             apply_if_some(&mut dst.default_context_window, hf.default_context_window);
-            apply_opt_clone(&mut dst.max_context_tokens, &hf.max_context_tokens);
+            apply_if_some(&mut dst.max_context_tokens, hf.max_context_tokens);
             apply_if_some(&mut dst.soft_trigger_ratio, hf.soft_trigger_ratio);
             apply_if_some(&mut dst.hard_trigger_ratio, hf.hard_trigger_ratio);
             apply_if_some(&mut dst.supersede_reads, hf.supersede_reads);

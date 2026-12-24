@@ -180,7 +180,7 @@ TUI、exec 和 ACP 读取旧 `compaction` 配置时，会沿用 `enabled`、`def
 | `handoff.enabled` | `boolean` | `true` | 控制自动交接和手动 `/compact`。关闭后仍保留写前读守卫。 |
 | `handoff.autoHandoff` | `boolean` | `true` | 当主会话估算输入达到 `softTriggerRatio`（默认 75%）时是否自动发起带外交接 |
 | `handoff.defaultContextWindow` | `number` | `128000` | 模型目录及 CLI/环境变量均缺失时的默认上下文窗口（`>= 1`） |
-| `handoff.maxContextTokens` | `number` | `null` | 人为限制计算 `effective_window` 的上限（为 `null` 时取生效窗口） |
+| `handoff.maxContextTokens` | `number` | `null` | 限制 `effective_window` 的上限。显式设为 `null` 或在 TUI 选择 `off` 可清除继承的上限，包括旧版配置中的上限。 |
 | `handoff.softTriggerRatio` | `number` | `0.75` | 主会话发起带外 `auto-budget` 交接的水位比例（`0.20..0.90`） |
 | `handoff.hardTriggerRatio` | `number` | `0.90` | 子代理触发本地应急封段的水位比例 |
 | `handoff.idleSealMinutes` | `number` | `60` | 会话闲置达到该分钟数后，在新一轮用户输入前执行 0-LLM 自动封段（`0` 关闭） |
