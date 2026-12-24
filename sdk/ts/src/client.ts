@@ -4,6 +4,7 @@ import {
   MIZAR_SDK_VERSION,
   SUPPORTED_PROTOCOL_MAJOR,
   ensureMizarBinary,
+  normalizeVersion,
   parseProtocolMajor,
   resolveMizarBinary,
 } from "./binary.js";
@@ -195,6 +196,11 @@ export class MizarClient {
 
     this.stopping = false;
     this.readyInfo = null;
+    if (this.opts.version !== undefined && normalizeVersion(this.opts.version) !== MIZAR_SDK_VERSION) {
+      throw new Error(
+        `Requested mizar version "${this.opts.version}" does not match @mizar/sdk ${MIZAR_SDK_VERSION}. Install matching versions.`,
+      );
+    }
 
     let resolved = resolveMizarBinary({
       binaryPath: this.opts.binaryPath,
@@ -249,26 +255,35 @@ export class MizarClient {
     const readyPromise = new Promise<BridgeReadyEvent>((resolve, reject) => {
       let settled = false;
 
-      const offReady = this.on("bridge.ready", (ev) => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        offReady();
-
-        const major = parseProtocolMajor(ev.protocolVersion ?? "");
-        if (major !== SUPPORTED_PROTOCOL_MAJOR) {
-          const mismatchErr = new Error(
-            `Incompatible mizar bridge protocolVersion "${ev.protocolVersion}"; expected ${SUPPORTED_PROTOCOL_MAJOR}.x`,
+      let mismatch: Error | undefined;
+      const acceptReady = (ev: BridgeReadyEvent): boolean => {
+        if (settled || mismatch) return false;
+        if (typeof ev?.protocolVersion !== "string" ||
+            parseProtocolMajor(ev.protocolVersion) !== SUPPORTED_PROTOCOL_MAJOR) {
+          mismatch = new Error(
+            `Incompatible mizar bridge protocolVersion "${ev?.protocolVersion}"; expected ${SUPPORTED_PROTOCOL_MAJOR}.x`,
           );
+        } else if (typeof ev.bridgeVersion !== "string" ||
+                   normalizeVersion(ev.bridgeVersion) !== MIZAR_SDK_VERSION) {
+          mismatch = new Error(
+            `mizar bridge ${ev.bridgeVersion ?? "(unknown)"} at "${resolved.path}" does not match @mizar/sdk ${MIZAR_SDK_VERSION}. Install matching versions or set MIZAR_BIN to the matching binary.`,
+          );
+        }
+        if (mismatch) {
+          // Reject after exit cleanup so the caller can retry start() immediately.
           this.stopping = true;
           proc.kill("SIGTERM");
-          reject(mismatchErr);
-          return;
+          const timer = setTimeout(() => proc.kill("SIGKILL"), 2000);
+          proc.once("exit", () => clearTimeout(timer));
+          return false;
         }
-
+        settled = true;
         this.readyInfo = ev;
         resolve(ev);
+        return true;
+      };
+      this.stopStdoutReader = attachNdjsonReader(proc.stdout, (line) => {
+        if (!mismatch) this.handleStdoutLine(line, acceptReady);
       });
 
       proc.once("error", (err) => {
@@ -280,7 +295,6 @@ export class MizarClient {
         }
         if (!settled) {
           settled = true;
-          offReady();
           reject(err);
         }
       });
@@ -290,14 +304,14 @@ export class MizarClient {
         this.rejectAllPending(exitErr);
         this.cleanupReaders();
         if (this.proc === proc) {
+          this.readyInfo = null;
           this.proc = null;
         }
 
         if (!settled) {
           settled = true;
-          offReady();
           reject(
-            new Error(
+            mismatch ?? new Error(
               `mizar bridge exited before ready (code=${code}, signal=${signal})`,
             ),
           );
@@ -324,10 +338,6 @@ export class MizarClient {
       proc.stderr.resume();
     }
 
-    this.stopStdoutReader = attachNdjsonReader(proc.stdout, (line) => {
-      this.handleStdoutLine(line);
-    });
-
     return readyPromise;
   }
 
@@ -337,6 +347,7 @@ export class MizarClient {
     }
     const proc = this.proc;
     this.stopping = true;
+    this.readyInfo = null;
 
     try {
       await Promise.race([
@@ -372,7 +383,7 @@ export class MizarClient {
     this.stopStderrReader = null;
   }
 
-  private handleStdoutLine(line: string): void {
+  private handleStdoutLine(line: string, acceptReady: (ev: BridgeReadyEvent) => boolean): void {
     const trimmed = line.trim();
     if (!trimmed) {
       return;
@@ -392,6 +403,7 @@ export class MizarClient {
       if (msg.id !== undefined && msg.id !== null) {
         void this.handleReverseRequest(msg.id, msg.method, msg.params);
       } else {
+        if (msg.method === "bridge.ready" && !acceptReady(msg.params as BridgeReadyEvent)) return;
         this.emitNotification(msg.method, msg.params);
       }
       return;
@@ -485,6 +497,9 @@ export class MizarClient {
   async call<T = unknown>(method: string, params?: unknown): Promise<T> {
     if (!this.proc) {
       throw new Error("MizarClient is not started");
+    }
+    if (!this.readyInfo && method !== "runtime.shutdown") {
+      throw new Error("MizarClient is waiting for a compatible Bridge");
     }
     const id = String(this.nextId++);
     const timeoutMs = this.opts.requestTimeoutMs ?? 60_000;

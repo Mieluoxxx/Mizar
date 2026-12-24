@@ -63,6 +63,8 @@ mizar bridge --tools-mode coding -C /path/to/workspace
 
 ## 官方 TypeScript SDK（`@mizar/sdk`）
 
+请安装同一发布版本的 CLI 和 SDK。`MizarClient.start()` 在发出 `bridge.ready` 前校验协议主版本为 2，并核对 `bridgeVersion` 与 SDK 版本完全一致，包括补丁版本。版本不匹配时会停止子进程并拒绝启动。
+
 `@mizar/sdk` 位于 `sdk/ts/`，零外部运行时依赖，随每次 Release 发布 `mizar-sdk-v<version>.tgz`，完整封装全部 53 个 RPC、25 个强类型事件（`BridgeEventMap`）、崩溃监听 `onUnexpectedExit` 与带 SHA-256 校验的二进制下载器。`runTurnAndWait` / `resumeTurnAndWait` 仅匹配显式响应 `runId` 对应的 `agent.turn_end`；自动唤醒回合通过事件流观察。
 
 ```sh title="安装 @mizar/sdk 并预下载匹配版本的 mizar"

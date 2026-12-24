@@ -747,6 +747,7 @@ export interface McpReloadParams {
   servers?: Record<string, McpServerConfig>;
   loadConfigFiles?: boolean;
   skipGlobalConfig?: boolean;
+  /** @deprecated Codemode stays loaded. Use session tool filters to control visibility. */
   autoEnableCodemode?: boolean;
   waitReady?: boolean;
 }
@@ -861,7 +862,7 @@ export interface TrajectoryExportResponse {
 
 export interface CodemodeSetConfigParams {
   /** @deprecated Codemode stays enabled. Passing false returns invalid params. */
-  enabled?: boolean | null;
+  enabled?: true | null;
   onlyMode?: boolean;
   maxWorkers?: number;
   timeoutMs?: number;
@@ -869,7 +870,7 @@ export interface CodemodeSetConfigParams {
 
 export interface CodemodeConfigResponse {
   updated: boolean;
-  enabled: boolean | null;
+  enabled: true;
   onlyMode: boolean;
   maxWorkers: number;
   timeoutMs: number;
