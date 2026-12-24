@@ -87,9 +87,11 @@ pub enum SessionTraceEvent {
         #[serde(default)]
         evidence: Value,
     },
+    #[serde(alias = "compaction-start")]
     HandoffStart {
         trigger: String,
     },
+    #[serde(alias = "compaction-end")]
     HandoffEnd {
         status: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
