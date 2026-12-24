@@ -135,7 +135,7 @@ All JSON keys use **camelCase**:
 
 ### `codemode` — On-Demand QuickJS Sandbox
 
-`codemode` is always enabled as a protected built-in module; `codemode.enabled` and `disabledPlugins: ["codemode"]` are no longer supported:
+Codemode stays loaded. The legacy settings `codemode.enabled: false` and `disabledPlugins: ["codemode"]` now hide the tool and emit a migration warning. Use `excludeTools: ["codemode"]` or replace `--no-codemode` with `--exclude-tools codemode`.
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -173,6 +173,8 @@ All JSON keys use **camelCase**:
 
 ### `handoff` — Hot-Cache-Aware Pruning & Segment Handoff
 
+For TUI, exec and ACP, legacy `compaction` settings supply defaults for `enabled`, `defaultContextWindow`, `maxContextTokens`, `supersedeReads` and `dropUseless`. `autoCompact` maps to `autoHandoff`. Explicit `handoff` fields take priority across global and project files. The files are left unchanged. Review `triggerRatio` and `keepRecentTokens` manually. Neither has an exact equivalent. Bridge hosts use `handoff.set_config`.
+
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `handoff.enabled` | `boolean` | `true` | Controls automatic handoff and manual `/compact`. The read-before-write guard stays active when this is off. |
@@ -205,7 +207,7 @@ All JSON keys use **camelCase**:
 | `sessionTitle.thinkingLevel` | `string` | `"low"` | Title generation effort. Missing or unrecognized values use `"low"`. Use `"default"` for the model default. |
 | `ui.theme` | `string` | `"auto"` | Active TUI theme |
 | `ui.interactionMode` | `string` | `"copy-friendly"` | `"copy-friendly"` shows code without line prefixes. `"normal"` restores the vertical border. |
-| `ui.logLevel` | `string` | `"error"` | Control which runtime logs and trace alerts appear in chat: `hidden` (hide all), `error` (errors only, default; hides `agent-loop` diagnostics and all warnings), or `warn` (warnings and errors). Alerts remain available in Stats and `/trace`, and tool results still show errors. |
+| `ui.logLevel` | `string` | `"error"` | Control which runtime logs and trace alerts appear in chat: `hidden` (hide all), `error` (errors only, default; hides `agent-loop` diagnostics and all warnings), or `warn` (warnings and errors). Alerts remain available in Stats and `/trace`, and tool results still show errors. Choose a level explicitly when migrating from `ui.showDiagnostics`. |
 | `ui.showThinking` | `boolean` | `true` | Expand reasoning blocks by default (`Ctrl+O`) |
 | `ui.verboseExpanded` | `boolean` | `false` | Render tiered tool arguments, outputs, and diff previews in transcript (toggled via `/settings`) |
 | `ui.sidePanelOpen` | `boolean` | `false` | Open split side panel on startup when terminal is wide enough |

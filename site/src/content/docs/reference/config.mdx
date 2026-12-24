@@ -135,7 +135,7 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 
 ### `codemode` — 内置 QuickJS 沙箱编排
 
-`codemode` 默认常驻激活（受保护内置模块），不再支持 `codemode.enabled` 或 `disabledPlugins: ["codemode"]` 关闭：
+Codemode 模块保持常驻。旧设置 `codemode.enabled: false`、`disabledPlugins: ["codemode"]` 和旧参数 `--no-codemode` 会隐藏工具并提示迁移。请改用 `excludeTools: ["codemode"]` 或 `--exclude-tools codemode`。
 
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -173,6 +173,8 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 
 ### `handoff` — 热缓存感知去重清理与 `handoff` 分段交接
 
+TUI、exec 和 ACP 读取旧 `compaction` 配置时，会沿用 `enabled`、`defaultContextWindow`、`maxContextTokens`、`supersedeReads`、`dropUseless`，并将 `autoCompact` 对应到 `autoHandoff`。全局或项目中显式设置的 `handoff` 字段优先。原文件保持不变。`triggerRatio` 和 `keepRecentTokens` 没有完全等价的字段，启动时会提示手动调整。Bridge 宿主使用 `handoff.set_config`。
+
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `handoff.enabled` | `boolean` | `true` | 控制自动交接和手动 `/compact`。关闭后仍保留写前读守卫。 |
@@ -205,7 +207,7 @@ Mizar 按由低到高顺序加载两层磁盘配置（`--isolated` 时跳过个�
 | `sessionTitle.thinkingLevel` | `string` | `"low"` | 标题摘要思考强度。缺省或无法识别时使用 `"low"`，`"default"` 表示由模型决定 |
 | `ui.theme` | `string` | `"auto"` | 默认 TUI 主题 |
 | `ui.interactionMode` | `string` | `"copy-friendly"` | `"copy-friendly"` 显示无行首装饰的源码，`"normal"` 恢复常规模式的竖线 |
-| `ui.logLevel` | `string` | `"error"` | 控制对话流中显示的后台日志与轨迹告警级别：`hidden`（隐藏全部）、`error`（仅错误，默认，隐藏 `agent-loop` 内部错误与所有告警）、`warn`（告警与错误）。侧栏和 `/trace` 仍保留轨迹告警，工具错误仍显示在工具结果中。 |
+| `ui.logLevel` | `string` | `"error"` | 控制对话流中显示的后台日志与轨迹告警级别：`hidden`（隐藏全部）、`error`（仅错误，默认，隐藏 `agent-loop` 内部错误与所有告警）、`warn`（告警与错误）。侧栏和 `/trace` 仍保留轨迹告警，工具错误仍显示在工具结果中。 旧 `ui.showDiagnostics` 只提示迁移，请手动选择日志级别。 |
 | `ui.showThinking` | `boolean` | `true` | 默认是否展开模型思考块（快捷键 `Ctrl+O`） |
 | `ui.verboseExpanded` | `boolean` | `false` | 在对话流中按类型分级展开工具参数、输出摘要与 diff 预览（通过 `/settings` 切换） |
 | `ui.sidePanelOpen` | `boolean` | `false` | 终端够宽时是否默认展开右侧分栏面板 |

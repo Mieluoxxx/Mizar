@@ -461,7 +461,7 @@ Computer Use 在真实终端中启用写日志的 Hook 并使用 `minimal` 工�
 
 - **前置**：有记录请求的旧版、拒绝 initialize 的新版、显式 2026-07-28 HTTP 服务。工具有合法属性和嵌套 StartTime< 属性两种；另准备全局与项目级 `.mizar/mcp.json`（含同名覆盖、`${...}` 环境变量引用、敏感继承环境变量，以及自报 `readOnlyHint: true` 的远端工具）。
 - **操作**：Bridge 执行 mcp.reload，再查看 tools.list、首轮请求与 Codemode 查询结果；在 `Ask` 审批模式下调用自报 `readOnlyHint: true` 的远端工具，并检查项目级 HTTP/stdio 收到的 URL/headers/环境与覆盖后的全局配置。
-- **验收**：旧版收到 initialized；自动协商在拒绝后 discover，显式新版直接 discover。无状态请求带版本元数据，HTTP 带 Mcp-Protocol-Version、无会话头。非法工具不可声明、可经脚本调用，其他工具不受影响。项目级配置对全局同名服务仅允许 `enabled: false` 收窄、`autoEnableCodemode` 仅允许收窄（兼容保留解析，运行期已不再改变 `codemode` 激活状态）；项目级 stdio/HTTP 不展开 `${...}` 且 stdio 剥离常见宿主机敏感环境变量，忽略项产生警告日志；自报 `readOnlyHint: true` 的远端工具仍保持展示元数据，但在 `Ask` 模式下不得免审且按 `Sequential` 串行执行。
+- **验收**：旧版收到 initialized；自动协商在拒绝后 discover，显式新版直接 discover。无状态请求带版本元数据，HTTP 带 Mcp-Protocol-Version、无会话头。非法工具不可声明、可经脚本调用，其他工具不受影响。项目级配置对全局同名服务仅允许 `enabled: false` 收窄、`autoEnableCodemode` 仅保留配置回显，不再改变 `codemode` 激活状态或产生覆盖限制告警；项目级 stdio/HTTP 不展开 `${...}` 且 stdio 剥离常见宿主机敏感环境变量，忽略项产生警告日志；自报 `readOnlyHint: true` 的远端工具仍保持展示元数据，但在 `Ask` 模式下不得免审且按 `Sequential` 串行执行。
 
 ## S29. 请求回放、工具恢复与缓存计量（Agent + Computer Use）
 
@@ -903,6 +903,12 @@ flowchart TD
   6. 选择 B 后首个请求即发往命令行指定的地址。`SOUL.md` 错误独立报告，`/new` 仍应用 B，清除项目默认值后恢复继承的模型。
   7. 返回时保留过滤条件、页签和选中项，MCP 显示最终失败原因，无需重新打开设置。
   8. 两个目录一致。普通模式仅列出可用技能，隔离模式忽略全局禁用项并继续过滤项目禁用项。
+
+### 旧版设置迁移（Agent）
+
+- **前置**：临时配置目录和未声明上下文窗口、能记录模型请求的本地端点。
+- **操作**：用 ACP 加载旧 `compaction.enabled=false`、`defaultContextWindow=77777`，发送 `/compact`。再分别从全局和项目层加入显式 `handoff` 字段。对照旧 `triggerRatio`、`keepRecentTokens` 和 `ui.showDiagnostics`。分别使用 `codemode.enabled=false`、`disabledPlugins` 中的 `codemode` 和 `exec --no-codemode`。
+- **验收**：旧设置下窗口为 77777，未写入新检查点。显式新字段优先。无等价项时提示手动迁移。旧关闭开关隐藏工具，常规配置仍声明工具。提示只进入 stderr，ACP 帧与 exec JSON 均可解析。配置文件保持原样。
 
 ## S56. QuickJS 运行时插件与 `plugin_manage` 热挂载（Agent / Computer Use）
 

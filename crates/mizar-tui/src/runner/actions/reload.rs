@@ -84,6 +84,7 @@ impl ActionCtx<'_> {
             load_mizar_config_with_global(&self.config.workspace, self.config.global_dir.as_deref())
         };
         let mut errors = loaded.errors.clone();
+        errors.extend(loaded.settings_warnings.iter().cloned());
         let mut summary = Vec::new();
         let mut module_changed = HashSet::new();
 

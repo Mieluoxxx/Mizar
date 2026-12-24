@@ -57,6 +57,24 @@ pub struct HandoffSettings {
     pub idle_seal_min_tokens: Option<u64>,
 }
 
+impl HandoffSettings {
+    pub(super) fn overlay(&mut self, other: Self) {
+        overlay_opt(&mut self.enabled, other.enabled);
+        overlay_opt(&mut self.auto_handoff, other.auto_handoff);
+        overlay_opt(
+            &mut self.default_context_window,
+            other.default_context_window,
+        );
+        overlay_opt(&mut self.max_context_tokens, other.max_context_tokens);
+        overlay_opt(&mut self.soft_trigger_ratio, other.soft_trigger_ratio);
+        overlay_opt(&mut self.hard_trigger_ratio, other.hard_trigger_ratio);
+        overlay_opt(&mut self.supersede_reads, other.supersede_reads);
+        overlay_opt(&mut self.drop_useless, other.drop_useless);
+        overlay_opt(&mut self.idle_seal_minutes, other.idle_seal_minutes);
+        overlay_opt(&mut self.idle_seal_min_tokens, other.idle_seal_min_tokens);
+    }
+}
+
 fn deserialize_context_window<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<u64>, D::Error> {
@@ -218,6 +236,78 @@ fn is_read_only(s: &str) -> bool {
     )
 }
 
+// Keep migration at the file boundary. The public settings and all writes use
+// current names; a legacy option must never override an explicit handoff field.
+pub(super) fn read_layer(
+    path: &Path,
+    warnings: &mut Vec<String>,
+    fallback: &mut Option<HandoffSettings>,
+) -> Result<Option<SettingsConfig>, String> {
+    use serde_json::Value;
+    // Parse current fields directly, as in WorkspaceTrustFiles. Going through
+    // Value first would silently accept duplicate settings keys.
+    let Some((mut settings, legacy)) = super::read_json_file(path, |raw| {
+        Ok((
+            serde_json::from_str::<SettingsConfig>(raw)?,
+            serde_json::from_str::<Value>(raw)?,
+        ))
+    })?
+    else {
+        return Ok(None);
+    };
+    let enabled = legacy.pointer("/codemode/enabled").and_then(Value::as_bool);
+    let mut warn = |msg: &str| warnings.push(format!("{}: {msg}", path.display()));
+
+    if let Some(mut old) = legacy["compaction"].as_object().cloned() {
+        warn("compaction 已弃用，等价字段按 handoff 的缺省值读取，autoCompact 对应 autoHandoff");
+        if old.contains_key("triggerRatio") {
+            warn(
+                "compaction.triggerRatio 未生效，请分别配置 handoff.softTriggerRatio 和 hardTriggerRatio",
+            );
+        }
+        if old.contains_key("keepRecentTokens") {
+            warn("compaction.keepRecentTokens 未生效，分段交接不再按固定 token 数保留尾部");
+        }
+        old.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "enabled"
+                    | "defaultContextWindow"
+                    | "maxContextTokens"
+                    | "supersedeReads"
+                    | "dropUseless"
+                    | "autoCompact"
+            )
+        });
+        if let Some(auto) = old.remove("autoCompact") {
+            old.insert("autoHandoff".into(), auto);
+        }
+        match serde_json::from_value(Value::Object(old)) {
+            Ok(layer) => fallback.get_or_insert_default().overlay(layer),
+            Err(e) => warn(&format!("无法迁移 compaction，请检查旧配置 ({e})")),
+        }
+    }
+    if legacy.pointer("/ui/showDiagnostics").is_some() {
+        warn("ui.showDiagnostics 未生效，请使用 ui.logLevel (hidden / error / warn)");
+    }
+    let disabled = settings
+        .disabled_plugins
+        .iter()
+        .any(|id| id.trim() == "codemode");
+    if disabled || enabled == Some(false) {
+        settings
+            .disabled_plugins
+            .retain(|id| id.trim() != "codemode");
+        push_unique(&mut settings.exclude_tools, ["codemode".to_owned()]);
+        warn(
+            "codemode.enabled=false 或 disabledPlugins 中的 codemode 已按隐藏工具处理，模块仍常驻，请改用 excludeTools: [\"codemode\"]",
+        );
+    } else if enabled == Some(true) {
+        warn("codemode 已常驻，请移除 codemode.enabled");
+    }
+    Ok(Some(settings))
+}
+
 impl SettingsConfig {
     pub(super) fn merge_overlay(&mut self, other: SettingsConfig) {
         overlay_opt(&mut self.default_provider, other.default_provider);
@@ -284,18 +374,7 @@ impl SettingsConfig {
             overlay_opt(&mut dst.inline_output_bytes, jobs.inline_output_bytes);
             overlay_opt(&mut dst.promote_on_timeout, jobs.promote_on_timeout);
         });
-        overlay_nested(&mut self.handoff, other.handoff, |dst, hf| {
-            overlay_opt(&mut dst.enabled, hf.enabled);
-            overlay_opt(&mut dst.auto_handoff, hf.auto_handoff);
-            overlay_opt(&mut dst.default_context_window, hf.default_context_window);
-            overlay_opt(&mut dst.max_context_tokens, hf.max_context_tokens);
-            overlay_opt(&mut dst.soft_trigger_ratio, hf.soft_trigger_ratio);
-            overlay_opt(&mut dst.hard_trigger_ratio, hf.hard_trigger_ratio);
-            overlay_opt(&mut dst.supersede_reads, hf.supersede_reads);
-            overlay_opt(&mut dst.drop_useless, hf.drop_useless);
-            overlay_opt(&mut dst.idle_seal_minutes, hf.idle_seal_minutes);
-            overlay_opt(&mut dst.idle_seal_min_tokens, hf.idle_seal_min_tokens);
-        });
+        overlay_nested(&mut self.handoff, other.handoff, HandoffSettings::overlay);
         overlay_nested(&mut self.session_title, other.session_title, |dst, st| {
             overlay_opt(&mut dst.enabled, st.enabled);
             overlay_opt(&mut dst.model, st.model);

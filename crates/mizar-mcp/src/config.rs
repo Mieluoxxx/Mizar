@@ -313,18 +313,8 @@ pub fn load_mcp_config_with_project_bytes(
         match parsed {
             Ok(Some(file)) => {
                 if let Some(auto) = file.auto_enable_codemode {
-                    if origin == McpConfigOrigin::Project {
-                        if auto && !auto_enable_codemode {
-                            warnings.push(format!(
-                                "{}: ignored autoEnableCodemode=true (project config can only narrow global setting)",
-                                path.display()
-                            ));
-                        } else {
-                            auto_enable_codemode &= auto;
-                        }
-                    } else {
-                        auto_enable_codemode = auto;
-                    }
+                    // Retain the old value for config inspection only. Codemode stays mounted.
+                    auto_enable_codemode &= auto;
                 }
                 for (name, raw_entry) in file.mcp_servers {
                     if origin == McpConfigOrigin::Project

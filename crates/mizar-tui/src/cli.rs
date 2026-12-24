@@ -113,6 +113,8 @@ pub struct CommonAgentArgs {
     tools: Vec<String>,
     #[arg(long,value_delimiter=',',value_parser=nonempty)]
     exclude_tools: Vec<String>,
+    #[arg(long, hide = true)]
+    no_codemode: bool,
     #[arg(long, conflicts_with = "only_mcp")]
     no_mcp: bool,
     #[arg(long,value_delimiter=',',value_parser=nonempty)]
@@ -439,8 +441,14 @@ pub struct Launch {
     pub flags: Vec<String>,
 }
 impl CommonAgentArgs {
-    pub fn launch(self) -> Result<Launch, String> {
+    pub fn launch(mut self) -> Result<Launch, String> {
         let workspace = workspace(self.workspace)?;
+        if self.no_codemode {
+            eprintln!(
+                "[config] --no-codemode 已弃用，模块仍常驻，已隐藏工具。请改用 --exclude-tools codemode"
+            );
+            self.exclude_tools.push("codemode".to_owned());
+        }
         let mut flags = vec!["-C".into(), workspace.display().to_string()];
         #[cfg(feature = "mock")]
         let mock = self.mock;

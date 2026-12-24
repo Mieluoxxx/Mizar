@@ -110,6 +110,17 @@ pub fn assemble_host(
     if profile == HostProfile::HeadlessExec && !diagnostics.is_empty() {
         return Err(diagnostics);
     }
+    if profile != HostProfile::Bridge {
+        diagnostics.extend(
+            loaded
+                .settings_warnings
+                .iter()
+                .map(|message| HostDiagnostic {
+                    source: "config",
+                    message: message.clone(),
+                }),
+        );
+    }
     let mut spine = if profile == HostProfile::Bridge {
         let mut spine = AgentSpineConfig::new(workspace);
         loaded.apply_jobs(&mut spine);
