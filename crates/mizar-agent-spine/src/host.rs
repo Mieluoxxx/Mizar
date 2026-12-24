@@ -46,6 +46,7 @@ impl HostOptions {
 }
 
 pub struct HostDiagnostic {
+    pub is_warning: bool,
     pub source: &'static str,
     pub message: String,
 }
@@ -104,10 +105,23 @@ pub fn assemble_host(
         .drain(..)
         .map(|message| HostDiagnostic {
             source: "config",
+            is_warning: false,
             message,
         })
         .collect();
-    if profile == HostProfile::HeadlessExec && !diagnostics.is_empty() {
+    if profile != HostProfile::Bridge {
+        diagnostics.extend(
+            loaded
+                .settings_warnings
+                .iter()
+                .map(|message| HostDiagnostic {
+                    source: "config",
+                    is_warning: true,
+                    message: message.clone(),
+                }),
+        );
+    }
+    if profile == HostProfile::HeadlessExec && diagnostics.iter().any(|d| !d.is_warning) {
         return Err(diagnostics);
     }
     let mut spine = if profile == HostProfile::Bridge {
@@ -175,6 +189,7 @@ pub fn assemble_host(
         Err(message) => {
             diagnostics.push(HostDiagnostic {
                 source: "route",
+                is_warning: false,
                 message,
             });
             return Err(diagnostics);

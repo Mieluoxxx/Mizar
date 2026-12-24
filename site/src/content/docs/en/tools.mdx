@@ -71,7 +71,7 @@ When searchable `Codemode` / `Deferred` tools exist and `toolSearch.autoEnable` 
 
 ### QuickJS Sandbox (`codemode`)
 
-`codemode` is **always active by default** as a protected built-in module (`codemode.enabled` and `disabledPlugins: ["codemode"]` are no longer supported); set `codemode.onlyMode: true` to hide top-level declarations for other sandbox-callable tools.
+Codemode stays loaded. Use `excludeTools: ["codemode"]` to hide the tool. Use `codemode.onlyMode: true` to hide top-level declarations for other sandbox-callable tools.
 
 Inside `codemode`, the model can batch multiple tool calls in parallel, filter large payloads in memory, and return only concise results:
 

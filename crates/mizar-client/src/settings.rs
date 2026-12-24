@@ -856,7 +856,7 @@ pub fn persist_setting_change_to(path: &Path, key: &str, value: &str) -> Result<
             }
             "handoff.maxContextTokens" => match parse_max_context_tokens_label(value) {
                 Some(cap) => upsert_nested_json(root, "handoff", "maxContextTokens", cap.into()),
-                None => remove_nested_json(root, "handoff", "maxContextTokens"),
+                None => upsert_nested_json(root, "handoff", "maxContextTokens", Value::Null),
             },
             "handoff.idleSealMinutes" => {
                 let mins = parse_idle_seal_minutes_label(value);

@@ -71,7 +71,7 @@ Mizar 默认只向模型暴露最精简的核心工具，以降低上下文占�
 
 ### QuickJS 沙箱编排（`codemode`）
 
-`codemode` **默认常驻激活**（受保护内置模块，不再支持 `codemode.enabled` 或 `disabledPlugins: ["codemode"]` 关闭）；可通过 `codemode.onlyMode: true` 隐藏其余可沙箱化工具的顶层声明。
+Codemode 模块保持常驻。使用 `excludeTools: ["codemode"]` 隐藏该工具，使用 `codemode.onlyMode: true` 隐藏其余可沙箱化工具的顶层声明。
 
 在 `codemode` 中，模型可以用一段短脚本并发调用多个工具、在内存中过滤大体积输出，再把精简结果返回给上下文：
 

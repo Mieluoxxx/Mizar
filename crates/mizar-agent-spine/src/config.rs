@@ -12,7 +12,6 @@ use std::sync::{Arc, RwLock};
 use mizar_llm_router::{ProviderRouteConfig, RouterConfig};
 #[cfg(feature = "coding")]
 use mizar_tools_coding::CodingToolsPreset;
-use serde::Deserialize;
 
 use crate::AgentSpineConfig;
 #[cfg(feature = "coding")]
@@ -61,6 +60,7 @@ pub struct LoadedMizarConfig {
     pub router: RouterConfig,
     pub loaded_files: Vec<PathBuf>,
     pub settings_errors: Vec<String>,
+    pub settings_warnings: Vec<String>,
     #[cfg(feature = "router")]
     pub models_errors: Vec<String>,
     pub errors: Vec<String>,
@@ -99,13 +99,16 @@ fn read_soul_file(path: &Path) -> Result<Option<String>, String> {
     Ok(Some(trimmed.to_string()))
 }
 
-fn read_json_file<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, String> {
+fn read_json_file<T>(
+    path: &Path,
+    parse: impl FnOnce(&str) -> serde_json::Result<T>,
+) -> Result<Option<T>, String> {
     if !path.exists() {
         return Ok(None);
     }
     let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let no_bom = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
-    let parsed: T = serde_json::from_str(no_bom).map_err(|e| format!("{}: {e}", path.display()))?;
+    let parsed = parse(no_bom).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(Some(parsed))
 }
 
@@ -152,9 +155,9 @@ impl WorkspaceTrustFiles {
         // Use the same typed parser as reload. A malformed value in another
         // field must not silently turn the active plugin list into an empty one.
         let settings = resolve_project_config_dir(workspace).join("settings.json");
-        let paths = match read_json_file::<SettingsConfig>(&settings) {
+        let paths = match read_json_file(&settings, settings::parse_layer) {
             Ok(config) => config
-                .and_then(|cfg| cfg.plugins)
+                .and_then(|(cfg, _)| cfg.plugins)
                 .map(|plugins| {
                     plugins
                         .extra_paths
@@ -202,6 +205,7 @@ fn load_config_layers(
     }
     dirs_in_order.push(out.project_dir.clone());
 
+    let mut legacy_handoff = None;
     for dir in dirs_in_order {
         let settings_path = dir.join("settings.json");
         if dir == out.project_dir {
@@ -230,7 +234,11 @@ fn load_config_layers(
                     .unwrap_or_default();
             }
         }
-        match read_json_file::<SettingsConfig>(&settings_path) {
+        match settings::read_layer(
+            &settings_path,
+            &mut out.settings_warnings,
+            &mut legacy_handoff,
+        ) {
             Ok(Some(mut cfg)) => {
                 // Keep workspace input out of the host-trusted configured paths.
                 if let Some(pl) = cfg.plugins.as_mut() {
@@ -273,7 +281,9 @@ fn load_config_layers(
         #[cfg(feature = "router")]
         {
             let models_path = dir.join("models.json");
-            match read_json_file::<RouterConfig>(&models_path) {
+            match read_json_file(&models_path, |raw| {
+                serde_json::from_str::<RouterConfig>(raw)
+            }) {
                 Ok(Some(router)) => {
                     for (name, route) in router.providers {
                         out.router.providers.insert(name, expand_route(route));
@@ -289,6 +299,12 @@ fn load_config_layers(
         }
     }
 
+    if let Some(mut fallback) = legacy_handoff {
+        if let Some(current) = out.settings.handoff.take() {
+            fallback.overlay(current);
+        }
+        out.settings.handoff = Some(fallback);
+    }
     out
 }
 
@@ -376,7 +392,7 @@ impl LoadedMizarConfig {
             apply_if_some(&mut dst.enabled, hf.enabled);
             apply_if_some(&mut dst.auto_handoff, hf.auto_handoff);
             apply_if_some(&mut dst.default_context_window, hf.default_context_window);
-            apply_opt_clone(&mut dst.max_context_tokens, &hf.max_context_tokens);
+            apply_if_some(&mut dst.max_context_tokens, hf.max_context_tokens);
             apply_if_some(&mut dst.soft_trigger_ratio, hf.soft_trigger_ratio);
             apply_if_some(&mut dst.hard_trigger_ratio, hf.hard_trigger_ratio);
             apply_if_some(&mut dst.supersede_reads, hf.supersede_reads);

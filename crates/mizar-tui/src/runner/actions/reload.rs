@@ -84,6 +84,7 @@ impl ActionCtx<'_> {
             load_mizar_config_with_global(&self.config.workspace, self.config.global_dir.as_deref())
         };
         let mut errors = loaded.errors.clone();
+        errors.extend(loaded.settings_warnings.iter().cloned());
         let mut summary = Vec::new();
         let mut module_changed = HashSet::new();
 
@@ -277,7 +278,7 @@ impl ActionCtx<'_> {
                 if let Some(v) = hf_settings.default_context_window {
                     next.default_context_window = v;
                 }
-                next.max_context_tokens = hf_settings.max_context_tokens;
+                next.max_context_tokens = hf_settings.max_context_tokens.flatten();
                 if let Some(v) = hf_settings.soft_trigger_ratio {
                     next.soft_trigger_ratio = v;
                 }
