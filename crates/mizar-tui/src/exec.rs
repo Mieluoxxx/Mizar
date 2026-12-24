@@ -427,7 +427,7 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
         mut resolved,
         loaded,
         ask,
-        ..
+        diagnostics,
     } = match assemble_host(&cfg.workspace, HostProfile::HeadlessExec, &cfg.host) {
         Ok(host) => host,
         Err(diagnostics) => {
@@ -435,12 +435,22 @@ pub async fn run_exec_cli(cfg: ExecConfig) -> i32 {
                 "startup",
                 diagnostics
                     .into_iter()
-                    .map(|d| d.message)
+                    .filter_map(|d| {
+                        if d.is_warning {
+                            eprintln!("[{}] {}", d.source, d.message);
+                            None
+                        } else {
+                            Some(d.message)
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join("; "),
             ));
         }
     };
+    for diag in diagnostics {
+        eprintln!("[{}] {}", diag.source, diag.message);
+    }
     if let Some(jobs) = spine_cfg.jobs.as_mut()
         && jobs.notify == mizar_jobs::JobNotificationMode::Wakeup
     {

@@ -16,7 +16,7 @@ use mizar_session::{
 use serde_json::Value;
 
 use crate::JsonlSessionPersistence;
-use crate::format::{parse_u128_value, scan_with_offsets};
+use crate::format::{decode_event, parse_u128_value, scan_with_offsets};
 use crate::index::FileStamp;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -142,7 +142,9 @@ impl Offsets {
                 return Err(PersistenceError::Backend("历史分页索引已失效".into()));
             }
             let ts = parse_u128_value(&row["ts"]).unwrap_or_default();
-            let mut event: SessionEvent = serde_json::from_value(row["event"].take())?;
+            // Only the latest checkpoint can occur on a visible page.
+            let start = self.segments.last().map_or(1, |m| m.seq_start);
+            let mut event = decode_event(row["event"].take(), seq, start)?;
             if let SessionEvent::ToolResult {
                 content, images, ..
             } = &mut event
@@ -214,7 +216,7 @@ impl Offsets {
                 return Err(PersistenceError::Backend("历史章节索引已失效".into()));
             }
             let ts = parse_u128_value(&row["ts"]).unwrap_or_default();
-            let event: SessionEvent = serde_json::from_value(row["event"].take())?;
+            let event = decode_event(row["event"].take(), seq, meta.seq_start)?;
             entries.push(SessionEntry { seq, ts, event });
         }
 

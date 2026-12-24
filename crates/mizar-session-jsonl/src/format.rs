@@ -7,8 +7,8 @@ use chrono::DateTime;
 use mizar_llm_types::sha256_hex;
 use mizar_session::{
     CwdPatch, LoadedSession, PersistenceError, PersistenceResult, SESSION_FORMAT_VERSION,
-    SessionEntry, SessionEvent, SessionHeader, SessionHeaderPatch, SessionSelection, TitlePatch,
-    TitleSource, TitleSourcePatch,
+    SegmentMeta, SessionEntry, SessionEvent, SessionHeader, SessionHeaderPatch, SessionSelection,
+    TitlePatch, TitleSource, TitleSourcePatch,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -522,6 +522,30 @@ impl FileSummary {
     }
 }
 
+// v0.2.x also wrote format v1. Keep the original row intact and supply only the
+// metadata absent from a compaction; the remaining fields use the Handoff schema.
+pub(crate) fn decode_event(
+    mut value: Value,
+    seq: u64,
+    segment_start: u64,
+) -> serde_json::Result<SessionEvent> {
+    if value.get("type").and_then(Value::as_str) == Some("compaction")
+        && let Some(first) = value["first_kept_seq"].as_u64()
+        && (segment_start..=seq).contains(&first)
+    {
+        let end = first.saturating_sub(1);
+        value["type"] = Value::from("handoff");
+        value["meta"] = serde_json::to_value(SegmentMeta {
+            id: format!("seg-legacy-{seq}"),
+            title: "Legacy compaction".to_owned(),
+            seq_start: segment_start.min(end),
+            seq_end: end,
+            ..Default::default()
+        })?;
+    }
+    serde_json::from_value(value)
+}
+
 pub(crate) fn scan_session_file(
     path: &Path,
     blobs: Option<&BlobStore>,
@@ -552,6 +576,7 @@ pub(crate) fn scan_with_offsets(
     let mut header: Option<SessionHeader> = None;
     let mut patches: Vec<HeaderPatchLineIn> = Vec::new();
     let mut entries = Vec::new();
+    let mut legacy = Vec::new();
     let mut seen_seqs = HashSet::new();
     let mut max_persisted_seq: Option<u64> = None;
     let mut skipped_events = 0usize;
@@ -621,7 +646,15 @@ pub(crate) fn scan_with_offsets(
                     Value::Object(mut map) => map.remove("event"),
                     _ => None,
                 };
-                match ev_val.and_then(|v| serde_json::from_value::<SessionEvent>(v).ok()) {
+                let event = match ev_val {
+                    Some(v) if v["type"] == "compaction" => {
+                        legacy.push((seq, offset, ts, v));
+                        return;
+                    }
+                    Some(v) => serde_json::from_value::<SessionEvent>(v).ok(),
+                    None => None,
+                };
+                match event {
                     Some(mut event) => {
                         counted_events += 1;
                         if event.is_surface() {
@@ -652,13 +685,7 @@ pub(crate) fn scan_with_offsets(
                             entries.push(SessionEntry { seq, event, ts });
                         }
                     }
-                    None => {
-                        if load_entries {
-                            skipped_events += 1;
-                        } else {
-                            counted_events += 1;
-                        }
-                    }
+                    None => skipped_events += 1,
                 }
             }
             "header-patch" => {
@@ -673,6 +700,35 @@ pub(crate) fn scan_with_offsets(
     let Some(mut header) = header else {
         return Ok(None);
     };
+
+    // Rows can arrive out of sequence. Each old checkpoint seals only the
+    // portion between the previous retained tail and its own first retained entry.
+    legacy.sort_unstable_by_key(|row| row.0);
+    let mut start = 1;
+    for (seq, offset, ts, value) in legacy {
+        // Legacy header hints cannot establish a boundary without a readable summary.
+        let Ok(event) = decode_event(value, seq, start) else {
+            skipped_events += 1;
+            continue;
+        };
+        if let SessionEvent::Handoff { first_kept_seq, .. } = &event {
+            start = *first_kept_seq;
+            observed_compacted = observed_compacted.max(Some(start));
+        }
+        counted_events += 1;
+        counted_surface += 1;
+        if let Some(index) = offsets.as_deref_mut() {
+            index.observe(seq, offset, &event);
+        } else if load_entries {
+            entries.push(SessionEntry { seq, event, ts });
+        }
+    }
+
+    // Directory scans count persisted rows. Full loads report undecodable rows separately.
+    if !load_entries {
+        counted_events += skipped_events as u64;
+        skipped_events = 0;
+    }
 
     for patch in patches {
         if let Some(cwd) = patch.cwd {

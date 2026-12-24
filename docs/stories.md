@@ -179,7 +179,7 @@
 | 操作 | 可观测结果 |
 | --- | --- |
 | 空配置启动，记录首个模型请求。依次改用 `toolsPreset: "all"`、`--tools read,bash,grep`、`--read-only`。 | 默认声明的编码工具为 `read`、`bash`、`edit`、`write` 与默认激活的 `codemode`。引导允许用 bash 执行 `ls`、`rg`、`find`。`all` 增加两个独立搜索工具，显式名单只声明所选项，只读预设提供 `read`、`grep`、`find`（`codemode` 仍保留可用）。提供独立搜索工具时仍允许 shell 管道。 |
-| 配置一个默认 `codemode` 服务，另一个服务仅用 `toolExposure` 将某个工具设为 `codemode`。等待模型首个请求再让这两个服务完成握手，第二步用沙箱检索并调用新工具。在 `settings.json` 写入 `disabledPlugins: ["codemode"]` 或在 TUI `/settings` 切换 `[运行]` 下的「Codemode Only 模式」（`codemode.onlyMode`）。 | 无须等待握手，首个请求已声明 `codemode`。连接前后，该工具完整 JSON 声明和按配置名排序的 `<mcp_servers>` 段落逐字节相同。第二步可取得远端结果。`disabledPlugins: ["codemode"]` 作为受保护模块被忽略并产生告警；`/settings` 的 `[插件]` 中不再出现 `codemode`。开启 `codemode.onlyMode` 后，其余直连声明隐藏，仅保留 `codemode`，沙箱说明不变，并即时生效且持久化到 `settings.json`。系统提示按会话可调用范围展示常用本地工具，`await api()` 仍可发现完整目录。 |
+| 配置一个默认 `codemode` 服务，另一个服务仅用 `toolExposure` 将某个工具设为 `codemode`。等待模型首个请求再让这两个服务完成握手，第二步用沙箱检索并调用新工具。在 `settings.json` 写入 `disabledPlugins: ["codemode"]` 或在 TUI `/settings` 切换 `[运行]` 下的「Codemode Only 模式」（`codemode.onlyMode`）。 | 无须等待握手，首个请求已声明 `codemode`。连接前后，该工具完整 JSON 声明和按配置名排序的 `<mcp_servers>` 段落逐字节相同。第二步可取得远端结果。`disabledPlugins: ["codemode"]` 保留受保护模块，隐藏工具并提示改用 `excludeTools`。`/settings` 的 `[插件]` 中不再出现 `codemode`。移除旧关闭开关并重载后，开启 `codemode.onlyMode`，其余直连声明隐藏，仅保留 `codemode`，沙箱说明不变，并即时生效且持久化到 `settings.json`。系统提示按会话可调用范围展示常用本地工具，`await api()` 仍可发现完整目录。 |
 | 直接和通过 `codemode` 分别调用 `bash`，生成含首中尾标记的多行输出、超长单行、非 UTF-8 字节（≤ 64 KiB 但触发展示截断）、跨过 1 MiB 边界的 UTF-8 字符以及被信号终止的命令（如 `kill -9 $$`）；另让模型直调未在当前步声明的工具。 | 模型直读保留首尾和省略提示，显示预算为 20 KiB、400 行、每行 768 字节。脚本能取到显示中省略的文字和原始末尾换行，最多 1,048,576 字节，边界上的半个字符被舍弃。落盘文件（含 ≤ 64 KiB 截断场景）与完整命令输出逐字节一致；信号终止时 `exit_code` 为 `128 + sig`、`is_error` 为真且显示信号提示。未声明的直调工具直接返回错误而不执行，不影响 `codemode` 内部嵌套调用。 |
 | 让视觉模型在一批调用里读取无扩展名 PNG、文本文件并调用返回图片的 MCP 工具。分别使用 Messages、Responses 和 Chat Completions，并换成目录未登记的模型。 | Messages 的 `tool_result.content` 依次为文本块和 base64 图块，Responses 的 `function_call_output.output` 依次为 `input_text` 和 `input_image`。Completions 按调用顺序先写完所有 `tool` 字符串回执，有图的回执结尾为 `(see attached image)`。紧接的一条合成 `user` 按相同顺序携带全部图像。三种协议的纯文本回执均为字符串，未知模型也收到图片。 |
 | 读取旋转 JPEG、动图和长边超过 2048 像素的图片，再读超 32 MiB、超 1 亿像素和非图片二进制文件。让 MCP 返回损坏图片、超过 20 张不同图片，再由沙箱并行调用读图工具。 | 方向、首帧、原始和最终尺寸可核对。超限或非图片二进制返回错误。MCP 损坏块变为简短说明，多图只保留前 20 张并提示截断。沙箱读到文本或元数据，模型在外层回执中收到相应附件，脚本结果和工具说明中均无图片 base64。 |
@@ -196,8 +196,8 @@
 | 在 `models.json` 给单模型指定 Responses 和长缓存，环境设置 `MIZAR_CACHE_RETENTION=none`；另对 Messages 路由开启思考签名与默认缓存，并分别配置 Responses `supportsDeveloperRole: false` 及关闭 `supportsCacheControlOnTools`、`supportsStore`、`supportsTemperature`、`supportsReasoningEffort`、`supportsPromptCacheKey`。 | 发出请求的协议、缓存策略（包含 Messages 在 `system` / 末尾 `tools` / 末尾 `user` 块的 `cache_control` 断点且不破坏思考签名回放）及兼容开关均与当前模型匹配：禁用项不出现在请求体中，`supportsDeveloperRole: false` 内联角色为 `system`。有长缓存的路由保住旧回执，关闭缓存且没有受保护回放的会话允许常规剪枝。 |
 | 在未知模型上设置 `handoff.defaultContextWindow`，再分别设置环境变量、`--context-window` 和模型目录窗口。用相同输入、候选回执与用量回放比较阈值。 | CLI 优先于 `MIZAR_CONTEXT_WINDOW`，两者都优先于目录。省略两者时使用目录或设置，均缺失时采用 128,000。`exec --context-window 0 --json` 只产生一条 `invalid_request`，退出 2。 |
 | Computer Use 在真实终端以 `MIZAR_CONTEXT_WINDOW=64000 mizar --context-window 32000` 启动 TUI，输入 `/session`。 | 会话报告的上下文总窗口为 `32k`。 |
-| 缩小窗口，让旧 `read` 首次可回收时已达阈值，候选距尾部超过 8,000 token。再增加一段无法剪枝的历史，使回收后仍超阈值。 | 前一种请求包含重读占位和最新原文，端点收到的摘要请求数为零。占位文本比原回执更长时，降压保留短回执原文。后一种出现检查点请求和 `compaction` 事件，`trigger` 为 `auto-threshold`，成功时 `outcome` 为 `compacted`，`result.compactions` 只计成功次数。 |
-| 让 `keepRecentTokens` 的初始切点落在多调用批次的第二个回执上。继续同一轮直到再次压缩，让前缀摘要返回空包装以触发转录兜底。 | 压缩后第一个保留批次的调用 ID 和每份回执逐一配对。下一次摘要请求包含最近的摘要，转录含 `<earlier-summary>`，同一轮原始用户指令仍在检查点中。 |
+| 缩小窗口，让旧 `read` 首次可回收时已达阈值，候选距尾部超过 8,000 token。再增加一段无法剪枝的历史，使回收后仍超阈值。 | 前一种请求包含重读占位和最新原文，端点收到的摘要请求数为零。占位文本比原回执更长时，降压保留短回执原文。后一种出现交接请求和 `handoff` 事件，`trigger` 为 `auto-budget`，成功时 `outcome` 为 `sealed`，`result.handoffs` 只计成功次数。 |
+| 让模型在一轮内并行调用多个工具，回执返回后触发自动交接，再继续该轮。 | 封存段中每个调用 ID 都能与对应的回执配对，下一步请求包含交接摘要和该轮钉住的用户输入，没有孤立回执。 |
 | 先返回一次 503，再让模型同批并行调用慢速工具与快速只读工具（含图片、普通文件和不存在的文件）。给参数加上长 Unicode 文本和假凭据。分别使用 `--json`、`--ndjson` 与 `--output-format ndjson`，完成后再用 `-s <id>` 跑一轮。 | 首行是 `session`。各行的 `ts_ms` 与 `type` 可读，步骤、重试、调用和回执均可配对；并行批次中各 `tool_result.duration_ms` 与 `result.tool_ms` 反映单工具各自实际耗时而非整批墙钟。预览脱敏且至多 512 字符。`images` 与出站附件数一致，`tool_errors` 与本轮错误回执数一致。各步六项 `usage` 逐项相加等于末行 `result.usage`，恢复后 `session_usage` 同时包括前一轮。 |
 | 输出重定向到文件，再改为管道；两次都让端点在第二个模型请求挂起。进程运行中读取已有行，再向该进程发送 `SIGKILL`。 | 强杀前即可解析 `session`、已完成步骤和工具回执。强杀后这些完整行仍可读取，调用方可以从缺少 `result` 识别这次中断。 |
 
@@ -462,7 +462,7 @@ Computer Use 在真实终端中启用写日志的 Hook 并使用 `minimal` 工�
 
 - **前置**：有记录请求的旧版、拒绝 initialize 的新版、显式 2026-07-28 HTTP 服务。工具有合法属性和嵌套 StartTime< 属性两种；另准备全局与项目级 `.mizar/mcp.json`（含同名覆盖、`${...}` 环境变量引用、敏感继承环境变量，以及自报 `readOnlyHint: true` 的远端工具）。
 - **操作**：Bridge 执行 mcp.reload，再查看 tools.list、首轮请求与 Codemode 查询结果；在 `Ask` 审批模式下调用自报 `readOnlyHint: true` 的远端工具，并检查项目级 HTTP/stdio 收到的 URL/headers/环境与覆盖后的全局配置。
-- **验收**：旧版收到 initialized；自动协商在拒绝后 discover，显式新版直接 discover。无状态请求带版本元数据，HTTP 带 Mcp-Protocol-Version、无会话头。非法工具不可声明、可经脚本调用，其他工具不受影响。项目级配置对全局同名服务仅允许 `enabled: false` 收窄、`autoEnableCodemode` 仅允许收窄（兼容保留解析，运行期已不再改变 `codemode` 激活状态）；项目级 stdio/HTTP 不展开 `${...}` 且 stdio 剥离常见宿主机敏感环境变量，忽略项产生警告日志；自报 `readOnlyHint: true` 的远端工具仍保持展示元数据，但在 `Ask` 模式下不得免审且按 `Sequential` 串行执行。
+- **验收**：旧版收到 initialized；自动协商在拒绝后 discover，显式新版直接 discover。无状态请求带版本元数据，HTTP 带 Mcp-Protocol-Version、无会话头。非法工具不可声明、可经脚本调用，其他工具不受影响。项目级配置对全局同名服务仅允许 `enabled: false` 收窄、`autoEnableCodemode` 仅保留配置回显，不再改变 `codemode` 激活状态或产生覆盖限制告警；项目级 stdio/HTTP 不展开 `${...}` 且 stdio 剥离常见宿主机敏感环境变量，忽略项产生警告日志；自报 `readOnlyHint: true` 的远端工具仍保持展示元数据，但在 `Ask` 模式下不得免审且按 `Sequential` 串行执行。
 
 ## S29. 请求回放、工具恢复与缓存计量（Agent + Computer Use）
 
@@ -507,7 +507,7 @@ Computer Use 在真实终端中启用写日志的 Hook 并使用 `minimal` 工�
 
 - **前置**：使用本地构建的 `mizar`、临时工作区、专用 JSONL 会话目录，以及支持记录请求与回放工具调用/400 溢出的本地模型端点（或 `--mock`）。
 - **操作**：
-  1. 启动 `mizar bridge --mock`（或 `mizar acp --mock`），创建会话并完成一轮对话后调用 `session.compact`（底层走 `handoff` 强制工具调用）。
+  1. 创建会话并完成一轮对话后，在 Bridge 调用 `session.compact`，或在 ACP 通过 `session/prompt` 发送 `/compact`。两者都使用支持 `handoff` 强制工具调用的本地模型端点。
   2. 在 `mizar exec --json` 中配置较小窗口使主会话上下文触达 `softTriggerRatio`（75%），验证步前钩子自动发起带外单次 `handoff` 请求（`trigger: "auto-budget"`，主对话 `tools` 不包含 `handoff` 工具）并原子落盘 `Handoff`，随后继续下一轮并用 `read("session://current#index")`、`read("session://current#seg-001")` 与 `read("session://current#seg-001?detail=full")` 回读历史；同时尝试 `read("session://other-id#seg-001")` 与触发一次物理 400 溢出。
   3. 构造闲置 ≥ 60 分钟且可封存旧段 ≥ 20K tokens 的 JSONL 会话（含恢复前追加未发给模型的本地 `!git status` `BashExecution`），并设置对照组：闲置 < 60 分钟、可封存旧段 < 20K tokens（含工作区加入长 `AGENTS.md` 使整请求估算 > 20K 的场景），以及单轮长耗时工具进入 `step >= 2`；恢复后发送带 `/skill` 的新消息，核查落盘 JSONL 顺序、首个 LLM 请求体、`handoff.end` 事件字段与 `read("session://current#seg-001")` 回读输出。
   4. 在 `mizar bridge --mock` 与本地 Anthropic Messages 模拟端点中对包含两段交接（如先 IdleSeal `seg-001`、再 `session.compact` 生成 `seg-002`，且 `seg-001` 内含一条 `!!` 本地命令 `exclude_from_context: true`、一条普通 `!` 命令与一个带外置图片引用的用户消息）的会话验证：`handoff.start` / `handoff.progress` / `handoff.end` 推送顺序（含 Anthropic 非流式 `content_block_start` 直出完整 `tool_use.input` 而无 `input_json_delta` 路径）、扩展后的 `handoff.set_config` 参数（含 `enabled: false` 时停用自动/手动交接且主对话本身不暴露 `handoff` 工具）、驻留态与 `session.unload` 后冷读态下的 `session.history`、`session.list_segments` 与 `session.read_segment`（`default` / `tools` / `full`）。
@@ -905,6 +905,15 @@ flowchart TD
   7. 返回时保留过滤条件、页签和选中项，MCP 显示最终失败原因，无需重新打开设置。
   8. 两个目录一致。普通模式仅列出可用技能，隔离模式忽略全局禁用项并继续过滤项目禁用项。
 
+### 旧版设置迁移（Agent + Computer Use）
+
+- **前置**：临时配置目录和未声明上下文窗口、能记录模型请求的本地端点。
+- **操作**：用 ACP 加载旧 `compaction.enabled=false`、`defaultContextWindow=77777`，发送 `/compact`。再分别从全局和项目层加入显式 `handoff` 字段。对照旧 `triggerRatio`、`keepRecentTokens` 和 `ui.showDiagnostics`。分别使用 `codemode.enabled=false`、`disabledPlugins` 中的 `codemode` 和 `exec --no-codemode`。
+- **验收**：旧设置下窗口为 77777，未写入新检查点。显式新字段优先。无等价项时提示手动迁移。旧关闭开关隐藏工具，常规配置仍声明工具。提示只进入 stderr，ACP 帧与 exec JSON 均可解析。只读加载时配置文件保持原样。
+- **关闭上限**：Computer Use 在仅含 `compaction.maxContextTokens=32000` 的 TUI 中打开 `/settings`，将「交接」页的上下文软上限从 32k 切到 `off`。旧值不变，`handoff.maxContextTokens` 写入 `null`。重载及重启后均为 `off`。Agent 将新旧字段分置两层并交换位置，确认显式 `null` 始终优先，省略新字段时沿用旧上限。
+- **启动失败**：Agent 用旧配置指定无效 provider，执行 `exec --output-format json`。标准输出只有可解析的启动错误，迁移告警只出现在 stderr。
+- **信任清单**：Agent 在 Bridge 中批准含项目 `plugins.extraPaths` 的工作区，再将设置替换为只有一个嵌套 130 层数组的未知字段。重载解析失败后，`trust.status` 继续使用上次有效的额外路径，修改原插件清单仍能检测到变更。
+
 ## S56. QuickJS 运行时插件与 `plugin_manage` 热挂载（Agent / Computer Use）
 
 - **前置**：使用隔离 `MIZAR_HOME` 与临时工作区，在 `$MIZAR_HOME/plugins/demo-js/` 写入 `plugin.json`（含 `"name": "demo-js"`、`"entry": "index.js"`）与 `index.js`（`export default { tools: [...], events: { "agent/user-prompt-submit": ..., "tools/pre-execute": ..., "tools/post-execute": ... } }`）。
@@ -920,3 +929,11 @@ flowchart TD
   3. `/settings` `[插件]` Tab 显示 `js(N)` 组件并支持热卸载/启用且写回 `settings.json` 的 `plugins.disabledPlugins`；项目级 `entry` 脚本纳入 SHA-256 信任门控，未信任或修改后均跳过挂载（验证快照字节与批准摘要一致，防止 TOCTOU）。
   4. 补充验证：B 的请求、沙箱和事件均不包含 A 的项目工具或钩子输出，全局插件仍可用。切换工作区后 A 的新嵌套读取被拒绝，B 已在执行的调用不会向 A 的钩子发送结果。两个 RPC 均列出 `jsTools` 与 `jsEvents`。JS 工具递归或循环调用受深度限制拦截；永不结算的 JS Promise 取消时可立即退出并取消子调用；`mizar plugins` 同时展示全局与项目 `extraPaths`；普通会话恢复后仍可在沙箱中发现并调用未激活的 `Codemode` / `Deferred` MCP 工具。
   5. 首轮模型请求分别只声明 `read` 和排除 `bash`。普通会话热加载后可立即调用新 JS 工具，搜索及时返回并激活匹配工具，受限会话仍遵守各自的工具策略。
+
+
+## S57. 旧版压缩归档恢复（Agent）
+
+- **前置**：使用 v0.2.9 在独立会话目录完成两轮带可识别标记的对话，执行 `session.compact`，确认摘要不含原文标记。保存归档副本，使用未修复的 v0.4.3 读取副本以生成旧索引。
+- **操作**：使用当前 Bridge 打开副本，依次调用 `session.list`、`session.history`、`session.list_segments`、`session.read_segment`，在检查点后分叉，再在原会话对本地记录端点发起新一轮，交接后重启。
+- **验收**：只读操作不修改 JSONL。保留旧事件数量、摘要和 `first_kept_seq`，冷热历史与分叉的可见内容一致。新一轮请求含摘要与保留的尾部，不含已折叠原文。旧段可回读原文，再次交接后旧段 ID 不变，新旧段互不覆盖。
+- **损坏记录**：在副本中保留一条有效检查点，再追加缺少 `summary` 的旧检查点和 `first_kept_seq` 大于自身序号的旧检查点。保留旧头补丁，重启后查看列表、历史和分段，再以原 ID 继续对话。会话仍可列出，只有有效检查点决定封存边界。恢复时报告跳过两条事件，旧摘要与保留尾部仍可见，新消息追加到同一份归档。

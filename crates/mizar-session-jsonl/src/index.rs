@@ -17,6 +17,8 @@ const SIDECAR: &str = ".mizar-index.json";
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FileStamp {
+    // Older sidecars and history offsets skipped v1 compaction checkpoints.
+    decoder_version: u8,
     pub file_size: u64,
     mtime_secs: i64,
     mtime_nanos: u32,
@@ -35,6 +37,7 @@ impl FileStamp {
             (mtime.timestamp(), mtime.timestamp_subsec_nanos())
         };
         Ok(Self {
+            decoder_version: 2,
             file_size: meta.len(),
             mtime_secs,
             mtime_nanos,
