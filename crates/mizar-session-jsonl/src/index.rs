@@ -37,7 +37,7 @@ impl FileStamp {
             (mtime.timestamp(), mtime.timestamp_subsec_nanos())
         };
         Ok(Self {
-            decoder_version: 1,
+            decoder_version: 2,
             file_size: meta.len(),
             mtime_secs,
             mtime_nanos,

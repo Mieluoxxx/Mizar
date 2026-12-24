@@ -255,7 +255,6 @@ struct SessionLineIn {
     updated_at_ms: u128,
     event_count: u64,
     surface_count: u64,
-    #[serde(alias = "compactedUpToSeq")]
     sealed_up_to_seq: Option<u64>,
 }
 
@@ -294,7 +293,6 @@ struct HeaderPatchLineIn {
     #[serde(deserialize_with = "deserialize_tolerant_title_source_patch")]
     title_source: Option<Option<TitleSource>>,
     updated_at_ms: Option<u128>,
-    #[serde(alias = "compactedUpToSeq")]
     sealed_up_to_seq: Option<u64>,
 }
 
@@ -533,6 +531,7 @@ pub(crate) fn decode_event(
 ) -> serde_json::Result<SessionEvent> {
     if value.get("type").and_then(Value::as_str) == Some("compaction")
         && let Some(first) = value["first_kept_seq"].as_u64()
+        && (segment_start..=seq).contains(&first)
     {
         let end = first.saturating_sub(1);
         value["type"] = Value::from("handoff");
@@ -686,13 +685,7 @@ pub(crate) fn scan_with_offsets(
                             entries.push(SessionEntry { seq, event, ts });
                         }
                     }
-                    None => {
-                        if load_entries {
-                            skipped_events += 1;
-                        } else {
-                            counted_events += 1;
-                        }
-                    }
+                    None => skipped_events += 1,
                 }
             }
             "header-patch" => {
@@ -713,7 +706,11 @@ pub(crate) fn scan_with_offsets(
     legacy.sort_unstable_by_key(|row| row.0);
     let mut start = 1;
     for (seq, offset, ts, value) in legacy {
-        let event = decode_event(value, seq, start)?;
+        // Legacy header hints cannot establish a boundary without a readable summary.
+        let Ok(event) = decode_event(value, seq, start) else {
+            skipped_events += 1;
+            continue;
+        };
         if let SessionEvent::Handoff { first_kept_seq, .. } = &event {
             start = *first_kept_seq;
             observed_compacted = observed_compacted.max(Some(start));
@@ -725,6 +722,12 @@ pub(crate) fn scan_with_offsets(
         } else if load_entries {
             entries.push(SessionEntry { seq, event, ts });
         }
+    }
+
+    // Directory scans count persisted rows. Full loads report undecodable rows separately.
+    if !load_entries {
+        counted_events += skipped_events as u64;
+        skipped_events = 0;
     }
 
     for patch in patches {
