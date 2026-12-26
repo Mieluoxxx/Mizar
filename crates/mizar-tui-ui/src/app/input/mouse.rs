@@ -232,7 +232,7 @@ impl AppState {
                     .map(|(qa, _)| qa.clone())
                 {
                     return match qa {
-                        LaunchpadQuickAction::ModelPicker => self.open_model_selector(),
+                        LaunchpadQuickAction::ModelPicker => AppAction::ShowOrSwitchModel(None),
                         LaunchpadQuickAction::ThemePicker => {
                             self.overlay.open_theme_picker(self.theme_preset);
                             AppAction::None

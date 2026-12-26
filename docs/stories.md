@@ -386,6 +386,13 @@ Computer Use 在真实终端中启用写日志的 Hook 并使用 `minimal` 工�
 | 项目内准备包含唯一文本的 `note.txt`，用 `mizar exec` 向本地回放端点发送含 `@note.txt` 的提示。再在项目设置中加入 `disabledPlugins: ["file-mentions"]` 重试。 | 首次请求包含文件内容，禁用后只保留原始引用，不再注入文件内容。 |
 | 本地回放分别发出合法编辑数组、顶层 oldText/newText 和空数组，再用 Codemode 连续两次调用 store/load。 | 只有合法编辑改变文件；两次脚本在同一会话共享已提交的值。 |
 
+### 运行时刷新模型列表（Computer Use + 独立 Agent）
+
+- 在临时 `MIZAR_HOME/models.json` 配置同一供应商的 A、B，使用本地回放端点，选中 A。运行中用 C 替换 B，按 `Ctrl+L`，应看到 A、C，光标仍在 A。另改 `settings.json` 中的主题，确认只刷新模型。
+- 在项目 `.mizar/models.json` 覆盖同名供应商，删掉 A，保留 C。点击欢迎页的模型按钮，或输入 `/model`，确认提示回退到 C。删除项目文件后用 `/model 供应商/A`，确认恢复全局模型。仅修改地址或密钥后重新打开选择器，检查下一轮请求到达新端点且使用更新后的认证。
+- 将任一层写成不完整 JSON，或移除全部路由且无环境变量兜底，确认有告警且仍能使用旧列表。修复后重开即可恢复。对未枚举模型的供应商，手动指定的模型应在地址变更后保留。
+- 在耗时生成中修改模型并按 `Ctrl+L`，等待期间再次编辑文件。当前回合继续使用原路由，结束后显示最后保存的列表。用 `--isolated` 验证只读项目配置，用 `--mock` 验证始终使用模拟路由。
+
 ### /reload 全量刷新（Computer Use + Agent）
 
 - **前置**：在临时工作区准备含 `AGENTS.md`、项目 `.agents/skills/<name>/SKILL.md`、`.mizar/mcp.json`、`settings.json` 的目录；Computer Use 在真实终端启动 `mizar --mock --isolated`，Agent 另用可控本地回放端点与正常路由启动一次。

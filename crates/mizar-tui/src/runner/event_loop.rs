@@ -113,6 +113,7 @@ pub(super) async fn run_event_loop(
     let mut jobs = tokio::task::JoinSet::new();
     let mut system_jobs = tokio::task::JoinSet::new();
     let mut paste_jobs = PasteJobs::new();
+    let mut pending_model_action = None;
     let mut preview_jobs = tokio::task::JoinSet::new();
     let mut skill_jobs = tokio::task::JoinSet::new();
     let mut last_skills = None;
@@ -363,7 +364,8 @@ pub(super) async fn run_event_loop(
             } else {
                 None
             };
-            ActionCtx {
+            let mut actions = ActionCtx {
+                pending_model_action: &mut pending_model_action,
                 jobs: &mut jobs,
                 system_jobs: &mut system_jobs,
                 ctx,
@@ -379,9 +381,16 @@ pub(super) async fn run_event_loop(
                 approval_snap,
                 host_ext: &mut *host_ext,
                 task_state,
+            };
+            if switching || matches!(action, AppAction::ShowOrSwitchModel(_)) {
+                *actions.pending_model_action = None;
+            } else if !actions.app.is_running_activity() && !actions.app.overlay.is_open()
+                && let Some(pending) = actions.pending_model_action.take()
+            {
+                actions.handle(pending).await;
+                needs_redraw = true;
             }
-            .handle(action)
-            .await;
+            actions.handle(action).await;
             if switching || (!jobs_were_open && app.overlay.jobs_open()) {
                 super::background_jobs::refresh(ctx, active_session, app);
             }

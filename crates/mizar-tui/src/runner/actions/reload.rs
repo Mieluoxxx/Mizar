@@ -29,6 +29,12 @@ use mizar_tui_ui::theme::ThemePreset;
 
 use super::{ActionCtx, populate_tools_and_mcps, request_panel_refresh};
 
+pub(super) enum ModelRefresh {
+    Unchanged,
+    Applied,
+    Deferred,
+}
+
 async fn reconcile_modules(
     plugins: &mizar_agent_spine::SpinePlugins,
     disabled: &[String],
@@ -535,75 +541,147 @@ impl ActionCtx<'_> {
             summary.push(ui_text("模型：mock（保持）", "models: mock (kept)").to_string());
             return;
         }
-        let router = match self.ctx.get::<LlmRouter>("llmRouter") {
-            Some(router) => router,
-            None => {
-                warnings.push(
-                    ui_text(
-                        "llmRouter 服务不可用，未刷新模型路由",
-                        "llmRouter unavailable; models not reloaded",
-                    )
-                    .to_string(),
-                );
-                return;
-            }
-        };
-        let env = match EnvLlmOverride::from_env(&self.config.llm_override) {
-            Ok(env) => env,
-            Err(err) => {
-                warnings.push(ui_format!(
-                    "解析模型路由环境失败：{err}",
-                    "Could not resolve model route env: {err}"
-                ));
-                return;
-            }
-        };
-        let mut resolved =
-            match loaded.resolve_llm_router_with_cli(env, self.config.llm_override.clone()) {
-                Ok(resolved) => resolved,
-                Err(err) => {
-                    warnings.push(ui_format!(
-                        "刷新模型路由失败：{err}",
-                        "Could not reload model routes: {err}"
-                    ));
-                    return;
-                }
-            };
-        if let Some(provider) = self.app.provider.as_deref()
-            && let Some(route) = resolved.router.providers.get(provider)
-        {
-            let current_model = self.app.model.as_deref().unwrap_or_default();
-            let keep_model = !current_model.is_empty()
-                && (route.model.as_deref() == Some(current_model)
-                    || route.models.iter().any(|m| m.id == current_model));
-            resolved.active_provider = provider.to_string();
-            resolved.active_model = if keep_model {
-                Some(current_model.to_string())
-            } else {
-                route.default_model_id()
-            };
+        match self.update_model_routes(loaded, true) {
+            Ok(_) => summary.push(ui_format!(
+                "模型：{}",
+                "models: {}",
+                self.app.active_model_label()
+            )),
+            Err(message) => warnings.push(message),
         }
-        let active_provider = resolved.active_provider.clone();
-        let active_model = resolved.active_model.clone();
-        if let Err(err) = router.apply_config(resolved.router) {
-            warnings.push(ui_format!(
+    }
+
+    pub(super) fn refresh_model_routes(&mut self) -> Result<ModelRefresh, String> {
+        if self.config.mock {
+            return Ok(ModelRefresh::Unchanged);
+        }
+        let loaded = LoadedMizarConfig::load_models(
+            &self.config.workspace,
+            self.config
+                .global_dir
+                .as_deref()
+                .filter(|_| !self.config.isolated),
+            self.app.default_provider.clone(),
+            self.app.default_model.clone(),
+        );
+        if !loaded.models_errors.is_empty() {
+            return Err(ui_text(
+                "无法读取或解析 models.json，已保留上次可用的模型列表",
+                "Could not read or parse models.json. Kept the previous model list.",
+            )
+            .to_string());
+        }
+        let previous = self.app.active_model_label();
+        let result = self.update_model_routes(&loaded, false).map_err(|_| {
+            ui_text(
+                "模型路由不可用，已保留上次可用的模型列表",
+                "Model routes unavailable. Kept the previous model list.",
+            )
+            .to_string()
+        })?;
+        let current = self.app.active_model_label();
+        if previous != current {
+            let msg = ui_format!(
+                "原模型 {previous} 已移除，已切换到 {current}",
+                "Model {previous} was removed. Switched to {current}."
+            );
+            self.app.set_flash(msg.clone());
+            self.app.push_notice(NoticeLevel::Warn, msg);
+        }
+        Ok(result)
+    }
+
+    fn update_model_routes(
+        &mut self,
+        loaded: &LoadedMizarConfig,
+        force: bool,
+    ) -> Result<ModelRefresh, String> {
+        let router = self.ctx.get::<LlmRouter>("llmRouter").ok_or_else(|| {
+            ui_text(
+                "llmRouter 服务不可用，未刷新模型路由",
+                "llmRouter unavailable; models not reloaded",
+            )
+            .to_string()
+        })?;
+        let env = EnvLlmOverride::from_env(&self.config.llm_override).map_err(|err| {
+            ui_format!(
+                "解析模型路由环境失败：{err}",
+                "Could not resolve model route env: {err}"
+            )
+        })?;
+        let pinned = self.config.llm_override.model.is_some() || env.model.is_some();
+        let resolved = loaded
+            .resolve_llm_router_with_cli(env, self.config.llm_override.clone())
+            .map_err(|err| {
+                ui_format!(
+                    "刷新模型路由失败：{err}",
+                    "Could not reload model routes: {err}"
+                )
+            })?;
+        if !force {
+            if router.config().providers == resolved.router.providers {
+                return Ok(ModelRefresh::Unchanged);
+            }
+            if self.app.is_running_activity() {
+                return Ok(ModelRefresh::Deferred);
+            }
+        }
+
+        let provider = self
+            .app
+            .provider
+            .as_ref()
+            .filter(|id| resolved.router.providers.contains_key(*id))
+            .unwrap_or(&resolved.active_provider);
+        let route = &resolved.router.providers[provider];
+        let current = self
+            .app
+            .model
+            .as_ref()
+            .filter(|_| self.app.provider.as_ref() == Some(provider));
+        // Resolution can copy an obsolete settings default into route.model.
+        // Try the provider's own default before falling back to its first entry.
+        let default = route.default_model_id();
+        let configured = loaded
+            .router
+            .providers
+            .get(provider)
+            .and_then(|r| r.model.as_ref());
+        let model = [current, default.as_ref(), configured]
+            .into_iter()
+            .flatten()
+            .find(|id| {
+                !id.trim().is_empty()
+                    && (route.models.is_empty()
+                        || route.models.iter().any(|m| &m.id == *id)
+                        || (pinned
+                            && provider == &resolved.active_provider
+                            && route.model.as_ref() == Some(*id)))
+            })
+            .or_else(|| {
+                route
+                    .models
+                    .iter()
+                    .map(|m| &m.id)
+                    .find(|id| !id.trim().is_empty())
+            })
+            .cloned()
+            .ok_or_else(|| ui_text("没有可用模型", "No available model").to_string())?;
+        let provider = provider.clone();
+        router.apply_config(resolved.router).map_err(|err| {
+            ui_format!(
                 "应用模型路由失败：{err}",
                 "Could not apply model routes: {err}"
-            ));
-            return;
-        }
+            )
+        })?;
         if let Ok(llm) = self.ctx.llm() {
-            llm.set_default_provider(Some(active_provider.clone()));
+            llm.set_default_provider(Some(provider.clone()));
             self.app.providers = llm.provider_infos();
         }
-        self.app.provider = Some(active_provider);
-        self.app.model = active_model;
+        self.app.provider = Some(provider);
+        self.app.model = Some(model);
         self.app.revisions.bump_welcome();
-        summary.push(ui_format!(
-            "模型：{}",
-            "models: {}",
-            self.app.active_model_label()
-        ));
+        Ok(ModelRefresh::Applied)
     }
 
     fn apply_skills_reload(&mut self, summary: &mut Vec<String>) {

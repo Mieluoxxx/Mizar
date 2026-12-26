@@ -8,10 +8,11 @@ use mizar_mcp::{McpConnectionState, McpManager};
 use mizar_skills::{SkillLookupOptions, SkillRegistry, SkillSummary};
 use mizar_tools::{ToolExposure, ToolRuntime};
 use mizar_trajectory::TrajectoryRuntime;
-use mizar_tui_ui::app::NoticeLevel;
+use mizar_tui_ui::app::{AppAction, NoticeLevel};
 use mizar_tui_ui::overlay::SkillPickerItem;
 use tokio_util::sync::CancellationToken;
 
+use super::reload::ModelRefresh;
 use super::{ActionCtx, populate_tools_and_mcps};
 use crate::runner::build_session_info_report;
 
@@ -296,9 +297,28 @@ impl ActionCtx<'_> {
     }
 
     pub(super) fn show_or_switch_model(&mut self, target: Option<String>) {
-        if let Ok(llm) = self.ctx.llm() {
-            self.app.providers = llm.provider_infos();
-            self.app.revisions.bump_welcome();
+        match self.refresh_model_routes() {
+            Ok(ModelRefresh::Deferred) => {
+                *self.pending_model_action = Some(AppAction::ShowOrSwitchModel(target));
+                self.app.set_flash(ui_text(
+                    "模型配置已变化，任务结束后刷新并继续",
+                    "Models changed. Waiting for the active task to finish.",
+                ));
+                return;
+            }
+            Ok(ModelRefresh::Applied) => {}
+            result => {
+                if let Err(message) = result {
+                    self.app.set_flash(format!("⚠ {message}"));
+                    if !self.app.is_running_activity() {
+                        self.app.push_notice(NoticeLevel::Warn, message);
+                    }
+                }
+                if let Ok(llm) = self.ctx.llm() {
+                    self.app.providers = llm.provider_infos();
+                    self.app.revisions.bump_welcome();
+                }
+            }
         }
         match target {
             None if self.app.providers.iter().any(|p| !p.models.is_empty()) => {
