@@ -1,13 +1,13 @@
-# @mizar/sdk
+# @moguw/mizar-sdk
 
 Official zero-runtime-dependency TypeScript SDK for driving the Mizar long-lived `mizar bridge` process over strictly `\n`-delimited NDJSON JSON-RPC 2.0 (`protocolVersion: "2.0"`).
 
 ## Installation
 
-Install directly from a Mizar GitHub Release tarball (for example `v0.4.4`):
+Install from npm:
 
 ```sh
-pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.4.4/mizar-sdk-v0.4.4.tgz
+pnpm add @moguw/mizar-sdk
 ```
 
 Prebuilt downloads support Apple Silicon with native arm64 Node.js and Linux on x64 or arm64. For a local source build, set `MIZAR_BIN` to the executable path.
@@ -23,7 +23,7 @@ pnpm exec mizar-sdk install
 Configure a provider before starting the Bridge, or pass `mock: true` for an offline demo. Missing routes no longer select a mock automatically. `reloadRouter` replaces the provider table; pass a nonempty `providers` object with `api`, `name` and `authHeader` as applicable. After reloading, query `runtime.info` for the current provider and model rather than reusing the startup handshake.
 
 ```ts
-import { MizarClient, ensureMizarBinary } from "@mizar/sdk";
+import { MizarClient, ensureMizarBinary } from "@moguw/mizar-sdk";
 
 await ensureMizarBinary();
 
@@ -49,7 +49,7 @@ off();
 await client.stop();
 ```
 
-The CLI and SDK use Bridge protocol 2.0. Install the same release of the CLI and `@mizar/sdk`. `start()` verifies both the protocol major and the exact `bridgeVersion` before exposing `bridge.ready`. An optional leading `v` is accepted. Setting `opts.version` cannot override the SDK release. With `isolated: true` sessions stay in memory even when a sessions directory is supplied. `llmComplete` accepts optional `toolChoice: "auto" | "none"`. For a budget-limited turn, listen for `agent.turn_notice` and read the final text from `agent.turn_end.text` when `reason` is `max_steps`. Send another turn with the same session ID to continue with a new budget.
+The CLI and SDK use Bridge protocol 2.0. Install the same release of the CLI and `@moguw/mizar-sdk`. `start()` verifies both the protocol major and the exact `bridgeVersion` before exposing `bridge.ready`. An optional leading `v` is accepted. Setting `opts.version` cannot override the SDK release. With `isolated: true` sessions stay in memory even when a sessions directory is supplied. `llmComplete` accepts optional `toolChoice: "auto" | "none"`. For a budget-limited turn, listen for `agent.turn_notice` and read the final text from `agent.turn_end.text` when `reason` is `max_steps`. Send another turn with the same session ID to continue with a new budget.
 
 `runTurn` and `resumeTurn` return `{ runId, sessionId }`; their `agent.turn_start` and `agent.turn_end` notifications carry that same `runId`. `runTurnAndWait` and `resumeTurnAndWait` match only that `runId`, so they are unaffected by other turns. Turns started by queued follow-ups or background-job wakeups use `trigger: "wakeup"` and `runId: null`.
 

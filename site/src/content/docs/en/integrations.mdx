@@ -1,11 +1,11 @@
 ---
 title: Bridge, SDK & ACP
-description: Embed Mizar into desktop apps, IDEs, or orchestration backends with mizar bridge (JSON-RPC 2.0 v2.0 / 53 RPCs / 25 events), zero-dependency @mizar/sdk, and native mizar acp (ACP v2).
+description: Embed Mizar into desktop apps, IDEs, or orchestration backends with mizar bridge (JSON-RPC 2.0 v2.0 / 53 RPCs / 25 events), zero-dependency @moguw/mizar-sdk, and native mizar acp (ACP v2).
 group: reference
 order: 10
 ---
 
-Beyond the fullscreen TUI and one-shot `mizar exec`, Mizar ships two long-lived stdio protocol hosts with zero terminal UI dependencies: **`mizar bridge` + `@mizar/sdk`** for desktop apps and automation backends, and **`mizar acp`** for editors supporting the Agent Client Protocol.
+Beyond the fullscreen TUI and one-shot `mizar exec`, Mizar ships two long-lived stdio protocol hosts with zero terminal UI dependencies: **`mizar bridge` + `@moguw/mizar-sdk`** for desktop apps and automation backends, and **`mizar acp`** for editors supporting the Agent Client Protocol.
 
 ## Choosing an Integration
 
@@ -13,7 +13,7 @@ Beyond the fullscreen TUI and one-shot `mizar exec`, Mizar ships two long-lived 
 
 | Option | Protocol & Transport | Best For | Highlights |
 | :--- | :--- | :--- | :--- |
-| **`mizar bridge` + `@mizar/sdk`** | Stdio NDJSON · JSON-RPC 2.0 (`v2.0`) | External apps & bots (e.g. megrez bot), web backends, multi-session orchestrators | 53 forward RPCs, 25 push events, reverse `tool.invoke`, inbox queuing & automatic wakeups, per-session workspace & `secretEnv` isolation, live router reload, subagents & schedules, full plugin/trust/MCP management |
+| **`mizar bridge` + `@moguw/mizar-sdk`** | Stdio NDJSON · JSON-RPC 2.0 (`v2.0`) | External apps & bots (e.g. megrez bot), web backends, multi-session orchestrators | 53 forward RPCs, 25 push events, reverse `tool.invoke`, inbox queuing & automatic wakeups, per-session workspace & `secretEnv` isolation, live router reload, subagents & schedules, full plugin/trust/MCP management |
 | **`mizar acp`** | Stdio JSON-RPC 2.0 · Native **ACP v2** | Zed, Neovim, and ACP-compatible IDEs | Standard session lifecycle, live `configOptions`, interactive approvals, `git_patch` diffs, read-only terminal stream, per-session MCP isolation |
 | **`mizar exec`** | One-shot CLI (`text` / `json` / `ndjson`) | CI/CD pipelines, shell automation | Deterministic exit codes (`0`/`1`/`2`/`3`/`124`/`130`) and `--trace-out` export |
 
@@ -61,21 +61,21 @@ mizar bridge --tools-mode coding -C /path/to/workspace
 - **Unified turn lifecycle**: `agent.turn_start` carries `trigger: "user" | "resume" | "wakeup"` and `runId: string | null`; `agent.turn_end` carries the same `runId`, plus `reason`, `text`, `steps`, `usage`, `lastStepOutcome`, `canResume`, sanitized `errorDetail` (or `null`), and `tsMs`. Explicit `turn.run` / `turn.resume` turn events use the `runId` from the matching response; automatic turns such as queued follow-ups and background-job wakeups have `runId: null`. The old `turn.completed` and `agent.steer_returned` events are removed.
 - **Reverse `tool.invoke` RPC**: invoked when the model calls a tool registered via `tools.register`. Returning `{ yieldTurn: true }` yields the turn cleanly with `agent.turn_end.reason === "yielded"` for UI forms or human approvals.
 
-## Official TypeScript SDK (`@mizar/sdk`)
+## Official TypeScript SDK (`@moguw/mizar-sdk`)
 
 Install the same release of the CLI and SDK. Before publishing `bridge.ready`, `MizarClient.start()` verifies protocol major 2 and checks that `bridgeVersion` matches the SDK release, including the patch version. A mismatch stops the child process and rejects startup.
 
-`@mizar/sdk` (`sdk/ts/`, zero runtime dependencies) ships with every GitHub Release as `mizar-sdk-v<version>.tgz`. It wraps all 53 RPCs, 25 typed events (`BridgeEventMap`), `onUnexpectedExit`, and a SHA-256-verified binary downloader. `runTurnAndWait` / `resumeTurnAndWait` wait for the `agent.turn_end` matching the explicit response `runId`; observe wakeup turns through the event stream.
+`@moguw/mizar-sdk` (`sdk/ts/`, zero runtime dependencies) publishes to npm and ships as `mizar-sdk-v<version>.tgz` on every GitHub Release. It wraps all 53 RPCs, 25 typed events (`BridgeEventMap`), `onUnexpectedExit`, and a SHA-256-verified binary downloader. `runTurnAndWait` / `resumeTurnAndWait` wait for the `agent.turn_end` matching the explicit response `runId`; observe wakeup turns through the event stream.
 
-```sh title="Install @mizar/sdk and download the matching mizar binary"
-pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.4.4/mizar-sdk-v0.4.4.tgz
+```sh title="Install @moguw/mizar-sdk and download the matching mizar binary"
+pnpm add @moguw/mizar-sdk
 pnpm exec mizar-sdk install
 ```
 
 Point to a local build during development via `MIZAR_BIN=/path/to/mizar` or `new MizarClient({ binaryPath })`.
 
 ```ts title="MizarClient end-to-end example: streaming, steer, resume & host tools"
-import { MizarClient, ensureMizarBinary } from "@mizar/sdk";
+import { MizarClient, ensureMizarBinary } from "@moguw/mizar-sdk";
 
 await ensureMizarBinary();
 
