@@ -338,7 +338,7 @@ pub(super) async fn run_event_loop(
                     let ticked = app.metrics.reveal.tick();
                     (AppAction::None, ticked || app.metrics.effort_ignition_at.is_some())
                 }
-                _ = spinner_tick.tick(), if !terminal_suspended && (app.is_running_activity() || app.overlay.jobs.running() > 0 || app.overlay.tasks.running()>0 || (!app.terminal_focused && (app.metrics.reveal.has_pending() || app.metrics.effort_ignition_at.is_some()))) => {
+                _ = spinner_tick.tick(), if !terminal_suspended && (pending_model_action.is_some() || app.is_running_activity() || app.overlay.jobs.running() > 0 || app.overlay.tasks.running()>0 || (!app.terminal_focused && (app.metrics.reveal.has_pending() || app.metrics.effort_ignition_at.is_some()))) => {
                     let mut dirty = false;
                     if app.is_running_activity() || app.overlay.jobs.running() > 0 {
                         app.metrics.spinner_tick = app.metrics.spinner_tick.wrapping_add(1);
@@ -384,7 +384,9 @@ pub(super) async fn run_event_loop(
             };
             if switching || matches!(action, AppAction::ShowOrSwitchModel(_)) {
                 *actions.pending_model_action = None;
-            } else if !actions.app.is_running_activity() && !actions.app.overlay.is_open()
+            } else if actions.pending_model_action.is_some()
+                && !actions.app.overlay.is_open()
+                && !actions.model_refresh_blocked()
                 && let Some(pending) = actions.pending_model_action.take()
             {
                 actions.handle(pending).await;

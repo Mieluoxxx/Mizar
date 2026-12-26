@@ -2,11 +2,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use mizar_agent_loop::AgentLoopContextExt;
 use mizar_agent_spine::host::{ResolvedToolSettings, approval_requested, resolve_tool_settings};
 use mizar_agent_spine::{
     EnvLlmOverride, HandoffConfig, HandoffContextExt, LoadedMizarConfig, ModelPromptsContextExt,
-    SessionTitleConfig, SpinePluginsContextExt, UiSettings, load_mizar_config_isolated,
-    load_mizar_config_with_global, normalize_disabled_plugins,
+    ResolvedLlmRouter, SessionTitleConfig, SpinePluginsContextExt, UiSettings,
+    load_mizar_config_isolated, load_mizar_config_with_global, normalize_disabled_plugins,
     normalize_session_title_thinking_level,
 };
 use mizar_client::events::LoopClientMsg;
@@ -72,9 +73,17 @@ async fn reconcile_modules(
 }
 
 impl ActionCtx<'_> {
+    pub(in crate::runner) fn model_refresh_blocked(&self) -> bool {
+        // UserPromptSubmit runs after the agent claims the session but before TurnStart.
+        self.app.is_running_activity()
+            || self
+                .ctx
+                .agent_loop()
+                .is_ok_and(|agent| agent.is_busy(&self.active_session.id))
+    }
+
     pub(super) async fn reload_runtime(&mut self) {
-        if self.app.is_running_activity() || self.app.is_bash_running() || self.app.is_handing_off()
-        {
+        if self.model_refresh_blocked() {
             let msg = ui_text(
                 "当前有任务正在执行，请等待完成后再刷新",
                 "Wait for the active task to finish before reloading",
@@ -591,6 +600,48 @@ impl ActionCtx<'_> {
         Ok(result)
     }
 
+    pub(super) fn resolve_model_routes(
+        &self,
+        loaded: &LoadedMizarConfig,
+    ) -> Result<ResolvedLlmRouter, String> {
+        let mut cli = self.config.llm_override.clone();
+        let env = EnvLlmOverride::from_env(&cli).map_err(|err| {
+            ui_format!(
+                "解析模型路由环境失败：{err}",
+                "Could not resolve model route env: {err}"
+            )
+        })?;
+        let resolve = |cli| {
+            loaded
+                .resolve_llm_router_with_cli(env.clone(), cli)
+                .map_err(|err| {
+                    ui_format!(
+                        "刷新模型路由失败：{err}",
+                        "Could not reload model routes: {err}"
+                    )
+                })
+        };
+        let resolved = resolve(cli.clone())?;
+        // Only a settings default can be stale. Explicit provider defaults need
+        // not appear in the catalog, and CLI/environment pins take precedence.
+        if cli.model.as_deref().is_none_or(|id| id.trim().is_empty())
+            && env.model.is_none()
+            && let Some(id) = loaded.settings.default_model.as_deref().map(str::trim)
+            && !id.is_empty()
+            && let Some(route) = loaded.router.providers.get(&resolved.active_provider)
+            && !route.models.is_empty()
+            && route.model.as_deref() != Some(id)
+            && !route.models.iter().any(|m| m.id == id)
+        {
+            // Reapply per-model protocol and URL overrides to the fallback before
+            // comparing or installing adapters, including for background wakeups.
+            cli.provider = Some(resolved.active_provider);
+            cli.model = route.default_model_id();
+            return resolve(cli);
+        }
+        Ok(resolved)
+    }
+
     fn update_model_routes(
         &mut self,
         loaded: &LoadedMizarConfig,
@@ -603,26 +654,12 @@ impl ActionCtx<'_> {
             )
             .to_string()
         })?;
-        let env = EnvLlmOverride::from_env(&self.config.llm_override).map_err(|err| {
-            ui_format!(
-                "解析模型路由环境失败：{err}",
-                "Could not resolve model route env: {err}"
-            )
-        })?;
-        let pinned = self.config.llm_override.model.is_some() || env.model.is_some();
-        let resolved = loaded
-            .resolve_llm_router_with_cli(env, self.config.llm_override.clone())
-            .map_err(|err| {
-                ui_format!(
-                    "刷新模型路由失败：{err}",
-                    "Could not reload model routes: {err}"
-                )
-            })?;
+        let resolved = self.resolve_model_routes(loaded)?;
         if !force {
             if router.config().providers == resolved.router.providers {
                 return Ok(ModelRefresh::Unchanged);
             }
-            if self.app.is_running_activity() {
+            if self.model_refresh_blocked() {
                 return Ok(ModelRefresh::Deferred);
             }
         }
@@ -639,33 +676,22 @@ impl ActionCtx<'_> {
             .model
             .as_ref()
             .filter(|_| self.app.provider.as_ref() == Some(provider));
-        // Resolution can copy an obsolete settings default into route.model.
-        // Try the provider's own default before falling back to its first entry.
-        let default = route.default_model_id();
         let configured = loaded
             .router
             .providers
             .get(provider)
             .and_then(|r| r.model.as_ref());
-        let model = [current, default.as_ref(), configured]
-            .into_iter()
-            .flatten()
-            .find(|id| {
+        let model = current
+            .filter(|id| {
                 !id.trim().is_empty()
                     && (route.models.is_empty()
-                        || route.models.iter().any(|m| &m.id == *id)
-                        || (pinned
-                            && provider == &resolved.active_provider
-                            && route.model.as_ref() == Some(*id)))
-            })
-            .or_else(|| {
-                route
-                    .models
-                    .iter()
-                    .map(|m| &m.id)
-                    .find(|id| !id.trim().is_empty())
+                        || route.model.as_ref() == Some(*id)
+                        || configured == Some(*id)
+                        || route.models.iter().any(|m| &m.id == *id))
             })
             .cloned()
+            .or_else(|| route.default_model_id())
+            .filter(|id| !id.trim().is_empty())
             .ok_or_else(|| ui_text("没有可用模型", "No available model").to_string())?;
         let provider = provider.clone();
         router.apply_config(resolved.router).map_err(|err| {
