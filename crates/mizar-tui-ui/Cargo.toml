@@ -16,6 +16,8 @@ base64 = { workspace = true }
 termina = { workspace = true }
 futures = { workspace = true }
 image = { workspace = true }
+mathra = { workspace = true }
+term-maths = { workspace = true }
 merman-ascii = { workspace = true }
 merman-core = { workspace = true }
 merman-model = { workspace = true }

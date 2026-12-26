@@ -32,7 +32,11 @@ impl AppState {
         };
         if copy {
             let _ = copy_to_clipboard(source);
-            self.set_flash(ui_text("已复制 Mermaid 源码", "Copied Mermaid source"));
+            self.set_flash(if header.math_rows.is_some() {
+                ui_text("已复制 TeX 源码", "Copied TeX source")
+            } else {
+                ui_text("已复制 Mermaid 源码", "Copied Mermaid source")
+            });
         } else {
             let key = (header.thinking, header.source.start);
             let sources = &mut self.item_meta[idx].diagram_sources;

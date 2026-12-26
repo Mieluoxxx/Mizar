@@ -110,9 +110,9 @@ static GUIDE: LazyLock<[Tab; 5]> = LazyLock::new(|| {
                 Action("PgUp / PgDn", ui_text("对话翻页", "Page up/down")),
                 Action("Ctrl+Home", ui_text("跳到开头", "Jump to start")),
                 Action("Ctrl+End", ui_text("跳到末尾", "Jump to end")),
-                Section(ui_text("Mermaid 图表", "Mermaid diagrams")),
+                Section(ui_text("图表与公式", "Diagrams and equations")),
                 Action("F3", ui_text("切换源码与预览", "Toggle preview")),
-                Action("F4", ui_text("复制图表源码", "Copy diagram source")),
+                Action("F4", ui_text("复制源码", "Copy source")),
             ],
         },
         Tab {

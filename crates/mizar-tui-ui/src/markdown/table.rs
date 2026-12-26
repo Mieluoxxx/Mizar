@@ -262,6 +262,7 @@ fn clip_rendered_line(rl: RenderedLine, max_w: usize) -> (RenderedLine, usize) {
     (
         RenderedLine {
             diagram: None,
+            formulas: Vec::new(),
             copy: Default::default(),
             line: Line::from(clipped),
             soft_wrapped: rl.soft_wrapped,
@@ -315,6 +316,7 @@ fn render_table_fallback_plain(
             let (clipped, links, _) = clip_rich_spans_to_width(&joined, max_width, false);
             out.push(RenderedLine {
                 diagram: None,
+                formulas: Vec::new(),
                 copy: Default::default(),
                 line: Line::from(clipped),
                 soft_wrapped: false,
@@ -503,6 +505,7 @@ impl TableRows {
                 }
                 out.push(RenderedLine {
                     diagram: None,
+                    formulas: Vec::new(),
                     copy: Default::default(),
                     line: Line::from(spans),
                     soft_wrapped: false,
@@ -536,8 +539,10 @@ impl StreamingTable {
         theme: &crate::theme::Theme,
         emphasis: &crate::emphasis::EmphasisConfig,
         out: &mut Vec<RenderedLine>,
+        view: super::MarkdownView<'_>,
     ) -> Option<usize> {
         let mut ctx = InlineCtx {
+            math: true,
             theme,
             emphasis,
             next_link_group: &mut self.next_group,
@@ -575,7 +580,16 @@ impl StreamingTable {
             *ctx.next_link_group = group;
         } else {
             self.stable_height = out.len() - usize::from(!self.rows.widths.is_empty());
-            let mut suffix = super::block::render_markdown_rich(pending, width, theme, emphasis);
+            let mut suffix = super::block::render_with_view(
+                pending,
+                width,
+                theme,
+                emphasis,
+                super::MarkdownView {
+                    offset: view.offset + self.consumed,
+                    ..view
+                },
+            );
             super::shift_rendered_lines_links(&mut suffix, group);
             out.extend(suffix);
         }

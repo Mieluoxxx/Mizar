@@ -507,6 +507,7 @@ pub(super) fn build_tool_lines(
         spans.extend(rl.line.spans);
         out.push(RenderedLine {
             diagram: None,
+            formulas: Vec::new(),
             copy: Default::default(),
             line: Line::from(spans),
             soft_wrapped: rl.soft_wrapped,

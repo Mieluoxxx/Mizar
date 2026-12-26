@@ -4,6 +4,7 @@ use std::sync::Arc;
 use image::Rgba;
 use mizar_llm_types::ImageAttachment;
 use ratatui::layout::Size;
+use ratatui::style::Color;
 use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
 use ratatui_image::{FilterType, FontSize, Resize};
@@ -11,21 +12,43 @@ use ratatui_image::{FilterType, FontSize, Resize};
 use crate::terminal::TerminalGraphicsCaps;
 use crate::theme::Rgb8;
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum PreviewId {
+    Attachment(u64),
+    Inline {
+        source: Arc<str>,
+        ink: Color,
+    },
+    Math {
+        generation: u64,
+        thinking: bool,
+        offset: usize,
+        source: Arc<str>,
+        ink: Color,
+    },
+}
+
 pub struct ImagePreviewStore {
     picker: Picker,
     background_color: Option<Rgba<u8>>,
-    entries: HashMap<u64, (Size, PreviewState)>,
+    entries: HashMap<PreviewId, PreviewEntry>,
     next_request: u64,
 }
 
+struct PreviewEntry {
+    size: Size,
+    state: PreviewState,
+    visible: bool,
+}
+
 enum PreviewState {
-    Queued(Arc<ImageAttachment>),
+    Queued(Option<Arc<ImageAttachment>>),
     Building(u64),
     Ready(Option<Protocol>),
 }
 
 pub struct PreviewResult {
-    id: u64,
+    id: PreviewId,
     request: u64,
     protocol: Option<Protocol>,
 }
@@ -94,41 +117,107 @@ impl ImagePreviewStore {
         attachment: &Arc<ImageAttachment>,
         size: Size,
     ) -> Option<&Protocol> {
-        let queue = || (size, PreviewState::Queued(Arc::clone(attachment)));
+        self.request(PreviewId::Attachment(id), Some(attachment), size)
+    }
+
+    pub(crate) fn supports_math(&self) -> bool {
+        self.picker.protocol_type() != ProtocolType::Halfblocks
+    }
+
+    pub(crate) fn inline_formula(
+        &mut self,
+        formula: &crate::markdown::math::InlineFormula,
+        ink: Color,
+    ) -> Option<&Protocol> {
+        let id = PreviewId::Inline {
+            source: formula.source.clone(),
+            ink,
+        };
+        self.request(id, None, Size::new(formula.width, 1))
+    }
+
+    pub(crate) fn formula(
+        &mut self,
+        generation: u64,
+        header: &crate::markdown::DiagramHeader,
+        source: &str,
+        ink: Color,
+        size: Size,
+    ) -> Option<&Protocol> {
+        let id = PreviewId::Math {
+            generation,
+            thinking: header.thinking,
+            offset: header.source.start,
+            source: Arc::from(source),
+            ink,
+        };
+        self.request(id, None, size)
+    }
+
+    fn request(
+        &mut self,
+        id: PreviewId,
+        attachment: Option<&Arc<ImageAttachment>>,
+        size: Size,
+    ) -> Option<&Protocol> {
+        let queue = || PreviewEntry {
+            size,
+            state: PreviewState::Queued(attachment.cloned()),
+            visible: true,
+        };
         let entry = self.entries.entry(id).or_insert_with(queue);
-        if entry.0 != size {
+        if entry.size != size {
             *entry = queue();
         }
-        match &entry.1 {
+        entry.visible = true;
+        match &entry.state {
             PreviewState::Ready(protocol) => protocol.as_ref(),
             _ => None,
         }
     }
 
     pub fn next_job(&mut self) -> Option<impl FnOnce() -> PreviewResult + Send + 'static> {
-        let (&id, (size, state)) = self
+        let (id, entry) = self
             .entries
             .iter_mut()
-            .find(|(_, (_, state))| matches!(state, PreviewState::Queued(_)))?;
-        let size = *size;
+            .find(|(_, entry)| matches!(entry.state, PreviewState::Queued(_)))?;
+        let size = entry.size;
+        let id = id.clone();
         self.next_request = self.next_request.wrapping_add(1);
         let request = self.next_request;
         let PreviewState::Queued(attachment) =
-            std::mem::replace(state, PreviewState::Building(request))
+            std::mem::replace(&mut entry.state, PreviewState::Building(request))
         else {
             return None;
         };
         let picker = self.picker.clone();
         let background = self.background_color;
         Some(move || PreviewResult {
+            protocol: match &id {
+                PreviewId::Attachment(_) => {
+                    attachment.and_then(|a| build_protocol(&picker, background, &a, size))
+                }
+                PreviewId::Math { source, ink, .. } | PreviewId::Inline { source, ink } => {
+                    std::panic::catch_unwind(|| {
+                        formula_protocol(
+                            &picker,
+                            size,
+                            source,
+                            *ink,
+                            matches!(id, PreviewId::Inline { .. }),
+                        )
+                    })
+                    .ok()
+                    .flatten()
+                }
+            },
             id,
             request,
-            protocol: build_protocol(&picker, background, &attachment, size),
         })
     }
 
     pub fn complete(&mut self, result: PreviewResult) -> bool {
-        if let Some((_, state)) = self.entries.get_mut(&result.id)
+        if let Some(PreviewEntry { state, .. }) = self.entries.get_mut(&result.id)
             && matches!(state, PreviewState::Building(request) if *request == result.request)
         {
             *state = PreviewState::Ready(result.protocol);
@@ -138,12 +227,49 @@ impl ImagePreviewStore {
     }
 
     pub(crate) fn retain_ids(&mut self, active: impl Fn(u64) -> bool) {
-        self.entries.retain(|id, _| active(*id));
+        self.entries.retain(|id, _| match id {
+            PreviewId::Attachment(id) => active(*id),
+            PreviewId::Math { .. } | PreviewId::Inline { .. } => true,
+        });
+    }
+
+    pub(crate) fn finish_formula_frame(&mut self) {
+        self.entries.retain(|id, entry| {
+            matches!(id, PreviewId::Attachment(_)) || std::mem::take(&mut entry.visible)
+        });
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
     }
+}
+
+fn formula_protocol(
+    picker: &Picker,
+    size: Size,
+    source: &str,
+    ink: Color,
+    inline: bool,
+) -> Option<Protocol> {
+    let Color::Rgb(r, g, b) = ink else {
+        return None;
+    };
+    let color = format!("#{r:02x}{g:02x}{b:02x}");
+    let font = picker.font_size();
+    let image = if inline {
+        crate::markdown::math::inline_raster(
+            source,
+            color,
+            u32::from(size.width) * u32::from(font.width),
+            u32::from(font.height),
+        )?
+    } else {
+        let dpi = (f32::from(font.height) * 8.0).clamp(96.0, 240.0);
+        crate::markdown::math::raster(source, color, dpi, true)?
+    };
+    picker
+        .new_protocol(image, size, Resize::Fit(Some(FilterType::Triangle)))
+        .ok()
 }
 
 fn build_protocol(

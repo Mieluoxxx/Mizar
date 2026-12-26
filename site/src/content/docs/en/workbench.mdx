@@ -26,6 +26,16 @@ Once a `mermaid` code fence closes, the workbench renders it via `merman-core` +
 - **Toggle & copy**: Click the fence header actions, or press `F3` to toggle source/preview and `F4` to copy raw Mermaid source.
 - **Graceful fallback**: Unclosed streaming fences, diagram types outside the enabled set (such as `c4` or `radar`), or malformed statements fall back cleanly to copyable raw source.
 
+### Math previews
+
+In assistant replies, `$...$` and `\(...\)` render inline. For a display equation, put `$$...$$` or `\[...\]` on its own line or place each delimiter on a separate line.
+
+Inline equations wrap as a unit when they fit on a line. On supported graphics terminals, short equations align with the text baseline. When you select text or an equation would be too small to read, the workbench shows a single line of copyable text.
+
+On UTF-8 terminals, `term-maths` lays out fractions and summation limits in text. On supported graphics terminals, `mathra` renders fully visible equations as images. Unsupported equations retain their TeX source. Inline code and code blocks stay unchanged.
+
+Click a block header to switch between preview and source or to copy the original TeX without the delimiters. `F3` toggles the last visible equation or Mermaid diagram and `F4` copies its source.
+
 ### 4-State Tool Cards & Status Bar
 
 Each tool call displays a circular status light:
@@ -104,7 +114,7 @@ Mizar coordinates concurrent background work through a unified **session inbox a
 | `Ctrl+O` | Toggle model thinking blocks | Equivalent to `/thinking` |
 | `Ctrl+T` | Toggle 3-lane trajectory viewer | Equivalent to `/trace` |
 | `F2` | Toggle mouse capture for native selection | Equivalent to `/mouse` |
-| `F3` / `F4` | Toggle / copy last visible Mermaid block | Header buttons are also clickable |
+| `F3` / `F4` | Toggle preview / copy source for the last visible equation or Mermaid diagram | Header buttons are also clickable |
 | `PageUp` / `PageDown` / `Ctrl+U` / `Ctrl+Home` / `Ctrl+End` | Scroll transcript or jump to top/bottom | — |
 | `?` (empty draft) | Open categorized shortcut reference | Equivalent to `/help` |
 

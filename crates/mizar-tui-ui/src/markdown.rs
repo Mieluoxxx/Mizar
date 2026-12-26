@@ -12,6 +12,7 @@ mod code;
 mod highlight;
 mod inline;
 mod links;
+pub(crate) mod math;
 mod mermaid;
 mod streaming;
 mod table;
@@ -34,6 +35,8 @@ use links::{make_direct_link_span, try_parse_angle_autolink, try_parse_bare_url,
 #[derive(Clone, Copy, Default)]
 pub(crate) struct MarkdownView<'a> {
     pub thinking: bool,
+    pub offset: usize,
+    pub graphics: bool,
     pub show_source: &'a [(bool, usize)],
     pub mode: mizar_client_core::InteractionMode,
 }
@@ -43,6 +46,7 @@ pub struct RenderedLine {
     pub line: Line<'static>,
     pub soft_wrapped: bool,
     pub links: Vec<LineLink>,
+    pub(crate) formulas: Vec<math::InlineFormula>,
     pub(crate) diagram: Option<Box<DiagramHeader>>,
     pub(crate) copy: CopySource,
 }
@@ -58,6 +62,9 @@ impl RenderedLine {
         self.line
             .spans
             .insert(0, Span::styled("┆ ", Style::default().fg(theme.text_dim)));
+        for formula in &mut self.formulas {
+            formula.col = formula.col.saturating_add(2);
+        }
         for link in &mut self.links {
             *link = link.shifted(2);
         }
@@ -68,6 +75,7 @@ impl RenderedLine {
             line,
             soft_wrapped: false,
             links: Vec::new(),
+            formulas: Vec::new(),
             diagram: None,
             copy: Default::default(),
         }
@@ -84,22 +92,29 @@ struct LinkMeta {
 struct RichSpan {
     span: Span<'static>,
     link: Option<LinkMeta>,
+    math: Option<Arc<str>>,
 }
 
 impl RichSpan {
     fn plain(span: Span<'static>) -> Self {
-        Self { span, link: None }
+        Self {
+            span,
+            link: None,
+            math: None,
+        }
     }
 
     fn linked(span: Span<'static>, link: LinkMeta) -> Self {
         Self {
             span,
             link: Some(link),
+            math: None,
         }
     }
 }
 
 struct InlineCtx<'a> {
+    math: bool,
     theme: &'a Theme,
     emphasis: &'a EmphasisConfig,
     next_link_group: &'a mut u32,
