@@ -147,6 +147,21 @@ fn escaped(line: &str, at: usize) -> bool {
     line[..at].bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
 }
 
+fn looks_like_price(tex: &str) -> bool {
+    // A URL between a price and the next formula can contain math operators.
+    // Brackets alone are ambiguous: [A,B](x) is also a valid expression.
+    tex.starts_with(|c: char| c.is_ascii_digit())
+        && (!tex.contains(['^', '_', '\\', '+', '=', '*', '/'])
+            || tex.contains("://")
+            || (tex.contains("](")
+                && tex.contains(':')
+                && tex.match_indices('[').any(|(start, _)| {
+                    super::links::try_parse_link(tex, start)
+                        .and_then(|(_, url, _)| crate::hyperlink::sanitize_link_url(url))
+                        .is_some()
+                })))
+}
+
 pub(super) fn inline(line: &str, pos: usize, style: Style) -> Option<(RichSpan, usize)> {
     let tail = &line[pos..];
     let (open, close) = if tail.starts_with('$') {
@@ -173,15 +188,9 @@ pub(super) fn inline(line: &str, pos: usize, style: Style) -> Option<(RichSpan, 
         || tex.contains(['\n', '`'])
         || (open == "$"
             && (tex.trim() != tex
-                // A price can otherwise pair with the opener of a later formula.
-                // Leave intervening Markdown links to the outer inline parser.
-                || tex.contains("](")
-                || tex.contains("://")
-                || tex.contains("mailto:")
                 || tail[len..].starts_with('$')
                 || tail[len..].starts_with(|c: char| c.is_ascii_digit())
-                || tex.starts_with(|c: char| c.is_ascii_digit())
-                    && !tex.contains(['^', '_', '\\', '+', '=', '*', '/'])))
+                || looks_like_price(tex)))
     {
         return None;
     }
