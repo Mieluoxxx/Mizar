@@ -360,6 +360,18 @@ pub(crate) fn summarize_context_notice_for_replay(source: &str, text: &str) -> S
         )
         .to_string();
     }
+    if source == "skill-invocation" {
+        let name = text
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix(r#"<skill_content name=""#))
+            .and_then(|rest| rest.strip_suffix(r#"">"#))
+            .filter(|name| !name.is_empty());
+        return match name {
+            Some(name) => ui_format!("已加载技能 /{name}", "Loaded skill /{name}"),
+            None => ui_text("已加载技能", "Skill loaded").to_string(),
+        };
+    }
     if source == FILE_MENTIONS_SOURCE {
         let mut refs = Vec::new();
         for line in text.lines() {

@@ -375,12 +375,21 @@ fn probe_terminal_capabilities_with_rtt(
     let skip_kitty_sixel = std::env::var_os("WEZTERM_EXECUTABLE").is_some_and(|s| !s.is_empty())
         || std::env::var_os("KONSOLE_VERSION").is_some_and(|s| !s.is_empty());
 
+    // On a cold Kitty launch the graphics reply can arrive after the probe
+    // deadline and be interpreted as typed text. Multiplexers still need a
+    // live probe because they can inherit a stale window ID.
+    let direct_kitty = !skip_kitty_sixel
+        && std::env::var("TERM").as_deref() == Ok("xterm-kitty")
+        && std::env::var_os("KITTY_WINDOW_ID").is_some_and(|id| !id.is_empty())
+        && std::env::var_os("TMUX").is_none()
+        && std::env::var_os("STY").is_none();
+
     let mut out = io::stdout();
     let mut query = String::from(QUERY_TERMINAL_COLORS);
     for slot in 0..16u8 {
         query.push_str(&format!("\x1b]4;{slot};?\x1b\\"));
     }
-    if !skip_kitty_sixel {
+    if !skip_kitty_sixel && !direct_kitty {
         query.push_str("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
     }
     query.push_str("\x1b[16t\x1b[c");
@@ -427,7 +436,8 @@ fn probe_terminal_capabilities_with_rtt(
 
     let raw = String::from_utf8_lossy(&buf);
     let colors = parse_osc_colors_response(&raw);
-    let graphics = parse_graphics_caps_response(&raw, skip_kitty_sixel);
+    let mut graphics = parse_graphics_caps_response(&raw, skip_kitty_sixel);
+    graphics.kitty |= direct_kitty;
     (colors, graphics, da1_rtt)
 }
 
