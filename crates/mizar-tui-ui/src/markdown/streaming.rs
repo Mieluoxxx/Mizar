@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 use crate::emphasis::EmphasisConfig;
 use crate::theme::Theme;
 
-use super::block::{parse_ordered_list, render_markdown_rich, strip_unordered_bullet};
+use super::block::{parse_ordered_list, render_with_view, strip_unordered_bullet};
 use super::highlight::highlight_code_line;
 use super::table::is_table_pair;
 use super::wrap::wrap_styled_spans_rich;
@@ -25,8 +25,22 @@ pub(super) struct Fence {
     marker: u8,
     len: usize,
     language: String,
-    friendly: bool,
+    pub(super) friendly: bool,
     thinking: bool,
+}
+
+pub(super) fn mark_chrome(friendly: bool, rows: &mut [RenderedLine]) {
+    if friendly {
+        for row in rows {
+            row.copy = super::CopySource::Decoration;
+        }
+    }
+}
+
+pub(super) fn footer(friendly: bool, theme: &Theme) -> RenderedLine {
+    let mut row = RenderedLine::hard(Line::styled("└─", Style::default().fg(theme.text_dim)));
+    mark_chrome(friendly, std::slice::from_mut(&mut row));
+    row
 }
 
 impl Fence {
@@ -67,22 +81,8 @@ impl Fence {
             None,
             width,
         );
-        self.mark_chrome(&mut rows);
+        mark_chrome(self.friendly, &mut rows);
         rows
-    }
-
-    pub(super) fn mark_chrome(&self, rows: &mut [RenderedLine]) {
-        if self.friendly {
-            for row in rows {
-                row.copy = super::CopySource::Decoration;
-            }
-        }
-    }
-
-    pub(super) fn footer(&self, theme: &Theme) -> RenderedLine {
-        let mut row = RenderedLine::hard(Line::styled("└─", Style::default().fg(theme.text_dim)));
-        self.mark_chrome(std::slice::from_mut(&mut row));
-        row
     }
 
     pub(super) fn render_line(
@@ -93,7 +93,7 @@ impl Fence {
         theme: &Theme,
     ) -> (Vec<RenderedLine>, bool) {
         if self.closes(line) {
-            return (vec![self.footer(theme)], true);
+            return (vec![footer(self.friendly, theme)], true);
         }
         if self.friendly {
             let line = line.strip_suffix('\r').unwrap_or(line);
@@ -123,6 +123,7 @@ pub(crate) struct StreamingMarkdown {
     line_start: usize,
     committed: usize,
     fence: Option<Fence>,
+    math_end: Option<(&'static str, usize)>,
     mermaid_start: Option<(usize, usize)>,
     pending_header: Option<std::ops::Range<usize>>,
     in_table: bool,
@@ -173,6 +174,7 @@ impl StreamingMarkdown {
         width: usize,
         theme: &Theme,
         emphasis: &EmphasisConfig,
+        view: MarkdownView<'_>,
     ) -> usize {
         let tail = &text[self.committed..];
         if self.tail_start != self.committed {
@@ -182,7 +184,17 @@ impl StreamingMarkdown {
         }
         if self.in_table && self.fence.is_none() {
             let table = self.table.get_or_insert_with(Default::default);
-            if let Some(dirty) = table.update(tail, width, theme, emphasis, &mut self.tail) {
+            if let Some(dirty) = table.update(
+                tail,
+                width,
+                theme,
+                emphasis,
+                &mut self.tail,
+                MarkdownView {
+                    offset: self.committed,
+                    ..view
+                },
+            ) {
                 self.preview = (0, 0, 0);
                 shift_rendered_lines_links(&mut self.tail[dirty..], self.committed_max_group);
                 return dirty;
@@ -205,13 +217,14 @@ impl StreamingMarkdown {
                 width,
                 theme,
                 emphasis,
+                view,
             );
             group = shift_rendered_lines_links(&mut rows, group);
             self.tail.extend(rows);
             start = end;
             self.preview = (start, self.tail.len(), group);
         }
-        let mut rows = self.render_tail_chunk(&tail[start..], start, width, theme, emphasis);
+        let mut rows = self.render_tail_chunk(&tail[start..], start, width, theme, emphasis, view);
         shift_rendered_lines_links(&mut rows, group);
         self.tail.extend(rows);
         keep
@@ -224,6 +237,7 @@ impl StreamingMarkdown {
         width: usize,
         theme: &Theme,
         emphasis: &EmphasisConfig,
+        view: MarkdownView<'_>,
     ) -> Vec<RenderedLine> {
         match &self.fence {
             Some(fence) => {
@@ -237,7 +251,16 @@ impl StreamingMarkdown {
                 }
                 rows
             }
-            None => render_markdown_rich(tail, width, theme, emphasis),
+            None => render_with_view(
+                tail,
+                width,
+                theme,
+                emphasis,
+                MarkdownView {
+                    offset: self.committed + start,
+                    ..view
+                },
+            ),
         }
     }
 
@@ -280,6 +303,24 @@ impl StreamingMarkdown {
                 safe = self.committed;
                 continue;
             }
+            if let Some((close, opener)) = self.math_end {
+                if line.trim() == close {
+                    self.math_end = None;
+                    safe = end + 1;
+                    continue;
+                }
+                if !super::math::boundary(line) && start - opener <= super::math::MAX_BODY {
+                    continue;
+                }
+                self.math_end = None;
+            }
+            if let Some(close) = super::math::closer(line) {
+                self.math_end = Some((close, start));
+                self.pending_header = None;
+                self.in_table = false;
+                self.tree = false;
+                continue;
+            }
             if self.in_table && line.contains('|') {
                 continue;
             }
@@ -294,11 +335,15 @@ impl StreamingMarkdown {
             let trimmed = line.trim_start();
             if let Some(fence) = Fence::open(trimmed, view) {
                 if self.committed < start {
-                    rows.extend(render_markdown_rich(
+                    rows.extend(render_with_view(
                         &text[self.committed..start - 1],
                         width,
                         theme,
                         emphasis,
+                        MarkdownView {
+                            offset: self.committed,
+                            ..view
+                        },
                     ));
                 }
                 if fence.is_mermaid() {
@@ -328,11 +373,15 @@ impl StreamingMarkdown {
             }
         }
         if self.committed < safe {
-            rows.extend(render_markdown_rich(
+            rows.extend(render_with_view(
                 &text[self.committed..safe - 1],
                 width,
                 theme,
                 emphasis,
+                MarkdownView {
+                    offset: self.committed,
+                    ..view
+                },
             ));
             self.committed = safe;
         }
@@ -341,7 +390,7 @@ impl StreamingMarkdown {
             self.committed_max_group =
                 shift_rendered_lines_links(&mut rows, self.committed_max_group);
         }
-        let dirty = self.update_tail(text, width, theme, emphasis);
+        let dirty = self.update_tail(text, width, theme, emphasis, view);
         if view.thinking {
             for row in rows.iter_mut().chain(&mut self.tail[dirty..]) {
                 row.style_reasoning(theme);
