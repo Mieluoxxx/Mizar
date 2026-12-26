@@ -173,6 +173,11 @@ pub(super) fn inline(line: &str, pos: usize, style: Style) -> Option<(RichSpan, 
         || tex.contains(['\n', '`'])
         || (open == "$"
             && (tex.trim() != tex
+                // A price can otherwise pair with the opener of a later formula.
+                // Leave intervening Markdown links to the outer inline parser.
+                || tex.contains("](")
+                || tex.contains("://")
+                || tex.contains("mailto:")
                 || tail[len..].starts_with('$')
                 || tail[len..].starts_with(|c: char| c.is_ascii_digit())
                 || tex.starts_with(|c: char| c.is_ascii_digit())

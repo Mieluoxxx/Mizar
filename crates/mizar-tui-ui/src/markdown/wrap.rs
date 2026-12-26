@@ -1,14 +1,29 @@
 use std::sync::Arc;
 
+use ratatui::buffer::CellWidth;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
+use unicode_segmentation::UnicodeSegmentation;
 
-use crate::editor::{char_width, display_width};
 use crate::hyperlink::LineLink;
 
 use super::inline::is_cjk_char;
 use super::math::InlineFormula;
 use super::{LinkMeta, RenderedLine, RichSpan};
+
+// Mirror Buffer::set_stringn so wrap points and image/link columns agree
+// with the terminal cells occupied by joined emoji and combining marks.
+fn grapheme_width(symbol: &str) -> usize {
+    if symbol.contains(char::is_control) {
+        0
+    } else {
+        usize::from(symbol.cell_width())
+    }
+}
+
+fn display_width(text: &str) -> usize {
+    text.graphemes(true).map(grapheme_width).sum()
+}
 
 pub fn wrap_styled_spans_rich(
     spans: Vec<Span<'static>>,
@@ -147,11 +162,12 @@ fn wrap_items<'a>(spans: &'a [RichSpan], avail_w: usize) -> (Vec<Piece<'a>>, Vec
                 continue;
             }
         }
-        let mut chars = text.char_indices().peekable();
-        while let Some((start, ch)) = chars.next() {
-            let mut width = char_width(ch);
-            let kind = if ch == ' ' {
-                while chars.next_if(|&(_, c)| c == ' ').is_some() {
+        let mut symbols = text.grapheme_indices(true).peekable();
+        while let Some((start, symbol)) = symbols.next() {
+            let ch = symbol.chars().next().unwrap();
+            let mut width = grapheme_width(symbol);
+            let kind = if symbol == " " {
+                while symbols.next_if(|&(_, s)| s == " ").is_some() {
                     width += 1;
                 }
                 if seen_non_space {
@@ -167,14 +183,15 @@ fn wrap_items<'a>(spans: &'a [RichSpan], avail_w: usize) -> (Vec<Piece<'a>>, Vec
                     TokenKind::Close
                 } else {
                     if !is_cjk_char(ch) && width < 2 {
-                        while let Some((_, c)) = chars.next_if(|&(_, c)| c != ' ' && c.is_ascii()) {
-                            width += char_width(c);
+                        while let Some((_, s)) = symbols.next_if(|&(_, s)| s != " " && s.is_ascii())
+                        {
+                            width += grapheme_width(s);
                         }
                     }
                     TokenKind::Atom
                 }
             };
-            let end = chars.peek().map_or(text.len(), |&(n, _)| n);
+            let end = symbols.peek().map_or(text.len(), |&(n, _)| n);
             let slot = pieces.len();
             pieces.push((&text[start..end], rs));
             emit(kind, slot..slot + 1, width);
@@ -282,13 +299,14 @@ fn split_pieces_at_separators<'a>(pieces: &[Piece<'a>]) -> Vec<(Vec<Piece<'a>>, 
     let mut width = 0;
     for &(text, rs) in pieces {
         let mut start = 0;
-        let mut chars = text.char_indices().peekable();
-        while let Some((i, ch)) = chars.next() {
-            width += char_width(ch);
-            if is_preferred_atom_break(ch)
-                && !(matches!(ch, ':' | '.') && chars.peek().is_some_and(|&(_, c)| c == ch))
+        let mut symbols = text.grapheme_indices(true).peekable();
+        while let Some((i, symbol)) = symbols.next() {
+            width += grapheme_width(symbol);
+            if is_preferred_atom_break(symbol.chars().next().unwrap())
+                && !(matches!(symbol, ":" | ".")
+                    && symbols.peek().is_some_and(|&(_, s)| s == symbol))
             {
-                let end = i + ch.len_utf8();
+                let end = i + symbol.len();
                 part.push((&text[start..end], rs));
                 chunks.push((std::mem::take(&mut part), std::mem::take(&mut width)));
                 start = end;
@@ -472,8 +490,8 @@ pub(super) fn wrap_rich_spans_with_prefixes(
                     let link = rs.link.as_ref();
                     let mut start = 0;
                     let mut chunk_start_col = b.cur_col;
-                    for (i, ch) in t.char_indices() {
-                        let cw = char_width(ch);
+                    for (i, symbol) in t.grapheme_indices(true) {
+                        let cw = grapheme_width(symbol);
                         if cw > 0 && b.cur_col + cw > width && b.cur_col > 0 {
                             if start < i {
                                 push_styled_piece(&mut b.cur_spans, &t[start..i], st);
