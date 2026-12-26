@@ -396,6 +396,7 @@ Computer Use 在真实终端中启用写日志的 Hook 并使用 `minimal` 工�
 - 在耗时生成中修改模型并按 `Ctrl+L`，等待期间再次编辑文件。当前回合继续使用原路由，结束后显示最后保存的列表。用 `--isolated` 验证只读项目配置，用 `--mock` 验证始终使用模拟路由。
 - 供应商声明默认模型 A、目录只列 B，执行 `/reload`，再仅修改地址并按 `Ctrl+L`。两次均应保留 A。改为由设置指定 A，移除供应商中的 A，给 B 单独指定地址，用 `--base-url` 启动并在移除前后核对请求。回退后的前台请求和后台唤醒都应使用 B 和启动时指定的地址。
 - 在耗时的 `UserPromptSubmit` 钩子期间修改地址并按 `Ctrl+L`，本轮仍访问旧地址，下一轮使用新地址。在 A、B 都可用时修改默认设置为 B，执行 `/new` 再开关选择器，B 应继续使用 `--base-url`。
+- 在 `models.json` 添加仅列出 B 的 `default` 供应商。默认设置为 A，用 `API_KEY`、`PROTOCOL` 和本地 `BASE_URL` 启动临时路由。按 `Ctrl+L` 并执行 `/reload` 后仍应向临时端点发送 A，配置里的同名供应商不应收到请求。
 
 ### /reload 全量刷新（Computer Use + Agent）
 

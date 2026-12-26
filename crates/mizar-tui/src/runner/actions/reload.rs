@@ -604,42 +604,21 @@ impl ActionCtx<'_> {
         &self,
         loaded: &LoadedMizarConfig,
     ) -> Result<ResolvedLlmRouter, String> {
-        let mut cli = self.config.llm_override.clone();
+        let cli = self.config.llm_override.clone();
         let env = EnvLlmOverride::from_env(&cli).map_err(|err| {
             ui_format!(
                 "解析模型路由环境失败：{err}",
                 "Could not resolve model route env: {err}"
             )
         })?;
-        let resolve = |cli| {
-            loaded
-                .resolve_llm_router_with_cli(env.clone(), cli)
-                .map_err(|err| {
-                    ui_format!(
-                        "刷新模型路由失败：{err}",
-                        "Could not reload model routes: {err}"
-                    )
-                })
-        };
-        let resolved = resolve(cli.clone())?;
-        // Only a settings default can be stale. Explicit provider defaults need
-        // not appear in the catalog, and CLI/environment pins take precedence.
-        if cli.model.as_deref().is_none_or(|id| id.trim().is_empty())
-            && env.model.is_none()
-            && let Some(id) = loaded.settings.default_model.as_deref().map(str::trim)
-            && !id.is_empty()
-            && let Some(route) = loaded.router.providers.get(&resolved.active_provider)
-            && !route.models.is_empty()
-            && route.model.as_deref() != Some(id)
-            && !route.models.iter().any(|m| m.id == id)
-        {
-            // Reapply per-model protocol and URL overrides to the fallback before
-            // comparing or installing adapters, including for background wakeups.
-            cli.provider = Some(resolved.active_provider);
-            cli.model = route.default_model_id();
-            return resolve(cli);
-        }
-        Ok(resolved)
+        loaded
+            .resolve_llm_router_for_refresh(env, cli)
+            .map_err(|err| {
+                ui_format!(
+                    "刷新模型路由失败：{err}",
+                    "Could not reload model routes: {err}"
+                )
+            })
     }
 
     fn update_model_routes(
