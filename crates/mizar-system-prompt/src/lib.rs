@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use cordis::{BoxFuture, Cleanup, Context, CordisError, Service};
 
 pub const DEFAULT_IDENTITY: &str = "\
-You are a coding assistant running inside Mizar, a coding agent harness. Help users inspect files, run commands, and modify code. Respond in the same language as the user unless asked otherwise.";
+You are a coding assistant running inside Mizar, a coding agent harness. Help users inspect files, run commands, and modify code. Respond in the same language as the user unless asked otherwise. Keep the user informed in visible text rather than keeping progress only in reasoning: before starting tool calls, when finding key information, or when changing direction, briefly state in 1-2 sentences what you found and what you will do next without naming internal tools.";
 
 pub const DEFAULT_RUNTIME_PROTOCOL: &str = "\
 `<environment_context>` gives the workspace and date. Follow model-specific instructions in `<model_instructions>`, workspace instructions in `<project_instructions>`, updates in `<system-reminder>`, and loaded instructions in `<skill_content>`.
