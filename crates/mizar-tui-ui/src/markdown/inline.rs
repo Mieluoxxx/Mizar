@@ -209,6 +209,7 @@ pub fn parse_inline_rich(
 ) -> Vec<Span<'static>> {
     let mut next_group = 0u32;
     let mut ctx = InlineCtx {
+        math: false,
         theme,
         emphasis,
         next_link_group: &mut next_group,
@@ -232,6 +233,7 @@ pub fn render_inline_line_rich(
 ) -> Vec<RenderedLine> {
     let mut next_group = 0u32;
     let mut ctx = InlineCtx {
+        math: false,
         theme,
         emphasis,
         next_link_group: &mut next_group,
@@ -334,6 +336,17 @@ pub(super) fn parse_inline_segments(
         let Some(ch) = tail.chars().next() else {
             break;
         };
+
+        if ctx.math
+            && !in_link
+            && let Some((math, next)) = super::math::inline(line, pos, base)
+        {
+            flush_buf(&mut buf, &mut spans);
+            spans.push(math);
+            pos = next;
+            is_line_lead = false;
+            continue;
+        }
 
         if ch == '\\'
             && let Some(next_ch) = tail[1..].chars().next()
@@ -508,7 +521,9 @@ fn render_strong_inner_spans(
 ) -> Vec<RichSpan> {
     let theme = ctx.theme;
     let emphasis = ctx.emphasis;
-    let has_nested_syntax = inner.contains("[[")
+    let has_nested_syntax = inner.contains('$')
+        || inner.contains(r"\(")
+        || inner.contains("[[")
         || inner.contains('`')
         || (!in_link
             && (inner.contains("](") || inner.contains("://") || inner.contains("mailto:")));
@@ -550,6 +565,17 @@ fn render_strong_inner_spans(
 
     while pos < inner.len() {
         let tail = &inner[pos..];
+        if ctx.math
+            && !in_link
+            && let Some((math, next)) = super::math::inline(inner, pos, strong_style)
+        {
+            flush_seg(&mut out, &inner[text_start..pos], &mut lead);
+            out.push(math);
+            lead = false;
+            pos = next;
+            text_start = pos;
+            continue;
+        }
         if tail.starts_with('`')
             && let Some((code, next_byte)) = try_parse_inline_code(inner, pos)
         {

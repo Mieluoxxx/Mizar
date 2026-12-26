@@ -556,7 +556,7 @@ pub(super) fn render_input_box(
         Some((thumb_rect, thumb_inner_h))
     } else {
         if !app.input.has_images() {
-            app.image_previews.clear();
+            app.image_previews.retain_ids(|_| false);
         }
         None
     }

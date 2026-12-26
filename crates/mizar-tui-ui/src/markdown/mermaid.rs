@@ -15,7 +15,11 @@ use mizar_client_core::ui_text;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::{MarkdownView, RenderedLine, streaming::Fence, wrap_styled_spans_rich};
+use super::{
+    MarkdownView, RenderedLine,
+    streaming::{Fence, footer, mark_chrome},
+    wrap_styled_spans_rich,
+};
 use crate::editor::display_width;
 use crate::theme::Theme;
 
@@ -29,6 +33,7 @@ pub(crate) struct DiagramHeader {
     pub source: Range<usize>,
     pub thinking: bool,
     pub can_toggle: bool,
+    pub math_rows: Option<u16>,
     pub toggle: Range<usize>,
     pub copy: Range<usize>,
 }
@@ -284,20 +289,44 @@ impl Fence {
             diagram.as_ref().and_then(|d| d.render(width, theme))
         };
         let can_toggle = preview.is_some() || (show_source && diagram.is_some());
-        let mut header = DiagramHeader {
+        let mut rows = DiagramHeader {
             source: range.start..range.start + source.len(),
             thinking: view.thinking,
             can_toggle,
+            math_rows: None,
             toggle: 0..0,
             copy: 0..0,
+        }
+        .rows(preview.is_some(), width, theme);
+        mark_chrome(self.friendly, &mut rows);
+        if let Some(preview_rows) = preview {
+            rows.extend(preview_rows);
+        } else {
+            for line in raw.lines() {
+                let offset = line.as_ptr() as usize - text.as_ptr() as usize;
+                rows.extend(self.render_line(line, offset, width, theme).0);
+            }
+        }
+        rows.push(footer(self.friendly, theme));
+        rows
+    }
+}
+
+impl DiagramHeader {
+    pub(super) fn rows(self, preview: bool, width: usize, theme: &Theme) -> Vec<RenderedLine> {
+        let label = if self.math_rows.is_some() {
+            "── TeX"
+        } else {
+            "┌─ mermaid"
         };
+        let mut header = self;
         let dim = Style::default().fg(theme.text_dim);
         let action = Style::default()
             .fg(theme.link)
             .add_modifier(Modifier::UNDERLINED);
-        let toggle = if !can_toggle {
+        let toggle = if !header.can_toggle {
             ""
-        } else if preview.is_some() {
+        } else if preview {
             ui_text("源码", "Source")
         } else {
             ui_text("预览", "Preview")
@@ -307,15 +336,30 @@ impl Fence {
             copy = ui_text("复制", "Copy");
         }
         let mut rows = Vec::new();
-        let mut line = if width >= 10 {
-            Line::from(Span::styled("┌─ mermaid", dim))
+        let mut line = if width >= display_width(label) {
+            Line::from(Span::styled(label, dim))
         } else {
             Line::default()
         };
+        if header.math_rows.is_some() && line.width() > 0 {
+            let actions = display_width(copy)
+                + if toggle.is_empty() {
+                    0
+                } else {
+                    display_width(toggle) + 2
+                };
+            let rule = width.saturating_sub(line.width() + actions + 3);
+            if rule > 0 {
+                line.push_span(Span::styled(
+                    format!(" {}", "─".repeat(rule)),
+                    Style::default().fg(theme.border),
+                ));
+            }
+        }
         let mut push_action = |title: &'static str, is_copy: bool| {
             let title = if display_width(title) <= width {
                 title
-            } else if preview.is_some() {
+            } else if preview {
                 "Code"
             } else {
                 "View"
@@ -347,16 +391,6 @@ impl Fence {
         let mut row = RenderedLine::hard(line);
         row.diagram = Some(Box::new(header));
         rows.push(row);
-        self.mark_chrome(&mut rows);
-        if let Some(preview_rows) = preview {
-            rows.extend(preview_rows);
-        } else {
-            for line in raw.lines() {
-                let offset = line.as_ptr() as usize - text.as_ptr() as usize;
-                rows.extend(self.render_line(line, offset, width, theme).0);
-            }
-        }
-        rows.push(self.footer(theme));
         rows
     }
 }

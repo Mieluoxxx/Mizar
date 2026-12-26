@@ -6,6 +6,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use ratatui::widgets::Widget;
 
 use super::chrome::render_inline_pills;
 use super::tool_card::{build_tool_lines, compute_tool_group_ctx};
@@ -42,6 +43,8 @@ fn prepare_item(app: &mut AppState, idx: usize, width: usize) -> Option<Arc<[Ren
         ChatItem::Assistant { reasoning, text } => {
             let view = MarkdownView {
                 thinking: false,
+                offset: 0,
+                graphics: app.image_previews.supports_math(),
                 mode: app.interaction_mode,
                 show_source: &meta.diagram_sources,
             };
@@ -501,6 +504,9 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
         }
     }
 
+    let show_math = app.image_previews.supports_math()
+        && !app.overlay.is_open()
+        && app.selection.normalized_bounds().is_none();
     let first_visible = app
         .item_cache
         .item_at(vis_line_start.saturating_sub(welcome_total_lines));
@@ -541,6 +547,23 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
             };
             let y = content_area.y + row_off as u16;
             let (end, _) = buf.set_line(content_area.x, y, &rl.line, content_area.width);
+            if show_math {
+                for formula in &rl.formulas {
+                    if formula.col.saturating_add(formula.width)
+                        > end.saturating_sub(content_area.x)
+                        || formula.width == 0
+                    {
+                        continue;
+                    }
+                    let rect = Rect::new(content_area.x + formula.col, y, formula.width, 1);
+                    let ink = buf[(rect.x, rect.y)].fg;
+                    if let Some(proto) = app.image_previews.inline_formula(formula, ink) {
+                        ratatui::widgets::Clear.render(rect, buf);
+                        buf.set_style(rect, Style::default().bg(app.theme.panel_bg));
+                        ratatui_image::Image::new(proto).render(rect, buf);
+                    }
+                }
+            }
             Arc::make_mut(&mut app.frame.link_map).push_line_links(
                 y,
                 content_area.x,
@@ -574,6 +597,8 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
         }
     }
 
+    render_formulas(frame, app, content_area, show_math);
+
     if reserve_rail {
         let rail_area = Rect::new(
             content_area.x + content_area.width,
@@ -598,6 +623,58 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
             app.frame.rail_geo = Some(geo);
         }
     }
+}
+
+fn render_formulas(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, show_math: bool) {
+    if !app.image_previews.supports_math() {
+        return;
+    }
+    let ink = match app.theme.text {
+        c @ Color::Rgb(..) => c,
+        _ if app.theme.is_light => Color::Rgb(32, 32, 32),
+        _ => Color::Rgb(230, 230, 230),
+    };
+    // Never paint a partial raster over the sticky heading, selection or popup.
+    if show_math {
+        for (rect, idx, header) in &app.frame.diagram_hits {
+            let Some(height) = header.math_rows else {
+                continue;
+            };
+            let body = Rect::new(rect.x, rect.bottom() + 1, rect.width, height);
+            if height == 0 || header.copy.is_empty() || body.bottom() > area.bottom() {
+                continue;
+            }
+            let ChatItem::Assistant { reasoning, text } = &app.items[*idx] else {
+                continue;
+            };
+            let message = if header.thinking { reasoning } else { text };
+            let Some(source) = message.get(header.source.clone()) else {
+                continue;
+            };
+            let generation = app.item_meta[*idx].generation;
+            if let Some(proto) =
+                app.image_previews
+                    .formula(generation, header, source, ink, body.as_size())
+            {
+                let size = proto.size();
+                if size.width > body.width || size.height > body.height {
+                    continue;
+                }
+                frame.render_widget(ratatui::widgets::Clear, body);
+                frame
+                    .buffer_mut()
+                    .set_style(body, Style::default().bg(app.theme.panel_bg));
+                let image = Rect::new(
+                    body.x + (body.width - size.width) / 2,
+                    body.y + (height - size.height) / 2,
+                    size.width,
+                    size.height,
+                );
+                frame.render_widget(ratatui_image::Image::new(proto), image);
+            }
+        }
+    }
+    app.image_previews.finish_formula_frame();
 }
 
 fn build_user_lines(text: &str, width: usize, theme: &Theme) -> Vec<RenderedLine> {

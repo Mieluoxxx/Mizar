@@ -7,6 +7,7 @@ use crate::editor::{char_width, display_width};
 use crate::hyperlink::LineLink;
 
 use super::inline::is_cjk_char;
+use super::math::InlineFormula;
 use super::{LinkMeta, RenderedLine, RichSpan};
 
 pub fn wrap_styled_spans_rich(
@@ -80,7 +81,7 @@ struct WrapItem {
     kind: TokenKind,
 }
 
-type Piece<'a> = (&'a str, Style, Option<&'a LinkMeta>);
+type Piece<'a> = (&'a str, &'a RichSpan);
 
 fn wrap_items<'a>(spans: &'a [RichSpan], avail_w: usize) -> (Vec<Piece<'a>>, Vec<WrapItem>) {
     let mut pieces = Vec::new();
@@ -121,7 +122,7 @@ fn wrap_items<'a>(spans: &'a [RichSpan], avail_w: usize) -> (Vec<Piece<'a>>, Vec
         {
             let mut width = 0;
             for sp in &spans[i..=end] {
-                pieces.push((sp.span.content.as_ref(), sp.span.style, sp.link.as_ref()));
+                pieces.push((sp.span.content.as_ref(), sp));
                 width += display_width(&sp.span.content);
             }
             emit(TokenKind::Atom, start_piece..pieces.len(), width);
@@ -130,13 +131,17 @@ fn wrap_items<'a>(spans: &'a [RichSpan], avail_w: usize) -> (Vec<Piece<'a>>, Vec
             continue;
         }
         i += 1;
-        if rs.span.style.bg.is_some_and(|c| c != Color::Reset)
-            && !text.starts_with(' ')
-            && !text.contains('\t')
+        // Keep a formula together with its scripts, even when it has spaces.
+        let formula = rs.math.is_some();
+        if formula
+            || (rs.span.style.bg.is_some_and(|c| c != Color::Reset)
+                && !text.starts_with(' ')
+                && !text.contains('\t'))
         {
             let width = display_width(text);
-            if (1..=avail_w.min(28)).contains(&width) {
-                pieces.push((text, rs.span.style, rs.link.as_ref()));
+            let limit = if formula { avail_w } else { avail_w.min(28) };
+            if (1..=limit).contains(&width) {
+                pieces.push((text, rs));
                 emit(TokenKind::Atom, start_piece..pieces.len(), width);
                 seen_non_space = true;
                 continue;
@@ -171,7 +176,7 @@ fn wrap_items<'a>(spans: &'a [RichSpan], avail_w: usize) -> (Vec<Piece<'a>>, Vec
             };
             let end = chars.peek().map_or(text.len(), |&(n, _)| n);
             let slot = pieces.len();
-            pieces.push((&text[start..end], rs.span.style, rs.link.as_ref()));
+            pieces.push((&text[start..end], rs));
             emit(kind, slot..slot + 1, width);
         }
     }
@@ -225,27 +230,41 @@ pub(super) fn append_line_link(
 fn push_pieces_with_width(
     cur_spans: &mut Vec<Span<'static>>,
     cur_links: &mut Vec<LineLink>,
+    formulas: &mut Vec<InlineFormula>,
     cur_col: &mut usize,
     pieces: &[Piece<'_>],
     known_width: usize,
 ) {
-    if pieces.iter().all(|p| p.2.is_none()) {
-        for &(t, st, _) in pieces {
-            push_styled_piece(cur_spans, t, st);
+    if pieces
+        .iter()
+        .all(|(_, rs)| rs.link.is_none() && rs.math.is_none())
+    {
+        for &(t, rs) in pieces {
+            push_styled_piece(cur_spans, t, rs.span.style);
         }
         *cur_col += known_width;
         return;
     }
-    for &(t, st, link) in pieces {
+    for &(t, rs) in pieces {
         if t.is_empty() {
             continue;
         }
         let pw = display_width(t);
         let start_col = *cur_col;
-        push_styled_piece(cur_spans, t, st);
+        push_styled_piece(cur_spans, t, rs.span.style);
         *cur_col += pw;
-        if let Some(lm) = link {
+        if let Some(lm) = &rs.link {
             append_line_link(cur_links, start_col, *cur_col, lm);
+        }
+        if let Some(source) = &rs.math
+            && t == rs.span.content
+            && *cur_col <= u16::MAX as usize
+        {
+            formulas.push(InlineFormula {
+                col: start_col as u16,
+                width: pw as u16,
+                source: source.clone(),
+            });
         }
     }
 }
@@ -261,7 +280,7 @@ fn split_pieces_at_separators<'a>(pieces: &[Piece<'a>]) -> Vec<(Vec<Piece<'a>>, 
     let mut chunks = Vec::new();
     let mut part = Vec::new();
     let mut width = 0;
-    for &(text, style, link) in pieces {
+    for &(text, rs) in pieces {
         let mut start = 0;
         let mut chars = text.char_indices().peekable();
         while let Some((i, ch)) = chars.next() {
@@ -270,13 +289,13 @@ fn split_pieces_at_separators<'a>(pieces: &[Piece<'a>]) -> Vec<(Vec<Piece<'a>>, 
                 && !(matches!(ch, ':' | '.') && chars.peek().is_some_and(|&(_, c)| c == ch))
             {
                 let end = i + ch.len_utf8();
-                part.push((&text[start..end], style, link));
+                part.push((&text[start..end], rs));
                 chunks.push((std::mem::take(&mut part), std::mem::take(&mut width)));
                 start = end;
             }
         }
         if start < text.len() {
-            part.push((&text[start..], style, link));
+            part.push((&text[start..], rs));
         }
     }
     if !part.is_empty() {
@@ -303,6 +322,7 @@ struct WrapLineBuilder<'a> {
     lines: Vec<RenderedLine>,
     cur_spans: Vec<Span<'static>>,
     cur_links: Vec<LineLink>,
+    formulas: Vec<InlineFormula>,
     cur_col: usize,
     is_first: bool,
     has_content: bool,
@@ -317,6 +337,7 @@ impl<'a> WrapLineBuilder<'a> {
             lines: Vec::new(),
             cur_spans: Vec::new(),
             cur_links: Vec::new(),
+            formulas: Vec::new(),
             cur_col: 0,
             is_first: true,
             has_content: false,
@@ -342,6 +363,7 @@ impl<'a> WrapLineBuilder<'a> {
             line: Line::from(std::mem::take(&mut self.cur_spans)),
             soft_wrapped: !self.is_first,
             links: std::mem::take(&mut self.cur_links),
+            formulas: std::mem::take(&mut self.formulas),
         });
         self.is_first = false;
         self.cur_col = 0;
@@ -360,6 +382,7 @@ impl<'a> WrapLineBuilder<'a> {
             push_pieces_with_width(
                 &mut self.cur_spans,
                 &mut self.cur_links,
+                &mut self.formulas,
                 &mut self.cur_col,
                 &self.pending_space,
                 sw,
@@ -372,6 +395,7 @@ impl<'a> WrapLineBuilder<'a> {
         push_pieces_with_width(
             &mut self.cur_spans,
             &mut self.cur_links,
+            &mut self.formulas,
             &mut self.cur_col,
             pieces,
             known_width,
@@ -389,6 +413,7 @@ impl<'a> WrapLineBuilder<'a> {
             line: Line::from(self.cur_spans),
             soft_wrapped: !self.is_first,
             links: self.cur_links,
+            formulas: self.formulas,
         });
         self.lines
     }
@@ -442,7 +467,9 @@ pub(super) fn wrap_rich_spans_with_prefixes(
                     b.push_pieces(&sub_pieces, sub_w);
                     continue;
                 }
-                for (t, st, link) in sub_pieces {
+                for (t, rs) in sub_pieces {
+                    let st = rs.span.style;
+                    let link = rs.link.as_ref();
                     let mut start = 0;
                     let mut chunk_start_col = b.cur_col;
                     for (i, ch) in t.char_indices() {

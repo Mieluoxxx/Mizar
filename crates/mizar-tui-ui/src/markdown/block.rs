@@ -46,6 +46,7 @@ pub(crate) fn render_with_view(
     let mut key_align_width: Option<usize> = None;
     let mut next_link_group = 0u32;
     let mut ctx = InlineCtx {
+        math: true,
         theme,
         emphasis,
         next_link_group: &mut next_link_group,
@@ -101,6 +102,13 @@ pub(crate) fn render_with_view(
                     break;
                 }
             }
+            continue;
+        }
+
+        if let Some((range, next)) = super::math::display(&lines, idx, text) {
+            tree_rails.clear();
+            out.extend(super::math::rows(text, range, view, width, theme));
+            idx = next;
             continue;
         }
 
