@@ -128,6 +128,12 @@ Mizar coordinates concurrent background work through a unified **session inbox a
 | `Alt+←/→` / `Ctrl+←/→` | Move cursor by word | — |
 | `↑` (empty draft) / `Alt+↑` | Open queue selector / recall last queued message | — |
 
+### Updating models at runtime
+
+After saving the global or project `models.json`, press `Ctrl+L`, click the model button on the welcome screen, or run `/model`. You can also switch directly with `/model provider/model`. Project providers take precedence over global providers with the same ID. Use `/reload` for other settings.
+
+Mizar keeps the current selection when possible and tells you if it switches after a removal. If parsing fails or no route is available, it keeps the previous list. When a task is running, changes take effect after it finishes.
+
 ## Built-in Slash Commands (27)
 
 Typing `/` opens interactive completion. Any loaded skill is also invocable via `/<skill-name>`:

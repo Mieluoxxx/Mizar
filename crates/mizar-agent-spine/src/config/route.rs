@@ -166,11 +166,20 @@ fn finalize_configured_route(
     mut router: RouterConfig,
     provider: String,
     explicit_model: Option<String>,
+    validate_settings_default: bool,
     effective_protocol: Option<ProtocolKind>,
     effective_base_url: Option<&str>,
     explicit_api_key: Option<&str>,
 ) -> Result<ResolvedLlmRouter, LlmRouteError> {
     let route = router.providers.get_mut(&provider).unwrap();
+    // Only declared providers own a catalog. Check it before copying a settings
+    // default into route.model and applying the selected model's URL/protocol.
+    let explicit_model = explicit_model.filter(|id| {
+        !validate_settings_default
+            || route.models.is_empty()
+            || route.model.as_ref() == Some(id)
+            || route.models.iter().any(|m| &m.id == id)
+    });
     let active_model = resolve_required_model(&provider, explicit_model, route)?;
     apply_cli_overrides_to_route(
         route,
@@ -459,6 +468,25 @@ impl LoadedMizarConfig {
         env: EnvLlmOverride,
         cli: CliLlmOverride,
     ) -> Result<ResolvedLlmRouter, LlmRouteError> {
+        self.resolve_router(env, cli, false)
+    }
+
+    /// Reconcile a running host's stored default with the current provider catalog.
+    /// Ad-hoc routes and explicit CLI/environment model overrides remain authoritative.
+    pub fn resolve_llm_router_for_refresh(
+        &self,
+        env: EnvLlmOverride,
+        cli: CliLlmOverride,
+    ) -> Result<ResolvedLlmRouter, LlmRouteError> {
+        self.resolve_router(env, cli, true)
+    }
+
+    fn resolve_router(
+        &self,
+        env: EnvLlmOverride,
+        cli: CliLlmOverride,
+        refresh: bool,
+    ) -> Result<ResolvedLlmRouter, LlmRouteError> {
         let clean = |s: Option<String>| -> Option<String> {
             s.and_then(|v| {
                 let t = v.trim();
@@ -473,9 +501,9 @@ impl LoadedMizarConfig {
             .map(parse_cli_protocol)
             .transpose()?;
         let effective_base_url = clean(cli.base_url).or_else(|| clean(env.base_url.clone()));
-        let explicit_model = clean(cli.model)
-            .or_else(|| clean(env.model.clone()))
-            .or_else(|| clean(self.settings.default_model.clone()));
+        let pinned_model = clean(cli.model).or_else(|| clean(env.model.clone()));
+        let validate_settings_default = refresh && pinned_model.is_none();
+        let explicit_model = pinned_model.or_else(|| clean(self.settings.default_model.clone()));
 
         let mut router = self.router.clone();
 
@@ -489,6 +517,7 @@ impl LoadedMizarConfig {
                     router,
                     prov,
                     explicit_model,
+                    validate_settings_default,
                     effective_protocol,
                     effective_base_url.as_deref(),
                     env.explicit_api_key.as_deref(),
@@ -556,6 +585,7 @@ impl LoadedMizarConfig {
             router,
             active_provider,
             explicit_model,
+            validate_settings_default,
             effective_protocol,
             effective_base_url.as_deref(),
             env.explicit_api_key.as_deref(),

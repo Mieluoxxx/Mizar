@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use cordis::Context;
 use mizar_agent_spine::{
-    EnvLlmOverride, LoadedMizarConfig, PluginManager, ResolvedLlmRouter, SpinePlugins,
-    load_mizar_config_isolated, load_mizar_config_with_global, persist_string_list_toggle,
+    LoadedMizarConfig, PluginManager, ResolvedLlmRouter, SpinePlugins, load_mizar_config_isolated,
+    load_mizar_config_with_global, persist_string_list_toggle,
 };
 use mizar_client::events::LoopClientMsg;
 use mizar_client::settings::{
@@ -87,11 +87,7 @@ impl ActionCtx<'_> {
                     .collect::<Vec<_>>()
                     .join("; "));
             }
-            let env =
-                EnvLlmOverride::from_env(&self.config.llm_override).map_err(|e| e.to_string())?;
-            let resolved = loaded
-                .resolve_llm_router_with_cli(env, self.config.llm_override.clone())
-                .map_err(|e| e.to_string())?;
+            let resolved = self.resolve_model_routes(loaded)?;
             let Some(router) = self.ctx.get::<LlmRouter>("llmRouter") else {
                 return Err(ui_text(
                     "llmRouter 服务不可用，无法应用默认模型路由",
@@ -109,6 +105,14 @@ impl ActionCtx<'_> {
         if let Ok(llm) = self.ctx.llm() {
             llm.set_default_provider(Some(provider.clone()));
             self.app.providers = llm.provider_infos();
+        }
+        if loaded.settings_errors.is_empty() {
+            self.app
+                .default_provider
+                .clone_from(&loaded.settings.default_provider);
+            self.app
+                .default_model
+                .clone_from(&loaded.settings.default_model);
         }
         self.app.provider = Some(provider);
         self.app.model = model;
@@ -663,14 +667,6 @@ impl ActionCtx<'_> {
                 let selection = mizar_session_title::parse_model_ref(&value);
                 loaded.settings.default_provider = selection.as_ref().and_then(|(p, _)| p.clone());
                 loaded.settings.default_model = selection.map(|(_, m)| m);
-            }
-            if loaded.settings_errors.is_empty() {
-                self.app
-                    .default_provider
-                    .clone_from(&loaded.settings.default_provider);
-                self.app
-                    .default_model
-                    .clone_from(&loaded.settings.default_model);
             }
             if let Err(err) = self.apply_effective_default_model(&loaded) {
                 let msg = ui_format!(

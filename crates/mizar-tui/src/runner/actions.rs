@@ -35,6 +35,7 @@ pub(super) struct ActionCtx<'a> {
     pub(super) job_control: &'a mut JobControl,
     pub(super) terminal_suspended: &'a mut bool,
     pub(super) paste_jobs: &'a mut PasteJobs,
+    pub(super) pending_model_action: &'a mut Option<AppAction>,
     pub(super) active_sid: &'a Arc<RwLock<String>>,
     pub(super) loop_tx: &'a mpsc::UnboundedSender<LoopClientMsg>,
     pub(super) approval_snap: &'a Arc<RwLock<ApprovalSnapshot>>,

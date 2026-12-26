@@ -121,6 +121,48 @@ fn expand_route(mut route: ProviderRouteConfig) -> ProviderRouteConfig {
     route
 }
 
+#[cfg(feature = "router")]
+impl LoadedMizarConfig {
+    /// Read just the model layers, keeping the host's effective defaults.
+    pub fn load_models(
+        workspace: &Path,
+        global_dir: Option<&Path>,
+        default_provider: Option<String>,
+        default_model: Option<String>,
+    ) -> Self {
+        let mut out = Self {
+            global_dir: global_dir.map(Path::to_path_buf),
+            ..Self::default()
+        };
+        out.settings.default_provider = default_provider;
+        out.settings.default_model = default_model;
+        if let Some(dir) = global_dir {
+            out.load_models_layer(dir);
+        }
+        let project_dir = resolve_project_config_dir(workspace);
+        out.load_models_layer(&project_dir);
+        out.project_dir = project_dir;
+        out
+    }
+
+    fn load_models_layer(&mut self, dir: &Path) {
+        let path = dir.join("models.json");
+        match read_json_file(&path, |raw| serde_json::from_str::<RouterConfig>(raw)) {
+            Ok(Some(router)) => {
+                for (name, route) in router.providers {
+                    self.router.providers.insert(name, expand_route(route));
+                }
+                self.loaded_files.push(path);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.models_errors.push(err.clone());
+                self.errors.push(err);
+            }
+        }
+    }
+}
+
 pub fn load_mizar_config(workspace: &Path) -> LoadedMizarConfig {
     load_mizar_config_with_global(workspace, resolve_global_config_dir().as_deref())
 }
@@ -279,24 +321,7 @@ fn load_config_layers(
         }
 
         #[cfg(feature = "router")]
-        {
-            let models_path = dir.join("models.json");
-            match read_json_file(&models_path, |raw| {
-                serde_json::from_str::<RouterConfig>(raw)
-            }) {
-                Ok(Some(router)) => {
-                    for (name, route) in router.providers {
-                        out.router.providers.insert(name, expand_route(route));
-                    }
-                    out.loaded_files.push(models_path);
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    out.models_errors.push(err.clone());
-                    out.errors.push(err);
-                }
-            }
-        }
+        out.load_models_layer(&dir);
     }
 
     if let Some(mut fallback) = legacy_handoff {

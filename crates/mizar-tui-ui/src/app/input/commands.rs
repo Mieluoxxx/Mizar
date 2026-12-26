@@ -324,10 +324,7 @@ impl AppState {
                 );
                 AppAction::None
             }
-            "model" => match arg {
-                None => self.open_model_selector(),
-                other => AppAction::ShowOrSwitchModel(other.map(ToString::to_string)),
-            },
+            "model" => AppAction::ShowOrSwitchModel(arg.map(ToString::to_string)),
             "effort" => match arg {
                 None => {
                     self.overlay.open_effort_picker(self.reasoning_effort);

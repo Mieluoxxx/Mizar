@@ -273,7 +273,7 @@ impl AppState {
             }
             KeyCode::Char('w') if ctrl => return self.edit_input(TextInput::delete_word_backward),
             KeyCode::Char('k') if ctrl => return self.edit_input(TextInput::delete_to_line_end),
-            KeyCode::Char('l') if ctrl => return self.open_model_selector(),
+            KeyCode::Char('l') if ctrl => return AppAction::ShowOrSwitchModel(None),
             KeyCode::Char('v' | 'V') if (ctrl || super_) && !alt => {
                 if !self.features.clipboard {
                     self.set_flash(ui_text("剪贴板扩展已禁用", "Clipboard disabled"));
