@@ -198,7 +198,7 @@ export class MizarClient {
     this.readyInfo = null;
     if (this.opts.version !== undefined && normalizeVersion(this.opts.version) !== MIZAR_SDK_VERSION) {
       throw new Error(
-        `Requested mizar version "${this.opts.version}" does not match @mizar/sdk ${MIZAR_SDK_VERSION}. Install matching versions.`,
+        `Requested mizar version "${this.opts.version}" does not match @moguw/mizar-sdk ${MIZAR_SDK_VERSION}. Install matching versions.`,
       );
     }
 
@@ -266,7 +266,7 @@ export class MizarClient {
         } else if (typeof ev.bridgeVersion !== "string" ||
                    normalizeVersion(ev.bridgeVersion) !== MIZAR_SDK_VERSION) {
           mismatch = new Error(
-            `mizar bridge ${ev.bridgeVersion ?? "(unknown)"} at "${resolved.path}" does not match @mizar/sdk ${MIZAR_SDK_VERSION}. Install matching versions or set MIZAR_BIN to the matching binary.`,
+            `mizar bridge ${ev.bridgeVersion ?? "(unknown)"} at "${resolved.path}" does not match @moguw/mizar-sdk ${MIZAR_SDK_VERSION}. Install matching versions or set MIZAR_BIN to the matching binary.`,
           );
         }
         if (mismatch) {
@@ -394,7 +394,7 @@ export class MizarClient {
       msg = JSON.parse(trimmed) as typeof msg;
     } catch (err) {
       this.opts.onStderr?.(
-        `[@mizar/sdk] malformed JSON line from bridge: ${String(err)}`,
+        `[@moguw/mizar-sdk] malformed JSON line from bridge: ${String(err)}`,
       );
       return;
     }
@@ -455,7 +455,7 @@ export class MizarClient {
       this.sendRaw({
         jsonrpc: "2.0",
         id,
-        error: { code: -32002, message: "no toolInvokeHandler registered in @mizar/sdk client" },
+        error: { code: -32002, message: "no toolInvokeHandler registered in @moguw/mizar-sdk client" },
       });
       return;
     }

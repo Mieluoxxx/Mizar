@@ -281,7 +281,7 @@
 | 通过 TS SDK 连接提供模型元数据及用量的本地回放端点，读取 `runtime.info`、`llm.complete` 与 `tools.list` 的结果。 | 模型的 `contextWindow`、`maxTokens`、`reasoningEfforts` 和用量的 `inputTokens`、`outputTokens`、`totalTokens`、`cacheReadTokens`、`cacheWriteTokens`、`reasoningTokens` 与回放值一致。工具命名空间的 `description`、`instructions` 可为 `null`。 |
 | 通过 `tools.register` 注册一个宿主动态工具并启用 `tools.set_session_active`，向本地回放端点（或 mock 会话）发送 `turn.run` 触发该工具调用，在 `tool.invoke` 反向请求到达时由宿主返回工具结果，再中途测试一次 `turn.cancel`。 | 模型调用动态工具时 Mizar 经 stdout 发出 `tool.invoke` 反向 RPC 请求，收到宿主响应后继续推理并连续推送 `agent.*` 流式事件与最终 `agent.turn_end`；`turn.cancel` 命中在途回合返回 `cancelled: true` 并收敛终止。 |
 | 在空闲态分别通过发送 `runtime.shutdown` RPC、关闭子进程 stdin（EOF）以及发送 `SIGTERM` 终止三个独立 `mizar bridge` 实例。 | `runtime.shutdown` 返回 `{"ok": true}` 后再退出，进程以退出码 0 干净结束；EOF 与 `SIGTERM` 均取消在途任务、释放 MCP/Cordis 资源并在数秒内优雅退出。 |
-| 使用 `@mizar/sdk`（`MizarClient` 与 `mizar-sdk` CLI）连接本地或缓存二进制，注册自定义工具并向带 `U+2028`/`U+2029` 的模型输出或常规会话发起 `runTurnAndWait`，再分别执行正常 `stop()` 与对子进程发送 `SIGKILL` 模拟崩溃。 | `MizarClient.start()` 校验 `protocolVersion` 主版本为 `2`，且 `bridgeVersion` 与 SDK 发布版本一致；`agent.text_delta` 中含 `U+2028`/`U+2029` 时 NDJSON 帧不破碎；主动 `stop()` 退出不触发 `onUnexpectedExit`；`SIGKILL` 崩溃时立即触发 `onUnexpectedExit` 并使挂起的 `runTurnAndWait()` 及时 reject。 |
+| 使用 `@moguw/mizar-sdk`（`MizarClient` 与 `mizar-sdk` CLI）连接本地或缓存二进制，注册自定义工具并向带 `U+2028`/`U+2029` 的模型输出或常规会话发起 `runTurnAndWait`，再分别执行正常 `stop()` 与对子进程发送 `SIGKILL` 模拟崩溃。 | `MizarClient.start()` 校验 `protocolVersion` 主版本为 `2`，且 `bridgeVersion` 与 SDK 发布版本一致；`agent.text_delta` 中含 `U+2028`/`U+2029` 时 NDJSON 帧不破碎；主动 `stop()` 退出不触发 `onUnexpectedExit`；`SIGKILL` 崩溃时立即触发 `onUnexpectedExit` 并使挂起的 `runTurnAndWait()` 及时 reject。 |
 | 将 `MIZAR_BIN` 指向协议相同、补丁版本不同的 Bridge。订阅 `bridge.ready` 和 `onAny` 后启动，换成匹配版本后用同一客户端重试，查询插件并停止。 | 首次启动报错列出两个版本，没有就绪通知和残留子进程。重试后可调用 `pluginsStatus()`，停止后 `ready` 为 `null`。 |
 
 ## S17. 文档站昼夜切换（Computer Use）
@@ -325,7 +325,7 @@
 
 ## S20. 多会话隔离、内核脱敏、差量工具策略、步间插话与桥接扩展（Agent）
 
-独立上下文的 Agent 使用本地构建的 `mizar bridge --tools-mode coding` 与可控本地回放 LLM 端点（以及 `@mizar/sdk`）逐项核验多 Bot 宿主核心原语。
+独立上下文的 Agent 使用本地构建的 `mizar bridge --tools-mode coding` 与可控本地回放 LLM 端点（以及 `@moguw/mizar-sdk`）逐项核验多 Bot 宿主核心原语。
 
 | 操作 | 可观测结果 |
 | --- | --- |
@@ -859,7 +859,7 @@ flowchart TD
   5. 非隔离 `mizar bridge` 可通过 `plugins.status` / `plugins.reload` / `trust.status` 准确查看插件与项目信任状态并注入项目 `AGENTS.md`；`mizar bridge --isolated` 不挂载 `plugins` 与 `hooks`，关闭 `model-prompts` 与 `instructions` 的全局目录发现，`plugins.status` / `plugins.reload` 返回空快照，`trust.status` 返回 `not-required` 且 `isolated: true`；任意宿主（含隔离 TUI 执行 `/reload`）在 `--isolated` 下均不会被项目 `settings.json` 的 `includeGlobalPlugins: true` 重新打开全局插件。
   6. 配置错误时 `plugins.reload` 返回解析错误并复核原有挂载。脚本变化后 `trust.status` 为 `modified`，项目 MCP 的重载和探测均拒绝连接。切换路径后只复核新配置中的额外插件，全局插件不受影响。
 
-## S54. `mizar bridge` + `@mizar/sdk` 全量扩展 RPC 与事件（独立 Agent）
+## S54. `mizar bridge` + `@moguw/mizar-sdk` 全量扩展 RPC 与事件（独立 Agent）
 
 独立 Agent 在 Linux 用 SDK 的 `binaryPath` 指向暂时无执行权限的二进制。首次启动收到 `EACCES` 后恢复执行权限，直接在同一实例重试，确认可完成一轮 mock 对话并正常停止。
 
