@@ -153,12 +153,15 @@ fn looks_like_price(tex: &str) -> bool {
     tex.starts_with(|c: char| c.is_ascii_digit())
         && (!tex.contains(['^', '_', '\\', '+', '=', '*', '/'])
             || tex.contains("://")
-            || (tex.contains("](")
-                && tex.contains(':')
-                && tex.match_indices('[').any(|(start, _)| {
-                    super::links::try_parse_link(tex, start)
-                        .and_then(|(_, url, _)| crate::hyperlink::sanitize_link_url(url))
-                        .is_some()
+            || (tex.contains(':')
+                && tex.match_indices(['[', '<']).any(|(start, opener)| {
+                    if opener == "<" {
+                        super::links::try_parse_angle_autolink(tex, start).is_some()
+                    } else {
+                        super::links::try_parse_link(tex, start)
+                            .and_then(|(_, url, _)| crate::hyperlink::sanitize_link_url(url))
+                            .is_some()
+                    }
                 })))
 }
 
