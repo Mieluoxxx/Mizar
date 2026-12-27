@@ -11,7 +11,7 @@ use mizar_session::{
     EVENT_SESSION_UNLOADED, Session, SessionCreateOptions, SessionHeader, SessionListQuery,
     SessionSelection, SessionStore, SessionUnloadedPayload,
 };
-use mizar_tools::{ToolDefinition, ToolOutput, ToolRuntime, ToolsContextExt};
+use mizar_tools::{ToolDefinition, ToolExposure, ToolOutput, ToolRuntime, ToolsContextExt};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -179,12 +179,17 @@ impl SubagentRuntime {
     }
 
     fn apply_child_tool_policy(&self, parent_id: &str, child_id: &str) {
-        if let Some(cfg) = self.tools.session_config(parent_id) {
-            self.tools.configure_session(child_id, (*cfg).clone());
-        } else {
-            self.tools.clear_session_config(child_id);
-        }
-        let names: Vec<_> = self
+        let mut cfg = self
+            .tools
+            .session_config(parent_id)
+            .as_deref()
+            .cloned()
+            .unwrap_or_default();
+        cfg.disable_codemode_disk_spill = true;
+        self.tools.configure_session(child_id, cfg);
+
+        // The sandbox sees callable tools even when onlyMode hides their declarations.
+        let mut names: Vec<_> = self
             .tools
             .list_callable(Some(parent_id))
             .into_iter()
@@ -195,7 +200,12 @@ impl SubagentRuntime {
             })
             .map(|t| t.name)
             .collect();
-        // Always set an explicit allowlist so the child never inherits write, bash, handoff, or subagent tools.
+        // Codemode itself is model-only. Its nested calls are constrained by this same allowlist.
+        if self.tools.declared_infos(Some(parent_id)).iter().any(|t| {
+            t.name == "codemode" && t.namespace.is_none() && t.exposure == ToolExposure::ModelOnly
+        }) {
+            names.push("codemode".into());
+        }
         self.tools.set_active_tools(child_id, &names);
     }
 
@@ -1012,7 +1022,7 @@ impl Plugin for SubagentPlugin {
                 "Delegate self-contained read-only exploration to persisted child sessions",
             )
             .with_prompt_guidelines(vec![
-                "Subagents are strictly read-only (read, grep, find, ls) and start with a clean context (they do not inherit parent conversation history).".into(),
+                "Subagents start without parent conversation history. They have read-only access to your available file tools (read, grep, find) and can batch and filter results with codemode when available.".into(),
                 "At most 4 subagents may be actively running per parent session; idle or completed children do not occupy active slots.".into(),
                 "Completion notices arrive automatically in this session; do not busy-poll status or sleep while waiting.".into(),
                 "Omit model and reasoningEffort unless a specific route is requested; use action=\"models\" to inspect available models and supported efforts.".into(),

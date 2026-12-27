@@ -33,7 +33,8 @@ Select the built-in toolset via `toolsPreset` in `settings.json` or CLI flags:
 
 Interactive TUI sessions mount two additional plugins built on the unified session inbox and on-demand wakeup (toggleable via `disabledPlugins: ["subagent", "schedule"]` at startup or via `/reload`, and subject to session tool policy and approval gates):
 
-- **`subagent`** (`spawn` / `send` / `list` / `status` / `stop` / `models`): Spawns independently persisted read-only child sessions (no inherited parent history; restricted to built-in read-only file tools `read`/`grep`/`find`/`ls` available in the parent — no writes, Bash, recursive subagents, or manual `handoff`), supports optional `<provider>/<model>` and `reasoningEffort` on `spawn`, and reports results back into the parent session inbox; `list` / `status` / `models` are read-only.
+- **`subagent`** (`spawn` / `send` / `list` / `status` / `stop` / `models`): Spawns independently persisted read-only child sessions (no inherited parent history; limited to the parent’s available `read`, `grep` and `find` tools, with no writes, Bash, MCP, recursive delegation or manual `handoff`), supports optional `<provider>/<model>` and `reasoningEffort` on `spawn`, and reports results back into the parent session inbox; `list` / `status` / `models` are read-only.
+  If the parent exposes `codemode` at spawn or follow-up, the child can batch and filter these same read-only queries in JavaScript. With `codemode.onlyMode` enabled, the model sees only `codemode`. The child sandbox truncates oversized output in memory.
 - **`schedule`** (`create` / `list` / `cancel`): Schedules one-shot or recurring reminders inside the current session (`1s`–`366d`, up to `32` per session, coalescing missed ticks, non-persistent across restarts) and delivers due prompts into the session inbox; `list` is read-only.
 
 ## External Tool Extensions

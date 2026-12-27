@@ -895,6 +895,16 @@ flowchart TD
   13. 等待全局服务时撤销，客户端不会再向项目服务发出资源请求。等待项目服务时撤销，客户端中止请求。两种情况下全局服务都仍可独立列出资源。
   14. 重启前后四个回合请求及三种配置修改请求均返回 `rpc.forbidden`，子代理保留从父会话派生的工具权限和目录，没有新消息入队或新回合启动。向子会话创建提醒返回 `rpc.not_found`，只有父会话收到自己的提醒。用已归档的子会话 ID 创建会话也返回 `rpc.forbidden`，原存档不变。父会话可正常运行，其他会话发送时收到 `rpc.not_found`，所属父会话发送成功并收到子会话第二轮的报告。
 
+### S54a. 只读子代理批量查询（独立 Agent）
+
+使用临时工作区、本地模型回放端点和启用编码工具的 Bridge。准备两个含不同标记的文件，用 `session.create` 创建父会话。
+
+| 操作 | 可观察结果 |
+| --- | --- |
+| 在父会话开放 `codemode`、`read`、`grep`、`bash` 和 `write`，通过 `subagent.spawn` 查询两个文件。 | 子代理只声明 `read`、`grep` 和 `codemode`。只读提示引导批量筛选。一次脚本读取两个文件，只返回两条标记。 |
+| 打开 `codemode.onlyMode` 后用 `subagent.send` 追问。查看 `api()`、`ALL_TOOLS` 并尝试调用写工具、Shell、子代理和连接中的 MCP 服务。 | 只声明 `codemode`，沙箱只列出 `read`、`grep`。越权调用均被拒绝，不等待 MCP 连接，不创建文件。 |
+| 让子代理输出 11 KiB 文本，再从父会话排除 `codemode` 和 `grep` 后继续追问。 | 超长结果提示在内存中截断，没有归档路径。下一轮只有 `read`，可正常读取文件。 |
+
 ## S55. `/settings` 分页签、`defaultModel`、三类热开关与隔离重载（Computer Use + Agent）
 
 - **前置**：准备独立 `MIZAR_HOME` 与临时工作区；全局配置含默认 `defaultProvider/defaultModel`、`skills.disabled`（含带首尾空白的技能名）、`plugins.disabledPlugins` 及一个全局 MCP / 插件；项目配置含可覆写的 `defaultModel`、项目插件 `plugins.extraPaths` 与 `plugins.includeGlobalPlugins: true`。

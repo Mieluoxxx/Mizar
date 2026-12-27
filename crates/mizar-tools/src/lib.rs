@@ -1424,6 +1424,31 @@ impl ToolRuntime {
             .collect()
     }
 
+    /// Explicit allowlists also limit discovery while an external namespace is connecting.
+    pub fn namespace_statuses_for(
+        &self,
+        session_id: Option<&str>,
+    ) -> Vec<(String, NamespaceStatus)> {
+        let mut statuses = self.namespace_statuses();
+        if statuses.is_empty() {
+            return statuses;
+        }
+        let st = self.state.lock().unwrap();
+        if let Some(SessionToolPolicy::Explicit(names)) =
+            session_id.and_then(|sid| st.session_policies.get(sid))
+        {
+            statuses.retain(|(ns, _)| {
+                names.iter().any(|name| {
+                    st.find(name)
+                        .and_then(|t| t.namespace.as_ref())
+                        .is_some_and(|n| n.name == *ns)
+                        && st.is_callable_in_sandbox(session_id, name)
+                })
+            });
+        }
+        statuses
+    }
+
     pub fn catalog_version(&self) -> u64 {
         self.state.lock().unwrap().catalog_version
     }
