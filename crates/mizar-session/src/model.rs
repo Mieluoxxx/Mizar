@@ -1,6 +1,6 @@
 use mizar_llm::{
-    ContentBlock, ImageAttachment, Message, NestedToolCall, ReasoningEffort, ReplayEnvelope,
-    TokenUsage,
+    ContentBlock, ContextFormat, ImageAttachment, Message, NestedToolCall, ReasoningEffort,
+    ReplayEnvelope, TokenUsage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -210,6 +210,8 @@ pub enum SessionEvent {
         metadata: Option<Value>,
     },
     ContextNotice {
+        #[serde(default, skip_serializing_if = "ContextFormat::is_notice")]
+        format: ContextFormat,
         source: String,
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -316,6 +318,7 @@ impl SessionEvent {
 
     pub fn context_notice(source: impl Into<String>, text: impl Into<String>) -> Self {
         Self::ContextNotice {
+            format: ContextFormat::Notice,
             source: source.into(),
             text: text.into(),
             images: Vec::new(),

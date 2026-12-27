@@ -24,8 +24,8 @@ use mizar_tools::{
 use tokio_util::sync::CancellationToken;
 
 use crate::budget::{
-    ContextBudget, compute_budget, estimate_entry_tokens_with_pruned, estimate_text_tokens,
-    estimate_with_overhead,
+    ContextBudget, compute_budget, estimate_entry_tokens_with_pruned, estimate_message_tokens,
+    estimate_text_tokens, estimate_with_overhead,
 };
 use crate::digest::{
     build_emergency_handoff_payload, build_handoff_digest, build_idle_seal_payload,
@@ -54,6 +54,57 @@ pub(crate) struct HandoffInput {
 #[derive(Default)]
 struct SessionHandoffMeta {
     last_answered_route: Option<(Option<String>, Option<String>)>,
+}
+
+struct SealScope {
+    previous_digest: HandoffDigest,
+    entries: Vec<SessionEntry>,
+    first_kept_seq: u64,
+    kept_tokens: u64,
+}
+
+impl SealScope {
+    fn capture(session: &Session) -> Self {
+        session.with_visible_projection(|log, visible, pruned, _, next_seq| {
+            let (previous_digest, work) = match visible.split_first() {
+                Some((&idx, rest)) => match &log[idx].event {
+                    SessionEvent::Handoff { digest, .. } => (digest.clone(), rest),
+                    _ => (HandoffDigest::default(), visible),
+                },
+                None => (HandoffDigest::default(), visible),
+            };
+            // A pre-step or overflow handoff may run after input was recorded but
+            // before the main model has seen it. Keep the entire unsent suffix,
+            // including attached files, images and steering inputs, in the live view.
+            let after_activity = work
+                .iter()
+                .rposition(|&idx| {
+                    matches!(
+                        log[idx].event,
+                        SessionEvent::Assistant { .. } | SessionEvent::ToolResult { .. }
+                    )
+                })
+                .map_or(0, |i| i + 1);
+            let pending = &work[after_activity..];
+            let split = if pending
+                .iter()
+                .any(|&idx| matches!(log[idx].event, SessionEvent::User { .. }))
+            {
+                after_activity
+            } else {
+                work.len()
+            };
+            let (sealed, kept) = work.split_at(split);
+            Self {
+                previous_digest,
+                entries: sealed.iter().map(|&i| log[i].clone()).collect(),
+                first_kept_seq: kept.first().map_or(next_seq, |&i| log[i].seq),
+                kept_tokens: kept.iter().fold(0u64, |sum, &i| {
+                    sum.saturating_add(estimate_entry_tokens_with_pruned(&log[i], pruned))
+                }),
+            }
+        })
+    }
 }
 
 struct InFlightGuard {
@@ -355,14 +406,12 @@ impl HandoffRuntime {
         budget: ContextBudget,
         cancel: &CancellationToken,
     ) -> Result<HandoffReport, HandoffError> {
-        let visible = session.visible_log();
-        let has_sealable = visible
-            .iter()
-            .any(|e| !matches!(e.event, SessionEvent::Handoff { .. }));
-        if !has_sealable {
-            return Ok(HandoffReport::skipped(
-                "no unsealed conversation turns to handoff",
-            ));
+        let scope = SealScope::capture(session);
+        if scope.entries.is_empty() {
+            return Ok(HandoffReport {
+                trigger,
+                ..HandoffReport::skipped("no unsealed conversation turns to handoff")
+            });
         }
 
         let tokens_before = self.estimated_tokens(session);
@@ -414,7 +463,7 @@ impl HandoffRuntime {
                 .into(),
             );
         }
-        for msg in session.derive_messages() {
+        for msg in session.derive_messages_for_handoff(scope.first_kept_seq) {
             messages.push(msg.into());
         }
         let reason_label = match trigger {
@@ -439,13 +488,14 @@ impl HandoffRuntime {
         let llm = match self.ctx.llm() {
             Ok(llm) => llm,
             Err(err) => {
-                let report = self.commit_emergency_entry(
+                let report = self.commit_seal(
                     session,
+                    scope,
                     trigger,
                     tokens_before,
-                    &format!(
+                    Err(&format!(
                         "{reason_label} fell back to deterministic seal because the LLM service was unavailable: {err}"
-                    ),
+                    )),
                 );
                 trace.report = report.clone();
                 return Ok(report);
@@ -550,10 +600,15 @@ impl HandoffRuntime {
             ),
         };
 
-        let report = match parsed_input {
-            Some(input) => self.commit_handoff_entry(session, kind, trigger, input, tokens_before),
-            None => self.commit_emergency_entry(session, trigger, tokens_before, &fallback_reason),
-        };
+        let report = self.commit_seal(
+            session,
+            scope,
+            trigger,
+            tokens_before,
+            parsed_input
+                .map(|input| (kind, input))
+                .ok_or(fallback_reason.as_str()),
+        );
 
         trace.report = report.clone();
         Ok(report)
@@ -736,7 +791,7 @@ impl HandoffRuntime {
             &digest,
             &segments,
         );
-        let tokens_after = estimate_text_tokens(&rendered)
+        let tokens_after = estimate_message_tokens(&Message::context("handoff", rendered))
             .saturating_add(kept_tokens)
             .saturating_add(self.overhead_tokens(&ev.session.id));
 
@@ -898,7 +953,13 @@ impl HandoffRuntime {
                 context_window,
             },
         );
-        let report = self.commit_emergency_entry(session, trigger, tokens_before, reason);
+        let report = self.commit_seal(
+            session,
+            SealScope::capture(session),
+            trigger,
+            tokens_before,
+            Err(reason),
+        );
         session.append_trace(SessionTraceEvent::HandoffEnd {
             status: report.outcome.as_str().to_owned(),
             segment_id: report.segment_id.clone(),
@@ -910,56 +971,68 @@ impl HandoffRuntime {
         report
     }
 
-    fn collect_seal_scope(session: &Session) -> (HandoffDigest, Vec<SessionEntry>, u64, u64, u64) {
-        let (visible, first_kept_seq) = session.visible_log_with_next_seq();
-        let mut previous_digest = HandoffDigest::default();
-        let mut sealed = Vec::with_capacity(visible.len());
-        for entry in visible {
-            match &entry.event {
-                SessionEvent::Handoff { digest, .. } => {
-                    previous_digest = digest.clone();
-                }
-                _ => sealed.push(entry),
-            }
-        }
-        let seq_start = sealed.first().map_or(1, |e| e.seq);
-        let seq_end = sealed
-            .last()
-            .map_or_else(|| first_kept_seq.saturating_sub(1).max(1), |e| e.seq);
-        (previous_digest, sealed, seq_start, seq_end, first_kept_seq)
-    }
-
-    fn commit_handoff_entry(
+    fn commit_seal(
         &self,
         session: &Arc<Session>,
-        kind: HandoffKind,
+        scope: SealScope,
         trigger: HandoffTrigger,
-        input: HandoffInput,
         tokens_before: u64,
+        outcome: Result<(HandoffKind, HandoffInput), &str>,
     ) -> HandoffReport {
-        let (previous_digest, sealed_entries, seq_start, seq_end, first_kept_seq) =
-            Self::collect_seal_scope(session);
-        let pinned_inputs =
-            collect_active_turn_pinned_inputs(&sealed_entries, &previous_digest.pinned_inputs);
-        let digest = build_handoff_digest(&previous_digest, &sealed_entries, pinned_inputs);
+        let SealScope {
+            previous_digest,
+            entries,
+            first_kept_seq,
+            kept_tokens,
+        } = scope;
+        let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
+            return HandoffReport {
+                trigger,
+                tokens_before,
+                tokens_after: tokens_before,
+                ..HandoffReport::skipped("no entries available for handoff")
+            };
+        };
+        let pinned_inputs = if kept_tokens == 0 {
+            collect_active_turn_pinned_inputs(&entries, &previous_digest.pinned_inputs)
+        } else {
+            Vec::new()
+        };
+        let digest = build_handoff_digest(&previous_digest, &entries, pinned_inputs);
         let segment_id = session.next_segment_id();
+        let (kind, input) = outcome.unwrap_or_else(|reason| {
+            let (title, tags, summary, next_step) =
+                build_emergency_handoff_payload(&segment_id, &entries, &digest, reason);
+            (
+                HandoffKind::Emergency,
+                HandoffInput {
+                    title,
+                    tags,
+                    summary,
+                    next_step,
+                },
+            )
+        });
         let meta = SegmentMeta {
             id: segment_id.clone(),
             kind,
             title: input.title.clone(),
             tags: input.tags.clone(),
-            seq_start,
-            seq_end,
+            seq_start: first.seq,
+            seq_end: last.seq,
         };
+        let mut segments = session.list_segments();
+        segments.push(meta.clone());
         let rendered = mizar_session::render_handoff_message(
             &meta,
             &input.summary,
             input.next_step.as_deref(),
             &digest,
-            &session.list_segments(),
+            &segments,
         );
-        let tokens_after =
-            estimate_text_tokens(&rendered).saturating_add(self.overhead_tokens(&session.id));
+        let tokens_after = estimate_message_tokens(&Message::context("handoff", rendered))
+            .saturating_add(kept_tokens)
+            .saturating_add(self.overhead_tokens(&session.id));
 
         session.handoff_at(
             meta,
@@ -978,78 +1051,6 @@ impl HandoffRuntime {
             segment_id: Some(segment_id),
             title: Some(input.title),
             tags: input.tags,
-            tokens_before,
-            tokens_after,
-            first_kept_seq: Some(first_kept_seq),
-            summary_preview: Some(preview),
-            skipped_reason: None,
-        }
-    }
-
-    fn commit_emergency_entry(
-        &self,
-        session: &Arc<Session>,
-        trigger: HandoffTrigger,
-        tokens_before: u64,
-        reason: &str,
-    ) -> HandoffReport {
-        let (previous_digest, sealed_entries, seq_start, seq_end, first_kept_seq) =
-            Self::collect_seal_scope(session);
-        if sealed_entries.is_empty() {
-            return HandoffReport {
-                outcome: HandoffOutcome::Skipped,
-                trigger,
-                segment_id: None,
-                title: None,
-                tags: Vec::new(),
-                tokens_before,
-                tokens_after: tokens_before,
-                first_kept_seq: None,
-                summary_preview: None,
-                skipped_reason: Some("no entries available for emergency handoff".to_owned()),
-            };
-        }
-        let pinned_inputs =
-            collect_active_turn_pinned_inputs(&sealed_entries, &previous_digest.pinned_inputs);
-        let digest = build_handoff_digest(&previous_digest, &sealed_entries, pinned_inputs);
-        let segment_id = session.next_segment_id();
-        let (title, tags, summary, next_step) =
-            build_emergency_handoff_payload(&segment_id, &sealed_entries, &digest, reason);
-        let meta = SegmentMeta {
-            id: segment_id.clone(),
-            kind: HandoffKind::Emergency,
-            title: title.clone(),
-            tags: tags.clone(),
-            seq_start,
-            seq_end,
-        };
-        let rendered = mizar_session::render_handoff_message(
-            &meta,
-            &summary,
-            next_step.as_deref(),
-            &digest,
-            &session.list_segments(),
-        );
-        let tokens_after =
-            estimate_text_tokens(&rendered).saturating_add(self.overhead_tokens(&session.id));
-
-        session.handoff_at(
-            meta,
-            &summary,
-            next_step,
-            first_kept_seq,
-            Some(tokens_before),
-            Some(tokens_after),
-            digest,
-        );
-
-        let preview: String = summary.chars().take(240).collect();
-        HandoffReport {
-            outcome: HandoffOutcome::Sealed,
-            trigger,
-            segment_id: Some(segment_id),
-            title: Some(title),
-            tags,
             tokens_before,
             tokens_after,
             first_kept_seq: Some(first_kept_seq),

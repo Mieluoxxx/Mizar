@@ -448,6 +448,7 @@ async fn handle_llm_complete(state: Arc<BridgeState>, params: Value) -> Result<V
             "system" => messages.push(Message::system(msg.content)),
             "user" => messages.push(Message::user_with_images(msg.content, msg.images)),
             "context" => messages.push(Message::Context {
+                format: mizar_llm::ContextFormat::Notice,
                 source: context_source(msg.source.as_deref().unwrap_or_default())?,
                 content: msg.content,
                 images: msg.images,
@@ -686,6 +687,7 @@ async fn handle_session_append_notice(
     let sessions = sessions_service(&state)?;
     let session = require_session(&sessions, &p.session_id)?;
     let seq = session.append_returning_seq(SessionEvent::ContextNotice {
+        format: mizar_llm::ContextFormat::Notice,
         source,
         text: p.text,
         images: p.images,
