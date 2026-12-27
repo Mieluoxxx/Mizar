@@ -3641,6 +3641,7 @@ impl AgentLoop {
             ),
             MessageSource::Plugin { kind, .. } => {
                 session.append(SessionEvent::ContextNotice {
+                    format: mizar_llm::ContextFormat::Notice,
                     source: kind.clone(),
                     text: msg.text,
                     images: msg.images,

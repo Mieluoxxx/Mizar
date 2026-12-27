@@ -6,6 +6,7 @@ use cordis::{BoxError, BoxFuture, Cleanup, Context, Inject, Plugin};
 use mizar_agent_loop::{
     AgentPreStepEvent, AgentPrepareTurnEvent, EVENT_AGENT_PRE_STEP, EVENT_AGENT_PREPARE_TURN,
 };
+use mizar_llm::ContextFormat;
 use mizar_session::SessionEvent;
 use mizar_tools::{EVENT_TOOLS_RESULT, ToolResultEvent, ToolsContextExt};
 use serde_json::Value;
@@ -305,19 +306,21 @@ async fn collect_catalog_notice(
                 entry.seq == rec.seq
                     && matches!(
                         &entry.event,
-                        SessionEvent::ContextNotice { source, .. }
-                            if source == SKILL_CATALOG_SOURCE
+                        SessionEvent::ContextNotice {
+                            format: ContextFormat::SkillCatalog,
+                            ..
+                        }
                     )
             })
         });
         let latest = (!still_vis)
             .then(|| {
                 entries.iter().rev().find_map(|entry| match &entry.event {
-                    SessionEvent::ContextNotice { source, text, .. }
-                        if source == SKILL_CATALOG_SOURCE =>
-                    {
-                        Some((entry.seq, text.clone()))
-                    }
+                    SessionEvent::ContextNotice {
+                        format: ContextFormat::SkillCatalog,
+                        text,
+                        ..
+                    } => Some((entry.seq, text.clone())),
                     _ => None,
                 })
             })
@@ -381,11 +384,23 @@ async fn publish_catalog_if_needed(
     else {
         return;
     };
-    session.append(SessionEvent::context_notice(SKILL_CATALOG_SOURCE, rendered));
-    if let Some(last_seq) = session.with_visible_entries(|e| e.last().map(|x| x.seq))
-        && let Some(rec) = published_map.lock().unwrap().sessions.get_mut(&session.id)
-    {
-        rec.seq = last_seq;
+    let seq = session.append_returning_seq(SessionEvent::ContextNotice {
+        format: ContextFormat::SkillCatalog,
+        source: SKILL_CATALOG_SOURCE.to_owned(),
+        text: rendered,
+        images: Vec::new(),
+    });
+    if let Some(rec) = published_map.lock().unwrap().sessions.get_mut(&session.id) {
+        rec.seq = seq;
+    }
+}
+
+fn invocation_notice(text: String) -> SessionEvent {
+    SessionEvent::ContextNotice {
+        format: ContextFormat::SkillInvocation,
+        source: SKILL_INVOCATION_SOURCE.to_owned(),
+        text,
+        images: Vec::new(),
     }
 }
 
@@ -426,9 +441,14 @@ async fn collect_gesture_notices(
                     max_seq = Some(max_seq.map_or(entry.seq, |m| m.max(entry.seq)));
                     collected.push(text.clone());
                 }
-                SessionEvent::ContextNotice { source, .. } if source != SKILL_INVOCATION_SOURCE => {
+                SessionEvent::ContextNotice {
+                    format: ContextFormat::SkillCatalog | ContextFormat::Notice,
+                    ..
+                } => {}
+                SessionEvent::ContextNotice {
+                    format: ContextFormat::SkillInvocation,
+                    ..
                 }
-                SessionEvent::ContextNotice { .. }
                 | SessionEvent::Assistant { .. }
                 | SessionEvent::ToolResult { .. }
                 | SessionEvent::Handoff { .. }
@@ -608,10 +628,7 @@ impl Plugin for SkillsPlugin {
                                 if let Ok(Some(def)) = reg.get(&name, lookup.clone()).await
                                     && def.summary.is_user_invocable()
                                 {
-                                    session.append(SessionEvent::context_notice(
-                                        SKILL_INVOCATION_SOURCE,
-                                        render_skill_content(&def),
-                                    ));
+                                    session.append(invocation_notice(render_skill_content(&def)));
                                 }
                             }
 
@@ -685,10 +702,7 @@ impl Plugin for SkillsPlugin {
                                 .await
                         {
                             for rendered in rendered_skills {
-                                session.append(SessionEvent::context_notice(
-                                    SKILL_INVOCATION_SOURCE,
-                                    rendered,
-                                ));
+                                session.append(invocation_notice(rendered));
                             }
                             if let Some(max_seq) = max_user_seq {
                                 advance_gesture_watermark(

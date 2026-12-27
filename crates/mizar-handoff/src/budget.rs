@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use mizar_llm::{ContentBlock, ImageAttachment, Message};
+use mizar_llm::{ContentBlock, ContextFormat, ImageAttachment, Message};
 use mizar_session::{SegmentMeta, Session, SessionEntry, SessionEvent};
 
 use crate::HandoffConfig;
@@ -72,8 +72,13 @@ pub fn estimate_image_tokens(image: &ImageAttachment) -> u64 {
     }
 }
 
-fn estimate_context_tokens(source: &str, content: &str, images: &[ImageAttachment]) -> u64 {
-    estimate_text_tokens(&Message::tagged_context(source, content))
+fn estimate_context_tokens(
+    format: ContextFormat,
+    source: &str,
+    content: &str,
+    images: &[ImageAttachment],
+) -> u64 {
+    estimate_text_tokens(&format.render(source, content))
         + images.iter().map(estimate_image_tokens).sum::<u64>()
 }
 
@@ -85,10 +90,11 @@ pub fn estimate_message_tokens(msg: &Message) -> u64 {
             base + estimate_text_tokens(&Message::tagged_instruction(content))
         }
         Message::Context {
+            format,
             source,
             content,
             images,
-        } => base + estimate_context_tokens(source, content, images),
+        } => base + estimate_context_tokens(*format, source, content, images),
         Message::User { content, images } => {
             let img_tokens: u64 = images.iter().map(estimate_image_tokens).sum();
             base + estimate_text_tokens(content) + img_tokens
@@ -123,10 +129,11 @@ fn estimate_entry_with_segments(entry: &SessionEntry, segments: &[SegmentMeta]) 
     let base = 8u64;
     match &entry.event {
         SessionEvent::ContextNotice {
+            format,
             source,
             text,
             images,
-        } => base + estimate_context_tokens(source, text, images),
+        } => base + estimate_context_tokens(*format, source, text, images),
         SessionEvent::User { text, images, .. } => {
             let img_tokens: u64 = images.iter().map(estimate_image_tokens).sum();
             base + estimate_text_tokens(text) + img_tokens
@@ -163,7 +170,7 @@ fn estimate_entry_with_segments(entry: &SessionEntry, segments: &[SegmentMeta]) 
                 digest,
                 segments,
             );
-            base + estimate_context_tokens("handoff", &rendered, &[])
+            base + estimate_context_tokens(ContextFormat::Notice, "handoff", &rendered, &[])
         }
         SessionEvent::BashExecution {
             command,
@@ -174,7 +181,7 @@ fn estimate_entry_with_segments(entry: &SessionEntry, segments: &[SegmentMeta]) 
             if *exclude_from_context {
                 0
             } else {
-                base + estimate_context_tokens("bash-execution", output, &[])
+                base + estimate_context_tokens(ContextFormat::Notice, "bash-execution", output, &[])
                     + estimate_text_tokens(command)
             }
         }

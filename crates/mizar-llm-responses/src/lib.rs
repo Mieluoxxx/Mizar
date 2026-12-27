@@ -193,13 +193,13 @@ fn to_wire_inner(
             vec![item]
         }
         Message::Context {
+            format,
             source,
             content,
             images,
         } => {
             let mut item = json!({ "type": "message", "role": "user" });
-            item["content"] =
-                input_content(&Message::tagged_context(source, content), images, false);
+            item["content"] = input_content(&format.render(source, content), images, false);
             vec![item]
         }
         Message::Developer { content } if !supports_developer_role => vec![json!({

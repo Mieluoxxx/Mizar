@@ -86,12 +86,13 @@ fn user_blocks(message: &Message) -> Vec<Value> {
             "text": Message::tagged_instruction(content),
         })],
         Message::Context {
+            format,
             source,
             content,
             images,
         } => {
             let mut blocks = Vec::with_capacity(images.len() + 1);
-            blocks.push(json!({"type":"text", "text":Message::tagged_context(source, content)}));
+            blocks.push(json!({"type":"text", "text":format.render(source, content)}));
             blocks.extend(images.iter().map(image_block));
             blocks
         }

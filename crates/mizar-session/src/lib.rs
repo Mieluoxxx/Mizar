@@ -1479,10 +1479,12 @@ fn project_entry_message(
 ) -> Option<Message> {
     match &entry.event {
         SessionEvent::ContextNotice {
+            format,
             source,
             text,
             images,
         } => Some(Message::Context {
+            format: *format,
             source: source.clone(),
             content: text.clone(),
             images: images.clone(),
