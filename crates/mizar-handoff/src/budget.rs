@@ -159,7 +159,7 @@ pub fn estimate_entry_tokens(entry: &SessionEntry) -> u64 {
                 digest,
                 std::slice::from_ref(meta),
             );
-            base + estimate_text_tokens(&rendered)
+            base + estimate_context_tokens("handoff", &rendered, &[])
         }
         SessionEvent::BashExecution {
             command,
@@ -170,7 +170,8 @@ pub fn estimate_entry_tokens(entry: &SessionEntry) -> u64 {
             if *exclude_from_context {
                 0
             } else {
-                base + estimate_text_tokens(command) + estimate_text_tokens(output)
+                base + estimate_context_tokens("bash-execution", output, &[])
+                    + estimate_text_tokens(command)
             }
         }
         SessionEvent::ToolResultPrune { .. }

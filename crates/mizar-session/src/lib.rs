@@ -1508,13 +1508,10 @@ fn project_entry_message(
                     &owned_segments
                 }
             };
-            Some(Message::user(render_handoff_message(
-                meta,
-                summary,
-                next_step.as_deref(),
-                digest,
-                segments,
-            )))
+            Some(Message::context(
+                "handoff",
+                render_handoff_message(meta, summary, next_step.as_deref(), digest, segments),
+            ))
         }
         SessionEvent::BashExecution {
             command,
@@ -1544,7 +1541,7 @@ fn project_entry_message(
             {
                 let _ = write!(content, "\n\nCommand exited with code {code}");
             }
-            Some(Message::user(content))
+            Some(Message::context("bash-execution", content))
         }
         SessionEvent::ToolResultPrune { .. }
         | SessionEvent::ActiveTools { .. }
@@ -1560,11 +1557,11 @@ fn project_entry_for_history(
     segments_override: Option<&[SegmentMeta]>,
 ) -> Option<(Message, Option<String>, Option<serde_json::Value>)> {
     // Bridge v2 history carries the notice source separately from the user-shaped body.
-    let message = match &entry.event {
-        SessionEvent::ContextNotice { text, images, .. } => {
-            Message::user_with_images(text, images.clone())
-        }
-        _ => project_entry_message(log, entry, pruned_map, segments_override)?,
+    let message = match project_entry_message(log, entry, pruned_map, segments_override)? {
+        Message::Context {
+            content, images, ..
+        } => Message::user_with_images(content, images),
+        message => message,
     };
     let (source, metadata) = match &entry.event {
         SessionEvent::User { metadata, .. } => (None, metadata.clone()),

@@ -553,6 +553,17 @@ Computer Use 在真实终端中启用写日志的 Hook 并使用 `minimal` 工�
 - **验收**：
   1. `onlyMode` 常规请求仅直接暴露 `codemode`（其余沙箱可调用工具与 `tool_search` 保持隐藏）；达到 `softTriggerRatio` 水位时，`auto-budget` 带外交接请求仅在该请求内追加私有 `handoff` schema 并携带 `tool_choice: Named("handoff")`，完成后恢复仅暴露 `codemode`。
 
+### S32d. 运行时指令、压缩关注点与成组工具结果（独立 Agent）
+
+用临时工作区和本地模型回放端点启动 Bridge，分别记录 Responses、Chat Completions 和 Anthropic Messages 的出站请求。为文件读取配置会返回可识别 `additional_context` 的 `PostToolUse` Hook。
+
+| 操作 | 可观察结果 |
+| --- | --- |
+| 令同一条助手消息先发起两个并行读取，再发起一个串行工具调用。重复一次，在后续批次开始前取消回合并恢复。 | 同一组工具结果按调用顺序连续出现，包括取消或恢复时补齐的结果。已完成工具的附加通知只出现一次，位于整组结果之后。 |
+| 用三步预算运行多步任务，再恢复一轮中断的任务。 | 最后一次工具机会、预算耗尽、恢复提醒按协议映射为原位运行时指令。降级时只有一层提醒标签，顶部系统提示不因这些提醒改变。 |
+| 执行 `session.compact` 并传入含结束标签的 `focus`，再触发一次自动预算压缩。 | 手动关注点只出现在独立的 `compact-focus` 上下文中，标签已转义。两种压缩的控制指令都不含用户提供的文本，仍强制选择 `handoff`。 |
+| 将 Chat Completions 的 `compat.runtimeInstructionMode` 依次设为 `tagged`、`developer` 和 `system`，并切换 Responses 的 `supportsDeveloperRole`。 | 同一条运行时提醒按有效配置投影，不复用旧角色。关闭 Responses 的 developer 支持后提醒降级为带标签文本，增量工具改用顶层声明。普通通知不会随开关提升权限。 |
+
 ## S33. Unix 作业控制挂起恢复与子进程控制终端隔离（Agent + Computer Use）
 
 - **前置**：在支持 Kitty Keyboard Protocol、SGR 鼠标追踪与备用屏幕的真实终端（含 macOS / Linux PTY 及交互式 Shell `zsh`/`bash`）中启动启用 mock 或真实模型的 `mizar`；另由独立 Agent 在受控 PTY 中操作同一构建（可配置 `MIZAR_JOB_CONTROL_LOG=<path>` 采样诊断事件）。

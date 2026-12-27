@@ -21,8 +21,8 @@ use mizar_session::{
 };
 use mizar_system_prompt::SystemPromptContextExt;
 use mizar_tools::{
-    ToolExecution, ToolExecutionMode, ToolResult, ToolRuntime, ToolUpdate, ToolUpdateCallback,
-    ToolsContextExt,
+    ToolContextNote, ToolExecution, ToolExecutionMode, ToolResult, ToolRuntime, ToolUpdate,
+    ToolUpdateCallback, ToolsContextExt,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -995,6 +995,12 @@ fn flush_interrupted_assistant(
     }
 }
 
+fn append_tool_notes(session: &Arc<Session>, notes: Vec<ToolContextNote>) {
+    for note in notes {
+        session.append(SessionEvent::context_notice(note.source, note.text));
+    }
+}
+
 fn partition_tool_batches(tools: &ToolRuntime, calls: Vec<ToolCall>) -> Vec<Vec<ToolCall>> {
     let mut batches: Vec<Vec<ToolCall>> = Vec::new();
     let mut current_parallel: Vec<ToolCall> = Vec::new();
@@ -1503,7 +1509,7 @@ fn tool_call_diagnostic(
         .with_ctx("callId", call.id.clone())
 }
 
-const RESUME_INTERRUPTED_REMINDER: &str = "<system-reminder>当前回合因意外中断已由运行时恢复，沿用原 turn 与已提交的工具结果；中断时尚未完成的内容未写入上下文。请直接从现有进度继续完成原任务，避免重复执行有副作用的操作（如写入/修改文件、变更命令、外部请求等）；若无法确认某项操作在中断前是否已生效，请先通过只读方式核实当前状态，再决定是否重试。</system-reminder>";
+const RESUME_INTERRUPTED_REMINDER: &str = "当前回合因意外中断已由运行时恢复，沿用原 turn 与已提交的工具结果；中断时尚未完成的内容未写入上下文。请直接从现有进度继续完成原任务，避免重复执行有副作用的操作（如写入/修改文件、变更命令、外部请求等）；若无法确认某项操作在中断前是否已生效，请先通过只读方式核实当前状态，再决定是否重试。";
 
 pub struct AgentLoop {
     ctx: Context,
@@ -2750,10 +2756,10 @@ impl AgentLoop {
                     },
                 );
                 let turn_guard = active.insert(TurnGuard::new(&self.ctx, &session, turn));
-                ensure_environment_context(&session);
                 if let Some(recovery) = recovery {
                     self.record_interrupted_tool_calls(&session, &recovery.unconfirmed_tool_calls);
                 }
+                ensure_environment_context(&session);
                 if cancel.is_cancelled() {
                     let err = AgentError::Llm(LlmError::cancelled());
                     return Err(err);
@@ -2840,10 +2846,10 @@ impl AgentLoop {
                     },
                 );
                 let turn_guard = active.insert(TurnGuard::new(&self.ctx, &session, turn));
-                ensure_environment_context(&session);
                 if let Some(recovery) = recovery {
                     self.record_interrupted_tool_calls(&session, &recovery.unconfirmed_tool_calls);
                 }
+                ensure_environment_context(&session);
                 if cancel.is_cancelled() {
                     lease.close_step_window();
                     self.release_unclaimed_inbox_entry(lease, &session.id, *entry);
@@ -2911,8 +2917,8 @@ impl AgentLoop {
                     let err = AgentError::Llm(LlmError::cancelled());
                     return Err(err);
                 }
-                ensure_environment_context(&session);
                 self.record_interrupted_tool_calls(&session, &recovery.unconfirmed_tool_calls);
+                ensure_environment_context(&session);
                 (turn, recovery.last_step, true, turn_guard)
             }
         };
@@ -3105,12 +3111,17 @@ impl AgentLoop {
                 );
                 messages.extend_from_slice(history.messages());
                 if is_resume && steps_executed == 1 {
-                    messages.push(Message::user(RESUME_INTERRUPTED_REMINDER).into());
+                    messages.push(Message::developer(RESUME_INTERRUPTED_REMINDER).into());
                 }
                 if landing {
-                    messages.push(Message::user("<system-reminder>预算已到，停止工具调用。请输出可续跑的阶段性交接总结：已完成、当前停点、未尽事项及下一步。</system-reminder>").into());
+                    messages.push(Message::developer("预算已到，停止工具调用。请输出可续跑的阶段性交接总结：已完成、当前停点、未尽事项及下一步。").into());
                 } else if max_steps.is_some_and(|limit| limit >= 3 && requests == limit - 1) {
-                    messages.push(Message::user("<system-reminder>这是本轮最后一次可调用工具的机会。请合并必要调用，下一步只能总结。</system-reminder>").into());
+                    messages.push(
+                        Message::developer(
+                            "这是本轮最后一次可调用工具的机会。请合并必要调用，下一步只能总结。",
+                        )
+                        .into(),
+                    );
                 }
                 let effective_tool_choice = if landing {
                     Some(mizar_llm::ToolChoice::None)
@@ -3431,10 +3442,13 @@ impl AgentLoop {
 
             let mut yielded = false;
             let mut step_outcomes = Vec::with_capacity(calls.len());
+            // One assistant message can span several execution batches. Keep all its tool replies together.
+            let mut notes = Vec::new();
             let batches = partition_tool_batches(&tools, calls);
             for (batch_idx, batch) in batches.iter().enumerate() {
                 if cancel.is_cancelled() {
                     self.cancel_pending_tool_calls(&session, &batches[batch_idx..]);
+                    append_tool_notes(&session, notes);
                     lease.close_step_window();
                     let err = AgentError::Llm(LlmError::cancelled());
                     turn_guard.set_progress(
@@ -3451,6 +3465,7 @@ impl AgentLoop {
                         &tools,
                         &declared_names,
                         batch,
+                        &mut notes,
                         turn,
                         step,
                         &cancel,
@@ -3459,6 +3474,7 @@ impl AgentLoop {
                 yielded |= batch_yielded;
                 step_outcomes.extend(batch_outcomes);
             }
+            append_tool_notes(&session, notes);
 
             let _ = self
                 .ctx
@@ -3719,7 +3735,7 @@ impl AgentLoop {
         call: &ToolCall,
         result: ToolResult,
         duration_ms: Option<u64>,
-    ) {
+    ) -> Vec<ToolContextNote> {
         self.ctx.emit(
             EVENT_AGENT_TOOL_RESULT,
             AgentToolResultEvent {
@@ -3754,9 +3770,7 @@ impl AgentLoop {
         {
             delivery.confirm();
         }
-        for note in result.additional_contexts {
-            session.append(SessionEvent::context_notice(note.source, note.text));
-        }
+        result.additional_contexts
     }
 
     fn cancel_pending_tool_calls(&self, session: &Arc<Session>, batches: &[Vec<ToolCall>]) {
@@ -3778,6 +3792,7 @@ impl AgentLoop {
         tools: &Arc<ToolRuntime>,
         declared_names: &HashSet<String>,
         batch: &[ToolCall],
+        notes: &mut Vec<ToolContextNote>,
         turn: u64,
         step: usize,
         cancel: &CancellationToken,
@@ -3905,7 +3920,7 @@ impl AgentLoop {
                     .is_error
                     .then(|| result.content.chars().take(256).collect()),
             });
-            self.record_tool_result(session, call, result, Some(duration_ms));
+            notes.extend(self.record_tool_result(session, call, result, Some(duration_ms)));
         }
         (yielded, outcomes)
     }
