@@ -158,10 +158,11 @@ fn to_wire_with_mode(
             RuntimeInstructionMode::System => json!({ "role": "system", "content": content }),
         },
         Message::Context {
+            format,
             source,
             content,
             images,
-        } => user_message(&Message::tagged_context(source, content), images),
+        } => user_message(&format.render(source, content), images),
         Message::User { content, images } => user_message(content, images),
         Message::Tool {
             content,

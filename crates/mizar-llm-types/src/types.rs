@@ -236,6 +236,30 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+/// Only the skills plugin produces structured skill blocks. Sources supplied by
+/// a caller are labels and must never select a rendering format.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContextFormat {
+    #[default]
+    Notice,
+    SkillCatalog,
+    SkillInvocation,
+}
+
+impl ContextFormat {
+    pub fn is_notice(&self) -> bool {
+        matches!(self, Self::Notice)
+    }
+
+    pub fn render<'a>(self, source: &str, content: &'a str) -> Cow<'a, str> {
+        match self {
+            Self::Notice => Cow::Owned(Message::tagged_context(source, content)),
+            Self::SkillCatalog | Self::SkillInvocation => Cow::Borrowed(content),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "role", rename_all = "lowercase")]
 pub enum Message {
@@ -248,6 +272,8 @@ pub enum Message {
     },
     /// Data from the session. The source is descriptive and confers no authority.
     Context {
+        #[serde(skip)]
+        format: ContextFormat,
         source: String,
         content: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -296,6 +322,7 @@ impl Message {
 
     pub fn context(source: impl Into<String>, content: impl Into<String>) -> Self {
         Self::Context {
+            format: ContextFormat::Notice,
             source: source.into(),
             content: content.into(),
             images: Vec::new(),
@@ -474,7 +501,12 @@ impl<C> CompletionRequest<C> {
         text.push_str("[image omitted: current model does not support image input]");
         match message {
             Message::User { .. } => Cow::Owned(Message::user(text)),
-            Message::Context { source, .. } => Cow::Owned(Message::context(source, text)),
+            Message::Context { format, source, .. } => Cow::Owned(Message::Context {
+                format: *format,
+                source: source.clone(),
+                content: text,
+                images: Vec::new(),
+            }),
             Message::Tool {
                 tool_call_id,
                 is_error,

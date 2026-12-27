@@ -585,6 +585,7 @@ pub fn project_session_view(
                     source,
                     text,
                     images,
+                    ..
                 } => {
                     let display = if !images.is_empty() && text.is_empty() {
                         format!("<attached-image count=\"{}\" />", images.len())
