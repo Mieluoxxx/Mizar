@@ -35,7 +35,7 @@
 | :--- | :--- | :--- | :--- |
 | **TUI Workbench** | `mizar` | Interactive coding, refactoring & code review | Fullscreen TUI, native Mermaid previews, OSC 8 hyperlinks, auto-scrolling mouse selection, `!`/`!!` local Bash, `@file` mentions, `/tree`, `/trace` |
 | **Headless CLI** | `mizar exec` | CI pipelines, eval harnesses & automation | Text, single JSON (`--output-format json`) or live NDJSON (`--json`), `--trace-out`, `--timeout`, `--isolated`, deterministic exit codes |
-| **Bridge Host** | `mizar bridge` | Desktop apps & multi-session runtimes ([`@mizar/sdk`](sdk/ts/)) | Stdio NDJSON JSON-RPC 2.0 (`v2.0`): 53 RPCs, 25 events, reverse `tool.invoke` / `yieldTurn`, `turn.steer`, per-session `cwd`/`env` & `secretEnv` redaction |
+| **Bridge Host** | `mizar bridge` | Desktop apps & multi-session runtimes ([`@mizar/sdk`](sdk/ts/)) | Stdio NDJSON JSON-RPC 2.0 (`v3.0`): 53 RPCs, 25 events, reverse `tool.invoke` / `yieldTurn`, `turn.steer`, per-session `cwd`/`env` & `secretEnv` redaction |
 | **ACP v2 Host** | `mizar acp` | ACP-compatible IDEs & editors | Native Agent Client Protocol v2 (`protocolVersion: 2`), `configOptions` (`mode`/`model`/`thought_level`), `ReplayGate`, permission prompts, per-session MCP |
 
 ## Quick Start
@@ -74,7 +74,7 @@ mizar -C /path/to/repo
 # 3. Headless single-turn execution with live NDJSON & structured trace export
 mizar exec --json --trace-out trace.json -C /path/to/repo "Summarize workspace layout"
 
-# 4. Start as a Bridge or ACP v2 host
+# 4. Start as a Bridge v3 or ACP v2 host
 mizar bridge --tools-mode coding -C /path/to/repo
 mizar acp -C /path/to/repo
 ```

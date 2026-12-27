@@ -410,6 +410,7 @@ where
 #[serde(rename_all = "camelCase")]
 struct LlmCompleteMessageParam {
     role: String,
+    source: Option<String>,
     content: String,
     #[serde(default)]
     images: Vec<ImageAttachment>,
@@ -446,10 +447,15 @@ async fn handle_llm_complete(state: Arc<BridgeState>, params: Value) -> Result<V
         match msg.role.trim().to_ascii_lowercase().as_str() {
             "system" => messages.push(Message::system(msg.content)),
             "user" => messages.push(Message::user_with_images(msg.content, msg.images)),
+            "context" => messages.push(Message::Context {
+                source: context_source(msg.source.as_deref().unwrap_or_default())?,
+                content: msg.content,
+                images: msg.images,
+            }),
             "assistant" => messages.push(Message::assistant_parts(msg.content, Vec::new())),
             other => {
                 return Err(RpcError::invalid_params(format!(
-                    "unsupported message role \"{other}\": expected system, user, or assistant"
+                    "unsupported message role \"{other}\": expected system, user, context, or assistant"
                 )));
             }
         }
@@ -663,15 +669,20 @@ struct SessionAppendNoticeParams {
     images: Vec<ImageAttachment>,
 }
 
+fn context_source(raw: &str) -> Result<String, RpcError> {
+    let source = raw.trim();
+    if source.is_empty() {
+        return Err(RpcError::invalid_params("source must not be empty"));
+    }
+    Ok(source.to_owned())
+}
+
 async fn handle_session_append_notice(
     state: Arc<BridgeState>,
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: SessionAppendNoticeParams = parse_params(params)?;
-    let source = p.source.trim().to_string();
-    if source.is_empty() {
-        return Err(RpcError::invalid_params("source must not be empty"));
-    }
+    let source = context_source(&p.source)?;
     let sessions = sessions_service(&state)?;
     let session = require_session(&sessions, &p.session_id)?;
     let seq = session.append_returning_seq(SessionEvent::ContextNotice {

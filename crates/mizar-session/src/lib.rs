@@ -1436,14 +1436,13 @@ fn project_history_page_from_indices(
     let mut all = Vec::with_capacity(page.len());
     for &idx in page {
         let entry = &log[idx];
-        if let Some((message, source, metadata)) =
+        if let Some((message, metadata)) =
             project_entry_for_history(log, entry, pruned_map, segments_override)
         {
             all.push(HistoryMessage {
                 seq: entry.seq,
                 ts: entry.ts,
                 message,
-                source,
                 metadata,
             });
         }
@@ -1555,17 +1554,10 @@ fn project_entry_for_history(
     entry: &SessionEntry,
     pruned_map: &HashMap<u64, String>,
     segments_override: Option<&[SegmentMeta]>,
-) -> Option<(Message, Option<String>, Option<serde_json::Value>)> {
-    // Bridge v2 history carries the notice source separately from the user-shaped body.
-    let message = match project_entry_message(log, entry, pruned_map, segments_override)? {
-        Message::Context {
-            content, images, ..
-        } => Message::user_with_images(content, images),
-        message => message,
-    };
-    let (source, metadata) = match &entry.event {
-        SessionEvent::User { metadata, .. } => (None, metadata.clone()),
-        SessionEvent::ContextNotice { source, .. } => (Some(source.clone()), None),
+) -> Option<(Message, Option<serde_json::Value>)> {
+    let message = project_entry_message(log, entry, pruned_map, segments_override)?;
+    let metadata = match &entry.event {
+        SessionEvent::User { metadata, .. } => metadata.clone(),
         SessionEvent::Handoff {
             meta,
             next_step,
@@ -1573,19 +1565,16 @@ fn project_entry_for_history(
             tokens_after,
             digest,
             ..
-        } => (
-            Some("handoff".to_owned()),
-            Some(serde_json::json!({
-                "handoff": meta,
-                "digest": digest,
-                "nextStep": next_step,
-                "tokensBefore": tokens_before,
-                "tokensAfter": tokens_after,
-            })),
-        ),
-        _ => (None, None),
+        } => Some(serde_json::json!({
+            "handoff": meta,
+            "digest": digest,
+            "nextStep": next_step,
+            "tokensBefore": tokens_before,
+            "tokensAfter": tokens_after,
+        })),
+        _ => None,
     };
-    Some((message, source, metadata))
+    Some((message, metadata))
 }
 
 // Older logs and concurrent notice injection can interleave context with a tool batch.
