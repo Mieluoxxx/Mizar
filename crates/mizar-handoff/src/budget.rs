@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use mizar_llm::{ContentBlock, ImageAttachment, Message};
-use mizar_session::{Session, SessionEntry, SessionEvent};
+use mizar_session::{SegmentMeta, Session, SessionEntry, SessionEvent};
 
 use crate::HandoffConfig;
 
@@ -116,6 +116,10 @@ pub fn estimate_message_tokens(msg: &Message) -> u64 {
 }
 
 pub fn estimate_entry_tokens(entry: &SessionEntry) -> u64 {
+    estimate_entry_with_segments(entry, &[])
+}
+
+fn estimate_entry_with_segments(entry: &SessionEntry, segments: &[SegmentMeta]) -> u64 {
     let base = 8u64;
     match &entry.event {
         SessionEvent::ContextNotice {
@@ -157,7 +161,7 @@ pub fn estimate_entry_tokens(entry: &SessionEntry) -> u64 {
                 summary,
                 next_step.as_deref(),
                 digest,
-                std::slice::from_ref(meta),
+                segments,
             );
             base + estimate_context_tokens("handoff", &rendered, &[])
         }
@@ -209,6 +213,7 @@ pub fn estimate_session_context_tokens(
 
 pub(crate) fn estimate_with_overhead(session: &Session, overhead: impl FnOnce() -> u64) -> u64 {
     let history = || {
+        let segments = session.list_segments();
         session.with_visible_projection(|log, visible, pruned, mutation_seq, _| {
             let anchor = visible
                 .iter()
@@ -224,7 +229,17 @@ pub(crate) fn estimate_with_overhead(session: &Session, overhead: impl FnOnce() 
                 });
             let (start, base) = anchor.unwrap_or_default();
             let kept = visible[start..].iter().map(|&i| &log[i]);
-            let tokens = estimate_projected_tokens(kept, pruned, base);
+            let tokens = kept.fold(base, |total, entry| {
+                let cost = match &entry.event {
+                    SessionEvent::Handoff { meta, .. }
+                        if segments.last().is_some_and(|last| last.id == meta.id) =>
+                    {
+                        estimate_entry_with_segments(entry, &segments)
+                    }
+                    _ => estimate_entry_tokens_with_pruned(entry, pruned),
+                };
+                total.saturating_add(cost)
+            });
             (tokens, anchor.is_some(), log.last().map_or(0, |e| e.seq))
         })
     };
@@ -242,14 +257,4 @@ pub(crate) fn estimate_with_overhead(session: &Session, overhead: impl FnOnce() 
     } else {
         tokens.saturating_add(overhead)
     }
-}
-
-pub(crate) fn estimate_projected_tokens<'a>(
-    entries: impl Iterator<Item = &'a SessionEntry>,
-    pruned_map: &HashMap<u64, String>,
-    base: u64,
-) -> u64 {
-    entries.fold(base, |total, entry| {
-        total.saturating_add(estimate_entry_tokens_with_pruned(entry, pruned_map))
-    })
 }

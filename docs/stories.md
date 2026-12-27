@@ -525,9 +525,9 @@ Computer Use 在真实终端中启用写日志的 Hook 并使用 `minimal` 工�
   4. 在 `mizar bridge --mock` 与本地 Anthropic Messages 模拟端点中对包含两段交接（如先 IdleSeal `seg-001`、再 `session.compact` 生成 `seg-002`，且 `seg-001` 内含一条 `!!` 本地命令 `exclude_from_context: true`、一条普通 `!` 命令与一个带外置图片引用的用户消息）的会话验证：`handoff.start` / `handoff.progress` / `handoff.end` 推送顺序（含 Anthropic 非流式 `content_block_start` 直出完整 `tool_use.input` 而无 `input_json_delta` 路径）、扩展后的 `handoff.set_config` 参数（含 `enabled: false` 时停用自动/手动交接且主对话本身不暴露 `handoff` 工具）、驻留态与 `session.unload` 后冷读态下的 `session.history`、`session.list_segments` 与 `session.read_segment`（`default` / `tools` / `full`）。
 - **验收**：
   1. `session.compact` 复刻热缓存前缀并发送强制 `handoff` 工具选择，落盘 `SessionEvent::Handoff`（含 `seg-001`、标题、标签与 `HandoffDigest`）并按序推送 `handoff.start` / `handoff.progress` / `handoff.end`（即使 Anthropic Messages 端点在 `content_block_start` 直出完整 `tool_use.input` 且未发 `input_json_delta` 时仍准确上报 `handoff.progress`）。
-  2. 主会话 `tools` 列表不包含 `handoff`（`codemode` 的 `onlyMode` 下也不保留 `handoff`），模型无法主动误调 `handoff`；上下文触达 `softTriggerRatio`（75%）且存在未封存对话条目时，步前直接发起带外 `handoff` 请求（`trigger: "auto-budget"`），落盘 `Handoff` 后下步上下文包含 `<mizar-segments>` 目录且无悬空 `tool_call`。
+  2. 主会话 `tools` 列表不包含 `handoff`（`codemode` 的 `onlyMode` 下也不保留 `handoff`），模型无法主动误调 `handoff`；上下文触达 `softTriggerRatio`（75%）且存在未封存对话条目时，步前直接发起带外 `handoff` 请求（`trigger: "auto-budget"`），落盘 `Handoff` 后下步上下文的 `<context-notice source="handoff">` 内包含转义后的 `&lt;mizar-segments&gt;` 目录且无悬空 `tool_call`。
   3. `read("session://current#index")` 与 `#seg-001` 绕过 `sealed_up_to_seq` 返回完整章节内容且不污染 `FileGuardTracker`，且在 `default` / `tools` / `full` 三个级别下均不泄露 `!!`（`exclude_from_context: true`）本地命令与输出（普通 `!` 命令仍正常可见）；跨会话 URI 被拒绝；HTTP 400 溢出时 0-LLM 立即生成 `emergency` 交接单并重试成功。
-  4. 闲置 ≥ 60 分钟且剪枝后可封存旧段 ≥ 20K tokens 时，在新用户输入落盘前按最近真实模型/工具活动边界自动 0-LLM 封存为 `seg-001`（`kind: "idle"`、`trigger: "auto-idle"`），首个 LLM 请求零冷 prefill 旧历史，只含 `<mizar-handoff kind="idle">`（无旧 `pinned_inputs`、含 `<mizar-digest>` 与末条助手结论）、尚未发给模型的尾部本地 `!` 命令输出（通过 `first_kept_seq` 保留在可见窗口且不计入封存 `seq_end` / digest）、本轮 `<available_skills>` / `/skill`、新 `User` 与 `<environment_context>`，`read("session://current#seg-001")` 可完整回读原段；闲置 < 60 分钟、可封存旧段 < 20K tokens（即使工作区长 `AGENTS.md` 或系统提示使整请求 > 20K）或进入 `step >= 2` 的长耗时工具均不触发自动封段。
+  4. 闲置 ≥ 60 分钟且剪枝后可封存旧段 ≥ 20K tokens 时，在新用户输入落盘前按最近真实模型/工具活动边界自动 0-LLM 封存为 `seg-001`（`kind: "idle"`、`trigger: "auto-idle"`），首个 LLM 请求零冷 prefill 旧历史，只含来源为 `handoff` 的上下文（其中 `mizar-handoff` 的 kind 为 idle，标签已转义，无旧 `pinned_inputs`，含 `mizar-digest` 与末条助手结论）、尚未发给模型的尾部本地 `!` 命令输出（通过 `first_kept_seq` 保留在可见窗口且不计入封存 `seq_end` / digest）、本轮 `<available_skills>` / `/skill`、新 `User` 与 `<environment_context>`，`read("session://current#seg-001")` 可完整回读原段；闲置 < 60 分钟、可封存旧段 < 20K tokens（即使工作区长 `AGENTS.md` 或系统提示使整请求 > 20K）或进入 `step >= 2` 的长耗时工具均不触发自动封段。
   5. `session.unload` 后冷读 `session.history` 仍完整保留 `seg-001` 与 `seg-002` 两段 `<mizar-segments>` 目录，且 `Handoff` 消息的 `metadata` 同时携带结构化 `handoff`（`SegmentMeta`）与 `digest`（`HandoffDigest`）；无论会话驻留或卸载后，`session.list_segments` 复用索引返回目录、`session.read_segment` 按章节范围只读回读且跳过图片 blob 解码，不重新占用写锁；`handoff.set_config` 支持 `enabled`、`maxContextTokens` 与剪枝策略读写，且 `enabled: false` 时停用自动/手动交接。
 
 ### S32a. 封存快照与边界同锁，并发追加不静默丢失（独立 Agent）
@@ -559,9 +559,10 @@ Computer Use 在真实终端中启用写日志的 Hook 并使用 `minimal` 工�
 
 | 操作 | 可观察结果 |
 | --- | --- |
-| 令同一条助手消息先发起两个并行读取，再发起一个串行工具调用。重复一次，在后续批次开始前取消回合并恢复。 | 同一组工具结果按调用顺序连续出现，包括取消或恢复时补齐的结果。已完成工具的附加通知只出现一次，位于整组结果之后。 |
+| 令同一条助手消息先发起两个并行读取，再发起一个串行工具调用。用 `job list` 作为串行批次。再分别取消回合、在后续批次期间强杀 Bridge 并恢复。 | 日志与历史按实际顺序保留结果和附加通知。模型请求中同一组工具结果按调用顺序连续出现，包括取消或恢复时补齐的结果。已完成工具的附加通知只出现一次，位于整组结果之后。 |
 | 用三步预算运行多步任务，再恢复一轮中断的任务。 | 最后一次工具机会、预算耗尽、恢复提醒按协议映射为原位运行时指令。降级时只有一层提醒标签，顶部系统提示不因这些提醒改变。 |
-| 执行 `session.compact` 并传入含结束标签的 `focus`，再触发一次自动预算压缩。 | 手动关注点只出现在独立的 `compact-focus` 上下文中，标签已转义。两种压缩的控制指令都不含用户提供的文本，仍强制选择 `handoff`。 |
+| 执行 `session.compact` 并传入含结束标签的 `focus`，再触发一次自动预算压缩。 | 手动关注点只出现在独立的 `compact-focus` 上下文中，标签已转义。两种压缩的控制指令都不含用户提供的文本，仍强制选择 `handoff`。连续多次交接后，`tokensAfter` 计入完整目录、来源、转义开销和保留的输入。 |
+| 首次输入即触发预算阈值，再在已有一轮完整对话的会话中发送带图片的新请求，分别触发步前交接和溢出恢复。 | 没有可封存的旧工作时跳过交接。否则只封存旧工作，原始用户输入与图片在主请求中各出现一次，旧用户请求不会被当作新输入重放。 |
 | 将 Chat Completions 的 `compat.runtimeInstructionMode` 依次设为 `tagged`、`developer` 和 `system`，并切换 Responses 的 `supportsDeveloperRole`。 | 同一条运行时提醒按有效配置投影，不复用旧角色。关闭 Responses 的 developer 支持后提醒降级为带标签文本，增量工具改用顶层声明。普通通知不会随开关提升权限。 |
 
 ## S33. Unix 作业控制挂起恢复与子进程控制终端隔离（Agent + Computer Use）

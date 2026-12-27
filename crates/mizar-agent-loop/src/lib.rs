@@ -21,8 +21,8 @@ use mizar_session::{
 };
 use mizar_system_prompt::SystemPromptContextExt;
 use mizar_tools::{
-    ToolContextNote, ToolExecution, ToolExecutionMode, ToolResult, ToolRuntime, ToolUpdate,
-    ToolUpdateCallback, ToolsContextExt,
+    ToolExecution, ToolExecutionMode, ToolResult, ToolRuntime, ToolUpdate, ToolUpdateCallback,
+    ToolsContextExt,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -992,12 +992,6 @@ fn flush_interrupted_assistant(
             replay: None,
             usage,
         });
-    }
-}
-
-fn append_tool_notes(session: &Arc<Session>, notes: Vec<ToolContextNote>) {
-    for note in notes {
-        session.append(SessionEvent::context_notice(note.source, note.text));
     }
 }
 
@@ -3442,13 +3436,10 @@ impl AgentLoop {
 
             let mut yielded = false;
             let mut step_outcomes = Vec::with_capacity(calls.len());
-            // One assistant message can span several execution batches. Keep all its tool replies together.
-            let mut notes = Vec::new();
             let batches = partition_tool_batches(&tools, calls);
             for (batch_idx, batch) in batches.iter().enumerate() {
                 if cancel.is_cancelled() {
                     self.cancel_pending_tool_calls(&session, &batches[batch_idx..]);
-                    append_tool_notes(&session, notes);
                     lease.close_step_window();
                     let err = AgentError::Llm(LlmError::cancelled());
                     turn_guard.set_progress(
@@ -3465,7 +3456,6 @@ impl AgentLoop {
                         &tools,
                         &declared_names,
                         batch,
-                        &mut notes,
                         turn,
                         step,
                         &cancel,
@@ -3474,7 +3464,6 @@ impl AgentLoop {
                 yielded |= batch_yielded;
                 step_outcomes.extend(batch_outcomes);
             }
-            append_tool_notes(&session, notes);
 
             let _ = self
                 .ctx
@@ -3735,7 +3724,7 @@ impl AgentLoop {
         call: &ToolCall,
         result: ToolResult,
         duration_ms: Option<u64>,
-    ) -> Vec<ToolContextNote> {
+    ) {
         self.ctx.emit(
             EVENT_AGENT_TOOL_RESULT,
             AgentToolResultEvent {
@@ -3770,7 +3759,10 @@ impl AgentLoop {
         {
             delivery.confirm();
         }
-        result.additional_contexts
+        // Persist before starting another batch. Session projection groups the tool replies.
+        for note in result.additional_contexts {
+            session.append(SessionEvent::context_notice(note.source, note.text));
+        }
     }
 
     fn cancel_pending_tool_calls(&self, session: &Arc<Session>, batches: &[Vec<ToolCall>]) {
@@ -3792,7 +3784,6 @@ impl AgentLoop {
         tools: &Arc<ToolRuntime>,
         declared_names: &HashSet<String>,
         batch: &[ToolCall],
-        notes: &mut Vec<ToolContextNote>,
         turn: u64,
         step: usize,
         cancel: &CancellationToken,
@@ -3920,7 +3911,7 @@ impl AgentLoop {
                     .is_error
                     .then(|| result.content.chars().take(256).collect()),
             });
-            notes.extend(self.record_tool_result(session, call, result, Some(duration_ms)));
+            self.record_tool_result(session, call, result, Some(duration_ms));
         }
         (yielded, outcomes)
     }
