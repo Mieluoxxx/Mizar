@@ -72,10 +72,23 @@ pub fn estimate_image_tokens(image: &ImageAttachment) -> u64 {
     }
 }
 
+fn estimate_context_tokens(source: &str, content: &str, images: &[ImageAttachment]) -> u64 {
+    estimate_text_tokens(&Message::tagged_context(source, content))
+        + images.iter().map(estimate_image_tokens).sum::<u64>()
+}
+
 pub fn estimate_message_tokens(msg: &Message) -> u64 {
     let base = 8u64;
     match msg {
         Message::System { content } => base + estimate_text_tokens(content),
+        Message::Developer { content } => {
+            base + estimate_text_tokens(&Message::tagged_instruction(content))
+        }
+        Message::Context {
+            source,
+            content,
+            images,
+        } => base + estimate_context_tokens(source, content, images),
         Message::User { content, images } => {
             let img_tokens: u64 = images.iter().map(estimate_image_tokens).sum();
             base + estimate_text_tokens(content) + img_tokens
@@ -105,8 +118,12 @@ pub fn estimate_message_tokens(msg: &Message) -> u64 {
 pub fn estimate_entry_tokens(entry: &SessionEntry) -> u64 {
     let base = 8u64;
     match &entry.event {
-        SessionEvent::User { text, images, .. }
-        | SessionEvent::ContextNotice { text, images, .. } => {
+        SessionEvent::ContextNotice {
+            source,
+            text,
+            images,
+        } => base + estimate_context_tokens(source, text, images),
+        SessionEvent::User { text, images, .. } => {
             let img_tokens: u64 = images.iter().map(estimate_image_tokens).sum();
             base + estimate_text_tokens(text) + img_tokens
         }

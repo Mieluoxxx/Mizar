@@ -171,7 +171,7 @@ impl TurnHistory {
             }
             for &idx in &indices[self.projected..] {
                 if let Some(message) = project_entry_message(log, &log[idx], pruned, None) {
-                    self.messages.push(message.into());
+                    push_model_message(&mut self.messages, message, AsRef::as_ref);
                 }
             }
             self.projected = indices.len();
@@ -1463,8 +1463,16 @@ fn project_entry_message(
     segments_override: Option<&[SegmentMeta]>,
 ) -> Option<Message> {
     match &entry.event {
-        SessionEvent::User { text, images, .. }
-        | SessionEvent::ContextNotice { text, images, .. } => Some(Message::User {
+        SessionEvent::ContextNotice {
+            source,
+            text,
+            images,
+        } => Some(Message::Context {
+            source: source.clone(),
+            content: text.clone(),
+            images: images.clone(),
+        }),
+        SessionEvent::User { text, images, .. } => Some(Message::User {
             content: text.clone(),
             images: images.clone(),
         }),
@@ -1551,7 +1559,13 @@ fn project_entry_for_history(
     pruned_map: &HashMap<u64, String>,
     segments_override: Option<&[SegmentMeta]>,
 ) -> Option<(Message, Option<String>, Option<serde_json::Value>)> {
-    let message = project_entry_message(log, entry, pruned_map, segments_override)?;
+    // Bridge v2 history carries the notice source separately from the user-shaped body.
+    let message = match &entry.event {
+        SessionEvent::ContextNotice { text, images, .. } => {
+            Message::user_with_images(text, images.clone())
+        }
+        _ => project_entry_message(log, entry, pruned_map, segments_override)?,
+    };
     let (source, metadata) = match &entry.event {
         SessionEvent::User { metadata, .. } => (None, metadata.clone()),
         SessionEvent::ContextNotice { source, .. } => (Some(source.clone()), None),
@@ -1577,6 +1591,24 @@ fn project_entry_for_history(
     Some((message, source, metadata))
 }
 
+// Older logs and concurrent notice injection can interleave context with a tool batch.
+// Move only the result in the model view. History and stored sequence numbers stay intact.
+fn push_model_message<T: From<Message>>(
+    messages: &mut Vec<T>,
+    message: Message,
+    view: impl Fn(&T) -> &Message,
+) {
+    if matches!(message, Message::Tool { .. }) {
+        let mut index = messages.len();
+        while index > 0 && matches!(view(&messages[index - 1]), Message::Context { .. }) {
+            index -= 1;
+        }
+        messages.insert(index, message.into());
+    } else {
+        messages.push(message.into());
+    }
+}
+
 fn project_messages(
     log: &[SessionEntry],
     indices: &[usize],
@@ -1585,7 +1617,7 @@ fn project_messages(
     let mut messages = Vec::with_capacity(indices.len());
     for &idx in indices {
         if let Some(message) = project_entry_message(log, &log[idx], pruned_map, None) {
-            messages.push(message);
+            push_model_message(&mut messages, message, |m| m);
         }
     }
     messages

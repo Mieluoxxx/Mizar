@@ -81,6 +81,20 @@ fn wire_message(role: &str, blocks: Vec<Value>) -> Value {
 
 fn user_blocks(message: &Message) -> Vec<Value> {
     match message {
+        Message::Developer { content } => vec![json!({
+            "type": "text",
+            "text": Message::tagged_instruction(content),
+        })],
+        Message::Context {
+            source,
+            content,
+            images,
+        } => {
+            let mut blocks = Vec::with_capacity(images.len() + 1);
+            blocks.push(json!({"type":"text", "text":Message::tagged_context(source, content)}));
+            blocks.extend(images.iter().map(image_block));
+            blocks
+        }
         Message::User { content, images } => {
             let mut blocks: Vec<_> = images.iter().map(image_block).collect();
             if images.is_empty() || !content.is_empty() {
@@ -228,7 +242,10 @@ fn request_parts(
     for msg in &options.messages {
         match msg.as_ref() {
             Message::System { .. } => {}
-            Message::User { .. } | Message::Tool { .. } => {
+            Message::User { .. }
+            | Message::Developer { .. }
+            | Message::Context { .. }
+            | Message::Tool { .. } => {
                 if let Message::Tool {
                     is_error: true,
                     images,
@@ -238,7 +255,7 @@ fn request_parts(
                     if options.supports_images != Some(false) {
                         error_images.extend(images.iter().map(image_block));
                     }
-                } else if matches!(msg.as_ref(), Message::User { .. }) {
+                } else if !matches!(msg.as_ref(), Message::Tool { .. }) {
                     for image in error_images.drain(..) {
                         user.push(image);
                     }

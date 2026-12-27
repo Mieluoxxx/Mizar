@@ -42,9 +42,19 @@ pub enum MaxTokensField {
     MaxCompletionTokens,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RuntimeInstructionMode {
+    #[default]
+    Tagged,
+    Developer,
+    System,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CompletionsCompat {
+    pub runtime_instruction_mode: RuntimeInstructionMode,
     pub thinking_format: ThinkingFormat,
     pub max_tokens_field: MaxTokensField,
     pub include_usage: bool,
@@ -117,20 +127,42 @@ impl CompletionsConfig {
 }
 
 pub fn to_wire(message: &Message, provider: &str, model: &str) -> Value {
+    to_wire_with_mode(message, provider, model, RuntimeInstructionMode::default())
+}
+
+fn user_message(content: &str, images: &[ImageAttachment]) -> Value {
+    if images.is_empty() {
+        return json!({ "role": "user", "content": content });
+    }
+    let mut parts = Vec::with_capacity(images.len() + 1);
+    if !content.is_empty() {
+        parts.push(json!({ "type": "text", "text": content }));
+    }
+    parts.extend(images.iter().map(image_block));
+    user_parts(parts)
+}
+
+fn to_wire_with_mode(
+    message: &Message,
+    provider: &str,
+    model: &str,
+    mode: RuntimeInstructionMode,
+) -> Value {
     match message {
         Message::System { content } => json!({ "role": "system", "content": content }),
-        Message::User { content, images } => {
-            if images.is_empty() {
-                json!({ "role": "user", "content": content })
-            } else {
-                let mut parts = Vec::with_capacity(images.len() + 1);
-                if !content.is_empty() {
-                    parts.push(json!({ "type": "text", "text": content }));
-                }
-                parts.extend(images.iter().map(image_block));
-                user_parts(parts)
+        Message::Developer { content } => match mode {
+            RuntimeInstructionMode::Tagged => {
+                user_message(&Message::tagged_instruction(content), &[])
             }
-        }
+            RuntimeInstructionMode::Developer => json!({ "role": "developer", "content": content }),
+            RuntimeInstructionMode::System => json!({ "role": "system", "content": content }),
+        },
+        Message::Context {
+            source,
+            content,
+            images,
+        } => user_message(&Message::tagged_context(source, content), images),
+        Message::User { content, images } => user_message(content, images),
         Message::Tool {
             content,
             tool_call_id,
@@ -264,7 +296,14 @@ fn request_parts(
                 &config.provider,
                 model,
                 options,
-                |message| vec![to_wire(message, &config.provider, model)],
+                |message| {
+                    vec![to_wire_with_mode(
+                        message,
+                        &config.provider,
+                        model,
+                        config.compat.runtime_instruction_mode,
+                    )]
+                },
             );
             if options.supports_images != Some(false)
                 && let Message::Tool { images, .. } = msg.as_ref()
