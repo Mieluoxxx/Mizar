@@ -79,7 +79,7 @@
 
 前置：本地构建、空工作区和独立 MIZAR_HOME。执行以下操作并同时记录进程退出码、stdout 与 stderr。
 
-1. 核对 `--help`、`exec --help`、`bridge --protocol-version`。根不列出 exec 专属选项，桥接返回 2.0。非 TTY 裸启动、未知位置参数、非法主题、错误工作区、`update --version -f`、`install-tools --bad`、同时传 -c 和 -s、exec 传 -r 均退出 2；离线下 `update --version=1.2.3 --check` 进入更新逻辑而非解析失败。
+1. 核对 `--help`、`exec --help`、`bridge --protocol-version`。根不列出 exec 专属选项，桥接返回 3.0。非 TTY 裸启动、未知位置参数、非法主题、错误工作区、`update --version -f`、`install-tools --bad`、同时传 -c 和 -s、exec 传 -r 均退出 2；离线下 `update --version=1.2.3 --check` 进入更新逻辑而非解析失败。
 2. 运行 `mizar e --mock --output-format json hello`，再分别加入未知参数、缺失的 prompt 文件、无效路由。stdout 始终能整体 JSON.parse 成一个 result，exit_code 等于进程状态。换 --ndjson 后每行可单独解析且只有一个末行 result。
 3. 分别管道输入、强制 -、提示词叠加管道；核对 JSONL，叠加时只有管道部分带 stdin 标签，管道内技能手势不展开。非法 UTF-8 和超过 8 MiB 返回 2。保持管道未关闭，超时返回 124，分别发 HUP、INT、TERM 返回 129、130、143 且 trace 可读；第二次信号立即退出。提前关闭事件流读端，静默退出 141。
 
@@ -281,12 +281,12 @@
 
 | 操作 | 可观测结果 |
 | --- | --- |
-| 分别运行 `mizar bridge --protocol-version`、`mizar bridge --version` 与 `mizar bridge --help`。 | `--protocol-version` 仅向 stdout 输出 `2.0` 并以退出码 0 退出；`--version` 输出 `mizar <version>`；`--help` 列出桥接选项并退出 0。 |
-| 启动 `mizar bridge --isolated --mock --sessions-dir none`，检查首帧并依次调用 `runtime.info`、`session.create`、`prompt.set_section`、`tools.register`、`tools.list`。 | stdout 每行均为合法 JSON-RPC 2.0 帧（所有内部日志仅出现在 stderr）；首帧为 `bridge.ready` 通知，含 `protocolVersion == "2.0"`、`mockMode == true`、`activeProvider == "mock"`；首帧与 `runtime.info` 均含 `toolsMode == "none"`；`runtime.info` 同含 `protocolVersion == "2.0"`、`bridgeVersion` 与完整工具清单；注册的动态工具立即出现在 `tools.list` 中。 |
+| 分别运行 `mizar bridge --protocol-version`、`mizar bridge --version` 与 `mizar bridge --help`。 | `--protocol-version` 仅向 stdout 输出 `3.0` 并以退出码 0 退出；`--version` 输出 `mizar <version>`；`--help` 列出桥接选项并退出 0。 |
+| 启动 `mizar bridge --isolated --mock --sessions-dir none`，检查首帧并依次调用 `runtime.info`、`session.create`、`prompt.set_section`、`tools.register`、`tools.list`。 | stdout 每行均为合法 JSON-RPC 2.0 帧（所有内部日志仅出现在 stderr）；首帧为 `bridge.ready` 通知，含 `protocolVersion == "3.0"`、`mockMode == true`、`activeProvider == "mock"`；首帧与 `runtime.info` 均含 `toolsMode == "none"`；`runtime.info` 同含 `protocolVersion == "3.0"`、`bridgeVersion` 与完整工具清单；注册的动态工具立即出现在 `tools.list` 中。 |
 | 通过 TS SDK 连接提供模型元数据及用量的本地回放端点，读取 `runtime.info`、`llm.complete` 与 `tools.list` 的结果。 | 模型的 `contextWindow`、`maxTokens`、`reasoningEfforts` 和用量的 `inputTokens`、`outputTokens`、`totalTokens`、`cacheReadTokens`、`cacheWriteTokens`、`reasoningTokens` 与回放值一致。工具命名空间的 `description`、`instructions` 可为 `null`。 |
 | 通过 `tools.register` 注册一个宿主动态工具并启用 `tools.set_session_active`，向本地回放端点（或 mock 会话）发送 `turn.run` 触发该工具调用，在 `tool.invoke` 反向请求到达时由宿主返回工具结果，再中途测试一次 `turn.cancel`。 | 模型调用动态工具时 Mizar 经 stdout 发出 `tool.invoke` 反向 RPC 请求，收到宿主响应后继续推理并连续推送 `agent.*` 流式事件与最终 `agent.turn_end`；`turn.cancel` 命中在途回合返回 `cancelled: true` 并收敛终止。 |
 | 在空闲态分别通过发送 `runtime.shutdown` RPC、关闭子进程 stdin（EOF）以及发送 `SIGTERM` 终止三个独立 `mizar bridge` 实例。 | `runtime.shutdown` 返回 `{"ok": true}` 后再退出，进程以退出码 0 干净结束；EOF 与 `SIGTERM` 均取消在途任务、释放 MCP/Cordis 资源并在数秒内优雅退出。 |
-| 使用 `@mizar/sdk`（`MizarClient` 与 `mizar-sdk` CLI）连接本地或缓存二进制，注册自定义工具并向带 `U+2028`/`U+2029` 的模型输出或常规会话发起 `runTurnAndWait`，再分别执行正常 `stop()` 与对子进程发送 `SIGKILL` 模拟崩溃。 | `MizarClient.start()` 校验 `protocolVersion` 主版本为 `2`，且 `bridgeVersion` 与 SDK 发布版本一致；`agent.text_delta` 中含 `U+2028`/`U+2029` 时 NDJSON 帧不破碎；主动 `stop()` 退出不触发 `onUnexpectedExit`；`SIGKILL` 崩溃时立即触发 `onUnexpectedExit` 并使挂起的 `runTurnAndWait()` 及时 reject。 |
+| 使用 `@mizar/sdk`（`MizarClient` 与 `mizar-sdk` CLI）连接本地或缓存二进制，注册自定义工具并向带 `U+2028`/`U+2029` 的模型输出或常规会话发起 `runTurnAndWait`，再分别执行正常 `stop()` 与对子进程发送 `SIGKILL` 模拟崩溃。 | `MizarClient.start()` 校验 `protocolVersion` 主版本为 `3`，且 `bridgeVersion` 与 SDK 发布版本一致；`agent.text_delta` 中含 `U+2028`/`U+2029` 时 NDJSON 帧不破碎；主动 `stop()` 退出不触发 `onUnexpectedExit`；`SIGKILL` 崩溃时立即触发 `onUnexpectedExit` 并使挂起的 `runTurnAndWait()` 及时 reject。 |
 | 将 `MIZAR_BIN` 指向协议相同、补丁版本不同的 Bridge。订阅 `bridge.ready` 和 `onAny` 后启动，换成匹配版本后用同一客户端重试，查询插件并停止。 | 首次启动报错列出两个版本，没有就绪通知和残留子进程。重试后可调用 `pluginsStatus()`，停止后 `ready` 为 `null`。 |
 
 ## S17. 文档站昼夜切换（Computer Use）
@@ -338,7 +338,7 @@
 | 以 `--tools-mode coding` 启动桥接，创建两会话并通过 `session.configure` 分别绑定独立 `cwd`、`restrictToWorkspace: true`、`extraDirs`、`env` 与 `secretEnv`（含 `>= 4` 字符长密钥与 `< 4` 字符短值）；在会话内执行 `bash` / `read` 并触发 `tool.emit_update` 与错误返回，随后热更新 `session.configure`。 | 两会话内置工具各自在独立 `cwd` 运行；`restrictToWorkspace` 拦截越界路径但放行 `extraDirs`；`bash` 子进程可正常读取 `env` / `secretEnv`，但所有工具输出、`structuredContent`、`details`、`agent.tool_update.preview`、`errorDetail` 与磁盘 JSONL 中长密钥均被替换为 `[secret:<KEY>]`，`< 4` 字符短值不被误伤，且 `session.configure` 响应仅回显 `secretEnvKeys` 不回显明文。 |
 | 对会话调用 `session.set_tool_policy({ disable: ["bash", "write"] })`，随后动态 `tools.register` 注册一个新的默认激活工具再查看当前会话工具声明。 | `bash` / `write` 被禁用，但后续热注册的新工具仍自动对当前会话生效，不被旧白名单误盖。 |
 | 会话运行中调用 `session.unload`，回合结束后再次调用 `session.unload`；随后由另一进程写入同会话或在本进程冷读 `session.history`、再发起新 `turn.run`。 | 活跃期间 `session.unload` 返回 `-32006` 拒绝；空闲时返回 `{ unloaded: true }` 并立即释放 OS 内核 `flock` 写锁；卸载后 `session.history` 通过只读冷读返回完整消息且不重新占用内存/写锁；后续 `turn.run` 从磁盘自动恢复历史与持久化 `cwd`。 |
-| 携带 `metadata` 调用 `turn.run`，并调用 `session.append_notice` 追加合成上下文，再使用 `beforeSeq` / `limit` / `ifVersion` 查询 `session.history`。 | `User.metadata` 落盘并在 `session.history` 原样返回但不发给 LLM；`ContextNotice` 携带 `seq` 与 `source`；分页正确返回 `oldestSeq` 与 `hasMore`，未变更时 `ifVersion` 返回 `{ unchanged: true }`。 |
+| 携带 `metadata` 调用 `turn.run`，并调用 `session.append_notice` 追加合成上下文，再使用 `beforeSeq` / `limit` / `ifVersion` 查询 `session.history`。 | `User.metadata` 落盘并在 `session.history` 原样返回但不发给 LLM；`ContextNotice` 返回 `role: "context"`、`seq` 与 `source`；分页正确返回 `oldestSeq` 与 `hasMore`，未变更时 `ifVersion` 返回 `{ unchanged: true }`。 |
 | 在会话空闲与活跃两种状态下分别调用 `turn.steer`，并在动态工具的 `tool.invoke` 响应中返回 `yieldTurn: true`。 | 空闲时 `turn.steer` 返回 `{ accepted: false, reason: "idle" }`；活跃时返回 `{ accepted: true }` 且在步边界（含纯文本末步收尾前）原子消费绝不丢失；工具返回 `yieldTurn: true` 后写完本步工具结果即以 `reason: "yielded"` 结束回合，不再发送额外模型请求。 |
 | 调用无会话 `llm.complete`、以及 `session.context_pressure` 与 `handoff.set_config`。 | `llm.complete` 返回 `{ text, usage, provider, model }` 且不创建任何会话；`session.context_pressure` 返回准确 token 估算与窗口指标；`handoff.set_config` 热更新全局阈值并立即反映在后续 `session.context_pressure` 中。 |
 
@@ -883,6 +883,8 @@ flowchart TD
 ## S54. `mizar bridge` + `@mizar/sdk` 全量扩展 RPC 与事件（独立 Agent）
 
 独立 Agent 在 Linux 用 SDK 的 `binaryPath` 指向暂时无执行权限的二进制。首次启动收到 `EACCES` 后恢复执行权限，直接在同一实例重试，确认可完成一轮 mock 对话并正常停止。
+
+独立 Agent 用新版 SDK 连接 Bridge v2，确认启动时报告协议主版本不匹配。再连接 v3，加载包含真人输入、通知、Bash 输出和交接摘要的旧 JSONL 会话。分别在已加载、卸载及重启后用 `session.history` 分页读取，核对真人输入为 `user`，其余三类为 `context`，且来源分别为原始来源、`bash-execution` 和 `handoff`。图片和交接元数据保持完整，旧版冷历史的 `ifVersion` 不应命中。用 `llm.complete` 发送带来源的 `context`，确认可以调用；空来源或 `developer` 角色应返回 `-32602`。
 
 - **前置**：隔离 `MIZAR_HOME` 与临时工作区，准备一个可握手的最小 stdio MCP 脚本与含 `plugin.json` / `hooks.json` 的项目插件。
 - **操作**：

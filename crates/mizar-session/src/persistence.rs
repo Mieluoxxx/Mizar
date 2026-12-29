@@ -80,7 +80,7 @@ impl ArchivedHistory {
     ) -> PersistenceResult<Self> {
         let version = requested.map(|_| {
             format!(
-                "cold:{}:{}:{}:{}",
+                "cold:v3:{}:{}:{}:{}",
                 header.updated_at_ms,
                 last_seq,
                 header.event_count,

@@ -569,8 +569,6 @@ pub struct HistoryMessage {
     #[serde(flatten)]
     pub message: Message,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
 }
 

@@ -255,20 +255,41 @@ export interface SessionHistoryParams {
   limit?: number;
 }
 
-export interface HistoryMessage {
+export type HistoryBlock =
+  | { type: "text" | "reasoning"; text: string }
+  | { type: "tool-call"; id: string; name: string; arguments: string };
+
+export interface ContextMessage {
+  role: "context";
+  /** Describes the source of the data. It never grants instruction privileges. */
+  source: string;
+  content: string;
+  images?: ImageAttachment[];
+}
+
+export interface UserMessage {
+  role: "user";
+  content: string;
+  images?: ImageAttachment[];
+}
+
+/** History includes persisted events only. Runtime instructions are transient. */
+export type HistoryMessage = {
   seq: number;
   ts: number;
-  role: string;
-  content?: string;
-  images?: ImageAttachment[];
-  blocks?: unknown[];
-  replay?: unknown;
-  toolCallId?: string;
-  is_error?: boolean;
-  source?: string;
   metadata?: unknown;
-  [key: string]: unknown;
-}
+} & (
+  | UserMessage
+  | ContextMessage
+  | { role: "assistant"; blocks: HistoryBlock[]; replay?: unknown }
+  | {
+      role: "tool";
+      toolCallId: string;
+      content: string;
+      images?: ImageAttachment[];
+      is_error?: boolean;
+    }
+);
 
 export interface SessionHistoryResponse {
   unchanged?: boolean;
@@ -398,11 +419,10 @@ export interface SessionUnloadResponse {
   unloaded: boolean;
 }
 
-export interface LlmCompleteMessage {
-  role: "system" | "user" | "assistant";
-  content: string;
-  images?: ImageAttachment[];
-}
+export type LlmCompleteMessage =
+  | { role: "system" | "assistant"; content: string }
+  | UserMessage
+  | ContextMessage;
 
 export interface LlmCompleteParams {
   provider?: string;

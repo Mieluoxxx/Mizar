@@ -13,7 +13,7 @@ use crate::rpc::{RpcError, RpcPeer, rpc_params};
 use crate::runtime::start_runtime;
 pub use crate::runtime::{BridgeCliConfig, BridgeToolsMode};
 
-pub const BRIDGE_PROTOCOL_VERSION: &str = "2.0";
+pub const BRIDGE_PROTOCOL_VERSION: &str = "3.0";
 
 pub fn bridge_version() -> &'static str {
     option_env!("MIZAR_VERSION")
