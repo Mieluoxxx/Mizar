@@ -35,8 +35,10 @@ pub fn is_skill_name(name: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SkillSource {
+    ProjectMizar,
     ProjectAgents,
     Custom,
+    UserMizar,
     UserAgents,
     Bundled,
     Runtime,
@@ -46,8 +48,10 @@ pub enum SkillSource {
 impl SkillSource {
     pub fn as_str(&self) -> &str {
         match self {
+            Self::ProjectMizar => "project-mizar",
             Self::ProjectAgents => "project-agents",
             Self::Custom => "custom",
+            Self::UserMizar => "user-mizar",
             Self::UserAgents => "user-agents",
             Self::Bundled => "bundled",
             Self::Runtime => "runtime",
