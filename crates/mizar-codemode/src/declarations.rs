@@ -24,11 +24,12 @@ pub fn to_codemode_identifier(name: &str) -> String {
 
 pub fn prepare_codemode_loadout(loadout: &ToolLoadout, only_mode: bool) -> ToolLoadoutChanges {
     let mut changes = ToolLoadoutChanges::default();
-    let read_only = loadout
-        .callable
-        .iter()
-        .all(|t| t.namespace.is_none() && t.annotations.read_only);
-    let mut rules = if loadout.callable.is_empty() {
+    let read_only = loadout.explicit_local_only
+        && loadout
+            .callable
+            .iter()
+            .all(|t| t.namespace.is_none() && t.annotations.read_only);
+    let mut rules = if read_only && loadout.callable.is_empty() {
         vec!["Use await api() to check which tools are available before batching independent calls with Promise.allSettled.".into()]
     } else if read_only {
         changes.descriptions.insert(

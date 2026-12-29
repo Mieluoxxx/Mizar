@@ -904,6 +904,8 @@ flowchart TD
 | 在父会话开放 `codemode`、`read`、`grep`、`bash` 和 `write`，通过 `subagent.spawn` 查询两个文件。 | 子代理只声明 `read`、`grep` 和 `codemode`。只读提示引导批量筛选。一次脚本读取两个文件，只返回两条标记。 |
 | 打开 `codemode.onlyMode` 后用 `subagent.send` 追问。查看 `api()`、`ALL_TOOLS` 并尝试调用写工具、Shell、子代理和连接中的 MCP 服务。 | 只声明 `codemode`，沙箱只列出 `read`、`grep`。越权调用均被拒绝，不等待 MCP 连接，不创建文件。 |
 | 让子代理输出 11 KiB 文本，再从父会话排除 `codemode` 和 `grep` 后继续追问。 | 超长结果提示在内存中截断，没有归档路径。下一轮只有 `read`，可正常读取文件。 |
+| 父会话用显式白名单授权一个 MCP 工具和 Codemode，执行 `mcp.reload(waitReady: false)`，在慢握手期间查询已授权命名空间，再调用工具。 | 查询等待握手并返回已授权工具，实际调用仍校验当前权限。只读子会话的 `api()` 不列出该命名空间。 |
+| 用默认策略仅启用本地只读工具和 Codemode，分别在间接 MCP 握手前后记录模型请求。 | Codemode 描述和系统提示词保持相同，握手完成后 `api()` 能发现新工具。 |
 
 ## S55. `/settings` 分页签、`defaultModel`、三类热开关与隔离重载（Computer Use + Agent）
 
