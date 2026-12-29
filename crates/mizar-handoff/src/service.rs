@@ -64,6 +64,48 @@ struct SealScope {
 }
 
 impl SealScope {
+    fn pending_start(log: &[SessionEntry], work: &[usize]) -> usize {
+        // Resume reuses TurnStart, so its user input and attachments remain pending.
+        let turn_start = log
+            .iter()
+            .rposition(|entry| {
+                matches!(
+                    entry.event,
+                    SessionEvent::Trace {
+                        detail: SessionTraceEvent::TurnStart { .. }
+                    }
+                )
+            })
+            .unwrap_or(0);
+        for (i, &idx) in work.iter().enumerate().rev() {
+            match log[idx].event {
+                SessionEvent::Assistant { .. } | SessionEvent::ToolResult { .. } => return i + 1,
+                SessionEvent::User { .. } if idx < turn_start => {
+                    // Superseded input includes file mentions up to TurnEnd. Preserve
+                    // inter-turn notices, and err on the side of keeping the suffix
+                    // when an interrupted log has no matching end.
+                    for (offset, entry) in log[idx + 1..turn_start].iter().enumerate() {
+                        match entry.event {
+                            SessionEvent::Trace {
+                                detail: SessionTraceEvent::TurnEnd { .. },
+                            } => {
+                                let end = idx + 1 + offset;
+                                return work.partition_point(|&j| j < end);
+                            }
+                            SessionEvent::Trace {
+                                detail: SessionTraceEvent::TurnStart { .. },
+                            } => break,
+                            _ => {}
+                        }
+                    }
+                    return i + 1;
+                }
+                _ => {}
+            }
+        }
+        0
+    }
+
     fn capture(session: &Session, trigger: HandoffTrigger) -> Self {
         session.with_visible_projection(|log, visible, pruned, _, next_seq| {
             let (previous_digest, work) = match visible.split_first() {
@@ -73,33 +115,10 @@ impl SealScope {
                 },
                 None => (HandoffDigest::default(), visible),
             };
-            // A pre-step or overflow handoff may run after input was recorded but
-            // before the main model has seen it. Keep the entire unsent suffix,
-            // including attached files, images and steering inputs, in the live view.
-            // Resume reuses TurnStart. Only a newer turn supersedes an unanswered
-            // user entry. Notices and local commands after that entry may still be
-            // unsent, including images appended before the new turn started.
             let pending_start = if trigger == HandoffTrigger::Manual {
                 work.len()
             } else {
-                let turn_start = log
-                    .iter()
-                    .rposition(|entry| {
-                        matches!(
-                            entry.event,
-                            SessionEvent::Trace {
-                                detail: SessionTraceEvent::TurnStart { .. }
-                            }
-                        )
-                    })
-                    .unwrap_or(0);
-                work.iter()
-                    .rposition(|&idx| match log[idx].event {
-                        SessionEvent::Assistant { .. } | SessionEvent::ToolResult { .. } => true,
-                        SessionEvent::User { .. } => idx < turn_start,
-                        _ => false,
-                    })
-                    .map_or(0, |i| i + 1)
+                Self::pending_start(log, work)
             };
             let split = if work[pending_start..]
                 .iter()
