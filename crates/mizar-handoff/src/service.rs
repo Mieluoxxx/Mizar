@@ -76,18 +76,9 @@ impl SealScope {
             // A pre-step or overflow handoff may run after input was recorded but
             // before the main model has seen it. Keep the entire unsent suffix,
             // including attached files, images and steering inputs, in the live view.
-            let after_activity = work
-                .iter()
-                .rposition(|&idx| {
-                    matches!(
-                        log[idx].event,
-                        SessionEvent::Assistant { .. } | SessionEvent::ToolResult { .. }
-                    )
-                })
-                .map_or(0, |i| i + 1);
-            // A failed turn can end without any assistant activity. A new turn
-            // supersedes that input, while resume reuses the original TurnStart.
-            // Explicit /compact runs between turns and may seal failed input too.
+            // Resume reuses TurnStart. Only a newer turn supersedes an unanswered
+            // user entry. Notices and local commands after that entry may still be
+            // unsent, including images appended before the new turn started.
             let pending_start = if trigger == HandoffTrigger::Manual {
                 work.len()
             } else {
@@ -101,8 +92,14 @@ impl SealScope {
                             }
                         )
                     })
-                    .map_or(0, |i| work.partition_point(|&idx| idx <= i));
-                after_activity.max(turn_start)
+                    .unwrap_or(0);
+                work.iter()
+                    .rposition(|&idx| match log[idx].event {
+                        SessionEvent::Assistant { .. } | SessionEvent::ToolResult { .. } => true,
+                        SessionEvent::User { .. } => idx < turn_start,
+                        _ => false,
+                    })
+                    .map_or(0, |i| i + 1)
             };
             let split = if work[pending_start..]
                 .iter()
