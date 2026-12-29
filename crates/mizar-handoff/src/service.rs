@@ -64,7 +64,7 @@ struct SealScope {
 }
 
 impl SealScope {
-    fn capture(session: &Session) -> Self {
+    fn capture(session: &Session, trigger: HandoffTrigger) -> Self {
         session.with_visible_projection(|log, visible, pruned, _, next_seq| {
             let (previous_digest, work) = match visible.split_first() {
                 Some((&idx, rest)) => match &log[idx].event {
@@ -85,12 +85,30 @@ impl SealScope {
                     )
                 })
                 .map_or(0, |i| i + 1);
-            let pending = &work[after_activity..];
-            let split = if pending
+            // A failed turn can end without any assistant activity. A new turn
+            // supersedes that input, while resume reuses the original TurnStart.
+            // Explicit /compact runs between turns and may seal failed input too.
+            let pending_start = if trigger == HandoffTrigger::Manual {
+                work.len()
+            } else {
+                let turn_start = log
+                    .iter()
+                    .rposition(|entry| {
+                        matches!(
+                            entry.event,
+                            SessionEvent::Trace {
+                                detail: SessionTraceEvent::TurnStart { .. }
+                            }
+                        )
+                    })
+                    .map_or(0, |i| work.partition_point(|&idx| idx <= i));
+                after_activity.max(turn_start)
+            };
+            let split = if work[pending_start..]
                 .iter()
                 .any(|&idx| matches!(log[idx].event, SessionEvent::User { .. }))
             {
-                after_activity
+                pending_start
             } else {
                 work.len()
             };
@@ -352,11 +370,15 @@ impl HandoffRuntime {
     ) -> Result<HandoffReport, HandoffError> {
         let cfg = self.config();
         if !cfg.enabled {
-            return Ok(HandoffReport::skipped("handoff is disabled"));
+            let report = HandoffReport::skipped("handoff is disabled");
+            self.emit_end_event(&session.id, &report);
+            return Ok(report);
         }
         let _lock = self.try_lock_session(&session.id)?;
 
         if cancel.is_cancelled() {
+            let report = HandoffReport::skipped("handoff cancelled before start");
+            self.emit_end_event(&session.id, &report);
             return Err(HandoffError::Llm(LlmError::cancelled()));
         }
 
@@ -406,12 +428,16 @@ impl HandoffRuntime {
         budget: ContextBudget,
         cancel: &CancellationToken,
     ) -> Result<HandoffReport, HandoffError> {
-        let scope = SealScope::capture(session);
+        let scope = SealScope::capture(session, trigger);
         if scope.entries.is_empty() {
-            return Ok(HandoffReport {
+            let report = HandoffReport {
                 trigger,
                 ..HandoffReport::skipped("no unsealed conversation turns to handoff")
-            });
+            };
+            if trigger == HandoffTrigger::Manual {
+                self.emit_end_event(&session.id, &report);
+            }
+            return Ok(report);
         }
 
         let tokens_before = self.estimated_tokens(session);
@@ -955,7 +981,7 @@ impl HandoffRuntime {
         );
         let report = self.commit_seal(
             session,
-            SealScope::capture(session),
+            SealScope::capture(session, trigger),
             trigger,
             tokens_before,
             Err(reason),

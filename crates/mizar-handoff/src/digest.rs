@@ -185,8 +185,13 @@ pub fn build_emergency_handoff_payload(
             digest.commands_run.len()
         ));
     }
+    let continuation = if digest.pinned_inputs.is_empty() {
+        "follow the next user message"
+    } else {
+        "continue fulfilling the pinned user request"
+    };
     let next_step = Some(format!(
-        "Review <mizar-digest> (and read \"session://current#{segment_id}\" if exact earlier details are needed), then continue fulfilling the pinned user request."
+        "Review <mizar-digest> (and read \"session://current#{segment_id}\" if exact earlier details are needed), then {continuation}."
     ));
 
     (title, tags, summary, next_step)
