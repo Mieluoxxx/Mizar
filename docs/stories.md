@@ -204,7 +204,7 @@
 ### S11a. 发布目标与 Apple Silicon 构建（Agent）
 
 - 在 Mini 上对同一已合入 `main` 的版本标签连续构建两次，检查 `lipo -archs` 仅返回 `arm64`，校验和与解包后的 `--version` 均正确。版本与清单不匹配、SHA 不一致、工作树有改动或可用空间低于 25 GiB 时停止构建。
-- 在发版时检查 Release 包含 macOS ARM64、Linux x86_64、Linux ARM64、SDK、安装脚本和对应校验和。手动派发 Release 工作流时使用 GitHub 托管的 macOS 构建。普通 PR 不派发 Mini 任务。
+- 在发版时检查 Release 包含 macOS ARM64、Linux x86_64、Linux ARM64、SDK、安装脚本和对应校验和。从目标标签手动派发 Release 时使用 GitHub 托管的 macOS 构建，npm 来源证明对应标签提交。从 main 派发或输入其他标签时，工作流在构建前失败。普通 PR 不派发 Mini 任务。
 - 在 Intel Mac 上检查安装脚本、SDK 下载与 `mizar update` 给出不支持预编译包的提示，不请求不存在的资源。Apple Silicon 上从 Rosetta shell 启动安装脚本仍选原生 ARM64。Linux 两种架构使用原有安装包。
 
 ## S12. 搜索工具安装、镜像回退与按需补齐（Agent + Computer Use）

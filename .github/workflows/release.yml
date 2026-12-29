@@ -49,6 +49,12 @@ jobs:
             exit 1
           fi
 
+          # npm provenance uses the workflow event ref and SHA, even after a custom checkout.
+          if [[ "$GITHUB_REF" != "refs/tags/$tag" ]]; then
+            echo "Run Release on refs/tags/$tag with the same tag input." >&2
+            exit 1
+          fi
+
           version="${tag#v}"
           prerelease="false"
           if [[ "$version" == *-* ]]; then
@@ -87,6 +93,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ needs.prepare.outputs.tag }}
+
+      - name: Verify release source matches workflow commit
+        run: |
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+            echo "Release tag no longer matches the workflow commit." >&2
+            exit 1
+          fi
 
       - name: Collect Apple Silicon package from Mini
         if: env.MINI == 'true'
@@ -165,6 +178,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ needs.prepare.outputs.tag }}
+
+      - name: Verify release source matches workflow commit
+        run: |
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+            echo "Release tag no longer matches the workflow commit." >&2
+            exit 1
+          fi
 
       - name: Download build artifacts
         uses: actions/download-artifact@v8
