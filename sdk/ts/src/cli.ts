@@ -7,7 +7,7 @@ import {
 
 function printHelp(): void {
   console.log(`mizar-sdk ${MIZAR_SDK_VERSION}
-Manage the Mizar bridge binary used by @mizar/sdk
+Manage the Mizar bridge binary used by @moguw/mizar-sdk
 
 Usage:
   mizar-sdk install [OPTIONS]

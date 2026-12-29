@@ -218,8 +218,8 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'Bridge, SDK & ACP',
         },
         description: {
-          zh: 'mizar bridge（53 RPC / 25 事件）、零依赖 @mizar/sdk 与原生 ACP v2（mizar acp）完整集成指南。',
-          en: 'Complete integration guide for mizar bridge (53 RPCs / 25 events), zero-dependency @mizar/sdk, and native ACP v2 (mizar acp).',
+          zh: 'mizar bridge（53 RPC / 25 事件）、零依赖 @moguw/mizar-sdk 与原生 ACP v2（mizar acp）完整集成指南。',
+          en: 'Complete integration guide for mizar bridge (53 RPCs / 25 events), zero-dependency @moguw/mizar-sdk, and native ACP v2 (mizar acp).',
         },
       },
     ],

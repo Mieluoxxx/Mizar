@@ -20,7 +20,7 @@ shasum -a 256 -c mizar-v0.4.4-aarch64-apple-darwin.tar.gz.sha256
 
 Mini 向对应的草稿上传 ARM64 安装包。GitHub 的 Ubuntu 作业等候最多 30 分钟，下载并核对附件摘要，再与两个 Linux 包、SDK、安装器和校验文件一起发布。工作流结束后，Mini 不再响应该运行编号。Mini 没有注册为通用 Actions Runner。
 
-如果 Mini 离线或等待超时，先确认原工作流已经结束，在 GitHub Actions 的 **Release → Run workflow** 选择 `main`，填写同一个标签。手动运行使用 GitHub 托管的 macOS。将仓库变量改为 `github` 后，后续推送标签也会改用托管构建。不要对已发布的旧版本重新运行发布流程。
+如果 Mini 离线或等待超时，先确认原工作流已经结束，用同一个标签重新派发工作流。将 `TAG` 设为原版本标签后运行 `gh workflow run release.yml --ref "$TAG" -f tag="$TAG"`。工作流引用和输入必须指向同一标签，构建和发布检出的提交必须与工作流 SHA 一致，以保证 npm 来源证明准确。手动运行使用 GitHub 托管的 macOS。将仓库变量改为 `github` 后，后续推送标签也会改用托管构建。不要对已发布的旧版本重新运行发布流程。
 
 ## 部署和维护
 

@@ -17,7 +17,7 @@ Mizar 的 Cordis 插件是 **Rust 编译期 Crate 插件**（不加载 `.so` / `
 | :--- | :--- | :--- |
 | 接入外部 API / 数据库 / 现有工具服务 | **MCP Server**（`mcp.json`） | 否 |
 | 封装领域工作流、规范或提示词剧本 | **Skill**（`SKILL.md`） | 否 |
-| 外部桌面端 / Node / Python 宿主注册自定义工具回调 | **`mizar bridge` + `@mizar/sdk`**（`tools.register` / `tool.invoke`） | 否 |
+| 外部桌面端 / Node / Python 宿主注册自定义工具回调 | **`mizar bridge` + `@moguw/mizar-sdk`**（`tools.register` / `tool.invoke`） | 否 |
 | 拦截工具管线、注入动态系统提示词、监听 Agent 步进、新增进程内共享服务、定制审批或观测逻辑 | **原生 Cordis 插件（本文）** | 是 |
 
 ---
