@@ -675,6 +675,7 @@ async fn handle_session_append_notice(
     let sessions = sessions_service(&state)?;
     let session = require_session(&sessions, &p.session_id)?;
     let seq = session.append_returning_seq(SessionEvent::ContextNotice {
+        format: mizar_llm::ContextFormat::Notice,
         source,
         text: p.text,
         images: p.images,

@@ -648,6 +648,7 @@ where
 
                 if !notice_sections.is_empty() || !result.images.is_empty() {
                     ev.session.append(SessionEvent::ContextNotice {
+                        format: mizar_llm::ContextFormat::Notice,
                         source: FILE_MENTIONS_SOURCE.to_string(),
                         text: notice_sections.join("\n\n"),
                         images: result.images,

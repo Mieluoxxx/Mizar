@@ -1503,7 +1503,7 @@ fn tool_call_diagnostic(
         .with_ctx("callId", call.id.clone())
 }
 
-const RESUME_INTERRUPTED_REMINDER: &str = "<system-reminder>当前回合因意外中断已由运行时恢复，沿用原 turn 与已提交的工具结果；中断时尚未完成的内容未写入上下文。请直接从现有进度继续完成原任务，避免重复执行有副作用的操作（如写入/修改文件、变更命令、外部请求等）；若无法确认某项操作在中断前是否已生效，请先通过只读方式核实当前状态，再决定是否重试。</system-reminder>";
+const RESUME_INTERRUPTED_REMINDER: &str = "当前回合因意外中断已由运行时恢复，沿用原 turn 与已提交的工具结果；中断时尚未完成的内容未写入上下文。请直接从现有进度继续完成原任务，避免重复执行有副作用的操作（如写入/修改文件、变更命令、外部请求等）；若无法确认某项操作在中断前是否已生效，请先通过只读方式核实当前状态，再决定是否重试。";
 
 pub struct AgentLoop {
     ctx: Context,
@@ -3105,12 +3105,17 @@ impl AgentLoop {
                 );
                 messages.extend_from_slice(history.messages());
                 if is_resume && steps_executed == 1 {
-                    messages.push(Message::user(RESUME_INTERRUPTED_REMINDER).into());
+                    messages.push(Message::developer(RESUME_INTERRUPTED_REMINDER).into());
                 }
                 if landing {
-                    messages.push(Message::user("<system-reminder>预算已到，停止工具调用。请输出可续跑的阶段性交接总结：已完成、当前停点、未尽事项及下一步。</system-reminder>").into());
+                    messages.push(Message::developer("预算已到，停止工具调用。请输出可续跑的阶段性交接总结：已完成、当前停点、未尽事项及下一步。").into());
                 } else if max_steps.is_some_and(|limit| limit >= 3 && requests == limit - 1) {
-                    messages.push(Message::user("<system-reminder>这是本轮最后一次可调用工具的机会。请合并必要调用，下一步只能总结。</system-reminder>").into());
+                    messages.push(
+                        Message::developer(
+                            "这是本轮最后一次可调用工具的机会。请合并必要调用，下一步只能总结。",
+                        )
+                        .into(),
+                    );
                 }
                 let effective_tool_choice = if landing {
                     Some(mizar_llm::ToolChoice::None)
@@ -3636,6 +3641,7 @@ impl AgentLoop {
             ),
             MessageSource::Plugin { kind, .. } => {
                 session.append(SessionEvent::ContextNotice {
+                    format: mizar_llm::ContextFormat::Notice,
                     source: kind.clone(),
                     text: msg.text,
                     images: msg.images,

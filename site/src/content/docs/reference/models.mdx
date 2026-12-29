@@ -1,11 +1,11 @@
 ---
 title: 模型与兼容参数
-description: 内置提供方探测顺序、models.json 字段规范、三类协议适配器、全部 18 项 compat 兼容开关及常用配置模板。
+description: 内置提供方探测顺序、models.json 字段规范、三类协议适配器、全部 19 项 compat 兼容开关及常用配置模板。
 group: reference
 order: 9
 ---
 
-`mizar-llm-router` 将 `~/.mizar/models.json`（及项目 `.mizar/models.json`）、环境变量与命令行参数统一映射到三类协议适配器：`openai-completions`、`openai-responses` 与 `anthropic-messages`（离线演示可显式传入 `--mock`）。基础写法示例见 [配置](/reference/config/)，本页汇总完整字段与全部 18 项兼容开关。
+`mizar-llm-router` 将 `~/.mizar/models.json`（及项目 `.mizar/models.json`）、环境变量与命令行参数统一映射到三类协议适配器：`openai-completions`、`openai-responses` 与 `anthropic-messages`（离线演示可显式传入 `--mock`）。基础写法示例见 [配置](/reference/config/)，本页汇总完整字段与全部 19 项兼容开关。
 
 ## 内置提供方与路由探测
 
@@ -44,7 +44,7 @@ order: 9
 | `authHeader` | `boolean` | 设为 `true` 时强制使用 `Authorization: Bearer` 鉴权头 |
 | `thinkingBudgetTokens` | `number` | Anthropic 推理思考预算 Token 数 |
 | `headers` | `Record<string, string>` | 附加自定义 HTTP 请求头 |
-| `compat` | `CompatConfig` | 提供方级兼容开关（见下节 18 项） |
+| `compat` | `CompatConfig` | 提供方级兼容开关（见下节 19 项） |
 | `models` | `RouterModelConfig[]` | 模型目录列表 |
 | `modelOverrides` | `Record<string, ModelOverride>` | 按模型 ID 增量覆盖 `models` 中的字段与 `compat` |
 
@@ -66,11 +66,11 @@ order: 9
 | `cost` | `object` | 计费单价：`input`、`output`、`cacheRead`、`cacheWrite` 及分段 `tiers` |
 | `promptCache` | `{ short?: number, long?: number }` | 缓存保留策略提示 |
 | `samplingParams` / `samplingParamsByThinkingLevel` | `object` | 静态或按思考档位区分的采样参数（如 `temperature`、`top_p`） |
-| `headers` / `compat` | `object` | 单模型覆写请求头或下方 18 项兼容开关 |
+| `headers` / `compat` | `object` | 单模型覆写请求头或下方 19 项兼容开关 |
 
 </div>
 
-## 全部 18 项 `compat` 兼容开关
+## 全部 19 项 `compat` 兼容开关
 
 面对中转网关或私有推理引擎（OneAPI、LiteLLM、vLLM、Ollama、Azure 等）的参数差异，可在 `provider.compat` 或 `model.compat` 中按需微调：
 
@@ -90,7 +90,9 @@ order: 9
 
 </div>
 
-### OpenAI Completions 专属（3 项）
+三种协议都将上下文通知保留在对话原位，通过带来源标签的用户内容发送。运行时指令的角色设置不会提升普通通知的权限。Anthropic Messages 另用独立的带标签文本块传递运行时指令。两类消息都不会追加到顶部静态系统提示中。
+
+### OpenAI Completions 专属（4 项）
 
 <div data-table-nowrap="first-column">
 
@@ -99,6 +101,7 @@ order: 9
 | 8 | `thinkingFormat` | `string` | 思考字段格式：`"none"` \| `"deepseek"` \| `"openai"` \| `"openrouter"` \| `"qwen"` |
 | 9 | `maxTokensField` | `string` | 输出上限字段名：`"max_tokens"` 或 `"max_completion_tokens"` |
 | 10 | `supportsUsageInStreaming` | `boolean` | 流式请求是否附带 `stream_options: { include_usage: true }` |
+| 11 | `runtimeInstructionMode` | `string` | 可信运行时指令默认使用 `"tagged"`（带标签文本）。仅在网关允许对话中途使用对应角色时选择 `"developer"` 或 `"system"`。 |
 
 </div>
 
@@ -108,14 +111,14 @@ order: 9
 
 | # | 字段 | 类型 | 适用协议与作用 |
 | :--- | :--- | :--- | :--- |
-| 11 | `supportsDeveloperRole` | `boolean` | Responses（默认 `true`）：系统提示词作为 `developer` 内联到 `input[0]`；设 `false` 降级为 `system` |
-| 12 | `useTopLevelInstructions` | `boolean` | Responses（默认 `false`）：仅网关强制要求顶层 `instructions` 字段时设为 `true` |
-| 13 | `supportsStore` | `boolean` | Responses：是否显式发送 `store: false`（设 `false` 省略） |
-| 14 | `supportsStrictMode` | `boolean` | Responses / Tools（默认 `false`）：是否在工具声明中附带 `strict: true` |
-| 15 | `supportsConfigurationUpdate` | `boolean` | Responses（默认 `false`）：固定初始推理等级，后续变更以 `configuration_update` 追加 |
-| 16 | `supportsAdditionalTools` | `boolean` | Responses（默认 `false`）：在输入中以 `additional_tools` 分批声明工具（仅网关支持时开启） |
-| 17 | `forceAdaptiveThinking` | `boolean` | Anthropic：强制按自适应思考模式提交参数 |
-| 18 | `supportsCacheControlOnTools` | `boolean` | Anthropic：是否在最后一个工具声明上写入 `cache_control` 断点 |
+| 12 | `supportsDeveloperRole` | `boolean` | Responses 默认以 `developer` 发送内联的系统提示和运行时指令。设为 `false` 后，内联提示使用 `system`，运行时指令使用带标签的文本。 |
+| 13 | `useTopLevelInstructions` | `boolean` | Responses（默认 `false`）：仅网关强制要求顶层 `instructions` 字段时设为 `true` |
+| 14 | `supportsStore` | `boolean` | Responses：是否显式发送 `store: false`（设 `false` 省略） |
+| 15 | `supportsStrictMode` | `boolean` | Responses / Tools（默认 `false`）：是否在工具声明中附带 `strict: true` |
+| 16 | `supportsConfigurationUpdate` | `boolean` | Responses（默认 `false`）：固定初始推理等级，后续变更以 `configuration_update` 追加 |
+| 17 | `supportsAdditionalTools` | `boolean` | Responses 默认关闭。仅当网关支持增量工具且 `supportsDeveloperRole` 为 `true` 时生效，否则使用顶层 `tools`。 |
+| 18 | `forceAdaptiveThinking` | `boolean` | Anthropic：强制按自适应思考模式提交参数 |
+| 19 | `supportsCacheControlOnTools` | `boolean` | Anthropic：是否在最后一个工具声明上写入 `cache_control` 断点 |
 
 </div>
 

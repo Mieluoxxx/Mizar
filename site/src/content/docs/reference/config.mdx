@@ -85,7 +85,7 @@ Mizar 采用严格 JSON（`serde_json`）读取配置文件：会自动剥离 UT
 - **协议适配器（`api`）**：支持 `openai-completions`、`openai-responses` 与 `anthropic-messages`。
 - **密钥语法（`apiKey`）**：支持环境变量引用（`$VAR` / `${VAR}`）、启动期命令读取系统钥匙串（`!shell command`）或字面量（也可改用 `apiKeyEnv` 指定环境变量名）。
 - **默认选中与切换**：在 `settings.json` 中通过 `defaultProvider` / `defaultModel` 固定默认路由，或在 TUI 内随时按 `Ctrl+L` / `/model` 切换已声明的供应商与模型。
-- **深度兼容微调**：若第三方代理存在字段差异，可在提供方或单模型上设置 `compat` 与 `modelOverrides`；全部字段与 18 项 `CompatConfig` 开关见 [模型与兼容参数](/reference/models/)。
+- **深度兼容微调**：若第三方代理存在字段差异，可在提供方或单模型上设置 `compat` 与 `modelOverrides`；全部字段与 19 项 `CompatConfig` 开关见 [模型与兼容参数](/reference/models/)。
 
 ## `~/.mizar/` 与 `.mizar/` 可自定义目录全景
 
@@ -94,7 +94,7 @@ Mizar 支持在个人全局目录（默认 `~/.mizar`，可通过 `MIZAR_HOME` �
 | 路径 | 作用域 | 用途 |
 | :--- | :--- | :--- |
 | `settings.json` | 全局 + 项目 | 默认模型、思考强度、工具集、Handoff、Codemode、UI 与 `disabledPlugins` |
-| `models.json` | 全局 + 项目 | 自定义模型路由、第三方兼容网关与 18 项 `compat` 协议开关 |
+| `models.json` | 全局 + 项目 | 自定义模型路由、第三方兼容网关与 19 项 `compat` 协议开关 |
 | `mcp.json` | 全局 + 项目 | Stdio / Streamable HTTP MCP 服务与按工具粒度的 `toolExposure` 暴露策略 |
 | `SOUL.md` | 全局 / 项目覆写 | 独立身份与人格指令文件（不受超大项目 `AGENTS.md` 挤占） |
 | `prompt/<id>.md` | 全局（叠加内置） | 按模型 ID 边界前缀最长匹配注入的高权重特化提示词（如 `deepseek.md`、`deepseek-flash.md`） |
