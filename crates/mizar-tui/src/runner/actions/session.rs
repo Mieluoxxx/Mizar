@@ -46,7 +46,6 @@ pub async fn resume_session_into_app(
     *active_sid.write().unwrap() = next.id.clone();
 
     crate::runner::apply_selection(ctx, config, app, &sessions, &next, true);
-    app.revisions.bump_welcome();
 
     app.restore_session_view(project_resume_view(&next));
     let next_id = next.id.clone();
@@ -237,7 +236,6 @@ impl ActionCtx<'_> {
     pub(super) fn rename_session(&mut self, new_title: String) {
         if self.active_session.set_title(new_title.clone()) {
             self.app.session_title = self.active_session.header().title;
-            self.app.revisions.bump_welcome();
             self.app.set_flash(ui_format!(
                 "✓ 会话标题已重命名为：{new_title}",
                 "Renamed session: {new_title}"

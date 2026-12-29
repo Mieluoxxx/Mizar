@@ -189,15 +189,15 @@ fn build_tool_header_base_spans(
         ),
         Span::styled(
             name.to_string(),
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("({fitted_args})"),
-            Style::default().fg(theme.text_muted),
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
         ),
     ];
+    if !fitted_args.is_empty() {
+        spans.push(Span::styled(
+            format!("  {fitted_args}"),
+            Style::default().fg(theme.text_muted),
+        ));
+    }
     if let Some(meta) = inline_meta {
         spans.push(Span::styled(
             format!(" · {meta}"),
@@ -496,14 +496,8 @@ pub(super) fn build_tool_lines(
         }
     }
 
-    let detail_count = detail_lines.len();
-    for (idx, rl) in detail_lines.into_iter().enumerate() {
-        let glyph = if idx + 1 == detail_count {
-            "  ╰ "
-        } else {
-            "  │ "
-        };
-        let mut spans = vec![Span::styled(glyph, Style::default().fg(theme.border))];
+    for rl in detail_lines {
+        let mut spans = vec![Span::styled("  ▏ ", Style::default().fg(theme.border))];
         spans.extend(rl.line.spans);
         out.push(RenderedLine {
             diagram: None,

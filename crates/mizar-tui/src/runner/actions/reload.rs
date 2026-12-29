@@ -132,7 +132,6 @@ impl ActionCtx<'_> {
         self.apply_hooks_and_plugins_reload(&loaded, settings_valid, &mut summary, &mut errors)
             .await;
 
-        self.app.revisions.bump_welcome();
         let items =
             crate::runner::build_settings_entries_async(self.ctx, self.app, &self.config.workspace)
                 .await;
@@ -685,7 +684,6 @@ impl ActionCtx<'_> {
         }
         self.app.provider = Some(provider);
         self.app.model = Some(model);
-        self.app.revisions.bump_welcome();
         Ok(ModelRefresh::Applied)
     }
 

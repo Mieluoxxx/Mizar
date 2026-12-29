@@ -9,8 +9,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
 use super::chrome::render_inline_pills;
+use super::reading_column;
 use super::tool_card::{build_tool_lines, compute_tool_group_ctx};
-use super::welcome::cached_welcome_section;
+use super::welcome::render_corner_badge;
 use crate::app::{AppState, AssistantRows, ChatItem, ItemRenderKey, NoticeLevel, truncate_display};
 use crate::emphasis::EmphasisConfig;
 use crate::markdown::{
@@ -26,7 +27,14 @@ use crate::timeline_rail::{
     compute_rail_geometry, render_timeline_rail,
 };
 
-fn prepare_item(app: &mut AppState, idx: usize, width: usize) -> Option<Arc<[RenderedLine]>> {
+const SPEAKER_GUTTER_WIDTH: u16 = 8;
+
+fn prepare_item(
+    app: &mut AppState,
+    idx: usize,
+    width: usize,
+    has_gutter: bool,
+) -> Option<Arc<[RenderedLine]>> {
     let theme = &app.theme;
     let streaming = idx + 1 == app.items.len() && app.is_busy();
     let item = &app.items[idx];
@@ -142,7 +150,7 @@ fn prepare_item(app: &mut AppState, idx: usize, width: usize) -> Option<Arc<[Ren
                 return Some(lines);
             }
             match item {
-                ChatItem::User { text } => build_user_lines(text, width, theme),
+                ChatItem::User { text } => build_user_lines(text, width, has_gutter, theme),
                 ChatItem::ToolCall {
                     id,
                     name,
@@ -172,25 +180,25 @@ fn prepare_item(app: &mut AppState, idx: usize, width: usize) -> Option<Arc<[Ren
     Some(rows)
 }
 
-fn measure_row(app: &mut AppState, idx: usize, width: usize) -> usize {
+fn measure_row(app: &mut AppState, idx: usize, width: usize, has_gutter: bool) -> usize {
     if let Some(height) = app.item_cache.measured_height(idx)
         && !(idx + 1 == app.items.len() && matches!(app.items[idx], ChatItem::Assistant { .. }))
     {
         return height;
     }
-    prepare_item(app, idx, width);
+    prepare_item(app, idx, width, has_gutter);
     app.item_cache.measured_height(idx).unwrap_or_default()
 }
 
-fn sync_item_cache_layout(app: &mut AppState, width_usize: usize, welcome_total_lines: usize) {
+fn sync_item_cache_layout(app: &mut AppState, width_usize: usize, has_gutter: bool) {
     let total_items = app.items.len();
     app.item_cache.configure(
         width_usize,
         app.emphasis,
         app.show_thinking,
         app.verbose_expanded,
+        has_gutter,
     );
-    app.item_cache.welcome_rows = welcome_total_lines;
     for idx in app.item_cache.measured_end()..total_items {
         let estimated = match &app.items[idx] {
             ChatItem::User { text } | ChatItem::Notice { text, .. } => 2 + text.len() / width_usize,
@@ -221,15 +229,14 @@ pub(crate) fn extract_chat_selection(
     end: LogicalPoint,
 ) -> Option<String> {
     let content_area = app.frame.selection_geom.chat_rect?;
+    let has_gutter = app.frame.selection_geom.chat_has_gutter;
     let width = content_area.width;
     if width == 0 {
         return None;
     }
     let width_usize = usize::from(width);
     let max_col = width.saturating_sub(1);
-    let welcome = cached_welcome_section(app, width_usize, usize::from(content_area.height));
-    let welcome_total_lines = welcome.lines.len() + usize::from(!app.items.is_empty());
-    sync_item_cache_layout(app, width_usize, welcome_total_lines);
+    sync_item_cache_layout(app, width_usize, has_gutter);
 
     let mut scratch = Buffer::empty(Rect::new(0, 0, width, 1));
     let mut out = String::new();
@@ -275,38 +282,18 @@ pub(crate) fn extract_chat_selection(
         first_emitted = false;
     };
 
-    if let LogicalRow::ChatWelcome(w0) = start.row
-        && welcome_total_lines > 0
-    {
-        let w_end = match end.row {
-            LogicalRow::ChatWelcome(w1) => w1.min(welcome_total_lines - 1),
-            LogicalRow::ChatItem { .. } => welcome_total_lines - 1,
-            LogicalRow::SidePanel(_) | LogicalRow::Screen(_) => return None,
-        };
-        let empty_rl = RenderedLine::hard(Line::raw(""));
-        for line_idx in w0..=w_end {
-            let rl = welcome.lines.get(line_idx).unwrap_or(&empty_rl);
-            emit_row(LogicalRow::ChatWelcome(line_idx), rl, None);
-        }
-    }
-
     let (item_lo, item_lo_line) = match start.row {
-        LogicalRow::ChatWelcome(_) => (0, 0),
         LogicalRow::ChatItem { item, line } => (item, line),
         LogicalRow::SidePanel(_) | LogicalRow::Screen(_) => return None,
     };
-    let end_item_bound = match end.row {
-        LogicalRow::ChatWelcome(_) => None,
-        LogicalRow::ChatItem { item, line } => Some((item, line)),
+    let (item_hi_raw, item_hi_line) = match end.row {
+        LogicalRow::ChatItem { item, line } => (item, line),
         LogicalRow::SidePanel(_) | LogicalRow::Screen(_) => return None,
     };
-    if let Some((item_hi_raw, item_hi_line)) = end_item_bound
-        && !app.items.is_empty()
-        && item_lo < app.items.len()
-    {
+    if !app.items.is_empty() && item_lo < app.items.len() {
         let item_hi = item_hi_raw.min(app.items.len() - 1);
         for idx in item_lo..=item_hi {
-            let rows = prepare_item(app, idx, width_usize);
+            let rows = prepare_item(app, idx, width_usize, has_gutter);
             let stream = app.item_cache.stream.as_ref();
             let count = rows
                 .as_ref()
@@ -347,27 +334,40 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
         && area.height >= 3
         && user_turn_count >= RAIL_MIN_TURNS;
 
-    let content_w = if reserve_rail {
+    let main_w = if reserve_rail {
         area.width.saturating_sub(RAIL_WIDTH)
     } else {
         area.width
     };
-    let content_area = Rect::new(area.x, area.y, content_w, area.height);
+    let main_area = Rect::new(area.x, area.y, main_w, area.height);
+
+    // 顶部留一行透气并显示低调右上角徽标，与星空欢迎屏保持同位衔接。
+    let top_inset = u16::from(main_area.height >= 5);
+    if top_inset > 0 {
+        render_corner_badge(frame, main_area, &app.theme);
+    }
+
+    let col = reading_column(main_area);
+    let content_area = Rect::new(
+        col.x,
+        main_area.y.saturating_add(top_inset),
+        col.width,
+        main_area.height.saturating_sub(top_inset),
+    );
+    let has_gutter = content_area.x.saturating_sub(main_area.x) >= SPEAKER_GUTTER_WIDTH;
     app.frame.selection_geom.chat_rect = Some(content_area);
+    app.frame.selection_geom.chat_has_gutter = has_gutter;
 
     let width_usize = content_area.width.max(1) as usize;
-
-    let welcome = cached_welcome_section(app, width_usize, usize::from(content_area.height));
-    let welcome_total_lines = welcome.lines.len() + usize::from(total_items > 0);
     let anchor = (!app.viewport.auto_scroll)
         .then(|| app.item_cache.anchor(app.viewport.scroll_from_top))
         .flatten();
-    sync_item_cache_layout(app, width_usize, welcome_total_lines);
+    sync_item_cache_layout(app, width_usize, has_gutter);
     let view = usize::from(content_area.height);
     let mut budget = view + view.min(12);
     if app.viewport.auto_scroll {
         for idx in (0..total_items).rev() {
-            budget = budget.saturating_sub(measure_row(app, idx, width_usize));
+            budget = budget.saturating_sub(measure_row(app, idx, width_usize, has_gutter));
             if budget == 0 {
                 break;
             }
@@ -375,16 +375,13 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
     } else {
         let anchor = anchor.filter(|&(i, _)| i < total_items);
         let (first, within) = anchor.unwrap_or_else(|| {
-            let row = app
-                .viewport
-                .scroll_from_top
-                .saturating_sub(welcome_total_lines);
+            let row = app.viewport.scroll_from_top;
             let idx = app.item_cache.item_at(row);
             (idx, row.saturating_sub(app.item_cache.top(idx)))
         });
         let mut local = within;
         for idx in first..total_items {
-            let actual = measure_row(app, idx, width_usize);
+            let actual = measure_row(app, idx, width_usize, has_gutter);
             if idx == first {
                 local = within.min(actual.saturating_sub(1));
             }
@@ -395,16 +392,14 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
         }
         let mut above = budget.max(4);
         for idx in (0..first).rev() {
-            above = above.saturating_sub(measure_row(app, idx, width_usize));
+            above = above.saturating_sub(measure_row(app, idx, width_usize, has_gutter));
             if above == 0 {
                 break;
             }
         }
-        if anchor.is_some() || app.viewport.scroll_from_top >= welcome_total_lines {
-            app.viewport.scroll_from_top = welcome_total_lines + app.item_cache.top(first) + local;
-        }
+        app.viewport.scroll_from_top = app.item_cache.top(first) + local;
     }
-    let total_lines = welcome_total_lines + app.item_cache.top(total_items);
+    let total_lines = app.item_cache.top(total_items);
     let scroll_top = if app.items.is_empty() && app.viewport.auto_scroll {
         app.viewport.last_viewport_height = content_area.height;
         app.viewport.last_total_lines = total_lines;
@@ -415,19 +410,11 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
     };
     let max_scroll = total_lines.saturating_sub(usize::from(content_area.height));
     if app.features.timeline_rail {
-        let first_below = if scroll_top < welcome_total_lines {
-            0
-        } else {
-            app.item_cache.item_at(scroll_top - welcome_total_lines) + 1
-        };
-        app.frame.timeline_snap = build_timeline_snapshot(
-            &app.user_items,
-            welcome_total_lines,
-            scroll_top,
-            max_scroll,
-            first_below,
-            |i| app.item_cache.top(i),
-        );
+        let first_below = app.item_cache.item_at(scroll_top) + 1;
+        app.frame.timeline_snap =
+            build_timeline_snapshot(&app.user_items, scroll_top, max_scroll, first_below, |i| {
+                app.item_cache.top(i)
+            });
     }
 
     let show_sticky = content_area.height >= 6
@@ -440,14 +427,9 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
             && let ChatItem::User { text } = &app.items[app.user_items[pinned_idx]]
         {
             let sticky_rect = Rect::new(content_area.x, content_area.y, content_area.width, 1);
-            let sticky_bg = if app.theme.card_bg != Color::Reset {
-                app.theme.card_bg
-            } else {
-                Color::DarkGray
-            };
-            buf.set_style(sticky_rect, Style::default().bg(sticky_bg));
+            buf.set_style(sticky_rect, Style::default().bg(app.theme.panel_bg));
             let label = format!(
-                " ↳ Turn #{}: {} ",
+                "↳ Turn #{}: {}",
                 pinned_idx + 1,
                 truncate_display(
                     text.lines().find(|s| !s.trim().is_empty()).unwrap_or(text),
@@ -460,8 +442,7 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
                 label,
                 content_area.width as usize,
                 Style::default()
-                    .fg(app.theme.accent)
-                    .bg(sticky_bg)
+                    .fg(app.theme.text_muted)
                     .add_modifier(Modifier::BOLD),
             );
         }
@@ -476,41 +457,11 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
     let vis_line_end = scroll_top + view_h;
     let mut row_off = sticky_rows;
 
-    if vis_line_start < welcome_total_lines {
-        let empty_rl = RenderedLine::hard(Line::raw(""));
-        for line_idx in vis_line_start..welcome_total_lines.min(vis_line_end) {
-            if row_off >= view_h {
-                break;
-            }
-            let y = content_area.y + row_off as u16;
-            let rl = welcome.lines.get(line_idx).unwrap_or(&empty_rl);
-            let (end, _) = buf.set_line(content_area.x, y, &rl.line, content_area.width);
-            Arc::make_mut(&mut app.frame.link_map).push_line_links(
-                y,
-                content_area.x,
-                content_area.width,
-                0,
-                &rl.links,
-            );
-            app.frame.selection_geom.push_row(
-                SelectionPane::Chat,
-                y,
-                LogicalRow::ChatWelcome(line_idx),
-                content_area.x,
-                end.max(content_area.x + 1),
-                rl.soft_wrapped,
-            );
-            row_off += 1;
-        }
-    }
-
     let show_math = app.image_previews.supports_math()
         && !app.overlay.is_open()
         && app.selection.normalized_bounds().is_none();
-    let first_visible = app
-        .item_cache
-        .item_at(vis_line_start.saturating_sub(welcome_total_lines));
-    let mut item_start = welcome_total_lines + app.item_cache.top(first_visible);
+    let first_visible = app.item_cache.item_at(vis_line_start);
+    let mut item_start = app.item_cache.top(first_visible);
     for idx in first_visible..total_items {
         if item_start >= vis_line_end || row_off >= view_h {
             break;
@@ -519,13 +470,18 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
             .saturating_mul(2)
             .saturating_add(1)
             .min(u32::MAX as usize - 1) as u32;
-        let rows = prepare_item(app, idx, width_usize);
+        let rows = prepare_item(app, idx, width_usize, has_gutter);
         let stream = app.item_cache.stream.as_ref();
         let count = rows
             .as_ref()
             .map_or_else(|| stream.unwrap().len(), |r| r.len());
         let local_start = vis_line_start.saturating_sub(item_start);
         let local_end = count.min(vis_line_end - item_start);
+        let item_kind = match &app.items[idx] {
+            ChatItem::User { .. } => SpeakerGutterKind::User,
+            ChatItem::Assistant { .. } => SpeakerGutterKind::Assistant,
+            _ => SpeakerGutterKind::None,
+        };
         for i in local_start..local_end {
             let (rl, is_reasoning_part) = rows
                 .as_ref()
@@ -546,6 +502,9 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
                 base_scope.saturating_add(1)
             };
             let y = content_area.y + row_off as u16;
+            if has_gutter {
+                paint_speaker_gutter(buf, content_area.x, y, item_kind, i, count, &app.theme);
+            }
             let (end, _) = buf.set_line(content_area.x, y, &rl.line, content_area.width);
             if show_math {
                 for formula in &rl.formulas {
@@ -584,34 +543,21 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
         item_start += count;
     }
 
-    if let Some(chip_line_idx) = welcome.chips_line_idx
-        && chip_line_idx >= scroll_top + sticky_rows
-        && chip_line_idx - scroll_top < view_h
-    {
-        let y = content_area.y + (chip_line_idx - scroll_top) as u16;
-        for chip in &welcome.chip_spans {
-            app.frame.launchpad_hit_rects.push((
-                chip.action.clone(),
-                Rect::new(content_area.x + chip.x_offset, y, chip.width, 1),
-            ));
-        }
-    }
-
     render_formulas(frame, app, content_area, show_math);
 
     if reserve_rail {
         let rail_area = Rect::new(
-            content_area.x + content_area.width,
-            area.y,
+            main_area.x + main_area.width,
+            content_area.y,
             RAIL_WIDTH,
-            area.height,
+            content_area.height,
         );
         let at_bottom = app.viewport.auto_scroll || scroll_top >= max_scroll;
         if let Some(geo) = compute_rail_geometry(rail_area, &app.frame.timeline_snap, at_bottom) {
             app.frame
                 .timeline_snap
                 .save_targets(geo.window_start..geo.window_end, |turn| {
-                    welcome_total_lines + app.item_cache.top(app.user_items[turn])
+                    app.item_cache.top(app.user_items[turn])
                 });
             render_timeline_rail(
                 frame.buffer_mut(),
@@ -622,6 +568,53 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
             );
             app.frame.rail_geo = Some(geo);
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SpeakerGutterKind {
+    None,
+    User,
+    Assistant,
+}
+
+fn paint_speaker_gutter(
+    buf: &mut Buffer,
+    col_x: u16,
+    y: u16,
+    kind: SpeakerGutterKind,
+    line_idx: usize,
+    total_lines: usize,
+    theme: &Theme,
+) {
+    // 末行是项间空行，不画竖条。
+    if line_idx + 1 >= total_lines {
+        return;
+    }
+    let rail_x = col_x.saturating_sub(2);
+    match kind {
+        SpeakerGutterKind::User => {
+            buf.set_string(rail_x, y, "┃", Style::default().fg(theme.accent));
+            if line_idx == 0 {
+                let label = "You";
+                let lx = rail_x.saturating_sub(label.len() as u16 + 1);
+                buf.set_string(lx, y, label, Style::default().fg(theme.text_muted));
+            }
+        }
+        SpeakerGutterKind::Assistant => {
+            if line_idx == 0 {
+                buf.set_string(rail_x, y, "┃", Style::default().fg(theme.border));
+                let label = "Mizar";
+                let lx = rail_x.saturating_sub(label.len() as u16 + 1);
+                buf.set_string(
+                    lx,
+                    y,
+                    label,
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                );
+            }
+        }
+        SpeakerGutterKind::None => {}
     }
 }
 
@@ -677,21 +670,16 @@ fn render_formulas(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, show_m
     app.image_previews.finish_formula_frame();
 }
 
-fn build_user_lines(text: &str, width: usize, theme: &Theme) -> Vec<RenderedLine> {
+fn build_user_lines(
+    text: &str,
+    width: usize,
+    has_gutter: bool,
+    theme: &Theme,
+) -> Vec<RenderedLine> {
     let mut out = Vec::new();
-    let user_style = Style::default().fg(theme.text).bg(theme.user_bg);
-    let image_pill_style = Style::default()
-        .fg(theme.info)
-        .bg(theme.user_bg)
-        .add_modifier(Modifier::BOLD);
-    let prefix_first = Span::styled(
-        "❯ ",
-        Style::default()
-            .fg(theme.accent)
-            .bg(theme.user_bg)
-            .add_modifier(Modifier::BOLD),
-    );
-    let prefix_cont = Span::styled("  ", Style::default().bg(theme.user_bg));
+    let user_style = Style::default().fg(theme.text).add_modifier(Modifier::BOLD);
+    let image_pill_style = Style::default().fg(theme.info).add_modifier(Modifier::BOLD);
+    let rail_span = (!has_gutter).then(|| Span::styled("┃ ", Style::default().fg(theme.accent)));
 
     let raw_lines: Vec<&str> = if text.is_empty() {
         vec![""]
@@ -700,15 +688,10 @@ fn build_user_lines(text: &str, width: usize, theme: &Theme) -> Vec<RenderedLine
     };
 
     let mut max_link_group = 0u32;
-    for (i, line) in raw_lines.iter().enumerate() {
-        let pf = if i == 0 {
-            Some(prefix_first.clone())
-        } else {
-            Some(prefix_cont.clone())
-        };
+    for line in raw_lines {
         let spans = render_inline_pills(line, user_style, image_pill_style, false);
         let wrapped =
-            wrap_spans_with_bare_links(spans, pf, Some(prefix_cont.clone()), width, theme);
+            wrap_spans_with_bare_links(spans, rail_span.clone(), rail_span.clone(), width, theme);
         extend_rendered_lines_with_base(&mut out, wrapped, &mut max_link_group);
     }
     out.push(RenderedLine::hard(Line::raw("")));
@@ -764,22 +747,21 @@ fn build_assistant_lines(
 
 fn waiting_line(theme: &Theme) -> RenderedLine {
     RenderedLine::hard(Line::from(Span::styled(
-        "● …",
+        "✦ …",
         Style::default().fg(theme.text_dim),
     )))
 }
 
 fn collapsed_reasoning(lines: usize, width: usize, theme: &Theme) -> Vec<RenderedLine> {
     wrap_styled_spans_rich(
-        vec![Span::styled(
-            ui_format!(
-                "┆ 思考过程已折叠 ({lines} 行，按 Ctrl+O 展开)",
-                "Reasoning folded ({lines} lines, Ctrl+O to expand)"
+        vec![
+            Span::styled("✦ ", Style::default().fg(theme.magenta)),
+            Span::styled(
+                ui_format!("思考 · {lines} 行", "thought · {lines} lines"),
+                Style::default().fg(theme.text_muted),
             ),
-            Style::default()
-                .fg(theme.text_dim)
-                .add_modifier(Modifier::ITALIC),
-        )],
+            Span::styled(" ▸", Style::default().fg(theme.text_dim)),
+        ],
         None,
         None,
         width,

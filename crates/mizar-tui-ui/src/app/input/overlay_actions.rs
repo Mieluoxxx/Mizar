@@ -194,7 +194,6 @@ impl AppState {
                     self.overlay.active = None;
                     self.provider = Some(provider);
                     self.model = Some(model);
-                    self.revisions.bump_welcome();
                     self.push_notice(
                         NoticeLevel::Info,
                         ui_format!(

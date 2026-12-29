@@ -44,8 +44,8 @@ mod state;
 pub(crate) use cache::AssistantRows;
 pub use cache::{CachedItemLines, ItemRenderKey, MAX_CACHED_RENDER_ITEMS, TranscriptRenderCache};
 pub use state::{
-    AppAction, ChatItem, FrameGeometry, IGNITION_DURATION, LaunchpadQuickAction, MetricsState,
-    PendingSettingsModelPick, RevisionCounters, ViewportState, turn_end_program_status,
+    AppAction, ChatItem, FrameGeometry, IGNITION_DURATION, MetricsState, PendingSettingsModelPick,
+    RevisionCounters, ViewportState, turn_end_program_status,
 };
 
 pub type UiEvent = mizar_client_core::ClientEvent;
@@ -95,6 +95,7 @@ pub struct AppState {
     pub session_id: String,
     pub session_title: Option<String>,
     pub(crate) items: Vec<ChatItem>,
+    welcome_notice_count: usize,
     draft: StepDraft,
     next_generation: u64,
     pub(crate) item_meta: Vec<ItemMeta>,
@@ -102,7 +103,7 @@ pub struct AppState {
     call_indices: HashMap<String, usize>,
     context_bytes: ContextBytes,
     pub revisions: RevisionCounters,
-    pub(crate) welcome: Option<crate::ui::WelcomeCache>,
+    pub(crate) starfield: crate::ui::StarfieldState,
     pub tool_extras: HashMap<String, ToolExtraMeta>,
     pub item_cache: TranscriptRenderCache,
 
@@ -181,6 +182,7 @@ impl AppState {
             session_id: session_id.into(),
             session_title: None,
             items: Vec::new(),
+            welcome_notice_count: 0,
             draft: StepDraft::default(),
             next_generation: 0,
             item_meta: Vec::new(),
@@ -188,7 +190,7 @@ impl AppState {
             call_indices: HashMap::new(),
             context_bytes: ContextBytes::default(),
             revisions: RevisionCounters::default(),
-            welcome: None,
+            starfield: crate::ui::StarfieldState::default(),
             tool_extras: HashMap::new(),
             item_cache: TranscriptRenderCache::default(),
             input: TextInput::new(),
@@ -299,12 +301,26 @@ impl AppState {
             self.frame.hovered_rail_row = None;
         }
         self.item_cache.invalidate_layout();
-        self.revisions.bump_welcome();
     }
 
     pub fn refresh_transcript_layout(&mut self) {
         self.item_cache.invalidate_layout();
-        self.revisions.bump_welcome();
+    }
+
+    pub fn is_welcome_screen(&self) -> bool {
+        !(self.features.trajectory_view && self.trajectory_scene.open)
+            && self.items.len() == self.welcome_notice_count
+            && !self.is_running_activity()
+            && self.prompts().is_none_or(|q| q.rows() == 0)
+    }
+
+    pub fn needs_starfield_animation(&self) -> bool {
+        // 开始输入文字或打开浮层后定格当前星河，避免后台重绘冲击中文 IME 预编辑与输入体验。
+        self.is_welcome_screen() && self.input.is_empty() && !self.overlay.is_open()
+    }
+
+    pub fn needs_visual_animation(&self) -> bool {
+        self.is_running_activity() || self.metrics.effort_ignition_at.is_some()
     }
 
     pub fn is_busy(&self) -> bool {
@@ -442,7 +458,6 @@ impl AppState {
         self.image_previews
             .set_background_rgb(panel_bg, self.probed_colors.background);
         self.item_cache.invalidate_layout();
-        self.revisions.bump_welcome();
     }
 
     pub fn apply_terminal_colors(&mut self, probed: TerminalColors) {
@@ -787,6 +802,14 @@ impl AppState {
         } else {
             AppAction::ShowOrSwitchModel(None)
         }
+    }
+
+    pub fn push_startup_notice(&mut self, level: NoticeLevel, text: impl Into<String>) {
+        let text = text.into();
+        if self.items.len() == self.welcome_notice_count && !text.contains('\n') {
+            self.welcome_notice_count += 1;
+        }
+        self.push_notice(level, text);
     }
 
     pub fn push_notice(&mut self, level: NoticeLevel, text: impl Into<String>) {

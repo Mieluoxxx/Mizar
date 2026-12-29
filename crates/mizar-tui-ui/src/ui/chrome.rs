@@ -15,8 +15,6 @@ use crate::markdown::spans_display_width;
 use crate::selection::{LogicalRow, SelectionPane};
 use crate::theme::{Theme, mix_oklab};
 
-use crate::app::IGNITION_DURATION;
-
 pub(super) fn render_queued_strip(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     let Some(queue) = app.prompts() else { return };
     let items = queue.items();
@@ -196,267 +194,37 @@ pub(super) fn render_input_box(
     thumb_inner_h: u16,
     app: &mut AppState,
 ) -> Option<(Rect, u16)> {
-    if area.width < 3 || area.height < 3 {
-        return None;
-    }
-    let bash_mode = app.bash_mode();
-    let effort_col = effort_color(&app.theme, app.reasoning_effort);
-    let mut base_border_color = if let Some(mode) = bash_mode {
-        match mode {
-            BashInputMode::Context => app.theme.success,
-            BashInputMode::NoContext => app.theme.text_muted,
-        }
-    } else if app.is_running_activity() {
-        app.theme.border_busy
-    } else if app.reasoning_effort.is_some() {
-        effort_col
-    } else {
-        app.theme.border_focus
-    };
+    render_composer_region(frame, area, inner_w, thumb_gap, thumb_inner_h, true, app)
+}
 
-    let mut ignition_progress: Option<f64> = None;
-    if bash_mode.is_none()
-        && let Some(started) = app.metrics.effort_ignition_at
-    {
-        let elapsed_ms = started.elapsed().as_millis();
-        if elapsed_ms < IGNITION_DURATION.as_millis() {
-            let p = elapsed_ms as f64 / IGNITION_DURATION.as_millis() as f64;
-            ignition_progress = Some(p);
-            if app.theme.truecolor {
-                let wave = (1.0 - (p * 2.0 - 1.0).abs()).clamp(0.0, 1.0);
-                if let (Some(a), Some(b)) =
-                    (color_to_rgb8(effort_col), color_to_rgb8(app.theme.accent))
-                {
-                    base_border_color = mix_oklab(a, b, wave).to_color();
-                }
-            }
-        }
-    }
+pub(super) fn render_welcome_composer(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    thumb_gap: u16,
+    thumb_inner_h: u16,
+    app: &mut AppState,
+) -> Option<(Rect, u16)> {
+    render_composer_region(
+        frame,
+        area,
+        area.width.max(1),
+        thumb_gap,
+        thumb_inner_h,
+        true,
+        app,
+    )
+}
 
-    let theme = &app.theme;
-    let spinner = BRAILLE_SPINNER[app.metrics.spinner_tick % BRAILLE_SPINNER.len()];
-    let mut left_spans: Vec<Span<'static>> = Vec::new();
-    match bash_mode {
-        Some(BashInputMode::Context) => {
-            left_spans.push(Span::styled(
-                ui_text(
-                    " ! Bash (载入上下文 · Esc 退出) ",
-                    " ! Bash (in context, Esc: exit) ",
-                ),
-                Style::default()
-                    .fg(theme.success)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        Some(BashInputMode::NoContext) => {
-            left_spans.push(Span::styled(
-                ui_text(
-                    " !! Bash (不载入上下文 · Esc 退出) ",
-                    " !! Bash (local only, Esc: exit) ",
-                ),
-                Style::default().fg(theme.text_muted),
-            ));
-        }
-        None if app.handoff_status().is_some() => {
-            let detail = app
-                .handoff_status()
-                .unwrap_or(ui_text("上下文交接中", "Handing off context"));
-            left_spans.push(Span::styled(
-                format!(" {spinner} {detail}"),
-                Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
-            ));
-            left_spans.push(Span::raw(" "));
-        }
-        None if app.is_bash_running() => {
-            left_spans.push(Span::styled(
-                format!(" {spinner} Bash"),
-                Style::default()
-                    .fg(theme.warning)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            left_spans.push(Span::raw(" "));
-        }
-        None => match &app.activity {
-            ActivityState::Agent { retry_status, .. } => {
-                let detail =
-                    retry_status
-                        .as_deref()
-                        .unwrap_or_else(|| match app.wake_source.as_deref() {
-                            Some("background-jobs") => {
-                                ui_text("处理后台结果", "Processing job results")
-                            }
-                            Some("subagent") => ui_text("汇总子代理报告", "Reviewing agent report"),
-                            Some("schedule") => ui_text("处理定时提醒", "Handling reminder"),
-                            Some(_) => ui_text("处理通知", "Processing notification"),
-                            None => ui_text("生成中", "Generating"),
-                        });
-                left_spans.push(Span::styled(
-                    format!(" {spinner} {detail}"),
-                    Style::default()
-                        .fg(theme.warning)
-                        .add_modifier(Modifier::BOLD),
-                ));
-                if area.width >= 76
-                    && let Some(tps) = app.metrics.tps.rate()
-                {
-                    let prefix = if app.metrics.tps.is_estimated() {
-                        "≈"
-                    } else {
-                        ""
-                    };
-                    left_spans.push(Span::styled(
-                        format!(" · {prefix}{tps:.1}t/s"),
-                        Style::default().fg(theme.info),
-                    ));
-                }
-                left_spans.push(Span::raw(" "));
-            }
-            _ => {
-                let (status_text, status_color) = match &app.last_turn_end_reason {
-                    None if app.can_resume_interrupted_turn => {
-                        (ui_text("⚠ 回合中断", "Turn interrupted"), theme.warning)
-                    }
-                    None | Some(UiTurnEndReason::Completed) => {
-                        (ui_text("● 就绪", "Ready"), theme.success)
-                    }
-                    Some(UiTurnEndReason::Yielded) => {
-                        (ui_text("● 等待响应", "Waiting"), theme.accent)
-                    }
-                    Some(UiTurnEndReason::Truncated) => {
-                        (ui_text("⚠ 输出截断", "Truncated"), theme.warning)
-                    }
-                    Some(UiTurnEndReason::MaxSteps) => {
-                        (ui_text("⚠ 步数上限", "Step limit"), theme.warning)
-                    }
-                    Some(UiTurnEndReason::Cancelled) => {
-                        (ui_text("● 已中断", "Interrupted"), theme.text_muted)
-                    }
-                    Some(UiTurnEndReason::Error { .. }) => {
-                        (ui_text("✗ 请求失败", "Request failed"), theme.error)
-                    }
-                };
-                left_spans.push(Span::styled(
-                    format!(" {status_text}"),
-                    Style::default()
-                        .fg(status_color)
-                        .add_modifier(Modifier::BOLD),
-                ));
-                if app.overlay.tasks.running() > 0
-                    && !app.can_resume_interrupted_turn
-                    && area.width >= 64
-                    && matches!(
-                        app.last_turn_end_reason,
-                        None | Some(UiTurnEndReason::Completed)
-                    )
-                {
-                    left_spans.push(Span::styled(
-                        ui_text(" · 等待子代理结果", " · Waiting for agents"),
-                        Style::default().fg(theme.text_muted),
-                    ));
-                }
-                if app.can_resume_interrupted_turn
-                    && app.input.text().trim().is_empty()
-                    && !app.input.has_images()
-                {
-                    left_spans.push(Span::styled(
-                        ui_text(" · Enter 恢复", " · Enter: resume"),
-                        Style::default()
-                            .fg(theme.accent)
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                }
-                let images = app.input.image_count();
-                if images > 0 {
-                    left_spans.push(Span::styled(
-                        ui_format!(" · 已附 {images} 图", " · Images: {images}"),
-                        Style::default().fg(theme.text_muted),
-                    ));
-                }
-                if app.input.has_collapsed_pastes() {
-                    left_spans.push(Span::styled(
-                        ui_text(" · 粘贴块 Ctrl+E", " · Paste: Ctrl+E"),
-                        Style::default().fg(theme.text_muted),
-                    ));
-                }
-                left_spans.push(Span::raw(" "));
-            }
-        },
-    }
-
-    let left_w = spans_display_width(&left_spans);
-    let avail_right = (area.width as usize).saturating_sub(left_w + 5);
-    let effort_str = format_effort_label(app.reasoning_effort);
-    let effort_part = format!(" [{effort_str}]");
-    let ctx_pct = app.context_usage_pct();
-    let pct_val = ctx_pct.unwrap_or(0);
-    let ctx_color = if ctx_pct.is_none() {
-        theme.text_dim
-    } else if pct_val >= 85 {
-        theme.error
-    } else if pct_val >= 70 {
-        theme.warning
-    } else {
-        theme.text_muted
-    };
-    let model_label = app.active_model_label();
-    let full_ctx = format!(" · ctx {pct_val}%");
-    let short_ctx = format!(" · {pct_val}%");
-    let full_fixed_w = 2 + display_width(&effort_part) + display_width(&full_ctx);
-    let short_fixed_w = 2 + display_width(&effort_part) + display_width(&short_ctx);
-
-    let chosen_right = if avail_right >= full_fixed_w + 6 {
-        Some((full_ctx, full_fixed_w, 28))
-    } else if avail_right >= short_fixed_w + 6 {
-        Some((short_ctx, short_fixed_w, 24))
-    } else {
-        None
-    };
-    let right_spans: Vec<Span<'static>> = match chosen_right {
-        Some((ctx_part, fixed_w, max_model_w)) => {
-            let model_shown =
-                truncate_display(&model_label, (avail_right - fixed_w).min(max_model_w));
-            vec![
-                Span::styled(format!(" {model_shown}"), Style::default().fg(theme.accent)),
-                Span::styled(effort_part, Style::default().fg(effort_col)),
-                Span::styled(format!("{ctx_part} "), Style::default().fg(ctx_color)),
-            ]
-        }
-        None => Vec::new(),
-    };
-
-    let mut block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(base_border_color))
-        .title_top(Line::from(left_spans).left_aligned());
-    if !right_spans.is_empty() {
-        block = block.title_top(Line::from(right_spans).right_aligned());
-    }
-
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    if let Some(p) = ignition_progress
-        && app.theme.truecolor
-        && area.width > 6
-    {
-        let span_len = (area.width / 5).max(3);
-        let travel = area.width.saturating_sub(2);
-        let head = ((p * (travel as f64 + span_len as f64)) as u16).min(travel);
-        let buf = frame.buffer_mut();
-        let hi_style = Style::default()
-            .fg(app.theme.text)
-            .add_modifier(Modifier::BOLD);
-        let by = area.y + area.height - 1;
-        for dx in 0..span_len {
-            let pos = head.saturating_sub(dx);
-            if pos >= 1 && pos < area.width.saturating_sub(1) {
-                buf[(area.x + pos, area.y)].set_style(hi_style);
-                buf[(area.x + area.width - 1 - pos, by)].set_style(hi_style);
-            }
-        }
-    }
-
-    if inner.width == 0 || inner.height == 0 {
+fn render_composer_region(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    inner_w: u16,
+    thumb_gap: u16,
+    thumb_inner_h: u16,
+    show_placeholder: bool,
+    app: &mut AppState,
+) -> Option<(Rect, u16)> {
+    if area.width == 0 || area.height == 0 {
         return None;
     }
 
@@ -465,16 +233,16 @@ pub(super) fn render_input_box(
     } else {
         0
     };
-    let thumb_reserved = if thumb_card_h > 0 && inner.height > thumb_gap + thumb_card_h {
+    let thumb_reserved = if thumb_card_h > 0 && area.height > thumb_gap + thumb_card_h {
         thumb_gap + thumb_card_h
     } else {
         0
     };
     let text_rect = Rect::new(
-        inner.x,
-        inner.y,
-        inner.width,
-        inner.height.saturating_sub(thumb_reserved).max(1),
+        area.x,
+        area.y,
+        area.width,
+        area.height.saturating_sub(thumb_reserved).max(1),
     );
     app.frame.selection_geom.input_rect = Some(text_rect);
 
@@ -483,74 +251,90 @@ pub(super) fn render_input_box(
     let show_resume_placeholder = app.can_resume_interrupted_turn && !app.is_running_activity();
     let maintenance =
         app.is_bash_running() || matches!(app.activity, ActivityState::HandingOff { .. });
+    let breathe_cursor = app.needs_starfield_animation();
+    let visual_elapsed = app.metrics.visual_origin.elapsed().as_secs_f32();
     let theme = &app.theme;
     let selection_geom = &mut app.frame.selection_geom;
-    let layout = app.input.layout_cached(inner_w);
+    let layout = app.input.layout_cached(inner_w.min(text_rect.width).max(1));
     let scroll_y = layout
         .cursor_row
         .saturating_sub(usize::from(text_rect.height.saturating_sub(1)));
-    let buf = frame.buffer_mut();
+    let cursor_pos = (!is_overlay_modal).then(|| {
+        let rel_row = layout.cursor_row.saturating_sub(scroll_y);
+        (rel_row < usize::from(text_rect.height)).then(|| {
+            let cursor_x = text_rect.x + layout.cursor_col.min(text_rect.width.saturating_sub(1));
+            let cursor_y = text_rect.y + rel_row as u16;
+            Position::new(cursor_x, cursor_y)
+        })
+    });
+    let cursor_pos = cursor_pos.flatten();
 
-    if is_empty {
-        let placeholder_raw = if show_resume_placeholder {
-            ui_text(
-                "按 Enter 恢复中断回合，或输入新消息…",
-                "Press Enter to resume, or type a message...",
-            )
-        } else if maintenance {
-            ui_text(
-                "输入消息，将在当前操作结束后发送…",
-                "Queue a message for after this operation...",
-            )
+    {
+        let buf = frame.buffer_mut();
+        if is_empty {
+            if show_placeholder {
+                let placeholder_raw = if show_resume_placeholder {
+                    ui_text(
+                        "按 Enter 恢复中断回合，或输入新消息…",
+                        "Press Enter to resume, or type a message...",
+                    )
+                } else if maintenance {
+                    ui_text(
+                        "输入消息，将在当前操作结束后发送…",
+                        "Queue a message for after this operation...",
+                    )
+                } else {
+                    ui_text(
+                        "输入消息、/ 命令或 @ 文件引用…",
+                        "Message, / command or @ file...",
+                    )
+                };
+                let offset = u16::from(cursor_pos.is_some() && text_rect.width > 1);
+                let avail_w = text_rect.width.saturating_sub(offset) as usize;
+                let placeholder = truncate_display(placeholder_raw, avail_w);
+                buf.set_stringn(
+                    text_rect.x + offset,
+                    text_rect.y,
+                    placeholder,
+                    avail_w,
+                    Style::default().fg(theme.text_dim),
+                );
+            }
         } else {
-            ui_text(
-                "输入消息、/ 命令或 @ 文件引用…",
-                "Message, / command or @ file...",
-            )
-        };
-        let placeholder = truncate_display(placeholder_raw, text_rect.width as usize);
-        buf.set_stringn(
-            text_rect.x,
-            text_rect.y,
-            placeholder,
-            text_rect.width as usize,
-            Style::default().fg(theme.text_dim),
-        );
-    } else {
-        for row_off in 0..text_rect.height {
-            let line_idx = scroll_y + usize::from(row_off);
-            let Some(line_str) = layout.line(line_idx) else {
-                break;
-            };
-            let y = text_rect.y + row_off;
-            let line = render_input_line_with_paste_pills(line_str, theme);
-            let (end, _) = buf.set_line(text_rect.x, y, &line, text_rect.width);
-            let col_end = end.max(text_rect.x + 1);
-            selection_geom.push_row(
-                SelectionPane::Input,
-                y,
-                LogicalRow::Screen(y),
-                text_rect.x,
-                col_end,
-                false,
-            );
+            for row_off in 0..text_rect.height {
+                let line_idx = scroll_y + usize::from(row_off);
+                let Some(line_str) = layout.line(line_idx) else {
+                    break;
+                };
+                let y = text_rect.y + row_off;
+                let line = render_input_line_with_paste_pills(line_str, theme);
+                let (end, _) = buf.set_line(text_rect.x, y, &line, text_rect.width);
+                let col_end = end.max(text_rect.x + 1);
+                selection_geom.push_row(
+                    SelectionPane::Input,
+                    y,
+                    LogicalRow::Screen(y),
+                    text_rect.x,
+                    col_end,
+                    false,
+                );
+            }
+        }
+
+        if let Some(pos) = cursor_pos {
+            paint_soft_cursor(buf, pos, breathe_cursor, visual_elapsed, theme);
         }
     }
 
-    if !is_overlay_modal {
-        let rel_row = layout.cursor_row.saturating_sub(scroll_y);
-        if rel_row < usize::from(text_rect.height) {
-            let cursor_x = text_rect.x + layout.cursor_col.min(text_rect.width.saturating_sub(1));
-            let cursor_y = text_rect.y + rel_row as u16;
-            frame.set_cursor_position(Position::new(cursor_x, cursor_y));
-        }
+    if let Some(pos) = cursor_pos {
+        frame.set_cursor_position(pos);
     }
 
     if thumb_reserved > 0 {
         let thumb_rect = Rect::new(
-            inner.x,
+            area.x,
             text_rect.y + text_rect.height + thumb_gap,
-            inner.width,
+            area.width,
             thumb_card_h,
         );
         Some((thumb_rect, thumb_inner_h))
@@ -560,6 +344,31 @@ pub(super) fn render_input_box(
         }
         None
     }
+}
+
+fn paint_soft_cursor(
+    buf: &mut ratatui::buffer::Buffer,
+    pos: Position,
+    breathe: bool,
+    elapsed_secs: f32,
+    theme: &Theme,
+) {
+    let Some(cell) = buf.cell_mut(pos) else {
+        return;
+    };
+    let cursor_fg = if theme.truecolor && breathe {
+        let level = 0.5 + 0.5 * (elapsed_secs * 0.55 * std::f32::consts::TAU).cos();
+        match (color_to_rgb8(theme.text_muted), color_to_rgb8(theme.text)) {
+            (Some(lo), Some(hi)) => mix_oklab(lo, hi, f64::from(level)).to_color(),
+            _ => theme.text,
+        }
+    } else {
+        theme.text
+    };
+    if cell.symbol() == " " {
+        cell.set_fg(cursor_fg);
+    }
+    cell.set_style(Style::default().add_modifier(Modifier::REVERSED));
 }
 
 pub(super) fn render_image_thumb_strip(
@@ -707,96 +516,17 @@ pub(super) fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &mut App
         return;
     }
 
+    let pad = if area.width >= 24 { 2u16 } else { 1u16 };
+    let bar = Rect::new(
+        area.x.saturating_add(pad.min(area.width.saturating_sub(1))),
+        area.y,
+        area.width.saturating_sub(pad.saturating_mul(2)).max(1),
+        1,
+    );
     let theme = app.theme.clone();
-    let avail = area.width as usize;
+    let avail = bar.width as usize;
 
-    let (other_sessions, _) = app.inactive_background_pending();
-    let context_keys = if app.prompts().is_some_and(|q| q.selected_id().is_some()) {
-        Some(if avail >= 66 {
-            ui_text(
-                "↑↓ 选择 · Enter 编辑 · Ctrl+Enter 插话 · Del 丢弃 · Esc 关闭",
-                "↑↓ Select · Enter Edit · Ctrl+Enter Steer · Del Drop · Esc Close",
-            )
-        } else {
-            ui_text(
-                "Enter 编辑 · Del 丢弃 · Esc 关闭",
-                "Enter Edit · Del Drop · Esc Close",
-            )
-        })
-    } else if app.is_busy() {
-        Some(if avail >= 52 {
-            ui_text(
-                "Enter 排队 · Ctrl+Enter 插话 · Esc 暂停",
-                "Enter Queue · Ctrl+Enter Steer · Esc Pause",
-            )
-        } else {
-            ui_text(
-                "Enter 排队 · Ctrl+⏎ 插话 · Esc 暂停",
-                "Enter Queue · Ctrl+⏎ Steer · Esc Stop",
-            )
-        })
-    } else if app.is_running_activity() {
-        Some(ui_text("Enter 排队 · Esc 取消", "Enter Queue · Esc Cancel"))
-    } else if app.overlay.tasks.running() > 0 {
-        Some(ui_text(
-            "/agents 查看子代理 · ? 帮助",
-            "/agents View agents · ? Help",
-        ))
-    } else if !app.overlay.tasks.schedules.is_empty() {
-        Some(ui_text(
-            "/schedule 查看提醒 · ? 帮助",
-            "/schedule Reminders · ? Help",
-        ))
-    } else {
-        None
-    };
-    let right_parts: Vec<&'static str> = if let Some(keys) = context_keys {
-        vec![keys]
-    } else if other_sessions > 0 {
-        vec![]
-    } else if avail >= 86 {
-        if app.features.side_panel {
-            vec![
-                ui_text("Ctrl+O 思考", "Ctrl+O Reasoning"),
-                ui_text("Ctrl+B 侧栏", "Ctrl+B Panel"),
-                ui_text("? 帮助", "? Help"),
-            ]
-        } else {
-            vec![
-                ui_text("Ctrl+O 思考", "Ctrl+O Reasoning"),
-                ui_text("? 帮助", "? Help"),
-            ]
-        }
-    } else if avail >= 64 {
-        vec![
-            ui_text("Ctrl+O 思考", "Ctrl+O Reasoning"),
-            ui_text("? 帮助", "? Help"),
-        ]
-    } else if avail >= 36 {
-        vec![ui_text("? 帮助", "? Help")]
-    } else {
-        Vec::new()
-    };
-
-    let right_spans: Vec<Span<'static>> = if other_sessions > 0 && context_keys.is_none() {
-        vec![Span::styled(
-            ui_format!(
-                "● {other_sessions} 个会话待处理 · /resume ",
-                "● {other_sessions} sessions pending · /resume "
-            ),
-            Style::default().fg(theme.accent),
-        )]
-    } else if right_parts.is_empty() {
-        Vec::new()
-    } else {
-        vec![Span::styled(
-            truncate_display(
-                &format!("{} ", right_parts.join(" · ")),
-                avail.saturating_add(1),
-            ),
-            Style::default().fg(theme.text_muted),
-        )]
-    };
+    let right_spans = build_status_right_spans(app, avail, &theme);
     let right_w = spans_display_width(&right_spans);
     let left_budget = if right_w == 0 {
         avail
@@ -804,106 +534,375 @@ pub(super) fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &mut App
         avail.saturating_sub(right_w + 2)
     };
 
-    let mut left_spans: Vec<Span<'static>> = Vec::new();
-    if let Some(msg) = app.active_flash().map(str::to_string) {
-        if left_budget >= 2 {
-            left_spans.push(Span::styled(
-                format!(" {}", truncate_display(&msg, left_budget.saturating_sub(1))),
-                Style::default()
-                    .fg(theme.success)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-    } else if let Some(url) = app.hovered_link_url().map(str::to_string) {
-        if left_budget >= 4 {
-            let shown = truncate_display(&url, left_budget.saturating_sub(3));
-            left_spans.push(Span::styled(" ↗ ", Style::default().fg(theme.accent)));
-            left_spans.push(Span::styled(
-                shown,
-                Style::default()
-                    .fg(theme.link)
-                    .add_modifier(Modifier::UNDERLINED),
-            ));
-        }
-    } else {
-        let mut badges: Vec<(&'static str, ratatui::style::Color)> = Vec::new();
-        if !app.viewport.mouse_capture_enabled && !crate::terminal::is_linux_console() {
-            badges.push((
-                ui_text("[原生选区 · F2]", "[Native selection · F2]"),
-                theme.info,
-            ));
-        }
-        if !app.viewport.auto_scroll {
-            badges.push((ui_text("[回看中 · End]", "[History · End]"), theme.info));
-        }
-
-        let mut chosen_badges = Vec::new();
-        let mut badges_w = 0usize;
-        for (label, color) in badges {
-            let item_w = 3 + display_width(label);
-            if badges_w + item_w + 10 <= left_budget {
-                badges_w += item_w;
-                chosen_badges.push((label, color));
-            }
-        }
-
-        let loc_budget = left_budget.saturating_sub(badges_w);
-        let branch_w = app
-            .git_branch
-            .as_ref()
-            .map_or(0, |b| 3 + display_width(b) + usize::from(app.git_dirty));
-        let path_budget = loc_budget.saturating_sub(1 + branch_w);
-
-        if loc_budget >= 2 {
-            let full_ws = abbreviate_home_path(&app.workspace.display().to_string());
-            let short_ws = app
-                .workspace
-                .file_name()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&full_ws);
-            let shown_ws = if display_width(&full_ws) <= path_budget {
-                full_ws
-            } else if path_budget > 0 {
-                truncate_display(short_ws, path_budget)
-            } else {
-                truncate_display(short_ws, loc_budget.saturating_sub(1))
-            };
-            if !shown_ws.is_empty() {
-                left_spans.push(Span::styled(
-                    format!(" {shown_ws}"),
-                    Style::default().fg(theme.text_muted),
-                ));
-            }
-            if path_budget > 0
-                && let Some(branch) = &app.git_branch
-            {
-                left_spans.push(Span::styled(
-                    format!(" ({branch}"),
-                    Style::default().fg(theme.text_dim),
-                ));
-                if app.git_dirty {
-                    left_spans.push(Span::styled("*", Style::default().fg(theme.warning)));
-                }
-                left_spans.push(Span::styled(")", Style::default().fg(theme.text_dim)));
-            }
-            for (label, color) in chosen_badges {
-                left_spans.push(Span::styled(" │ ", Style::default().fg(theme.border)));
-                left_spans.push(Span::styled(label, Style::default().fg(color)));
-            }
-        }
-    }
-
+    let mut left_spans = build_status_left_spans(app, left_budget, &theme);
     let left_w = spans_display_width(&left_spans);
     if right_w > 0 && left_w + right_w <= avail {
-        let pad = avail - left_w - right_w;
-        if pad > 0 {
-            left_spans.push(Span::raw(" ".repeat(pad)));
+        let gap = avail - left_w - right_w;
+        if gap > 0 {
+            left_spans.push(Span::raw(" ".repeat(gap)));
         }
         left_spans.extend(right_spans);
     }
 
     frame
         .buffer_mut()
-        .set_line(area.x, area.y, &Line::from(left_spans), area.width);
+        .set_line(bar.x, bar.y, &Line::from(left_spans), bar.width);
+}
+
+fn build_status_right_spans(app: &AppState, avail: usize, theme: &Theme) -> Vec<Span<'static>> {
+    let (other_sessions, _) = app.inactive_background_pending();
+    if other_sessions > 0
+        && !app.is_running_activity()
+        && app.prompts().is_none_or(|q| q.selected_id().is_none())
+    {
+        return vec![Span::styled(
+            ui_format!(
+                "● {other_sessions} 个会话待处理 · /resume",
+                "● {other_sessions} pending · /resume"
+            ),
+            Style::default().fg(theme.accent),
+        )];
+    }
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let effort_str = format_effort_label(app.reasoning_effort);
+    let effort_col = effort_color(theme, app.reasoning_effort);
+    let model_label = app.active_model_label();
+    let is_welcome = app.is_welcome_screen();
+
+    let ctx_pct = app.context_usage_pct();
+    let pct_val = ctx_pct.unwrap_or(0);
+    let ctx_color = if ctx_pct.is_none() {
+        theme.text_dim
+    } else if pct_val >= 85 {
+        theme.error
+    } else if pct_val >= 70 {
+        theme.warning
+    } else {
+        theme.text_muted
+    };
+
+    let context_hint = if app.prompts().is_some_and(|q| q.selected_id().is_some()) {
+        Some(ui_text(
+            "Enter 编辑 · Del 丢弃 · Esc",
+            "Enter Edit · Del Drop · Esc",
+        ))
+    } else if app.is_busy() {
+        Some(ui_text("Esc 暂停", "Esc Pause"))
+    } else if app.is_running_activity() {
+        Some(ui_text("Esc 取消", "Esc Cancel"))
+    } else if avail >= 96 {
+        Some(ui_text("? 帮助", "? Help"))
+    } else {
+        None
+    };
+
+    let max_right = (avail * 58 / 100).max(16);
+    let effort_part = format!(" · {effort_str}");
+    let ctx_part = if is_welcome {
+        String::new()
+    } else if avail >= 80 {
+        format!(" · ctx {pct_val}%")
+    } else {
+        format!(" · {pct_val}%")
+    };
+    let hint_part = context_hint.map(|h| format!(" · {h}")).unwrap_or_default();
+
+    let fixed_with_hint =
+        display_width(&effort_part) + display_width(&ctx_part) + display_width(&hint_part);
+    let fixed_no_hint = display_width(&effort_part) + display_width(&ctx_part);
+
+    let (show_hint, model_budget) = if max_right >= fixed_with_hint + 8 {
+        (true, (max_right - fixed_with_hint).min(28))
+    } else if max_right >= fixed_no_hint + 6 {
+        (false, (max_right - fixed_no_hint).min(24))
+    } else {
+        return spans;
+    };
+
+    let model_shown = truncate_display(&model_label, model_budget);
+    spans.push(Span::styled(
+        model_shown,
+        Style::default().fg(theme.text_muted),
+    ));
+    spans.push(Span::styled(effort_part, Style::default().fg(effort_col)));
+    if !ctx_part.is_empty() {
+        spans.push(Span::styled(ctx_part, Style::default().fg(ctx_color)));
+    }
+    if show_hint && !hint_part.is_empty() {
+        spans.push(Span::styled(hint_part, Style::default().fg(theme.text_dim)));
+    }
+    spans
+}
+
+fn build_status_left_spans(
+    app: &mut AppState,
+    left_budget: usize,
+    theme: &Theme,
+) -> Vec<Span<'static>> {
+    if left_budget < 2 {
+        return Vec::new();
+    }
+
+    if let Some(msg) = app.active_flash().map(str::to_string) {
+        return vec![Span::styled(
+            truncate_display(&msg, left_budget),
+            Style::default()
+                .fg(theme.success)
+                .add_modifier(Modifier::BOLD),
+        )];
+    }
+
+    if let Some(url) = app.hovered_link_url().map(str::to_string) {
+        if left_budget >= 4 {
+            let shown = truncate_display(&url, left_budget.saturating_sub(2));
+            return vec![
+                Span::styled("↗ ", Style::default().fg(theme.accent)),
+                Span::styled(
+                    shown,
+                    Style::default()
+                        .fg(theme.link)
+                        .add_modifier(Modifier::UNDERLINED),
+                ),
+            ];
+        }
+        return Vec::new();
+    }
+
+    let mut spans = build_activity_status_spans(app, left_budget, theme);
+    let activity_w = spans_display_width(&spans);
+
+    let mut badges: Vec<(String, ratatui::style::Color)> = Vec::new();
+    if !app.viewport.mouse_capture_enabled && !crate::terminal::is_linux_console() {
+        badges.push((
+            ui_text("原生选区 · F2", "Native sel · F2").to_string(),
+            theme.info,
+        ));
+    }
+    if !app.viewport.auto_scroll && !app.is_welcome_screen() {
+        badges.push((
+            ui_text("回看中 · End", "History · End").to_string(),
+            theme.info,
+        ));
+    }
+    let images = app.input.image_count();
+    if images > 0 {
+        badges.push((
+            ui_format!("已附 {images} 图", "{images} img"),
+            theme.text_muted,
+        ));
+    }
+    if app.input.has_collapsed_pastes() {
+        badges.push((
+            ui_text("粘贴块 Ctrl+E", "Paste Ctrl+E").to_string(),
+            theme.text_muted,
+        ));
+    }
+
+    let sep_w = if activity_w > 0 { 3 } else { 0 };
+    let rem_budget = left_budget.saturating_sub(activity_w + sep_w);
+
+    let mut chosen_badges = Vec::new();
+    let mut badges_w = 0usize;
+    for (label, color) in badges {
+        let item_w = 3 + display_width(&label);
+        if badges_w + item_w + 8 <= rem_budget {
+            badges_w += item_w;
+            chosen_badges.push((label, color));
+        }
+    }
+
+    let loc_budget = rem_budget.saturating_sub(badges_w);
+    if loc_budget >= 6 {
+        let branch_w = app
+            .git_branch
+            .as_ref()
+            .map_or(0, |b| 2 + display_width(b) + usize::from(app.git_dirty));
+        let path_budget = loc_budget.saturating_sub(branch_w);
+
+        let full_ws = abbreviate_home_path(&app.workspace.display().to_string());
+        let short_ws = app
+            .workspace
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&full_ws);
+        let shown_ws = if display_width(&full_ws) <= path_budget {
+            full_ws
+        } else if path_budget >= 4 {
+            truncate_display(short_ws, path_budget)
+        } else {
+            truncate_display(short_ws, loc_budget)
+        };
+
+        if !shown_ws.is_empty() {
+            if activity_w > 0 {
+                spans.push(Span::styled(" · ", Style::default().fg(theme.text_dim)));
+            }
+            spans.push(Span::styled(
+                shown_ws,
+                Style::default().fg(theme.text_muted),
+            ));
+            if path_budget >= 4
+                && let Some(branch) = &app.git_branch
+            {
+                spans.push(Span::styled(
+                    format!("  {branch}"),
+                    Style::default().fg(theme.text),
+                ));
+                if app.git_dirty {
+                    spans.push(Span::styled("*", Style::default().fg(theme.warning)));
+                }
+            }
+        }
+    }
+
+    for (label, color) in chosen_badges {
+        if !spans.is_empty() {
+            spans.push(Span::styled(" · ", Style::default().fg(theme.text_dim)));
+        }
+        spans.push(Span::styled(label, Style::default().fg(color)));
+    }
+
+    spans
+}
+
+fn build_activity_status_spans(app: &AppState, budget: usize, theme: &Theme) -> Vec<Span<'static>> {
+    let spinner = BRAILLE_SPINNER[app.metrics.spinner_tick % BRAILLE_SPINNER.len()];
+    let mut out = Vec::new();
+    match app.bash_mode() {
+        Some(BashInputMode::Context) => {
+            out.push(Span::styled(
+                ui_text("! Bash (载入上下文)", "! Bash (in context)"),
+                Style::default()
+                    .fg(theme.success)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        Some(BashInputMode::NoContext) => {
+            out.push(Span::styled(
+                ui_text("!! Bash (仅本地)", "!! Bash (local)"),
+                Style::default().fg(theme.text_muted),
+            ));
+        }
+        None if app.handoff_status().is_some() => {
+            let detail = app
+                .handoff_status()
+                .unwrap_or(ui_text("上下文交接中", "Handing off"));
+            out.push(Span::styled(
+                format!("{spinner} {detail}"),
+                Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
+            ));
+        }
+        None if app.is_bash_running() => {
+            out.push(Span::styled(
+                format!("{spinner} Bash"),
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        None => match &app.activity {
+            ActivityState::Agent { retry_status, .. } => {
+                let detail =
+                    retry_status
+                        .as_deref()
+                        .unwrap_or_else(|| match app.wake_source.as_deref() {
+                            Some("background-jobs") => ui_text("处理后台结果", "Job results"),
+                            Some("subagent") => ui_text("汇总子代理", "Agent report"),
+                            Some("schedule") => ui_text("处理提醒", "Reminder"),
+                            Some(_) => ui_text("处理通知", "Notification"),
+                            None => ui_text("生成中", "Generating"),
+                        });
+                out.push(Span::styled(
+                    format!("{spinner} {detail}"),
+                    Style::default()
+                        .fg(theme.warning)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                if budget >= 28
+                    && let Some(tps) = app.metrics.tps.rate()
+                {
+                    let prefix = if app.metrics.tps.is_estimated() {
+                        "≈"
+                    } else {
+                        ""
+                    };
+                    out.push(Span::styled(
+                        format!(" · {prefix}{tps:.1}t/s"),
+                        Style::default().fg(theme.info),
+                    ));
+                }
+            }
+            _ => match &app.last_turn_end_reason {
+                None if app.can_resume_interrupted_turn => {
+                    out.push(Span::styled(
+                        ui_text("⚠ 回合中断", "Interrupted"),
+                        Style::default()
+                            .fg(theme.warning)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    if app.input.text().trim().is_empty() && !app.input.has_images() {
+                        out.push(Span::styled(
+                            ui_text(" · Enter 恢复", " · Enter: resume"),
+                            Style::default()
+                                .fg(theme.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    }
+                }
+                Some(UiTurnEndReason::Yielded) => {
+                    out.push(Span::styled(
+                        ui_text("● 等待响应", "Waiting"),
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+                Some(UiTurnEndReason::Truncated) => {
+                    out.push(Span::styled(
+                        ui_text("⚠ 输出截断", "Truncated"),
+                        Style::default()
+                            .fg(theme.warning)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+                Some(UiTurnEndReason::MaxSteps) => {
+                    out.push(Span::styled(
+                        ui_text("⚠ 步数上限", "Step limit"),
+                        Style::default()
+                            .fg(theme.warning)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+                Some(UiTurnEndReason::Cancelled) => {
+                    out.push(Span::styled(
+                        ui_text("● 已中断", "Interrupted"),
+                        Style::default().fg(theme.text_muted),
+                    ));
+                    if app.can_resume_interrupted_turn
+                        && app.input.text().trim().is_empty()
+                        && !app.input.has_images()
+                    {
+                        out.push(Span::styled(
+                            ui_text(" · Enter 恢复", " · Enter: resume"),
+                            Style::default()
+                                .fg(theme.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    }
+                }
+                Some(UiTurnEndReason::Error { .. }) => {
+                    out.push(Span::styled(
+                        ui_text("✗ 请求失败", "Failed"),
+                        Style::default()
+                            .fg(theme.error)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+                None | Some(UiTurnEndReason::Completed) => {}
+            },
+        },
+    }
+    out
 }

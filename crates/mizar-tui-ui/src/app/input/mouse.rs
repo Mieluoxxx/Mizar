@@ -1,6 +1,6 @@
 use termina::event::{Modifiers, MouseButton, MouseEvent, MouseEventKind};
 
-use crate::app::{AppAction, AppState, LaunchpadQuickAction};
+use crate::app::{AppAction, AppState};
 use crate::selection::{SelectionPane, rect_contains};
 use crate::timeline_rail::{RailHit, hit_test_rail};
 use crate::trajectory_scene::TrajectoryKeyOutcome;
@@ -223,29 +223,6 @@ impl AppState {
                         self.diagram_action(*idx, header.clone(), copy);
                         return AppAction::None;
                     }
-                }
-                if let Some(qa) = self
-                    .frame
-                    .launchpad_hit_rects
-                    .iter()
-                    .find(|(_, rect)| rect_contains(*rect, col, row))
-                    .map(|(qa, _)| qa.clone())
-                {
-                    return match qa {
-                        LaunchpadQuickAction::ModelPicker => AppAction::ShowOrSwitchModel(None),
-                        LaunchpadQuickAction::ThemePicker => {
-                            self.overlay.open_theme_picker(self.theme_preset);
-                            AppAction::None
-                        }
-                        LaunchpadQuickAction::SkillPicker => AppAction::OpenSkillPicker,
-                        LaunchpadQuickAction::TrajectoryScene => {
-                            if !self.features.trajectory_view {
-                                return AppAction::None;
-                            }
-                            AppAction::OpenTrajectoryScene(self.trajectory_scene.mode)
-                        }
-                        LaunchpadQuickAction::ToggleSidePanel => self.toggle_side_panel(false),
-                    };
                 }
                 if let Some(hit) = self.frame.link_map.hit_test(col, row) {
                     let url = hit.url.to_string();

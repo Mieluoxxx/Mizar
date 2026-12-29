@@ -880,7 +880,7 @@ async fn bootstrap_tui_session(
     app.set_features(TuiFeatures::from(ext_flags));
 
     if apply_selection(ctx, config, &mut app, &sessions, &active_session, resumed) {
-        app.push_notice(
+        app.push_startup_notice(
             NoticeLevel::Info,
             ui_format!(
                 "已沿用{}的模型与思考强度：{}",
@@ -899,11 +899,11 @@ async fn bootstrap_tui_session(
         app.restore_session_view(project_resume_view(&active_session));
     }
     if let Some((lvl, msg)) = resume_notice {
-        app.push_notice(lvl, msg);
+        app.push_startup_notice(lvl, msg);
     }
     if let Some(items) = startup_picker_items {
         if items.is_empty() {
-            app.push_notice(
+            app.push_startup_notice(
                 NoticeLevel::Info,
                 ui_text(
                     "暂无可恢复的历史会话，已开启新会话",
@@ -947,14 +947,14 @@ async fn bootstrap_tui_session(
     }
     if let Ok(plugins) = ctx.spine_plugins() {
         for err_msg in plugins.startup_errors() {
-            app.push_notice(NoticeLevel::Warn, err_msg);
+            app.push_startup_notice(NoticeLevel::Warn, err_msg);
         }
     }
     for (level, msg) in &config.startup_notices {
-        app.push_notice(*level, msg.clone());
+        app.push_startup_notice(*level, msg.clone());
     }
     if config.sessions_dir.is_some() && ctx.session_persistence().is_none() {
-        app.push_notice(
+        app.push_startup_notice(
             NoticeLevel::Error,
             ui_text(
                 "会话持久化初始化失败，当前会话未落盘",
@@ -1023,7 +1023,7 @@ async fn bootstrap_tui_session(
         )
         .await;
     for warning in extension_warnings {
-        app.push_notice(NoticeLevel::Warn, warning);
+        app.push_startup_notice(NoticeLevel::Warn, warning);
     }
 
     Ok(BootstrappedTui {

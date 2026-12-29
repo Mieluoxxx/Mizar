@@ -18,10 +18,10 @@ pub mod ui;
 pub use mizar_client_core::{HostExtensionFlags, PromptQueue, mentions, reveal, tps};
 
 pub use app::{
-    AppAction, AppState, ApprovalMode, BashInputMode, ChatItem, LaunchpadQuickAction,
-    LocalBashOutput, NoticeLevel, PendingSettingsModelPick, QueuedPrompt, SessionReplayItem,
-    SessionSelection, SessionViewData, ToolState, UiAgentStatus, UiEvent, UiLogLevel, UiLogRecord,
-    UiStepOutcome, UiTurnEndReason, turn_end_program_status,
+    AppAction, AppState, ApprovalMode, BashInputMode, ChatItem, LocalBashOutput, NoticeLevel,
+    PendingSettingsModelPick, QueuedPrompt, SessionReplayItem, SessionSelection, SessionViewData,
+    ToolState, UiAgentStatus, UiEvent, UiLogLevel, UiLogRecord, UiStepOutcome, UiTurnEndReason,
+    turn_end_program_status,
 };
 pub use emphasis::EmphasisConfig;
 pub use features::TuiFeatures;

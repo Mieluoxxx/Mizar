@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use mizar_tui_ui::editor::display_width;
 use mizar_tui_ui::hyperlink::ScreenLinkMap;
-use mizar_tui_ui::terminal::private_mode;
 use ratatui::backend::{Backend, ClearType, WindowSize};
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::{Position, Size};
@@ -14,8 +13,7 @@ use ratatui::style::{Color, Modifier};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use termina::escape::csi::{
-    Csi, Cursor, DecPrivateModeCode, Edit, EraseInDisplay, EraseInLine, Sgr, SgrAttributes,
-    SgrModifiers,
+    Csi, Cursor, Edit, EraseInDisplay, EraseInLine, Sgr, SgrAttributes, SgrModifiers,
 };
 use termina::style::{ColorSpec, RgbColor};
 use termina::{Event, OneBased};
@@ -211,19 +209,13 @@ impl Backend for HyperlinkBackend {
     }
 
     fn hide_cursor(&mut self) -> io::Result<()> {
-        write!(
-            self.writer,
-            "{}",
-            private_mode(DecPrivateModeCode::ShowCursor, false)
-        )
+        // 硬件光标由 TerminalGuard 生命周期统一隐藏与恢复，避免每帧刷屏时闪烁。
+        Ok(())
     }
 
     fn show_cursor(&mut self) -> io::Result<()> {
-        write!(
-            self.writer,
-            "{}",
-            private_mode(DecPrivateModeCode::ShowCursor, true)
-        )
+        // 保持硬件光标隐藏，由 UI 渲染平滑软光标，仅保留 set_cursor_position 供 IME 定位。
+        Ok(())
     }
 
     fn get_cursor_position(&mut self) -> io::Result<Position> {

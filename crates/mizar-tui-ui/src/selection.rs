@@ -37,7 +37,6 @@ pub struct CellPoint {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LogicalRow {
-    ChatWelcome(usize),
     ChatItem { item: usize, line: usize },
     SidePanel(usize),
     Screen(u16),
@@ -69,6 +68,7 @@ pub struct SelectableRowSpan {
 pub struct SelectionGeometry {
     pub chat_rect: Option<Rect>,
     pub chat_sticky_rows: u16,
+    pub chat_has_gutter: bool,
     pub side_panel_rect: Option<Rect>,
     pub side_panel_body_rect: Option<Rect>,
     pub side_panel_max_scroll: usize,
@@ -80,6 +80,7 @@ impl SelectionGeometry {
     pub fn clear(&mut self) {
         self.chat_rect = None;
         self.chat_sticky_rows = 0;
+        self.chat_has_gutter = false;
         self.side_panel_rect = None;
         self.side_panel_body_rect = None;
         self.side_panel_max_scroll = 0;

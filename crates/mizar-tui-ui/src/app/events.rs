@@ -285,7 +285,6 @@ impl AppState {
             }
             UiEvent::SessionTitleUpdated(title) => {
                 self.session_title = title;
-                self.revisions.bump_welcome();
             }
             UiEvent::ToolsUpdated => {}
             UiEvent::Log(record) => {
