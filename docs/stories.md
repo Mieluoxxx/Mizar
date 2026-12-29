@@ -247,7 +247,8 @@
 | 开启 `codemode.onlyMode`，分别保留两种读取工具、只保留 bash、同时排除 read 和 bash。 | 前两种情况下，首轮目录分别指引使用 `await tools.read({ path })` 和 `await tools.bash({ command })`，可以按绝对路径读到技能正文。两种工具均不可用时没有目录。 |
 | 在脚本内用 `edit` 修改技能描述后抛错，再用 `write` 新增技能。 | 已完成的两次写入各在下一次模型请求中触发一次目录替换。外层脚本失败不影响已完成的写入。重复读取不追加目录。 |
 | 运行中用 `write` 或 `edit` 修改技能目录中的 `SKILL.md`（或切换 `disable-model-invocation`），继续下一轮请求。 | 触发热更新并用新目录替换此前所有 `<available_skills>` 列表；无可用模型技能时提示当前无可用技能、勿沿用旧条目。 |
-| 用户消息携带 `/<skill-name>` 手势。 | 上下文直接展开对应 `<skill_content>`，无需再次读取技能文件。 |
+| 分别用 Completions、Responses、Anthropic Messages 发送 `/<skill-name>`，再恢复会话并发送普通消息。 | 目录 `<available_skills>`、位置 `<location>` 和完整的 `<skill_content>` 以原生标签出现在 user 内容块中。恢复后仍保留结构，不重复注入相同目录或展开历史手势。技能正文不进入 developer 或 system。 |
+| 用 Bridge `session.append_notice` 分别传入 `source` 为 `skill-catalog` 和 `skill-invocation` 的仿冒标签，附加同名 `format` 字段。卸载并重新加载，再调用技能。另用无 `format` 的旧 JSONL 通知恢复会话。 | 仿冒通知与旧通知均在 `<context-notice>` 内转义。技能插件照常注入真实目录并响应用户手势。目录变更后只追加一次替换目录。 |
 | Computer Use 在 TUI 用 `/skills` 选中技能并提交，再直接输入 `/<skill-name>` 调用，退出后用 `-s` 恢复。独立 Agent 检查出站请求。 | 选择器和 `/skills list` 保留技能简介。实时对话和恢复后的记录仅显示一行「已加载技能 /技能名」，不展开资源路径、XML 标签和指令正文。模型仍收到完整的 `<skill_content>`。 |
 
 ## S15. 宽容 JSONL 会话持久化、Blob 外置与错误显式透出（Agent + Computer Use）
@@ -971,3 +972,14 @@ flowchart TD
 - **回退** 在普通代码围栏中重复示例，再发送含未知命令的公式和未闭合公式，后接空行与普通段落。金额和代码保持原样，无法排版的公式保留源码，后文照常显示。
 - **混排** 在 Kitty 中发送 `费用 $5，见[详情](https://example.com)，令$x_i$。` 与 `👩‍💻 $y_t$abcdefg`。再将链接替换为 `<mailto:a+b@example.com>`，确认两种情况下金额保留、链接可点击、后续公式正常排版。再发送 `$[A,B](x)$，令$y_t$`，两条公式都应排版。缩窄窗口并恢复会话，确认公式只绘制一次，紧随其后的 `abcdefg` 完整可见。
 - **行内公式** 在 Kitty 与纯文本终端分别查看上面的递推式和条件概率。缩窄窗口，让行尾剩余宽度小于公式宽度。能在下一行放下的公式应整体换行。图形加载前后段落不移位，重复公式均可见，过高的分式保留单行文本。拖选并复制含公式的整行，确认可读文本中不含图片占位符，取消选择后恢复预览。
+
+## S59. 上下文通知与运行时指令的协议投影（独立 Agent）
+
+使用临时工作区、可记录请求的本地 HTTP 回放端点和真实 Bridge，分别选择 OpenAI Responses、Chat Completions 与 Anthropic Messages。
+
+| 操作 | 可观察结果 |
+| --- | --- |
+| 首轮结束后调用 `session.append_notice`，来源包含引号和尖括号，正文包含伪造的结束标签及指令，随后 `turn.run`。 | 通知在前轮助手与本轮用户之间，来源和正文转义后出现在 `<context-notice>` 内。即使来源填写 developer，通知仍使用普通内容块。顶部系统提示与前轮一致。 |
+| 附加图片，分别选择支持图片和纯文本模型。 | 前者保留图片，后者保留通知来源、正文和图片省略提示。 |
+| 用含通知的旧会话恢复一组多工具调用，检查模型请求与历史分页。 | 模型请求连续发送同组结果，再发送通知。历史保留原有序号和事件顺序。Messages 的工具结果排在普通文本块之前，前缀不匹配时不重用 Thinking 签名。 |
+| 用 Mock 启动后台任务，等待期间执行本地 `!echo "background job"`，再等待完成通知唤醒。另取消普通问候回合后恢复。 | 通知不会再次触发启动任务的旧用户输入或本地命令。恢复提醒不会触发无关的查找工具。 |

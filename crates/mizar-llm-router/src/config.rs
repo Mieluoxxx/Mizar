@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use mizar_llm::{ModelInfo, ReasoningEffort};
-use mizar_llm_completions::{CompletionsCompat, MaxTokensField, ThinkingFormat};
+use mizar_llm_completions::{
+    CompletionsCompat, MaxTokensField, RuntimeInstructionMode, ThinkingFormat,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -40,6 +42,7 @@ pub fn parse_protocol_api(raw: &str) -> Result<ProtocolKind, String> {
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct CompatConfig {
     pub thinking_format: Option<String>,
+    pub runtime_instruction_mode: Option<RuntimeInstructionMode>,
     pub max_tokens_field: Option<MaxTokensField>,
     pub supports_usage_in_streaming: Option<bool>,
     pub supports_max_output_tokens: Option<bool>,
@@ -75,6 +78,7 @@ impl From<CompletionsCompat> for CompatConfig {
         });
         Self {
             thinking_format: Some(fmt.to_string()),
+            runtime_instruction_mode: Some(c.runtime_instruction_mode),
             max_tokens_field: Some(c.max_tokens_field),
             supports_usage_in_streaming: Some(c.include_usage),
             send_session_affinity_headers: c.send_session_affinity_headers,
@@ -93,6 +97,9 @@ impl CompatConfig {
                 .thinking_format
                 .clone()
                 .or_else(|| self.thinking_format.clone()),
+            runtime_instruction_mode: overlay
+                .runtime_instruction_mode
+                .or(self.runtime_instruction_mode),
             max_tokens_field: overlay.max_tokens_field.or(self.max_tokens_field),
             supports_usage_in_streaming: overlay
                 .supports_usage_in_streaming
@@ -156,6 +163,9 @@ impl CompatConfig {
                 "qwen" => base.thinking_format = ThinkingFormat::Qwen,
                 _ => {}
             }
+        }
+        if let Some(mode) = self.runtime_instruction_mode {
+            base.runtime_instruction_mode = mode;
         }
         if let Some(field) = self.max_tokens_field {
             base.max_tokens_field = field;

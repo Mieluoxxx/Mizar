@@ -69,7 +69,11 @@ impl RequestMessage {
         }
         let array: Arc<[u8]> =
             Arc::from(serde_json::to_vec(&build()).expect("JSON values are serializable"));
-        if Arc::strong_count(&self.0) > 1 && self.0.wire.get().is_none() {
+        // A route reload can change the role of an instruction without changing the model.
+        if !matches!(self.as_ref(), Message::Developer { .. })
+            && Arc::strong_count(&self.0) > 1
+            && self.0.wire.get().is_none()
+        {
             let _ = self.0.wire.set(Encoded {
                 protocol,
                 provider: provider.into(),

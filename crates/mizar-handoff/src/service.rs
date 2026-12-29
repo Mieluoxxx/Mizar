@@ -422,20 +422,19 @@ impl HandoffRuntime {
             HandoffTrigger::AutoBudget => "automatic context-budget handoff",
             _ => "handoff",
         };
-        let mut directive = match trigger {
+        if let Some(focus) = focus.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            messages.push(Message::context("compact-focus", focus).into());
+        }
+        let directive = match trigger {
             HandoffTrigger::Manual => String::from(
-                "<system-reminder>Manual /compact requested. Call the `handoff` tool now to seal the current work segment with a concise title, retrieval tags, concrete summary, and next_step.</system-reminder>",
+                "Manual /compact requested. Call the `handoff` tool now to seal the current work segment with a concise title, retrieval tags, concrete summary, and next_step.",
             ),
             _ => format!(
-                "<system-reminder>Context budget reached ({tokens_before}/{} tokens). Call the `handoff` tool now to seal the current work segment with a concise title, retrieval tags, concrete summary, and next_step so work can continue in a fresh context window.</system-reminder>",
+                "Context budget reached ({tokens_before}/{} tokens). Call the `handoff` tool now to seal the current work segment with a concise title, retrieval tags, concrete summary, and next_step so work can continue in a fresh context window.",
                 budget.effective_window
             ),
         };
-        if let Some(focus) = focus.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            directive.push_str("\nAdditional focus requested by the user: ");
-            directive.push_str(focus);
-        }
-        messages.push(Message::user(directive).into());
+        messages.push(Message::developer(directive).into());
 
         let llm = match self.ctx.llm() {
             Ok(llm) => llm,
