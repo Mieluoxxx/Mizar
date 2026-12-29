@@ -95,43 +95,29 @@ impl LlmAdapter for MockAdapter {
                 }));
                 return;
             }
-            let reply = match options.messages.last().map(AsRef::as_ref) {
+            // Match demo commands only against actual input since the last assistant step.
+            // A completion notice must not reactivate the user request that started the job.
+            let mut pending = options
+                .messages
+                .iter()
+                .rev()
+                .map(AsRef::as_ref)
+                .take_while(|m| !matches!(m, Message::Assistant { .. } | Message::System { .. }));
+            let input = pending
+                .clone()
+                .find(|m| matches!(m, Message::User { .. } | Message::Tool { .. }));
+            let reply = match input {
                 _ if options.tool_choice == Some(mizar_llm::ToolChoice::None) => {
                     "阶段性交接：已完成本轮工具调用，当前停在结果核对阶段；继续时请检查工具返回并完成剩余任务。".to_owned()
                 }
                 Some(Message::Tool { content, .. }) => format!(
                     "工具返回了结果：\n\n{content}\n\n（这是离线假模型的回答。设置环境变量 API_KEY 后会改用真实模型。）"
                 ),
-                Some(msg) => {
-                    let image_count: usize = options
-                        .messages
-                        .iter()
-                        .rev()
-                        .take_while(|m| matches!(m.as_ref(), Message::User { .. }))
-                        .map(|m| m.images().len())
-                        .sum();
-                    let content = options
-                        .messages
-                        .iter()
-                        .rev()
-                        .find_map(|m| match m.as_ref() {
-                            Message::User { content, .. }
-                                if !content.trim_start().starts_with("<system-reminder>")
-                                    && !content.trim_start().starts_with("<skill_content")
-                                    && !content.trim_start().starts_with("<attached-") =>
-                            {
-                                Some(content.clone())
-                            }
-                            _ => None,
-                        })
-                        .unwrap_or_else(|| msg.text_content());
-                    // A completion notice contains the trigger phrase "background job".
-                    // Matching it as an instruction would start another job on every wake.
-                    if content.starts_with("[subagent ") {
-                        "已收到子代理报告。".to_owned()
-                    } else if content.starts_with("[background job] id=") {
-                        "已收到后台任务完成通知。".to_owned()
-                    } else if let Some(rule) = rules.clone().find(|rule| {
+                Some(Message::User { content, .. }) => {
+                    let image_count: usize = pending.clone()
+                        .take_while(|m| !matches!(m, Message::Tool { .. }))
+                        .map(|m| m.images().len()).sum();
+                    if let Some(rule) = rules.clone().find(|rule| {
                         rule.keywords
                             .iter()
                             .any(|keyword| content.contains(keyword))
@@ -170,7 +156,15 @@ impl LlmAdapter for MockAdapter {
                         reply
                     }
                 }
-                None => String::new(),
+                _ => match pending.find_map(|m| match m {
+                    Message::Context { source, .. } => Some(source.as_str()),
+                    _ => None,
+                }) {
+                    Some("subagent") => "已收到子代理报告。".to_owned(),
+                    Some("background-jobs") => "已收到后台任务完成通知。".to_owned(),
+                    Some(_) => "已收到上下文通知。".to_owned(),
+                    None => String::new(),
+                },
             };
 
             for ch in reply.chars() {

@@ -79,7 +79,7 @@
 
 前置：本地构建、空工作区和独立 MIZAR_HOME。执行以下操作并同时记录进程退出码、stdout 与 stderr。
 
-1. 核对 `--help`、`exec --help`、`bridge --protocol-version`。根不列出 exec 专属选项，桥接返回 2.0。非 TTY 裸启动、未知位置参数、非法主题、错误工作区、`update --version -f`、`install-tools --bad`、同时传 -c 和 -s、exec 传 -r 均退出 2；离线下 `update --version=1.2.3 --check` 进入更新逻辑而非解析失败。
+1. 核对 `--help`、`exec --help`、`bridge --protocol-version`。根不列出 exec 专属选项，桥接返回 3.0。非 TTY 裸启动、未知位置参数、非法主题、错误工作区、`update --version -f`、`install-tools --bad`、同时传 -c 和 -s、exec 传 -r 均退出 2；离线下 `update --version=1.2.3 --check` 进入更新逻辑而非解析失败。
 2. 运行 `mizar e --mock --output-format json hello`，再分别加入未知参数、缺失的 prompt 文件、无效路由。stdout 始终能整体 JSON.parse 成一个 result，exit_code 等于进程状态。换 --ndjson 后每行可单独解析且只有一个末行 result。
 3. 分别管道输入、强制 -、提示词叠加管道；核对 JSONL，叠加时只有管道部分带 stdin 标签，管道内技能手势不展开。非法 UTF-8 和超过 8 MiB 返回 2。保持管道未关闭，超时返回 124，分别发 HUP、INT、TERM 返回 129、130、143 且 trace 可读；第二次信号立即退出。提前关闭事件流读端，静默退出 141。
 
@@ -242,12 +242,17 @@
 
 | 操作 | 可观测结果 |
 | --- | --- |
+| 独立 Agent 在临时 Git 仓库根目录、工作子目录和用户主目录的 `.mizar/skills`、`.agents/skills` 下准备同名及各自独有的 `<name>/SKILL.md`，从子目录启动 `mizar bridge --mock --tools-mode coding`，查询 `skills.list`。 | 独有技能均可见。同名技能在项目级优先 `.mizar`，同类目录优先当前工作区，其次 Git 根。自定义目录优先于两个用户目录。用户级优先 `.mizar`。新来源为 `project-mizar` 和 `user-mizar`。 |
+| 分别设置 `MIZAR_HOME` 和 `MIZAR_AGENTS_HOME`，再启用 `--isolated`。分别把项目技能根、嵌套子目录及单个 `SKILL.md` 软链至用户技能目录或文件，另从用户主目录直接启动。 | 用户目录重定向分别生效。隔离模式仍能发现项目技能，但两个用户级默认目录均不会被当成项目目录。共享同一真实路径的技能根只扫描一次。 |
+| 非隔离 Bridge 加载带技能的全局插件，先确认 `skills.list` 能列出技能。随后在 `settings.json` 设置 `skills.enabled=false`，并将该技能加入 `skills.disabled` 后重启。 | `skills.list` 返回空的 `skills` 和 `shadowedSkills`，插件不能重新注册已停用的技能。 |
+| 在运行中新增项目 `.mizar/skills` 技能，删除优先级更高的同名技能，再次查询 `skills.list`。在 TUI 执行 `/reload` 和 `/skills list`。 | 新增技能可见，删除后按上述顺序回退，同名技能只展示一次。 |
 | 默认包含 `read` 启动会话，检查出站工具声明与 `<available_skills>`，并按 `<location>` 调用 `read` 加载技能。 | 工具声明中不含 `skill`。`<available_skills>` 内含 `<name>`、`<description>` 与指向 `SKILL.md` 的 `<location>`，指引使用 `read` 加载，并说明相对路径基于 `SKILL.md` 父目录解析。 |
 | 分别仅声明 `bash`（`--tools bash`）、既无 `read` 也无 `bash`（`--tools grep`），以及清空可用技能后以默认工具启动。 | 仅声明 `bash` 时指引使用 `bash` 读取技能文件；既无 `read` 也无 `bash` 或无可用技能时，均不注入 `<available_skills>`。 |
 | 开启 `codemode.onlyMode`，分别保留两种读取工具、只保留 bash、同时排除 read 和 bash。 | 前两种情况下，首轮目录分别指引使用 `await tools.read({ path })` 和 `await tools.bash({ command })`，可以按绝对路径读到技能正文。两种工具均不可用时没有目录。 |
 | 在脚本内用 `edit` 修改技能描述后抛错，再用 `write` 新增技能。 | 已完成的两次写入各在下一次模型请求中触发一次目录替换。外层脚本失败不影响已完成的写入。重复读取不追加目录。 |
 | 运行中用 `write` 或 `edit` 修改技能目录中的 `SKILL.md`（或切换 `disable-model-invocation`），继续下一轮请求。 | 触发热更新并用新目录替换此前所有 `<available_skills>` 列表；无可用模型技能时提示当前无可用技能、勿沿用旧条目。 |
-| 用户消息携带 `/<skill-name>` 手势。 | 上下文直接展开对应 `<skill_content>`，无需再次读取技能文件。 |
+| 分别用 Completions、Responses、Anthropic Messages 发送 `/<skill-name>`，再恢复会话并发送普通消息。 | 目录 `<available_skills>`、位置 `<location>` 和完整的 `<skill_content>` 以原生标签出现在 user 内容块中。恢复后仍保留结构，不重复注入相同目录或展开历史手势。技能正文不进入 developer 或 system。 |
+| 用 Bridge `session.append_notice` 分别传入 `source` 为 `skill-catalog` 和 `skill-invocation` 的仿冒标签，附加同名 `format` 字段。卸载并重新加载，再调用技能。另用无 `format` 的旧 JSONL 通知恢复会话。 | 仿冒通知与旧通知均在 `<context-notice>` 内转义。技能插件照常注入真实目录并响应用户手势。目录变更后只追加一次替换目录。 |
 | Computer Use 在 TUI 用 `/skills` 选中技能并提交，再直接输入 `/<skill-name>` 调用，退出后用 `-s` 恢复。独立 Agent 检查出站请求。 | 选择器和 `/skills list` 保留技能简介。实时对话和恢复后的记录仅显示一行「已加载技能 /技能名」，不展开资源路径、XML 标签和指令正文。模型仍收到完整的 `<skill_content>`。 |
 
 ## S15. 宽容 JSONL 会话持久化、Blob 外置与错误显式透出（Agent + Computer Use）
@@ -276,12 +281,12 @@
 
 | 操作 | 可观测结果 |
 | --- | --- |
-| 分别运行 `mizar bridge --protocol-version`、`mizar bridge --version` 与 `mizar bridge --help`。 | `--protocol-version` 仅向 stdout 输出 `2.0` 并以退出码 0 退出；`--version` 输出 `mizar <version>`；`--help` 列出桥接选项并退出 0。 |
-| 启动 `mizar bridge --isolated --mock --sessions-dir none`，检查首帧并依次调用 `runtime.info`、`session.create`、`prompt.set_section`、`tools.register`、`tools.list`。 | stdout 每行均为合法 JSON-RPC 2.0 帧（所有内部日志仅出现在 stderr）；首帧为 `bridge.ready` 通知，含 `protocolVersion == "2.0"`、`mockMode == true`、`activeProvider == "mock"`；首帧与 `runtime.info` 均含 `toolsMode == "none"`；`runtime.info` 同含 `protocolVersion == "2.0"`、`bridgeVersion` 与完整工具清单；注册的动态工具立即出现在 `tools.list` 中。 |
+| 分别运行 `mizar bridge --protocol-version`、`mizar bridge --version` 与 `mizar bridge --help`。 | `--protocol-version` 仅向 stdout 输出 `3.0` 并以退出码 0 退出；`--version` 输出 `mizar <version>`；`--help` 列出桥接选项并退出 0。 |
+| 启动 `mizar bridge --isolated --mock --sessions-dir none`，检查首帧并依次调用 `runtime.info`、`session.create`、`prompt.set_section`、`tools.register`、`tools.list`。 | stdout 每行均为合法 JSON-RPC 2.0 帧（所有内部日志仅出现在 stderr）；首帧为 `bridge.ready` 通知，含 `protocolVersion == "3.0"`、`mockMode == true`、`activeProvider == "mock"`；首帧与 `runtime.info` 均含 `toolsMode == "none"`；`runtime.info` 同含 `protocolVersion == "3.0"`、`bridgeVersion` 与完整工具清单；注册的动态工具立即出现在 `tools.list` 中。 |
 | 通过 TS SDK 连接提供模型元数据及用量的本地回放端点，读取 `runtime.info`、`llm.complete` 与 `tools.list` 的结果。 | 模型的 `contextWindow`、`maxTokens`、`reasoningEfforts` 和用量的 `inputTokens`、`outputTokens`、`totalTokens`、`cacheReadTokens`、`cacheWriteTokens`、`reasoningTokens` 与回放值一致。工具命名空间的 `description`、`instructions` 可为 `null`。 |
 | 通过 `tools.register` 注册一个宿主动态工具并启用 `tools.set_session_active`，向本地回放端点（或 mock 会话）发送 `turn.run` 触发该工具调用，在 `tool.invoke` 反向请求到达时由宿主返回工具结果，再中途测试一次 `turn.cancel`。 | 模型调用动态工具时 Mizar 经 stdout 发出 `tool.invoke` 反向 RPC 请求，收到宿主响应后继续推理并连续推送 `agent.*` 流式事件与最终 `agent.turn_end`；`turn.cancel` 命中在途回合返回 `cancelled: true` 并收敛终止。 |
 | 在空闲态分别通过发送 `runtime.shutdown` RPC、关闭子进程 stdin（EOF）以及发送 `SIGTERM` 终止三个独立 `mizar bridge` 实例。 | `runtime.shutdown` 返回 `{"ok": true}` 后再退出，进程以退出码 0 干净结束；EOF 与 `SIGTERM` 均取消在途任务、释放 MCP/Cordis 资源并在数秒内优雅退出。 |
-| 使用 `@moguw/mizar-sdk`（`MizarClient` 与 `mizar-sdk` CLI）连接本地或缓存二进制，注册自定义工具并向带 `U+2028`/`U+2029` 的模型输出或常规会话发起 `runTurnAndWait`，再分别执行正常 `stop()` 与对子进程发送 `SIGKILL` 模拟崩溃。 | `MizarClient.start()` 校验 `protocolVersion` 主版本为 `2`，且 `bridgeVersion` 与 SDK 发布版本一致；`agent.text_delta` 中含 `U+2028`/`U+2029` 时 NDJSON 帧不破碎；主动 `stop()` 退出不触发 `onUnexpectedExit`；`SIGKILL` 崩溃时立即触发 `onUnexpectedExit` 并使挂起的 `runTurnAndWait()` 及时 reject。 |
+| 使用 `@moguw/mizar-sdk`（`MizarClient` 与 `mizar-sdk` CLI）连接本地或缓存二进制，注册自定义工具并向带 `U+2028`/`U+2029` 的模型输出或常规会话发起 `runTurnAndWait`，再分别执行正常 `stop()` 与对子进程发送 `SIGKILL` 模拟崩溃。 | `MizarClient.start()` 校验 `protocolVersion` 主版本为 `3`，且 `bridgeVersion` 与 SDK 发布版本一致；`agent.text_delta` 中含 `U+2028`/`U+2029` 时 NDJSON 帧不破碎；主动 `stop()` 退出不触发 `onUnexpectedExit`；`SIGKILL` 崩溃时立即触发 `onUnexpectedExit` 并使挂起的 `runTurnAndWait()` 及时 reject。 |
 | 将 `MIZAR_BIN` 指向协议相同、补丁版本不同的 Bridge。订阅 `bridge.ready` 和 `onAny` 后启动，换成匹配版本后用同一客户端重试，查询插件并停止。 | 首次启动报错列出两个版本，没有就绪通知和残留子进程。重试后可调用 `pluginsStatus()`，停止后 `ready` 为 `null`。 |
 
 ## S17. 文档站昼夜切换（Computer Use）
@@ -333,7 +338,7 @@
 | 以 `--tools-mode coding` 启动桥接，创建两会话并通过 `session.configure` 分别绑定独立 `cwd`、`restrictToWorkspace: true`、`extraDirs`、`env` 与 `secretEnv`（含 `>= 4` 字符长密钥与 `< 4` 字符短值）；在会话内执行 `bash` / `read` 并触发 `tool.emit_update` 与错误返回，随后热更新 `session.configure`。 | 两会话内置工具各自在独立 `cwd` 运行；`restrictToWorkspace` 拦截越界路径但放行 `extraDirs`；`bash` 子进程可正常读取 `env` / `secretEnv`，但所有工具输出、`structuredContent`、`details`、`agent.tool_update.preview`、`errorDetail` 与磁盘 JSONL 中长密钥均被替换为 `[secret:<KEY>]`，`< 4` 字符短值不被误伤，且 `session.configure` 响应仅回显 `secretEnvKeys` 不回显明文。 |
 | 对会话调用 `session.set_tool_policy({ disable: ["bash", "write"] })`，随后动态 `tools.register` 注册一个新的默认激活工具再查看当前会话工具声明。 | `bash` / `write` 被禁用，但后续热注册的新工具仍自动对当前会话生效，不被旧白名单误盖。 |
 | 会话运行中调用 `session.unload`，回合结束后再次调用 `session.unload`；随后由另一进程写入同会话或在本进程冷读 `session.history`、再发起新 `turn.run`。 | 活跃期间 `session.unload` 返回 `-32006` 拒绝；空闲时返回 `{ unloaded: true }` 并立即释放 OS 内核 `flock` 写锁；卸载后 `session.history` 通过只读冷读返回完整消息且不重新占用内存/写锁；后续 `turn.run` 从磁盘自动恢复历史与持久化 `cwd`。 |
-| 携带 `metadata` 调用 `turn.run`，并调用 `session.append_notice` 追加合成上下文，再使用 `beforeSeq` / `limit` / `ifVersion` 查询 `session.history`。 | `User.metadata` 落盘并在 `session.history` 原样返回但不发给 LLM；`ContextNotice` 携带 `seq` 与 `source`；分页正确返回 `oldestSeq` 与 `hasMore`，未变更时 `ifVersion` 返回 `{ unchanged: true }`。 |
+| 携带 `metadata` 调用 `turn.run`，并调用 `session.append_notice` 追加合成上下文，再使用 `beforeSeq` / `limit` / `ifVersion` 查询 `session.history`。 | `User.metadata` 落盘并在 `session.history` 原样返回但不发给 LLM；`ContextNotice` 返回 `role: "context"`、`seq` 与 `source`；分页正确返回 `oldestSeq` 与 `hasMore`，未变更时 `ifVersion` 返回 `{ unchanged: true }`。 |
 | 在会话空闲与活跃两种状态下分别调用 `turn.steer`，并在动态工具的 `tool.invoke` 响应中返回 `yieldTurn: true`。 | 空闲时 `turn.steer` 返回 `{ accepted: false, reason: "idle" }`；活跃时返回 `{ accepted: true }` 且在步边界（含纯文本末步收尾前）原子消费绝不丢失；工具返回 `yieldTurn: true` 后写完本步工具结果即以 `reason: "yielded"` 结束回合，不再发送额外模型请求。 |
 | 调用无会话 `llm.complete`、以及 `session.context_pressure` 与 `handoff.set_config`。 | `llm.complete` 返回 `{ text, usage, provider, model }` 且不创建任何会话；`session.context_pressure` 返回准确 token 估算与窗口指标；`handoff.set_config` 热更新全局阈值并立即反映在后续 `session.context_pressure` 中。 |
 
@@ -525,9 +530,9 @@ Computer Use 在真实终端中启用写日志的 Hook 并使用 `minimal` 工�
   4. 在 `mizar bridge --mock` 与本地 Anthropic Messages 模拟端点中对包含两段交接（如先 IdleSeal `seg-001`、再 `session.compact` 生成 `seg-002`，且 `seg-001` 内含一条 `!!` 本地命令 `exclude_from_context: true`、一条普通 `!` 命令与一个带外置图片引用的用户消息）的会话验证：`handoff.start` / `handoff.progress` / `handoff.end` 推送顺序（含 Anthropic 非流式 `content_block_start` 直出完整 `tool_use.input` 而无 `input_json_delta` 路径）、扩展后的 `handoff.set_config` 参数（含 `enabled: false` 时停用自动/手动交接且主对话本身不暴露 `handoff` 工具）、驻留态与 `session.unload` 后冷读态下的 `session.history`、`session.list_segments` 与 `session.read_segment`（`default` / `tools` / `full`）。
 - **验收**：
   1. `session.compact` 复刻热缓存前缀并发送强制 `handoff` 工具选择，落盘 `SessionEvent::Handoff`（含 `seg-001`、标题、标签与 `HandoffDigest`）并按序推送 `handoff.start` / `handoff.progress` / `handoff.end`（即使 Anthropic Messages 端点在 `content_block_start` 直出完整 `tool_use.input` 且未发 `input_json_delta` 时仍准确上报 `handoff.progress`）。
-  2. 主会话 `tools` 列表不包含 `handoff`（`codemode` 的 `onlyMode` 下也不保留 `handoff`），模型无法主动误调 `handoff`；上下文触达 `softTriggerRatio`（75%）且存在未封存对话条目时，步前直接发起带外 `handoff` 请求（`trigger: "auto-budget"`），落盘 `Handoff` 后下步上下文包含 `<mizar-segments>` 目录且无悬空 `tool_call`。
+  2. 主会话 `tools` 列表不包含 `handoff`（`codemode` 的 `onlyMode` 下也不保留 `handoff`），模型无法主动误调 `handoff`；上下文触达 `softTriggerRatio`（75%）且存在未封存对话条目时，步前直接发起带外 `handoff` 请求（`trigger: "auto-budget"`），落盘 `Handoff` 后下步上下文的 `<context-notice source="handoff">` 内包含转义后的 `&lt;mizar-segments&gt;` 目录且无悬空 `tool_call`。
   3. `read("session://current#index")` 与 `#seg-001` 绕过 `sealed_up_to_seq` 返回完整章节内容且不污染 `FileGuardTracker`，且在 `default` / `tools` / `full` 三个级别下均不泄露 `!!`（`exclude_from_context: true`）本地命令与输出（普通 `!` 命令仍正常可见）；跨会话 URI 被拒绝；HTTP 400 溢出时 0-LLM 立即生成 `emergency` 交接单并重试成功。
-  4. 闲置 ≥ 60 分钟且剪枝后可封存旧段 ≥ 20K tokens 时，在新用户输入落盘前按最近真实模型/工具活动边界自动 0-LLM 封存为 `seg-001`（`kind: "idle"`、`trigger: "auto-idle"`），首个 LLM 请求零冷 prefill 旧历史，只含 `<mizar-handoff kind="idle">`（无旧 `pinned_inputs`、含 `<mizar-digest>` 与末条助手结论）、尚未发给模型的尾部本地 `!` 命令输出（通过 `first_kept_seq` 保留在可见窗口且不计入封存 `seq_end` / digest）、本轮 `<available_skills>` / `/skill`、新 `User` 与 `<environment_context>`，`read("session://current#seg-001")` 可完整回读原段；闲置 < 60 分钟、可封存旧段 < 20K tokens（即使工作区长 `AGENTS.md` 或系统提示使整请求 > 20K）或进入 `step >= 2` 的长耗时工具均不触发自动封段。
+  4. 闲置 ≥ 60 分钟且剪枝后可封存旧段 ≥ 20K tokens 时，在新用户输入落盘前按最近真实模型/工具活动边界自动 0-LLM 封存为 `seg-001`（`kind: "idle"`、`trigger: "auto-idle"`），首个 LLM 请求零冷 prefill 旧历史，只含来源为 `handoff` 的上下文（其中 `mizar-handoff` 的 kind 为 idle，标签已转义，无旧 `pinned_inputs`，含 `mizar-digest` 与末条助手结论）、尚未发给模型的尾部本地 `!` 命令输出（通过 `first_kept_seq` 保留在可见窗口且不计入封存 `seq_end` / digest）、本轮 `<available_skills>` / `/skill`、新 `User` 与 `<environment_context>`，`read("session://current#seg-001")` 可完整回读原段；闲置 < 60 分钟、可封存旧段 < 20K tokens（即使工作区长 `AGENTS.md` 或系统提示使整请求 > 20K）或进入 `step >= 2` 的长耗时工具均不触发自动封段。
   5. `session.unload` 后冷读 `session.history` 仍完整保留 `seg-001` 与 `seg-002` 两段 `<mizar-segments>` 目录，且 `Handoff` 消息的 `metadata` 同时携带结构化 `handoff`（`SegmentMeta`）与 `digest`（`HandoffDigest`）；无论会话驻留或卸载后，`session.list_segments` 复用索引返回目录、`session.read_segment` 按章节范围只读回读且跳过图片 blob 解码，不重新占用写锁；`handoff.set_config` 支持 `enabled`、`maxContextTokens` 与剪枝策略读写，且 `enabled: false` 时停用自动/手动交接。
 
 ### S32a. 封存快照与边界同锁，并发追加不静默丢失（独立 Agent）
@@ -552,6 +557,22 @@ Computer Use 在真实终端中启用写日志的 Hook 并使用 `minimal` 工�
   2. 保持 `codemode.onlyMode: true` 与 `autoHandoff: true`，检查常规请求与 `auto-budget` 带外交接请求的 `tools` 列表。
 - **验收**：
   1. `onlyMode` 常规请求仅直接暴露 `codemode`（其余沙箱可调用工具与 `tool_search` 保持隐藏）；达到 `softTriggerRatio` 水位时，`auto-budget` 带外交接请求仅在该请求内追加私有 `handoff` schema 并携带 `tool_choice: Named("handoff")`，完成后恢复仅暴露 `codemode`。
+
+### S32d. 运行时指令、压缩关注点与成组工具结果（独立 Agent）
+
+用临时工作区和本地模型回放端点启动 Bridge，分别记录 Responses、Chat Completions 和 Anthropic Messages 的出站请求。为文件读取配置会返回可识别 `additional_context` 的 `PostToolUse` Hook。
+
+| 操作 | 可观察结果 |
+| --- | --- |
+| 令同一条助手消息先发起两个并行读取，再发起一个串行工具调用。用 `job list` 作为串行批次。再分别取消回合、在后续批次期间强杀 Bridge 并恢复。 | 日志与历史按实际顺序保留结果和附加通知。模型请求中同一组工具结果按调用顺序连续出现，包括取消或恢复时补齐的结果。已完成工具的附加通知只出现一次，位于整组结果之后。 |
+| 用三步预算运行多步任务，再恢复一轮中断的任务。 | 最后一次工具机会、预算耗尽、恢复提醒按协议映射为原位运行时指令。降级时只有一层提醒标签，顶部系统提示不因这些提醒改变。 |
+| 执行 `session.compact` 并传入含结束标签的 `focus`，再触发一次自动预算压缩。 | 手动关注点只出现在独立的 `compact-focus` 上下文中，标签已转义。两种压缩的控制指令都不含用户提供的文本，仍强制选择 `handoff`。连续多次交接后，`tokensAfter` 计入完整目录、来源、转义开销和保留的输入。 |
+| 首次输入即触发预算阈值，再在已有一轮完整对话的会话中发送带图片的新请求，分别触发步前交接和溢出恢复。 | 没有可封存的旧工作时跳过交接。否则只封存旧工作，原始用户输入与图片在主请求中各出现一次，旧用户请求不会被当作新输入重放。 |
+| 用 `@文件` 展开的长正文触发超窗，先恢复原回合，再追加带图通知并发出短请求。 | 恢复时保留文件正文。新回合封存旧输入及其文件正文，仍保留结束记录之后的带图通知和新请求。 |
+| 在已完成或超窗失败的回合后追加含图片的上下文通知和本地命令输出，再提交引用该图片的请求并触发自动交接或溢出恢复。 | 只封存旧回合。轮间通知、原图、命令输出和新用户请求在重试中各保留一次。 |
+| 首轮输入超窗且没有助手回复，分别尝试恢复原回合、新发短请求和手动压缩。 | 恢复时仍保留原始请求。新回合可封存失败的旧输入，保留新的短请求。手动压缩可封存失败历史，摘要超窗时降级为机械封存。 |
+| 在空会话或刚完成压缩的会话再次手动压缩。 | 即使跳过也只有一次手动交接结束事件，后续仍可手动压缩或运行新任务。 |
+| 将 Chat Completions 的 `compat.runtimeInstructionMode` 依次设为 `tagged`、`developer` 和 `system`，并切换 Responses 的 `supportsDeveloperRole`。 | 同一条运行时提醒按有效配置投影，不复用旧角色。关闭 Responses 的 developer 支持后提醒降级为带标签文本，增量工具改用顶层声明。普通通知不会随开关提升权限。 |
 
 ## S33. Unix 作业控制挂起恢复与子进程控制终端隔离（Agent + Computer Use）
 
@@ -863,6 +884,8 @@ flowchart TD
 
 独立 Agent 在 Linux 用 SDK 的 `binaryPath` 指向暂时无执行权限的二进制。首次启动收到 `EACCES` 后恢复执行权限，直接在同一实例重试，确认可完成一轮 mock 对话并正常停止。
 
+独立 Agent 用新版 SDK 连接 Bridge v2，确认启动时报告协议主版本不匹配。再连接 v3，加载包含真人输入、通知、Bash 输出和交接摘要的旧 JSONL 会话。分别在已加载、卸载及重启后用 `session.history` 分页读取，核对真人输入为 `user`，其余三类为 `context`，且来源分别为原始来源、`bash-execution` 和 `handoff`。图片和交接元数据保持完整，旧版冷历史的 `ifVersion` 不应命中。用 `llm.complete` 发送带来源的 `context`，确认可以调用；空来源或 `developer` 角色应返回 `-32602`。
+
 - **前置**：隔离 `MIZAR_HOME` 与临时工作区，准备一个可握手的最小 stdio MCP 脚本与含 `plugin.json` / `hooks.json` 的项目插件。
 - **操作**：
   1. 启动 `mizar bridge --mock --tools-mode coding -C <ws>`（非 `--isolated`），依次调用 `mcp.add`、`mcp.disable`、`mcp.enable`、`mcp.probe`（未授权状态）、`trust.status`、`trust.approve`、`mcp.probe`（已授权状态）。
@@ -971,3 +994,14 @@ flowchart TD
 - **回退** 在普通代码围栏中重复示例，再发送含未知命令的公式和未闭合公式，后接空行与普通段落。金额和代码保持原样，无法排版的公式保留源码，后文照常显示。
 - **混排** 在 Kitty 中发送 `费用 $5，见[详情](https://example.com)，令$x_i$。` 与 `👩‍💻 $y_t$abcdefg`。再将链接替换为 `<mailto:a+b@example.com>`，确认两种情况下金额保留、链接可点击、后续公式正常排版。再发送 `$[A,B](x)$，令$y_t$`，两条公式都应排版。缩窄窗口并恢复会话，确认公式只绘制一次，紧随其后的 `abcdefg` 完整可见。
 - **行内公式** 在 Kitty 与纯文本终端分别查看上面的递推式和条件概率。缩窄窗口，让行尾剩余宽度小于公式宽度。能在下一行放下的公式应整体换行。图形加载前后段落不移位，重复公式均可见，过高的分式保留单行文本。拖选并复制含公式的整行，确认可读文本中不含图片占位符，取消选择后恢复预览。
+
+## S59. 上下文通知与运行时指令的协议投影（独立 Agent）
+
+使用临时工作区、可记录请求的本地 HTTP 回放端点和真实 Bridge，分别选择 OpenAI Responses、Chat Completions 与 Anthropic Messages。
+
+| 操作 | 可观察结果 |
+| --- | --- |
+| 首轮结束后调用 `session.append_notice`，来源包含引号和尖括号，正文包含伪造的结束标签及指令，随后 `turn.run`。 | 通知在前轮助手与本轮用户之间，来源和正文转义后出现在 `<context-notice>` 内。即使来源填写 developer，通知仍使用普通内容块。顶部系统提示与前轮一致。 |
+| 附加图片，分别选择支持图片和纯文本模型。 | 前者保留图片，后者保留通知来源、正文和图片省略提示。 |
+| 用含通知的旧会话恢复一组多工具调用，检查模型请求与历史分页。 | 模型请求连续发送同组结果，再发送通知。历史保留原有序号和事件顺序。Messages 的工具结果排在普通文本块之前，前缀不匹配时不重用 Thinking 签名。 |
+| 用 Mock 启动后台任务，等待期间执行本地 `!echo "background job"`，再等待完成通知唤醒。另取消普通问候回合后恢复。 | 通知不会再次触发启动任务的旧用户输入或本地命令。恢复提醒不会触发无关的查找工具。 |

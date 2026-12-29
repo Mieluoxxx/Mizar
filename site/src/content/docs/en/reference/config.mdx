@@ -85,7 +85,7 @@ Key concepts:
 - **Wire protocol (`api`)**: Supports `openai-completions`, `openai-responses`, and `anthropic-messages`.
 - **Credential resolution (`apiKey`)**: Accepts `$VAR` / `${VAR}` env expansion, `!shell command` keychain lookup at startup, or a literal token (or use `apiKeyEnv` to name an env var).
 - **Default selection & switching**: Pin defaults via `defaultProvider` / `defaultModel` in `settings.json`, or switch live in the TUI with `Ctrl+L` / `/model`.
-- **Gateway compatibility**: Fine-tune third-party proxy quirks per provider or per model via `compat` and `modelOverrides`; see [Models & Compat](/en/reference/models/) for all 18 `CompatConfig` flags.
+- **Gateway compatibility**: Fine-tune third-party proxy quirks per provider or per model via `compat` and `modelOverrides`; see [Models & Compat](/en/reference/models/) for all 19 `CompatConfig` flags.
 
 ## Customization Directory Map (`~/.mizar/` & `.mizar/`)
 
@@ -94,7 +94,7 @@ Mizar discovers customization files from your global home (`~/.mizar`, overridab
 | Path | Scope | Purpose |
 | :--- | :--- | :--- |
 | `settings.json` | Global + Project | Default route, effort, tools, handoff, codemode, UI, and `disabledPlugins` |
-| `models.json` | Global + Project | Custom provider routes, compatible gateways, and all 18 `compat` flags |
+| `models.json` | Global + Project | Custom provider routes, compatible gateways, and all 19 `compat` flags |
 | `mcp.json` | Global + Project | Stdio / Streamable HTTP MCP servers and per-tool `toolExposure` overrides |
 | `SOUL.md` | Global / Project override | Dedicated identity & persona file protected from large `AGENTS.md` truncation |
 | `prompt/<id>.md` | Global (overlays built-ins) | High-priority model-specific prompts matched by longest boundary prefix (e.g. `deepseek.md`, `deepseek-flash.md`) |

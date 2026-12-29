@@ -1,11 +1,11 @@
 ---
 title: Models & Compat
-description: Built-in provider resolution, models.json schema, protocol adapters, all 18 CompatConfig flags, and provider templates.
+description: Built-in provider resolution, models.json schema, protocol adapters, all 19 CompatConfig flags, and provider templates.
 group: reference
 order: 9
 ---
 
-`mizar-llm-router` maps `~/.mizar/models.json` (plus project `.mizar/models.json`), environment variables, and CLI flags onto three protocol adapters: `openai-completions`, `openai-responses`, and `anthropic-messages` (use `--mock` explicitly for offline demos). For quick setup, see [Configuration](/en/reference/config/); this page documents the full schema and all 18 compatibility flags.
+`mizar-llm-router` maps `~/.mizar/models.json` (plus project `.mizar/models.json`), environment variables, and CLI flags onto three protocol adapters: `openai-completions`, `openai-responses`, and `anthropic-messages` (use `--mock` explicitly for offline demos). For quick setup, see [Configuration](/en/reference/config/); this page documents the full schema and all 19 compatibility flags.
 
 ## Built-In Providers & Route Resolution
 
@@ -44,7 +44,7 @@ The root object holds a `providers` map using **camelCase** fields. `apiKey` sup
 | `authHeader` | `boolean` | Force `Authorization: Bearer` authentication header when `true` |
 | `thinkingBudgetTokens` | `number` | Anthropic thinking token budget |
 | `headers` | `Record<string, string>` | Extra custom HTTP headers |
-| `compat` | `CompatConfig` | Provider-level compat switches (all 18 below) |
+| `compat` | `CompatConfig` | Provider-level compat switches (all 19 below) |
 | `models` | `RouterModelConfig[]` | Model catalog entries |
 | `modelOverrides` | `Record<string, ModelOverride>` | Per-model incremental overrides for catalog fields and `compat` |
 
@@ -70,7 +70,7 @@ The root object holds a `providers` map using **camelCase** fields. `apiKey` sup
 
 </div>
 
-## All 18 `compat` Flags
+## All 19 `compat` Flags
 
 Tune protocol differences across gateways and local inference servers (OneAPI, LiteLLM, vLLM, Ollama, Azure) in `provider.compat` or `model.compat`:
 
@@ -90,7 +90,9 @@ Tune protocol differences across gateways and local inference servers (OneAPI, L
 
 </div>
 
-### OpenAI Completions Only (3)
+All three protocols keep context notices in conversation order as tagged user content with a source. Runtime instruction settings never elevate a notice to a privileged role. Anthropic Messages also carries runtime instructions as separate tagged text blocks. Neither kind of message is appended to the static system prompt.
+
+### OpenAI Completions Only (4)
 
 <div data-table-nowrap="first-column">
 
@@ -99,6 +101,7 @@ Tune protocol differences across gateways and local inference servers (OneAPI, L
 | 8 | `thinkingFormat` | `string` | Thinking field dialect: `"none"` \| `"deepseek"` \| `"openai"` \| `"openrouter"` \| `"qwen"` |
 | 9 | `maxTokensField` | `string` | Output cap field name: `"max_tokens"` or `"max_completion_tokens"` |
 | 10 | `supportsUsageInStreaming` | `boolean` | Whether streaming requests include `stream_options: { include_usage: true }` |
+| 11 | `runtimeInstructionMode` | `string` | Use `"tagged"` (default) for trusted runtime instructions. Select `"developer"` or `"system"` only if the gateway accepts that role mid-conversation. |
 
 </div>
 
@@ -108,14 +111,14 @@ Tune protocol differences across gateways and local inference servers (OneAPI, L
 
 | # | Field | Type | Protocol & Behavior |
 | :--- | :--- | :--- | :--- |
-| 11 | `supportsDeveloperRole` | `boolean` | Responses (default `true`): inlines system prompt as `developer` in `input[0]`; falls back to `system` when `false` |
-| 12 | `useTopLevelInstructions` | `boolean` | Responses (default `false`): set `true` only for gateways requiring top-level `instructions` |
-| 13 | `supportsStore` | `boolean` | Responses: whether to emit `store: false` (omit when `false`) |
-| 14 | `supportsStrictMode` | `boolean` | Responses / Tools (default `false`): emit `strict: true` on tool schemas |
-| 15 | `supportsConfigurationUpdate` | `boolean` | Responses (default `false`): pin initial effort and append `configuration_update` on changes |
-| 16 | `supportsAdditionalTools` | `boolean` | Responses (default `false`): append incremental `additional_tools` items (enable only if supported) |
-| 17 | `forceAdaptiveThinking` | `boolean` | Anthropic: force adaptive thinking request parameters |
-| 18 | `supportsCacheControlOnTools` | `boolean` | Anthropic: place a `cache_control` breakpoint on the final declared tool |
+| 12 | `supportsDeveloperRole` | `boolean` | Responses defaults to `true` for inline system prompts and trusted runtime instructions. With `false`, inline prompts use `system` and runtime instructions use tagged text. |
+| 13 | `useTopLevelInstructions` | `boolean` | Responses (default `false`): set `true` only for gateways requiring top-level `instructions` |
+| 14 | `supportsStore` | `boolean` | Responses: whether to emit `store: false` (omit when `false`) |
+| 15 | `supportsStrictMode` | `boolean` | Responses / Tools (default `false`): emit `strict: true` on tool schemas |
+| 16 | `supportsConfigurationUpdate` | `boolean` | Responses (default `false`): pin initial effort and append `configuration_update` on changes |
+| 17 | `supportsAdditionalTools` | `boolean` | Enable incremental `additional_tools` only when the Responses gateway accepts developer items. Otherwise the request uses top-level `tools`. Default `false`. |
+| 18 | `forceAdaptiveThinking` | `boolean` | Anthropic: force adaptive thinking request parameters |
+| 19 | `supportsCacheControlOnTools` | `boolean` | Anthropic: place a `cache_control` breakpoint on the final declared tool |
 
 </div>
 

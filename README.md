@@ -35,7 +35,7 @@
 | :--- | :--- | :--- | :--- |
 | **TUI Workbench** | `mizar` | Interactive coding, refactoring & code review | Fullscreen TUI, native Mermaid previews, OSC 8 hyperlinks, auto-scrolling mouse selection, `!`/`!!` local Bash, `@file` mentions, `/tree`, `/trace` |
 | **Headless CLI** | `mizar exec` | CI pipelines, eval harnesses & automation | Text, single JSON (`--output-format json`) or live NDJSON (`--json`), `--trace-out`, `--timeout`, `--isolated`, deterministic exit codes |
-| **Bridge Host** | `mizar bridge` | Desktop apps & multi-session runtimes ([`@moguw/mizar-sdk`](sdk/ts/)) | Stdio NDJSON JSON-RPC 2.0 (`v2.0`): 53 RPCs, 25 events, reverse `tool.invoke` / `yieldTurn`, `turn.steer`, per-session `cwd`/`env` & `secretEnv` redaction |
+| **Bridge Host** | `mizar bridge` | Desktop apps & multi-session runtimes ([`@moguw/mizar-sdk`](sdk/ts/)) | Stdio NDJSON JSON-RPC 2.0 (`v3.0`): 53 RPCs, 25 events, reverse `tool.invoke` / `yieldTurn`, `turn.steer`, per-session `cwd`/`env` & `secretEnv` redaction |
 | **ACP v2 Host** | `mizar acp` | ACP-compatible IDEs & editors | Native Agent Client Protocol v2 (`protocolVersion: 2`), `configOptions` (`mode`/`model`/`thought_level`), `ReplayGate`, permission prompts, per-session MCP |
 
 ## Quick Start
@@ -74,7 +74,7 @@ mizar -C /path/to/repo
 # 3. Headless single-turn execution with live NDJSON & structured trace export
 mizar exec --json --trace-out trace.json -C /path/to/repo "Summarize workspace layout"
 
-# 4. Start as a Bridge or ACP v2 host
+# 4. Start as a Bridge v3 or ACP v2 host
 mizar bridge --tools-mode coding -C /path/to/repo
 mizar acp -C /path/to/repo
 ```
@@ -98,7 +98,7 @@ cargo run -p mizar-tui --bin mizar -- --mock --read-only
 - Toggle 11 optional runtime modules and 12 host/TUI extensions live via `/settings` or `disabledPlugins`, and hot-reload model routes or MCP servers without restarting.
 
 ### KV-Cache-First Context Engineering & Segment Handoff
-- Strict prompt-prefix stability across OpenAI Completions, OpenAI Responses, and Anthropic Messages adapters (`cache_control` breakpoints, `developer` role alignment, and 18 `compat` flags).
+- Strict prompt-prefix stability across OpenAI Completions, OpenAI Responses, and Anthropic Messages adapters (`cache_control` breakpoints, `developer` role alignment, and 19 `compat` flags).
 - Startup-static `AGENTS.md` / `CLAUDE.md` discovery (`64 KiB` budget, furthest-ancestor eviction) and progressive `<available_skills>` (`SKILL.md` `<location>` pointers + `/<skill>` expansion).
 - **`mizar-handoff`** replaces sidecar summarization with out-of-band warm-prefix handoffs (appending a private schema only during handoff calls): hot-cache-aware tail pruning (`8k` warm suffix), `75%` `softTriggerRatio` auto-budget handoffs (subagents locally emergency-seal at `90%` `hardTriggerRatio`), `60`-minute 0-LLM `IdleSeal`, 0-LLM overflow recovery, `session://current` segment recall, and post-handoff stale-write guards.
 
