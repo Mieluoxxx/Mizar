@@ -156,6 +156,22 @@ impl ActionCtx<'_> {
         self.app.push_notice(NoticeLevel::Info, lines.join("\n"));
     }
 
+    fn show_empty_skills(&mut self, message: &str) {
+        let hint = if self.config.isolated {
+            ui_text(
+                "可在项目的 .mizar/skills 或 .agents/skills 下添加 <name>/SKILL.md。",
+                "Add <name>/SKILL.md under .mizar/skills or .agents/skills in your project.",
+            )
+        } else {
+            ui_text(
+                "可在项目或用户目录的 .mizar/skills 或 .agents/skills 下添加 <name>/SKILL.md。",
+                "Add <name>/SKILL.md under .mizar/skills or .agents/skills in your project or home directory.",
+            )
+        };
+        self.app
+            .push_notice(NoticeLevel::Info, format!("{message} {hint}"));
+    }
+
     pub(super) async fn show_skills(&mut self) {
         let Some(list) = self.list_workspace_skills().await else {
             return;
@@ -166,10 +182,7 @@ impl ActionCtx<'_> {
             .map(|s| s.name.clone())
             .collect();
         if list.is_empty() {
-            self.app.push_notice(
-                NoticeLevel::Info,
-                ui_text("未发现任何技能（可在 ~/.agents/skills 或 <project>/.agents/skills 添加 <name>/SKILL.md）", "No skills. Add <name>/SKILL.md under ~/.agents/skills or <project>/.agents/skills."),
-            );
+            self.show_empty_skills(ui_text("未发现任何技能。", "No skills."));
             return;
         }
         let mut lines = vec![ui_format!(
@@ -419,10 +432,10 @@ impl ActionCtx<'_> {
             .collect();
         items.sort_by(|a, b| a.name.cmp(&b.name));
         if items.is_empty() {
-            self.app.push_notice(
-                NoticeLevel::Info,
-                ui_text("未发现可交互调用的技能（可在 ~/.agents/skills 或 <project>/.agents/skills 添加 <name>/SKILL.md）", "No interactive skills. Add <name>/SKILL.md under ~/.agents/skills or <project>/.agents/skills."),
-            );
+            self.show_empty_skills(ui_text(
+                "未发现可交互调用的技能。",
+                "No interactive skills.",
+            ));
         } else {
             self.app.overlay.open_skill_picker(items);
         }
