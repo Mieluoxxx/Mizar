@@ -64,7 +64,49 @@ struct SealScope {
 }
 
 impl SealScope {
-    fn capture(session: &Session) -> Self {
+    fn pending_start(log: &[SessionEntry], work: &[usize]) -> usize {
+        // Resume reuses TurnStart, so its user input and attachments remain pending.
+        let turn_start = log
+            .iter()
+            .rposition(|entry| {
+                matches!(
+                    entry.event,
+                    SessionEvent::Trace {
+                        detail: SessionTraceEvent::TurnStart { .. }
+                    }
+                )
+            })
+            .unwrap_or(0);
+        for (i, &idx) in work.iter().enumerate().rev() {
+            match log[idx].event {
+                SessionEvent::Assistant { .. } | SessionEvent::ToolResult { .. } => return i + 1,
+                SessionEvent::User { .. } if idx < turn_start => {
+                    // Superseded input includes file mentions up to TurnEnd. Preserve
+                    // inter-turn notices, and err on the side of keeping the suffix
+                    // when an interrupted log has no matching end.
+                    for (offset, entry) in log[idx + 1..turn_start].iter().enumerate() {
+                        match entry.event {
+                            SessionEvent::Trace {
+                                detail: SessionTraceEvent::TurnEnd { .. },
+                            } => {
+                                let end = idx + 1 + offset;
+                                return work.partition_point(|&j| j < end);
+                            }
+                            SessionEvent::Trace {
+                                detail: SessionTraceEvent::TurnStart { .. },
+                            } => break,
+                            _ => {}
+                        }
+                    }
+                    return i + 1;
+                }
+                _ => {}
+            }
+        }
+        0
+    }
+
+    fn capture(session: &Session, trigger: HandoffTrigger) -> Self {
         session.with_visible_projection(|log, visible, pruned, _, next_seq| {
             let (previous_digest, work) = match visible.split_first() {
                 Some((&idx, rest)) => match &log[idx].event {
@@ -73,24 +115,16 @@ impl SealScope {
                 },
                 None => (HandoffDigest::default(), visible),
             };
-            // A pre-step or overflow handoff may run after input was recorded but
-            // before the main model has seen it. Keep the entire unsent suffix,
-            // including attached files, images and steering inputs, in the live view.
-            let after_activity = work
-                .iter()
-                .rposition(|&idx| {
-                    matches!(
-                        log[idx].event,
-                        SessionEvent::Assistant { .. } | SessionEvent::ToolResult { .. }
-                    )
-                })
-                .map_or(0, |i| i + 1);
-            let pending = &work[after_activity..];
-            let split = if pending
+            let pending_start = if trigger == HandoffTrigger::Manual {
+                work.len()
+            } else {
+                Self::pending_start(log, work)
+            };
+            let split = if work[pending_start..]
                 .iter()
                 .any(|&idx| matches!(log[idx].event, SessionEvent::User { .. }))
             {
-                after_activity
+                pending_start
             } else {
                 work.len()
             };
@@ -352,11 +386,15 @@ impl HandoffRuntime {
     ) -> Result<HandoffReport, HandoffError> {
         let cfg = self.config();
         if !cfg.enabled {
-            return Ok(HandoffReport::skipped("handoff is disabled"));
+            let report = HandoffReport::skipped("handoff is disabled");
+            self.emit_end_event(&session.id, &report);
+            return Ok(report);
         }
         let _lock = self.try_lock_session(&session.id)?;
 
         if cancel.is_cancelled() {
+            let report = HandoffReport::skipped("handoff cancelled before start");
+            self.emit_end_event(&session.id, &report);
             return Err(HandoffError::Llm(LlmError::cancelled()));
         }
 
@@ -406,12 +444,16 @@ impl HandoffRuntime {
         budget: ContextBudget,
         cancel: &CancellationToken,
     ) -> Result<HandoffReport, HandoffError> {
-        let scope = SealScope::capture(session);
+        let scope = SealScope::capture(session, trigger);
         if scope.entries.is_empty() {
-            return Ok(HandoffReport {
+            let report = HandoffReport {
                 trigger,
                 ..HandoffReport::skipped("no unsealed conversation turns to handoff")
-            });
+            };
+            if trigger == HandoffTrigger::Manual {
+                self.emit_end_event(&session.id, &report);
+            }
+            return Ok(report);
         }
 
         let tokens_before = self.estimated_tokens(session);
@@ -955,7 +997,7 @@ impl HandoffRuntime {
         );
         let report = self.commit_seal(
             session,
-            SealScope::capture(session),
+            SealScope::capture(session, trigger),
             trigger,
             tokens_before,
             Err(reason),
