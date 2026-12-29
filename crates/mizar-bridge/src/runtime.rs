@@ -160,16 +160,19 @@ pub(crate) async fn start_runtime(
             Default::default(),
         )?;
         mount_plugin(&app, "CodemodePlugin", CodemodePlugin, Default::default())?;
-        mount_plugin(
-            &app,
-            "SkillRegistry",
-            SkillRegistry::plugin(),
-            Default::default(),
-        )?;
 
         let mut skills_cfg = SkillsConfig::new(&workspace);
         host.loaded.apply_skills_config(&mut skills_cfg);
-        mount_plugin(&app, "SkillsPlugin", SkillsPlugin, skills_cfg)?;
+        // Plugin bundles can register providers as soon as the registry exists.
+        if skills_cfg.enabled {
+            mount_plugin(
+                &app,
+                "SkillRegistry",
+                SkillRegistry::plugin(),
+                Default::default(),
+            )?;
+            mount_plugin(&app, "SkillsPlugin", SkillsPlugin, skills_cfg)?;
+        }
 
         let mut instructions_cfg = InstructionsConfig::new(&workspace);
         instructions_cfg.mizar_home = host.loaded.global_dir.clone();

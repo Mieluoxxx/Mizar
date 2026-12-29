@@ -59,6 +59,13 @@ struct SkillRoot {
     path: PathBuf,
     source: SkillSource,
     rank: u32,
+    excluded: Vec<PathBuf>,
+}
+
+impl SkillRoot {
+    fn excludes(&self, canonical: &Path) -> bool {
+        self.excluded.iter().any(|dir| canonical.starts_with(dir))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -181,8 +188,14 @@ impl FilesystemSkillProvider {
         let mut seen_paths = HashSet::new();
         let mut push_root = |path: PathBuf, source: SkillSource, rank: u32, skip: &[PathBuf]| {
             let key = canonical_or_raw(&path);
-            if !skip.contains(&key) && seen_paths.insert(key) {
-                roots.push(SkillRoot { path, source, rank });
+            let root = SkillRoot {
+                path,
+                source,
+                rank,
+                excluded: skip.to_vec(),
+            };
+            if !root.excludes(&key) && seen_paths.insert(key) {
+                roots.push(root);
             }
         };
 
@@ -286,16 +299,18 @@ impl FilesystemSkillProvider {
         if self.headers.lock().unwrap().contains_key(&abs_target) {
             return true;
         }
-        self.resolve_roots(cwd)
-            .into_iter()
-            .any(|root| is_potential_skill_path(&canonical_or_raw(&root.path), &abs_target))
+        self.resolve_roots(cwd).into_iter().any(|root| {
+            !root.excludes(&abs_target)
+                && is_potential_skill_path(&canonical_or_raw(&root.path), &abs_target)
+        })
     }
 }
 
 fn scan_root_skill_files(
-    root_path: &Path,
+    root: &SkillRoot,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let root_path = &root.path;
     if !root_path.exists() {
         return Ok(Vec::new());
     }
@@ -309,7 +324,7 @@ fn scan_root_skill_files(
             return Err("skill discovery cancelled".into());
         }
         let canonical_dir = canonical_or_raw(&dir);
-        if !visited_dirs.insert(canonical_dir) {
+        if root.excludes(&canonical_dir) || !visited_dirs.insert(canonical_dir) {
             continue;
         }
 
@@ -374,7 +389,7 @@ impl FilesystemSkillProvider {
                 .ok()
                 .map(|m| FileStamp::from(&m))
                 .hash(&mut hasher);
-            let found = match scan_root_skill_files(&root.path, &options.cancel) {
+            let found = match scan_root_skill_files(&root, &options.cancel) {
                 Ok(items) => items,
                 Err(err) => {
                     self.ctx.logger_named("skills").warn(format!(
@@ -389,6 +404,10 @@ impl FilesystemSkillProvider {
                 let Ok(canonical) = std::fs::canonicalize(&path) else {
                     continue;
                 };
+                // A leaf SKILL.md can itself be a symlink into a user directory.
+                if root.excludes(&canonical) {
+                    continue;
+                }
                 let Ok(meta) = std::fs::metadata(&canonical) else {
                     continue;
                 };
