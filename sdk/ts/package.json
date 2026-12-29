@@ -1,15 +1,18 @@
 {
-  "name": "@mizar/sdk",
+  "name": "@moguw/mizar-sdk",
   "version": "0.4.4",
   "description": "Official TypeScript SDK for the Mizar long-lived stdio JSON-RPC 2.0 bridge",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "engines": {
     "node": ">=22.0.0"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/Mieluoxxx/Mizar.git",
+    "url": "git+https://github.com/Mieluoxxx/Mizar.git",
     "directory": "sdk/ts"
   },
   "exports": {
@@ -21,7 +24,7 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "mizar-sdk": "./dist/cli.js"
+    "mizar-sdk": "dist/cli.js"
   },
   "files": [
     "dist",

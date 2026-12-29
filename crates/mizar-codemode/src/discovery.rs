@@ -40,12 +40,18 @@ impl Waiting {
         }
     }
 
-    pub async fn wait(&self, rt: &ToolRuntime, name: &str) -> Result<(), String> {
+    pub async fn wait(
+        &self,
+        rt: &ToolRuntime,
+        session: Option<&str>,
+        name: &str,
+    ) -> Result<(), String> {
         let name = clean(name);
         if name.is_empty() {
             return Ok(());
         }
-        let mut matches = rt.namespace_statuses().into_iter().filter(|(ns, _)| {
+        let statuses = rt.namespace_statuses_for(session);
+        let mut matches = statuses.into_iter().filter(|(ns, _)| {
             let short = ns.strip_prefix("mcp__").unwrap_or(ns);
             let dotted = ns.replace("__", ".");
             [ns.as_str(), short, &dotted].into_iter().any(|alias| {
@@ -134,7 +140,7 @@ pub(super) fn api(
                     .map_or_else(|| format!("tools.{}", t.name), |ns| ns.name.clone()),
             );
         }
-        for (ns, status) in rt.namespace_statuses() {
+        for (ns, status) in rt.namespace_statuses_for(session) {
             match &*status.borrow() {
                 None => {
                     index.insert(format!("{ns} (connecting; await api(\"{ns}\"))"));

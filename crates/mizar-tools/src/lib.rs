@@ -729,6 +729,8 @@ impl ToolRuntimeInfo {
 
 #[derive(Debug, Clone)]
 pub struct ToolLoadout {
+    /// Stable policy hint, independent of external tools finishing registration.
+    pub explicit_local_only: bool,
     pub declared: Vec<ToolRuntimeInfo>,
     pub callable: Vec<ToolRuntimeInfo>,
     pub registered: Vec<ToolRuntimeInfo>,
@@ -1004,7 +1006,11 @@ pub fn resolve_canonical_target(target: &Path) -> std::io::Result<Option<PathBuf
 #[derive(Debug, Clone)]
 enum SessionToolPolicy {
     IncrementalAdded(Vec<String>),
-    Explicit(Vec<String>),
+    Explicit {
+        names: Vec<String>,
+        // Keep the exact namespace during reconnect, when the definitions are absent.
+        namespaces: HashMap<String, String>,
+    },
     Restored(Vec<String>),
     Delta {
         enable: HashSet<String>,
@@ -1143,7 +1149,7 @@ impl ToolState {
             && let Some(policy) = self.session_policies.get(sid)
         {
             return match policy {
-                SessionToolPolicy::Explicit(names) | SessionToolPolicy::Restored(names) => {
+                SessionToolPolicy::Explicit { names, .. } | SessionToolPolicy::Restored(names) => {
                     names.iter().any(|n| n == &tool.name)
                 }
                 SessionToolPolicy::IncrementalAdded(added) => {
@@ -1182,7 +1188,12 @@ impl ToolState {
         let mut seen = HashSet::new();
         let policy = session_id.and_then(|sid| self.session_policies.get(sid));
         match policy {
-            Some(SessionToolPolicy::Explicit(explicit) | SessionToolPolicy::Restored(explicit)) => {
+            Some(
+                SessionToolPolicy::Explicit {
+                    names: explicit, ..
+                }
+                | SessionToolPolicy::Restored(explicit),
+            ) => {
                 self.push_named_defs(explicit, &mut seen, &mut out);
             }
             Some(SessionToolPolicy::Delta { enable, disable }) => {
@@ -1247,7 +1258,7 @@ impl ToolState {
             ToolExposure::Codemode | ToolExposure::Deferred => {
                 if let Some(sid) = session_id {
                     match self.session_policies.get(sid) {
-                        Some(SessionToolPolicy::Explicit(allowed)) => {
+                        Some(SessionToolPolicy::Explicit { names: allowed, .. }) => {
                             if !allowed.iter().any(|name| name == tool_name) {
                                 return false;
                             }
@@ -1424,6 +1435,32 @@ impl ToolRuntime {
             .collect()
     }
 
+    /// Explicit allowlists also limit discovery while an external namespace is connecting.
+    pub fn namespace_statuses_for(
+        &self,
+        session_id: Option<&str>,
+    ) -> Vec<(String, NamespaceStatus)> {
+        let mut statuses = self.namespace_statuses();
+        if statuses.is_empty() {
+            return statuses;
+        }
+        let st = self.state.lock().unwrap();
+        if let Some(SessionToolPolicy::Explicit { names, namespaces }) =
+            session_id.and_then(|sid| st.session_policies.get(sid))
+        {
+            statuses.retain(|(ns, _)| {
+                names.iter().any(|name| match st.find(name) {
+                    Some(tool) => {
+                        tool.namespace.as_ref().is_some_and(|n| n.name == *ns)
+                            && st.is_callable_in_sandbox(session_id, name)
+                    }
+                    None => !st.is_excluded(name) && namespaces.get(name) == Some(ns),
+                })
+            });
+        }
+        statuses
+    }
+
     pub fn catalog_version(&self) -> u64 {
         self.state.lock().unwrap().catalog_version
     }
@@ -1538,8 +1575,9 @@ impl ToolRuntime {
 
     pub fn active_tool_snapshot(&self, session_id: &str) -> Vec<String> {
         let st = self.state.lock().unwrap();
-        if let Some(SessionToolPolicy::Explicit(names) | SessionToolPolicy::Restored(names)) =
-            st.session_policies.get(session_id)
+        if let Some(
+            SessionToolPolicy::Explicit { names, .. } | SessionToolPolicy::Restored(names),
+        ) = st.session_policies.get(session_id)
         {
             return names
                 .iter()
@@ -1590,11 +1628,22 @@ impl ToolRuntime {
                 .into_iter()
                 .filter(|n| st.is_activatable_name(session_id, n))
                 .collect();
-            if !matches!(st.session_policies.get(session_id), Some(SessionToolPolicy::Explicit(old)) if *old == valid)
+            let namespaces = valid
+                .iter()
+                .filter_map(|name| {
+                    let ns = st.find(name)?.namespace.as_ref()?;
+                    Some((name.clone(), ns.name.clone()))
+                })
+                .collect();
+            if !matches!(st.session_policies.get(session_id),
+                Some(SessionToolPolicy::Explicit { names, namespaces: old }) if *names == valid && *old == namespaces)
             {
                 st.session_policies.insert(
                     session_id.to_string(),
-                    SessionToolPolicy::Explicit(valid.clone()),
+                    SessionToolPolicy::Explicit {
+                        names: valid.clone(),
+                        namespaces,
+                    },
                 );
                 st.policy_changed();
             }
@@ -1716,7 +1765,7 @@ impl ToolRuntime {
         let added = {
             let mut st = self.state.lock().unwrap();
             let policy = st.session_policies.get(session_id);
-            if matches!(policy, Some(SessionToolPolicy::Explicit(_)))
+            if matches!(policy, Some(SessionToolPolicy::Explicit { .. }))
                 || (restored_only && !matches!(policy, Some(SessionToolPolicy::Restored(_))))
             {
                 return Vec::new();
@@ -1748,7 +1797,7 @@ impl ToolRuntime {
                     .entry(session_id.to_string())
                     .or_insert_with(|| SessionToolPolicy::IncrementalAdded(Vec::new()));
                 match policy {
-                    SessionToolPolicy::Explicit(_) => {
+                    SessionToolPolicy::Explicit { .. } => {
                         return Vec::new();
                     }
                     SessionToolPolicy::Restored(list)
@@ -1820,6 +1869,10 @@ impl ToolRuntime {
             (
                 hooks,
                 ToolLoadout {
+                    explicit_local_only: matches!(
+                        session_id.and_then(|sid| st.session_policies.get(sid)),
+                        Some(SessionToolPolicy::Explicit { namespaces, .. }) if namespaces.is_empty()
+                    ),
                     declared,
                     callable,
                     registered,

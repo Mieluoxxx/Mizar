@@ -171,7 +171,7 @@ impl TurnHistory {
             }
             for &idx in &indices[self.projected..] {
                 if let Some(message) = project_entry_message(log, &log[idx], pruned, None) {
-                    self.messages.push(message.into());
+                    push_model_message(&mut self.messages, message, AsRef::as_ref);
                 }
             }
             self.projected = indices.len();
@@ -1044,6 +1044,21 @@ impl Session {
         self.derive_messages_snapshot().1
     }
 
+    /// Project only the part about to be sealed, retaining the previous checkpoint
+    /// even when it was written after the first retained input.
+    pub fn derive_messages_for_handoff(&self, first_kept_seq: u64) -> Vec<Message> {
+        self.with_visible_and_pruned(|log, indices, pruned| {
+            let len = indices
+                .iter()
+                .take_while(|&&i| {
+                    matches!(log[i].event, SessionEvent::Handoff { .. })
+                        || log[i].seq < first_kept_seq
+                })
+                .count();
+            project_messages(log, &indices[..len], pruned)
+        })
+    }
+
     pub fn derive_messages_snapshot(&self) -> (usize, Vec<Message>) {
         self.with_visible_and_pruned(|log, indices, pruned| {
             (log.len(), project_messages(log, indices, pruned))
@@ -1436,14 +1451,13 @@ fn project_history_page_from_indices(
     let mut all = Vec::with_capacity(page.len());
     for &idx in page {
         let entry = &log[idx];
-        if let Some((message, source, metadata)) =
+        if let Some((message, metadata)) =
             project_entry_for_history(log, entry, pruned_map, segments_override)
         {
             all.push(HistoryMessage {
                 seq: entry.seq,
                 ts: entry.ts,
                 message,
-                source,
                 metadata,
             });
         }
@@ -1463,8 +1477,18 @@ fn project_entry_message(
     segments_override: Option<&[SegmentMeta]>,
 ) -> Option<Message> {
     match &entry.event {
-        SessionEvent::User { text, images, .. }
-        | SessionEvent::ContextNotice { text, images, .. } => Some(Message::User {
+        SessionEvent::ContextNotice {
+            format,
+            source,
+            text,
+            images,
+        } => Some(Message::Context {
+            format: *format,
+            source: source.clone(),
+            content: text.clone(),
+            images: images.clone(),
+        }),
+        SessionEvent::User { text, images, .. } => Some(Message::User {
             content: text.clone(),
             images: images.clone(),
         }),
@@ -1500,13 +1524,10 @@ fn project_entry_message(
                     &owned_segments
                 }
             };
-            Some(Message::user(render_handoff_message(
-                meta,
-                summary,
-                next_step.as_deref(),
-                digest,
-                segments,
-            )))
+            Some(Message::context(
+                "handoff",
+                render_handoff_message(meta, summary, next_step.as_deref(), digest, segments),
+            ))
         }
         SessionEvent::BashExecution {
             command,
@@ -1536,7 +1557,7 @@ fn project_entry_message(
             {
                 let _ = write!(content, "\n\nCommand exited with code {code}");
             }
-            Some(Message::user(content))
+            Some(Message::context("bash-execution", content))
         }
         SessionEvent::ToolResultPrune { .. }
         | SessionEvent::ActiveTools { .. }
@@ -1550,11 +1571,10 @@ fn project_entry_for_history(
     entry: &SessionEntry,
     pruned_map: &HashMap<u64, String>,
     segments_override: Option<&[SegmentMeta]>,
-) -> Option<(Message, Option<String>, Option<serde_json::Value>)> {
+) -> Option<(Message, Option<serde_json::Value>)> {
     let message = project_entry_message(log, entry, pruned_map, segments_override)?;
-    let (source, metadata) = match &entry.event {
-        SessionEvent::User { metadata, .. } => (None, metadata.clone()),
-        SessionEvent::ContextNotice { source, .. } => (Some(source.clone()), None),
+    let metadata = match &entry.event {
+        SessionEvent::User { metadata, .. } => metadata.clone(),
         SessionEvent::Handoff {
             meta,
             next_step,
@@ -1562,19 +1582,34 @@ fn project_entry_for_history(
             tokens_after,
             digest,
             ..
-        } => (
-            Some("handoff".to_owned()),
-            Some(serde_json::json!({
-                "handoff": meta,
-                "digest": digest,
-                "nextStep": next_step,
-                "tokensBefore": tokens_before,
-                "tokensAfter": tokens_after,
-            })),
-        ),
-        _ => (None, None),
+        } => Some(serde_json::json!({
+            "handoff": meta,
+            "digest": digest,
+            "nextStep": next_step,
+            "tokensBefore": tokens_before,
+            "tokensAfter": tokens_after,
+        })),
+        _ => None,
     };
-    Some((message, source, metadata))
+    Some((message, metadata))
+}
+
+// Older logs and concurrent notice injection can interleave context with a tool batch.
+// Move only the result in the model view. History and stored sequence numbers stay intact.
+fn push_model_message<T: From<Message>>(
+    messages: &mut Vec<T>,
+    message: Message,
+    view: impl Fn(&T) -> &Message,
+) {
+    if matches!(message, Message::Tool { .. }) {
+        let mut index = messages.len();
+        while index > 0 && matches!(view(&messages[index - 1]), Message::Context { .. }) {
+            index -= 1;
+        }
+        messages.insert(index, message.into());
+    } else {
+        messages.push(message.into());
+    }
 }
 
 fn project_messages(
@@ -1585,7 +1620,7 @@ fn project_messages(
     let mut messages = Vec::with_capacity(indices.len());
     for &idx in indices {
         if let Some(message) = project_entry_message(log, &log[idx], pruned_map, None) {
-            messages.push(message);
+            push_model_message(&mut messages, message, |m| m);
         }
     }
     messages

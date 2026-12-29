@@ -33,7 +33,8 @@ Mizar 默认只向模型暴露最精简的核心工具，以降低上下文占�
 
 交互式 TUI 会额外挂载两个基于会话信箱与按需唤醒的编排插件（可通过 `disabledPlugins: ["subagent", "schedule"]` 在启动期或 `/reload` 时启停，受会话工具策略与审批闸门约束）：
 
-- **`subagent`**（`spawn` / `send` / `list` / `status` / `stop` / `models`）：派生独立持久化的只读子会话（不继承父历史，仅开放父会话可用的内置只读文件工具 `read`/`grep`/`find`/`ls`，禁止写工具、Bash、递归子代理与手动 `handoff`），支持 `spawn` 指定 `<provider>/<model>` 与 `reasoningEffort`，完成后将报告回写父会话信箱；`list` / `status` / `models` 为只读操作。
+- **`subagent`**（`spawn` / `send` / `list` / `status` / `stop` / `models`）：派生独立持久化的只读子会话（不继承父历史，仅可使用父会话开放的 `read`、`grep`、`find`，禁止写工具、Bash、MCP、递归子代理与手动 `handoff`），支持 `spawn` 指定 `<provider>/<model>` 与 `reasoningEffort`，完成后将报告回写父会话信箱；`list` / `status` / `models` 为只读操作。
+  创建或追问时，若父会话开放 `codemode`，子代理可在同一只读范围内批量查询并筛选结果。启用 `codemode.onlyMode` 后，模型只看到 `codemode`。子代理的沙箱输出超限时在内存中截断。
 - **`schedule`**（`create` / `list` / `cancel`）：为当前会话创建单次或周期提醒（`1s`–`366d`，单会话最多 `32` 条，重复周期合并去重、不跨进程恢复），到期后投递至会话信箱按需唤醒；`list` 为只读操作。
 
 ## 外部工具扩展
@@ -103,12 +104,12 @@ return { readme, status };
 
 ## 渐进式技能（`SKILL.md`）
 
-技能以标准 `SKILL.md` 文件组织，**不注册额外工具**，支持按以下优先级自动发现与同名覆写（`--isolated` 时跳过用户全局目录）：
+将技能写入技能目录下的 `<name>/SKILL.md`。技能不注册额外工具。文件系统中出现同名技能时，使用以下顺序中最先匹配的一项。
 
-1. 项目目录：`<workspace>/.agents/skills/`
-2. 自定义目录：`settings.json` 中的 `skills.customDirs`
-3. 用户全局目录：`~/.agents/skills/`（可通过 `MIZAR_AGENTS_HOME` 重定向）
-4. 内置技能包（可通过 `skills.bundledDir` 或 `MIZAR_BUNDLED_SKILL_DIR` 覆盖）
+1. 项目 `.mizar/skills/`，然后是 `.agents/skills/`。每类目录先查当前工作区，再查最近的 Git 根目录。
+2. `settings.json` 中 `skills.customDirs` 指定的自定义目录。
+3. 用户 `~/.mizar/skills/`，然后是 `~/.agents/skills/`。可分别通过 `MIZAR_HOME` 和 `MIZAR_AGENTS_HOME` 重定向它们的上级目录。`--isolated` 跳过这两个用户目录。
+4. 通过 `skills.bundledDir` 或 `MIZAR_BUNDLED_SKILL_DIR` 配置的内置技能包。
 
 两种使用方式：
 

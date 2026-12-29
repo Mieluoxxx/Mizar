@@ -19,7 +19,7 @@ pub use error::{
 pub use request::RequestMessage;
 pub use sse::{SseEvent, SseParser, prefix_digest};
 pub use types::{
-    CacheRetention, CompletionRequest, ContentBlock, ContentBlockKind, FinishReason,
+    CacheRetention, CompletionRequest, ContentBlock, ContentBlockKind, ContextFormat, FinishReason,
     ImageAttachment, MAX_IMAGES_PER_MESSAGE, Message, ModelInfo, NestedToolCall, NestedToolStatus,
     OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH, ProviderInfo, ReasoningEffort, ReplayEnvelope,
     SessionAffinityMode, StreamChunk, TokenUsage, ToolCall, ToolChoice, ToolSchema,

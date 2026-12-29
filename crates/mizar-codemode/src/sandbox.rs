@@ -473,7 +473,7 @@ pub(crate) async fn run_script(
                 let rt = api_rt.clone();
                 let session = api_session.clone();
                 async move {
-                    ApiResult(wait.wait(&rt, &name).await
+                    ApiResult(wait.wait(&rt, session.as_deref(), &name).await
                         .and_then(|()| crate::discovery::api(&rt, session.as_deref(), &name, page, full)))
                 }
             })).map_err(|e| e.to_string())?;
@@ -591,7 +591,7 @@ pub(crate) async fn run_script(
                     let attachments = Arc::clone(&attachments_host);
                     let seq = Arc::clone(&seq_host);
                     async move {
-                        if !callable_catalog(&tools, session.as_deref()).1.describe.contains_key(&raw_name) && let Err(error) = wait.wait(&tools, &raw_name).await {
+                        if !callable_catalog(&tools, session.as_deref()).1.describe.contains_key(&raw_name) && let Err(error) = wait.wait(&tools, session.as_deref(), &raw_name).await {
                             return Ok(json!({"ok":false,"error":error}).to_string());
                         }
                         let (catalog, view) = callable_catalog(&tools, session.as_deref());

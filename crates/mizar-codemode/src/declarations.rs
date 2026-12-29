@@ -24,9 +24,39 @@ pub fn to_codemode_identifier(name: &str) -> String {
 
 pub fn prepare_codemode_loadout(loadout: &ToolLoadout, only_mode: bool) -> ToolLoadoutChanges {
     let mut changes = ToolLoadoutChanges::default();
-    if !only_mode {
-        return changes;
+    let read_only = loadout.explicit_local_only
+        && loadout
+            .callable
+            .iter()
+            .all(|t| t.namespace.is_none() && t.annotations.read_only);
+    let mut rules = if read_only && loadout.callable.is_empty() {
+        vec!["Use await api() to check which tools are available before batching independent calls with Promise.allSettled.".into()]
+    } else if read_only {
+        changes.descriptions.insert(
+            CODEMODE_TOOL_NAME.into(),
+            "Run async JavaScript in QuickJS without Node, network or timers. Use await api() to list the available read-only tools and await describeTool(name) for arguments. Call await tools.name(args). Filter and aggregate results before returning. Logs and return values share an 8 KiB limit.".into(),
+        );
+        vec!["Batch independent lookups in one codemode script with Promise.allSettled and inspect failures. For file searches return only matching paths, line numbers and short excerpts.".into()]
+    } else {
+        vec![
+            "Combine independent calls in one codemode script with Promise.allSettled and inspect rejections. Await dependent calls in order. Return only what the next decision needs. For example, to extract errors from settled Bash calls: return rs.map(r => r.status === 'fulfilled' ? r.value.output.split('\\n').filter(line => /error/i.test(line)).slice(0, 5) : String(r.reason))".into(),
+            "Use JavaScript in codemode for geometry and numerical calculations. For visual or frontend work, build a minimal renderable version early, take a screenshot when possible, and refine it based on what you see.".into(),
+        ]
+    };
+    if only_mode {
+        prepare_only_mode(loadout, &mut changes, &mut rules);
     }
+    changes
+        .additional_guidelines
+        .insert(CODEMODE_TOOL_NAME.into(), rules);
+    changes
+}
+
+fn prepare_only_mode(
+    loadout: &ToolLoadout,
+    changes: &mut ToolLoadoutChanges,
+    rules: &mut Vec<String>,
+) {
     changes.hidden_declarations = loadout
         .declared
         .iter()
@@ -34,7 +64,6 @@ pub fn prepare_codemode_loadout(loadout: &ToolLoadout, only_mode: bool) -> ToolL
         .map(|t| t.name.clone())
         .collect();
 
-    let mut rules = Vec::new();
     for name in ["bash", "read", "write", "edit", "job", "grep", "find"] {
         let Some(tool) = loadout
             .callable
@@ -75,10 +104,4 @@ pub fn prepare_codemode_loadout(loadout: &ToolLoadout, only_mode: bool) -> ToolL
             .collect::<String>();
         rules.push(format!("tools.{name} — {summary}"));
     }
-    if !rules.is_empty() {
-        changes
-            .additional_guidelines
-            .insert(CODEMODE_TOOL_NAME.into(), rules);
-    }
-    changes
 }

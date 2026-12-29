@@ -581,8 +581,13 @@ pub async fn build_settings_entries_async(
                 continue;
             }
             let source = match &s.source {
-                mizar_skills::SkillSource::ProjectAgents => ui_text("项目", "project").to_string(),
-                mizar_skills::SkillSource::UserAgents => ui_text("全局", "global").to_string(),
+                mizar_skills::SkillSource::ProjectMizar
+                | mizar_skills::SkillSource::ProjectAgents => {
+                    ui_text("项目", "project").to_string()
+                }
+                mizar_skills::SkillSource::UserMizar | mizar_skills::SkillSource::UserAgents => {
+                    ui_text("全局", "global").to_string()
+                }
                 mizar_skills::SkillSource::Custom => ui_text("自定义", "custom").to_string(),
                 mizar_skills::SkillSource::Bundled => ui_text("内置", "bundled").to_string(),
                 mizar_skills::SkillSource::Runtime => ui_text("运行时", "runtime").to_string(),
