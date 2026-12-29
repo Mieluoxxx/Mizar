@@ -1,13 +1,14 @@
-# @mizar/sdk
+# @moguw/mizar-sdk
 
-Official zero-runtime-dependency TypeScript SDK for driving the Mizar long-lived `mizar bridge` process over strictly `\n`-delimited NDJSON JSON-RPC 2.0 (`protocolVersion: "2.0"`).
+Official zero-runtime-dependency TypeScript SDK for driving the Mizar long-lived `mizar bridge` process over strictly `\n`-delimited NDJSON JSON-RPC 2.0 (`protocolVersion: "3.0"`).
 
 ## Installation
 
-Install directly from a Mizar GitHub Release tarball (for example `v0.4.4`):
+Install the npm package matching your released CLI. Check that `mizar bridge --protocol-version` prints `3.0` before using the examples below.
 
 ```sh
-pnpm add https://github.com/Mieluoxxx/Mizar/releases/download/v0.4.4/mizar-sdk-v0.4.4.tgz
+version=$(mizar --version | awk '{print $2}')
+pnpm add "@moguw/mizar-sdk@${version}"
 ```
 
 Prebuilt downloads support Apple Silicon with native arm64 Node.js and Linux on x64 or arm64. For a local source build, set `MIZAR_BIN` to the executable path.
@@ -23,7 +24,7 @@ pnpm exec mizar-sdk install
 Configure a provider before starting the Bridge, or pass `mock: true` for an offline demo. Missing routes no longer select a mock automatically. `reloadRouter` replaces the provider table; pass a nonempty `providers` object with `api`, `name` and `authHeader` as applicable. After reloading, query `runtime.info` for the current provider and model rather than reusing the startup handshake.
 
 ```ts
-import { MizarClient, ensureMizarBinary } from "@mizar/sdk";
+import { MizarClient, ensureMizarBinary } from "@moguw/mizar-sdk";
 
 await ensureMizarBinary();
 
@@ -39,6 +40,7 @@ const ready = await client.start();
 console.log("Bridge ready:", ready.protocolVersion, ready.activeProvider);
 
 const { sessionId } = await client.createSession({ title: "demo" });
+await client.appendNotice({ sessionId, source: "workspace", text: "Branch: main" });
 const off = client.on("agent.text_delta", (ev) => process.stdout.write(ev.text));
 
 const turn = await client.runTurnAndWait({ sessionId, input: "Summarize README.md" });
@@ -46,12 +48,23 @@ if (turn.canResume) {
   await client.resumeTurnAndWait({ sessionId });
 }
 off();
+
+const history = await client.getSessionHistory(sessionId);
+for (const message of history.messages ?? []) {
+  if (message.role === "context") console.log(message.source, message.content);
+}
 await client.stop();
 ```
 
-The CLI and SDK use Bridge protocol 2.0. Install the same release of the CLI and `@mizar/sdk`. `start()` verifies both the protocol major and the exact `bridgeVersion` before exposing `bridge.ready`. An optional leading `v` is accepted. Setting `opts.version` cannot override the SDK release. With `isolated: true` sessions stay in memory even when a sessions directory is supplied. `llmComplete` accepts optional `toolChoice: "auto" | "none"`. For a budget-limited turn, listen for `agent.turn_notice` and read the final text from `agent.turn_end.text` when `reason` is `max_steps`. Send another turn with the same session ID to continue with a new budget.
+The CLI and SDK use Bridge protocol 3.0. Install the same release of the CLI and `@moguw/mizar-sdk`. `start()` verifies both the protocol major and the exact `bridgeVersion` before exposing `bridge.ready`. An optional leading `v` is accepted. Setting `opts.version` cannot override the SDK release. With `isolated: true` sessions stay in memory even when a sessions directory is supplied. `llmComplete` accepts optional `toolChoice: "auto" | "none"`. For a budget-limited turn, listen for `agent.turn_notice` and read the final text from `agent.turn_end.text` when `reason` is `max_steps`. Send another turn with the same session ID to continue with a new budget.
 
 `runTurn` and `resumeTurn` return `{ runId, sessionId }`; their `agent.turn_start` and `agent.turn_end` notifications carry that same `runId`. `runTurnAndWait` and `resumeTurnAndWait` match only that `runId`, so they are unaffected by other turns. Turns started by queued follow-ups or background-job wakeups use `trigger: "wakeup"` and `runId: null`.
+
+## Migrating to Bridge 3.0
+
+- Switch on `HistoryMessage.role` when rendering history. Notices, handoff summaries and included Bash output now have `role: "context"`, with `source`, `content` and optional `images`. A `user` message represents user input. The Bridge applies this mapping when it reads existing JSONL sessions, including paginated or unloaded history.
+- `appendNotice` still takes `text`. For a stateless request, `llmComplete` accepts `{ role: "context", source: "workspace", content: "Branch: main" }`. Both require a nonblank source. Treat it as a label only. Hosts cannot set the runtime-only `developer` role through either method.
+- Discard cached history from Bridge 2.x. JSON-RPC frames still use `"jsonrpc": "2.0"`.
 
 ## Host Capabilities
 

@@ -15,7 +15,7 @@ The single `mizar` binary exposes six entry points backed by the same configurat
 | :--- | :--- | :--- |
 | `mizar [OPTIONS]` | Launch the fullscreen TUI workbench | Switches automatically to headless single-turn mode when `-p`, `--prompt`, or `--prompt-file` is passed |
 | `mizar exec [OPTIONS] [<prompt>]` | Headless single-turn execution (alias `e`) | Reads positional prompt, `-p`, `--prompt-file`, or piped `stdin`; built for CI/CD and scripts |
-| `mizar bridge [OPTIONS]` | Long-lived stdio JSON-RPC 2.0 bridge (`v2.0`) | Strict `\n`-delimited NDJSON on `stdout`, logs on `stderr` (see [Bridge, SDK & ACP](/en/integrations/)) |
+| `mizar bridge [OPTIONS]` | Long-lived stdio JSON-RPC 2.0 bridge (`v3.0`) | Strict `\n`-delimited NDJSON on `stdout`, logs on `stderr` (see [Bridge, SDK & ACP](/en/integrations/)) |
 | `mizar acp [OPTIONS]` | Native ACP v2 host (`protocolVersion: 2`) | Stdio host for ACP-compatible editors like Zed (see [Bridge, SDK & ACP](/en/integrations/)) |
 | `mizar update [FLAGS]` | Self-update or switch release versions | Supports `-v/--version <ver>`, `-f/--force`, `--check` with SHA-256 verification |
 | `mizar install-tools [--force] [rg\|fd ...]` | Install or verify managed `rg` / `fd` | Stored in `$MIZAR_HOME/bin` with automatic mirror fallback |
@@ -149,7 +149,7 @@ Both accept `-C/--workspace <dir>`, `--sessions-dir <dir|none>`, `--isolated`, `
 
 </div>
 
-See [Bridge, SDK & ACP](/en/integrations/) for RPC catalogs, push events, and `@mizar/sdk` examples.
+See [Bridge, SDK & ACP](/en/integrations/) for RPC catalogs, push events, and `@moguw/mizar-sdk` examples.
 
 ## Environment Variables
 
@@ -175,7 +175,7 @@ See [Bridge, SDK & ACP](/en/integrations/) for RPC catalogs, push events, and `@
 | Variable | Description |
 | :--- | :--- |
 | `WORKSPACE` | Override workspace root (lower priority than `-C`) |
-| `MIZAR_HOME` | Global config root, default `~/.mizar` (`settings.json`, `models.json`, `mcp.json`, `SOUL.md`, `prompt/`, `sessions/`, `bin/`) |
+| `MIZAR_HOME` | Global config root, default `~/.mizar` (`settings.json`, `models.json`, `mcp.json`, `SOUL.md`, `prompt/`, `skills/`, `sessions/`, `bin/`) |
 | `MIZAR_AGENTS_HOME` | Global agent extensions root, default `~/.agents` (global `AGENTS.md` and `skills`) |
 | `MIZAR_SESSIONS_DIR` | Override JSONL sessions directory (`none` / `off` / `memory` / empty disables persistence) |
 | `MIZAR_CONTEXT_WINDOW` | Override context window size (below `--context-window`, above catalog) |

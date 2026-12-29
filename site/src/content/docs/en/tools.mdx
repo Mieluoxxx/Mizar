@@ -104,12 +104,12 @@ Every tool call — whether invoked directly or nested inside `codemode` — pas
 
 ## Progressive Skills (`SKILL.md`)
 
-Skills are standard `SKILL.md` files that **register no extra tools** and resolve in ascending override priority (`--isolated` skips user-global directories):
+Place a skill in `<name>/SKILL.md` under a skill directory. Skills register no extra tools. For duplicate names, the first matching filesystem source wins.
 
-1. Workspace: `<workspace>/.agents/skills/`
-2. Custom directories: `skills.customDirs` in `settings.json`
-3. User global: `~/.agents/skills/` (overridable via `MIZAR_AGENTS_HOME`)
-4. Bundled skills (overridable via `skills.bundledDir` or `MIZAR_BUNDLED_SKILL_DIR`)
+1. Project `.mizar/skills/`, then `.agents/skills/`. For each directory, Mizar checks the current workspace before the nearest Git root.
+2. Custom directories in `skills.customDirs` in `settings.json`.
+3. User `~/.mizar/skills/`, then `~/.agents/skills/`. Override their parent directories with `MIZAR_HOME` and `MIZAR_AGENTS_HOME`, respectively. `--isolated` skips both user roots.
+4. Bundled skills configured through `skills.bundledDir` or `MIZAR_BUNDLED_SKILL_DIR`.
 
 Two ways to use them:
 

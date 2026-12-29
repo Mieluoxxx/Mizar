@@ -202,8 +202,8 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'Models & Compat',
         },
         description: {
-          zh: '内置提供方解析顺序、models.json Schema、三协议适配器、全部 18 项 CompatConfig 参数与凭据模板。',
-          en: 'Built-in provider resolution, models.json schema, protocol adapters, all 18 CompatConfig flags, and provider recipes.',
+          zh: '内置提供方解析顺序、models.json Schema、三协议适配器、全部 19 项 CompatConfig 参数与凭据模板。',
+          en: 'Built-in provider resolution, models.json schema, protocol adapters, all 19 CompatConfig flags, and provider recipes.',
         },
       },
       {
@@ -218,8 +218,8 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'Bridge, SDK & ACP',
         },
         description: {
-          zh: 'mizar bridge（30 RPC / 21 事件）、零依赖 @mizar/sdk 与原生 ACP v2（mizar acp）完整集成指南。',
-          en: 'Complete integration guide for mizar bridge (30 RPCs / 21 events), zero-dependency @mizar/sdk, and native ACP v2 (mizar acp).',
+          zh: 'mizar bridge（53 RPC / 25 事件）、零依赖 @moguw/mizar-sdk 与原生 ACP v2（mizar acp）完整集成指南。',
+          en: 'Complete integration guide for mizar bridge (53 RPCs / 25 events), zero-dependency @moguw/mizar-sdk, and native ACP v2 (mizar acp).',
         },
       },
     ],

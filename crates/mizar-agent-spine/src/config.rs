@@ -377,6 +377,25 @@ impl LoadedMizarConfig {
         }
     }
 
+    #[cfg(feature = "coding")]
+    pub fn apply_skills_config(&self, skills: &mut mizar_skills::SkillsConfig) {
+        skills.include_user_roots = !self.isolated;
+        skills.mizar_home = self.global_dir.clone();
+        if let Some(sk) = &self.settings.skills {
+            apply_if_some(&mut skills.enabled, sk.enabled);
+            settings::push_unique(
+                &mut skills.custom_skill_dirs,
+                sk.custom_dirs.iter().cloned(),
+            );
+            apply_opt_clone(&mut skills.bundled_skill_dir, &sk.bundled_dir);
+            apply_if_some(
+                &mut skills.catalog_description_max_length,
+                sk.catalog_description_max_length,
+            );
+            settings::push_unique(&mut skills.disabled, sk.disabled.iter().cloned());
+        }
+    }
+
     pub fn apply_to_spine(&self, spine: &mut AgentSpineConfig) {
         apply_opt_clone(&mut spine.personality, &self.soul);
         apply_opt_clone(&mut spine.personality, &self.settings.personality);
@@ -465,7 +484,7 @@ impl LoadedMizarConfig {
                 ));
             }
             coding.managed_bins = !self.isolated;
-            skills.include_user_roots = !self.isolated;
+            self.apply_skills_config(skills);
             instructions.mizar_home = self.global_dir.clone();
             instructions.include_default_global = !self.isolated;
             if let Some(inst) = &self.settings.instructions {
@@ -481,19 +500,6 @@ impl LoadedMizarConfig {
                 );
                 apply_if_some(&mut instructions.max_bytes, inst.max_bytes);
                 apply_if_some(&mut instructions.max_source_bytes, inst.max_source_bytes);
-            }
-            if let Some(sk) = &self.settings.skills {
-                apply_if_some(&mut skills.enabled, sk.enabled);
-                settings::push_unique(
-                    &mut skills.custom_skill_dirs,
-                    sk.custom_dirs.iter().cloned(),
-                );
-                apply_opt_clone(&mut skills.bundled_skill_dir, &sk.bundled_dir);
-                apply_if_some(
-                    &mut skills.catalog_description_max_length,
-                    sk.catalog_description_max_length,
-                );
-                settings::push_unique(&mut skills.disabled, sk.disabled.iter().cloned());
             }
             if let Some(preset_str) = &self.settings.tools_preset {
                 coding.preset = match preset_str.trim().to_ascii_lowercase().as_str() {

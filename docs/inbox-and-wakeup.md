@@ -70,7 +70,7 @@ pub struct InboxMessage {
 显式输入走 `TurnMode::New`，信箱入口走 `TurnMode::Inbox`，恢复走 `TurnMode::Resume`。新回合按消息来源区分处理。
 
 - `MessageSource::User` 在新回合执行 `EVENT_AGENT_PREPARE_TURN`（文件提及、技能等），写入用户消息并广播 `EVENT_AGENT_TURN_INPUT`。
-- `MessageSource::Plugin` 直接写入 `SessionEvent::ContextNotice`，跳过用户预处理与自动标题。模型投影为用户角色，历史保留插件来源。
+- `MessageSource::Plugin` 直接写入 `SessionEvent::ContextNotice`，跳过用户预处理与自动标题。模型投影为带来源的 `Message::Context`。适配器在原位置发送带 `<context-notice>` 标签的普通内容。来源只用于描述，不授予指令权限。
 - `SessionTraceEvent::TurnStart.plugin` 标识插件回合。恢复检查只扫描本轮，普通会话中的技能目录、文件引用等通知不能充当回合入口。恢复复用原回合编号和已提交的工具结果。
 
 同时扩展回合生命周期事件，使外围宿主（如 TUI 与 `mizar-bridge` 后端对接的 `megrez bot` 等外围应用）无需靠外部调用方猜测回合来源：

@@ -566,6 +566,7 @@ impl PluginManager {
                                 provider_name: format!("plugin:{}", item.bundle.id),
                                 include_default_roots: false,
                                 include_user_roots: false,
+                                mizar_home: None,
                                 agents_home: None,
                                 custom_skill_dirs: vec![skills_dir.clone()],
                                 custom_rank: Some(rank),

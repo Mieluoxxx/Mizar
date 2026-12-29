@@ -79,15 +79,26 @@ impl Default for ResponsesConfig {
     }
 }
 
+impl ResponsesConfig {
+    fn use_additional_tools(&self) -> bool {
+        // Incremental tool declarations require a developer item in input.
+        self.supports_additional_tools && self.supports_developer_role
+    }
+}
+
 pub fn to_wire(message: &Message) -> Vec<Value> {
-    to_wire_inner(message, None)
+    to_wire_inner(message, None, true)
 }
 
 pub fn to_wire_with_replay(message: &Message, provider: &str, model: &str) -> Vec<Value> {
-    to_wire_inner(message, Some((provider, model)))
+    to_wire_inner(message, Some((provider, model)), true)
 }
 
-fn to_wire_inner(message: &Message, replay_target: Option<(&str, &str)>) -> Vec<Value> {
+fn to_wire_inner(
+    message: &Message,
+    replay_target: Option<(&str, &str)>,
+    supports_developer_role: bool,
+) -> Vec<Value> {
     match message {
         Message::Tool {
             content,
@@ -181,7 +192,22 @@ fn to_wire_inner(message: &Message, replay_target: Option<(&str, &str)>) -> Vec<
             item["content"] = input_content(content, images, false);
             vec![item]
         }
-        Message::System { content } => vec![json!({
+        Message::Context {
+            format,
+            source,
+            content,
+            images,
+        } => {
+            let mut item = json!({ "type": "message", "role": "user" });
+            item["content"] = input_content(&format.render(source, content), images, false);
+            vec![item]
+        }
+        Message::Developer { content } if !supports_developer_role => vec![json!({
+            "type": "message",
+            "role": "user",
+            "content": Message::tagged_instruction(content),
+        })],
+        Message::System { content } | Message::Developer { content } => vec![json!({
             "type": "message",
             "role": "developer",
             "content": content,
@@ -672,7 +698,7 @@ fn build_request_body_with(
             convert_responses_tool(tool, strict)
         })
         .collect();
-    if !tools.is_empty() && config.supports_additional_tools {
+    if !tools.is_empty() && config.use_additional_tools() {
         for (pos, names) in history
             .iter()
             .filter_map(|(i, r)| Some((*i, r["requestTools"].as_array()?)))
@@ -713,7 +739,13 @@ fn build_request_body_with(
                 &config.provider,
                 model,
                 options,
-                |message| to_wire_with_replay(message, &config.provider, model),
+                |message| {
+                    to_wire_inner(
+                        message,
+                        Some((&config.provider, model)),
+                        config.supports_developer_role,
+                    )
+                },
             );
         }
     }
@@ -2017,7 +2049,7 @@ impl LlmAdapter for ResponsesAdapter {
             decoder.replay_metadata["requestEffort"] =
                 json!(options.reasoning_effort.map(effort_str));
         }
-        if self.config.supports_additional_tools {
+        if self.config.use_additional_tools() {
             decoder.replay_metadata["requestTools"] =
                 json!(options.tools.iter().map(|t| &t.name).collect::<Vec<_>>());
         }

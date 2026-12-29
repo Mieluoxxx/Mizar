@@ -15,7 +15,7 @@ order: 7
 | :--- | :--- | :--- |
 | `mizar [OPTIONS]` | 启动全屏 TUI 工作台 | 传入 `-p` / `--prompt` / `--prompt-file` 时自动转为单轮无头执行 |
 | `mizar exec [OPTIONS] [<prompt>]` | 无头单轮执行（别名 `e`） | 接受位置参数、`-p`、`--prompt-file` 或管道 stdin，适配 CI/CD 与脚本 |
-| `mizar bridge [OPTIONS]` | 长驻 stdio JSON-RPC 2.0 桥接（`v2.0`） | `stdout` 独占 `\n` 切分 NDJSON 帧，日志走 `stderr`（详见 [Bridge、SDK 与 ACP](/integrations/)） |
+| `mizar bridge [OPTIONS]` | 长驻 stdio JSON-RPC 2.0 桥接（`v3.0`） | `stdout` 独占 `\n` 切分 NDJSON 帧，日志走 `stderr`（详见 [Bridge、SDK 与 ACP](/integrations/)） |
 | `mizar acp [OPTIONS]` | 原生 ACP v2 宿主（`protocolVersion: 2`） | 供 Zed 等支持 ACP 的编辑器通过 stdio 接入（详见 [Bridge、SDK 与 ACP](/integrations/)） |
 | `mizar update [FLAGS]` | 自更新或切换版本 | 支持 `-v/--version <ver>`、`-f/--force`、`--check`，自动校验 SHA-256 |
 | `mizar install-tools [--force] [rg\|fd ...]` | 安装或校验托管 `rg` / `fd` | 存入 `$MIZAR_HOME/bin`，网络慢时自动回退镜像 |
@@ -175,7 +175,7 @@ order: 7
 | 变量 | 说明 |
 | :--- | :--- |
 | `WORKSPACE` | 覆盖工作区根目录（低于 `-C`） |
-| `MIZAR_HOME` | 全局配置目录，默认 `~/.mizar`（含 `settings.json`、`models.json`、`mcp.json`、`SOUL.md`、`prompt/`、`sessions/`、`bin/`） |
+| `MIZAR_HOME` | 全局配置目录，默认 `~/.mizar`（含 `settings.json`、`models.json`、`mcp.json`、`SOUL.md`、`prompt/`、`skills/`、`sessions/`、`bin/`） |
 | `MIZAR_AGENTS_HOME` | 全局 Agent 扩展目录，默认 `~/.agents`（存放全局 `AGENTS.md` 与 `skills`） |
 | `MIZAR_SESSIONS_DIR` | 覆盖 JSONL 会话目录；设为 `none` / `off` / `memory` 或空串禁用落盘 |
 | `MIZAR_CONTEXT_WINDOW` | 覆盖模型上下文总窗口（低于 `--context-window`，高于模型目录） |

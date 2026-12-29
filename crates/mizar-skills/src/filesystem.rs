@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
 use cordis::Context;
+use mizar_tools::config::{CONFIG_DIR_NAME, resolve_global_config_dir};
 
 use crate::frontmatter::{ParsedSkillFile, parse_skill_markdown};
 use crate::registry::{BoxFuture, SkillProvider, SkillProviderSettings, SkillProviderUpdate};
@@ -17,8 +18,10 @@ use crate::types::{
     SkillProviderObservation, SkillResourceBase, SkillSource, SkillSummary,
 };
 
+pub const PROJECT_MIZAR_RANK: u32 = 190;
 pub const PROJECT_AGENTS_RANK: u32 = 200;
 pub const CUSTOM_RANK: u32 = 300;
+pub const USER_MIZAR_RANK: u32 = 490;
 pub const USER_AGENTS_RANK: u32 = 500;
 const MAX_SKILL_SCAN_DEPTH: usize = 8;
 
@@ -27,6 +30,7 @@ pub struct FilesystemSkillConfig {
     pub provider_name: String,
     pub include_default_roots: bool,
     pub include_user_roots: bool,
+    pub mizar_home: Option<PathBuf>,
     pub agents_home: Option<PathBuf>,
     pub custom_skill_dirs: Vec<PathBuf>,
     pub custom_rank: Option<u32>,
@@ -40,6 +44,7 @@ impl Default for FilesystemSkillConfig {
             provider_name: "filesystem".to_string(),
             include_default_roots: true,
             include_user_roots: true,
+            mizar_home: None,
             agents_home: None,
             custom_skill_dirs: Vec::new(),
             custom_rank: None,
@@ -54,6 +59,13 @@ struct SkillRoot {
     path: PathBuf,
     source: SkillSource,
     rank: u32,
+    excluded: Vec<PathBuf>,
+}
+
+impl SkillRoot {
+    fn excludes(&self, canonical: &Path) -> bool {
+        self.excluded.iter().any(|dir| canonical.starts_with(dir))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -174,54 +186,77 @@ impl FilesystemSkillProvider {
         let config = self.config.read().unwrap();
         let mut roots = Vec::new();
         let mut seen_paths = HashSet::new();
-        let mut push_root =
-            |path: PathBuf, source: SkillSource, rank: u32, skip: Option<&PathBuf>| {
-                let key = canonical_or_raw(&path);
-                if skip == Some(&key) {
-                    return;
-                }
-                if seen_paths.insert(key) {
-                    roots.push(SkillRoot { path, source, rank });
-                }
+        let mut push_root = |path: PathBuf, source: SkillSource, rank: u32, skip: &[PathBuf]| {
+            let key = canonical_or_raw(&path);
+            let root = SkillRoot {
+                path,
+                source,
+                rank,
+                excluded: skip.to_vec(),
             };
-
-        let agents_skills_dir = config
-            .include_default_roots
-            .then(|| resolve_agents_home(config.agents_home.as_deref()).map(|h| h.join("skills")))
-            .flatten();
-        let user_agents_key = agents_skills_dir.as_deref().map(canonical_or_raw);
-
-        let effective_cwd = cwd.or(self.default_cwd.as_deref());
-        if config.include_default_roots
-            && let Some(dir) = effective_cwd
-        {
-            let abs_cwd = canonical_or_raw(dir);
-            let project_root = find_project_root(&abs_cwd);
-            let mut candidates = Vec::new();
-            if abs_cwd != project_root {
-                candidates.push(abs_cwd.join(".agents").join("skills"));
+            if !root.excludes(&key) && seen_paths.insert(key) {
+                roots.push(root);
             }
-            candidates.push(project_root.join(".agents").join("skills"));
-            for path in candidates {
-                push_root(
-                    path,
-                    SkillSource::ProjectAgents,
-                    PROJECT_AGENTS_RANK,
-                    user_agents_key.as_ref(),
-                );
+        };
+
+        let mut user_roots = Vec::new();
+        if config.include_default_roots {
+            if let Some(home) = config.mizar_home.clone().or_else(resolve_global_config_dir) {
+                user_roots.push((home.join("skills"), SkillSource::UserMizar, USER_MIZAR_RANK));
+            }
+            if let Some(home) = resolve_agents_home(config.agents_home.as_deref()) {
+                user_roots.push((
+                    home.join("skills"),
+                    SkillSource::UserAgents,
+                    USER_AGENTS_RANK,
+                ));
+            }
+
+            if let Some(dir) = cwd.or(self.default_cwd.as_deref()) {
+                let abs_cwd = canonical_or_raw(dir);
+                let project_root = find_project_root(&abs_cwd);
+                // A workspace can be the home directory or link to either user root.
+                // Keep these paths out of the project tier even in isolated mode.
+                let user_keys: Vec<_> = user_roots
+                    .iter()
+                    .map(|(path, _, _)| canonical_or_raw(path))
+                    .collect();
+                for (name, source, rank) in [
+                    (
+                        CONFIG_DIR_NAME,
+                        SkillSource::ProjectMizar,
+                        PROJECT_MIZAR_RANK,
+                    ),
+                    (".agents", SkillSource::ProjectAgents, PROJECT_AGENTS_RANK),
+                ] {
+                    if abs_cwd != project_root {
+                        push_root(
+                            abs_cwd.join(name).join("skills"),
+                            source.clone(),
+                            rank,
+                            &user_keys,
+                        );
+                    }
+                    push_root(
+                        project_root.join(name).join("skills"),
+                        source,
+                        rank,
+                        &user_keys,
+                    );
+                }
             }
         }
 
         let custom_source = config.custom_source.clone().unwrap_or(SkillSource::Custom);
         let custom_rank = config.custom_rank.unwrap_or(CUSTOM_RANK);
         for dir in &config.custom_skill_dirs {
-            push_root(dir.clone(), custom_source.clone(), custom_rank, None);
+            push_root(dir.clone(), custom_source.clone(), custom_rank, &[]);
         }
 
-        if config.include_user_roots
-            && let Some(path) = agents_skills_dir
-        {
-            push_root(path, SkillSource::UserAgents, USER_AGENTS_RANK, None);
+        if config.include_user_roots {
+            for (path, source, rank) in user_roots {
+                push_root(path, source, rank, &[]);
+            }
         }
 
         let bundled = config.bundled_skill_dir.clone().or_else(|| {
@@ -233,7 +268,7 @@ impl FilesystemSkillProvider {
                 .map(PathBuf::from)
         });
         if let Some(bundled_dir) = bundled {
-            push_root(bundled_dir, SkillSource::Bundled, BUNDLED_SKILL_RANK, None);
+            push_root(bundled_dir, SkillSource::Bundled, BUNDLED_SKILL_RANK, &[]);
         }
 
         roots
@@ -264,16 +299,18 @@ impl FilesystemSkillProvider {
         if self.headers.lock().unwrap().contains_key(&abs_target) {
             return true;
         }
-        self.resolve_roots(cwd)
-            .into_iter()
-            .any(|root| is_potential_skill_path(&canonical_or_raw(&root.path), &abs_target))
+        self.resolve_roots(cwd).into_iter().any(|root| {
+            !root.excludes(&abs_target)
+                && is_potential_skill_path(&canonical_or_raw(&root.path), &abs_target)
+        })
     }
 }
 
 fn scan_root_skill_files(
-    root_path: &Path,
+    root: &SkillRoot,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let root_path = &root.path;
     if !root_path.exists() {
         return Ok(Vec::new());
     }
@@ -287,7 +324,7 @@ fn scan_root_skill_files(
             return Err("skill discovery cancelled".into());
         }
         let canonical_dir = canonical_or_raw(&dir);
-        if !visited_dirs.insert(canonical_dir) {
+        if root.excludes(&canonical_dir) || !visited_dirs.insert(canonical_dir) {
             continue;
         }
 
@@ -352,7 +389,7 @@ impl FilesystemSkillProvider {
                 .ok()
                 .map(|m| FileStamp::from(&m))
                 .hash(&mut hasher);
-            let found = match scan_root_skill_files(&root.path, &options.cancel) {
+            let found = match scan_root_skill_files(&root, &options.cancel) {
                 Ok(items) => items,
                 Err(err) => {
                     self.ctx.logger_named("skills").warn(format!(
@@ -367,6 +404,10 @@ impl FilesystemSkillProvider {
                 let Ok(canonical) = std::fs::canonicalize(&path) else {
                     continue;
                 };
+                // A leaf SKILL.md can itself be a symlink into a user directory.
+                if root.excludes(&canonical) {
+                    continue;
+                }
                 let Ok(meta) = std::fs::metadata(&canonical) else {
                     continue;
                 };
