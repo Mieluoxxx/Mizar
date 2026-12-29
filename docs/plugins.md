@@ -132,7 +132,7 @@ ToolRuntime 通过代次绑定的 watch 发布命名空间，MCP 每个服务独
 
 | Crate | 服务 / 插件结构体 | 提供服务名 / 插件名 | 注册工具 | `inject` | 作用 | 内部 Crate 依赖 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`mizar-skills`** | `SkillRegistry` + `SkillsPlugin` | `"skills"` / `"skills-plugin"` | —（不注册工具） | `["tools", "skills"]` | **渐进式技能发现与目录注入**：扫描分层技能根（项目 `.agents/skills` → 自定义目录 → 用户 `~/.agents/skills` → 内置包），解析 `SKILL.md` frontmatter，按 rank 升序仲裁同名技能；当会话可直接或通过 `codemode` 调用 `read` 或 `bash` 时通过合成消息注入含 `<location>`（`SKILL.md` 绝对路径）的 `<available_skills>` 目录并支持热失效——通过 `tools/result` 监听直调和嵌套的 `write` / `edit`，成功写入技能路径时自动刷新缓存，广播 `skills/change`；同时保留 `/<name>` 手势直接展开 `<skill_content>` | `cordis`、`mizar-agent-loop`、`mizar-llm`、`mizar-session`、`mizar-tools` |
+| **`mizar-skills`** | `SkillRegistry` + `SkillsPlugin` | `"skills"` / `"skills-plugin"` | —（不注册工具） | `["tools", "skills"]` | **渐进式技能发现与目录注入**：扫描分层技能根（项目 `.mizar/skills` → 项目 `.agents/skills` → 自定义目录 → 用户 `~/.mizar/skills` → 用户 `~/.agents/skills` → 内置包），解析 `SKILL.md` frontmatter，按 rank 升序仲裁同名技能；当会话可直接或通过 `codemode` 调用 `read` 或 `bash` 时通过合成消息注入含 `<location>`（`SKILL.md` 绝对路径）的 `<available_skills>` 目录并支持热失效——通过 `tools/result` 监听直调和嵌套的 `write` / `edit`，成功写入技能路径时自动刷新缓存，广播 `skills/change`；同时保留 `/<name>` 手势直接展开 `<skill_content>` | `cordis`、`mizar-agent-loop`、`mizar-llm`、`mizar-session`、`mizar-tools` |
 
 ### 4.6 工作区指令系统
 

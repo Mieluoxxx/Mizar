@@ -103,12 +103,12 @@ return { readme, status };
 
 ## 渐进式技能（`SKILL.md`）
 
-技能以标准 `SKILL.md` 文件组织，**不注册额外工具**，支持按以下优先级自动发现与同名覆写（`--isolated` 时跳过用户全局目录）：
+将技能写入技能目录下的 `<name>/SKILL.md`。技能不注册额外工具。文件系统中出现同名技能时，使用以下顺序中最先匹配的一项。
 
-1. 项目目录：`<workspace>/.agents/skills/`
-2. 自定义目录：`settings.json` 中的 `skills.customDirs`
-3. 用户全局目录：`~/.agents/skills/`（可通过 `MIZAR_AGENTS_HOME` 重定向）
-4. 内置技能包（可通过 `skills.bundledDir` 或 `MIZAR_BUNDLED_SKILL_DIR` 覆盖）
+1. 项目 `.mizar/skills/`，然后是 `.agents/skills/`。每类目录先查当前工作区，再查最近的 Git 根目录。
+2. `settings.json` 中 `skills.customDirs` 指定的自定义目录。
+3. 用户 `~/.mizar/skills/`，然后是 `~/.agents/skills/`。可分别通过 `MIZAR_HOME` 和 `MIZAR_AGENTS_HOME` 重定向它们的上级目录。`--isolated` 跳过这两个用户目录。
+4. 通过 `skills.bundledDir` 或 `MIZAR_BUNDLED_SKILL_DIR` 配置的内置技能包。
 
 两种使用方式：
 

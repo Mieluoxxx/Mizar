@@ -242,6 +242,9 @@
 
 | 操作 | 可观测结果 |
 | --- | --- |
+| 独立 Agent 在临时 Git 仓库根目录、工作子目录和用户主目录的 `.mizar/skills`、`.agents/skills` 下准备同名及各自独有的 `<name>/SKILL.md`，从子目录启动 `mizar bridge --mock --tools-mode coding`，查询 `skills.list`。 | 独有技能均可见。同名技能在项目级优先 `.mizar`，同类目录优先当前工作区，其次 Git 根。自定义目录优先于两个用户目录。用户级优先 `.mizar`。新来源为 `project-mizar` 和 `user-mizar`。 |
+| 分别设置 `MIZAR_HOME` 和 `MIZAR_AGENTS_HOME`，再启用 `--isolated`。把项目技能目录软链至用户技能目录，另从用户主目录直接启动。 | 用户目录重定向分别生效。隔离模式仍能发现项目技能，但两个用户级默认目录均不会被当成项目目录。共享同一真实路径的技能根只扫描一次。 |
+| 在运行中新增项目 `.mizar/skills` 技能，删除优先级更高的同名技能，再次查询 `skills.list`。在 TUI 执行 `/reload` 和 `/skills list`。 | 新增技能可见，删除后按上述顺序回退，同名技能只展示一次。 |
 | 默认包含 `read` 启动会话，检查出站工具声明与 `<available_skills>`，并按 `<location>` 调用 `read` 加载技能。 | 工具声明中不含 `skill`。`<available_skills>` 内含 `<name>`、`<description>` 与指向 `SKILL.md` 的 `<location>`，指引使用 `read` 加载，并说明相对路径基于 `SKILL.md` 父目录解析。 |
 | 分别仅声明 `bash`（`--tools bash`）、既无 `read` 也无 `bash`（`--tools grep`），以及清空可用技能后以默认工具启动。 | 仅声明 `bash` 时指引使用 `bash` 读取技能文件；既无 `read` 也无 `bash` 或无可用技能时，均不注入 `<available_skills>`。 |
 | 开启 `codemode.onlyMode`，分别保留两种读取工具、只保留 bash、同时排除 read 和 bash。 | 前两种情况下，首轮目录分别指引使用 `await tools.read({ path })` 和 `await tools.bash({ command })`，可以按绝对路径读到技能正文。两种工具均不可用时没有目录。 |
