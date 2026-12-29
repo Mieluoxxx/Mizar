@@ -2750,10 +2750,10 @@ impl AgentLoop {
                     },
                 );
                 let turn_guard = active.insert(TurnGuard::new(&self.ctx, &session, turn));
-                ensure_environment_context(&session);
                 if let Some(recovery) = recovery {
                     self.record_interrupted_tool_calls(&session, &recovery.unconfirmed_tool_calls);
                 }
+                ensure_environment_context(&session);
                 if cancel.is_cancelled() {
                     let err = AgentError::Llm(LlmError::cancelled());
                     return Err(err);
@@ -2840,10 +2840,10 @@ impl AgentLoop {
                     },
                 );
                 let turn_guard = active.insert(TurnGuard::new(&self.ctx, &session, turn));
-                ensure_environment_context(&session);
                 if let Some(recovery) = recovery {
                     self.record_interrupted_tool_calls(&session, &recovery.unconfirmed_tool_calls);
                 }
+                ensure_environment_context(&session);
                 if cancel.is_cancelled() {
                     lease.close_step_window();
                     self.release_unclaimed_inbox_entry(lease, &session.id, *entry);
@@ -2911,8 +2911,8 @@ impl AgentLoop {
                     let err = AgentError::Llm(LlmError::cancelled());
                     return Err(err);
                 }
-                ensure_environment_context(&session);
                 self.record_interrupted_tool_calls(&session, &recovery.unconfirmed_tool_calls);
+                ensure_environment_context(&session);
                 (turn, recovery.last_step, true, turn_guard)
             }
         };
@@ -3760,6 +3760,7 @@ impl AgentLoop {
         {
             delivery.confirm();
         }
+        // Persist before starting another batch. Session projection groups the tool replies.
         for note in result.additional_contexts {
             session.append(SessionEvent::context_notice(note.source, note.text));
         }

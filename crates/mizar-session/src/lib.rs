@@ -1044,6 +1044,21 @@ impl Session {
         self.derive_messages_snapshot().1
     }
 
+    /// Project only the part about to be sealed, retaining the previous checkpoint
+    /// even when it was written after the first retained input.
+    pub fn derive_messages_for_handoff(&self, first_kept_seq: u64) -> Vec<Message> {
+        self.with_visible_and_pruned(|log, indices, pruned| {
+            let len = indices
+                .iter()
+                .take_while(|&&i| {
+                    matches!(log[i].event, SessionEvent::Handoff { .. })
+                        || log[i].seq < first_kept_seq
+                })
+                .count();
+            project_messages(log, &indices[..len], pruned)
+        })
+    }
+
     pub fn derive_messages_snapshot(&self) -> (usize, Vec<Message>) {
         self.with_visible_and_pruned(|log, indices, pruned| {
             (log.len(), project_messages(log, indices, pruned))
@@ -1510,13 +1525,10 @@ fn project_entry_message(
                     &owned_segments
                 }
             };
-            Some(Message::user(render_handoff_message(
-                meta,
-                summary,
-                next_step.as_deref(),
-                digest,
-                segments,
-            )))
+            Some(Message::context(
+                "handoff",
+                render_handoff_message(meta, summary, next_step.as_deref(), digest, segments),
+            ))
         }
         SessionEvent::BashExecution {
             command,
