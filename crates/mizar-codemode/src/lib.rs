@@ -162,7 +162,10 @@ fn register_codemode_tool(
             let sem = Arc::clone(&sem_for_exec);
             let timeout_ms = timeout_ms.load(Ordering::Relaxed);
             let allow_spill = allow_disk_spill.load(Ordering::Relaxed)
-                && !call_ctx.session_config.as_ref().is_some_and(|cfg| cfg.disable_codemode_disk_spill);
+                && !call_ctx
+                    .session_config
+                    .as_ref()
+                    .is_some_and(|cfg| cfg.disable_codemode_disk_spill);
             async move {
                 let code = args
                     .get("code")
@@ -192,11 +195,7 @@ fn register_codemode_tool(
             only_mode.load(Ordering::Relaxed),
         ))
     })
-    .with_prompt_snippet("Execute sandboxed JavaScript to compose multiple tools in one turn")
-    .with_prompt_guidelines(vec![
-        "Combine independent calls in one codemode script with Promise.allSettled and inspect rejections. Await dependent calls in order. Return only what the next decision needs. For example, to extract errors from settled Bash calls: return rs.map(r => r.status === 'fulfilled' ? r.value.output.split('\\n').filter(line => /error/i.test(line)).slice(0, 5) : String(r.reason))".into(),
-        "Use JavaScript in codemode for geometry and numerical calculations. For visual or frontend work, build a minimal renderable version early, take a screenshot when possible, and refine it based on what you see.".into(),
-    ]);
+    .with_prompt_snippet("Execute sandboxed JavaScript to compose multiple tools in one turn");
     ctx.effect("codemode.register", move || {
         Ok::<_, mizar_tools::ToolError>(Some(tools.register_stable_loadout(def)?))
     })
