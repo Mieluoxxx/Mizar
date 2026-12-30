@@ -1,11 +1,11 @@
 ---
 title: Models & Compat
-description: Built-in provider resolution, models.json schema, protocol adapters, all 19 CompatConfig flags, and provider templates.
+description: Built-in provider resolution, models.json schema, protocol adapters, all 20 CompatConfig flags, and provider templates.
 group: reference
 order: 9
 ---
 
-`mizar-llm-router` maps `~/.mizar/models.json` (plus project `.mizar/models.json`), environment variables, and CLI flags onto three protocol adapters: `openai-completions`, `openai-responses`, and `anthropic-messages` (use `--mock` explicitly for offline demos). For quick setup, see [Configuration](/en/reference/config/); this page documents the full schema and all 19 compatibility flags.
+`mizar-llm-router` maps `~/.mizar/models.json` (plus project `.mizar/models.json`), environment variables, and CLI flags onto three protocol adapters: `openai-completions`, `openai-responses`, and `anthropic-messages` (use `--mock` explicitly for offline demos). For quick setup, see [Configuration](/en/reference/config/); this page documents the full schema and all 20 compatibility flags.
 
 ## Built-In Providers & Route Resolution
 
@@ -44,7 +44,7 @@ The root object holds a `providers` map using **camelCase** fields. `apiKey` sup
 | `authHeader` | `boolean` | Force `Authorization: Bearer` authentication header when `true` |
 | `thinkingBudgetTokens` | `number` | Anthropic thinking token budget |
 | `headers` | `Record<string, string>` | Extra custom HTTP headers |
-| `compat` | `CompatConfig` | Provider-level compat switches (all 19 below) |
+| `compat` | `CompatConfig` | Provider-level compat switches (all 20 below) |
 | `models` | `RouterModelConfig[]` | Model catalog entries |
 | `modelOverrides` | `Record<string, ModelOverride>` | Per-model incremental overrides for catalog fields and `compat` |
 
@@ -70,7 +70,7 @@ The root object holds a `providers` map using **camelCase** fields. `apiKey` sup
 
 </div>
 
-## All 19 `compat` Flags
+## All 20 `compat` Flags
 
 Tune protocol differences across gateways and local inference servers (OneAPI, LiteLLM, vLLM, Ollama, Azure) in `provider.compat` or `model.compat`:
 
@@ -105,7 +105,7 @@ All three protocols keep context notices in conversation order as tagged user co
 
 </div>
 
-### OpenAI Responses & Anthropic Messages (8)
+### OpenAI Responses & Anthropic Messages (9)
 
 <div data-table-nowrap="first-column">
 
@@ -119,8 +119,15 @@ All three protocols keep context notices in conversation order as tagged user co
 | 17 | `supportsAdditionalTools` | `boolean` | Enable incremental `additional_tools` only when the Responses gateway accepts developer items. Otherwise the request uses top-level `tools`. Default `false`. |
 | 18 | `forceAdaptiveThinking` | `boolean` | Anthropic: force adaptive thinking request parameters |
 | 19 | `supportsCacheControlOnTools` | `boolean` | Anthropic: place a `cache_control` breakpoint on the final declared tool |
+| 20 | `supportsWebsockets` | `boolean` | Responses only. Reuse a WebSocket for agent requests in one session. Default `false`. |
 
 </div>
+
+### Responses WebSocket
+
+Set `"compat": { "supportsWebsockets": true }` on an `openai-responses` provider or model in `models.json`. The alias `supports_websockets` is also accepted. Keep the HTTP(S) base URL. The gateway must support HTTP/1.1 Upgrade on the Responses endpoint.
+
+Each session has its own connection. A rejected upgrade (HTTP 200, 404, 405, 426 or 501) falls back to SSE with a five-minute cooldown. Authentication and rate-limit errors remain visible. If a connection drops after sending, check the result before retrying manually. Summaries, titles and Bridge `llm.complete` continue to use SSE.
 
 ## Common Templates
 

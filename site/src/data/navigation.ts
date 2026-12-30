@@ -202,8 +202,8 @@ const NAV_GROUP_DEFS: NavGroupDef[] = [
           en: 'Models & Compat',
         },
         description: {
-          zh: '内置提供方解析顺序、models.json Schema、三协议适配器、全部 19 项 CompatConfig 参数与凭据模板。',
-          en: 'Built-in provider resolution, models.json schema, protocol adapters, all 19 CompatConfig flags, and provider recipes.',
+          zh: '内置提供方解析顺序、models.json Schema、三协议适配器、全部 20 项 CompatConfig 参数与凭据模板。',
+          en: 'Built-in provider resolution, models.json schema, protocol adapters, all 20 CompatConfig flags, and provider recipes.',
         },
       },
       {

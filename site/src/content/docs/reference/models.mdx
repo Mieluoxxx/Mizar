@@ -1,11 +1,11 @@
 ---
 title: 模型与兼容参数
-description: 内置提供方探测顺序、models.json 字段规范、三类协议适配器、全部 19 项 compat 兼容开关及常用配置模板。
+description: 内置提供方探测顺序、models.json 字段规范、三类协议适配器、全部 20 项 compat 兼容开关及常用配置模板。
 group: reference
 order: 9
 ---
 
-`mizar-llm-router` 将 `~/.mizar/models.json`（及项目 `.mizar/models.json`）、环境变量与命令行参数统一映射到三类协议适配器：`openai-completions`、`openai-responses` 与 `anthropic-messages`（离线演示可显式传入 `--mock`）。基础写法示例见 [配置](/reference/config/)，本页汇总完整字段与全部 19 项兼容开关。
+`mizar-llm-router` 将 `~/.mizar/models.json`（及项目 `.mizar/models.json`）、环境变量与命令行参数统一映射到三类协议适配器：`openai-completions`、`openai-responses` 与 `anthropic-messages`（离线演示可显式传入 `--mock`）。基础写法示例见 [配置](/reference/config/)，本页汇总完整字段与全部 20 项兼容开关。
 
 ## 内置提供方与路由探测
 
@@ -44,7 +44,7 @@ order: 9
 | `authHeader` | `boolean` | 设为 `true` 时强制使用 `Authorization: Bearer` 鉴权头 |
 | `thinkingBudgetTokens` | `number` | Anthropic 推理思考预算 Token 数 |
 | `headers` | `Record<string, string>` | 附加自定义 HTTP 请求头 |
-| `compat` | `CompatConfig` | 提供方级兼容开关（见下节 19 项） |
+| `compat` | `CompatConfig` | 提供方级兼容开关（见下节 20 项） |
 | `models` | `RouterModelConfig[]` | 模型目录列表 |
 | `modelOverrides` | `Record<string, ModelOverride>` | 按模型 ID 增量覆盖 `models` 中的字段与 `compat` |
 
@@ -66,11 +66,11 @@ order: 9
 | `cost` | `object` | 计费单价：`input`、`output`、`cacheRead`、`cacheWrite` 及分段 `tiers` |
 | `promptCache` | `{ short?: number, long?: number }` | 缓存保留策略提示 |
 | `samplingParams` / `samplingParamsByThinkingLevel` | `object` | 静态或按思考档位区分的采样参数（如 `temperature`、`top_p`） |
-| `headers` / `compat` | `object` | 单模型覆写请求头或下方 19 项兼容开关 |
+| `headers` / `compat` | `object` | 单模型覆写请求头或下方 20 项兼容开关 |
 
 </div>
 
-## 全部 19 项 `compat` 兼容开关
+## 全部 20 项 `compat` 兼容开关
 
 面对中转网关或私有推理引擎（OneAPI、LiteLLM、vLLM、Ollama、Azure 等）的参数差异，可在 `provider.compat` 或 `model.compat` 中按需微调：
 
@@ -105,7 +105,7 @@ order: 9
 
 </div>
 
-### OpenAI Responses 与 Anthropic Messages 专属（8 项）
+### OpenAI Responses 与 Anthropic Messages 专属（9 项）
 
 <div data-table-nowrap="first-column">
 
@@ -119,8 +119,15 @@ order: 9
 | 17 | `supportsAdditionalTools` | `boolean` | Responses 默认关闭。仅当网关支持增量工具且 `supportsDeveloperRole` 为 `true` 时生效，否则使用顶层 `tools`。 |
 | 18 | `forceAdaptiveThinking` | `boolean` | Anthropic：强制按自适应思考模式提交参数 |
 | 19 | `supportsCacheControlOnTools` | `boolean` | Anthropic：是否在最后一个工具声明上写入 `cache_control` 断点 |
+| 20 | `supportsWebsockets` | `boolean` | 仅 Responses。允许同一会话的 Agent 请求复用 WebSocket，默认 `false`。 |
 
 </div>
+
+### Responses WebSocket
+
+在 `models.json` 中为 `openai-responses` 提供方或模型添加 `"compat": { "supportsWebsockets": true }`，也接受别名 `supports_websockets`。保留原来的 HTTP(S) 基础地址。网关需支持 Responses 端点上的 HTTP/1.1 Upgrade。
+
+各会话独立使用连接。握手返回 HTTP 200、404、405、426 或 501 时改用 SSE，五分钟后可再次尝试升级。认证和限流错误仍会报告。请求发出后若连接意外中断，请确认执行结果后再手动重试。压缩、标题生成和 Bridge `llm.complete` 继续使用 SSE。
 
 ## 常用接入模板
 

@@ -484,6 +484,10 @@ pub struct CompletionRequest<C = ()> {
     #[serde(skip)]
     pub headers: Vec<(String, String)>,
     pub session_id: Option<String>,
+    /// Only foreground agent requests opt into a reusable transport. A session ID
+    /// alone also identifies unrelated requests such as handoff summaries.
+    #[serde(skip)]
+    pub connection_scope: Option<std::sync::Arc<C>>,
     pub cache_retention: Option<CacheRetention>,
     #[serde(skip)]
     pub cancel: C,

@@ -488,6 +488,7 @@ async fn handle_llm_complete(state: Arc<BridgeState>, params: Value) -> Result<V
         reasoning_effort: p.reasoning_effort,
         headers: Vec::new(),
         session_id: None,
+        connection_scope: None,
         cache_retention: None,
         cancel: cancel.clone(),
     };

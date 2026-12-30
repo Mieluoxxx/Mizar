@@ -180,7 +180,7 @@ See [Bridge, SDK & ACP](/en/integrations/) for RPC catalogs, push events, and `@
 | `MIZAR_SESSIONS_DIR` | Override JSONL sessions directory (`none` / `off` / `memory` / empty disables persistence) |
 | `MIZAR_CONTEXT_WINDOW` | Override context window size (below `--context-window`, above catalog) |
 | `MIZAR_CACHE_RETENTION` | Override default cache retention (`none` / `short` / `long`) |
-| `MIZAR_LLM_IDLE_TIMEOUT_SECS` | Override HTTP / SSE stream idle timeout in seconds |
+| `MIZAR_LLM_IDLE_TIMEOUT_SECS` | Set the HTTP/SSE idle timeout and the WebSocket send and stream idle timeouts in seconds |
 | `MIZAR_RETRY_*` | Transient-error backoff tuning: `MAX_RETRIES` (`5`), `MAX_MID_THINKING` (`2`, covers mid-thinking and interrupted-stream retries), `INITIAL_DELAY_MS` (`1000`), `MAX_DELAY_MS` (`25000`), `MAX_RETRY_AFTER_MS` (`60000`), `MAX_TOTAL_MS` (`90000`, per-step total retry time budget) |
 | `MIZAR_CODEMODE_MAX_WORKERS` | Override max concurrent QuickJS sandbox workers (default `2`) |
 | `MIZAR_BUNDLED_SKILL_DIR` | Override bundled skills directory (below `skills.bundledDir`) |

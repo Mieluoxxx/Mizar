@@ -820,6 +820,7 @@ impl SlotPhase {
 }
 
 struct SessionSlot {
+    connection_scope: Arc<CancellationToken>,
     generation: u64,
     session: Option<Weak<Session>>,
     phase: SlotPhase,
@@ -832,9 +833,10 @@ struct SessionSlot {
 }
 
 impl SessionSlot {
-    fn new(generation: u64) -> Self {
+    fn new(generation: u64, shutdown: &CancellationToken) -> Self {
         Self {
             generation,
+            connection_scope: Arc::new(shutdown.child_token()),
             session: None,
             phase: SlotPhase::Idle,
             next_step: VecDeque::new(),
@@ -1533,7 +1535,7 @@ impl AgentLoop {
             return Arc::clone(slot);
         }
         let generation = self.next_slot_generation.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut new_slot = SessionSlot::new(generation);
+        let mut new_slot = SessionSlot::new(generation, &self.shutdown);
         if self.shutting_down.load(Ordering::Acquire) {
             new_slot.phase = SlotPhase::Closed;
         }
@@ -1955,6 +1957,7 @@ impl AgentLoop {
                 return instance.is_some();
             }
             let token = guard.phase.cancel_token();
+            guard.connection_scope.cancel();
             guard.discard_all(session_id, InboxDiscardReason::SessionClosed);
             guard.phase = SlotPhase::Closed;
             guard.generation = self.next_slot_generation.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2967,6 +2970,23 @@ impl AgentLoop {
                 reasoning_effort,
             );
         }
+        let connection_scope = {
+            let mut slot = lease
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.generation != lease.generation {
+                return Err(AgentError::Llm(LlmError::cancelled()));
+            }
+            if is_resume
+                || slot.connection_scope.is_cancelled()
+                || (selection_changed && self.record_selection_enabled.load(Ordering::Relaxed))
+            {
+                slot.connection_scope.cancel();
+                slot.connection_scope = Arc::new(self.shutdown.child_token());
+            }
+            Arc::clone(&slot.connection_scope)
+        };
         let mut history = mizar_session::TurnHistory::default();
         let build_prompt = || {
             let mut prompt = system_prompt.build_for_model(
@@ -3140,6 +3160,7 @@ impl AgentLoop {
                     reasoning_effort: effective_reasoning,
                     headers: Vec::new(),
                     session_id: Some(session.id.clone()),
+                    connection_scope: Some(Arc::clone(&connection_scope)),
                     cache_retention: None,
                     cancel: cancel.clone(),
                 };
