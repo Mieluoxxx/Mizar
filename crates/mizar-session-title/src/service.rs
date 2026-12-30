@@ -343,6 +343,7 @@ impl SessionTitleRuntime {
             reasoning_effort: params.reasoning_effort,
             headers: Vec::new(),
             session_id: None,
+            connection_scope: None,
             cache_retention: None,
             cancel: params.cancel.clone(),
         };

@@ -556,6 +556,7 @@ impl HandoffRuntime {
             reasoning_effort: None,
             headers: Vec::new(),
             session_id: Some(session.id.clone()),
+            connection_scope: None,
             cache_retention: None,
             cancel: cancel.clone(),
         };

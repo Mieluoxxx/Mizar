@@ -19,6 +19,8 @@ use mizar_llm_http::{
 };
 use serde_json::{Value, json};
 
+mod websocket;
+
 pub const PROTOCOL_RESPONSES: &str = "openai-responses";
 const OPENAI_RESPONSES_MIN_OUTPUT_TOKENS: u32 = 16;
 
@@ -38,6 +40,7 @@ pub struct ResponsesConfig {
     pub supports_store: bool,
     pub supports_temperature: bool,
     pub supports_reasoning_effort: bool,
+    pub supports_websockets: bool,
     pub supports_configuration_update: bool,
     pub supports_additional_tools: bool,
     pub supports_prompt_cache_key: bool,
@@ -66,6 +69,7 @@ impl Default for ResponsesConfig {
             supports_store: true,
             supports_temperature: true,
             supports_reasoning_effort: true,
+            supports_websockets: false,
             supports_configuration_update: false,
             supports_additional_tools: false,
             supports_prompt_cache_key: true,
@@ -1923,7 +1927,35 @@ impl ResponsesDecoder {
     }
 }
 
+struct ResponsesRequest {
+    client: reqwest::Client,
+    url: String,
+    headers: Vec<(String, String)>,
+    body: Value,
+    input: WireArray,
+    cancel: tokio_util::sync::CancellationToken,
+    idle_timeout: Duration,
+    decoder: ResponsesDecoder,
+}
+
+impl ResponsesRequest {
+    fn sse(self) -> BoxChunkStream {
+        spawn_encoded_sse_stream(
+            SseRequest {
+                client: self.client,
+                url: self.url,
+                headers: self.headers,
+                body: self.input.finish(self.body, "input"),
+                cancel: self.cancel,
+                idle_timeout: self.idle_timeout,
+            },
+            self.decoder,
+        )
+    }
+}
+
 pub struct ResponsesAdapter {
+    sockets: Option<Arc<websocket::Pool>>,
     config: ResponsesConfig,
     strict_schemas: Mutex<StrictSchemaCache>,
     models: Arc<ModelCatalog>,
@@ -1954,6 +1986,7 @@ impl ResponsesAdapter {
             .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
         let model = config.model.clone().unwrap_or_else(|| "gpt-5".to_string());
         Self {
+            sockets: config.supports_websockets.then(Arc::default),
             config,
             strict_schemas: Mutex::default(),
             models,
@@ -2059,7 +2092,6 @@ impl LlmAdapter for ResponsesAdapter {
         let (body, input) = build_request_body_with(&self.config, &options, &model, |schema| {
             self.strict_schemas.lock().unwrap().convert(schema)
         });
-        let body = input.finish(body, "input");
         let url = format!("{}/responses", trim_base_url(&self.base_url));
         let headers = self.build_headers(
             api_key.as_deref(),
@@ -2076,17 +2108,22 @@ impl LlmAdapter for ResponsesAdapter {
                 json!(options.tools.iter().map(|t| &t.name).collect::<Vec<_>>());
         }
 
-        spawn_encoded_sse_stream(
-            SseRequest {
-                client: self.client.clone(),
-                url,
-                headers,
-                body,
-                cancel: options.cancel,
-                idle_timeout: self.config.idle_timeout,
-            },
+        let request = ResponsesRequest {
+            client: self.client.clone(),
+            url,
+            headers,
+            body,
+            input,
+            cancel: options.cancel,
+            idle_timeout: self.config.idle_timeout,
             decoder,
-        )
+        };
+        if let (Some(pool), Some(id), Some(scope)) =
+            (&self.sockets, options.session_id, options.connection_scope)
+        {
+            return pool.stream(id, scope, request);
+        }
+        request.sse()
     }
 }
 

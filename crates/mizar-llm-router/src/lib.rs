@@ -308,6 +308,7 @@ fn build_protocol_adapter(spec: AdapterBuildSpec<'_>) -> Arc<dyn LlmAdapter> {
                         .unwrap_or(false),
                     supports_strict_mode: compat_cfg.supports_strict_mode.unwrap_or(false),
                     supports_store: compat_cfg.supports_store.unwrap_or(true),
+                    supports_websockets: compat_cfg.supports_websockets.unwrap_or(false),
                     supports_configuration_update: compat_cfg
                         .supports_configuration_update
                         .unwrap_or(false),

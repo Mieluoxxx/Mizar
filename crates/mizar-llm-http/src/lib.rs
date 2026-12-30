@@ -52,12 +52,12 @@ use mizar_llm::{
 };
 
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-const BODY_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const BODY_TIMEOUT: Duration = Duration::from_secs(15);
 const ERROR_BODY_LIMIT: usize = 64 * 1024;
 const MODELS_BODY_LIMIT: usize = 2 * 1024 * 1024;
 const TERMINAL_GRACE: Duration = Duration::from_secs(3);
-const CHUNK_QUEUE_CAPACITY: usize = 32;
+pub const CHUNK_QUEUE_CAPACITY: usize = 32;
 
 fn format_reqwest_error(err: &reqwest::Error) -> String {
     let mut msg = err.to_string();
@@ -129,8 +129,18 @@ pub fn configure_custom_ca_roots(mut builder: reqwest::ClientBuilder) -> reqwest
 }
 
 pub fn build_http_client() -> reqwest::Client {
+    build_client(false)
+}
+
+/// WebSocket Upgrade needs HTTP/1.1 even when TLS advertises HTTP/2.
+pub fn upgrade_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| build_client(true)).clone()
+}
+
+fn build_client(upgrade: bool) -> reqwest::Client {
     let builder = || {
-        reqwest::Client::builder()
+        let client = reqwest::Client::builder()
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
             .tcp_nodelay(true)
             .tcp_keepalive(Some(Duration::from_secs(30)))
@@ -144,7 +154,14 @@ pub fn build_http_client() -> reqwest::Client {
                 } else {
                     attempt.error("cross-origin HTTP redirect refused")
                 }
-            }))
+            }));
+        if upgrade {
+            client
+                .http1_only()
+                .redirect(reqwest::redirect::Policy::none())
+        } else {
+            client
+        }
     };
     configure_custom_ca_roots(builder())
         .build()
@@ -187,7 +204,7 @@ pub struct SseRequest {
     pub idle_timeout: Duration,
 }
 
-fn build_header_map(headers: &[(String, String)]) -> Result<HeaderMap, LlmError> {
+pub fn build_header_map(headers: &[(String, String)]) -> Result<HeaderMap, LlmError> {
     let mut map = HeaderMap::new();
     for (k, v) in headers {
         let name = HeaderName::from_bytes(k.as_bytes())
@@ -376,7 +393,7 @@ async fn read_bounded_body(
     Ok(body)
 }
 
-async fn check_response(
+pub async fn check_response(
     mut response: reqwest::Response,
     deadline: Instant,
     cancel: &CancellationToken,
@@ -488,6 +505,14 @@ pub fn spawn_encoded_sse_stream<D: SseStreamDecoder>(
 
 type ChunkSender = mpsc::Sender<Result<StreamChunk, LlmError>>;
 
+pub fn stream_idle_timeout(idle_timeout: Duration) -> Duration {
+    std::env::var("MIZAR_LLM_IDLE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|s| Duration::from_secs(s.clamp(10, 1800) as u64))
+        .unwrap_or(idle_timeout)
+}
+
 async fn drive_sse_stream(
     req_spec: SseRequest,
     decoder: impl SseStreamDecoder,
@@ -507,11 +532,7 @@ async fn drive_sse_stream(
         .header("Accept", "text/event-stream")
         .headers(build_header_map(&headers)?)
         .body(body);
-    let idle = std::env::var("MIZAR_LLM_IDLE_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .map(|s| Duration::from_secs(s.clamp(10, 1800) as u64))
-        .unwrap_or(idle_timeout);
+    let idle = stream_idle_timeout(idle_timeout);
     let response = send_request(req, sleep(idle), &cancel).await?;
     let response = check_response(response, Instant::now() + BODY_TIMEOUT, &cancel).await?;
     let hints = http_error_hints(response.headers());
