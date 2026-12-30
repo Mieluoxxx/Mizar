@@ -976,7 +976,10 @@ fn emit_completed_block(
     emit(StreamChunk::BlockEnd { index, block })
 }
 
-pub struct ResponsesSseDecoder {
+/// Original public name retained for SSE callers.
+pub type ResponsesSseDecoder = ResponsesDecoder;
+
+pub struct ResponsesDecoder {
     provider: String,
     model: String,
     response_id: Option<String>,
@@ -993,7 +996,7 @@ pub struct ResponsesSseDecoder {
     finished: bool,
 }
 
-impl ResponsesSseDecoder {
+impl ResponsesDecoder {
     pub fn new(provider: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
             provider: provider.into(),
@@ -1233,7 +1236,7 @@ impl ResponsesSseDecoder {
     }
 }
 
-impl SseStreamDecoder for ResponsesSseDecoder {
+impl SseStreamDecoder for ResponsesDecoder {
     fn on_event(
         &mut self,
         event: SseEvent,
@@ -1255,8 +1258,27 @@ impl SseStreamDecoder for ResponsesSseDecoder {
             classify_non_json_sse_frame(data)
                 .unwrap_or_else(|| LlmError::malformed(format!("invalid responses SSE json: {e}")))
         })?;
+        self.on_payload(&payload, event.event.as_deref(), emit)
+    }
+
+    fn on_eof_without_done(&self) -> Result<(), LlmError> {
+        self.require_terminal()
+    }
+
+    fn on_finish(&mut self, emit: &mut dyn FnMut(StreamChunk) -> bool) -> Result<(), LlmError> {
+        self.finish(emit)
+    }
+}
+
+impl ResponsesDecoder {
+    fn on_payload(
+        &mut self,
+        payload: &Value,
+        event_name: Option<&str>,
+        emit: &mut dyn FnMut(StreamChunk) -> bool,
+    ) -> Result<bool, LlmError> {
         if payload.get("error").is_some_and(|err| !err.is_null()) {
-            return Err(classify_inband_error_value(&payload));
+            return Err(classify_inband_error_value(payload));
         }
         if let Some(model) = payload.pointer("/response/model").and_then(Value::as_str) {
             self.replay_metadata["responseModel"] = json!(model);
@@ -1264,7 +1286,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
         let event_type = payload
             .get("type")
             .and_then(Value::as_str)
-            .or(event.event.as_deref())
+            .or(event_name)
             .unwrap_or("");
         let output_index = payload
             .get("output_index")
@@ -1383,7 +1405,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
             | "response.reasoning_text.delta"
             | "response.output_text.delta"
             | "response.refusal.delta" => {
-                if let Some(delta) = non_empty_str(&payload, "delta")
+                if let Some(delta) = non_empty_str(payload, "delta")
                     && !self.handle_text_delta(
                         event_type,
                         output_index,
@@ -1424,7 +1446,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                 if !item_id.is_empty() && self.completed_items.contains(item_id) {
                     return Ok(false);
                 }
-                if let Some(delta) = non_empty_str(&payload, "delta") {
+                if let Some(delta) = non_empty_str(payload, "delta") {
                     let non_empty_id = (!item_id.is_empty()).then_some(item_id);
                     let fallback = non_empty_id.map(|id| SlotKey::ItemId(id.to_string()));
                     let Some(key) = self
@@ -1749,7 +1771,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
                 return Ok(true);
             }
             "response.failed" | "error" => {
-                let response = payload.get("response").unwrap_or(&payload);
+                let response = payload.get("response").unwrap_or(payload);
                 if let Some(usage) = Self::parse_usage(response)
                     && !emit(StreamChunk::Usage { usage })
                 {
@@ -1763,7 +1785,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
         Ok(false)
     }
 
-    fn on_eof_without_done(&self) -> Result<(), LlmError> {
+    fn require_terminal(&self) -> Result<(), LlmError> {
         if self.saw_terminal_response {
             Ok(())
         } else {
@@ -1773,8 +1795,8 @@ impl SseStreamDecoder for ResponsesSseDecoder {
         }
     }
 
-    fn on_finish(&mut self, emit: &mut dyn FnMut(StreamChunk) -> bool) -> Result<(), LlmError> {
-        self.on_eof_without_done()?;
+    fn finish(&mut self, emit: &mut dyn FnMut(StreamChunk) -> bool) -> Result<(), LlmError> {
+        self.require_terminal()?;
         if self.finished {
             return Ok(());
         }
@@ -2044,7 +2066,7 @@ impl LlmAdapter for ResponsesAdapter {
             &options.headers,
             options.session_id.as_deref(),
         );
-        let mut decoder = ResponsesSseDecoder::new(self.config.provider.clone(), model);
+        let mut decoder = ResponsesDecoder::new(self.config.provider.clone(), model);
         if self.config.supports_configuration_update && self.config.supports_reasoning_effort {
             decoder.replay_metadata["requestEffort"] =
                 json!(options.reasoning_effort.map(effort_str));
