@@ -3,6 +3,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::ResponsesRequest;
+use crate::{normalize_message_item, normalize_reasoning_item};
 
 // This state is owned exclusively by a live socket. Never reconstruct it from
 // a persisted response ID or retain the conversation in the idle pool.
@@ -15,6 +16,25 @@ pub(super) struct Continuation {
 
 fn parameters(body: &Value) -> [u8; 32] {
     Sha256::digest(serde_json::to_vec(body).expect("Responses parameters")).into()
+}
+
+// The terminal snapshot is optional. When provided, it must agree with
+// streamed items after applying the same normalization used by replay.
+fn matches_output(actual: &Value, saved: &Value) -> bool {
+    if actual["type"] != saved["type"] || actual["id"] != saved["id"] {
+        return false;
+    }
+    match actual["type"].as_str() {
+        Some("function_call") => {
+            actual["call_id"] == saved["call_id"]
+                && actual["name"] == saved["name"]
+                && actual["arguments"] == saved["arguments"]
+                && actual.get("status").is_none_or(|s| s == "completed")
+        }
+        Some("message") => normalize_message_item(actual, "").as_ref() == Some(saved),
+        Some("reasoning") => normalize_reasoning_item(actual, "", false).as_ref() == Some(saved),
+        _ => false,
+    }
 }
 
 impl Continuation {
@@ -37,15 +57,13 @@ impl Continuation {
         let output = replay.response["outputItems"]
             .as_array()
             .filter(|items| !items.is_empty())?;
-        // Unknown, omitted or reordered server items cannot be proven to match
-        // the history that the next request will replay.
-        if let Some(items) = terminal["response"]["output"].as_array()
-            && (items.len() != output.len()
-                || items.iter().zip(output).any(|(actual, saved)| {
-                    actual["type"] != saved["type"] || actual["id"] != saved["id"]
-                }))
-        {
-            return None;
+        if let Some(raw) = terminal["response"].get("output") {
+            let items = raw.as_array()?;
+            if items.len() != output.len()
+                || !items.iter().zip(output).all(|(a, b)| matches_output(a, b))
+            {
+                return None;
+            }
         }
         let input = request.input.contents();
         let bytes = serde_json::to_vec(output).expect("Responses output items");
