@@ -77,16 +77,31 @@ impl WireArray {
         &self.0
     }
 
-    pub fn finish(self, body: Value, field: &str) -> Vec<u8> {
+    pub fn finish(&self, body: Value, field: &str) -> Vec<u8> {
+        Self::finish_items(body, field, &self.0)
+    }
+
+    /// The caller must first verify the prefix against a complete sequence of items.
+    pub fn finish_after_prefix(
+        &self,
+        body: Value,
+        field: &str,
+        prefix_len: usize,
+    ) -> Option<Vec<u8>> {
+        let suffix = self.0.get(prefix_len..)?.strip_prefix(b",")?;
+        Some(Self::finish_items(body, field, suffix))
+    }
+
+    fn finish_items(body: Value, field: &str, items: &[u8]) -> Vec<u8> {
         let mut bytes = serde_json::to_vec(&body).expect("request object");
         assert_eq!(bytes.pop(), Some(b'}'));
         if bytes.len() > 1 {
             bytes.push(b',');
         }
         serde_json::to_writer(&mut bytes, field).expect("JSON key");
-        bytes.reserve_exact(self.0.len() + 4);
+        bytes.reserve_exact(items.len() + 4);
         bytes.extend_from_slice(b":[");
-        bytes.extend_from_slice(&self.0);
+        bytes.extend_from_slice(items);
         bytes.extend_from_slice(b"]}");
         bytes
     }

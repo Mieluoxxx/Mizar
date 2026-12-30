@@ -129,6 +129,8 @@ Set `"compat": { "supportsWebsockets": true }` on an `openai-responses` provider
 
 Each session has its own connection. A rejected upgrade (HTTP 404, 405, 426 or 501) falls back to SSE with a five-minute cooldown. Authentication and rate-limit errors remain visible. If a connection drops after sending, check the result before retrying manually. Summaries, titles and Bridge `llm.complete` continue to use SSE.
 
+On the same connection, Mizar sends `previous_response_id` and only new input items when parameters match and history extends the previous input and output. Reconnection, route changes or compaction that rewrites history cause a full request. If the first event explicitly reports `previous_response_not_found`, Mizar retries once with full input. This reduces uploads. Billing depends on provider usage.
+
 ## Common Templates
 
 <CodeTabs

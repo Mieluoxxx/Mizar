@@ -15,7 +15,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
+mod continuation;
+
 use super::ResponsesRequest;
+use continuation::{Continuation, previous_not_found};
 
 const MAX_IDLE: usize = 16;
 const KEEP_ALIVE: Duration = Duration::from_secs(120);
@@ -25,6 +28,7 @@ type Sender = mpsc::Sender<Result<StreamChunk, LlmError>>;
 
 struct Connection {
     socket: WebSocket,
+    continuation: Option<Continuation>,
 }
 
 // The adapter owns a single provider and endpoint. Resolve credentials and
@@ -134,7 +138,10 @@ impl Pool {
         };
         match response.status().as_u16() {
             101 => match timeout(DEFAULT_CONNECT_TIMEOUT, response.into_websocket()).await {
-                Ok(Ok(socket)) => Ok(Some(Connection { socket })),
+                Ok(Ok(socket)) => Ok(Some(Connection {
+                    socket,
+                    continuation: None,
+                })),
                 _ => Ok(None),
             },
             200 | 404 | 405 | 426 | 501 => {
@@ -243,23 +250,33 @@ fn uncertain(detail: &str) -> LlmError {
 }
 
 impl Connection {
+    async fn send(&mut self, bytes: Vec<u8>, idle: Duration) -> Result<(), LlmError> {
+        let frame = String::from_utf8(bytes).expect("encoded JSON");
+        timeout(idle, self.socket.send(Message::Text(frame)))
+            .await
+            .map_err(|_| uncertain("send timed out"))?
+            .map_err(|_| uncertain("send failed"))
+    }
+
     async fn generate(
         &mut self,
         request: &mut ResponsesRequest,
         tx: &Sender,
     ) -> Result<Option<StreamChunk>, LlmError> {
         let idle = stream_idle_timeout(request.idle_timeout);
-        let mut body = request.body.take();
-        body.as_object_mut()
+        request
+            .body
+            .as_object_mut()
             .expect("Responses request object")
             .remove("stream");
-        body["type"] = Value::from("response.create");
-        let bytes = std::mem::take(&mut request.input).finish(body, "input");
-        let frame = String::from_utf8(bytes).expect("encoded JSON");
-        timeout(idle, self.socket.send(Message::Text(frame)))
-            .await
-            .map_err(|_| uncertain("send timed out"))?
-            .map_err(|_| uncertain("send failed"))?;
+        request.body["type"] = Value::from("response.create");
+        let delta = self
+            .continuation
+            .take()
+            .and_then(|prev| prev.delta(request));
+        let mut can_retry_full = delta.is_some();
+        let bytes = delta.unwrap_or_else(|| request.input.finish(request.body.clone(), "input"));
+        self.send(bytes, idle).await?;
 
         let decoder = &mut request.decoder;
         let mut deadline = Instant::now() + idle;
@@ -277,6 +294,16 @@ impl Connection {
                 _ => return Err(uncertain("stream interrupted before terminal event")),
             };
             let payload = parse_stream_frame(&text).map_err(|_| uncertain("invalid JSON frame"))?;
+            // An explicit rejection before any response progress is the only
+            // safe way to retry the same generation on the full history.
+            if can_retry_full && previous_not_found(&payload) {
+                can_retry_full = false;
+                self.send(request.input.finish(request.body.clone(), "input"), idle)
+                    .await?;
+                deadline = Instant::now() + idle;
+                continue;
+            }
+            can_retry_full = false;
             if payload["type"] == "response.cancelled" {
                 return Err(LlmError::cancelled());
             }
@@ -307,6 +334,9 @@ impl Connection {
                         error
                     })?;
                 let finish = tail.pop();
+                self.continuation = finish
+                    .as_ref()
+                    .and_then(|chunk| Continuation::capture(request, &payload, chunk));
                 for chunk in tail {
                     if tx.send(Ok(chunk)).await.is_err() {
                         return Ok(None);
