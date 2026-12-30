@@ -1928,6 +1928,7 @@ impl ResponsesDecoder {
 }
 
 struct ResponsesRequest {
+    last_response_id: Option<String>,
     client: reqwest::Client,
     url: String,
     headers: Vec<(String, String)>,
@@ -2108,7 +2109,8 @@ impl LlmAdapter for ResponsesAdapter {
                 json!(options.tools.iter().map(|t| &t.name).collect::<Vec<_>>());
         }
 
-        let request = ResponsesRequest {
+        let mut request = ResponsesRequest {
+            last_response_id: None,
             client: self.client.clone(),
             url,
             headers,
@@ -2121,6 +2123,27 @@ impl LlmAdapter for ResponsesAdapter {
         if let (Some(pool), Some(id), Some(scope)) =
             (&self.sockets, options.session_id, options.connection_scope)
         {
+            request.last_response_id = options
+                .messages
+                .iter()
+                .rev()
+                .find_map(|msg| {
+                    if let Message::Assistant { replay, .. } = msg.as_ref() {
+                        Some(replay.as_ref())
+                    } else {
+                        None
+                    }
+                })
+                .flatten()
+                .filter(|r| {
+                    r.matches(
+                        PROTOCOL_RESPONSES,
+                        &self.config.provider,
+                        &request.decoder.model,
+                    )
+                })
+                .and_then(|r| r.response["id"].as_str())
+                .map(str::to_owned);
             return pool.stream(id, scope, request);
         }
         request.sse()
