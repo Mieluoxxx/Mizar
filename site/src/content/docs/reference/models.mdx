@@ -127,7 +127,7 @@ order: 9
 
 在 `models.json` 中为 `openai-responses` 提供方或模型添加 `"compat": { "supportsWebsockets": true }`，也接受别名 `supports_websockets`。保留原来的 HTTP(S) 基础地址。网关需支持 Responses 端点上的 HTTP/1.1 Upgrade。
 
-各会话独立使用连接。握手返回 HTTP 404、405、426 或 501 时改用 SSE，五分钟后可再次尝试升级。认证和限流错误仍会报告。请求发出后若连接意外中断，请确认执行结果后再手动重试。压缩、标题生成和 Bridge `llm.complete` 继续使用 SSE。
+各会话独立使用连接。握手返回 HTTP 200、404、405、426 或 501 时改用 SSE，五分钟后可再次尝试升级。认证和限流错误仍会报告。请求发出后若连接意外中断，请确认执行结果后再手动重试。压缩、标题生成和 Bridge `llm.complete` 继续使用 SSE。
 
 同一连接上，如果请求参数相同且历史完整匹配上一轮输入与输出，Mizar 会附带 `previous_response_id`，只上传新增的输入项。压缩改变历史、路由切换或重连后会发送完整输入。服务端在首个事件中明确报告 `previous_response_not_found` 时，Mizar 会用完整输入重试一次。此优化减少上传量，实际计费以服务端用量为准。
 

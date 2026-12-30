@@ -180,7 +180,7 @@ order: 7
 | `MIZAR_SESSIONS_DIR` | 覆盖 JSONL 会话目录；设为 `none` / `off` / `memory` 或空串禁用落盘 |
 | `MIZAR_CONTEXT_WINDOW` | 覆盖模型上下文总窗口（低于 `--context-window`，高于模型目录） |
 | `MIZAR_CACHE_RETENTION` | 覆盖默认缓存保留策略（`none` / `short` / `long`） |
-| `MIZAR_LLM_IDLE_TIMEOUT_SECS` | 覆盖 HTTP / SSE 无进展空闲超时秒数 |
+| `MIZAR_LLM_IDLE_TIMEOUT_SECS` | 设置 HTTP/SSE 无进展超时以及 WebSocket 发送和流式无进展超时，单位为秒 |
 | `MIZAR_RETRY_*` | 同源瞬时错误自动退避重试调优：`MAX_RETRIES`（默认 `5`）、`MAX_MID_THINKING`（默认 `2`，覆盖思考中或中途断流重试）、`INITIAL_DELAY_MS`（`1000`）、`MAX_DELAY_MS`（`25000`）、`MAX_RETRY_AFTER_MS`（`60000`）、`MAX_TOTAL_MS`（默认 `90000`，单步总重试时间预算） |
 | `MIZAR_CODEMODE_MAX_WORKERS` | 覆盖 QuickJS 沙箱最大并发 Worker 数（默认 `2`） |
 | `MIZAR_BUNDLED_SKILL_DIR` | 指定内置技能目录路径（低于 `skills.bundledDir`） |
