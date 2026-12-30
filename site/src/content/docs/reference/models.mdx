@@ -127,7 +127,7 @@ order: 9
 
 在 `models.json` 中为 `openai-responses` 提供方或模型添加 `"compat": { "supportsWebsockets": true }`，也接受别名 `supports_websockets`。保留原来的 HTTP(S) 基础地址。网关需支持 Responses 端点上的 HTTP/1.1 Upgrade。
 
-各会话独立使用连接。握手返回 HTTP 404、405、426 或 501 时改用 SSE，五分钟后可再次尝试升级。认证和限流错误仍会报告。请求发出后若连接意外中断，请确认执行结果后再手动重试。压缩、标题生成和 Bridge `llm.complete` 继续使用 SSE。
+各会话独立使用连接。握手返回 HTTP 200、404、405、426 或 501 时改用 SSE，五分钟后可再次尝试升级。认证和限流错误仍会报告。请求发出后若连接意外中断，请确认执行结果后再手动重试。压缩、标题生成和 Bridge `llm.complete` 继续使用 SSE。
 
 ## 常用接入模板
 

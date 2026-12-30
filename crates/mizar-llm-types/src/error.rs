@@ -472,7 +472,7 @@ impl crate::diagnostic::ToDiagnostic for LlmError {
             LlmErrorCode::InvalidRequest => Some(
                 "Check model ID, request parameters, and tool schemas for provider compatibility.",
             ),
-            LlmErrorCode::Transport if self.should_retry == Some(false) => {
+            LlmErrorCode::Transport | LlmErrorCode::Timeout if self.should_retry == Some(false) => {
                 Some("Check whether the previous request completed before submitting it again.")
             }
             LlmErrorCode::Timeout | LlmErrorCode::Transport | LlmErrorCode::Server => {

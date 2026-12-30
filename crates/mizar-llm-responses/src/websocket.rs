@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use mizar_llm::{BoxChunkStream, FinishReason, LlmError, StreamChunk};
+use mizar_llm::{BoxChunkStream, FinishReason, LlmError, LlmErrorCode, StreamChunk};
 use mizar_llm_http::{
     BODY_TIMEOUT, CHUNK_QUEUE_CAPACITY, DEFAULT_CONNECT_TIMEOUT, build_header_map, check_response,
     error_chunk_stream, parse_stream_frame, stream_idle_timeout, upgrade_client,
@@ -293,11 +293,19 @@ impl Connection {
                 }
                 deadline = Instant::now() + idle;
             }
-            if done? {
-                let mut tail = Vec::new();
+            let done = done.map_err(|mut error| {
+                // A gateway can report the same upstream disconnect in an error
+                // frame instead of closing the socket. It may have sent the request.
+                if matches!(error.code, LlmErrorCode::Transport | LlmErrorCode::Timeout) {
+                    error.should_retry = Some(false);
+                }
+                error
+            })?;
+            if done {
+                let mut finish = None;
                 decoder
                     .finish(&mut |chunk| {
-                        tail.push(chunk);
+                        finish = Some(chunk);
                         true
                     })
                     .map_err(|mut error| {
@@ -306,12 +314,6 @@ impl Connection {
                         error.should_retry = Some(false);
                         error
                     })?;
-                let finish = tail.pop();
-                for chunk in tail {
-                    if tx.send(Ok(chunk)).await.is_err() {
-                        return Ok(None);
-                    }
-                }
                 return Ok(finish);
             }
         }
