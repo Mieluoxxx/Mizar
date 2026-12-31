@@ -309,26 +309,68 @@ fn render_table_fallback_plain(
     let mut out = Vec::new();
     for (r_idx, row_spans) in parsed_rows.iter().enumerate() {
         let mut joined = Vec::new();
+        let mut ranges = Vec::with_capacity(row_spans.len());
+        let mut cursor = 0;
         for (c_idx, cell) in row_spans.iter().enumerate() {
             if c_idx > 0 {
                 joined.push(RichSpan::plain(Span::styled(" │ ", border_style)));
+                cursor += 3;
             }
+            let end = cursor + rich_spans_display_width(cell);
+            ranges.push(cursor..end);
+            cursor = end;
             joined.extend(cell.iter().cloned());
         }
-        if max_width < 2 {
+        // The plain renderer wraps the joined text. Keep just the cells that
+        // intersect each display line, including the source gap before it.
+        let mut offset = 0;
+        let mut first = 0;
+        let lines = if max_width < 2 {
             let (clipped, links, _) = clip_rich_spans_to_width(&joined, max_width, false);
-            out.push(RenderedLine {
-                diagram: None,
-                formulas: Vec::new(),
-                copy: Default::default(),
+            vec![RenderedLine {
                 line: Line::from(clipped),
-                soft_wrapped: false,
                 links,
-            });
+                ..Default::default()
+            }]
         } else {
-            for rl in wrap_rich_spans_with_prefixes(joined, &[], &[], max_width) {
-                out.push(clip_rendered_line(rl, max_width).0);
+            wrap_rich_spans_with_prefixes(joined, &[], &[], max_width)
+        };
+        for (sub_row, rl) in lines.into_iter().enumerate() {
+            let gap = match rl.copy {
+                CopySource::Wrapped { gap, .. } => gap,
+                _ => 0,
+            };
+            offset += gap;
+            let source_width = rl.line.width();
+            let (mut line, width) = clip_rendered_line(rl, max_width);
+            let end = offset + width;
+            while first < ranges.len() && ranges[first].end <= offset {
+                first += 1;
             }
+            let mut cells = Vec::new();
+            for (index, range) in ranges.iter().enumerate().skip(first) {
+                if range.start >= end {
+                    break;
+                }
+                let left = range.start.max(offset);
+                let right = range.end.min(end);
+                if left < right {
+                    cells.push(TableCell {
+                        index,
+                        start: (left - offset) as u16,
+                        width: (right - left) as u16,
+                        offset: left - range.start,
+                    });
+                }
+            }
+            line.copy = CopySource::Table {
+                sub_row,
+                gap,
+                prefix: 0,
+                cells: cells.into_boxed_slice(),
+            };
+            out.push(line);
+            offset += source_width;
         }
         if header && r_idx == 0 {
             out.push(RenderedLine::hard(Line::from(Span::styled(
@@ -479,7 +521,7 @@ impl TableRows {
             for sub_row in 0..row_height {
                 let mut spans = vec![Span::styled("│", border_style)];
                 let mut row_links: Vec<LineLink> = Vec::new();
-                let mut cells = vec![TableCell::default(); cols];
+                let mut cells = Vec::new();
                 let mut col_cursor = 1usize;
                 for c_idx in 0..cols {
                     let w = col_widths[c_idx];
@@ -497,12 +539,14 @@ impl TableRows {
                         }
                         let cell_col_offset =
                             (col_cursor + pad_x + left_pad).min(u16::MAX as usize) as u16;
-                        cells[c_idx] = TableCell {
-                            start: cell_col_offset,
-                            width: (*cw).min(u16::MAX as usize) as u16,
-                            offset: offsets[c_idx] + gap,
-                            gap: *gap,
-                        };
+                        if *cw > 0 {
+                            cells.push(TableCell {
+                                start: cell_col_offset,
+                                width: (*cw).min(u16::MAX as usize) as u16,
+                                offset: offsets[c_idx] + gap,
+                                index: c_idx,
+                            });
+                        }
                         offsets[c_idx] += gap + cw;
                         for link in cell_links {
                             row_links.push(link.shifted(cell_col_offset));
@@ -522,6 +566,8 @@ impl TableRows {
                     formulas: Vec::new(),
                     copy: CopySource::Table {
                         sub_row,
+                        prefix: 0,
+                        gap: 0,
                         cells: cells.into_boxed_slice(),
                     },
                     line: Line::from(spans),

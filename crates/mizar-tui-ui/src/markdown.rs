@@ -54,7 +54,11 @@ pub struct RenderedLine {
 impl RenderedLine {
     pub(crate) fn copy_start(&self, user: bool) -> u16 {
         match self.copy {
-            CopySource::Wrapped { prefix, .. } if self.soft_wrapped || user => prefix,
+            CopySource::Wrapped { prefix, .. } | CopySource::Table { prefix, .. }
+                if self.soft_wrapped || user =>
+            {
+                prefix
+            }
             _ => 0,
         }
     }

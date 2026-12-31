@@ -11,7 +11,7 @@ pub(crate) struct TableCell {
     pub start: u16,
     pub width: u16,
     pub offset: usize,
-    pub gap: usize,
+    pub index: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -20,6 +20,8 @@ pub(crate) enum CopySource {
     Rendered,
     Table {
         sub_row: usize,
+        gap: usize,
+        prefix: u16,
         cells: Box<[TableCell]>,
     },
     TableOuterBorder,
@@ -40,13 +42,17 @@ impl CopySource {
         let Self::Table { cells, .. } = self else {
             return None;
         };
-        cells.get(index?).copied().filter(|c| c.width > 0)
+        let i = cells
+            .binary_search_by_key(&index?, |cell| cell.index)
+            .ok()?;
+        Some(cells[i])
     }
 
     pub(crate) fn indent(&mut self, width: u16) {
         match self {
             Self::Wrapped { prefix, .. } => *prefix = prefix.saturating_add(width),
-            Self::Table { cells, .. } => {
+            Self::Table { cells, prefix, .. } => {
+                *prefix = prefix.saturating_add(width);
                 for cell in cells {
                     cell.start = cell.start.saturating_add(width);
                 }

@@ -286,7 +286,8 @@ pub(crate) fn extract_chat_selection(
             out.push('\n');
         } else if !first_emitted
             && !clean.is_empty()
-            && let CopySource::Wrapped { gap: count, .. } = rl.copy
+            && let CopySource::Wrapped { gap: count, .. } | CopySource::Table { gap: count, .. } =
+                rl.copy
         {
             out.extend(std::iter::repeat_n(' ', count));
         }
@@ -664,10 +665,7 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
                 scope_id,
                 &rl.links,
             );
-            let prefix = match rl.copy {
-                CopySource::Wrapped { prefix, .. } if rl.soft_wrapped => prefix,
-                _ => 0,
-            };
+            let prefix = rl.copy_start(false);
             let logical_row = LogicalRow::ChatItem { item: idx, line: i };
             app.frame.selection_geom.push_row(
                 SelectionPane::Chat,
