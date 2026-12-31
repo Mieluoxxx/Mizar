@@ -33,13 +33,14 @@ const MAX_UNDO_STACK: usize = 100;
 struct CachedInputLayout {
     revision: u64,
     width: usize,
+    widest_row: u16,
     rows: Vec<Range<usize>>,
 }
 
 impl CachedInputLayout {
     fn new(text: &str, revision: u64, width: usize) -> Self {
         let mut rows = Vec::new();
-        let (mut start, mut col) = (0, 0);
+        let (mut start, mut col, mut widest_row) = (0, 0, 0);
         for (i, ch) in text.char_indices() {
             if ch == '\n' {
                 rows.push(start..i);
@@ -53,12 +54,14 @@ impl CachedInputLayout {
                     col = 0;
                 }
                 col += w;
+                widest_row = widest_row.max(col);
             }
         }
         rows.push(start..text.len());
         Self {
             revision,
             width,
+            widest_row: widest_row.min(width) as u16,
             rows,
         }
     }
@@ -75,6 +78,7 @@ impl CachedInputLayout {
         InputLayoutView {
             text,
             rows: &self.rows,
+            widest_row: self.widest_row,
             split: split.then_some((row, cursor)),
             extra,
             cursor_row: row + usize::from(split),
@@ -88,6 +92,7 @@ pub struct InputLayoutView<'a> {
     rows: &'a [Range<usize>],
     split: Option<(usize, usize)>,
     extra: bool,
+    pub(crate) widest_row: u16,
     pub cursor_row: usize,
     pub cursor_col: u16,
 }

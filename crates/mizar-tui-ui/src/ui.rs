@@ -308,14 +308,8 @@ fn render_workspace_scene(
         divider::render_divider(frame.buffer_mut(), div_area, state, &app.theme);
     }
 
-    let thumb_strip = chrome::render_input_box(
-        frame,
-        input_area,
-        input_inner_w,
-        thumb_gap,
-        thumb_inner_h,
-        app,
-    );
+    let thumb_strip =
+        chrome::render_input_box(frame, input_area, None, thumb_gap, thumb_inner_h, app);
 
     let anchor = Rect::new(
         reading_col.x,

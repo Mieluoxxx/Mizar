@@ -17,6 +17,10 @@ mod overlay_actions;
 
 impl AppState {
     fn edit_input(&mut self, op: impl FnOnce(&mut TextInput)) -> AppAction {
+        // Input selections use screen columns, which move as the draft recenters.
+        if self.selection.pane == Some(SelectionPane::Input) {
+            self.selection.clear();
+        }
         op(&mut self.input);
         self.sync_input_completion_overlay();
         AppAction::None
@@ -384,8 +388,7 @@ impl AppState {
             self.overlay.tasks.paste(data);
             return;
         }
-        self.input.insert_paste(data);
-        self.sync_input_completion_overlay();
+        self.edit_input(|input| input.insert_paste(data));
     }
 
     fn handle_queue_selector_key(
