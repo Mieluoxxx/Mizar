@@ -29,7 +29,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`mizar-llm`** | `LlmRuntime` | `"llm"` | 抽象 LLM 服务：重导出 `mizar-llm-types`，提供 `llm/stream` 拦截通道。按目标适配器的模型目录推断视觉能力，显式 `GenerateOptions.supports_images` 优先。目录缺项时允许图片 | 无 | `cordis`、`mizar-llm-types` |
 | **`mizar-session`** | `SessionStore` | `"sessions"` | 会话成功刷盘、释放写租约并摘除内存实例后，锁外广播 `session/unloaded`（`SessionUnloadedPayload { session_id, session }`）；空卸载不广播。各 Fiber 清理对应内存状态，AgentLoop 按实例识别已退休的会话，避免同 ID 重载时误清理；不删除归档。会话事件日志管理：以只追加日志保存对话、工具调用与回放状态。用户消息和工具回执可带图片，剪枝投影同时移除旧回执的文本和附件。定义 `SessionPersistence` 持久化 trait 占位 `"sessionPersistence"` | 无 | `cordis`、`mizar-llm` |
-| **`mizar-system-prompt`** | `SystemPrompt` | `"systemPrompt"` | 按 `order` 与 `PromptRenderContext { session_id, provider, model }` 拼接插件段落，并以 `reg_id` 实现可交换卸载。`identity`（0）给出 Mizar 身份与回复语言，可选高权重 `model_prompts`（10）按目标模型注入特化指令，显式配置的非空 `personality`（20）排在工具指南（30）之前，Spine 提供 `runtime_protocol`（40）说明消息与系统提示词中的上下文标签 | 无 | `cordis` |
+| **`mizar-system-prompt`** | `SystemPrompt` | `"systemPrompt"` | 按 `order` 与 `PromptRenderContext { session_id, provider, model, archived_tools }` 拼接插件段落，冷读估算时工具指南和 Schema 共用归档工具快照，并以 `reg_id` 实现可交换卸载。`identity`（0）给出 Mizar 身份与回复语言，可选高权重 `model_prompts`（10）按目标模型注入特化指令，显式配置的非空 `personality`（20）排在工具指南（30）之前，Spine 提供 `runtime_protocol`（40）说明消息与系统提示词中的上下文标签 | 无 | `cordis` |
 | **`mizar-tools`** | `ToolRuntime` | `"tools"` | 工具注册表与三段执行管线（`tools/pre-execute` → `tools/execute` → `tools/post-execute`），生成工具 Schema 并统一派发执行。每次工具回执最多保留 20 张图片，超限会在正文说明。定义 `ToolExposure` / `ToolExecutionMode` / `ToolAnnotations` | 无 | `cordis`、`mizar-llm` |
 
 ---

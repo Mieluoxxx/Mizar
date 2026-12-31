@@ -16,7 +16,7 @@ use mizar_session::{
     EVENT_SESSION_EVENT, HandoffDigest, HandoffKind, SegmentMeta, Session, SessionContextExt,
     SessionEntry, SessionEvent, SessionEventPayload, SessionTraceEvent,
 };
-use mizar_system_prompt::SystemPromptContextExt;
+use mizar_system_prompt::{PromptRenderContext, SystemPromptContextExt};
 use mizar_tools::{
     EVENT_TOOLS_POST_EXECUTE, EVENT_TOOLS_PRE_EXECUTE, PostExecuteInput, PreExecuteDecision,
     ToolExecution, ToolResult, ToolsContextExt,
@@ -269,7 +269,7 @@ impl HandoffRuntime {
         session_id: &str,
         provider: Option<&str>,
         model: Option<&str>,
-    ) -> (String, Vec<mizar_llm::ToolSchema>, usize) {
+    ) -> (String, Vec<mizar_llm::ToolSchema>) {
         let system_prompt = self
             .ctx
             .system_prompt()
@@ -280,20 +280,35 @@ impl HandoffRuntime {
             .tools()
             .map(|rt| rt.list_declared(Some(session_id)))
             .unwrap_or_default();
-        let tools_chars: usize = tools
-            .iter()
-            .map(|t| t.name.len() + t.description.len() + t.parameters.to_string().len())
-            .sum();
-        (system_prompt, tools, tools_chars)
+        (system_prompt, tools)
     }
 
-    fn overhead_tokens(&self, session_id: &str) -> u64 {
-        let (prompt, _, chars) = self.current_prompt_and_tools(session_id, None, None);
+    fn overhead_tokens(&self, session_id: &str, archived_tools: Option<&[String]>) -> u64 {
+        let context = PromptRenderContext {
+            session_id: Some(session_id),
+            archived_tools,
+            ..Default::default()
+        };
+        let prompt = self
+            .ctx
+            .system_prompt()
+            .map(|sp| sp.build_with_context(context))
+            .unwrap_or_default();
+        let chars = self
+            .ctx
+            .tools()
+            .map(|rt| {
+                rt.declared_infos_with_snapshot(context.session_id, archived_tools)
+                    .iter()
+                    .map(|t| t.name.len() + t.description.len() + t.parameters.to_string().len())
+                    .sum::<usize>()
+            })
+            .unwrap_or_default();
         estimate_text_tokens(&prompt) + (chars as u64).div_ceil(4)
     }
 
     fn estimated_tokens(&self, session: &Session) -> u64 {
-        estimate_with_overhead(session, || self.overhead_tokens(&session.id))
+        estimate_with_overhead(session, || self.overhead_tokens(&session.id, None))
     }
 
     pub fn inspect_context(
@@ -304,7 +319,17 @@ impl HandoffRuntime {
     ) -> ContextPressureReport {
         let cfg = self.config();
         let budget = self.compute_session_budget(provider, model, &cfg);
-        let estimated_tokens = self.estimated_tokens(session);
+        let estimated_tokens = estimate_with_overhead(session, || {
+            // Read-only archives never fire session/loaded. Use the same tool
+            // snapshot for both the prompt guide and the model declarations.
+            let archived = self
+                .ctx
+                .sessions()
+                .ok()
+                .filter(|sessions| !sessions.contains_in_memory(&session.id))
+                .and_then(|_| session.active_tools());
+            self.overhead_tokens(&session.id, archived.as_deref())
+        });
         let ratio = (estimated_tokens as f64) / (budget.context_window.max(1) as f64);
         ContextPressureReport {
             estimated_tokens,
@@ -487,7 +512,7 @@ impl HandoffRuntime {
             },
         };
 
-        let (mut system_prompt, mut tools, _) = self.current_prompt_and_tools(
+        let (mut system_prompt, mut tools) = self.current_prompt_and_tools(
             &session.id,
             resolved_provider.as_deref(),
             resolved_model.as_deref(),
@@ -836,7 +861,7 @@ impl HandoffRuntime {
         );
         let tokens_after = estimate_message_tokens(&Message::context("handoff", rendered))
             .saturating_add(kept_tokens)
-            .saturating_add(self.overhead_tokens(&ev.session.id));
+            .saturating_add(self.overhead_tokens(&ev.session.id, None));
 
         ev.session.handoff_at(
             meta,
@@ -1075,7 +1100,7 @@ impl HandoffRuntime {
         );
         let tokens_after = estimate_message_tokens(&Message::context("handoff", rendered))
             .saturating_add(kept_tokens)
-            .saturating_add(self.overhead_tokens(&session.id));
+            .saturating_add(self.overhead_tokens(&session.id, None));
 
         session.handoff_at(
             meta,

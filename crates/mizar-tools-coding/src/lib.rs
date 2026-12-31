@@ -338,7 +338,10 @@ impl Plugin for CodingToolsPlugin {
                                     "coding_tools",
                                     30,
                                     move |render_ctx| {
-                                        let declared = tools.declared_infos(render_ctx.session_id);
+                                        let declared = tools.declared_infos_with_snapshot(
+                                            render_ctx.session_id,
+                                            render_ctx.archived_tools,
+                                        );
                                         Some(build_tools_guide(&declared))
                                     },
                                 ),
