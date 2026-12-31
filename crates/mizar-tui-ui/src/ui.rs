@@ -58,7 +58,8 @@ fn divider_rect_for(area: Rect, y: u16) -> Rect {
 
 fn snapshot_buffer(dst: &mut Option<Buffer>, src: &Buffer) {
     match dst {
-        Some(prev) if prev.area == src.area => {
+        Some(prev) => {
+            prev.area = src.area;
             prev.content.clone_from(&src.content);
         }
         _ => {
@@ -196,10 +197,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
             &app.frame.selection_geom,
             &app.theme,
         );
-        snapshot_buffer(&mut app.frame.last_buffer, frame.buffer_mut());
-    } else if !app.frame.link_map.is_empty() || app.frame.last_buffer.is_some() {
-        snapshot_buffer(&mut app.frame.last_buffer, frame.buffer_mut());
     }
+    snapshot_buffer(&mut app.frame.last_buffer, frame.buffer_mut());
 }
 
 fn render_workspace_scene(

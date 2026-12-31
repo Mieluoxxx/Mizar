@@ -9,6 +9,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::text::Line;
 
+use crate::app::TextAnchor;
 use crate::theme::Theme;
 
 const MULTI_CLICK_MS: Duration = Duration::from_millis(450);
@@ -151,7 +152,8 @@ impl SelectionGeometry {
         let same_cols = rect.x == old.x && rect.width == old.width;
         let valid = match pane {
             SelectionPane::Input => rect == old,
-            SelectionPane::Chat | SelectionPane::SidePanel => same_cols,
+            SelectionPane::Chat => rect.width == old.width,
+            SelectionPane::SidePanel => same_cols,
         };
         if valid {
             sel.fence = Some(rect);
@@ -232,9 +234,20 @@ struct InputLayoutKey {
     revision: u64,
 }
 
+// Keep the source range even when one or both endpoints fall inside hidden spaces.
+#[derive(Debug, Clone)]
+pub(crate) struct ChatAnchors {
+    pub start: TextAnchor,
+    pub end: TextAnchor,
+    pub reversed: bool,
+    pub leading_spaces: usize,
+    pub table: Option<Box<crate::app::TableSelection>>,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct SelectionState {
     input_layout: Option<InputLayoutKey>,
+    pub(crate) chat_anchors: Option<ChatAnchors>,
     pub anchor: Option<LogicalPoint>,
     pub focus: Option<LogicalPoint>,
     pub dragging: bool,
@@ -290,10 +303,12 @@ impl SelectionState {
     }
 
     pub fn is_active(&self) -> bool {
-        self.normalized_bounds().is_some()
+        // Esc still owns the selection when a wrap hides all selected spaces.
+        self.chat_anchors.is_some() || self.normalized_bounds().is_some()
     }
 
     pub fn clear(&mut self) {
+        self.chat_anchors = None;
         self.anchor = None;
         self.focus = None;
         self.dragging = false;
@@ -310,6 +325,28 @@ impl SelectionState {
         self.pending_drag_sync = false;
         self.origin_unit = None;
         self.shift_anchor = None;
+    }
+
+    pub(crate) fn reflow_chat(
+        &mut self,
+        rect: Rect,
+        anchors: ChatAnchors,
+        start: LogicalPoint,
+        end: LogicalPoint,
+    ) {
+        let (anchor, focus) = if anchors.reversed {
+            (end, start)
+        } else {
+            (start, end)
+        };
+        self.chat_anchors = Some(anchors);
+        self.stop_dragging();
+        self.origin_unit = None;
+        self.shift_anchor = None;
+        self.last_click_at = None;
+        self.anchor = Some(anchor);
+        self.focus = Some(focus);
+        self.fence = Some(rect);
     }
 
     pub fn stop_dragging(&mut self) {
@@ -385,6 +422,7 @@ impl SelectionState {
         } else {
             return false;
         }
+        self.chat_anchors = None;
         self.dragging = true;
         self.drag_pointer = Some(CellPoint { col, row });
         self.press_row = Some(row);
@@ -420,6 +458,7 @@ impl SelectionState {
             self.clear();
             return;
         };
+        self.chat_anchors = None;
         let logical_row = row_meta.logical_row;
         let screen_row = row_meta.row;
         let clamped_col = col.clamp(rect.x, rect.x + rect.width.saturating_sub(1));
@@ -707,6 +746,13 @@ impl SelectionState {
     pub fn normalized_bounds(&self) -> Option<(LogicalPoint, LogicalPoint)> {
         let a = self.anchor?;
         let f = self.focus?;
+        if let Some(anchors) = &self.chat_anchors
+            && anchors.table.is_none()
+        {
+            // When only whitespace was selected, wrapping can hide the whole range.
+            let (start, end) = if anchors.reversed { (f, a) } else { (a, f) };
+            return (start <= end).then_some((start, end));
+        }
         if a <= f { Some((a, f)) } else { Some((f, a)) }
     }
 }
@@ -776,11 +822,34 @@ pub fn paint_selection_overlay(
         return;
     }
 
+    let table = sel.chat_anchors.as_ref().and_then(|a| a.table.as_ref());
     for meta in geom.rows.iter().filter(|r| r.pane == pane) {
-        if meta.logical_row < start.row || meta.logical_row > end.row {
+        if meta.row < area.y || meta.row >= area.y + area.height {
             continue;
         }
-        if meta.row < area.y || meta.row >= area.y + area.height {
+        let mut paint = |c_start: u16, c_end: u16| {
+            for col in c_start..=c_end {
+                let cell = &mut buf[(col, meta.row)];
+                if theme.truecolor {
+                    cell.set_bg(theme.selection_bg);
+                    cell.set_fg(theme.selection_fg);
+                } else {
+                    cell.modifier.insert(Modifier::REVERSED);
+                }
+            }
+        };
+        if let Some(table) = table {
+            if let Some(spans) = table.highlights.get(&meta.logical_row) {
+                for span in spans {
+                    paint(
+                        fence.x.saturating_add(span.start).max(col_lo_fence),
+                        fence.x.saturating_add(span.end - 1).min(col_hi_fence),
+                    );
+                }
+            }
+            continue;
+        }
+        if meta.logical_row < start.row || meta.logical_row > end.row {
             continue;
         }
         let c_start = if meta.logical_row == start.row {
@@ -793,18 +862,15 @@ pub fn paint_selection_overlay(
         } else {
             col_hi_fence
         };
-        if c_end < c_start {
-            continue;
-        }
-        for col in c_start..=c_end {
-            let cell = &mut buf[(col, meta.row)];
-            if theme.truecolor {
-                cell.set_bg(theme.selection_bg);
-                cell.set_fg(theme.selection_fg);
-            } else {
-                cell.modifier.insert(Modifier::REVERSED);
-            }
-        }
+        let (c_start, c_end) = if pane == SelectionPane::Chat {
+            (
+                c_start.max(meta.col_start),
+                c_end.min(meta.col_end.saturating_sub(1)),
+            )
+        } else {
+            (c_start, c_end)
+        };
+        paint(c_start, c_end);
     }
 }
 

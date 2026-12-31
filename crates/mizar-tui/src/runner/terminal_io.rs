@@ -1,11 +1,9 @@
 use std::cell::{Cell, RefCell};
 use std::io::{self, Write};
 use std::rc::Rc;
-use std::sync::Arc;
 
 use mizar_client::events::{LoopClientMsg, RunController};
 use mizar_tui_ui::app::{AppAction, AppState, ChatItem, UiEvent};
-use mizar_tui_ui::hyperlink::ScreenLinkMap;
 use mizar_tui_ui::terminal::{
     BEGIN_SYNCHRONIZED_OUTPUT, END_SYNCHRONIZED_OUTPUT, QUERY_TERMINAL_COLORS, TerminalGuard,
     is_linux_console,
@@ -13,6 +11,8 @@ use mizar_tui_ui::terminal::{
 use mizar_tui_ui::theme::Rgb8;
 use mizar_tui_ui::ui::render;
 use ratatui::Terminal;
+use ratatui::buffer::{Buffer, CellDiffOption};
+use ratatui::layout::{Rect, Size};
 use termina::escape::csi::{Csi, Mode};
 use termina::escape::osc::{ColorOrQuery, DynamicColorNumber, Osc};
 use termina::event::{KeyEventKind, MouseEventKind};
@@ -111,7 +111,7 @@ impl Drop for TerminalSession {
 
 pub(super) struct FrameWriter {
     pub(super) bytes: Vec<u8>,
-    defer_flush: bool,
+    pub(super) frame_size: Option<Size>,
 }
 
 impl FrameWriter {
@@ -131,7 +131,7 @@ impl Write for FrameWriter {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if self.defer_flush {
+        if self.frame_size.is_some() {
             Ok(())
         } else {
             self.flush_pending()
@@ -142,14 +142,57 @@ impl Write for FrameWriter {
 pub(super) struct ManagedTerminal {
     pub(super) terminal: Terminal<HyperlinkBackend>,
     pub(super) session: Rc<TerminalSession>,
-    prev_links: Arc<ScreenLinkMap>,
     needs_clear: bool,
 }
 
 impl ManagedTerminal {
+    fn resize_columns(&mut self, previous: &mut Buffer, next: Rect) -> io::Result<()> {
+        let old = previous.area;
+        if old.width == next.width
+            || old.height != next.height
+            || old != self.terminal.current_buffer_mut().area
+            || old.width.min(next.width) < 4
+            || previous.content.iter().any(|cell| {
+                let symbol = cell.symbol();
+                cell.diff_option != CellDiffOption::None
+                    || symbol.as_bytes().contains(&0x1b)
+                    || (symbol.len() >= 4 && symbol.contains('\u{10eeee}'))
+            })
+        {
+            return Ok(());
+        }
+        self.terminal.backend_mut().preserve_grid = true;
+        let result = self.terminal.resize(next);
+        self.terminal.backend_mut().preserve_grid = false;
+        result?;
+
+        let width = usize::from(next.width);
+        let kept = usize::from(old.width.min(next.width)) - 1;
+        let target = self.terminal.current_buffer_mut();
+        for (src, dst) in previous
+            .content
+            .chunks_exact_mut(usize::from(old.width))
+            .zip(target.content.chunks_exact_mut(width))
+        {
+            dst[..kept].swap_with_slice(&mut src[..kept]);
+            for cell in &mut dst[kept..] {
+                cell.set_diff_option(CellDiffOption::AlwaysUpdate);
+            }
+        }
+        self.terminal.swap_buffers();
+        Ok(())
+    }
+
     pub(super) fn draw_synced(&mut self, app: &mut AppState) -> io::Result<()> {
-        let writer = self.terminal.backend_mut().writer_mut();
         let enhanced = !is_linux_console();
+        let size = self.terminal.size()?;
+        if enhanced
+            && !self.needs_clear
+            && let Some(previous) = &mut app.frame.last_buffer
+        {
+            self.resize_columns(previous, size.into())?;
+        }
+        let writer = self.terminal.backend_mut().writer_mut();
         // 欢迎屏星空动画期间不发 DEC 2026 同步开关，避免终端反复重绘中文 IME 预编辑浮层；
         // FrameWriter 已缓冲整帧并在末尾原子 write_all 写出。
         let use_sync = enhanced && !app.is_welcome_screen();
@@ -163,46 +206,26 @@ impl ManagedTerminal {
             writer.write_all(b"\x1b[0m\x1b[2J\x1b[H")?;
             self.needs_clear = false;
         }
-        writer.defer_flush = true;
+        writer.frame_size = Some(size);
 
         let link_handle = self.terminal.backend().link_state();
-        let prev_links = &self.prev_links;
         let draw_res = self
             .terminal
             .draw(|frame| {
                 render(frame, app);
-                if !enhanced {
-                    return;
+                if enhanced {
+                    link_handle.begin_screen_frame(&app.frame.link_map, frame.buffer_mut());
                 }
-                let map = &app.frame.link_map;
-                let track_drawn = !map.is_empty() || !prev_links.is_empty();
-                link_handle.begin_screen_frame(Arc::clone(map), track_drawn);
             })
             .map(|_| ());
-        let patch_res = if draw_res.is_ok() {
-            let curr_links = Arc::clone(&app.frame.link_map);
-            let res = self.terminal.backend_mut().patch_unchanged_link_cells(
-                app.frame.last_buffer.as_ref(),
-                &self.prev_links,
-                &curr_links,
-            );
-            if !app.features.selection && curr_links.is_empty() {
-                app.frame.last_buffer = None;
-            }
-            self.prev_links = curr_links;
-            res
-        } else {
-            Ok(())
-        };
 
         let writer = self.terminal.backend_mut().writer_mut();
-        writer.defer_flush = false;
+        writer.frame_size = None;
         if use_sync {
             writer.write_all(END_SYNCHRONIZED_OUTPUT.as_bytes())?;
         }
         let end_res = writer.flush();
         draw_res?;
-        patch_res?;
         end_res
     }
 }
@@ -337,7 +360,7 @@ pub(super) fn create_terminal(session: &Rc<TerminalSession>) -> io::Result<Manag
     let backend = HyperlinkBackend::new(
         FrameWriter {
             bytes: Vec::with_capacity(64 * 1024),
-            defer_flush: false,
+            frame_size: None,
         },
         Rc::clone(session),
     );
@@ -345,7 +368,6 @@ pub(super) fn create_terminal(session: &Rc<TerminalSession>) -> io::Result<Manag
     Ok(ManagedTerminal {
         terminal,
         session: Rc::clone(session),
-        prev_links: Arc::new(ScreenLinkMap::default()),
         needs_clear: true,
     })
 }

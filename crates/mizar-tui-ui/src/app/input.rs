@@ -52,14 +52,8 @@ impl AppState {
             self.selection.clear();
             self.viewport.auto_scroll = false;
             self.item_changed(idx);
-            if self
-                .item_cache
-                .stream
-                .as_ref()
-                .is_some_and(|s| s.generation == self.item_meta[idx].generation)
-            {
-                self.item_cache.stream = None;
-            }
+            self.item_cache
+                .finish_stream(self.item_meta[idx].generation);
         }
     }
 
@@ -145,7 +139,8 @@ impl AppState {
         if is_copy_shortcut
             && self.features.selection
             && self.selection.is_active()
-            && self.copy_active_selection()
+            // A fully hidden selection still owns Ctrl+C. Do not cancel the run or clear the draft.
+            && (self.selection.normalized_bounds().is_none() || self.copy_active_selection())
         {
             return AppAction::None;
         }

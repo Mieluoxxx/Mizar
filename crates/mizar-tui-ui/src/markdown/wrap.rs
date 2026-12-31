@@ -328,8 +328,9 @@ struct WrapLineBuilder<'a> {
     cur_links: Vec<LineLink>,
     formulas: Vec<InlineFormula>,
     cur_col: usize,
+    prefix: usize,
+    gap: usize,
     is_first: bool,
-    copy: CopySource,
     has_content: bool,
     pending_space: Vec<Piece<'a>>,
     pending_space_w: usize,
@@ -344,8 +345,9 @@ impl<'a> WrapLineBuilder<'a> {
             cur_links: Vec::new(),
             formulas: Vec::new(),
             cur_col: 0,
+            prefix: 0,
+            gap: 0,
             is_first: true,
-            copy: CopySource::Rendered,
             has_content: false,
             pending_space: Vec::new(),
             pending_space_w: 0,
@@ -360,23 +362,28 @@ impl<'a> WrapLineBuilder<'a> {
             self.cur_col += display_width(&p.content);
             self.cur_spans.push(p.clone());
         }
+        self.prefix = self.cur_col;
+    }
+
+    fn copy_source(&self) -> CopySource {
+        CopySource::Wrapped {
+            prefix: self.prefix.min(u16::MAX as usize) as u16,
+            cells: (self.cur_col - self.prefix).min(u16::MAX as usize) as u16,
+            gap: self.gap,
+        }
     }
 
     fn flush(&mut self) {
         self.lines.push(RenderedLine {
             diagram: None,
-            copy: std::mem::take(&mut self.copy),
+            copy: self.copy_source(),
             line: Line::from(std::mem::take(&mut self.cur_spans)),
             soft_wrapped: !self.is_first,
             links: std::mem::take(&mut self.cur_links),
             formulas: std::mem::take(&mut self.formulas),
         });
-        // Only TokenKind::Space is deferred, so its width is the exact
-        // number of source spaces hidden between the two display rows.
-        if self.pending_space_w > 0 {
-            self.copy = CopySource::AfterSpaces(self.pending_space_w);
-            self.clear_space();
-        }
+        self.gap = self.pending_space_w;
+        self.clear_space();
         self.is_first = false;
         self.cur_col = 0;
         self.has_content = false;
@@ -421,7 +428,7 @@ impl<'a> WrapLineBuilder<'a> {
         }
         self.lines.push(RenderedLine {
             diagram: None,
-            copy: self.copy,
+            copy: self.copy_source(),
             line: Line::from(self.cur_spans),
             soft_wrapped: !self.is_first,
             links: self.cur_links,

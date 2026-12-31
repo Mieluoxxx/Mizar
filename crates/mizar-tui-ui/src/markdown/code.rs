@@ -6,17 +6,60 @@ use unicode_width::UnicodeWidthStr;
 
 use super::RenderedLine;
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TableCell {
+    pub start: u16,
+    pub width: u16,
+    pub offset: usize,
+    pub index: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) enum CopySource {
     #[default]
     Rendered,
-    /// ASCII spaces consumed by a word wrap before this row.
-    AfterSpaces(usize),
+    Table {
+        sub_row: usize,
+        gap: usize,
+        prefix: u16,
+        cells: Box<[TableCell]>,
+    },
+    TableOuterBorder,
+    Wrapped {
+        prefix: u16,
+        cells: u16,
+        gap: usize,
+    },
     Decoration,
     Code {
         range: Range<usize>,
         thinking: bool,
     },
+}
+
+impl CopySource {
+    pub(crate) fn table_cell(&self, index: Option<usize>) -> Option<TableCell> {
+        let Self::Table { cells, .. } = self else {
+            return None;
+        };
+        let i = cells
+            .binary_search_by_key(&index?, |cell| cell.index)
+            .ok()?;
+        Some(cells[i])
+    }
+
+    pub(crate) fn indent(&mut self, width: u16) {
+        match self {
+            Self::Wrapped { prefix, .. } => *prefix = prefix.saturating_add(width),
+            Self::Table { cells, prefix, .. } => {
+                *prefix = prefix.saturating_add(width);
+                for cell in cells {
+                    cell.start = cell.start.saturating_add(width);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn columns(symbol: &str) -> usize {

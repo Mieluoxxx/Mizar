@@ -52,6 +52,17 @@ pub struct RenderedLine {
 }
 
 impl RenderedLine {
+    pub(crate) fn copy_start(&self, user: bool) -> u16 {
+        match self.copy {
+            CopySource::Wrapped { prefix, .. } | CopySource::Table { prefix, .. }
+                if self.soft_wrapped || user =>
+            {
+                prefix
+            }
+            _ => 0,
+        }
+    }
+
     pub(crate) fn style_reasoning(&mut self, theme: &Theme) {
         for span in &mut self.line.spans {
             span.style = span.style.fg(theme.text_dim).add_modifier(Modifier::ITALIC);
@@ -59,6 +70,7 @@ impl RenderedLine {
         if matches!(self.copy, CopySource::Code { .. }) {
             return;
         }
+        self.copy.indent(2);
         self.line
             .spans
             .insert(0, Span::styled("┆ ", Style::default().fg(theme.text_dim)));

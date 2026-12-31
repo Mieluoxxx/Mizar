@@ -41,7 +41,7 @@ mod queue;
 mod session;
 mod state;
 
-pub(crate) use cache::AssistantRows;
+pub(crate) use cache::{AssistantRows, TableSelection, TextAnchor};
 pub use cache::{CachedItemLines, ItemRenderKey, MAX_CACHED_RENDER_ITEMS, TranscriptRenderCache};
 pub use state::{
     AppAction, ChatItem, FrameGeometry, IGNITION_DURATION, MetricsState, PendingSettingsModelPick,
