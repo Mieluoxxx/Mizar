@@ -59,6 +59,7 @@ impl RenderedLine {
         if matches!(self.copy, CopySource::Code { .. }) {
             return;
         }
+        self.copy.indent(2);
         self.line
             .spans
             .insert(0, Span::styled("┆ ", Style::default().fg(theme.text_dim)));

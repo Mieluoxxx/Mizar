@@ -496,13 +496,14 @@ pub(super) fn build_tool_lines(
         }
     }
 
-    for rl in detail_lines {
+    for mut rl in detail_lines {
+        rl.copy.indent(4);
         let mut spans = vec![Span::styled("  ▏ ", Style::default().fg(theme.border))];
         spans.extend(rl.line.spans);
         out.push(RenderedLine {
             diagram: None,
             formulas: Vec::new(),
-            copy: Default::default(),
+            copy: rl.copy,
             line: Line::from(spans),
             soft_wrapped: rl.soft_wrapped,
             links: rl.links.iter().map(|l| l.shifted(4)).collect(),

@@ -1,8 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::buffer::{Buffer, CellDiffOption, CellWidth};
 use ratatui::style::Modifier;
 
 use crate::theme::Theme;
@@ -133,9 +132,10 @@ impl ScreenLinkMap {
         self.hits.iter().filter(move |h| h.group_id == group_id)
     }
 
-    pub fn diff_changed_cells(&self, prev: &ScreenLinkMap, area: Rect) -> Vec<(u16, u16)> {
+    pub fn mark_changed_cells(&self, prev: &ScreenLinkMap, buf: &mut Buffer) {
+        let area = buf.area;
         if self.hits == prev.hits || area.width == 0 || area.height == 0 {
-            return Vec::new();
+            return;
         }
         let min_x = area.x;
         let max_x = area.x.saturating_add(area.width);
@@ -147,7 +147,6 @@ impl ScreenLinkMap {
         let p_end = prev.hits.partition_point(|h| h.row < max_y);
         let c_end = self.hits.partition_point(|h| h.row < max_y);
 
-        let mut changed = Vec::new();
         let mut row_cols: Vec<u16> = Vec::new();
 
         while pi < p_end || ci < c_end {
@@ -198,13 +197,16 @@ impl ScreenLinkMap {
             for seg in row_cols.windows(2) {
                 let (seg_s, seg_e) = (seg[0], seg[1]);
                 if lookup(p_slice, seg_s) != lookup(c_slice, seg_s) {
-                    for col in seg_s..seg_e {
-                        changed.push((col, row));
+                    let starts_wide = seg_s > min_x && buf[(seg_s - 1, row)].cell_width() > 1;
+                    for col in seg_s - u16::from(starts_wide)..seg_e {
+                        let cell = &mut buf[(col, row)];
+                        if cell.diff_option == CellDiffOption::None {
+                            cell.set_diff_option(CellDiffOption::AlwaysUpdate);
+                        }
                     }
                 }
             }
         }
-        changed
     }
 }
 

@@ -10,13 +10,24 @@ use super::RenderedLine;
 pub(crate) enum CopySource {
     #[default]
     Rendered,
-    /// ASCII spaces consumed by a word wrap before this row.
-    AfterSpaces(usize),
+    Wrapped {
+        prefix: u16,
+        cells: u16,
+        gap: usize,
+    },
     Decoration,
     Code {
         range: Range<usize>,
         thinking: bool,
     },
+}
+
+impl CopySource {
+    pub(crate) fn indent(&mut self, width: u16) {
+        if let Self::Wrapped { prefix, .. } = self {
+            *prefix = prefix.saturating_add(width);
+        }
+    }
 }
 
 fn columns(symbol: &str) -> usize {

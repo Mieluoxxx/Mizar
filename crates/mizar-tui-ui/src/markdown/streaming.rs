@@ -137,8 +137,12 @@ pub(crate) struct StreamingMarkdown {
 }
 
 impl StreamingMarkdown {
+    pub(crate) fn committed_rows(&self) -> usize {
+        self.blocks.last().map_or(0, |b| b.0)
+    }
+
     pub(crate) fn len(&self) -> usize {
-        self.blocks.last().map_or(0, |b| b.0) + self.tail.len()
+        self.committed_rows() + self.tail.len()
     }
 
     pub(crate) fn row(&self, row: usize) -> &RenderedLine {
@@ -150,7 +154,7 @@ impl StreamingMarkdown {
     }
 
     fn truncate_rows(&mut self, rows: &mut Vec<RenderedLine>, keep: usize) {
-        let committed = self.blocks.last().map_or(0, |b| b.0);
+        let committed = self.committed_rows();
         if keep >= committed {
             rows.truncate(keep - committed);
             return;

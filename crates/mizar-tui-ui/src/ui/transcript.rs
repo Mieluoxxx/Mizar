@@ -57,13 +57,8 @@ fn prepare_item(
                 mode: app.interaction_mode,
                 show_source: &meta.diagram_sources,
             };
-            if !streaming
-                && cache
-                    .stream
-                    .as_ref()
-                    .is_some_and(|s| s.generation == meta.generation)
-            {
-                cache.stream = None;
+            if !streaming {
+                cache.finish_stream(meta.generation);
             }
             let has_reasoning = !reasoning.trim().is_empty();
             let vis_reason = if app.show_thinking && has_reasoning {
@@ -269,13 +264,14 @@ pub(crate) fn extract_chat_selection(
                 };
                 crate::markdown::selected_code(row, col_lo, col_hi)
             }
-            CopySource::Rendered | CopySource::AfterSpaces(_) => {
-                // On narrow screens the speaker rail is inside each user row.
-                // Skip only its display columns, never matching user text.
-                let col_lo = if !has_gutter && matches!(item, Some(ChatItem::User { .. })) {
-                    col_lo.max(crate::editor::display_width(USER_RAIL) as u16)
-                } else {
-                    col_lo
+            CopySource::Rendered | CopySource::Wrapped { .. } => {
+                let col_lo = match rl.copy {
+                    CopySource::Wrapped { prefix, .. }
+                        if rl.soft_wrapped || matches!(item, Some(ChatItem::User { .. })) =>
+                    {
+                        col_lo.max(prefix)
+                    }
+                    _ => col_lo,
                 };
                 extract_line_slice(&mut scratch, &rl.line, width, col_lo, col_hi)
             }
@@ -287,8 +283,7 @@ pub(crate) fn extract_chat_selection(
             out.push('\n');
         } else if !first_emitted
             && !clean.is_empty()
-            && matches!(item, Some(ChatItem::User { .. }))
-            && let CopySource::AfterSpaces(count) = rl.copy
+            && let CopySource::Wrapped { gap: count, .. } = rl.copy
         {
             out.extend(std::iter::repeat_n(' ', count));
         }
@@ -340,6 +335,86 @@ pub(crate) fn extract_chat_selection(
     (!out.trim().is_empty()).then_some(out)
 }
 
+fn reflow_transcript(app: &mut AppState, area: Rect, has_gutter: bool) -> Option<(usize, usize)> {
+    let width = usize::from(area.width.max(1));
+    let scroll = app.viewport.scroll_from_top;
+    let busy = app.is_busy();
+    let cache = &mut app.item_cache;
+    let old = (!app.viewport.auto_scroll)
+        .then(|| cache.anchor(scroll + cache.sticky_rows))
+        .flatten();
+    if app.viewport.auto_scroll || cache.reading.is_some_and(|(row, _)| row != scroll) {
+        cache.reading = None;
+    }
+    let resized = cache.columns_changed(width, has_gutter);
+    let affected = |item: usize, line: usize| {
+        resized
+            || cache.stream.as_ref().is_some_and(|stream| {
+                app.item_meta
+                    .get(item)
+                    .is_some_and(|m| m.generation == stream.generation)
+                    && (!busy || item + 1 != app.items.len() || line >= stream.stable_rows())
+            })
+    };
+    let point = old
+        .filter(|&(item, line)| affected(item, line))
+        .and_then(|(item, line)| {
+            cache.reading.map(|(_, anchor)| anchor).or_else(|| {
+                cache.capture(
+                    LogicalPoint {
+                        row: LogicalRow::ChatItem { item, line },
+                        col: 0,
+                    },
+                    app.item_meta.get(item)?.generation,
+                )
+            })
+        });
+    let mut selection = None;
+    if app.selection.pane == Some(SelectionPane::Chat)
+        && let (Some(a), Some(b)) = (app.selection.anchor, app.selection.focus)
+        && let (
+            LogicalRow::ChatItem { item: i, line: ai },
+            LogicalRow::ChatItem { item: j, line: bj },
+        ) = (a.row, b.row)
+        && (resized || (!app.selection.dragging && (affected(i, ai) || affected(j, bj))))
+    {
+        let capture = |p, i: usize| cache.capture(p, app.item_meta.get(i)?.generation);
+        selection = capture(a, i).zip(capture(b, j));
+        if selection.is_none() {
+            app.selection.clear();
+        }
+    }
+    sync_item_cache_layout(app, width, has_gutter);
+    if let Some((a, b)) = selection {
+        for item in [a.item, b.item] {
+            measure_row(app, item, width, has_gutter);
+        }
+        let cache = &app.item_cache;
+        let anchor = cache.resolve(a, app.item_meta[a.item].generation);
+        let focus = cache.resolve(b, app.item_meta[b.item].generation);
+        if let Some((a, b)) = anchor.zip(focus) {
+            app.selection.reflow_chat(area, a, b);
+        } else {
+            app.selection.clear();
+        }
+    }
+    if let Some(anchor) = point
+        && let Some(meta) = app.item_meta.get(anchor.item)
+    {
+        let generation = meta.generation;
+        measure_row(app, anchor.item, width, has_gutter);
+        if let Some(LogicalPoint {
+            row: LogicalRow::ChatItem { item, line },
+            ..
+        }) = app.item_cache.resolve(anchor, generation)
+        {
+            app.item_cache.reading = Some((scroll, anchor));
+            return Some((item, line));
+        }
+    }
+    old
+}
+
 pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut AppState) {
     let total_items = app.items.len();
     let user_turn_count = app.user_items.len();
@@ -373,10 +448,7 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
     app.frame.selection_geom.chat_has_gutter = has_gutter;
 
     let width_usize = content_area.width.max(1) as usize;
-    let anchor = (!app.viewport.auto_scroll)
-        .then(|| app.item_cache.anchor(app.viewport.scroll_from_top))
-        .flatten();
-    sync_item_cache_layout(app, width_usize, has_gutter);
+    let anchor = reflow_transcript(app, content_area, has_gutter);
     let view = usize::from(content_area.height);
     let mut budget = view + view.min(12);
     if app.viewport.auto_scroll {
@@ -411,7 +483,8 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
                 break;
             }
         }
-        app.viewport.scroll_from_top = app.item_cache.top(first) + local;
+        app.viewport.scroll_from_top =
+            (app.item_cache.top(first) + local).saturating_sub(app.item_cache.sticky_rows);
     }
     let total_lines = app.item_cache.top(total_items);
     let scroll_top = if app.items.is_empty() && app.viewport.auto_scroll {
@@ -464,6 +537,10 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
     } else {
         0
     };
+    app.item_cache.sticky_rows = sticky_rows;
+    if let Some((expected, _)) = &mut app.item_cache.reading {
+        *expected = scroll_top;
+    }
     app.frame.selection_geom.chat_sticky_rows = sticky_rows as u16;
 
     let view_h = content_area.height as usize;
@@ -544,11 +621,18 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
                 scope_id,
                 &rl.links,
             );
+            let prefix = match rl.copy {
+                CopySource::Wrapped { prefix, .. } if rl.soft_wrapped => prefix,
+                _ => 0,
+            };
             app.frame.selection_geom.push_row(
                 SelectionPane::Chat,
                 y,
                 LogicalRow::ChatItem { item: idx, line: i },
-                content_area.x,
+                content_area
+                    .x
+                    .saturating_add(prefix)
+                    .min(end.saturating_sub(1).max(content_area.x)),
                 end.max(content_area.x + 1),
                 rl.soft_wrapped,
             );
@@ -696,14 +780,8 @@ fn build_user_lines(
     let rail_span =
         (!has_gutter).then(|| Span::styled(USER_RAIL, Style::default().fg(theme.accent)));
 
-    let raw_lines: Vec<&str> = if text.is_empty() {
-        vec![""]
-    } else {
-        text.split('\n').collect()
-    };
-
     let mut max_link_group = 0u32;
-    for line in raw_lines {
+    for line in text.split('\n') {
         let spans = render_inline_pills(line, user_style, image_pill_style, false);
         let wrapped =
             wrap_spans_with_bare_links(spans, rail_span.clone(), rail_span.clone(), width, theme);

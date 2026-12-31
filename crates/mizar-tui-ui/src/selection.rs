@@ -151,7 +151,8 @@ impl SelectionGeometry {
         let same_cols = rect.x == old.x && rect.width == old.width;
         let valid = match pane {
             SelectionPane::Input => rect == old,
-            SelectionPane::Chat | SelectionPane::SidePanel => same_cols,
+            SelectionPane::Chat => rect.width == old.width,
+            SelectionPane::SidePanel => same_cols,
         };
         if valid {
             sel.fence = Some(rect);
@@ -310,6 +311,16 @@ impl SelectionState {
         self.pending_drag_sync = false;
         self.origin_unit = None;
         self.shift_anchor = None;
+    }
+
+    pub(crate) fn reflow_chat(&mut self, rect: Rect, anchor: LogicalPoint, focus: LogicalPoint) {
+        self.stop_dragging();
+        self.origin_unit = None;
+        self.shift_anchor = None;
+        self.last_click_at = None;
+        self.anchor = Some(anchor);
+        self.focus = Some(focus);
+        self.fence = Some(rect);
     }
 
     pub fn stop_dragging(&mut self) {
@@ -793,9 +804,14 @@ pub fn paint_selection_overlay(
         } else {
             col_hi_fence
         };
-        if c_end < c_start {
-            continue;
-        }
+        let (c_start, c_end) = if pane == SelectionPane::Chat {
+            (
+                c_start.max(meta.col_start),
+                c_end.min(meta.col_end.saturating_sub(1)),
+            )
+        } else {
+            (c_start, c_end)
+        };
         for col in c_start..=c_end {
             let cell = &mut buf[(col, meta.row)];
             if theme.truecolor {

@@ -4,6 +4,9 @@ use std::sync::Arc;
 use crate::emphasis::EmphasisConfig;
 use crate::markdown::{RenderedLine, StreamingMarkdown};
 
+mod reflow;
+use reflow::TextAnchor;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemRenderKey {
     pub revision: u64,
@@ -38,6 +41,13 @@ impl AssistantRows {
     fn separator(&self) -> usize {
         usize::from(self.head_len() > 0 && self.body.len() > 0)
     }
+    pub(crate) fn stable_rows(&self) -> usize {
+        if self.body.len() > 0 {
+            self.head_len() + self.separator() + self.body.committed_rows()
+        } else {
+            self.reasoning.committed_rows()
+        }
+    }
     pub fn len(&self) -> usize {
         self.head_len() + self.separator() + self.body.len() + 1
     }
@@ -57,12 +67,23 @@ impl AssistantRows {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+struct Columns {
+    width: usize,
+    has_gutter: bool,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct TranscriptRenderCache {
     heights: HashMap<usize, (ItemRenderKey, usize)>,
-    entries: HashMap<usize, (CachedItemLines, u64)>,
+    entries: HashMap<(usize, Columns), (CachedItemLines, u64)>,
     pub(crate) stream: Option<AssistantRows>,
-    layout: Option<(usize, EmphasisConfig, bool, bool, bool)>,
+    layout: Option<(EmphasisConfig, bool, bool)>,
+    columns: Columns,
+    previous: Option<Columns>,
+    previous_stream: Option<AssistantRows>,
+    pub(crate) reading: Option<(usize, TextAnchor)>,
+    pub(crate) sticky_rows: usize,
     sums: Vec<usize>,
     clock: u64,
 }
@@ -90,6 +111,32 @@ impl TranscriptRenderCache {
         (i < self.measured_end()).then(|| (i, scroll - self.top(i)))
     }
 
+    pub(crate) fn columns_changed(&self, width: usize, has_gutter: bool) -> bool {
+        self.columns != Columns { width, has_gutter }
+    }
+
+    pub(crate) fn finish_stream(&mut self, generation: u64) {
+        if self
+            .stream
+            .as_ref()
+            .is_some_and(|s| s.generation == generation)
+        {
+            self.stream = None;
+        }
+        if self
+            .previous_stream
+            .as_ref()
+            .is_some_and(|s| s.generation == generation)
+        {
+            self.previous_stream = None;
+        }
+    }
+
+    fn clear_stream(&mut self) {
+        self.stream = None;
+        self.previous_stream = None;
+    }
+
     pub(crate) fn invalidate_layout(&mut self) {
         self.layout = None;
     }
@@ -109,26 +156,41 @@ impl TranscriptRenderCache {
         expanded: bool,
         has_gutter: bool,
     ) {
-        let layout = (width, emphasis, thinking, expanded, has_gutter);
+        let layout = (emphasis, thinking, expanded);
+        let columns = Columns { width, has_gutter };
         if self.layout != Some(layout) {
             self.clear();
             self.layout = Some(layout);
+        } else if self.columns != columns {
+            if self.previous != Some(columns) {
+                self.entries.retain(|&(_, saved), _| saved == self.columns);
+                self.previous_stream = None;
+            }
+            std::mem::swap(&mut self.stream, &mut self.previous_stream);
+            self.previous = Some(self.columns);
+            self.heights.clear();
+            self.sums.clear();
         }
+        self.columns = columns;
     }
 
     pub(crate) fn truncate(&mut self, end: usize) {
         for i in end..self.measured_end() {
             self.heights.remove(&i);
-            self.entries.remove(&i);
         }
+        self.entries.retain(|&(idx, _), _| idx < end);
         self.sums.truncate(end);
-        self.stream = None;
+        self.clear_stream();
+        self.reading = None;
     }
 
     pub fn invalidate_item(&mut self, idx: usize) {
         if idx < self.measured_end() {
             self.heights.remove(&idx);
-            self.entries.remove(&idx);
+            self.entries.remove(&(idx, self.columns));
+            if let Some(previous) = self.previous {
+                self.entries.remove(&(idx, previous));
+            }
         }
     }
 
@@ -180,20 +242,26 @@ impl TranscriptRenderCache {
     }
 
     pub fn get_lines(&mut self, idx: usize, key: &ItemRenderKey) -> Option<Arc<[RenderedLine]>> {
-        let (entry, used) = self.entries.get_mut(&idx)?;
+        let (entry, used) = self.entries.get_mut(&(idx, self.columns))?;
         if &entry.key != key {
             return None;
         }
         self.clock = self.clock.wrapping_add(1);
         *used = self.clock;
-        Some(Arc::clone(&entry.lines))
+        let lines = Arc::clone(&entry.lines);
+        if self.get_height(idx, key) != Some(lines.len()) {
+            self.record_height_only(idx, key.clone(), lines.len());
+        }
+        Some(lines)
     }
 
     pub fn insert_lines(&mut self, idx: usize, key: ItemRenderKey, lines: Arc<[RenderedLine]>) {
         self.record_height_only(idx, key.clone(), lines.len());
         self.clock = self.clock.wrapping_add(1);
-        self.entries
-            .insert(idx, (CachedItemLines { key, lines }, self.clock));
+        self.entries.insert(
+            (idx, self.columns),
+            (CachedItemLines { key, lines }, self.clock),
+        );
         if self.entries.len() > MAX_CACHED_RENDER_ITEMS
             && let Some((&old, _)) = self.entries.iter().min_by_key(|(_, (_, used))| *used)
         {

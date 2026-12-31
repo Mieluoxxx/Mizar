@@ -1,13 +1,11 @@
 use mizar_client_core::ui_text;
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::io::{self, Write};
 use std::sync::Arc;
 
-use mizar_tui_ui::editor::display_width;
 use mizar_tui_ui::hyperlink::ScreenLinkMap;
 use ratatui::backend::{Backend, ClearType, WindowSize};
-use ratatui::buffer::{Buffer, Cell};
+use ratatui::buffer::{Buffer, Cell, CellWidth};
 use ratatui::layout::{Position, Size};
 use ratatui::style::{Color, Modifier};
 use std::rc::Rc;
@@ -20,24 +18,14 @@ use termina::{Event, OneBased};
 
 use super::terminal_io::{FrameWriter, TerminalSession};
 
-#[derive(Default)]
-struct LinkEmitState {
-    map: Arc<ScreenLinkMap>,
-    track_drawn: bool,
-    drawn_cells: HashSet<(u16, u16)>,
-}
-
 #[derive(Clone, Default)]
-pub(super) struct LinkEmitHandle {
-    inner: Rc<RefCell<LinkEmitState>>,
-}
+pub(super) struct LinkEmitHandle(Rc<RefCell<Arc<ScreenLinkMap>>>);
 
 impl LinkEmitHandle {
-    pub(super) fn begin_screen_frame(&self, map: Arc<ScreenLinkMap>, track_drawn: bool) {
-        let mut guard = self.inner.borrow_mut();
-        guard.drawn_cells.clear();
-        guard.track_drawn = track_drawn;
-        guard.map = map;
+    pub(super) fn begin_screen_frame(&self, map: &Arc<ScreenLinkMap>, buf: &mut Buffer) {
+        let mut previous = self.0.borrow_mut();
+        map.mark_changed_cells(&previous, buf);
+        *previous = Arc::clone(map);
     }
 }
 
@@ -45,6 +33,7 @@ pub(super) struct HyperlinkBackend {
     writer: FrameWriter,
     session: Rc<TerminalSession>,
     links: LinkEmitHandle,
+    pub(super) preserve_grid: bool,
 }
 
 impl HyperlinkBackend {
@@ -53,6 +42,7 @@ impl HyperlinkBackend {
             writer,
             session,
             links: LinkEmitHandle::default(),
+            preserve_grid: false,
         }
     }
 
@@ -62,55 +52,6 @@ impl HyperlinkBackend {
 
     pub(super) fn link_state(&self) -> LinkEmitHandle {
         self.links.clone()
-    }
-
-    pub(super) fn patch_unchanged_link_cells(
-        &mut self,
-        buf: Option<&Buffer>,
-        prev_links: &ScreenLinkMap,
-        curr_links: &ScreenLinkMap,
-    ) -> io::Result<()> {
-        let Some(buf) = buf else {
-            return Ok(());
-        };
-        let changed = curr_links.diff_changed_cells(prev_links, buf.area);
-        if changed.is_empty() {
-            return Ok(());
-        }
-
-        let drawn = {
-            let mut guard = self.links.inner.borrow_mut();
-            std::mem::take(&mut guard.drawn_cells)
-        };
-
-        let mut coords: Vec<(u16, u16)> = Vec::new();
-        for (mut x, y) in changed {
-            if drawn.contains(&(x, y)) {
-                continue;
-            }
-            let left_sym = if x > buf.area.x {
-                Some(buf[(x - 1, y)].symbol())
-            } else {
-                None
-            };
-            if left_sym.is_some_and(|s| {
-                !s.contains('\x1b') && !s.contains('\u{10EEEE}') && display_width(s) >= 2
-            }) {
-                x -= 1;
-                if drawn.contains(&(x, y)) {
-                    continue;
-                }
-            }
-            coords.push((y, x));
-        }
-        if coords.is_empty() {
-            return Ok(());
-        }
-        coords.sort_unstable();
-        coords.dedup();
-
-        let iter = coords.into_iter().map(|(y, x)| (x, y, &buf[(x, y)]));
-        self.draw(iter)
     }
 }
 
@@ -125,27 +66,22 @@ impl Backend for HyperlinkBackend {
         let mut bg = Color::Reset;
         let mut modifier = Modifier::empty();
         let mut expected_next: Option<Position> = None;
-        let mut active_link: Option<(Arc<str>, u64)> = None;
+        let mut active_link: Option<(&str, u64)> = None;
 
-        let mut state = self.links.inner.borrow_mut();
-        let LinkEmitState {
-            map,
-            track_drawn,
-            drawn_cells,
-        } = &mut *state;
+        let map = self.links.0.borrow();
+        let mut hits = map.hits.as_slice();
         let writer = &mut self.writer.bytes;
         let mut drew_any = false;
 
         for (x, y, cell) in content {
             drew_any = true;
-            if *track_drawn {
-                drawn_cells.insert((x, y));
+            while hits.first().is_some_and(|h| (h.row, h.col_end) <= (y, x)) {
+                hits = &hits[1..];
             }
-            let next_link = if map.is_empty() {
-                None
-            } else {
-                map.hit_test(x, y).map(|h| (Arc::clone(&h.url), h.group_id))
-            };
+            let next_link = hits
+                .first()
+                .filter(|h| h.row == y && h.col_start <= x)
+                .map(|h| (h.url.as_ref(), h.group_id));
 
             let need_move = !matches!(expected_next, Some(p) if x == p.x && y == p.y);
             let link_changed = active_link != next_link;
@@ -157,19 +93,18 @@ impl Backend for HyperlinkBackend {
                 write!(writer, "{}", move_to(x, y))?;
             }
             let sym = cell.symbol();
-            if sym.contains('\x1b') {
-                expected_next = None;
+            let step = if sym.as_bytes().contains(&0x1b) {
+                0
+            } else if sym.len() >= 4 && sym.contains('\u{10EEEE}') {
+                1
             } else {
-                let step_w = if sym.contains('\u{10EEEE}') {
-                    1
-                } else {
-                    display_width(sym).max(1) as u16
-                };
-                expected_next = Some(Position {
-                    x: x.saturating_add(step_w),
-                    y,
-                });
-            }
+                cell.cell_width().max(1)
+            };
+            let uncertain_width = step > 1 && sym.len() >= 4;
+            expected_next = (step != 0 && !uncertain_width).then_some(Position {
+                x: x.saturating_add(step),
+                y,
+            });
 
             if (fg, bg, modifier) != (cell.fg, cell.bg, cell.modifier) {
                 if !cell.modifier.contains(modifier) {
@@ -188,8 +123,15 @@ impl Backend for HyperlinkBackend {
                 (fg, bg, modifier) = (cell.fg, cell.bg, cell.modifier);
             }
 
+            if uncertain_width {
+                write!(
+                    writer,
+                    "{}",
+                    Csi::Edit(Edit::EraseCharacter(u32::from(step)))
+                )?;
+            }
             if active_link != next_link
-                && let Some((ref url, group_id)) = next_link
+                && let Some((url, group_id)) = next_link
             {
                 write!(writer, "\x1b]8;id=mizar-{group_id};{url}\x1b\\")?;
                 active_link = next_link;
@@ -259,6 +201,7 @@ impl Backend for HyperlinkBackend {
 
     fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
         let edit = match clear_type {
+            ClearType::All if self.preserve_grid => return Ok(()),
             ClearType::All => Edit::EraseInDisplay(EraseInDisplay::EraseDisplay),
             ClearType::AfterCursor => Edit::EraseInDisplay(EraseInDisplay::EraseToEndOfDisplay),
             ClearType::BeforeCursor => Edit::EraseInDisplay(EraseInDisplay::EraseToStartOfDisplay),
@@ -269,6 +212,9 @@ impl Backend for HyperlinkBackend {
     }
 
     fn size(&self) -> io::Result<Size> {
+        if let Some(size) = self.writer.frame_size {
+            return Ok(size);
+        }
         let ws = self.session.guard.borrow().dimensions()?;
         Ok(Size::new(ws.cols, ws.rows))
     }
