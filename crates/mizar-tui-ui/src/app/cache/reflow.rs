@@ -10,6 +10,8 @@ pub(crate) struct TextAnchor {
     offset: usize,
     user: bool,
     outer_border: bool,
+    pub cell: Option<usize>,
+    table_layout_row: Option<usize>,
 }
 
 enum Rows<'a> {
@@ -34,14 +36,17 @@ impl Rows<'_> {
 }
 
 fn continuation(row: &RenderedLine) -> bool {
-    row.soft_wrapped || matches!(row.copy, CopySource::TableContinuation)
+    row.soft_wrapped || matches!(row.copy, CopySource::Table { sub_row: 1.., .. })
 }
 
 fn outer_border(row: &RenderedLine) -> bool {
     matches!(row.copy, CopySource::TableOuterBorder)
 }
 
-fn metrics(row: &RenderedLine, user: bool) -> (u16, usize, usize) {
+fn metrics(row: &RenderedLine, user: bool, cell: Option<usize>) -> (u16, usize, usize) {
+    if let Some(cell) = row.copy.table_cell(cell) {
+        return (cell.start, usize::from(cell.width), cell.gap);
+    }
     match row.copy {
         CopySource::Wrapped { prefix, cells, gap } => {
             let start = row.copy_start(user);
@@ -86,11 +91,24 @@ impl TranscriptRenderCache {
         let paragraph = (0..first)
             .filter(|&i| !continuation(rows.at(i)) && !outer_border(rows.at(i)))
             .count();
-        let (prefix, cells, gap) = metrics(rows.at(line), user);
+        // Parallel cells wrap independently. Borders and padding have only a
+        // display position, so never add other columns to a cell's offset.
+        let mut cell = None;
+        let mut table_layout_row = None;
+        if let CopySource::Table { cells, sub_row } = &rows.at(line).copy {
+            cell = cells
+                .iter()
+                .position(|c| (c.start..c.start.saturating_add(c.width)).contains(&point.col));
+            if cell.is_none() {
+                table_layout_row = Some(*sub_row);
+                first = line;
+            }
+        }
+        let (prefix, cells, gap) = metrics(rows.at(line), user, cell);
         let mut offset =
             gap + usize::from(point.col.saturating_sub(prefix)).min(cells.saturating_sub(1));
         for i in first..line {
-            let (_, cells, gap) = metrics(rows.at(i), user);
+            let (_, cells, gap) = metrics(rows.at(i), user, cell);
             offset += gap + cells;
         }
         Some(TextAnchor {
@@ -100,6 +118,8 @@ impl TranscriptRenderCache {
             offset,
             user,
             outer_border: outer_border(rows.at(first)),
+            cell,
+            table_layout_row,
         })
     }
 
@@ -126,17 +146,36 @@ impl TranscriptRenderCache {
             paragraph += usize::from(!border);
             found
         })?;
+        if let Some(sub_row) = anchor.table_layout_row {
+            let line = (first..rows.len())
+                .take(sub_row + 1)
+                .take_while(|&i| i == first || continuation(rows.at(i)))
+                .last()?;
+            let col = anchor
+                .offset
+                .min(rows.at(line).line.width().saturating_sub(1)) as u16;
+            return Some((
+                LogicalPoint {
+                    row: LogicalRow::ChatItem { item, line },
+                    col,
+                },
+                0,
+            ));
+        }
         let mut offset = anchor.offset;
         for line in first..rows.len() {
-            let (prefix, cells, gap) = metrics(rows.at(line), anchor.user);
+            let (prefix, cells, gap) = metrics(rows.at(line), anchor.user, anchor.cell);
             let leading_spaces = gap.saturating_sub(offset);
             offset = offset.saturating_sub(gap);
-            let last = line + 1 == rows.len() || !continuation(rows.at(line + 1));
+            let last = line + 1 == rows.len()
+                || !continuation(rows.at(line + 1))
+                || (anchor.cell.is_some()
+                    && rows.at(line + 1).copy.table_cell(anchor.cell).is_none());
             // An inclusive end inside a hidden gap belongs before the next word.
             let before_gap = inclusive_end
                 && offset >= cells
                 && !last
-                && offset < cells + metrics(rows.at(line + 1), anchor.user).2;
+                && offset < cells + metrics(rows.at(line + 1), anchor.user, anchor.cell).2;
             if offset < cells || last || before_gap {
                 let col = prefix.saturating_add(offset.min(cells.saturating_sub(1)) as u16);
                 return Some((

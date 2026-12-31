@@ -238,6 +238,7 @@ pub(crate) fn extract_chat_selection(
 
     let mut scratch = Buffer::empty(Rect::new(0, 0, width, 1));
     let mut out = " ".repeat(app.selection.chat_anchors.map_or(0, |a| a.leading_spaces));
+    let single_cell = app.selection.chat_anchors.and_then(|a| a.single_cell);
     let mut first_emitted = true;
 
     let mut emit_row = |lrow: LogicalRow, rl: &RenderedLine, item: Option<&ChatItem>| {
@@ -254,6 +255,7 @@ pub(crate) fn extract_chat_selection(
         if col_hi < col_lo {
             return;
         }
+        let cell = rl.copy.table_cell(single_cell);
         let clean = match &rl.copy {
             CopySource::Decoration => return,
             CopySource::Code { range, thinking } => {
@@ -267,17 +269,25 @@ pub(crate) fn extract_chat_selection(
                 crate::markdown::selected_code(row, col_lo, col_hi)
             }
             CopySource::Rendered
-            | CopySource::TableContinuation
+            | CopySource::Table { .. }
             | CopySource::TableOuterBorder
             | CopySource::Wrapped { .. } => {
                 let col_lo = col_lo.max(rl.copy_start(matches!(item, Some(ChatItem::User { .. }))));
-                extract_line_slice(&mut scratch, &rl.line, width, col_lo, col_hi)
+                let (lo, hi) = cell.map_or((col_lo, col_hi), |c| {
+                    (
+                        col_lo.max(c.start),
+                        col_hi.min(c.start.saturating_add(c.width - 1)),
+                    )
+                });
+                extract_line_slice(&mut scratch, &rl.line, width, lo, hi)
             }
         };
         if first_emitted && clean.is_empty() && lrow == start.row && col_lo > 0 {
             return;
         }
-        if !first_emitted && !rl.soft_wrapped {
+        if !first_emitted && let Some(cell) = cell {
+            out.extend(std::iter::repeat_n(' ', cell.gap));
+        } else if !first_emitted && !rl.soft_wrapped {
             out.push('\n');
         } else if !first_emitted
             && !clean.is_empty()
@@ -412,9 +422,14 @@ fn reflow_transcript(app: &mut AppState, area: Rect, has_gutter: bool) -> Option
     });
     let selection = endpoints.and_then(|(a, b)| {
         app.selection.chat_anchors.or_else(|| {
+            let start = capture_anchor(app, a.min(b))?;
+            let end = capture_anchor(app, a.max(b))?;
             Some(ChatAnchors {
-                start: capture_anchor(app, a.min(b))?,
-                end: capture_anchor(app, a.max(b))?,
+                single_cell: start
+                    .cell
+                    .filter(|&c| a.row == b.row && end.cell == Some(c)),
+                start,
+                end,
                 reversed: a > b,
                 leading_spaces: 0,
             })
@@ -657,10 +672,29 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
                 CopySource::Wrapped { prefix, .. } if rl.soft_wrapped => prefix,
                 _ => 0,
             };
+            let logical_row = LogicalRow::ChatItem { item: idx, line: i };
+            let (prefix, end) = if let Some(cell) = rl
+                .copy
+                .table_cell(app.selection.chat_anchors.and_then(|a| a.single_cell))
+                && let Some((start, finish)) = app.selection.normalized_bounds()
+                && (start.row..=finish.row).contains(&logical_row)
+            {
+                (
+                    cell.start,
+                    end.min(
+                        content_area
+                            .x
+                            .saturating_add(cell.start)
+                            .saturating_add(cell.width),
+                    ),
+                )
+            } else {
+                (prefix, end)
+            };
             app.frame.selection_geom.push_row(
                 SelectionPane::Chat,
                 y,
-                LogicalRow::ChatItem { item: idx, line: i },
+                logical_row,
                 content_area
                     .x
                     .saturating_add(prefix)

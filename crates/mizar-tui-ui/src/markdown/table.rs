@@ -6,6 +6,7 @@ use ratatui::text::{Line, Span};
 use crate::editor::{char_width, display_width};
 use crate::hyperlink::LineLink;
 
+use super::code::TableCell;
 use super::wrap::{append_line_link, wrap_rich_spans_with_prefixes};
 use super::{CopySource, InlineCtx, LinkMeta, RenderedLine, RichSpan};
 
@@ -246,7 +247,7 @@ fn allocate_table_col_widths(
     }
 }
 
-type WrappedCellLine = (Vec<Span<'static>>, Vec<LineLink>, usize);
+type WrappedCellLine = (Vec<Span<'static>>, Vec<LineLink>, usize, usize);
 
 fn clip_rendered_line(rl: RenderedLine, max_w: usize) -> (RenderedLine, usize) {
     let cw = spans_display_width(&rl.line.spans);
@@ -274,25 +275,27 @@ fn clip_rendered_line(rl: RenderedLine, max_w: usize) -> (RenderedLine, usize) {
 
 fn wrap_table_cell(cell_spans: &[RichSpan], col_w: usize) -> Vec<WrappedCellLine> {
     if col_w == 0 {
-        return vec![(Vec::new(), Vec::new(), 0)];
+        return vec![(Vec::new(), Vec::new(), 0, 0)];
     }
     let nat_w = rich_spans_display_width(cell_spans);
-    if nat_w <= col_w {
-        return vec![clip_rich_spans_to_width(cell_spans, col_w, false)];
-    }
-    if col_w < 4 {
-        return vec![clip_rich_spans_to_width(cell_spans, col_w, true)];
+    if nat_w <= col_w || col_w < 4 {
+        let (spans, links, width) = clip_rich_spans_to_width(cell_spans, col_w, nat_w > col_w);
+        return vec![(spans, links, width, 0)];
     }
 
     let wrapped = wrap_rich_spans_with_prefixes(cell_spans.to_vec(), &[], &[], col_w);
     if wrapped.is_empty() {
-        return vec![(Vec::new(), Vec::new(), 0)];
+        return vec![(Vec::new(), Vec::new(), 0, 0)];
     }
     wrapped
         .into_iter()
         .map(|rl| {
+            let gap = match rl.copy {
+                CopySource::Wrapped { gap, .. } => gap,
+                _ => 0,
+            };
             let (clipped, cw) = clip_rendered_line(rl, col_w);
-            (clipped.line.spans, clipped.links, cw)
+            (clipped.line.spans, clipped.links, cw, gap)
         })
         .collect()
 }
@@ -475,10 +478,11 @@ impl TableRows {
             for sub_row in 0..row_height {
                 let mut spans = vec![Span::styled("│", border_style)];
                 let mut row_links: Vec<LineLink> = Vec::new();
+                let mut cells = vec![TableCell::default(); cols];
                 let mut col_cursor = 1usize;
                 for c_idx in 0..cols {
                     let w = col_widths[c_idx];
-                    if let Some((cell_line_spans, cell_links, cw)) =
+                    if let Some((cell_line_spans, cell_links, cw, gap)) =
                         wrapped_cells[c_idx].get(sub_row)
                     {
                         let pad = w.saturating_sub(*cw);
@@ -492,6 +496,11 @@ impl TableRows {
                         }
                         let cell_col_offset =
                             (col_cursor + pad_x + left_pad).min(u16::MAX as usize) as u16;
+                        cells[c_idx] = TableCell {
+                            start: cell_col_offset,
+                            width: (*cw).min(u16::MAX as usize) as u16,
+                            gap: *gap,
+                        };
                         for link in cell_links {
                             row_links.push(link.shifted(cell_col_offset));
                         }
@@ -508,10 +517,9 @@ impl TableRows {
                 out.push(RenderedLine {
                     diagram: None,
                     formulas: Vec::new(),
-                    copy: if sub_row == 0 {
-                        CopySource::Rendered
-                    } else {
-                        CopySource::TableContinuation
+                    copy: CopySource::Table {
+                        sub_row,
+                        cells: cells.into_boxed_slice(),
                     },
                     line: Line::from(spans),
                     soft_wrapped: false,

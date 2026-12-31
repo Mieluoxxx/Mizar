@@ -6,12 +6,21 @@ use unicode_width::UnicodeWidthStr;
 
 use super::RenderedLine;
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TableCell {
+    pub start: u16,
+    pub width: u16,
+    pub gap: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) enum CopySource {
     #[default]
     Rendered,
-    // These are separate lines when copied, but do not add source paragraphs.
-    TableContinuation,
+    Table {
+        sub_row: usize,
+        cells: Box<[TableCell]>,
+    },
     TableOuterBorder,
     Wrapped {
         prefix: u16,
@@ -26,9 +35,22 @@ pub(crate) enum CopySource {
 }
 
 impl CopySource {
+    pub(crate) fn table_cell(&self, index: Option<usize>) -> Option<TableCell> {
+        let Self::Table { cells, .. } = self else {
+            return None;
+        };
+        cells.get(index?).copied().filter(|c| c.width > 0)
+    }
+
     pub(crate) fn indent(&mut self, width: u16) {
-        if let Self::Wrapped { prefix, .. } = self {
-            *prefix = prefix.saturating_add(width);
+        match self {
+            Self::Wrapped { prefix, .. } => *prefix = prefix.saturating_add(width),
+            Self::Table { cells, .. } => {
+                for cell in cells {
+                    cell.start = cell.start.saturating_add(width);
+                }
+            }
+            _ => {}
         }
     }
 }

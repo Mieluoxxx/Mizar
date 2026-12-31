@@ -241,6 +241,7 @@ pub(crate) struct ChatAnchors {
     pub end: TextAnchor,
     pub reversed: bool,
     pub leading_spaces: usize,
+    pub single_cell: Option<usize>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -302,7 +303,8 @@ impl SelectionState {
     }
 
     pub fn is_active(&self) -> bool {
-        self.normalized_bounds().is_some()
+        // Esc still owns the selection when a wrap hides all selected spaces.
+        self.chat_anchors.is_some() || self.normalized_bounds().is_some()
     }
 
     pub fn clear(&mut self) {

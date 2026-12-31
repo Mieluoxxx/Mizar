@@ -139,7 +139,8 @@ impl AppState {
         if is_copy_shortcut
             && self.features.selection
             && self.selection.is_active()
-            && self.copy_active_selection()
+            // A fully hidden selection still owns Ctrl+C. Do not cancel the run or clear the draft.
+            && (self.selection.normalized_bounds().is_none() || self.copy_active_selection())
         {
             return AppAction::None;
         }
