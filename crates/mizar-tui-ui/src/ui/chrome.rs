@@ -189,35 +189,7 @@ pub(super) fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &mut AppState
 pub(super) fn render_input_box(
     frame: &mut Frame<'_>,
     area: Rect,
-    inner_w: u16,
-    thumb_gap: u16,
-    thumb_inner_h: u16,
-    app: &mut AppState,
-) -> Option<(Rect, u16)> {
-    render_composer_region(frame, area, inner_w, thumb_gap, thumb_inner_h, app)
-}
-
-pub(super) fn render_welcome_composer(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    thumb_gap: u16,
-    thumb_inner_h: u16,
-    app: &mut AppState,
-) -> Option<(Rect, u16)> {
-    render_composer_region(
-        frame,
-        area,
-        area.width.max(1),
-        thumb_gap,
-        thumb_inner_h,
-        app,
-    )
-}
-
-fn render_composer_region(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    inner_w: u16,
+    welcome_area: Option<Rect>,
     thumb_gap: u16,
     thumb_inner_h: u16,
     app: &mut AppState,
@@ -253,14 +225,22 @@ fn render_composer_region(
     let visual_elapsed = app.metrics.visual_origin.elapsed().as_secs_f32();
     let theme = &app.theme;
     let selection_geom = &mut app.frame.selection_geom;
-    let layout = app.input.layout_cached(inner_w.min(text_rect.width).max(1));
+    let layout = app.input.layout_cached(text_rect.width);
+    // Center the draft as a block so wrapped lines and indentation share one origin.
+    let text_x = welcome_area.map_or(text_rect.x, |sky| {
+        sky.x + sky.width.saturating_sub(layout.widest_row.max(1)) / 2
+    });
+    let available = text_rect.right() - text_x;
     let scroll_y = layout
         .cursor_row
         .saturating_sub(usize::from(text_rect.height.saturating_sub(1)));
+    app.selection
+        .sync_input_layout(text_rect, text_x, scroll_y, layout.revision);
     let cursor_pos = (!is_overlay_modal).then(|| {
         let rel_row = layout.cursor_row.saturating_sub(scroll_y);
         (rel_row < usize::from(text_rect.height)).then(|| {
-            let cursor_x = text_rect.x + layout.cursor_col.min(text_rect.width.saturating_sub(1));
+            // On odd-width screens the end caret can sit just outside the centered lane.
+            let cursor_x = text_x + layout.cursor_col;
             let cursor_y = text_rect.y + rel_row as u16;
             Position::new(cursor_x, cursor_y)
         })
@@ -269,6 +249,14 @@ fn render_composer_region(
 
     {
         let buf = frame.buffer_mut();
+        // Clear any background star before drawing text, so an end caret is blank
+        // and a caret within the draft still shows the character underneath.
+        if welcome_area.is_some()
+            && let Some(pos) = cursor_pos
+            && let Some(cell) = buf.cell_mut(pos)
+        {
+            cell.set_symbol(" ");
+        }
         if is_empty {
             let placeholder_raw = if show_resume_placeholder {
                 ui_text(
@@ -286,12 +274,23 @@ fn render_composer_region(
                     "Message, / command or @ file...",
                 )
             };
-            let offset = u16::from(cursor_pos.is_some() && text_rect.width > 1);
-            let avail_w = text_rect.width.saturating_sub(offset) as usize;
+            // Leave the center cell free for the first keystroke and IME preedit.
+            let below =
+                welcome_area.filter(|sky| text_rect.bottom() < sky.bottom() && thumb_reserved == 0);
+            let offset = u16::from(below.is_none() && cursor_pos.is_some() && text_rect.width > 1);
+            let avail_w = usize::from(text_rect.width - offset);
             let placeholder = truncate_display(placeholder_raw, avail_w);
+            let (x, y) = if let Some(sky) = below {
+                (
+                    sky.x + sky.width.saturating_sub(display_width(&placeholder) as u16) / 2,
+                    text_rect.bottom(),
+                )
+            } else {
+                (text_rect.x + offset, text_rect.y)
+            };
             buf.set_stringn(
-                text_rect.x + offset,
-                text_rect.y,
+                x,
+                y,
                 placeholder,
                 avail_w,
                 Style::default().fg(theme.text_dim),
@@ -304,12 +303,12 @@ fn render_composer_region(
                 };
                 let y = text_rect.y + row_off;
                 let line = render_input_line_with_paste_pills(line_str, theme);
-                let (end, _) = buf.set_line(text_rect.x, y, &line, text_rect.width);
+                let (end, _) = buf.set_line(text_x, y, &line, available);
                 selection_geom.push_row(
                     SelectionPane::Input,
                     y,
                     LogicalRow::Screen(y),
-                    text_rect.x,
+                    text_x,
                     end,
                     layout.is_soft_wrap(line_idx),
                 );

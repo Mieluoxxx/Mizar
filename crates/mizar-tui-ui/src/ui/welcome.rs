@@ -6,7 +6,7 @@ use ratatui::text::{Line, Span};
 use crate::app::{AppState, ChatItem, NoticeLevel, truncate_display};
 use crate::editor::display_width;
 
-use super::chrome::render_welcome_composer;
+use super::chrome::render_input_box;
 use super::starfield::{SafeRect, SafeZone, StarfieldMask};
 use super::thumb_strip_layout;
 
@@ -33,7 +33,7 @@ pub(super) fn render_welcome_scene(
         0
     };
 
-    // 始终使用固定居中槽位宽度，避免打字或中文 IME 预编辑时整行左右跳动与折行抽搐。
+    // 固定换行宽度和星空留白，输入内容在槽内独立居中。
     let text_cap = if thumb_total_h > 0 { 4 } else { 6 };
     let text_rows = (probe_lines.clamp(1, text_cap) as u16)
         .min(max_comp_h.saturating_sub(thumb_total_h).max(1));
@@ -82,7 +82,14 @@ pub(super) fn render_welcome_scene(
     render_corner_badge(frame, area, &app.theme);
     render_welcome_notice(frame, area, app);
 
-    let thumb_strip = render_welcome_composer(frame, composer_rect, thumb_gap, thumb_inner_h, app);
+    let thumb_strip = render_input_box(
+        frame,
+        composer_rect,
+        Some(area),
+        thumb_gap,
+        thumb_inner_h,
+        app,
+    );
 
     (composer_rect, thumb_strip)
 }

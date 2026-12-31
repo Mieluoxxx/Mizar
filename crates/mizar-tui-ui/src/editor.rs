@@ -3,6 +3,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use mizar_llm_types::ImageAttachment;
+use ratatui::buffer::CellWidth;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
 use crate::app::BashInputMode;
@@ -33,39 +35,44 @@ const MAX_UNDO_STACK: usize = 100;
 struct CachedInputLayout {
     revision: u64,
     width: usize,
+    widest_row: u16,
     rows: Vec<Range<usize>>,
 }
 
 impl CachedInputLayout {
     fn new(text: &str, revision: u64, width: usize) -> Self {
         let mut rows = Vec::new();
-        let (mut start, mut col) = (0, 0);
-        for (i, ch) in text.char_indices() {
-            if ch == '\n' {
-                rows.push(start..i);
-                start = i + 1;
+        let (mut start, mut col, mut widest_row) = (0, 0, 0);
+        for (i, symbol) in text.grapheme_indices(true) {
+            if symbol.ends_with('\n') {
+                // End targets the LF byte even when CRLF is a single grapheme.
+                let next = i + symbol.len();
+                rows.push(start..next - 1);
+                start = next;
                 col = 0;
             } else {
-                let w = char_width(ch);
+                let w = grapheme_width(symbol);
                 if w > 0 && col > 0 && col + w > width {
                     rows.push(start..i);
                     start = i;
                     col = 0;
                 }
                 col += w;
+                widest_row = widest_row.max(col);
             }
         }
         rows.push(start..text.len());
         Self {
             revision,
             width,
+            widest_row: widest_row.min(width) as u16,
             rows,
         }
     }
 
     fn view<'a>(&'a self, text: &'a str, cursor: usize) -> InputLayoutView<'a> {
         let row = self.rows.partition_point(|r| r.end < cursor);
-        let col = display_width(&text[self.rows[row].start..cursor]);
+        let col = text_cell_width(&text[self.rows[row].start..cursor]);
         let split = col >= self.width;
         let extra = split
             && self
@@ -75,6 +82,8 @@ impl CachedInputLayout {
         InputLayoutView {
             text,
             rows: &self.rows,
+            widest_row: self.widest_row,
+            revision: self.revision,
             split: split.then_some((row, cursor)),
             extra,
             cursor_row: row + usize::from(split),
@@ -88,6 +97,8 @@ pub struct InputLayoutView<'a> {
     rows: &'a [Range<usize>],
     split: Option<(usize, usize)>,
     extra: bool,
+    pub(crate) widest_row: u16,
+    pub(crate) revision: u64,
     pub cursor_row: usize,
     pub cursor_col: u16,
 }
@@ -519,40 +530,55 @@ impl TextInput {
         None
     }
 
-    pub fn backspace(&mut self) {
-        if self.cursor == 0 {
-            return;
+    // Token brackets are hard boundaries even if a combining character would
+    // normally join the bracket to the surrounding text.
+    fn previous_edit_unit(&self) -> Option<Range<usize>> {
+        if let Some((start, end)) = self.paste_span_containing(self.cursor) {
+            return Some(start..end);
         }
+        let prefix = &self.text[..self.cursor];
+        let left = self
+            .pastes
+            .keys()
+            .filter_map(|token| prefix.rfind(token).map(|i| i + token.len()))
+            .max()
+            .unwrap_or(0);
+        let symbol = prefix[left..].graphemes(true).next_back()?;
+        Some(self.cursor - symbol.len()..self.cursor)
+    }
+
+    fn next_edit_unit(&self) -> Option<Range<usize>> {
+        if let Some((start, end)) = self.paste_span_starting_at(self.cursor) {
+            return Some(start..end);
+        }
+        let suffix = &self.text[self.cursor..];
+        let right = self
+            .pastes
+            .keys()
+            .filter_map(|token| suffix.find(token))
+            .min()
+            .unwrap_or(suffix.len());
+        let symbol = suffix[..right].graphemes(true).next()?;
+        Some(self.cursor..self.cursor + symbol.len())
+    }
+
+    fn delete_edit_unit(&mut self, range: Range<usize>) {
         self.push_undo();
         self.history_nav = HistoryNavState::Inactive;
-        if let Some((start, end)) = self.paste_span_containing(self.cursor) {
-            self.text_revision = self.text_revision.wrapping_add(1);
-            self.text.replace_range(start..end, "");
-            self.cursor = start;
-            return;
-        }
-        if let Some((prev_idx, _)) = self.text[..self.cursor].char_indices().next_back() {
-            self.text_revision = self.text_revision.wrapping_add(1);
-            self.text.replace_range(prev_idx..self.cursor, "");
-            self.cursor = prev_idx;
+        self.text_revision = self.text_revision.wrapping_add(1);
+        self.cursor = range.start;
+        self.text.replace_range(range, "");
+    }
+
+    pub fn backspace(&mut self) {
+        if let Some(range) = self.previous_edit_unit() {
+            self.delete_edit_unit(range);
         }
     }
 
     pub fn delete(&mut self) {
-        if self.cursor >= self.text.len() {
-            return;
-        }
-        self.push_undo();
-        self.history_nav = HistoryNavState::Inactive;
-        if let Some((start, end)) = self.paste_span_starting_at(self.cursor) {
-            self.text_revision = self.text_revision.wrapping_add(1);
-            self.text.replace_range(start..end, "");
-            return;
-        }
-        if let Some(ch) = self.text[self.cursor..].chars().next() {
-            let end = self.cursor + ch.len_utf8();
-            self.text_revision = self.text_revision.wrapping_add(1);
-            self.text.replace_range(self.cursor..end, "");
+        if let Some(range) = self.next_edit_unit() {
+            self.delete_edit_unit(range);
         }
     }
 
@@ -608,28 +634,14 @@ impl TextInput {
     }
 
     pub fn move_left(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        if let Some((start, _)) = self.paste_span_containing(self.cursor) {
-            self.cursor = start;
-            return;
-        }
-        if let Some((prev_idx, _)) = self.text[..self.cursor].char_indices().next_back() {
-            self.cursor = prev_idx;
+        if let Some(range) = self.previous_edit_unit() {
+            self.cursor = range.start;
         }
     }
 
     pub fn move_right(&mut self) {
-        if self.cursor >= self.text.len() {
-            return;
-        }
-        if let Some((_, end)) = self.paste_span_starting_at(self.cursor) {
-            self.cursor = end;
-            return;
-        }
-        if let Some(ch) = self.text[self.cursor..].chars().next() {
-            self.cursor += ch.len_utf8();
+        if let Some(range) = self.next_edit_unit() {
+            self.cursor = range.end;
         }
     }
 
@@ -716,7 +728,7 @@ impl TextInput {
             self.recall_prev_history();
             return;
         }
-        let target_col = display_width(&self.text[line_start..self.cursor]);
+        let target_col = text_cell_width(&self.text[line_start..self.cursor]);
         let prev_end = line_start - 1;
         let prev_start = self.line_start_at(prev_end);
         self.move_cursor_to_line_col(prev_start, prev_end, target_col);
@@ -728,7 +740,7 @@ impl TextInput {
             return;
         };
         let line_start = self.line_start_at(self.cursor);
-        let target_col = display_width(&self.text[line_start..self.cursor]);
+        let target_col = text_cell_width(&self.text[line_start..self.cursor]);
         let next_start = self.cursor + nl_rel + 1;
         let next_end = self.line_end_at(next_start);
         self.move_cursor_to_line_col(next_start, next_end, target_col);
@@ -842,6 +854,20 @@ impl TextInput {
     }
 }
 
+// Mirror Buffer::set_stringn so wrapping, cursor positions and link columns agree
+// with the terminal cells occupied by joined emoji and combining marks.
+pub(crate) fn grapheme_width(symbol: &str) -> usize {
+    if symbol.contains(char::is_control) {
+        0
+    } else {
+        usize::from(symbol.cell_width())
+    }
+}
+
+pub(crate) fn text_cell_width(text: &str) -> usize {
+    text.graphemes(true).map(grapheme_width).sum()
+}
+
 pub fn char_width(ch: char) -> usize {
     UnicodeWidthChar::width(ch).unwrap_or(0)
 }
@@ -906,8 +932,8 @@ pub(crate) fn truncate_left_display(s: &str, max_cols: usize) -> String {
 
 fn offset_at_width(line: &str, target_col: usize) -> usize {
     let mut col = 0usize;
-    for (idx, ch) in line.char_indices() {
-        let w = char_width(ch);
+    for (idx, symbol) in line.grapheme_indices(true) {
+        let w = grapheme_width(symbol);
         if col + w > target_col {
             return idx;
         }
