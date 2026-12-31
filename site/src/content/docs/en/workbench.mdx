@@ -48,7 +48,7 @@ Each tool call displays a circular status light:
 | Solid red `●` | Failed, denied by approval, or cancelled (`Error` / `Blocked`) |
 
 - Tool cards collapse to a single title line by default. Enable **Expand tool details** (`ui.verboseExpanded`) in `/settings` for tiered previews: tail output for `bash`, head lines for `read`/`grep`, and colored diffs for `edit`/`write`.
-- The composer top border shows live status, retry/steer progress, and calibrated decode throughput (`t/s`) on the left, with active model, `[effort]`, and `ctx %` on the right; the bottom bar shows workspace path, Git branch/dirty status, and global shortcut hints.
+- The bottom bar shows activity, retry progress, and decode speed (`t/s`) on the left, with the workspace and Git branch when space permits. The right side shows the model, reasoning effort, and shortcut hints. During a conversation it also shows context usage.
 
 ### Copy-Friendly Mode, Links, Timeline & Side Panel
 
@@ -65,9 +65,9 @@ Mizar separates queuing, mid-turn steering, hard interruption, and recovery into
 | State | Key | Behavior |
 | :--- | :--- | :--- |
 | Busy (with input) | `Enter` | **Queue for next turn**: Appends to the follow-up queue without disturbing the current run; dispatches automatically after the turn finishes `Completed` |
-| Busy (with input) | `Ctrl+Enter` | **In-turn steer**: Submits to `AgentLoop::steer` without interrupting running tools or approvals (`· N steer pending` badge); injects into the same turn right after current tool results commit |
+| Busy (with input) | `Ctrl+Enter` | **In-turn steer**: Submits to `AgentLoop::steer` without interrupting running tools or approvals (pending steers appear above the composer); injects into the same turn right after current tool results commit |
 | Busy | `Esc` | **Hard stop**: Immediately cancels active streaming or running tools |
-| Interrupted & recoverable (empty) | `Enter` | **Resume same turn**: When the header shows `· Enter: resume`, pressing `Enter` on an empty draft resumes on the original `turn` ID, reusing committed tool results without adding a "continue" message or persisting uncommitted partial drafts |
+| Interrupted & recoverable (empty) | `Enter` | **Resume same turn**: When the bottom bar shows `· Enter: resume`, pressing `Enter` on an empty draft resumes on the original `turn` ID, reusing committed tool results without adding a "continue" message or persisting uncommitted partial drafts |
 
 - **Zero dropped messages**: If `Ctrl+Enter` races with turn finalization, it defers cleanly to run right after `RunFinished`. If the turn ends early before queued steers are injected, unconsumed steers return to the front of the queue.
 - **Non-Kitty terminal fallback**: Queue with `Enter`, then press `Alt+Enter` on an empty draft to steer with the queue head.
@@ -89,7 +89,7 @@ Mizar coordinates concurrent background work through a unified **session inbox a
 - **Background jobs (`/jobs`)**: Select a job with arrow keys, press `Enter` for the latest 64 KiB of redacted live logs (scroll up to pause follow, drag to copy, `F`/`End` to resume following, `Esc` to go back), and press `K` then `Y` to stop it. Timed-out foreground `bash` commands auto-promote to background jobs by default (`jobs.promoteOnTimeout`), and finished jobs wake the active session with inline short output (`jobs.notify: "wakeup"`).
 - **Persistent read-only subagents (`/agents`)**: Run `/agents <task>` to spawn an independently persisted read-only child session (no inherited parent history; uses the parent’s available `read`, `grep` and `find` tools and can batch queries with `codemode` when the parent allows it; up to 4 concurrent runs per parent; the model `subagent` tool also supports `<provider>/<model>` and `reasoningEffort`). In `/agents`, press `N` to spawn, `Enter` to inspect progress/output, `M` to send follow-ups (preserving history across restarts), and `K` then `Y` to stop.
 - **One-shot & recurring reminders (`/schedule`)**: Run `/schedule 5m check build` or `/schedule every 1h summarize progress` (supports `s`/`m`/`h`/`d`; `1s` min delay, `10s` min repeat interval, `366d` max, up to `32` per session, coalescing missed ticks, not restored across restarts). In `/schedule`, press `N` to create, `Enter` to inspect, and `K` then `Y` to cancel.
-- **Transient retry status**: On `502`/`503`/`504`/`429`, empty responses, or mid-stream drops, the composer header displays `Retry X/Y (Zs)... · <reason>` while backing off automatically (press `Esc` to cancel immediately) without consuming `max_steps` budget.
+- **Transient retry status**: On `502`/`503`/`504`/`429`, empty responses, or mid-stream drops, the bottom bar displays `Retry X/Y (Zs)... · <reason>` while backing off automatically (press `Esc` to cancel immediately) without consuming `max_steps` budget.
 
 ## Global Keybindings
 
@@ -130,7 +130,7 @@ Mizar coordinates concurrent background work through a unified **session inbox a
 
 ### Updating models at runtime
 
-After saving the global or project `models.json`, press `Ctrl+L`, click the model button on the welcome screen, or run `/model`. You can also switch directly with `/model provider/model`. Project providers take precedence over global providers with the same ID. Use `/reload` for other settings.
+After saving the global or project `models.json`, press `Ctrl+L` or run `/model`. You can also switch directly with `/model provider/model`. Project providers take precedence over global providers with the same ID. Use `/reload` for other settings.
 
 Mizar keeps the current selection when possible and tells you if it switches after a removal. If parsing fails or no route is available, it keeps the previous list. When a task is running, changes take effect after it finishes.
 

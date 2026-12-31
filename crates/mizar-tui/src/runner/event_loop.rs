@@ -68,7 +68,6 @@ pub(super) struct EventLoopArgs<'a> {
     pub active_sid: &'a Arc<RwLock<String>>,
     pub loop_tx: &'a mpsc::UnboundedSender<LoopClientMsg>,
     pub loop_rx: &'a mut mpsc::UnboundedReceiver<LoopClientMsg>,
-    pub ui_tx: &'a mpsc::UnboundedSender<UiEvent>,
     pub ui_rx: &'a mut mpsc::UnboundedReceiver<UiEvent>,
     pub job_changes: &'a mut mpsc::Receiver<()>,
     pub skill_changes: &'a mut watch::Receiver<u64>,
@@ -88,7 +87,6 @@ pub(super) async fn run_event_loop(
         active_sid,
         loop_tx,
         loop_rx,
-        ui_tx,
         ui_rx,
         job_changes,
         skill_changes,
@@ -146,19 +144,10 @@ pub(super) async fn run_event_loop(
         }
     }
 
-    let update_check_task = if config.check_for_updates {
-        let tx_update = ui_tx.clone();
-        Some(tokio::spawn(async move {
-            if let Some(latest_tag) = crate::update::check_for_new_version().await {
-                let _ = tx_update.send(UiEvent::Notice {
-                    level: NoticeLevel::Info,
-                    text: crate::update::format_update_notice(&latest_tag),
-                });
-            }
-        }))
-    } else {
-        None
-    };
+    let mut update_check = tokio::task::JoinSet::new();
+    if config.check_for_updates {
+        update_check.spawn(crate::update::check_for_new_version());
+    }
 
     let run_loop_res: Result<(), Box<dyn std::error::Error>> = async {
         let mut approval_version = (app.approval_mode, app.revisions.approval);
@@ -286,6 +275,11 @@ pub(super) async fn run_event_loop(
                     continue;
                 }
                 Some(_) = jobs.join_next(), if !jobs.is_empty() => continue,
+                Some(result) = update_check.join_next(), if !update_check.is_empty() => {
+                    let Ok(Some(tag)) = result else { continue };
+                    app.push_startup_notice(NoticeLevel::Info, crate::update::format_update_notice(&tag));
+                    (AppAction::None, true)
+                }
                 Some(_) = system_jobs.join_next(), if !system_jobs.is_empty() => continue,
                 Some(Ok((rev, ws, sid, data))) = panel_jobs.join_next(), if !panel_jobs.is_empty() => {
                     let current = rev == revision && ws == app.workspace && sid == app.session_id;
@@ -454,9 +448,6 @@ pub(super) async fn run_event_loop(
         .resolve_all_approvals(mizar_tui_ui::overlay::ApprovalDecision::Deny);
     super::actions::drain_session_jobs(&mut jobs).await;
     super::actions::drain_session_jobs(&mut system_jobs).await;
-    if let Some(task) = update_check_task {
-        task.abort();
-    }
     bin_tasks.shutdown().await;
     log_job_control_event(
         "tui_exit",

@@ -92,7 +92,7 @@ fn corner_badge_rect(area: Rect) -> Option<Rect> {
         return None;
     }
     let badge_w =
-        display_width("Mizar") + display_width(&format!(" (v{})", env!("CARGO_PKG_VERSION")));
+        display_width("Mizar") + display_width(&format!(" (v{})", crate::current_version()));
     let right_pad = if area.width >= 24 { 2 } else { 1 };
     if badge_w + right_pad >= usize::from(area.width) {
         return None;
@@ -105,7 +105,7 @@ pub(super) fn render_corner_badge(frame: &mut Frame<'_>, area: Rect, theme: &cra
     let Some(rect) = corner_badge_rect(area) else {
         return;
     };
-    let version = env!("CARGO_PKG_VERSION");
+    let version = crate::current_version();
     let spans = vec![
         Span::styled(
             "Mizar",

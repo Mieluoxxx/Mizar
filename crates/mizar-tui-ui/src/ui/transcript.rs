@@ -28,6 +28,7 @@ use crate::timeline_rail::{
 };
 
 const SPEAKER_GUTTER_WIDTH: u16 = 8;
+const USER_RAIL: &str = "┃ ";
 
 fn prepare_item(
     app: &mut AppState,
@@ -269,6 +270,13 @@ pub(crate) fn extract_chat_selection(
                 crate::markdown::selected_code(row, col_lo, col_hi)
             }
             CopySource::Rendered => {
+                // On narrow screens the speaker rail is inside each user row.
+                // Skip only its display columns, never matching user text.
+                let col_lo = if !has_gutter && matches!(item, Some(ChatItem::User { .. })) {
+                    col_lo.max(crate::editor::display_width(USER_RAIL) as u16)
+                } else {
+                    col_lo
+                };
                 extract_line_slice(&mut scratch, &rl.line, width, col_lo, col_hi)
             }
         };
@@ -679,7 +687,8 @@ fn build_user_lines(
     let mut out = Vec::new();
     let user_style = Style::default().fg(theme.text).add_modifier(Modifier::BOLD);
     let image_pill_style = Style::default().fg(theme.info).add_modifier(Modifier::BOLD);
-    let rail_span = (!has_gutter).then(|| Span::styled("┃ ", Style::default().fg(theme.accent)));
+    let rail_span =
+        (!has_gutter).then(|| Span::styled(USER_RAIL, Style::default().fg(theme.accent)));
 
     let raw_lines: Vec<&str> = if text.is_empty() {
         vec![""]

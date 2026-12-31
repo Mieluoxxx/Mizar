@@ -771,7 +771,6 @@ struct BootstrappedTui {
     active_sid: Arc<RwLock<String>>,
     loop_tx: mpsc::UnboundedSender<LoopClientMsg>,
     loop_rx: mpsc::UnboundedReceiver<LoopClientMsg>,
-    ui_tx: mpsc::UnboundedSender<UiEvent>,
     ui_rx: mpsc::UnboundedReceiver<UiEvent>,
     job_changes: mpsc::Receiver<()>,
     skill_changes: watch::Receiver<u64>,
@@ -945,10 +944,12 @@ async fn bootstrap_tui_session(
             let _ = tx_tools.send(UiEvent::ToolsUpdated);
         })?;
     }
-    if let Ok(plugins) = ctx.spine_plugins() {
-        for err_msg in plugins.startup_errors() {
-            app.push_startup_notice(NoticeLevel::Warn, err_msg);
-        }
+    let plugin_warnings = ctx
+        .spine_plugins()
+        .map(|plugins| plugins.startup_errors())
+        .unwrap_or_default();
+    for warning in &plugin_warnings {
+        app.push_startup_notice(NoticeLevel::Warn, warning.clone());
     }
     for (level, msg) in &config.startup_notices {
         app.push_startup_notice(*level, msg.clone());
@@ -984,7 +985,17 @@ async fn bootstrap_tui_session(
             .drain(..)
             .collect();
         for record in buffered {
-            let _ = ui_tx.send(UiEvent::Log(record));
+            // Spine also reports these through startup_errors. Only deduplicate
+            // the startup copy; the same warning at runtime is a new event.
+            if record.name == "spine-plugins"
+                && record.level == mizar_client_core::UiLogLevel::Warn
+                && plugin_warnings.contains(&record.message)
+            {
+                continue;
+            }
+            if let Some((level, text)) = app.log_notice(&record) {
+                app.push_startup_notice(level, text);
+            }
         }
     }
     if let Some(v) = config.side_panel_open {
@@ -1032,7 +1043,6 @@ async fn bootstrap_tui_session(
         active_sid,
         loop_tx,
         loop_rx,
-        ui_tx,
         ui_rx,
         job_changes,
         skill_changes,
@@ -1115,7 +1125,6 @@ pub async fn run_tui_with_summary(
         active_sid: &boot.active_sid,
         loop_tx: &boot.loop_tx,
         loop_rx: &mut boot.loop_rx,
-        ui_tx: &boot.ui_tx,
         ui_rx: &mut boot.ui_rx,
         job_changes: &mut boot.job_changes,
         skill_changes: &mut boot.skill_changes,

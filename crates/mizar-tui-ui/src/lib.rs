@@ -30,3 +30,10 @@ pub use overlay::SessionPickerItem;
 pub use theme::{TerminalColors, Theme, ThemePreset};
 pub use tps::{TpsLedger, estimate_tokens_fraction};
 pub use ui::render;
+
+pub fn current_version() -> &'static str {
+    option_env!("MIZAR_VERSION")
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+}

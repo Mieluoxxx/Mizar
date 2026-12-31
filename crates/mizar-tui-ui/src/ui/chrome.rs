@@ -194,7 +194,7 @@ pub(super) fn render_input_box(
     thumb_inner_h: u16,
     app: &mut AppState,
 ) -> Option<(Rect, u16)> {
-    render_composer_region(frame, area, inner_w, thumb_gap, thumb_inner_h, true, app)
+    render_composer_region(frame, area, inner_w, thumb_gap, thumb_inner_h, app)
 }
 
 pub(super) fn render_welcome_composer(
@@ -210,7 +210,6 @@ pub(super) fn render_welcome_composer(
         area.width.max(1),
         thumb_gap,
         thumb_inner_h,
-        true,
         app,
     )
 }
@@ -221,7 +220,6 @@ fn render_composer_region(
     inner_w: u16,
     thumb_gap: u16,
     thumb_inner_h: u16,
-    show_placeholder: bool,
     app: &mut AppState,
 ) -> Option<(Rect, u16)> {
     if area.width == 0 || area.height == 0 {
@@ -272,34 +270,32 @@ fn render_composer_region(
     {
         let buf = frame.buffer_mut();
         if is_empty {
-            if show_placeholder {
-                let placeholder_raw = if show_resume_placeholder {
-                    ui_text(
-                        "按 Enter 恢复中断回合，或输入新消息…",
-                        "Press Enter to resume, or type a message...",
-                    )
-                } else if maintenance {
-                    ui_text(
-                        "输入消息，将在当前操作结束后发送…",
-                        "Queue a message for after this operation...",
-                    )
-                } else {
-                    ui_text(
-                        "输入消息、/ 命令或 @ 文件引用…",
-                        "Message, / command or @ file...",
-                    )
-                };
-                let offset = u16::from(cursor_pos.is_some() && text_rect.width > 1);
-                let avail_w = text_rect.width.saturating_sub(offset) as usize;
-                let placeholder = truncate_display(placeholder_raw, avail_w);
-                buf.set_stringn(
-                    text_rect.x + offset,
-                    text_rect.y,
-                    placeholder,
-                    avail_w,
-                    Style::default().fg(theme.text_dim),
-                );
-            }
+            let placeholder_raw = if show_resume_placeholder {
+                ui_text(
+                    "按 Enter 恢复中断回合，或输入新消息…",
+                    "Press Enter to resume, or type a message...",
+                )
+            } else if maintenance {
+                ui_text(
+                    "输入消息，将在当前操作结束后发送…",
+                    "Queue a message for after this operation...",
+                )
+            } else {
+                ui_text(
+                    "输入消息、/ 命令或 @ 文件引用…",
+                    "Message, / command or @ file...",
+                )
+            };
+            let offset = u16::from(cursor_pos.is_some() && text_rect.width > 1);
+            let avail_w = text_rect.width.saturating_sub(offset) as usize;
+            let placeholder = truncate_display(placeholder_raw, avail_w);
+            buf.set_stringn(
+                text_rect.x + offset,
+                text_rect.y,
+                placeholder,
+                avail_w,
+                Style::default().fg(theme.text_dim),
+            );
         } else {
             for row_off in 0..text_rect.height {
                 let line_idx = scroll_y + usize::from(row_off);
@@ -309,14 +305,13 @@ fn render_composer_region(
                 let y = text_rect.y + row_off;
                 let line = render_input_line_with_paste_pills(line_str, theme);
                 let (end, _) = buf.set_line(text_rect.x, y, &line, text_rect.width);
-                let col_end = end.max(text_rect.x + 1);
                 selection_geom.push_row(
                     SelectionPane::Input,
                     y,
                     LogicalRow::Screen(y),
                     text_rect.x,
-                    col_end,
-                    false,
+                    end,
+                    layout.is_soft_wrap(line_idx),
                 );
             }
         }
