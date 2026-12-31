@@ -269,7 +269,7 @@ pub(crate) fn extract_chat_selection(
                 };
                 crate::markdown::selected_code(row, col_lo, col_hi)
             }
-            CopySource::Rendered => {
+            CopySource::Rendered | CopySource::AfterSpaces(_) => {
                 // On narrow screens the speaker rail is inside each user row.
                 // Skip only its display columns, never matching user text.
                 let col_lo = if !has_gutter && matches!(item, Some(ChatItem::User { .. })) {
@@ -285,6 +285,12 @@ pub(crate) fn extract_chat_selection(
         }
         if !first_emitted && !rl.soft_wrapped {
             out.push('\n');
+        } else if !first_emitted
+            && !clean.is_empty()
+            && matches!(item, Some(ChatItem::User { .. }))
+            && let CopySource::AfterSpaces(count) = rl.copy
+        {
+            out.extend(std::iter::repeat_n(' ', count));
         }
         out.push_str(&clean);
         first_emitted = false;

@@ -10,6 +10,8 @@ use super::RenderedLine;
 pub(crate) enum CopySource {
     #[default]
     Rendered,
+    /// ASCII spaces consumed by a word wrap before this row.
+    AfterSpaces(usize),
     Decoration,
     Code {
         range: Range<usize>,
