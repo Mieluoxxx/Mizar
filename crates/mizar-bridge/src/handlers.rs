@@ -901,7 +901,12 @@ async fn handle_session_context_pressure(
     let p: SessionContextPressureParams = parse_params(params)?;
     let sessions = sessions_service(&state)?;
     let handoff = handoff_service(&state)?;
-    let session = require_session(&sessions, &p.session_id)?;
+    // A pressure query holds no write lease. Residing a cold snapshot here
+    // would let a later turn reuse sequence numbers written by another process.
+    let session = sessions
+        .load_readonly(&p.session_id)
+        .map_err(persistence_rpc_error)?
+        .ok_or_else(|| RpcError::app(-32004, format!("session not found: {}", p.session_id)))?;
     let (provider, model) = state.resolve_route(p.provider, p.model);
     let report = handoff.inspect_context(&session, Some(&provider), model.as_deref());
     Ok(json!({
