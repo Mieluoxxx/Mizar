@@ -530,40 +530,55 @@ impl TextInput {
         None
     }
 
-    pub fn backspace(&mut self) {
-        if self.cursor == 0 {
-            return;
+    // Token brackets are hard boundaries even if a combining character would
+    // normally join the bracket to the surrounding text.
+    fn previous_edit_unit(&self) -> Option<Range<usize>> {
+        if let Some((start, end)) = self.paste_span_containing(self.cursor) {
+            return Some(start..end);
         }
+        let prefix = &self.text[..self.cursor];
+        let left = self
+            .pastes
+            .keys()
+            .filter_map(|token| prefix.rfind(token).map(|i| i + token.len()))
+            .max()
+            .unwrap_or(0);
+        let symbol = prefix[left..].graphemes(true).next_back()?;
+        Some(self.cursor - symbol.len()..self.cursor)
+    }
+
+    fn next_edit_unit(&self) -> Option<Range<usize>> {
+        if let Some((start, end)) = self.paste_span_starting_at(self.cursor) {
+            return Some(start..end);
+        }
+        let suffix = &self.text[self.cursor..];
+        let right = self
+            .pastes
+            .keys()
+            .filter_map(|token| suffix.find(token))
+            .min()
+            .unwrap_or(suffix.len());
+        let symbol = suffix[..right].graphemes(true).next()?;
+        Some(self.cursor..self.cursor + symbol.len())
+    }
+
+    fn delete_edit_unit(&mut self, range: Range<usize>) {
         self.push_undo();
         self.history_nav = HistoryNavState::Inactive;
-        if let Some((start, end)) = self.paste_span_containing(self.cursor) {
-            self.text_revision = self.text_revision.wrapping_add(1);
-            self.text.replace_range(start..end, "");
-            self.cursor = start;
-            return;
-        }
-        if let Some((prev_idx, _)) = self.text[..self.cursor].grapheme_indices(true).next_back() {
-            self.text_revision = self.text_revision.wrapping_add(1);
-            self.text.replace_range(prev_idx..self.cursor, "");
-            self.cursor = prev_idx;
+        self.text_revision = self.text_revision.wrapping_add(1);
+        self.cursor = range.start;
+        self.text.replace_range(range, "");
+    }
+
+    pub fn backspace(&mut self) {
+        if let Some(range) = self.previous_edit_unit() {
+            self.delete_edit_unit(range);
         }
     }
 
     pub fn delete(&mut self) {
-        if self.cursor >= self.text.len() {
-            return;
-        }
-        self.push_undo();
-        self.history_nav = HistoryNavState::Inactive;
-        if let Some((start, end)) = self.paste_span_starting_at(self.cursor) {
-            self.text_revision = self.text_revision.wrapping_add(1);
-            self.text.replace_range(start..end, "");
-            return;
-        }
-        if let Some(symbol) = self.text[self.cursor..].graphemes(true).next() {
-            let end = self.cursor + symbol.len();
-            self.text_revision = self.text_revision.wrapping_add(1);
-            self.text.replace_range(self.cursor..end, "");
+        if let Some(range) = self.next_edit_unit() {
+            self.delete_edit_unit(range);
         }
     }
 
@@ -619,28 +634,14 @@ impl TextInput {
     }
 
     pub fn move_left(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        if let Some((start, _)) = self.paste_span_containing(self.cursor) {
-            self.cursor = start;
-            return;
-        }
-        if let Some((prev_idx, _)) = self.text[..self.cursor].grapheme_indices(true).next_back() {
-            self.cursor = prev_idx;
+        if let Some(range) = self.previous_edit_unit() {
+            self.cursor = range.start;
         }
     }
 
     pub fn move_right(&mut self) {
-        if self.cursor >= self.text.len() {
-            return;
-        }
-        if let Some((_, end)) = self.paste_span_starting_at(self.cursor) {
-            self.cursor = end;
-            return;
-        }
-        if let Some(symbol) = self.text[self.cursor..].graphemes(true).next() {
-            self.cursor += symbol.len();
+        if let Some(range) = self.next_edit_unit() {
+            self.cursor = range.end;
         }
     }
 
