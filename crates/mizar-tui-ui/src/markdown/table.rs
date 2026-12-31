@@ -539,14 +539,18 @@ impl TableRows {
                         }
                         let cell_col_offset =
                             (col_cursor + pad_x + left_pad).min(u16::MAX as usize) as u16;
-                        if *cw > 0 {
-                            cells.push(TableCell {
-                                start: cell_col_offset,
-                                width: (*cw).min(u16::MAX as usize) as u16,
-                                offset: offsets[c_idx] + gap,
-                                index: c_idx,
-                            });
-                        }
+                        // A compact cell can contain only padding or an ellipsis.
+                        // Keep its position without treating either as source text.
+                        let ellipsis =
+                            (2..4).contains(&w) && rich_spans_display_width(&row_spans[c_idx]) > w;
+                        let visible = cw.saturating_sub(usize::from(ellipsis));
+                        cells.push(TableCell {
+                            start: cell_col_offset
+                                .saturating_sub(u16::from(*cw == 0 && left_pad > 0)),
+                            width: visible.min(u16::MAX as usize) as u16,
+                            offset: offsets[c_idx] + gap,
+                            index: c_idx,
+                        });
                         offsets[c_idx] += gap + cw;
                         for link in cell_links {
                             row_links.push(link.shifted(cell_col_offset));

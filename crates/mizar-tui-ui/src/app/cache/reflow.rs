@@ -182,6 +182,11 @@ impl TranscriptRenderCache {
                     row: LogicalRow::ChatItem { item, line },
                     col,
                 };
+                // A wide character can disappear entirely in a one-column cell.
+                // Keep the anchor until it is visible again. Projection skips empty ranges.
+                if cell.width == 0 {
+                    return Some((point(cell.start), 0));
+                }
                 if anchor.offset < cell.offset && inclusive_end && previous.is_some() {
                     return previous;
                 }
