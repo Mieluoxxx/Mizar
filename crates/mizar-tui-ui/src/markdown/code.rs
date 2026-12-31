@@ -10,6 +10,9 @@ use super::RenderedLine;
 pub(crate) enum CopySource {
     #[default]
     Rendered,
+    // These are separate lines when copied, but do not add source paragraphs.
+    TableContinuation,
+    TableOuterBorder,
     Wrapped {
         prefix: u16,
         cells: u16,

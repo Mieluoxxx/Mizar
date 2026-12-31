@@ -52,14 +52,8 @@ impl AppState {
             self.selection.clear();
             self.viewport.auto_scroll = false;
             self.item_changed(idx);
-            if self
-                .item_cache
-                .stream
-                .as_ref()
-                .is_some_and(|s| s.generation == self.item_meta[idx].generation)
-            {
-                self.item_cache.stream = None;
-            }
+            self.item_cache
+                .finish_stream(self.item_meta[idx].generation);
         }
     }
 

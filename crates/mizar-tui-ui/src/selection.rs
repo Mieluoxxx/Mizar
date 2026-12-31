@@ -9,6 +9,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::text::Line;
 
+use crate::app::TextAnchor;
 use crate::theme::Theme;
 
 const MULTI_CLICK_MS: Duration = Duration::from_millis(450);
@@ -233,9 +234,19 @@ struct InputLayoutKey {
     revision: u64,
 }
 
+// Keep the source range even when one or both endpoints fall inside hidden spaces.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ChatAnchors {
+    pub start: TextAnchor,
+    pub end: TextAnchor,
+    pub reversed: bool,
+    pub leading_spaces: usize,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct SelectionState {
     input_layout: Option<InputLayoutKey>,
+    pub(crate) chat_anchors: Option<ChatAnchors>,
     pub anchor: Option<LogicalPoint>,
     pub focus: Option<LogicalPoint>,
     pub dragging: bool,
@@ -295,6 +306,7 @@ impl SelectionState {
     }
 
     pub fn clear(&mut self) {
+        self.chat_anchors = None;
         self.anchor = None;
         self.focus = None;
         self.dragging = false;
@@ -313,7 +325,19 @@ impl SelectionState {
         self.shift_anchor = None;
     }
 
-    pub(crate) fn reflow_chat(&mut self, rect: Rect, anchor: LogicalPoint, focus: LogicalPoint) {
+    pub(crate) fn reflow_chat(
+        &mut self,
+        rect: Rect,
+        anchors: ChatAnchors,
+        start: LogicalPoint,
+        end: LogicalPoint,
+    ) {
+        self.chat_anchors = Some(anchors);
+        let (anchor, focus) = if anchors.reversed {
+            (end, start)
+        } else {
+            (start, end)
+        };
         self.stop_dragging();
         self.origin_unit = None;
         self.shift_anchor = None;
@@ -396,6 +420,7 @@ impl SelectionState {
         } else {
             return false;
         }
+        self.chat_anchors = None;
         self.dragging = true;
         self.drag_pointer = Some(CellPoint { col, row });
         self.press_row = Some(row);
@@ -431,6 +456,7 @@ impl SelectionState {
             self.clear();
             return;
         };
+        self.chat_anchors = None;
         let logical_row = row_meta.logical_row;
         let screen_row = row_meta.row;
         let clamped_col = col.clamp(rect.x, rect.x + rect.width.saturating_sub(1));
@@ -718,6 +744,11 @@ impl SelectionState {
     pub fn normalized_bounds(&self) -> Option<(LogicalPoint, LogicalPoint)> {
         let a = self.anchor?;
         let f = self.focus?;
+        if let Some(anchors) = self.chat_anchors {
+            // When only whitespace was selected, wrapping can hide the whole range.
+            let (start, end) = if anchors.reversed { (f, a) } else { (a, f) };
+            return (start <= end).then_some((start, end));
+        }
         if a <= f { Some((a, f)) } else { Some((f, a)) }
     }
 }

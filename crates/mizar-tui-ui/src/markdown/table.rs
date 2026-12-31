@@ -7,7 +7,7 @@ use crate::editor::{char_width, display_width};
 use crate::hyperlink::LineLink;
 
 use super::wrap::{append_line_link, wrap_rich_spans_with_prefixes};
-use super::{InlineCtx, LinkMeta, RenderedLine, RichSpan};
+use super::{CopySource, InlineCtx, LinkMeta, RenderedLine, RichSpan};
 
 pub(super) fn is_table_pair(header: &str, delim: &str) -> bool {
     if !header.contains('|') {
@@ -448,7 +448,7 @@ impl TableRows {
             self.painted = 0;
         }
         let start = out.len();
-        let make_border = |left: &str, mid: &str, right: &str| -> RenderedLine {
+        let make_border = |left: &str, mid: &str, right: &str, copy| -> RenderedLine {
             let mut s = String::from(left);
             for (i, w) in col_widths.iter().enumerate() {
                 if i > 0 {
@@ -457,10 +457,12 @@ impl TableRows {
                 s.push_str(&"─".repeat(*w + pad_x * 2));
             }
             s.push_str(right);
-            RenderedLine::hard(Line::from(Span::styled(s, border_style)))
+            let mut line = RenderedLine::hard(Line::from(Span::styled(s, border_style)));
+            line.copy = copy;
+            line
         };
         if self.painted == 0 {
-            out.push(make_border("┌", "┬", "┐"));
+            out.push(make_border("┌", "┬", "┐", CopySource::TableOuterBorder));
         }
         for (r_idx, row_spans) in parsed_rows.iter().enumerate().skip(self.painted) {
             self.before_last = out.len();
@@ -506,7 +508,11 @@ impl TableRows {
                 out.push(RenderedLine {
                     diagram: None,
                     formulas: Vec::new(),
-                    copy: Default::default(),
+                    copy: if sub_row == 0 {
+                        CopySource::Rendered
+                    } else {
+                        CopySource::TableContinuation
+                    },
                     line: Line::from(spans),
                     soft_wrapped: false,
                     links: row_links,
@@ -514,11 +520,11 @@ impl TableRows {
             }
 
             if is_header {
-                out.push(make_border("├", "┼", "┤"));
+                out.push(make_border("├", "┼", "┤", CopySource::Rendered));
             }
         }
         self.painted = parsed_rows.len();
-        out.push(make_border("└", "┴", "┘"));
+        out.push(make_border("└", "┴", "┘", CopySource::TableOuterBorder));
         start
     }
 }

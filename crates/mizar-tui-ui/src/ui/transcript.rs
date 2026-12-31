@@ -12,7 +12,9 @@ use super::chrome::render_inline_pills;
 use super::reading_column;
 use super::tool_card::{build_tool_lines, compute_tool_group_ctx};
 use super::welcome::render_corner_badge;
-use crate::app::{AppState, AssistantRows, ChatItem, ItemRenderKey, NoticeLevel, truncate_display};
+use crate::app::{
+    AppState, AssistantRows, ChatItem, ItemRenderKey, NoticeLevel, TextAnchor, truncate_display,
+};
 use crate::emphasis::EmphasisConfig;
 use crate::markdown::{
     CopySource, MarkdownView, RenderedLine, extend_rendered_lines_reindexed,
@@ -20,7 +22,7 @@ use crate::markdown::{
     wrap_spans_with_bare_links, wrap_styled_spans_rich,
 };
 use crate::reveal::RevealSlot;
-use crate::selection::{LogicalPoint, LogicalRow, SelectionPane, extract_line_slice};
+use crate::selection::{ChatAnchors, LogicalPoint, LogicalRow, SelectionPane, extract_line_slice};
 use crate::theme::Theme;
 use crate::timeline_rail::{
     RAIL_MIN_TERMINAL_WIDTH, RAIL_MIN_TURNS, RAIL_WIDTH, build_timeline_snapshot,
@@ -235,7 +237,7 @@ pub(crate) fn extract_chat_selection(
     sync_item_cache_layout(app, width_usize, has_gutter);
 
     let mut scratch = Buffer::empty(Rect::new(0, 0, width, 1));
-    let mut out = String::new();
+    let mut out = " ".repeat(app.selection.chat_anchors.map_or(0, |a| a.leading_spaces));
     let mut first_emitted = true;
 
     let mut emit_row = |lrow: LogicalRow, rl: &RenderedLine, item: Option<&ChatItem>| {
@@ -264,15 +266,11 @@ pub(crate) fn extract_chat_selection(
                 };
                 crate::markdown::selected_code(row, col_lo, col_hi)
             }
-            CopySource::Rendered | CopySource::Wrapped { .. } => {
-                let col_lo = match rl.copy {
-                    CopySource::Wrapped { prefix, .. }
-                        if rl.soft_wrapped || matches!(item, Some(ChatItem::User { .. })) =>
-                    {
-                        col_lo.max(prefix)
-                    }
-                    _ => col_lo,
-                };
+            CopySource::Rendered
+            | CopySource::TableContinuation
+            | CopySource::TableOuterBorder
+            | CopySource::Wrapped { .. } => {
+                let col_lo = col_lo.max(rl.copy_start(matches!(item, Some(ChatItem::User { .. }))));
                 extract_line_slice(&mut scratch, &rl.line, width, col_lo, col_hi)
             }
         };
@@ -335,6 +333,35 @@ pub(crate) fn extract_chat_selection(
     (!out.trim().is_empty()).then_some(out)
 }
 
+fn capture_anchor(app: &mut AppState, point: LogicalPoint) -> Option<TextAnchor> {
+    let LogicalRow::ChatItem { item, .. } = point.row else {
+        return None;
+    };
+    let generation = app.item_meta.get(item)?.generation;
+    let user = matches!(app.items.get(item)?, ChatItem::User { .. });
+    let capture = |app: &AppState| app.item_cache.capture(point, generation, user);
+    capture(app).or_else(|| {
+        // Copying a long selection can evict its first row from the LRU.
+        let (width, gutter) = app.item_cache.current_columns();
+        if width == 0 {
+            return None;
+        }
+        prepare_item(app, item, width, gutter);
+        capture(app)
+    })
+}
+
+fn resolve_anchor(
+    app: &mut AppState,
+    anchor: TextAnchor,
+    inclusive_end: bool,
+) -> Option<(LogicalPoint, usize)> {
+    let generation = app.item_meta.get(anchor.item)?.generation;
+    let (width, gutter) = app.item_cache.current_columns();
+    prepare_item(app, anchor.item, width, gutter);
+    app.item_cache.resolve(anchor, generation, inclusive_end)
+}
+
 fn reflow_transcript(app: &mut AppState, area: Rect, has_gutter: bool) -> Option<(usize, usize)> {
     let width = usize::from(area.width.max(1));
     let scroll = app.viewport.scroll_from_top;
@@ -356,21 +383,8 @@ fn reflow_transcript(app: &mut AppState, area: Rect, has_gutter: bool) -> Option
                     && (!busy || item + 1 != app.items.len() || line >= stream.stable_rows())
             })
     };
-    let point = old
-        .filter(|&(item, line)| affected(item, line))
-        .and_then(|(item, line)| {
-            cache.reading.map(|(_, anchor)| anchor).or_else(|| {
-                cache.capture(
-                    LogicalPoint {
-                        row: LogicalRow::ChatItem { item, line },
-                        col: 0,
-                    },
-                    app.item_meta.get(item)?.generation,
-                )
-            })
-        });
-    let mut selection = None;
-    if app.selection.pane == Some(SelectionPane::Chat)
+    let reading = old.filter(|&(item, line)| affected(item, line));
+    let endpoints = if app.selection.pane == Some(SelectionPane::Chat)
         && let (Some(a), Some(b)) = (app.selection.anchor, app.selection.focus)
         && let (
             LogicalRow::ChatItem { item: i, line: ai },
@@ -378,39 +392,57 @@ fn reflow_transcript(app: &mut AppState, area: Rect, has_gutter: bool) -> Option
         ) = (a.row, b.row)
         && (resized || (!app.selection.dragging && (affected(i, ai) || affected(j, bj))))
     {
-        let capture = |p, i: usize| cache.capture(p, app.item_meta.get(i)?.generation);
-        selection = capture(a, i).zip(capture(b, j));
-        if selection.is_none() {
-            app.selection.clear();
-        }
-    }
+        Some((a, b))
+    } else {
+        None
+    };
+    let point = reading.and_then(|(item, line)| {
+        app.item_cache
+            .reading
+            .map(|(_, anchor)| anchor)
+            .or_else(|| {
+                capture_anchor(
+                    app,
+                    LogicalPoint {
+                        row: LogicalRow::ChatItem { item, line },
+                        col: 0,
+                    },
+                )
+            })
+    });
+    let selection = endpoints.and_then(|(a, b)| {
+        app.selection.chat_anchors.or_else(|| {
+            Some(ChatAnchors {
+                start: capture_anchor(app, a.min(b))?,
+                end: capture_anchor(app, a.max(b))?,
+                reversed: a > b,
+                leading_spaces: 0,
+            })
+        })
+    });
     sync_item_cache_layout(app, width, has_gutter);
-    if let Some((a, b)) = selection {
-        for item in [a.item, b.item] {
-            measure_row(app, item, width, has_gutter);
-        }
-        let cache = &app.item_cache;
-        let anchor = cache.resolve(a, app.item_meta[a.item].generation);
-        let focus = cache.resolve(b, app.item_meta[b.item].generation);
-        if let Some((a, b)) = anchor.zip(focus) {
-            app.selection.reflow_chat(area, a, b);
+    if endpoints.is_some() {
+        if let Some(mut anchors) = selection
+            && let Some((start, spaces)) = resolve_anchor(app, anchors.start, false)
+            && let Some((end, _)) = resolve_anchor(app, anchors.end, true)
+        {
+            anchors.leading_spaces = spaces;
+            app.selection.reflow_chat(area, anchors, start, end);
         } else {
             app.selection.clear();
         }
     }
     if let Some(anchor) = point
-        && let Some(meta) = app.item_meta.get(anchor.item)
+        && let Some((
+            LogicalPoint {
+                row: LogicalRow::ChatItem { item, line },
+                ..
+            },
+            _,
+        )) = resolve_anchor(app, anchor, false)
     {
-        let generation = meta.generation;
-        measure_row(app, anchor.item, width, has_gutter);
-        if let Some(LogicalPoint {
-            row: LogicalRow::ChatItem { item, line },
-            ..
-        }) = app.item_cache.resolve(anchor, generation)
-        {
-            app.item_cache.reading = Some((scroll, anchor));
-            return Some((item, line));
-        }
+        app.item_cache.reading = Some((scroll, anchor));
+        return Some((item, line));
     }
     old
 }

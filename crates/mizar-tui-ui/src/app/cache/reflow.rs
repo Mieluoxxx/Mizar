@@ -8,6 +8,8 @@ pub(crate) struct TextAnchor {
     generation: u64,
     paragraph: usize,
     offset: usize,
+    user: bool,
+    outer_border: bool,
 }
 
 enum Rows<'a> {
@@ -31,14 +33,29 @@ impl Rows<'_> {
     }
 }
 
-fn metrics(row: &RenderedLine) -> (u16, usize, usize) {
+fn continuation(row: &RenderedLine) -> bool {
+    row.soft_wrapped || matches!(row.copy, CopySource::TableContinuation)
+}
+
+fn outer_border(row: &RenderedLine) -> bool {
+    matches!(row.copy, CopySource::TableOuterBorder)
+}
+
+fn metrics(row: &RenderedLine, user: bool) -> (u16, usize, usize) {
     match row.copy {
-        CopySource::Wrapped { prefix, cells, gap } => (prefix, usize::from(cells), gap),
+        CopySource::Wrapped { prefix, cells, gap } => {
+            let start = row.copy_start(user);
+            (start, usize::from(cells) + usize::from(prefix - start), gap)
+        }
         _ => (0, row.line.width(), 0),
     }
 }
 
 impl TranscriptRenderCache {
+    pub(crate) fn current_columns(&self) -> (usize, bool) {
+        (self.columns.width, self.columns.has_gutter)
+    }
+
     fn rows(&self, item: usize, generation: u64) -> Option<Rows<'_>> {
         if let Some(stream) = &self.stream
             && stream.generation == generation
@@ -49,7 +66,12 @@ impl TranscriptRenderCache {
         Some(Rows::Fixed(&entry.lines))
     }
 
-    pub(crate) fn capture(&self, point: LogicalPoint, generation: u64) -> Option<TextAnchor> {
+    pub(crate) fn capture(
+        &self,
+        point: LogicalPoint,
+        generation: u64,
+        user: bool,
+    ) -> Option<TextAnchor> {
         let LogicalRow::ChatItem { item, line } = point.row else {
             return None;
         };
@@ -58,15 +80,17 @@ impl TranscriptRenderCache {
             return None;
         }
         let mut first = line;
-        while first > 0 && rows.at(first).soft_wrapped {
+        while first > 0 && continuation(rows.at(first)) {
             first -= 1;
         }
-        let paragraph = (0..first).filter(|&i| !rows.at(i).soft_wrapped).count();
-        let (prefix, cells, gap) = metrics(rows.at(line));
+        let paragraph = (0..first)
+            .filter(|&i| !continuation(rows.at(i)) && !outer_border(rows.at(i)))
+            .count();
+        let (prefix, cells, gap) = metrics(rows.at(line), user);
         let mut offset =
             gap + usize::from(point.col.saturating_sub(prefix)).min(cells.saturating_sub(1));
         for i in first..line {
-            let (_, cells, gap) = metrics(rows.at(i));
+            let (_, cells, gap) = metrics(rows.at(i), user);
             offset += gap + cells;
         }
         Some(TextAnchor {
@@ -74,28 +98,54 @@ impl TranscriptRenderCache {
             generation,
             paragraph,
             offset,
+            user,
+            outer_border: outer_border(rows.at(first)),
         })
     }
 
-    pub(crate) fn resolve(&self, anchor: TextAnchor, generation: u64) -> Option<LogicalPoint> {
+    pub(crate) fn resolve(
+        &self,
+        anchor: TextAnchor,
+        generation: u64,
+        inclusive_end: bool,
+    ) -> Option<(LogicalPoint, usize)> {
         if generation != anchor.generation {
             return None;
         }
         let item = anchor.item;
         let rows = self.rows(item, generation)?;
-        let first = (0..rows.len())
-            .filter(|&i| !rows.at(i).soft_wrapped)
-            .nth(anchor.paragraph)?;
+        // The plain table layout omits the two outer borders. Neither border
+        // nor extra cell lines may change the ordinal of the following text.
+        let mut paragraph = 0;
+        let first = (0..rows.len()).find(|&i| {
+            if continuation(rows.at(i)) {
+                return false;
+            }
+            let border = outer_border(rows.at(i));
+            let found = paragraph == anchor.paragraph && (!border || anchor.outer_border);
+            paragraph += usize::from(!border);
+            found
+        })?;
         let mut offset = anchor.offset;
         for line in first..rows.len() {
-            let (prefix, cells, gap) = metrics(rows.at(line));
+            let (prefix, cells, gap) = metrics(rows.at(line), anchor.user);
+            let leading_spaces = gap.saturating_sub(offset);
             offset = offset.saturating_sub(gap);
-            if offset < cells || line + 1 == rows.len() || !rows.at(line + 1).soft_wrapped {
+            let last = line + 1 == rows.len() || !continuation(rows.at(line + 1));
+            // An inclusive end inside a hidden gap belongs before the next word.
+            let before_gap = inclusive_end
+                && offset >= cells
+                && !last
+                && offset < cells + metrics(rows.at(line + 1), anchor.user).2;
+            if offset < cells || last || before_gap {
                 let col = prefix.saturating_add(offset.min(cells.saturating_sub(1)) as u16);
-                return Some(LogicalPoint {
-                    row: LogicalRow::ChatItem { item, line },
-                    col,
-                });
+                return Some((
+                    LogicalPoint {
+                        row: LogicalRow::ChatItem { item, line },
+                        col,
+                    },
+                    leading_spaces,
+                ));
             }
             offset -= cells;
         }

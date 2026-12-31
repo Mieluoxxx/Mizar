@@ -5,7 +5,7 @@ use crate::emphasis::EmphasisConfig;
 use crate::markdown::{RenderedLine, StreamingMarkdown};
 
 mod reflow;
-use reflow::TextAnchor;
+pub(crate) use reflow::TextAnchor;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemRenderKey {
