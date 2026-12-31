@@ -79,11 +79,24 @@ impl AppState {
         session_id: impl Into<String>,
         session_title: Option<String>,
     ) {
-        self.session_id = session_id.into();
+        self.reset_session(session_id.into(), session_title);
+        self.push_startup_notice(
+            NoticeLevel::Info,
+            ui_format!(
+                "已开启新会话 ({})",
+                "New session ({})",
+                short_id(&self.session_id)
+            ),
+        );
+    }
+
+    fn reset_session(&mut self, session_id: String, session_title: Option<String>) {
+        self.session_id = session_id;
         self.session_title = session_title;
         self.pending_settings_model_pick = None;
         self.overlay.resolve_all_approvals(ApprovalDecision::Deny);
         self.items.clear();
+        self.welcome_notice_count = 0;
         self.draft = StepDraft::default();
         self.tool_extras.clear();
         self.item_cache.clear();
@@ -114,20 +127,10 @@ impl AppState {
         self.last_step_outcome = None;
         self.last_program_status = None;
         self.refresh_context_breakdown();
-        self.push_notice(
-            NoticeLevel::Info,
-            ui_format!(
-                "已开启新会话 ({})",
-                "New session ({})",
-                short_id(&self.session_id)
-            ),
-        );
     }
 
     pub fn restore_session_view(&mut self, view: SessionViewData) {
-        self.reset_for_new_session(view.session_id, view.session_title);
-        self.items.clear();
-        self.item_meta.clear();
+        self.reset_session(view.session_id, view.session_title);
         self.metrics.total_usage = view.total_usage;
         self.metrics.last_prompt_tokens = view.last_prompt_tokens;
 

@@ -62,8 +62,7 @@ pub struct TranscriptRenderCache {
     heights: HashMap<usize, (ItemRenderKey, usize)>,
     entries: HashMap<usize, (CachedItemLines, u64)>,
     pub(crate) stream: Option<AssistantRows>,
-    pub(crate) welcome_rows: usize,
-    layout: Option<(usize, EmphasisConfig, bool, bool)>,
+    layout: Option<(usize, EmphasisConfig, bool, bool, bool)>,
     sums: Vec<usize>,
     clock: u64,
 }
@@ -87,9 +86,8 @@ impl TranscriptRenderCache {
     }
 
     pub(crate) fn anchor(&self, scroll: usize) -> Option<(usize, usize)> {
-        let row = scroll.checked_sub(self.welcome_rows)?;
-        let i = self.item_at(row);
-        (i < self.measured_end()).then(|| (i, row - self.top(i)))
+        let i = self.item_at(scroll);
+        (i < self.measured_end()).then(|| (i, scroll - self.top(i)))
     }
 
     pub(crate) fn invalidate_layout(&mut self) {
@@ -109,8 +107,9 @@ impl TranscriptRenderCache {
         emphasis: EmphasisConfig,
         thinking: bool,
         expanded: bool,
+        has_gutter: bool,
     ) {
-        let layout = (width, emphasis, thinking, expanded);
+        let layout = (width, emphasis, thinking, expanded, has_gutter);
         if self.layout != Some(layout) {
             self.clear();
             self.layout = Some(layout);

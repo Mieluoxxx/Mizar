@@ -319,6 +319,13 @@ impl TaskPanel {
                 width as usize,
                 Style::default().fg(theme.text),
             );
+            if let Some(cell) = buf.cell_mut((x, body.y + 1)) {
+                cell.set_style(
+                    Style::default()
+                        .fg(theme.text)
+                        .add_modifier(Modifier::REVERSED),
+                );
+            }
             frame.set_cursor_position((x, body.y + 1));
             hint = ui_text("Enter 确认 · Esc 取消", "Enter Submit · Esc Cancel").to_owned();
         } else if self.detail

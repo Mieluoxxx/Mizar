@@ -116,7 +116,6 @@ impl ActionCtx<'_> {
         }
         self.app.provider = Some(provider);
         self.app.model = model;
-        self.app.revisions.bump_welcome();
         Ok(())
     }
 

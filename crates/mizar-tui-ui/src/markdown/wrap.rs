@@ -9,7 +9,7 @@ use crate::hyperlink::LineLink;
 
 use super::inline::is_cjk_char;
 use super::math::InlineFormula;
-use super::{LinkMeta, RenderedLine, RichSpan};
+use super::{CopySource, LinkMeta, RenderedLine, RichSpan};
 
 // Mirror Buffer::set_stringn so wrap points and image/link columns agree
 // with the terminal cells occupied by joined emoji and combining marks.
@@ -343,6 +343,7 @@ struct WrapLineBuilder<'a> {
     formulas: Vec<InlineFormula>,
     cur_col: usize,
     is_first: bool,
+    copy: CopySource,
     has_content: bool,
     pending_space: Vec<Piece<'a>>,
     pending_space_w: usize,
@@ -358,6 +359,7 @@ impl<'a> WrapLineBuilder<'a> {
             formulas: Vec::new(),
             cur_col: 0,
             is_first: true,
+            copy: CopySource::Rendered,
             has_content: false,
             pending_space: Vec::new(),
             pending_space_w: 0,
@@ -377,12 +379,18 @@ impl<'a> WrapLineBuilder<'a> {
     fn flush(&mut self) {
         self.lines.push(RenderedLine {
             diagram: None,
-            copy: Default::default(),
+            copy: std::mem::take(&mut self.copy),
             line: Line::from(std::mem::take(&mut self.cur_spans)),
             soft_wrapped: !self.is_first,
             links: std::mem::take(&mut self.cur_links),
             formulas: std::mem::take(&mut self.formulas),
         });
+        // Only TokenKind::Space is deferred, so its width is the exact
+        // number of source spaces hidden between the two display rows.
+        if self.pending_space_w > 0 {
+            self.copy = CopySource::AfterSpaces(self.pending_space_w);
+            self.clear_space();
+        }
         self.is_first = false;
         self.cur_col = 0;
         self.has_content = false;
@@ -427,7 +435,7 @@ impl<'a> WrapLineBuilder<'a> {
         }
         self.lines.push(RenderedLine {
             diagram: None,
-            copy: Default::default(),
+            copy: self.copy,
             line: Line::from(self.cur_spans),
             soft_wrapped: !self.is_first,
             links: self.cur_links,
@@ -462,12 +470,10 @@ pub(super) fn wrap_rich_spans_with_prefixes(
             b.flush_space();
             b.push_pieces(pieces, aw);
         } else if aw <= avail_w && (b.has_content || b.cur_col > 0) {
-            b.clear_space();
             b.flush();
             b.push_pieces(pieces, aw);
         } else {
             if b.has_content {
-                b.clear_space();
                 b.flush();
             } else if b.cur_col + b.pending_space_w <= width {
                 b.flush_space();

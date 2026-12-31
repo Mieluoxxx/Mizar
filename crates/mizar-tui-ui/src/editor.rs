@@ -97,10 +97,19 @@ impl<'a> InputLayoutView<'a> {
         self.rows.len() + usize::from(self.extra)
     }
 
-    pub fn line(&self, mut idx: usize) -> Option<&'a str> {
+    pub fn line(&self, idx: usize) -> Option<&'a str> {
+        self.line_range(idx).map(|r| &self.text[r])
+    }
+
+    pub(crate) fn is_soft_wrap(&self, idx: usize) -> bool {
+        self.line_range(idx)
+            .is_some_and(|r| r.start > 0 && self.text.as_bytes()[r.start - 1] != b'\n')
+    }
+
+    fn line_range(&self, mut idx: usize) -> Option<Range<usize>> {
         if let Some((row, at)) = self.split {
             if idx == row {
-                return Some(&self.text[self.rows[row].start..at]);
+                return Some(self.rows[row].start..at);
             }
             if idx == row + 1 {
                 let end = if self.extra {
@@ -108,13 +117,13 @@ impl<'a> InputLayoutView<'a> {
                 } else {
                     self.rows[row + 1].end
                 };
-                return Some(&self.text[at..end]);
+                return Some(at..end);
             }
             if idx > row && self.extra {
                 idx -= 1;
             }
         }
-        self.rows.get(idx).map(|r| &self.text[r.clone()])
+        self.rows.get(idx).cloned()
     }
 }
 

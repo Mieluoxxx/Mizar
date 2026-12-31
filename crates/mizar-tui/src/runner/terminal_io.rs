@@ -150,10 +150,13 @@ impl ManagedTerminal {
     pub(super) fn draw_synced(&mut self, app: &mut AppState) -> io::Result<()> {
         let writer = self.terminal.backend_mut().writer_mut();
         let enhanced = !is_linux_console();
+        // 欢迎屏星空动画期间不发 DEC 2026 同步开关，避免终端反复重绘中文 IME 预编辑浮层；
+        // FrameWriter 已缓冲整帧并在末尾原子 write_all 写出。
+        let use_sync = enhanced && !app.is_welcome_screen();
         if self.session.query_colors.take() && enhanced {
             writer.write_all(QUERY_TERMINAL_COLORS.as_bytes())?;
         }
-        if enhanced {
+        if use_sync {
             writer.write_all(BEGIN_SYNCHRONIZED_OUTPUT.as_bytes())?;
         }
         if self.needs_clear {
@@ -194,7 +197,7 @@ impl ManagedTerminal {
 
         let writer = self.terminal.backend_mut().writer_mut();
         writer.defer_flush = false;
-        if enhanced {
+        if use_sync {
             writer.write_all(END_SYNCHRONIZED_OUTPUT.as_bytes())?;
         }
         let end_res = writer.flush();

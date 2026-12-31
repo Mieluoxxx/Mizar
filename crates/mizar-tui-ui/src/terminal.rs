@@ -662,14 +662,15 @@ impl TerminalGuard {
     fn apply_terminal_modes(&mut self, mouse_capture: bool) -> io::Result<()> {
         if is_linux_console() {
             self.modes_active = true;
-            self.terminal.write_all(b"\x1b[0m\x1b[2J\x1b[H")?;
+            self.terminal.write_all(b"\x1b[0m\x1b[2J\x1b[H\x1b[?25l")?;
             return self.terminal.flush();
         }
         let out = &mut self.terminal;
         write!(
             out,
-            "{}",
-            private_mode(DecPrivateModeCode::ClearAndEnableAlternateScreen, true)
+            "{}{}",
+            private_mode(DecPrivateModeCode::ClearAndEnableAlternateScreen, true),
+            private_mode(DecPrivateModeCode::ShowCursor, false)
         )?;
         out.write_all(b"\x1b[0m\x1b[2J\x1b[H")?;
         write_mouse_modes(out, mouse_capture)?;

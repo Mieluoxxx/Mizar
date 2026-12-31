@@ -56,7 +56,6 @@ pub enum RailHit {
 
 pub fn build_timeline_snapshot(
     turns: &[usize],
-    welcome_height: usize,
     scroll_top: usize,
     max_scroll: usize,
     first_below: usize,
@@ -67,7 +66,7 @@ pub fn build_timeline_snapshot(
     }
     let next = turns.partition_point(|&idx| idx < first_below);
     let active = next.saturating_sub(1);
-    let pinned = welcome_height + item_top(turns[active]) < scroll_top;
+    let pinned = item_top(turns[active]) < scroll_top;
     TimelineSnapshot {
         count: turns.len(),
         targets: Vec::new(),
@@ -76,7 +75,7 @@ pub fn build_timeline_snapshot(
         up_idx: active.checked_sub(1).or_else(|| pinned.then_some(0)),
         down_idx: turns
             .get(next)
-            .filter(|&&idx| welcome_height + item_top(idx) <= max_scroll)
+            .filter(|&&idx| item_top(idx) <= max_scroll)
             .map(|_| next),
     }
 }

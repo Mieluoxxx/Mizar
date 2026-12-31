@@ -37,7 +37,6 @@ pub struct CellPoint {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LogicalRow {
-    ChatWelcome(usize),
     ChatItem { item: usize, line: usize },
     SidePanel(usize),
     Screen(u16),
@@ -69,6 +68,7 @@ pub struct SelectableRowSpan {
 pub struct SelectionGeometry {
     pub chat_rect: Option<Rect>,
     pub chat_sticky_rows: u16,
+    pub chat_has_gutter: bool,
     pub side_panel_rect: Option<Rect>,
     pub side_panel_body_rect: Option<Rect>,
     pub side_panel_max_scroll: usize,
@@ -80,6 +80,7 @@ impl SelectionGeometry {
     pub fn clear(&mut self) {
         self.chat_rect = None;
         self.chat_sticky_rows = 0;
+        self.chat_has_gutter = false;
         self.side_panel_rect = None;
         self.side_panel_body_rect = None;
         self.side_panel_max_scroll = 0;
@@ -96,7 +97,9 @@ impl SelectionGeometry {
         col_end: u16,
         soft_wrapped: bool,
     ) {
-        if col_end > col_start {
+        // Empty input rows represent real newlines or the cursor just past a
+        // full-width line. Keep their geometry without copying a padding cell.
+        if col_end > col_start || (pane == SelectionPane::Input && col_end == col_start) {
             self.rows.push(SelectableRowSpan {
                 pane,
                 row,
@@ -794,7 +797,7 @@ pub(crate) fn extract_row_slice_from_buffer(
         }
         col = col.saturating_add(step);
     }
-    line_str.replace('\u{00a0}', " ").trim_end().to_string()
+    line_str.replace('\u{00a0}', " ")
 }
 
 pub(crate) fn extract_line_slice(
@@ -816,6 +819,8 @@ pub(crate) fn extract_line_slice(
         return String::new();
     }
     extract_row_slice_from_buffer(scratch, 0, c_start, c_end)
+        .trim_end()
+        .to_owned()
 }
 
 pub fn extract_selected_text(
@@ -846,15 +851,23 @@ pub fn extract_selected_text(
         } else {
             row_max_c
         };
-        if c_end < c_start {
+        let empty = meta.col_start == meta.col_end;
+        if !empty && c_end < c_start {
             continue;
         }
 
-        let clean = extract_row_slice_from_buffer(buf, meta.row, c_start, c_end);
         if !first_emitted && !meta.soft_wrapped {
             out.push('\n');
         }
-        out.push_str(&clean);
+        if !empty {
+            let clean = extract_row_slice_from_buffer(buf, meta.row, c_start, c_end);
+            // Input spans stop at the actual text, including spaces at a wrap.
+            out.push_str(if pane == SelectionPane::Input {
+                &clean
+            } else {
+                clean.trim_end()
+            });
+        }
         first_emitted = false;
     }
 

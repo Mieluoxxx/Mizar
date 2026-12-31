@@ -51,15 +51,6 @@ pub fn turn_end_program_status(reason: &UiTurnEndReason) -> (ProgramStatusState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LaunchpadQuickAction {
-    ModelPicker,
-    ThemePicker,
-    SkillPicker,
-    TrajectoryScene,
-    ToggleSidePanel,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingSettingsModelPick {
     pub setting_key: String,
     pub items: Vec<SettingEntry>,
@@ -148,7 +139,6 @@ pub struct FrameGeometry {
     pub schedule_rect: Option<Rect>,
     pub selection_geom: SelectionGeometry,
     pub(crate) diagram_hits: Vec<(Rect, usize, crate::markdown::DiagramHeader)>,
-    pub launchpad_hit_rects: Vec<(LaunchpadQuickAction, Rect)>,
     pub link_map: std::sync::Arc<ScreenLinkMap>,
     pub hovered_link_group: Option<u64>,
     pub rail_geo: Option<RailGeometry>,
@@ -165,7 +155,6 @@ impl Default for FrameGeometry {
             agents_rect: None,
             schedule_rect: None,
             selection_geom: SelectionGeometry::default(),
-            launchpad_hit_rects: Vec::new(),
             diagram_hits: Vec::new(),
             link_map: Default::default(),
             hovered_link_group: None,
@@ -185,7 +174,6 @@ impl FrameGeometry {
         self.agents_rect = None;
         self.schedule_rect = None;
         self.selection_geom.clear();
-        self.launchpad_hit_rects.clear();
         self.diagram_hits.clear();
         if let Some(map) = std::sync::Arc::get_mut(&mut self.link_map) {
             map.clear();
@@ -297,6 +285,7 @@ pub struct MetricsState {
     pub tps_history: Vec<f64>,
     pub spinner_tick: usize,
     pub reveal: RevealController,
+    pub visual_origin: Instant,
     pub effort_ignition_at: Option<Instant>,
     pub flash_toast: Option<(String, Instant)>,
 }
@@ -314,6 +303,7 @@ impl Default for MetricsState {
             tps_history: Vec::new(),
             spinner_tick: 0,
             reveal: RevealController::new(true),
+            visual_origin: Instant::now(),
             effort_ignition_at: None,
             flash_toast: None,
         }
@@ -364,7 +354,6 @@ pub struct RevisionCounters {
     pub workspace: u64,
     pub skills: u64,
     pub approval: u64,
-    pub welcome: u64,
 }
 
 impl RevisionCounters {
@@ -373,10 +362,5 @@ impl RevisionCounters {
         self.workspace = self.workspace.wrapping_add(1);
         self.skills = self.skills.wrapping_add(1);
         self.approval = self.approval.wrapping_add(1);
-        self.welcome = self.welcome.wrapping_add(1);
-    }
-
-    pub fn bump_welcome(&mut self) {
-        self.welcome = self.welcome.wrapping_add(1);
     }
 }

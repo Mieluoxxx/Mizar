@@ -411,10 +411,38 @@ fn render_anchored_list(
     theme: &Theme,
     state: &mut OverlayGeometry,
 ) {
-    let box_h = (rows.len().clamp(1, max_rows) + 2) as u16;
-    let y = anchor_area.y.saturating_sub(box_h);
-    let x = anchor_area.x.min(full_area.width.saturating_sub(box_w));
-    let rect = Rect::new(x, y, box_w, box_h.min(anchor_area.y.max(3)));
+    let desired_h = (rows.len().clamp(1, max_rows) + 2) as u16;
+    let space_above = anchor_area.y.saturating_sub(full_area.y);
+    let bottom_limit = full_area.bottom().saturating_sub(1);
+    let space_below = bottom_limit.saturating_sub(anchor_area.bottom());
+
+    // 欢迎屏居中输入区（偏画布中上部）优先在输入下方展开，工作区底部输入优先在上方展开。
+    let prefer_below = space_below >= desired_h.min(5)
+        && anchor_area.y < full_area.y.saturating_add(full_area.height * 60 / 100);
+    let (y, box_h) = if prefer_below {
+        let gap = u16::from(space_below > desired_h);
+        let h = desired_h.min(space_below.saturating_sub(gap)).max(3);
+        (anchor_area.bottom().saturating_add(gap), h)
+    } else if space_above >= 3 || space_above >= space_below {
+        let h = desired_h.min(space_above.max(3));
+        (anchor_area.y.saturating_sub(h), h)
+    } else {
+        let h = desired_h.min(space_below.max(3));
+        (anchor_area.bottom(), h)
+    };
+
+    let clamped_w = box_w.min(full_area.width);
+    let x = if prefer_below {
+        let center_x = anchor_area.x.saturating_add(anchor_area.width / 2);
+        center_x
+            .saturating_sub(clamped_w / 2)
+            .clamp(full_area.x, full_area.right().saturating_sub(clamped_w))
+    } else {
+        anchor_area
+            .x
+            .clamp(full_area.x, full_area.right().saturating_sub(clamped_w))
+    };
+    let rect = Rect::new(x, y, clamped_w, box_h);
     draw_list_box(
         frame,
         rect,

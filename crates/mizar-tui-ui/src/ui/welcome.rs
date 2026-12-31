@@ -1,427 +1,172 @@
-use mizar_client_core::ui_text;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::{color_to_rgb8, effort_color, format_effort_label};
-use crate::app::{AppState, LaunchpadQuickAction, short_id, truncate_display};
+use crate::app::{AppState, ChatItem, NoticeLevel, truncate_display};
 use crate::editor::display_width;
-use crate::markdown::{RenderedLine, wrap_styled_spans_rich};
-use crate::theme::{Theme, mix_oklab};
 
-pub(super) struct WelcomeChipSpan {
-    pub action: LaunchpadQuickAction,
-    pub x_offset: u16,
-    pub width: u16,
-}
+use super::chrome::render_welcome_composer;
+use super::starfield::{SafeRect, SafeZone, StarfieldMask};
+use super::thumb_strip_layout;
 
-pub(super) struct WelcomeSection {
-    pub lines: Vec<RenderedLine>,
-    pub chips_line_idx: Option<usize>,
-    pub chip_spans: Vec<WelcomeChipSpan>,
-}
-
-pub(crate) struct WelcomeCache {
-    layout: (
-        usize,
-        usize,
-        u64,
-        Option<mizar_llm_types::ReasoningEffort>,
-        crate::app::ApprovalMode,
-    ),
-    section: std::sync::Arc<WelcomeSection>,
-}
-
-pub(super) fn cached_welcome_section(
+pub(super) fn render_welcome_scene(
+    frame: &mut Frame<'_>,
+    area: Rect,
     app: &mut AppState,
-    width: usize,
-    height: usize,
-) -> std::sync::Arc<WelcomeSection> {
-    let layout = (
-        width,
-        height,
-        app.revisions.welcome,
-        app.reasoning_effort,
-        app.approval_mode,
-    );
-    if let Some(cache) = &app.welcome
-        && cache.layout == layout
-    {
-        return cache.section.clone();
-    }
-    let section = std::sync::Arc::new(build_welcome_section(app, width, height));
-    app.welcome = Some(WelcomeCache {
-        layout,
-        section: section.clone(),
-    });
-    section
-}
-
-pub(super) fn build_welcome_section(app: &AppState, width: usize, height: usize) -> WelcomeSection {
-    let theme = &app.theme;
-    let model_label = app.active_model_label();
-    let effort_str = format_effort_label(app.reasoning_effort);
-    let effort_col = effort_color(theme, app.reasoning_effort);
-
-    if height < 7 || width < 36 {
-        let mut lines = wrap_styled_spans_rich(
-            vec![
-                Span::styled(
-                    "Mizar",
-                    Style::default()
-                        .fg(theme.accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" "),
-                Span::styled(
-                    truncate_display(&model_label, width.saturating_sub(2)),
-                    Style::default().fg(theme.text),
-                ),
-            ],
-            None,
-            None,
-            width.max(1),
-        );
-        lines.push(RenderedLine::hard(Line::from(Span::styled(
-            truncate_display(&model_label, width),
-            Style::default().fg(theme.success),
-        ))));
-        lines.push(RenderedLine::hard(Line::from(Span::styled(
-            truncate_display(&app.workspace.display().to_string(), width),
-            Style::default().fg(theme.text_muted),
-        ))));
-        return WelcomeSection {
-            lines,
-            chips_line_idx: None,
-            chip_spans: Vec::new(),
-        };
+) -> (Rect, Option<(Rect, u16)>) {
+    if area.width < 4 || area.height < 3 {
+        return (area, None);
     }
 
-    let ws_str = truncate_display(
-        &app.workspace.display().to_string(),
-        width.saturating_sub(14),
-    );
-    let rule_w = width.saturating_sub(4).min(64);
-    let sep = "─".repeat(rule_w);
+    let lane_w = ((usize::from(area.width) * 70) / 100)
+        .clamp(20, 64)
+        .min(usize::from(area.width.saturating_sub(2)).max(1)) as u16;
 
-    let mut lines: Vec<RenderedLine> = Vec::new();
-    let show_banner = width >= 46 && height >= 16;
-    let top_pad = if show_banner {
-        if height >= 20 {
-            2
-        } else if height >= 18 {
-            1
-        } else {
-            0
-        }
-    } else if height >= 14 {
-        2
+    let has_images = app.input.has_images();
+    let max_comp_h = (area.height / 2).clamp(1, 10);
+    let probe_lines = app.input.layout_cached(lane_w).line_count();
+    let (thumb_gap, thumb_inner_h) = thumb_strip_layout(has_images, probe_lines, max_comp_h);
+    let thumb_total_h = if thumb_inner_h > 0 {
+        thumb_gap + thumb_inner_h + 2
     } else {
         0
     };
-    for _ in 0..top_pad {
-        lines.push(RenderedLine::hard(Line::raw("")));
-    }
 
-    if show_banner {
-        let mut banner = Vec::with_capacity(WELCOME_ASCII_LOGO.len());
-        append_welcome_banner(&mut banner, theme);
-        lines.extend(banner.into_iter().map(RenderedLine::hard));
-    }
+    // 始终使用固定居中槽位宽度，避免打字或中文 IME 预编辑时整行左右跳动与折行抽搐。
+    let text_cap = if thumb_total_h > 0 { 4 } else { 6 };
+    let text_rows = (probe_lines.clamp(1, text_cap) as u16)
+        .min(max_comp_h.saturating_sub(thumb_total_h).max(1));
+    let comp_h = (text_rows + thumb_total_h).min(area.height.saturating_sub(2).max(1));
+    let anchor_off = (u32::from(area.height) * 45 / 100) as u16;
+    let anchor_y = area.y.saturating_add(anchor_off);
+    let comp_y = anchor_y.saturating_sub(comp_h / 2).clamp(
+        area.y.saturating_add(1),
+        area.bottom().saturating_sub(comp_h + 1).max(area.y),
+    );
+    let comp_x = area.x + area.width.saturating_sub(lane_w) / 2;
+    let composer_rect = Rect::new(comp_x, comp_y, lane_w, comp_h);
 
-    lines.push(RenderedLine::hard(Line::from(vec![
-        Span::raw("  "),
+    let safe_zone = SafeZone {
+        center_x: f32::from(composer_rect.x) + f32::from(composer_rect.width) * 0.5,
+        center_y: f32::from(composer_rect.y) + f32::from(composer_rect.height) * 0.5,
+        radius_x: (f32::from(composer_rect.width) * 0.5 + 6.0).max(14.0),
+        radius_y: (f32::from(composer_rect.height) * 0.5 + 3.0).max(4.0),
+    };
+    let popup_mask = if app.overlay.is_open() {
+        app.overlay
+            .last_box()
+            .map(|r| SafeRect::around(r, 2.0, 1.0, 4.0, 2.0))
+    } else {
+        None
+    };
+
+    let badge_mask = corner_badge_rect(area).map(|r| SafeRect::around(r, 2.0, 0.5, 4.0, 1.5));
+
+    let elapsed_secs = app
+        .needs_starfield_animation()
+        .then(|| app.metrics.visual_origin.elapsed().as_secs_f32());
+    let theme = app.theme.clone();
+    app.starfield.render_welcome(
+        frame.buffer_mut(),
+        area,
+        elapsed_secs,
+        StarfieldMask {
+            zone: safe_zone,
+            popup: popup_mask,
+            badge: badge_mask,
+        },
+        &theme,
+    );
+
+    render_corner_badge(frame, area, &app.theme);
+    render_welcome_notice(frame, area, app);
+
+    let thumb_strip = render_welcome_composer(frame, composer_rect, thumb_gap, thumb_inner_h, app);
+
+    (composer_rect, thumb_strip)
+}
+
+fn corner_badge_rect(area: Rect) -> Option<Rect> {
+    if area.width < 14 || area.height < 2 {
+        return None;
+    }
+    let badge_w =
+        display_width("Mizar") + display_width(&format!(" (v{})", crate::current_version()));
+    let right_pad = if area.width >= 24 { 2 } else { 1 };
+    if badge_w + right_pad >= usize::from(area.width) {
+        return None;
+    }
+    let x = area.right().saturating_sub((badge_w + right_pad) as u16);
+    Some(Rect::new(x, area.y, badge_w as u16, 1))
+}
+
+pub(super) fn render_corner_badge(frame: &mut Frame<'_>, area: Rect, theme: &crate::theme::Theme) {
+    let Some(rect) = corner_badge_rect(area) else {
+        return;
+    };
+    let version = crate::current_version();
+    let spans = vec![
         Span::styled(
-            "◆ Mizar",
+            "Mizar",
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled("  ·  ", Style::default().fg(theme.text_dim)),
         Span::styled(
-            format!("theme: {}", theme.id),
-            Style::default().fg(theme.text_muted),
-        ),
-    ])));
-    lines.push(RenderedLine::hard(Line::from(Span::styled(
-        format!("  {sep}"),
-        Style::default().fg(theme.border),
-    ))));
-    lines.push(RenderedLine::hard(Line::from(vec![
-        Span::styled(
-            ui_text("  工作区  ", "  Project "),
+            format!(" (v{version})"),
             Style::default().fg(theme.text_dim),
         ),
-        Span::styled(ws_str, Style::default().fg(theme.text)),
-    ])));
-    push_welcome_wrapped(
-        &mut lines,
-        Span::styled(
-            ui_text("  模型    ", "  Model   "),
-            Style::default().fg(theme.text_dim),
-        ),
-        vec![
-            Span::styled(
-                model_label,
-                Style::default()
-                    .fg(theme.success)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                format!("[effort: {effort_str}]"),
-                Style::default().fg(effort_col),
-            ),
-        ],
-        width,
-    );
-    let mut session_spans = vec![Span::styled(
-        short_id(&app.session_id).to_string(),
-        Style::default().fg(theme.text_muted),
-    )];
-    if let Some(title) = app
-        .session_title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        session_spans.push(Span::styled(" · ", Style::default().fg(theme.border)));
-        session_spans.push(Span::styled(
-            truncate_display(title, width.saturating_sub(36).max(16)),
-            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-        ));
-    }
-    session_spans.push(Span::raw("   "));
-    session_spans.push(Span::styled(
-        format!("approval: {}", app.approval_mode.as_str()),
-        Style::default().fg(theme.text_dim),
-    ));
-    push_welcome_wrapped(
-        &mut lines,
-        Span::styled(
-            ui_text("  会话    ", "  Session "),
-            Style::default().fg(theme.text_dim),
-        ),
-        session_spans,
-        width,
-    );
-    lines.push(RenderedLine::hard(Line::raw("")));
-    let mut row1_items = vec![
-        ("Enter", ui_text("发送/排队", "Send/queue")),
-        ("Shift+Tab", ui_text("思考", "Effort")),
-        ("Ctrl+L", ui_text("模型", "Model")),
     ];
-    if app.features.side_panel {
-        row1_items.push(("Ctrl+B", ui_text("侧栏", "Panel")));
-    }
-    push_welcome_wrapped(
-        &mut lines,
-        Span::styled(
-            ui_text("  操作    ", "  Keys    "),
-            Style::default().fg(theme.text_dim),
-        ),
-        build_shortcut_spans(&row1_items, theme),
-        width,
-    );
-    let mut row2_items = vec![
-        ("Esc", ui_text("暂停", "Stop")),
-        ("/", ui_text("命令", "Command")),
-        ("@", ui_text("文件", "File")),
-    ];
-    if app.features.trajectory_view {
-        row2_items.push(("Ctrl+T", ui_text("轨迹", "Trace")));
-    }
-    row2_items.push(("?", ui_text("帮助", "Help")));
-    push_welcome_wrapped(
-        &mut lines,
-        Span::raw("          "),
-        build_shortcut_spans(&row2_items, theme),
-        width,
-    );
-
-    let mut chips_line_idx = None;
-    let mut chip_spans_meta = Vec::new();
-    if height >= 12 && width >= 56 && lines.len() + 1 < height {
-        let mut actions = vec![
-            (
-                ui_text(" [模型] ", " [Model] "),
-                LaunchpadQuickAction::ModelPicker,
-            ),
-            (
-                ui_text(" [主题] ", " [Theme] "),
-                LaunchpadQuickAction::ThemePicker,
-            ),
-            (
-                ui_text(" [技能] ", " [Skills] "),
-                LaunchpadQuickAction::SkillPicker,
-            ),
-        ];
-        if app.features.trajectory_view {
-            actions.push((
-                ui_text(" [轨迹] ", " [Trace] "),
-                LaunchpadQuickAction::TrajectoryScene,
-            ));
-        }
-        if app.features.side_panel {
-            actions.push((
-                ui_text(" [侧栏] ", " [Panel] "),
-                LaunchpadQuickAction::ToggleSidePanel,
-            ));
-        }
-        lines.push(RenderedLine::hard(Line::raw("")));
-        chips_line_idx = Some(lines.len());
-        let mut chip_spans = vec![Span::styled(
-            ui_text("  快捷    ", "  Quick   "),
-            Style::default().fg(theme.text_dim),
-        )];
-        let mut x_off: u16 = 10;
-        for (label, qa) in actions {
-            let w = display_width(label) as u16;
-            if (x_off as usize) + (w as usize) < width {
-                chip_spans_meta.push(WelcomeChipSpan {
-                    action: qa,
-                    x_offset: x_off,
-                    width: w,
-                });
-                chip_spans.push(Span::styled(
-                    label,
-                    Style::default()
-                        .fg(theme.accent)
-                        .bg(theme.card_bg)
-                        .add_modifier(Modifier::BOLD),
-                ));
-                chip_spans.push(Span::raw(" "));
-                x_off += w + 1;
-            }
-        }
-        lines.push(RenderedLine::hard(Line::from(chip_spans)));
-    }
-
-    WelcomeSection {
-        lines,
-        chips_line_idx,
-        chip_spans: chip_spans_meta,
-    }
+    frame
+        .buffer_mut()
+        .set_line(rect.x, rect.y, &Line::from(spans), rect.width);
 }
 
-fn build_shortcut_spans(items: &[(&str, &str)], theme: &Theme) -> Vec<Span<'static>> {
-    let key_style = Style::default()
-        .fg(theme.accent)
-        .add_modifier(Modifier::BOLD);
-    let desc_style = Style::default().fg(theme.text_muted);
-    let mut spans = Vec::with_capacity(items.len() * 2);
-    for (idx, &(key, desc)) in items.iter().enumerate() {
-        spans.push(Span::styled(key.to_string(), key_style));
-        let suffix = if idx + 1 < items.len() {
-            format!(" {desc}  ·  ")
-        } else {
-            format!(" {desc}")
-        };
-        spans.push(Span::styled(suffix, desc_style));
-    }
-    spans
-}
-
-fn push_welcome_wrapped(
-    lines: &mut Vec<RenderedLine>,
-    prefix_first: Span<'static>,
-    spans: Vec<Span<'static>>,
-    width: usize,
-) {
-    lines.extend(wrap_styled_spans_rich(
-        spans,
-        Some(prefix_first),
-        Some(Span::raw("          ")),
-        width,
-    ));
-}
-
-const WELCOME_ASCII_LOGO: [&str; 6] = [
-    "███╗   ███╗ ██╗ ███████╗  █████╗  ██████╗",
-    "████╗ ████║ ██║ ╚══███╔╝ ██╔══██╗ ██╔══██╗",
-    "██╔████╔██║ ██║   ███╔╝  ███████║ ██████╔╝",
-    "██║╚██╔╝██║ ██║  ███╔╝   ██╔══██║ ██╔══██╗",
-    "██║ ╚═╝ ██║ ██║ ███████╗ ██║  ██║ ██║  ██║",
-    "╚═╝     ╚═╝ ╚═╝ ╚══════╝ ╚═╝  ╚═╝ ╚═╝  ╚═╝",
-];
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BannerGlyphKind {
-    Face,
-    Shadow,
-    Space,
-}
-
-fn classify_banner_char(ch: char) -> BannerGlyphKind {
-    match ch {
-        '█' => BannerGlyphKind::Face,
-        ' ' => BannerGlyphKind::Space,
-        _ => BannerGlyphKind::Shadow,
-    }
-}
-
-fn welcome_banner_face_color(theme: &Theme, row_idx: usize, total_rows: usize) -> Color {
-    if !theme.truecolor {
-        return theme.accent;
-    }
-    match (color_to_rgb8(theme.link), color_to_rgb8(theme.accent)) {
-        (Some(top), Some(bottom)) => {
-            let denom = total_rows.saturating_sub(1).max(1) as f64;
-            let t = row_idx as f64 / denom;
-            mix_oklab(top, bottom, t).to_color()
-        }
-        _ => theme.accent,
-    }
-}
-
-fn push_banner_run(
-    spans: &mut Vec<Span<'static>>,
-    kind: BannerGlyphKind,
-    text: String,
-    face_style: Style,
-    shadow_style: Style,
-) {
-    if text.is_empty() {
+fn render_welcome_notice(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
+    if area.width < 24 || area.height < 3 {
         return;
     }
-    let span = match kind {
-        BannerGlyphKind::Face => Span::styled(text, face_style),
-        BannerGlyphKind::Shadow => Span::styled(text, shadow_style),
-        BannerGlyphKind::Space => Span::raw(text),
-    };
-    spans.push(span);
-}
-
-fn append_welcome_banner(lines: &mut Vec<Line<'_>>, theme: &Theme) {
-    let face_base = Style::default().add_modifier(Modifier::BOLD);
-    let shadow_style = Style::default().fg(theme.accent_soft);
-    let total_rows = WELCOME_ASCII_LOGO.len();
-
-    for (row_idx, raw_row) in WELCOME_ASCII_LOGO.iter().enumerate() {
-        let face_style = face_base.fg(welcome_banner_face_color(theme, row_idx, total_rows));
-        let mut spans = vec![Span::raw("  ")];
-        let mut cur_kind: Option<BannerGlyphKind> = None;
-        let mut buf = String::new();
-
-        for ch in raw_row.chars() {
-            let kind = classify_banner_char(ch);
-            if cur_kind != Some(kind) {
-                if let Some(prev_kind) = cur_kind {
-                    push_banner_run(
-                        &mut spans,
-                        prev_kind,
-                        std::mem::take(&mut buf),
-                        face_style,
-                        shadow_style,
-                    );
-                }
-                cur_kind = Some(kind);
+    let notice = app
+        .items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            ChatItem::Notice { level, text }
+                if matches!(level, NoticeLevel::Error | NoticeLevel::Warn) =>
+            {
+                Some((*level, text.as_str()))
             }
-            buf.push(ch);
-        }
-        if let Some(last_kind) = cur_kind {
-            push_banner_run(&mut spans, last_kind, buf, face_style, shadow_style);
-        }
-
-        lines.push(Line::from(spans));
+            _ => None,
+        })
+        .or_else(|| {
+            app.items.iter().rev().find_map(|item| match item {
+                ChatItem::Notice { level, text } => Some((*level, text.as_str())),
+                _ => None,
+            })
+        });
+    let Some((level, text)) = notice else {
+        return;
+    };
+    let left_pad = if area.width >= 24 { 2u16 } else { 1u16 };
+    let badge_reserve = corner_badge_rect(area).map_or(0, |r| area.right().saturating_sub(r.x) + 3);
+    let max_w = area
+        .width
+        .saturating_sub(left_pad.saturating_add(badge_reserve));
+    if max_w < 8 {
+        return;
     }
+    let (prefix, color) = match level {
+        NoticeLevel::Error => ("✗ ", app.theme.error),
+        NoticeLevel::Warn => ("⚠ ", app.theme.warning),
+        NoticeLevel::Info => ("· ", app.theme.text_dim),
+    };
+    let body = truncate_display(text.trim(), usize::from(max_w).saturating_sub(2));
+    let line = Line::from(vec![
+        Span::styled(prefix, Style::default().fg(color)),
+        Span::styled(body, Style::default().fg(color)),
+    ]);
+    frame
+        .buffer_mut()
+        .set_line(area.x.saturating_add(left_pad), area.y, &line, max_w);
 }

@@ -329,7 +329,6 @@ impl ActionCtx<'_> {
                 }
                 if let Ok(llm) = self.ctx.llm() {
                     self.app.providers = llm.provider_infos();
-                    self.app.revisions.bump_welcome();
                 }
             }
         }
@@ -374,7 +373,6 @@ impl ActionCtx<'_> {
                     self.app.provider = Some(p);
                 }
                 self.app.model = Some(next_model);
-                self.app.revisions.bump_welcome();
                 self.app.push_notice(
                     NoticeLevel::Info,
                     ui_format!(

@@ -1,6 +1,6 @@
 use super::{
     ActivityState, AppState, ChatItem, DraftTtft, NoticeLevel, ToolState, UiAgentStatus, UiEvent,
-    UiLogLevel, UiStepOutcome, UiTurnEndReason, turn_end_program_status,
+    UiLogLevel, UiLogRecord, UiStepOutcome, UiTurnEndReason, turn_end_program_status,
 };
 use crate::reveal::RevealSlot;
 use crate::terminal::{ProgramStatusState, emit_terminal_progress};
@@ -35,6 +35,19 @@ impl AppState {
         }
         let idx = self.items.len() - 1;
         (idx, &mut self.items[idx])
+    }
+
+    pub fn log_notice(&self, record: &UiLogRecord) -> Option<(NoticeLevel, String)> {
+        use mizar_client_core::UiLogFilter;
+        let level = match (self.log_level, record.level) {
+            (UiLogFilter::Warn, UiLogLevel::Warn) => NoticeLevel::Warn,
+            (UiLogFilter::Warn, UiLogLevel::Error) => NoticeLevel::Error,
+            (UiLogFilter::Error, UiLogLevel::Error) if record.name != "agent-loop" => {
+                NoticeLevel::Error
+            }
+            _ => return None,
+        };
+        Some((level, format!("[{}] {}", record.name, record.message)))
     }
 
     pub fn apply_ui_event(&mut self, event: UiEvent) {
@@ -285,28 +298,12 @@ impl AppState {
             }
             UiEvent::SessionTitleUpdated(title) => {
                 self.session_title = title;
-                self.revisions.bump_welcome();
             }
             UiEvent::ToolsUpdated => {}
             UiEvent::Log(record) => {
-                let show = match self.log_level {
-                    mizar_client_core::UiLogFilter::Off => false,
-                    mizar_client_core::UiLogFilter::Error => {
-                        record.level == UiLogLevel::Error && record.name != "agent-loop"
-                    }
-                    mizar_client_core::UiLogFilter::Warn => {
-                        matches!(record.level, UiLogLevel::Warn | UiLogLevel::Error)
-                    }
-                };
-                if !show {
-                    return;
+                if let Some((level, text)) = self.log_notice(&record) {
+                    self.push_notice(level, text);
                 }
-                let level = match record.level {
-                    UiLogLevel::Error => NoticeLevel::Error,
-                    UiLogLevel::Warn => NoticeLevel::Warn,
-                    UiLogLevel::Debug | UiLogLevel::Info | UiLogLevel::Silent => return,
-                };
-                self.push_notice(level, format!("[{}] {}", record.name, record.message));
             }
             UiEvent::RunFinished(res) => self.finish_run(res),
             UiEvent::LocalBashFinished {

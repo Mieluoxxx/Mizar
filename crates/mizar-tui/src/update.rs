@@ -13,12 +13,7 @@ pub const DEFAULT_RELEASE_REPO_URL: &str = "https://github.com/Mieluoxxx/Mizar";
 pub const VERSION_CHECK_TIMEOUT: Duration = Duration::from_secs(6);
 pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
-pub fn current_version() -> &'static str {
-    option_env!("MIZAR_VERSION")
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or(env!("CARGO_PKG_VERSION"))
-}
+pub use mizar_tui_ui::current_version;
 
 fn is_truthy_env(key: &str) -> bool {
     env::var(key)

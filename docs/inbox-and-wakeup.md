@@ -167,7 +167,7 @@ Idle ──(run / wake)─────────▶ Running
 
 ### 3.5 交互式 TUI 的操作与生命周期
 
-输入框上方按需显示插话、下一轮各一行和一行任务概览。点击子代理、后台任务或提醒数量打开对应面板。输入框顶栏显示当前回合来源，底栏显示当前可用操作。未读通知按会话计数，切回时只唤醒未暂停的会话。
+输入框上方按需显示插话、下一轮各一行和一行任务概览。点击子代理、后台任务或提醒数量打开对应面板。底部状态栏根据当前回合来源显示运行状态，并在空间足够时提示可用操作。未读通知按会话计数，切回时只唤醒未暂停的会话。
 
 - **消息**。运行中按 Enter 排入下一轮，Ctrl+Enter 在步间插话。空草稿按 ↑ 展开，Enter 撤回编辑，Del 丢弃，Ctrl+Enter 将选中的下一轮消息改成插话，Alt+↑ 撤回最近一条。若已经领取，操作失败且不会再次发送。模型回答中断时，空输入框按 Enter 恢复可恢复的回合。
 - 要继续子会话，请在父会话中使用 `/agents` 或 `subagent` 工具的 `send` 操作。Bridge 客户端调用 `subagent.send` 时传入父会话的 `sessionId` 和子会话的 `id`。普通 `/resume`、`--session`、ACP 恢复入口和 Bridge 的 `turn.run`、`turn.resume`、`turn.steer`、`turn.followup` 都会拒绝子会话 ID。Bridge 也禁止对该 ID 调用 `session.configure`、`session.set_tool_policy` 和 `tools.set_session_active`，子代理的工具权限由父会话派生。归档状态取最后一轮的结束原因，缺少结束记录时显示为已中断。

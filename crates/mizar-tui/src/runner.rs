@@ -771,7 +771,6 @@ struct BootstrappedTui {
     active_sid: Arc<RwLock<String>>,
     loop_tx: mpsc::UnboundedSender<LoopClientMsg>,
     loop_rx: mpsc::UnboundedReceiver<LoopClientMsg>,
-    ui_tx: mpsc::UnboundedSender<UiEvent>,
     ui_rx: mpsc::UnboundedReceiver<UiEvent>,
     job_changes: mpsc::Receiver<()>,
     skill_changes: watch::Receiver<u64>,
@@ -880,7 +879,7 @@ async fn bootstrap_tui_session(
     app.set_features(TuiFeatures::from(ext_flags));
 
     if apply_selection(ctx, config, &mut app, &sessions, &active_session, resumed) {
-        app.push_notice(
+        app.push_startup_notice(
             NoticeLevel::Info,
             ui_format!(
                 "已沿用{}的模型与思考强度：{}",
@@ -899,11 +898,11 @@ async fn bootstrap_tui_session(
         app.restore_session_view(project_resume_view(&active_session));
     }
     if let Some((lvl, msg)) = resume_notice {
-        app.push_notice(lvl, msg);
+        app.push_startup_notice(lvl, msg);
     }
     if let Some(items) = startup_picker_items {
         if items.is_empty() {
-            app.push_notice(
+            app.push_startup_notice(
                 NoticeLevel::Info,
                 ui_text(
                     "暂无可恢复的历史会话，已开启新会话",
@@ -945,16 +944,18 @@ async fn bootstrap_tui_session(
             let _ = tx_tools.send(UiEvent::ToolsUpdated);
         })?;
     }
-    if let Ok(plugins) = ctx.spine_plugins() {
-        for err_msg in plugins.startup_errors() {
-            app.push_notice(NoticeLevel::Warn, err_msg);
-        }
+    let plugin_warnings = ctx
+        .spine_plugins()
+        .map(|plugins| plugins.startup_errors())
+        .unwrap_or_default();
+    for warning in &plugin_warnings {
+        app.push_startup_notice(NoticeLevel::Warn, warning.clone());
     }
     for (level, msg) in &config.startup_notices {
-        app.push_notice(*level, msg.clone());
+        app.push_startup_notice(*level, msg.clone());
     }
     if config.sessions_dir.is_some() && ctx.session_persistence().is_none() {
-        app.push_notice(
+        app.push_startup_notice(
             NoticeLevel::Error,
             ui_text(
                 "会话持久化初始化失败，当前会话未落盘",
@@ -984,7 +985,17 @@ async fn bootstrap_tui_session(
             .drain(..)
             .collect();
         for record in buffered {
-            let _ = ui_tx.send(UiEvent::Log(record));
+            // Spine also reports these through startup_errors. Only deduplicate
+            // the startup copy; the same warning at runtime is a new event.
+            if record.name == "spine-plugins"
+                && record.level == mizar_client_core::UiLogLevel::Warn
+                && plugin_warnings.contains(&record.message)
+            {
+                continue;
+            }
+            if let Some((level, text)) = app.log_notice(&record) {
+                app.push_startup_notice(level, text);
+            }
         }
     }
     if let Some(v) = config.side_panel_open {
@@ -1023,7 +1034,7 @@ async fn bootstrap_tui_session(
         )
         .await;
     for warning in extension_warnings {
-        app.push_notice(NoticeLevel::Warn, warning);
+        app.push_startup_notice(NoticeLevel::Warn, warning);
     }
 
     Ok(BootstrappedTui {
@@ -1032,7 +1043,6 @@ async fn bootstrap_tui_session(
         active_sid,
         loop_tx,
         loop_rx,
-        ui_tx,
         ui_rx,
         job_changes,
         skill_changes,
@@ -1115,7 +1125,6 @@ pub async fn run_tui_with_summary(
         active_sid: &boot.active_sid,
         loop_tx: &boot.loop_tx,
         loop_rx: &mut boot.loop_rx,
-        ui_tx: &boot.ui_tx,
         ui_rx: &mut boot.ui_rx,
         job_changes: &mut boot.job_changes,
         skill_changes: &mut boot.skill_changes,
