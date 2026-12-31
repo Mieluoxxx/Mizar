@@ -1,6 +1,6 @@
 {
   "name": "@moguw/mizar-sdk",
-  "version": "0.4.4",
+  "version": "0.5.0",
   "description": "Official TypeScript SDK for the Mizar long-lived stdio JSON-RPC 2.0 bridge",
   "license": "MIT",
   "publishConfig": {
