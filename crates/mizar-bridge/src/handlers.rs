@@ -18,8 +18,8 @@ use mizar_mcp::{
 use mizar_plugins::{PluginManager, PluginSnapshot, SERVICE_PLUGINS};
 use mizar_session::{
     HistoryPage, PersistenceError, SegmentDetail, Session, SessionContextExt, SessionCreateOptions,
-    SessionEvent, SessionHeader, SessionListQuery, SessionPersistenceContextExt, SessionStore,
-    render_segment_index_for,
+    SessionEvent, SessionHeader, SessionListQuery, SessionPersistenceContextExt,
+    SessionPersistenceHandle, SessionStore, render_segment_index_for,
 };
 use mizar_system_prompt::{PromptSection, SystemPromptContextExt};
 use mizar_tools::trust::{ProjectTrustStore, TrustStatus};
@@ -45,12 +45,11 @@ pub async fn dispatch_rpc(
     let logger = state.ctx.logger_named("bridge.rpc");
     let lifecycle = state.session_lifecycle.clone();
     let (_write, _read) = match method.as_str() {
-        // Resume may need to return a newly acquired lease after a failed
-        // preparation. Don't let another turn start using it in between.
-        "session.unload" | "session.create" | "turn.resume" => {
-            (Some(lifecycle.write().await), None)
-        }
+        "session.unload" | "session.create" => (Some(lifecycle.write().await), None),
+        // Compact guards only its synchronous reservation, not the model call.
+        "session.compact" => (None, None),
         "turn.run"
+        | "turn.resume"
         | "turn.followup"
         | "turn.steer"
         | "turn.remove_inbox"
@@ -220,15 +219,96 @@ fn reserve_or_find_parent(
     }
 }
 
-fn turn_session(state: &BridgeState, id: String) -> Result<Arc<Session>, RpcError> {
-    let sessions = sessions_service(state)?;
-    let session = match sessions.get_loaded(&id) {
-        Some(session) => session,
-        None if reserve_or_find_parent(state, &id)?.is_some() => require_session(&sessions, &id)?,
-        None => sessions.create(Some(id)),
+struct TurnSessionLease {
+    session_id: String,
+    was_resident: bool,
+    acquired_backend: Option<Arc<SessionPersistenceHandle>>,
+}
+
+impl TurnSessionLease {
+    fn rollback(self, sessions: &SessionStore) -> Result<(), RpcError> {
+        let Some(backend) = self.acquired_backend else {
+            return Ok(());
+        };
+        // A failed cold load must not leave a stale snapshot or held lease once
+        // other writers can advance the archive. Unloading also returns its lease.
+        if self.was_resident
+            || !sessions
+                .unload(&self.session_id)
+                .map_err(persistence_rpc_error)?
+        {
+            backend
+                .release_session_lock(&self.session_id)
+                .map_err(persistence_rpc_error)?;
+        }
+        Ok(())
+    }
+}
+
+fn acquire_new_lease(
+    storage: &Option<Arc<SessionPersistenceHandle>>,
+    session_id: &str,
+) -> Result<Option<Arc<SessionPersistenceHandle>>, RpcError> {
+    let Some(backend) = storage else {
+        return Ok(None);
     };
-    check_parent_session(&session.header())?;
-    Ok(session)
+    if backend
+        .acquire_session_lock(session_id)
+        .map_err(persistence_rpc_error)?
+    {
+        Ok(Some(Arc::clone(backend)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn acquire_turn_session(
+    state: &BridgeState,
+    id: String,
+) -> Result<(Arc<Session>, TurnSessionLease), RpcError> {
+    let storage = state.ctx.session_persistence();
+    let sessions = sessions_service(state)?;
+    if let Some(session) = sessions.get_loaded(&id) {
+        check_parent_session(&session.header())?;
+        let acquired_backend = acquire_new_lease(&storage, &id)?;
+        return Ok((
+            session,
+            TurnSessionLease {
+                session_id: id,
+                was_resident: true,
+                acquired_backend,
+            },
+        ));
+    }
+
+    if reserve_or_find_parent(state, &id)?.is_some() {
+        // Hold the write lease before cold replay so another process's active
+        // turn cannot be mistaken for an interrupted turn and repaired.
+        let acquired_backend = acquire_new_lease(&storage, &id)?;
+        let lease = TurnSessionLease {
+            session_id: id.clone(),
+            was_resident: false,
+            acquired_backend,
+        };
+        match require_session(&sessions, &id).and_then(|session| {
+            check_parent_session(&session.header())?;
+            Ok(session)
+        }) {
+            Ok(session) => Ok((session, lease)),
+            Err(err) => {
+                lease.rollback(&sessions)?;
+                Err(err)
+            }
+        }
+    } else {
+        let lease = TurnSessionLease {
+            session_id: id.clone(),
+            was_resident: false,
+            acquired_backend: storage,
+        };
+        let session = sessions.create(Some(id));
+        Ok((session, lease))
+    }
 }
 
 fn tools_service(state: &BridgeState) -> Result<Arc<ToolRuntime>, RpcError> {
@@ -624,6 +704,7 @@ async fn handle_session_configure(
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: SessionConfigureParams = parse_params(params)?;
+    let _entry = state.lock_session_entry(&p.session_id).await;
     check_session_config_target(&state, &p.session_id)?;
     let sessions = sessions_service(&state)?;
     let tools = tools_service(&state)?;
@@ -684,6 +765,7 @@ async fn handle_session_append_notice(
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: SessionAppendNoticeParams = parse_params(params)?;
+    let _entry = state.lock_session_entry(&p.session_id).await;
     let source = context_source(&p.source)?;
     let sessions = sessions_service(&state)?;
     let session = require_session(&sessions, &p.session_id)?;
@@ -815,6 +897,16 @@ struct SessionForkParams {
 
 async fn handle_session_fork(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
     let p: SessionForkParams = parse_params(params)?;
+    // A caller can start a turn on an explicit destination before fork returns.
+    // Lock both IDs in a stable order, including for opposing forks.
+    let source = p.session_id.as_str();
+    let target = p.new_id.as_deref().unwrap_or(source);
+    let _first = state.lock_session_entry(source.min(target)).await;
+    let _second = if source != target {
+        Some(state.lock_session_entry(source.max(target)).await)
+    } else {
+        None
+    };
     let sessions = sessions_service(&state)?;
     let parent = require_session(&sessions, &p.session_id)?;
     let seq = p.at_seq.unwrap_or_else(|| parent.last_seq());
@@ -852,6 +944,8 @@ struct SessionCompactParams {
 
 async fn handle_session_compact(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
     let p: SessionCompactParams = parse_params(params)?;
+    let lifecycle = state.session_lifecycle.read().await;
+    let entry = state.lock_session_entry(&p.session_id).await;
     let sessions = sessions_service(&state)?;
     let session = require_session(&sessions, &p.session_id)?;
     let handoff = handoff_service(&state)?;
@@ -862,11 +956,14 @@ async fn handle_session_compact(state: Arc<BridgeState>, params: Value) -> Resul
         model,
         focus: p.focus,
     };
-    let report = agent_loop
-        .run_maintenance(&p.session_id, move |cancel| {
-            let session = Arc::clone(&session);
-            async move { handoff.handoff_now(session, options, cancel).await }
-        })
+    // run_maintenance reserves the slot synchronously. From here is_busy()
+    // prevents unload and the agent loop handles busy turns and inbox routing.
+    let maintenance = agent_loop.run_maintenance(&p.session_id, move |cancel| async move {
+        handoff.handoff_now(session, options, cancel).await
+    });
+    drop(entry);
+    drop(lifecycle);
+    let report = maintenance
         .await
         .map_err(|err| RpcError::app(-32006, err.to_string()))?
         .map_err(|e| RpcError::from_diagnostic(-32603, e.to_diagnostic()))?;
@@ -899,6 +996,7 @@ async fn handle_session_context_pressure(
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: SessionContextPressureParams = parse_params(params)?;
+    let _entry = state.lock_session_entry(&p.session_id).await;
     let sessions = sessions_service(&state)?;
     let handoff = handoff_service(&state)?;
     let session = require_session(&sessions, &p.session_id)?;
@@ -1606,7 +1704,11 @@ tokio::task_local! {
 }
 
 async fn handle_turn_run(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
+    if state.stop_runs.is_cancelled() {
+        return Err(RpcError::app(-32006, "bridge is shutting down"));
+    }
     let p: TurnRunParams = parse_params(params)?;
+    let _entry = state.lock_session_entry(&p.session_id).await;
     let (provider, model) = state.resolve_route(p.provider, p.model);
     let opts = RunOptions {
         prepare_input: None,
@@ -1619,11 +1721,21 @@ async fn handle_turn_run(state: Arc<BridgeState>, params: Value) -> Result<Value
         images: p.images,
         metadata: p.metadata,
     };
-    spawn_bridge_turn(state, p.session_id, Some(p.input), opts).await
+    let sessions = sessions_service(&state)?;
+    let (session, lease) = acquire_turn_session(&state, p.session_id)?;
+    let result = spawn_bridge_turn(state, session, Some(p.input), opts).await;
+    if result.is_err() {
+        lease.rollback(&sessions)?;
+    }
+    result
 }
 
 async fn handle_turn_resume(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
+    if state.stop_runs.is_cancelled() {
+        return Err(RpcError::app(-32006, "bridge is shutting down"));
+    }
     let p: TurnResumeParams = parse_params(params)?;
+    let _entry = state.lock_session_entry(&p.session_id).await;
     let (provider, model) = state.resolve_route(p.provider, p.model);
     let opts = RunOptions {
         prepare_input: None,
@@ -1656,37 +1768,27 @@ async fn handle_turn_resume(state: Arc<BridgeState>, params: Value) -> Result<Va
     }
     // Replay may repair an unfinished turn. Hold the lease before replay so
     // another process's live request cannot be mistaken for an interrupted one.
-    let lease = if let Some(backend) = storage
-        && backend
-            .acquire_session_lock(&p.session_id)
-            .map_err(persistence_rpc_error)?
-    {
-        Some(backend)
-    } else {
-        None
+    let lease = TurnSessionLease {
+        session_id: p.session_id.clone(),
+        was_resident: resident.is_some(),
+        acquired_backend: acquire_new_lease(&storage, &p.session_id)?,
     };
-    let result = spawn_bridge_turn(state, p.session_id.clone(), None, opts).await;
-    if result.is_err()
-        && let Some(backend) = lease
-    {
-        // A failed cold resume must not leave a stale snapshot once other
-        // writers can advance the archive. Unloading also returns its lease.
-        if resident.is_some()
-            || !sessions
-                .unload(&p.session_id)
-                .map_err(persistence_rpc_error)?
-        {
-            backend
-                .release_session_lock(&p.session_id)
-                .map_err(persistence_rpc_error)?;
-        }
+    let result = match require_session(&sessions, &p.session_id).and_then(|session| {
+        check_parent_session(&session.header())?;
+        Ok(session)
+    }) {
+        Ok(session) => spawn_bridge_turn(state, session, None, opts).await,
+        Err(err) => Err(err),
+    };
+    if result.is_err() {
+        lease.rollback(&sessions)?;
     }
     result
 }
 
 async fn spawn_bridge_turn(
     state: Arc<BridgeState>,
-    session_id: String,
+    session: Arc<Session>,
     input: Option<String>,
     opts: RunOptions,
 ) -> Result<Value, RpcError> {
@@ -1694,13 +1796,6 @@ async fn spawn_bridge_turn(
         return Err(RpcError::app(-32006, "bridge is shutting down"));
     }
     let agent_loop = agent_loop_service(&state)?;
-    let session = if input.is_some() {
-        turn_session(&state, session_id)?
-    } else {
-        let session = require_session(sessions_service(&state)?.as_ref(), &session_id)?;
-        check_parent_session(&session.header())?;
-        session
-    };
 
     let run_id = uuid::Uuid::new_v4().to_string();
     let cancel = state.stop_runs.child_token();
@@ -1774,13 +1869,21 @@ async fn handle_turn_steer(state: Arc<BridgeState>, params: Value) -> Result<Val
         return Err(RpcError::app(-32006, "bridge is shutting down"));
     }
     let p: TurnSteerParams = parse_params(params)?;
+    let _entry = state.lock_session_entry(&p.session_id).await;
     let agent_loop = agent_loop_service(&state)?;
-    let session = turn_session(&state, p.session_id)?;
+    let sessions = sessions_service(&state)?;
+    let (session, lease) = acquire_turn_session(&state, p.session_id)?;
     let message = InboxMessage::user(p.input, p.images).with_metadata(p.metadata);
-    let message_id = agent_loop
+    match agent_loop
         .steer(&session.id, message)
-        .map_err(|err| RpcError::app(-32006, err.to_string()))?;
-    Ok(json!({ "accepted": true, "messageId": message_id }))
+        .map_err(|err| RpcError::app(-32006, err.to_string()))
+    {
+        Ok(message_id) => Ok(json!({ "accepted": true, "messageId": message_id })),
+        Err(err) => {
+            lease.rollback(&sessions)?;
+            Err(err)
+        }
+    }
 }
 
 async fn handle_turn_followup(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
@@ -1788,13 +1891,21 @@ async fn handle_turn_followup(state: Arc<BridgeState>, params: Value) -> Result<
         return Err(RpcError::app(-32006, "bridge is shutting down"));
     }
     let p: TurnSteerParams = parse_params(params)?;
+    let _entry = state.lock_session_entry(&p.session_id).await;
     let agent_loop = agent_loop_service(&state)?;
-    let session = turn_session(&state, p.session_id)?;
+    let sessions = sessions_service(&state)?;
+    let (session, lease) = acquire_turn_session(&state, p.session_id)?;
     let message = InboxMessage::user(p.input, p.images).with_metadata(p.metadata);
-    let message_id = agent_loop
+    match agent_loop
         .followup(&session.id, message)
-        .map_err(|err| RpcError::app(-32006, err.to_string()))?;
-    Ok(json!({ "accepted": true, "messageId": message_id }))
+        .map_err(|err| RpcError::app(-32006, err.to_string()))
+    {
+        Ok(message_id) => Ok(json!({ "accepted": true, "messageId": message_id })),
+        Err(err) => {
+            lease.rollback(&sessions)?;
+            Err(err)
+        }
+    }
 }
 
 #[derive(Deserialize)]
