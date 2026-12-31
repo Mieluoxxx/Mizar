@@ -3,6 +3,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use mizar_llm_types::ImageAttachment;
+use ratatui::buffer::CellWidth;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
 use crate::app::BashInputMode;
@@ -41,13 +43,15 @@ impl CachedInputLayout {
     fn new(text: &str, revision: u64, width: usize) -> Self {
         let mut rows = Vec::new();
         let (mut start, mut col, mut widest_row) = (0, 0, 0);
-        for (i, ch) in text.char_indices() {
-            if ch == '\n' {
-                rows.push(start..i);
-                start = i + 1;
+        for (i, symbol) in text.grapheme_indices(true) {
+            if symbol.ends_with('\n') {
+                // End targets the LF byte even when CRLF is a single grapheme.
+                let next = i + symbol.len();
+                rows.push(start..next - 1);
+                start = next;
                 col = 0;
             } else {
-                let w = char_width(ch);
+                let w = grapheme_width(symbol);
                 if w > 0 && col > 0 && col + w > width {
                     rows.push(start..i);
                     start = i;
@@ -68,7 +72,7 @@ impl CachedInputLayout {
 
     fn view<'a>(&'a self, text: &'a str, cursor: usize) -> InputLayoutView<'a> {
         let row = self.rows.partition_point(|r| r.end < cursor);
-        let col = display_width(&text[self.rows[row].start..cursor]);
+        let col = text_cell_width(&text[self.rows[row].start..cursor]);
         let split = col >= self.width;
         let extra = split
             && self
@@ -79,6 +83,7 @@ impl CachedInputLayout {
             text,
             rows: &self.rows,
             widest_row: self.widest_row,
+            revision: self.revision,
             split: split.then_some((row, cursor)),
             extra,
             cursor_row: row + usize::from(split),
@@ -93,6 +98,7 @@ pub struct InputLayoutView<'a> {
     split: Option<(usize, usize)>,
     extra: bool,
     pub(crate) widest_row: u16,
+    pub(crate) revision: u64,
     pub cursor_row: usize,
     pub cursor_col: u16,
 }
@@ -536,7 +542,7 @@ impl TextInput {
             self.cursor = start;
             return;
         }
-        if let Some((prev_idx, _)) = self.text[..self.cursor].char_indices().next_back() {
+        if let Some((prev_idx, _)) = self.text[..self.cursor].grapheme_indices(true).next_back() {
             self.text_revision = self.text_revision.wrapping_add(1);
             self.text.replace_range(prev_idx..self.cursor, "");
             self.cursor = prev_idx;
@@ -554,8 +560,8 @@ impl TextInput {
             self.text.replace_range(start..end, "");
             return;
         }
-        if let Some(ch) = self.text[self.cursor..].chars().next() {
-            let end = self.cursor + ch.len_utf8();
+        if let Some(symbol) = self.text[self.cursor..].graphemes(true).next() {
+            let end = self.cursor + symbol.len();
             self.text_revision = self.text_revision.wrapping_add(1);
             self.text.replace_range(self.cursor..end, "");
         }
@@ -620,7 +626,7 @@ impl TextInput {
             self.cursor = start;
             return;
         }
-        if let Some((prev_idx, _)) = self.text[..self.cursor].char_indices().next_back() {
+        if let Some((prev_idx, _)) = self.text[..self.cursor].grapheme_indices(true).next_back() {
             self.cursor = prev_idx;
         }
     }
@@ -633,8 +639,8 @@ impl TextInput {
             self.cursor = end;
             return;
         }
-        if let Some(ch) = self.text[self.cursor..].chars().next() {
-            self.cursor += ch.len_utf8();
+        if let Some(symbol) = self.text[self.cursor..].graphemes(true).next() {
+            self.cursor += symbol.len();
         }
     }
 
@@ -721,7 +727,7 @@ impl TextInput {
             self.recall_prev_history();
             return;
         }
-        let target_col = display_width(&self.text[line_start..self.cursor]);
+        let target_col = text_cell_width(&self.text[line_start..self.cursor]);
         let prev_end = line_start - 1;
         let prev_start = self.line_start_at(prev_end);
         self.move_cursor_to_line_col(prev_start, prev_end, target_col);
@@ -733,7 +739,7 @@ impl TextInput {
             return;
         };
         let line_start = self.line_start_at(self.cursor);
-        let target_col = display_width(&self.text[line_start..self.cursor]);
+        let target_col = text_cell_width(&self.text[line_start..self.cursor]);
         let next_start = self.cursor + nl_rel + 1;
         let next_end = self.line_end_at(next_start);
         self.move_cursor_to_line_col(next_start, next_end, target_col);
@@ -847,6 +853,20 @@ impl TextInput {
     }
 }
 
+// Mirror Buffer::set_stringn so wrapping, cursor positions and link columns agree
+// with the terminal cells occupied by joined emoji and combining marks.
+pub(crate) fn grapheme_width(symbol: &str) -> usize {
+    if symbol.contains(char::is_control) {
+        0
+    } else {
+        usize::from(symbol.cell_width())
+    }
+}
+
+pub(crate) fn text_cell_width(text: &str) -> usize {
+    text.graphemes(true).map(grapheme_width).sum()
+}
+
 pub fn char_width(ch: char) -> usize {
     UnicodeWidthChar::width(ch).unwrap_or(0)
 }
@@ -911,8 +931,8 @@ pub(crate) fn truncate_left_display(s: &str, max_cols: usize) -> String {
 
 fn offset_at_width(line: &str, target_col: usize) -> usize {
     let mut col = 0usize;
-    for (idx, ch) in line.char_indices() {
-        let w = char_width(ch);
+    for (idx, symbol) in line.grapheme_indices(true) {
+        let w = grapheme_width(symbol);
         if col + w > target_col {
             return idx;
         }

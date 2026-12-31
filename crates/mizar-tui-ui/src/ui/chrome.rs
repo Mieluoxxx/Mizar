@@ -234,6 +234,8 @@ pub(super) fn render_input_box(
     let scroll_y = layout
         .cursor_row
         .saturating_sub(usize::from(text_rect.height.saturating_sub(1)));
+    app.selection
+        .sync_input_layout(text_rect, text_x, scroll_y, layout.revision);
     let cursor_pos = (!is_overlay_modal).then(|| {
         let rel_row = layout.cursor_row.saturating_sub(scroll_y);
         (rel_row < usize::from(text_rect.height)).then(|| {

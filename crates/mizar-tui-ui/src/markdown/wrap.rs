@@ -1,29 +1,15 @@
 use std::sync::Arc;
 
-use ratatui::buffer::CellWidth;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::editor::{grapheme_width, text_cell_width as display_width};
 use crate::hyperlink::LineLink;
 
 use super::inline::is_cjk_char;
 use super::math::InlineFormula;
 use super::{CopySource, LinkMeta, RenderedLine, RichSpan};
-
-// Mirror Buffer::set_stringn so wrap points and image/link columns agree
-// with the terminal cells occupied by joined emoji and combining marks.
-fn grapheme_width(symbol: &str) -> usize {
-    if symbol.contains(char::is_control) {
-        0
-    } else {
-        usize::from(symbol.cell_width())
-    }
-}
-
-fn display_width(text: &str) -> usize {
-    text.graphemes(true).map(grapheme_width).sum()
-}
 
 pub fn wrap_styled_spans_rich(
     spans: Vec<Span<'static>>,

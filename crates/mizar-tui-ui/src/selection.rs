@@ -4,12 +4,11 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::text::Line;
 
-use crate::editor::display_width;
 use crate::theme::Theme;
 
 const MULTI_CLICK_MS: Duration = Duration::from_millis(450);
@@ -225,8 +224,17 @@ pub(crate) fn rect_contains(r: Rect, col: u16, row: u16) -> bool {
     col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InputLayoutKey {
+    rect: Rect,
+    text_x: u16,
+    scroll_y: usize,
+    revision: u64,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct SelectionState {
+    input_layout: Option<InputLayoutKey>,
     pub anchor: Option<LogicalPoint>,
     pub focus: Option<LogicalPoint>,
     pub dragging: bool,
@@ -251,6 +259,36 @@ pub struct SelectionState {
 }
 
 impl SelectionState {
+    // The same screen cells can refer to different text after a resize or an edit
+    // that bypasses keyboard handling (e.g. yank or file completion).
+    pub(crate) fn sync_input_layout(
+        &mut self,
+        rect: Rect,
+        text_x: u16,
+        scroll_y: usize,
+        revision: u64,
+    ) {
+        let key = InputLayoutKey {
+            rect,
+            text_x,
+            scroll_y,
+            revision,
+        };
+        if self.input_layout.replace(key) == Some(key) {
+            return;
+        }
+        if self.pane == Some(SelectionPane::Input) {
+            self.clear();
+        }
+        if matches!(self.shift_anchor, Some((SelectionPane::Input, _))) {
+            self.shift_anchor = None;
+        }
+        if self.last_click_pane == Some(SelectionPane::Input) {
+            self.last_click_at = None;
+            self.click_count = 0;
+        }
+    }
+
     pub fn is_active(&self) -> bool {
         self.normalized_bounds().is_some()
     }
@@ -787,7 +825,7 @@ pub(crate) fn extract_row_slice_from_buffer(
             col += 1;
             continue;
         }
-        let step = display_width(sym).max(1) as u16;
+        let step = buf[(col, row)].cell_width().max(1);
         if sym == "\u{e0b6}" || sym == "\u{e0b4}" {
             col = col.saturating_add(step);
             continue;
