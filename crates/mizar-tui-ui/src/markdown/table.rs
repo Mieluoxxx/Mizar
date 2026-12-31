@@ -475,6 +475,7 @@ impl TableRows {
                 .collect();
             let row_height = wrapped_cells.iter().map(Vec::len).max().unwrap_or(1).max(1);
 
+            let mut offsets = vec![0usize; cols];
             for sub_row in 0..row_height {
                 let mut spans = vec![Span::styled("│", border_style)];
                 let mut row_links: Vec<LineLink> = Vec::new();
@@ -499,8 +500,10 @@ impl TableRows {
                         cells[c_idx] = TableCell {
                             start: cell_col_offset,
                             width: (*cw).min(u16::MAX as usize) as u16,
+                            offset: offsets[c_idx] + gap,
                             gap: *gap,
                         };
+                        offsets[c_idx] += gap + cw;
                         for link in cell_links {
                             row_links.push(link.shifted(cell_col_offset));
                         }

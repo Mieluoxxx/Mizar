@@ -1,3 +1,6 @@
+mod table;
+pub(crate) use table::TableSelection;
+
 use super::{AssistantRows, TranscriptRenderCache};
 use crate::markdown::{CopySource, RenderedLine};
 use crate::selection::{LogicalPoint, LogicalRow};
@@ -10,7 +13,7 @@ pub(crate) struct TextAnchor {
     offset: usize,
     user: bool,
     outer_border: bool,
-    pub cell: Option<usize>,
+    cell: Option<usize>,
     table_layout_row: Option<usize>,
 }
 
@@ -104,13 +107,18 @@ impl TranscriptRenderCache {
                 first = line;
             }
         }
-        let (prefix, cells, gap) = metrics(rows.at(line), user, cell);
-        let mut offset =
-            gap + usize::from(point.col.saturating_sub(prefix)).min(cells.saturating_sub(1));
-        for i in first..line {
-            let (_, cells, gap) = metrics(rows.at(i), user, cell);
-            offset += gap + cells;
-        }
+        let offset = if let Some(c) = rows.at(line).copy.table_cell(cell) {
+            c.offset + usize::from(point.col - c.start)
+        } else {
+            let (prefix, cells, gap) = metrics(rows.at(line), user, None);
+            let mut offset =
+                gap + usize::from(point.col.saturating_sub(prefix)).min(cells.saturating_sub(1));
+            for i in first..line {
+                let (_, cells, gap) = metrics(rows.at(i), user, None);
+                offset += gap + cells;
+            }
+            offset
+        };
         Some(TextAnchor {
             item,
             generation,

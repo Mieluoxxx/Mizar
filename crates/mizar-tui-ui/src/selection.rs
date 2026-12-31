@@ -235,13 +235,13 @@ struct InputLayoutKey {
 }
 
 // Keep the source range even when one or both endpoints fall inside hidden spaces.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct ChatAnchors {
     pub start: TextAnchor,
     pub end: TextAnchor,
     pub reversed: bool,
     pub leading_spaces: usize,
-    pub single_cell: Option<usize>,
+    pub table: Option<Box<crate::app::TableSelection>>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -334,12 +334,12 @@ impl SelectionState {
         start: LogicalPoint,
         end: LogicalPoint,
     ) {
-        self.chat_anchors = Some(anchors);
         let (anchor, focus) = if anchors.reversed {
             (end, start)
         } else {
             (start, end)
         };
+        self.chat_anchors = Some(anchors);
         self.stop_dragging();
         self.origin_unit = None;
         self.shift_anchor = None;
@@ -746,7 +746,9 @@ impl SelectionState {
     pub fn normalized_bounds(&self) -> Option<(LogicalPoint, LogicalPoint)> {
         let a = self.anchor?;
         let f = self.focus?;
-        if let Some(anchors) = self.chat_anchors {
+        if let Some(anchors) = &self.chat_anchors
+            && anchors.table.is_none()
+        {
             // When only whitespace was selected, wrapping can hide the whole range.
             let (start, end) = if anchors.reversed { (f, a) } else { (a, f) };
             return (start <= end).then_some((start, end));
@@ -820,11 +822,34 @@ pub fn paint_selection_overlay(
         return;
     }
 
+    let table = sel.chat_anchors.as_ref().and_then(|a| a.table.as_ref());
     for meta in geom.rows.iter().filter(|r| r.pane == pane) {
-        if meta.logical_row < start.row || meta.logical_row > end.row {
+        if meta.row < area.y || meta.row >= area.y + area.height {
             continue;
         }
-        if meta.row < area.y || meta.row >= area.y + area.height {
+        let mut paint = |c_start: u16, c_end: u16| {
+            for col in c_start..=c_end {
+                let cell = &mut buf[(col, meta.row)];
+                if theme.truecolor {
+                    cell.set_bg(theme.selection_bg);
+                    cell.set_fg(theme.selection_fg);
+                } else {
+                    cell.modifier.insert(Modifier::REVERSED);
+                }
+            }
+        };
+        if let Some(table) = table {
+            if let Some(spans) = table.highlights.get(&meta.logical_row) {
+                for span in spans {
+                    paint(
+                        fence.x.saturating_add(span.start).max(col_lo_fence),
+                        fence.x.saturating_add(span.end - 1).min(col_hi_fence),
+                    );
+                }
+            }
+            continue;
+        }
+        if meta.logical_row < start.row || meta.logical_row > end.row {
             continue;
         }
         let c_start = if meta.logical_row == start.row {
@@ -845,15 +870,7 @@ pub fn paint_selection_overlay(
         } else {
             (c_start, c_end)
         };
-        for col in c_start..=c_end {
-            let cell = &mut buf[(col, meta.row)];
-            if theme.truecolor {
-                cell.set_bg(theme.selection_bg);
-                cell.set_fg(theme.selection_fg);
-            } else {
-                cell.modifier.insert(Modifier::REVERSED);
-            }
-        }
+        paint(c_start, c_end);
     }
 }
 

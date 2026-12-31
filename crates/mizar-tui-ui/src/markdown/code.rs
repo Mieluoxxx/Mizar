@@ -10,6 +10,7 @@ use super::RenderedLine;
 pub(crate) struct TableCell {
     pub start: u16,
     pub width: u16,
+    pub offset: usize,
     pub gap: usize,
 }
 

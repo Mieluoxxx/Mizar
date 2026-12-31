@@ -226,6 +226,11 @@ pub(crate) fn extract_chat_selection(
     start: LogicalPoint,
     end: LogicalPoint,
 ) -> Option<String> {
+    let anchors = app.selection.chat_anchors.as_ref();
+    if let Some(table) = anchors.and_then(|a| a.table.as_ref()) {
+        return Some(table.text.clone());
+    }
+    let leading_spaces = anchors.map_or(0, |a| a.leading_spaces);
     let content_area = app.frame.selection_geom.chat_rect?;
     let has_gutter = app.frame.selection_geom.chat_has_gutter;
     let width = content_area.width;
@@ -237,8 +242,7 @@ pub(crate) fn extract_chat_selection(
     sync_item_cache_layout(app, width_usize, has_gutter);
 
     let mut scratch = Buffer::empty(Rect::new(0, 0, width, 1));
-    let mut out = " ".repeat(app.selection.chat_anchors.map_or(0, |a| a.leading_spaces));
-    let single_cell = app.selection.chat_anchors.and_then(|a| a.single_cell);
+    let mut out = " ".repeat(leading_spaces);
     let mut first_emitted = true;
 
     let mut emit_row = |lrow: LogicalRow, rl: &RenderedLine, item: Option<&ChatItem>| {
@@ -255,7 +259,6 @@ pub(crate) fn extract_chat_selection(
         if col_hi < col_lo {
             return;
         }
-        let cell = rl.copy.table_cell(single_cell);
         let clean = match &rl.copy {
             CopySource::Decoration => return,
             CopySource::Code { range, thinking } => {
@@ -273,21 +276,13 @@ pub(crate) fn extract_chat_selection(
             | CopySource::TableOuterBorder
             | CopySource::Wrapped { .. } => {
                 let col_lo = col_lo.max(rl.copy_start(matches!(item, Some(ChatItem::User { .. }))));
-                let (lo, hi) = cell.map_or((col_lo, col_hi), |c| {
-                    (
-                        col_lo.max(c.start),
-                        col_hi.min(c.start.saturating_add(c.width - 1)),
-                    )
-                });
-                extract_line_slice(&mut scratch, &rl.line, width, lo, hi)
+                extract_line_slice(&mut scratch, &rl.line, width, col_lo, col_hi)
             }
         };
         if first_emitted && clean.is_empty() && lrow == start.row && col_lo > 0 {
             return;
         }
-        if !first_emitted && let Some(cell) = cell {
-            out.extend(std::iter::repeat_n(' ', cell.gap));
-        } else if !first_emitted && !rl.soft_wrapped {
+        if !first_emitted && !rl.soft_wrapped {
             out.push('\n');
         } else if !first_emitted
             && !clean.is_empty()
@@ -421,13 +416,11 @@ fn reflow_transcript(app: &mut AppState, area: Rect, has_gutter: bool) -> Option
             })
     });
     let selection = endpoints.and_then(|(a, b)| {
-        app.selection.chat_anchors.or_else(|| {
+        app.selection.chat_anchors.take().or_else(|| {
             let start = capture_anchor(app, a.min(b))?;
             let end = capture_anchor(app, a.max(b))?;
             Some(ChatAnchors {
-                single_cell: start
-                    .cell
-                    .filter(|&c| a.row == b.row && end.cell == Some(c)),
+                table: app.item_cache.capture_table(start, end, a.min(b), a.max(b)),
                 start,
                 end,
                 reversed: a > b,
@@ -441,6 +434,9 @@ fn reflow_transcript(app: &mut AppState, area: Rect, has_gutter: bool) -> Option
             && let Some((start, spaces)) = resolve_anchor(app, anchors.start, false)
             && let Some((end, _)) = resolve_anchor(app, anchors.end, true)
         {
+            if let Some(table) = &mut anchors.table {
+                app.item_cache.project_table(table, anchors.start, start);
+            }
             anchors.leading_spaces = spaces;
             app.selection.reflow_chat(area, anchors, start, end);
         } else {
@@ -673,24 +669,6 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
                 _ => 0,
             };
             let logical_row = LogicalRow::ChatItem { item: idx, line: i };
-            let (prefix, end) = if let Some(cell) = rl
-                .copy
-                .table_cell(app.selection.chat_anchors.and_then(|a| a.single_cell))
-                && let Some((start, finish)) = app.selection.normalized_bounds()
-                && (start.row..=finish.row).contains(&logical_row)
-            {
-                (
-                    cell.start,
-                    end.min(
-                        content_area
-                            .x
-                            .saturating_add(cell.start)
-                            .saturating_add(cell.width),
-                    ),
-                )
-            } else {
-                (prefix, end)
-            };
             app.frame.selection_geom.push_row(
                 SelectionPane::Chat,
                 y,
