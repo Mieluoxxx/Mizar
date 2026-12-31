@@ -272,16 +272,11 @@ impl Plugin for AgentSpinePlugin {
                     let sessions = c.sessions()?;
                     if inc.is_none() {
                         let restore = rt.clone();
-                        let additions = enable.clone();
+                        rt.set_restore_additions(enable.clone());
                         c.on(
                             mizar_session::EVENT_SESSION_LOADED,
                             move |ev: &mizar_session::SessionLoadedPayload| {
-                                if let Some(mut names) = ev.session.active_tools() {
-                                    for name in &additions {
-                                        if !names.contains(name) {
-                                            names.push(name.clone());
-                                        }
-                                    }
+                                if let Some(names) = ev.session.active_tools() {
                                     restore.restore_active_tools(&ev.session.id, names);
                                 }
                             },
