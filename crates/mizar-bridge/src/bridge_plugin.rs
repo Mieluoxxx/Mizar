@@ -98,6 +98,7 @@ pub(crate) struct BridgeState {
     pub mcp_fiber: AsyncMutex<Option<Fiber>>,
     pub tool_updates: AsyncMutex<()>,
     pub session_lifecycle: Arc<tokio::sync::RwLock<()>>,
+    session_entries: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     pub dynamic_tools: Mutex<HashMap<String, Cleanup>>,
     pub prompt_sections: Mutex<HashMap<String, DynamicSectionEntry>>,
     pub active_tool_calls: Mutex<HashMap<String, ToolCallContext>>,
@@ -134,6 +135,7 @@ impl BridgeState {
             mcp_fiber: AsyncMutex::new(mcp_fiber),
             tool_updates: AsyncMutex::new(()),
             session_lifecycle: Arc::default(),
+            session_entries: Mutex::default(),
             dynamic_tools: Mutex::new(HashMap::new()),
             prompt_sections: Mutex::new(HashMap::new()),
             active_tool_calls: Mutex::new(HashMap::new()),
@@ -144,6 +146,24 @@ impl BridgeState {
             project_probe_done: Arc::new(tokio::sync::Notify::new()),
             history_versions: Mutex::default(),
         })
+    }
+
+    // Hold the lifecycle read guard first. A cold load must not observe a
+    // sibling's temporary lease or a session that it may still roll back.
+    pub(crate) async fn lock_session_entry(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let entry = {
+            let mut entries = self.session_entries.lock().unwrap();
+            entries.retain(|_, weak| weak.strong_count() > 0);
+            match entries.get(id).and_then(Weak::upgrade) {
+                Some(entry) => entry,
+                None => {
+                    let entry = Arc::new(AsyncMutex::new(()));
+                    entries.insert(id.to_owned(), Arc::downgrade(&entry));
+                    entry
+                }
+            }
+        };
+        entry.lock_owned().await
     }
 
     pub(crate) fn resolve_route(

@@ -45,12 +45,14 @@ pub async fn dispatch_rpc(
     let logger = state.ctx.logger_named("bridge.rpc");
     let lifecycle = state.session_lifecycle.clone();
     let (_write, _read) = match method.as_str() {
-        // Session lifecycle and turn entry points may acquire and roll back a
-        // write lease on failure. Serialize them so sibling turns never share a
-        // transient lease or race on cold replay.
-        "session.unload" | "session.create" | "turn.run" | "turn.resume" | "turn.followup"
-        | "turn.steer" => (Some(lifecycle.write().await), None),
-        "turn.remove_inbox"
+        "session.unload" | "session.create" => (Some(lifecycle.write().await), None),
+        // Compact guards only its synchronous reservation, not the model call.
+        "session.compact" => (None, None),
+        "turn.run"
+        | "turn.resume"
+        | "turn.followup"
+        | "turn.steer"
+        | "turn.remove_inbox"
         | "tools.set_session_active"
         | "prompt.set_section"
         | "subagent.spawn"
@@ -702,6 +704,7 @@ async fn handle_session_configure(
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: SessionConfigureParams = parse_params(params)?;
+    let _entry = state.lock_session_entry(&p.session_id).await;
     check_session_config_target(&state, &p.session_id)?;
     let sessions = sessions_service(&state)?;
     let tools = tools_service(&state)?;
@@ -762,6 +765,7 @@ async fn handle_session_append_notice(
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: SessionAppendNoticeParams = parse_params(params)?;
+    let _entry = state.lock_session_entry(&p.session_id).await;
     let source = context_source(&p.source)?;
     let sessions = sessions_service(&state)?;
     let session = require_session(&sessions, &p.session_id)?;
@@ -893,6 +897,16 @@ struct SessionForkParams {
 
 async fn handle_session_fork(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
     let p: SessionForkParams = parse_params(params)?;
+    // A caller can start a turn on an explicit destination before fork returns.
+    // Lock both IDs in a stable order, including for opposing forks.
+    let source = p.session_id.as_str();
+    let target = p.new_id.as_deref().unwrap_or(source);
+    let _first = state.lock_session_entry(source.min(target)).await;
+    let _second = if source != target {
+        Some(state.lock_session_entry(source.max(target)).await)
+    } else {
+        None
+    };
     let sessions = sessions_service(&state)?;
     let parent = require_session(&sessions, &p.session_id)?;
     let seq = p.at_seq.unwrap_or_else(|| parent.last_seq());
@@ -930,6 +944,8 @@ struct SessionCompactParams {
 
 async fn handle_session_compact(state: Arc<BridgeState>, params: Value) -> Result<Value, RpcError> {
     let p: SessionCompactParams = parse_params(params)?;
+    let lifecycle = state.session_lifecycle.read().await;
+    let entry = state.lock_session_entry(&p.session_id).await;
     let sessions = sessions_service(&state)?;
     let session = require_session(&sessions, &p.session_id)?;
     let handoff = handoff_service(&state)?;
@@ -940,11 +956,14 @@ async fn handle_session_compact(state: Arc<BridgeState>, params: Value) -> Resul
         model,
         focus: p.focus,
     };
-    let report = agent_loop
-        .run_maintenance(&p.session_id, move |cancel| {
-            let session = Arc::clone(&session);
-            async move { handoff.handoff_now(session, options, cancel).await }
-        })
+    // run_maintenance reserves the slot synchronously. From here is_busy()
+    // prevents unload and the agent loop handles busy turns and inbox routing.
+    let maintenance = agent_loop.run_maintenance(&p.session_id, move |cancel| async move {
+        handoff.handoff_now(session, options, cancel).await
+    });
+    drop(entry);
+    drop(lifecycle);
+    let report = maintenance
         .await
         .map_err(|err| RpcError::app(-32006, err.to_string()))?
         .map_err(|e| RpcError::from_diagnostic(-32603, e.to_diagnostic()))?;
@@ -977,6 +996,7 @@ async fn handle_session_context_pressure(
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: SessionContextPressureParams = parse_params(params)?;
+    let _entry = state.lock_session_entry(&p.session_id).await;
     let sessions = sessions_service(&state)?;
     let handoff = handoff_service(&state)?;
     let session = require_session(&sessions, &p.session_id)?;
@@ -1688,6 +1708,7 @@ async fn handle_turn_run(state: Arc<BridgeState>, params: Value) -> Result<Value
         return Err(RpcError::app(-32006, "bridge is shutting down"));
     }
     let p: TurnRunParams = parse_params(params)?;
+    let _entry = state.lock_session_entry(&p.session_id).await;
     let (provider, model) = state.resolve_route(p.provider, p.model);
     let opts = RunOptions {
         prepare_input: None,
@@ -1714,6 +1735,7 @@ async fn handle_turn_resume(state: Arc<BridgeState>, params: Value) -> Result<Va
         return Err(RpcError::app(-32006, "bridge is shutting down"));
     }
     let p: TurnResumeParams = parse_params(params)?;
+    let _entry = state.lock_session_entry(&p.session_id).await;
     let (provider, model) = state.resolve_route(p.provider, p.model);
     let opts = RunOptions {
         prepare_input: None,
@@ -1847,6 +1869,7 @@ async fn handle_turn_steer(state: Arc<BridgeState>, params: Value) -> Result<Val
         return Err(RpcError::app(-32006, "bridge is shutting down"));
     }
     let p: TurnSteerParams = parse_params(params)?;
+    let _entry = state.lock_session_entry(&p.session_id).await;
     let agent_loop = agent_loop_service(&state)?;
     let sessions = sessions_service(&state)?;
     let (session, lease) = acquire_turn_session(&state, p.session_id)?;
@@ -1868,6 +1891,7 @@ async fn handle_turn_followup(state: Arc<BridgeState>, params: Value) -> Result<
         return Err(RpcError::app(-32006, "bridge is shutting down"));
     }
     let p: TurnSteerParams = parse_params(params)?;
+    let _entry = state.lock_session_entry(&p.session_id).await;
     let agent_loop = agent_loop_service(&state)?;
     let sessions = sessions_service(&state)?;
     let (session, lease) = acquire_turn_session(&state, p.session_id)?;
