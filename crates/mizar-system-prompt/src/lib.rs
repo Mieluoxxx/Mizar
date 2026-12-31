@@ -24,6 +24,8 @@ pub struct PromptRenderContext<'a> {
     pub session_id: Option<&'a str>,
     pub provider: Option<&'a str>,
     pub model: Option<&'a str>,
+    /// Active tools from a non-resident archive, for read-only estimates.
+    pub archived_tools: Option<&'a [String]>,
 }
 
 type RenderSectionFn = dyn Fn(PromptRenderContext<'_>) -> Option<String> + Send + Sync;
@@ -87,6 +89,7 @@ impl SystemPrompt {
             session_id: Some(session_id),
             provider,
             model,
+            archived_tools: None,
         });
         if let Some(model) = model {
             prompt.push_str("\n\nCurrent model: ");

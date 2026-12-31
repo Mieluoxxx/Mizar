@@ -279,7 +279,7 @@
 
 - A 创建空会话后，B 对同一 ID 调用 `session.create` 或 `turn.run` 均应在回合开始前返回冲突。A 完成首轮并卸载后，B 仍不能重建同 ID，但可用 `turn.run` 追加第二轮。重启后两轮消息均存在。
 - A 调用 `session.create` 时省略 `id`，指定工作目录和标题。首轮前 A 对返回的 ID 调用 `turn.resume` 应提示不可恢复。恢复失败前后 B 使用该 ID 新建会话均应返回 `persistence.session_busy`。A 完成首轮并卸载后，B 读取历史和检查 JSONL 文件头，工作目录与标题均应保留。
-- A 持有已落盘的父会话写锁时，B 调用 `turn.resume` 应返回 `persistence.session_busy`，不产生 runId。对已落盘的子会话应返回 `rpc.forbidden`。
+- A 持有已落盘的父会话写锁时，B 调用 `turn.resume`、`turn.run`、`turn.followup` 或 `turn.steer` 均应在冷重放与修复前返回 `persistence.session_busy`，不产生 runId；对已落盘的子会话返回 `rpc.forbidden`。A 对归档会话执行冷 `turn.run` 后卸载前，B 仍可用 `session.history` 只读查询，但不能并发启动写回合；A 卸载后 B 可正常接管。
 - A 卸载后，B 尝试恢复已完成的回合应返回不可恢复，释放新取得的锁。A 能继续追加对话，B 再查历史能看到最新消息。 让 A 更改 cwd 后卸载，B 再用 `turn.run` 执行 `pwd`，应输出新目录。
 - A 对未使用的 ID 调用 `turn.resume` 应返回不可恢复。B 无需等待即可用该 ID 创建会话。
 
@@ -287,6 +287,8 @@
 
 | 操作 | 可观测结果 |
 | --- | --- |
+| 为会话 A 完成一轮对话，调用 `session.compact`，让本地模型端点在 `handoff.start` 后暂缓响应。向 A 发送 `turn.run`、`turn.resume`、`session.unload`、`turn.followup` 和 `turn.steer`，同时在同一 Bridge 向会话 B 发送 `turn.run`，最后放行压缩。 | 在 `handoff.end` 前，A 的运行、恢复与卸载均返回 `-32006`，两条信箱消息均确认进入 `next_turn`，B 获得 `runId` 并能独立执行。压缩结束后只处理已入队消息，被拒绝的显式请求不会启动回合。 |
+| 并发向同一已归档会话提交不可恢复的 `turn.resume` 与新 `turn.run`，并用另一 Bridge 进程尝试写入。 | 恢复请求返回不可恢复或忙，成功启动的回合始终持有写锁，另一进程在卸载前无法写入。 |
 | 分别运行 `mizar bridge --protocol-version`、`mizar bridge --version` 与 `mizar bridge --help`。 | `--protocol-version` 仅向 stdout 输出 `3.0` 并以退出码 0 退出；`--version` 输出 `mizar <version>`；`--help` 列出桥接选项并退出 0。 |
 | 启动 `mizar bridge --isolated --mock --sessions-dir none`，检查首帧并依次调用 `runtime.info`、`session.create`、`prompt.set_section`、`tools.register`、`tools.list`。 | stdout 每行均为合法 JSON-RPC 2.0 帧（所有内部日志仅出现在 stderr）；首帧为 `bridge.ready` 通知，含 `protocolVersion == "3.0"`、`mockMode == true`、`activeProvider == "mock"`；首帧与 `runtime.info` 均含 `toolsMode == "none"`；`runtime.info` 同含 `protocolVersion == "3.0"`、`bridgeVersion` 与完整工具清单；注册的动态工具立即出现在 `tools.list` 中。 |
 | 通过 TS SDK 连接提供模型元数据及用量的本地回放端点，读取 `runtime.info`、`llm.complete` 与 `tools.list` 的结果。 | 模型的 `contextWindow`、`maxTokens`、`reasoningEfforts` 和用量的 `inputTokens`、`outputTokens`、`totalTokens`、`cacheReadTokens`、`cacheWriteTokens`、`reasoningTokens` 与回放值一致。工具命名空间的 `description`、`instructions` 可为 `null`。 |
@@ -343,6 +345,8 @@
 | 调用 `tools.register` 传入 `{ annotations: { readOnlyHint: true } }`（仅提供部分 camelCase 字段）。 | 注册成功不返回 `-32602`，`tools.list` 中对应注解返回 `readOnlyHint: true` 且其余 Hint 默认 `false`。 |
 | 以 `--tools-mode coding` 启动桥接，创建两会话并通过 `session.configure` 分别绑定独立 `cwd`、`restrictToWorkspace: true`、`extraDirs`、`env` 与 `secretEnv`（含 `>= 4` 字符长密钥与 `< 4` 字符短值）；在会话内执行 `bash` / `read` 并触发 `tool.emit_update` 与错误返回，随后热更新 `session.configure`。 | 两会话内置工具各自在独立 `cwd` 运行；`restrictToWorkspace` 拦截越界路径但放行 `extraDirs`；`bash` 子进程可正常读取 `env` / `secretEnv`，但所有工具输出、`structuredContent`、`details`、`agent.tool_update.preview`、`errorDetail` 与磁盘 JSONL 中长密钥均被替换为 `[secret:<KEY>]`，`< 4` 字符短值不被误伤，且 `session.configure` 响应仅回显 `secretEnvKeys` 不回显明文。 |
 | 对会话调用 `session.set_tool_policy({ disable: ["bash", "write"] })`，随后动态 `tools.register` 注册一个新的默认激活工具再查看当前会话工具声明。 | `bash` / `write` 被禁用，但后续热注册的新工具仍自动对当前会话生效，不被旧白名单误盖。 |
+| 启动 `mizar bridge --mock --tools-mode coding`，新建会话并用 `tools.set_session_active` 只激活 `grep`。首轮前分别在驻留和卸载后查询 `session.context_pressure`。再对显式空工具列表重复上述操作，并在冷查前设置不同的宿主工具策略。 | 同一工具配置的冷热估算和比例一致，显式空列表保持为空，宿主已指定的工具策略优先。冷查后 `session.unload` 返回 `unloaded: false`，归档无新增写入。 |
+| 两个 Bridge 进程共享会话目录。A 完成一轮并卸载，B 仅调用 `session.context_pressure`。A 再追加一轮后卸载，B 接着执行 `turn.run`，然后卸载并重启，查询 `session.history`。 | B 的占用查询成功且不占用写锁。B 接手的回合号为 3，接手时和重启后均能看到三轮输入与回复，JSONL 中没有重复序号或丢失的回合。 |
 | 会话运行中调用 `session.unload`，回合结束后再次调用 `session.unload`；随后由另一进程写入同会话或在本进程冷读 `session.history`、再发起新 `turn.run`。 | 活跃期间 `session.unload` 返回 `-32006` 拒绝；空闲时返回 `{ unloaded: true }` 并立即释放 OS 内核 `flock` 写锁；卸载后 `session.history` 通过只读冷读返回完整消息且不重新占用内存/写锁；后续 `turn.run` 从磁盘自动恢复历史与持久化 `cwd`。 |
 | 携带 `metadata` 调用 `turn.run`，并调用 `session.append_notice` 追加合成上下文，再使用 `beforeSeq` / `limit` / `ifVersion` 查询 `session.history`。 | `User.metadata` 落盘并在 `session.history` 原样返回但不发给 LLM；`ContextNotice` 返回 `role: "context"`、`seq` 与 `source`；分页正确返回 `oldestSeq` 与 `hasMore`，未变更时 `ifVersion` 返回 `{ unchanged: true }`。 |
 | 在会话空闲与活跃两种状态下分别调用 `turn.steer`，并在动态工具的 `tool.invoke` 响应中返回 `yieldTurn: true`。 | 空闲时 `turn.steer` 返回 `{ accepted: false, reason: "idle" }`；活跃时返回 `{ accepted: true }` 且在步边界（含纯文本末步收尾前）原子消费绝不丢失；工具返回 `yieldTurn: true` 后写完本步工具结果即以 `reason: "yielded"` 结束回合，不再发送额外模型请求。 |

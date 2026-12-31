@@ -1060,6 +1060,7 @@ struct ToolState {
     include_patterns: Option<Vec<String>>,
     exclude_patterns: Vec<String>,
     session_policies: HashMap<String, SessionToolPolicy>,
+    restore_additions: Vec<String>,
     session_configs: HashMap<String, Arc<SessionToolConfig>>,
 }
 
@@ -1141,13 +1142,24 @@ impl ToolState {
         ))
     }
 
-    fn is_tool_active_for_session(&self, session_id: Option<&str>, tool: &ToolDefinition) -> bool {
+    fn restored_policy(&self, mut names: Vec<String>) -> SessionToolPolicy {
+        for name in &self.restore_additions {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        SessionToolPolicy::Restored(names)
+    }
+
+    fn is_tool_active_for_session(
+        &self,
+        policy: Option<&SessionToolPolicy>,
+        tool: &ToolDefinition,
+    ) -> bool {
         if !Self::is_activatable(tool, self.is_excluded(&tool.name)) {
             return false;
         }
-        if let Some(sid) = session_id
-            && let Some(policy) = self.session_policies.get(sid)
-        {
+        if let Some(policy) = policy {
             return match policy {
                 SessionToolPolicy::Explicit { names, .. } | SessionToolPolicy::Restored(names) => {
                     names.iter().any(|n| n == &tool.name)
@@ -1169,13 +1181,13 @@ impl ToolState {
 
     fn push_named_defs<'a>(
         &'a self,
-        names: &'a [String],
+        names: &[String],
         seen: &mut HashSet<&'a str>,
         out: &mut Vec<&'a ToolDefinition>,
     ) {
         for name in names {
-            if seen.insert(name.as_str())
-                && let Some(def) = self.find(name)
+            if let Some(def) = self.find(name)
+                && seen.insert(def.name.as_str())
                 && Self::is_activatable(def, self.is_excluded(name))
             {
                 out.push(def.as_ref());
@@ -1184,9 +1196,19 @@ impl ToolState {
     }
 
     fn resolve_active_defs(&self, session_id: Option<&str>) -> Vec<&ToolDefinition> {
+        self.active_defs_for_policy(
+            session_id,
+            session_id.and_then(|id| self.session_policies.get(id)),
+        )
+    }
+
+    fn active_defs_for_policy(
+        &self,
+        session_id: Option<&str>,
+        policy: Option<&SessionToolPolicy>,
+    ) -> Vec<&ToolDefinition> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        let policy = session_id.and_then(|sid| self.session_policies.get(sid));
         match policy {
             Some(
                 SessionToolPolicy::Explicit {
@@ -1240,9 +1262,21 @@ impl ToolState {
     }
 
     fn resolve_callable_infos(&self, session_id: Option<&str>) -> Vec<ToolRuntimeInfo> {
-        self.callable_ids(session_id)
-            .into_iter()
-            .map(|i| self.tools[i].info())
+        self.callable_infos_for_policy(
+            session_id,
+            session_id.and_then(|id| self.session_policies.get(id)),
+        )
+    }
+
+    fn callable_infos_for_policy(
+        &self,
+        session_id: Option<&str>,
+        policy: Option<&SessionToolPolicy>,
+    ) -> Vec<ToolRuntimeInfo> {
+        self.tools
+            .iter()
+            .filter(|t| self.callable_with_policy(session_id, policy, t))
+            .map(|t| t.info())
             .collect()
     }
 
@@ -1250,31 +1284,32 @@ impl ToolState {
         let Some(tool) = self.find(tool_name) else {
             return false;
         };
+        self.callable_with_policy(
+            session_id,
+            session_id.and_then(|id| self.session_policies.get(id)),
+            tool,
+        )
+    }
+
+    fn callable_with_policy(
+        &self,
+        session_id: Option<&str>,
+        policy: Option<&SessionToolPolicy>,
+        tool: &ToolDefinition,
+    ) -> bool {
+        let tool_name = tool.name.as_str();
         if self.is_excluded(tool_name) || !self.visible(session_id, tool) {
             return false;
         }
         match tool.exposure {
-            ToolExposure::Direct => self.is_tool_active_for_session(session_id, tool),
-            ToolExposure::Codemode | ToolExposure::Deferred => {
-                if let Some(sid) = session_id {
-                    match self.session_policies.get(sid) {
-                        Some(SessionToolPolicy::Explicit { names: allowed, .. }) => {
-                            if !allowed.iter().any(|name| name == tool_name) {
-                                return false;
-                            }
-                        }
-                        Some(SessionToolPolicy::Delta { disable, .. }) => {
-                            if disable.contains(tool_name) {
-                                return false;
-                            }
-                        }
-                        Some(SessionToolPolicy::Restored(_))
-                        | Some(SessionToolPolicy::IncrementalAdded(_))
-                        | None => {}
-                    }
+            ToolExposure::Direct => self.is_tool_active_for_session(policy, tool),
+            ToolExposure::Codemode | ToolExposure::Deferred => match policy {
+                Some(SessionToolPolicy::Explicit { names, .. }) => {
+                    names.iter().any(|name| name == tool_name)
                 }
-                true
-            }
+                Some(SessionToolPolicy::Delta { disable, .. }) => !disable.contains(tool_name),
+                _ => true,
+            },
             ToolExposure::ModelOnly | ToolExposure::Hidden => false,
         }
     }
@@ -1559,13 +1594,18 @@ impl ToolRuntime {
         });
     }
 
+    pub fn set_restore_additions(&self, names: Vec<String>) {
+        self.state.lock().unwrap().restore_additions = names;
+    }
+
     pub fn restore_active_tools(&self, session_id: &str, names: Vec<String>) {
         self.update_policy(|st| {
             // A host may have set a policy before the first disk load.
+            let policy = st.restored_policy(names);
             if let std::collections::hash_map::Entry::Vacant(slot) =
                 st.session_policies.entry(session_id.to_owned())
             {
-                slot.insert(SessionToolPolicy::Restored(names));
+                slot.insert(policy);
                 true
             } else {
                 false
@@ -1839,17 +1879,35 @@ impl ToolRuntime {
     }
 
     pub fn declared_infos(&self, session_id: Option<&str>) -> Arc<[ToolRuntimeInfo]> {
+        self.declared_infos_with_snapshot(session_id, None)
+    }
+
+    /// Project a cold session's restored policy without publishing it or
+    /// reading/writing the declaration cache keyed only by session ID.
+    pub fn declared_infos_with_snapshot(
+        &self,
+        session_id: Option<&str>,
+        archived: Option<&[String]>,
+    ) -> Arc<[ToolRuntimeInfo]> {
         let key = session_id.map(str::to_owned);
         let (hooks, loadout, versions, stable) = {
             let st = self.state.lock().unwrap();
-            if let Some(cached) = st.declarations.get(&key) {
+            let current = session_id.and_then(|id| st.session_policies.get(id));
+            let restored = archived
+                .filter(|_| current.is_none() && st.include_patterns.is_none())
+                .map(|names| st.restored_policy(names.to_vec()));
+            if restored.is_none()
+                && let Some(cached) = st.declarations.get(&key)
+            {
                 return cached.clone();
             }
-            let active = st.resolve_active_defs(session_id);
+            let policy = current.or(restored.as_ref());
+            let active = st.active_defs_for_policy(session_id, policy);
             let declared = active.iter().map(|t| t.info()).collect();
-            let stable = active
-                .iter()
-                .all(|t| t.prepare_loadout.is_none() || st.stable_hooks.contains(&t.name));
+            let stable = restored.is_none()
+                && active
+                    .iter()
+                    .all(|t| t.prepare_loadout.is_none() || st.stable_hooks.contains(&t.name));
             let hooks: Vec<_> = active
                 .iter()
                 .filter_map(|t| t.prepare_loadout.clone())
@@ -1858,7 +1916,7 @@ impl ToolRuntime {
                 (vec![], vec![])
             } else {
                 (
-                    st.resolve_callable_infos(session_id),
+                    st.callable_infos_for_policy(session_id, policy),
                     st.tools
                         .iter()
                         .filter(|t| st.visible(session_id, t))
@@ -1870,7 +1928,7 @@ impl ToolRuntime {
                 hooks,
                 ToolLoadout {
                     explicit_local_only: matches!(
-                        session_id.and_then(|sid| st.session_policies.get(sid)),
+                        policy,
                         Some(SessionToolPolicy::Explicit { namespaces, .. }) if namespaces.is_empty()
                     ),
                     declared,
