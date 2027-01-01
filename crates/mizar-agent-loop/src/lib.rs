@@ -472,6 +472,7 @@ pub enum DeliveryOutcome {
 
 #[derive(Clone)]
 pub struct AgentToolResultEvent {
+    pub duration_ms: Option<u64>,
     pub session: Arc<Session>,
     pub tool_call_id: String,
     pub name: String,
@@ -3750,6 +3751,7 @@ impl AgentLoop {
         self.ctx.emit(
             EVENT_AGENT_TOOL_RESULT,
             AgentToolResultEvent {
+                duration_ms,
                 session: Arc::clone(session),
                 tool_call_id: call.id.clone(),
                 name: call.name.clone(),

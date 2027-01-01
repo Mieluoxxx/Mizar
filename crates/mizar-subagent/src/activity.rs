@@ -3,10 +3,10 @@ use mizar_agent_loop::{AgentToolCallEvent, AgentToolResultEvent};
 use serde::{Serialize, Serializer};
 use std::collections::VecDeque;
 use std::fmt::Write;
-use std::time::Instant;
 
 #[derive(Clone)]
 pub struct Operation {
+    pub error: String,
     pub name: String,
     pub args: String,
     pub duration_ms: Option<u64>,
@@ -16,11 +16,11 @@ pub struct Operation {
 #[derive(Clone)]
 pub struct ToolActivity {
     id: String,
-    started: Instant,
+    pub omitted: usize,
+    pub omitted_failures: usize,
     pub operation: Operation,
     pub nested: Vec<Operation>,
     pub preview: String,
-    pub error: String,
 }
 
 #[derive(Clone)]
@@ -66,8 +66,10 @@ impl ActivityLog {
         self.commit_text();
         self.push(Activity::Tool(ToolActivity {
             id: ev.call.id.clone(),
-            started: Instant::now(),
+            omitted: 0,
+            omitted_failures: 0,
             operation: Operation {
+                error: String::new(),
                 name: ev.call.name.clone(),
                 args: bounded(&ev.call.arguments, 1024),
                 duration_ms: None,
@@ -75,7 +77,6 @@ impl ActivityLog {
             },
             nested: Vec::new(),
             preview: String::new(),
-            error: String::new(),
         }));
     }
 
@@ -98,7 +99,7 @@ impl ActivityLog {
         let Some(tool) = self.pending(&ev.tool_call_id) else {
             return;
         };
-        tool.operation.duration_ms = Some(tool.started.elapsed().as_millis() as u64);
+        tool.operation.duration_ms = Some(ev.duration_ms.unwrap_or_default());
         tool.operation.failed = ev.is_error || ev.blocked;
         tool.preview = String::new();
         if tool.operation.failed {
@@ -115,7 +116,7 @@ impl ActivityLog {
                     .strip_prefix(&format!("Tool '{}' failed: ", ev.name))
                     .unwrap_or(message)
             };
-            tool.error = bounded(reason.trim(), 1024);
+            tool.operation.error = bounded(reason.trim(), 1024);
         }
         if ev.name == "codemode"
             && let Some(calls) = ev
@@ -123,15 +124,34 @@ impl ActivityLog {
                 .as_ref()
                 .and_then(|d| d["nested_calls"].as_array())
         {
+            // Keep chronological order while reserving detail slots for failures.
+            const LIMIT: usize = 32;
+            let failed =
+                |call: &serde_json::Value| call["status"] == "✗" || call["blocked"] == true;
+            let failures = calls.iter().filter(|c| failed(c)).count();
+            tool.omitted = calls.len().saturating_sub(LIMIT);
+            tool.omitted_failures = failures.saturating_sub(LIMIT);
+            let mut successes = LIMIT.saturating_sub(failures);
             tool.nested = calls
                 .iter()
-                .take(32)
+                .filter(|call| {
+                    if failed(call) {
+                        return true;
+                    }
+                    if successes == 0 {
+                        return false;
+                    }
+                    successes -= 1;
+                    true
+                })
+                .take(LIMIT)
                 .map(|call| Operation {
+                    error: bounded(call["error"].as_str().unwrap_or_default(), 1024),
                     name: call["name"].as_str().unwrap_or_default().to_owned(),
                     args: call["args_preview"].as_str().unwrap_or_default().to_owned(),
                     duration_ms: matches!(call["status"].as_str(), Some("✓" | "✗"))
                         .then(|| call["duration_ms"].as_u64().unwrap_or_default()),
-                    failed: call["status"] == "✗" || call["blocked"] == true,
+                    failed: failed(call),
                 })
                 .collect();
         }
@@ -140,7 +160,8 @@ impl ActivityLog {
     pub(super) fn reply(&mut self, text: &str) {
         self.draft.clear();
         if !text.is_empty() {
-            let reply = bounded(text, MAX_DETAIL_BYTES * 4);
+            let start = text.ceil_char_boundary(text.len().saturating_sub(MAX_DETAIL_BYTES * 4));
+            let reply = text[start..].to_owned();
             self.push(Activity::Reply(reply));
         }
     }

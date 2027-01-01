@@ -27,6 +27,10 @@ pub enum TaskDetail {
 }
 
 pub enum AgentEntry {
+    Omitted {
+        count: usize,
+        failures: usize,
+    },
     Prompt(String),
     Message(String),
     Reply(String),
@@ -123,6 +127,13 @@ impl AgentView {
             if let AgentEntry::Tool { failed, .. } = entry {
                 count += 1;
                 failures += usize::from(*failed);
+            } else if let AgentEntry::Omitted {
+                count: n,
+                failures: f,
+            } = entry
+            {
+                count += n;
+                failures += f;
             }
         }
         let folded =
@@ -175,6 +186,15 @@ impl AgentView {
                             .map(|l| l.line),
                     );
                 }
+                AgentEntry::Omitted { count, failures } => plain(
+                    &mut lines,
+                    &ui_format!(
+                        "… 省略 {count} 次操作，其中 {failures} 次失败",
+                        "… {count} operations omitted, {failures} failed"
+                    ),
+                    theme.text_muted,
+                    width,
+                ),
                 AgentEntry::Preview(text) => plain(&mut lines, text, theme.text_muted, width),
                 AgentEntry::Tool {
                     name,

@@ -146,7 +146,11 @@ impl TaskPanel {
             }
             return OverlayAction::None;
         }
-        if self.detail && kind == TaskKind::Agents && self.agent.key(key.code) {
+        if self.detail
+            && kind == TaskKind::Agents
+            && !(key.code == KeyCode::Enter && key.modifiers.contains(Modifiers::CONTROL))
+            && self.agent.key(key.code)
+        {
             return OverlayAction::None;
         }
         match key.code {

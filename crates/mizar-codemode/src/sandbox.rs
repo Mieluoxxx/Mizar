@@ -48,6 +48,8 @@ enum ScriptOutcome {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodemodeNestedCall {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
     pub id: String,
     pub name: String,
     pub args_preview: String,
@@ -617,7 +619,7 @@ pub(crate) async fn run_script(
                         let (slot, preview) = {
                             let mut list = nested.lock().unwrap();
                             let slot = list.len();
-                            list.push(CodemodeNestedCall { id: call_id, name: raw_name.clone(), args_preview, status: "⏳".into(), duration_ms: 0, blocked: false });
+                            list.push(CodemodeNestedCall { error: String::new(), id: call_id, name: raw_name.clone(), args_preview, status: "⏳".into(), duration_ms: 0, blocked: false });
                             (slot, updates.as_ref().map(|_| format_preview_calls(&list)))
                         };
                         if let (Some(cb), Some(preview)) = (&updates, preview) { cb(ToolUpdate {preview, details: None}); }
@@ -634,6 +636,11 @@ pub(crate) async fn run_script(
                                 entry.status = if res.is_error { "✗" } else { "✓" }.into();
                                 entry.duration_ms = elapsed;
                                 entry.blocked = res.blocked;
+                                if res.is_error || res.blocked {
+                                    // execute_nested redacts secrets before returning to the sandbox.
+                                    let message = res.error.as_ref().map_or(res.content.as_str(), |e| e.message.as_str());
+                                    entry.error = message.trim().chars().take(256).collect();
+                                }
                                 updates.as_ref().map(|_| format_preview_calls(&list))
                             } else { None }
                         };

@@ -22,10 +22,16 @@ fn agent_entries(log: ActivityLog, task: &str) -> Vec<AgentEntry> {
             Activity::Reply(text) => entries.push(AgentEntry::Reply(text)),
             Activity::Tool(tool) => {
                 if tool.nested.is_empty() || tool.operation.failed {
-                    entries.push(operation(tool.operation, tool.error));
+                    entries.push(operation(tool.operation));
                 }
                 for call in tool.nested {
-                    entries.push(operation(call, String::new()));
+                    entries.push(operation(call));
+                }
+                if tool.omitted > 0 {
+                    entries.push(AgentEntry::Omitted {
+                        count: tool.omitted,
+                        failures: tool.omitted_failures,
+                    });
                 }
                 if !tool.preview.is_empty() {
                     entries.push(AgentEntry::Preview(tool.preview));
@@ -39,7 +45,7 @@ fn agent_entries(log: ActivityLog, task: &str) -> Vec<AgentEntry> {
     entries
 }
 
-fn operation(op: Operation, error: String) -> AgentEntry {
+fn operation(op: Operation) -> AgentEntry {
     let name = match op.name.as_str() {
         "read" => ui_text("读取", "Read"),
         "grep" => ui_text("搜索", "Search"),
@@ -52,7 +58,7 @@ fn operation(op: Operation, error: String) -> AgentEntry {
         target: summarize_tool_args(&op.args),
         duration_ms: op.duration_ms,
         failed: op.failed,
-        error,
+        error: op.error,
     }
 }
 
