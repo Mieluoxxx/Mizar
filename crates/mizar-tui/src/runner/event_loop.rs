@@ -158,6 +158,7 @@ pub(super) async fn run_event_loop(
                 if needs_redraw {
                     if is_foreground_tty() {
                         terminal.draw_synced(app)?;
+                        app.report_diagram_warnings(|reason| ctx.logger_named("mermaid").warn(reason));
                         needs_redraw = false;
                     } else {
                         log_job_control_event("fg_lost_before_draw", json!({}));

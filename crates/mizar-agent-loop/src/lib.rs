@@ -487,6 +487,7 @@ pub enum DeliveryOutcome {
 
 #[derive(Clone)]
 pub struct AgentToolResultEvent {
+    pub duration_ms: Option<u64>,
     pub session: Arc<Session>,
     pub tool_call_id: String,
     pub name: String,
@@ -1179,6 +1180,8 @@ struct StepGuard {
 #[derive(Default)]
 struct AttemptProgress {
     saw_reasoning_delta: bool,
+    last_summary_index: Option<usize>,
+    summary_prefixes: BTreeMap<usize, String>,
     saw_text_delta: bool,
     has_visible_output: bool,
     has_tool_calls: bool,
@@ -1187,6 +1190,25 @@ struct AttemptProgress {
 }
 
 impl AttemptProgress {
+    // Replay skips whitespace-only reasoning blocks. Hold a new summary's leading
+    // whitespace until it has visible content, then preserve it with the first delta.
+    fn reasoning_delta(&mut self, index: usize, text: &str, summary: bool) -> Option<String> {
+        if summary && self.last_summary_index != Some(index) && text.trim().is_empty() {
+            self.summary_prefixes
+                .entry(index)
+                .or_default()
+                .push_str(text);
+            return None;
+        }
+        let mut delta = self.summary_prefixes.remove(&index).unwrap_or_default();
+        if self.last_summary_index.is_some_and(|prev| prev != index) {
+            delta.insert(0, '\n');
+        }
+        self.last_summary_index = summary.then_some(index);
+        delta.push_str(text);
+        Some(delta)
+    }
+
     fn has_draft_output(&self) -> bool {
         self.saw_reasoning_delta || self.saw_text_delta || self.has_tool_calls
     }
@@ -1253,14 +1275,21 @@ impl StepGuard {
                 }
             }
             StreamChunk::BlockEnd {
+                index,
                 block: ContentBlock::Reasoning { text },
-                ..
-            } if !text.is_empty() => progress.saw_reasoning_delta = true,
+            } => {
+                progress.summary_prefixes.remove(index);
+                if text.is_empty() {
+                    return;
+                }
+                progress.saw_reasoning_delta = true;
+            }
             StreamChunk::BlockStart {
                 index,
                 kind: ContentBlockKind::ToolCall,
             } => {
                 progress.has_tool_calls = true;
+                progress.last_summary_index = None;
                 progress.tool_drafts.entry(*index).or_default();
             }
             StreamChunk::ToolCallDelta { .. }
@@ -1296,16 +1325,22 @@ impl StepGuard {
                     ts_ms,
                 },
             ),
-            StreamChunk::ReasoningDelta { text, .. }
-            | StreamChunk::ReasoningSummaryDelta { text, .. } => self.ctx.emit(
-                EVENT_AGENT_REASONING_DELTA,
-                AgentReasoningDeltaEvent {
-                    summary: matches!(chunk, StreamChunk::ReasoningSummaryDelta { .. }),
-                    session: Arc::clone(&self.session),
-                    text: text.clone(),
-                    ts_ms,
-                },
-            ),
+            StreamChunk::ReasoningDelta { index, text }
+            | StreamChunk::ReasoningSummaryDelta { index, text } => {
+                let summary = matches!(chunk, StreamChunk::ReasoningSummaryDelta { .. });
+                let Some(text) = progress.reasoning_delta(*index, text, summary) else {
+                    return;
+                };
+                self.ctx.emit(
+                    EVENT_AGENT_REASONING_DELTA,
+                    AgentReasoningDeltaEvent {
+                        summary,
+                        session: Arc::clone(&self.session),
+                        text,
+                        ts_ms,
+                    },
+                );
+            }
             StreamChunk::ToolCallDelta {
                 index,
                 id,
@@ -3799,6 +3834,7 @@ impl AgentLoop {
         self.ctx.emit(
             EVENT_AGENT_TOOL_RESULT,
             AgentToolResultEvent {
+                duration_ms,
                 session: Arc::clone(session),
                 tool_call_id: call.id.clone(),
                 name: call.name.clone(),

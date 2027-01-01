@@ -1,12 +1,66 @@
 use cordis::Context;
-use mizar_client_core::{truncate_display, ui_format, ui_text};
+use mizar_client_core::{
+    format_tokens, single_line_text, summarize_tool_args, truncate_display, ui_format, ui_text,
+};
 use mizar_schedule::{SERVICE_SCHEDULE, ScheduleRuntime};
-use mizar_subagent::{AgentState, SERVICE_SUBAGENT, SubagentRuntime};
+use mizar_subagent::{
+    Activity, ActivityLog, AgentState, Operation, SERVICE_SUBAGENT, SubagentRuntime,
+};
 use mizar_tui_ui::{
     AppState, NoticeLevel,
-    overlay::{TaskCommand, TaskKind, TaskRow},
+    overlay::{AgentEntry, TaskCommand, TaskDetail, TaskKind, TaskRow},
 };
 use std::time::Duration;
+
+fn agent_entries(log: ActivityLog, task: &str) -> Vec<AgentEntry> {
+    let mut entries = Vec::new();
+    for (index, entry) in log.entries.into_iter().enumerate() {
+        match entry {
+            Activity::Prompt(ref prompt) if index == 0 && prompt == task => {}
+            Activity::Prompt(text) => entries.push(AgentEntry::Prompt(text)),
+            Activity::Progress(text) => entries.push(AgentEntry::Message(text)),
+            Activity::Reply(text) => entries.push(AgentEntry::Reply(text)),
+            Activity::Tool(tool) => {
+                if tool.nested.is_empty() || tool.operation.failed {
+                    entries.push(operation(tool.operation));
+                }
+                for call in tool.nested {
+                    entries.push(operation(call));
+                }
+                if tool.omitted > 0 {
+                    entries.push(AgentEntry::Omitted {
+                        count: tool.omitted,
+                        failures: tool.omitted_failures,
+                    });
+                }
+                if !tool.preview.is_empty() {
+                    entries.push(AgentEntry::Preview(tool.preview));
+                }
+            }
+        }
+    }
+    if !log.draft.is_empty() {
+        entries.push(AgentEntry::Message(log.draft));
+    }
+    entries
+}
+
+fn operation(op: Operation) -> AgentEntry {
+    let name = match op.name.as_str() {
+        "read" => ui_text("读取", "Read"),
+        "grep" => ui_text("搜索", "Search"),
+        "find" => ui_text("查找", "Find"),
+        "ls" => ui_text("列出", "List"),
+        other => other,
+    };
+    AgentEntry::Tool {
+        name: name.to_owned(),
+        target: summarize_tool_args(&op.args),
+        duration_ms: op.duration_ms,
+        failed: op.failed,
+        error: op.error,
+    }
+}
 
 pub(super) fn has_pending(ctx: &Context, sid: &str) -> bool {
     ctx.get::<ScheduleRuntime>(SERVICE_SCHEDULE)
@@ -32,33 +86,38 @@ pub(super) fn refresh(ctx: &Context, sid: &str, app: &mut AppState) {
                 AgentState::Failed => ui_text("✗ 失败", "✗ Failed"),
             };
             let secs = w.elapsed_ms / 1000;
-            let tokens = if w.tokens == 0 {
-                "—".to_owned()
-            } else {
-                w.tokens.to_string()
-            };
             let mode = w.delegation.mode.as_str();
             let workspace = w.delegation.workspace.as_str();
-            let status = format!(
-                "{mode} · {state} {}  {tokens} tok  {:02}:{:02}",
-                w.action,
-                secs / 60,
-                secs % 60
-            );
+            let mut status = format!("{mode} · {state}");
+            let step = w.detail.step;
+            if step > 0 {
+                status.push_str(&ui_format!(" · 第 {step} 步", " · Step {step}"));
+            }
+            status.push_str(&format!(" · {:02}:{:02}", secs / 60, secs % 60));
+            if w.tokens > 0 {
+                status.push_str(&format!(" · {} tok", format_tokens(w.tokens)));
+            }
             TaskRow {
-                title: truncate_display(&w.task, 120),
+                title: truncate_display(
+                    &mizar_client_core::tool_format::abbreviate_home_path(&single_line_text(
+                        &w.task,
+                    )),
+                    120,
+                ),
                 status,
                 active: w.status == AgentState::Running,
                 failed: w.status == AgentState::Failed,
                 can_send: w.status != AgentState::Cancelled,
-                detail: format!(
-                    "{} · {}\n{mode} · {workspace} · {}\n{}\n{}",
-                    w.model,
-                    w.id,
-                    w.cwd.as_deref().unwrap_or(""),
-                    w.delegation.write_scope.join(", "),
-                    w.detail
-                ),
+                detail: TaskDetail::Agent {
+                    entries: agent_entries(w.detail, &w.task),
+                    task: w.task,
+                    model: w.model,
+                    workspace: format!(
+                        "{mode} · {workspace} · {}\n{}",
+                        w.cwd.as_deref().unwrap_or(""),
+                        w.delegation.write_scope.join(", ")
+                    ),
+                },
                 id: w.id,
             }
         })
@@ -89,14 +148,14 @@ pub(super) fn refresh(ctx: &Context, sid: &str, app: &mut AppState) {
                 id: s.id,
                 title: truncate_display(&s.text, 120),
                 status,
-                detail: format!(
+                detail: TaskDetail::Schedule(format!(
                     "{}\n\n{}",
                     s.text,
                     ui_text(
                         "仅在当前 Mizar 进程内有效。重复提醒在领取前会合并。",
                         "Runs while Mizar is open. Unclaimed repeats are coalesced."
                     )
-                ),
+                )),
                 active: true,
                 failed: false,
                 can_send: false,

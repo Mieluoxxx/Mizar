@@ -39,7 +39,9 @@ impl Rows<'_> {
 }
 
 fn continuation(row: &RenderedLine) -> bool {
-    row.soft_wrapped || matches!(row.copy, CopySource::Table { sub_row: 1.., .. })
+    row.diagram_continuation
+        || row.soft_wrapped
+        || matches!(row.copy, CopySource::Table { sub_row: 1.., .. })
 }
 
 fn outer_border(row: &RenderedLine) -> bool {
