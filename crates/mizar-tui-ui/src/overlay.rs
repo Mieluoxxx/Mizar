@@ -14,7 +14,7 @@ mod input;
 mod jobs;
 mod tasks;
 pub use jobs::{JobRow, JobsPanel};
-pub use tasks::{TaskCommand, TaskKind, TaskPanel, TaskRow};
+pub use tasks::{AgentEntry, TaskCommand, TaskDetail, TaskKind, TaskPanel, TaskRow};
 mod list;
 mod render;
 mod render_modals;

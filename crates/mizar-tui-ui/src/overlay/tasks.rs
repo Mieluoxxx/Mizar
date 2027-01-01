@@ -1,3 +1,7 @@
+mod agent;
+use agent::AgentView;
+pub use agent::{AgentEntry, TaskDetail};
+
 use super::{
     OverlayAction, OverlayGeometry,
     render::{centered_rect, list_window, render_modal_frame},
@@ -32,7 +36,7 @@ pub struct TaskRow {
     pub id: String,
     pub title: String,
     pub status: String,
-    pub detail: String,
+    pub detail: TaskDetail,
     pub active: bool,
     pub failed: bool,
     pub can_send: bool,
@@ -44,6 +48,7 @@ pub struct TaskPanel {
     selected: Option<String>,
     detail: bool,
     scroll: u16,
+    agent: AgentView,
     confirm: bool,
     draft: Option<TextInput>,
     target: Option<String>,
@@ -57,6 +62,7 @@ impl TaskPanel {
         self.selected = None;
         self.detail = false;
         self.scroll = 0;
+        self.agent = AgentView::default();
         self.confirm = false;
         self.draft = None;
         self.target = None;
@@ -82,7 +88,11 @@ impl TaskPanel {
     }
     fn navigate(&mut self, kind: TaskKind, delta: isize) {
         if self.detail {
-            self.scroll = self.scroll.saturating_add_signed(delta as i16);
+            if kind == TaskKind::Agents {
+                self.agent.navigate(delta);
+            } else {
+                self.scroll = self.scroll.saturating_add_signed(delta as i16);
+            }
             return;
         }
         let index = self
@@ -136,6 +146,13 @@ impl TaskPanel {
             }
             return OverlayAction::None;
         }
+        if self.detail
+            && kind == TaskKind::Agents
+            && !(key.code == KeyCode::Enter && key.modifiers.contains(Modifiers::CONTROL))
+            && self.agent.key(key.code)
+        {
+            return OverlayAction::None;
+        }
         match key.code {
             KeyCode::Escape if self.detail => {
                 self.detail = false;
@@ -168,6 +185,7 @@ impl TaskPanel {
                         }
                         KeyCode::Enter => {
                             self.detail = true;
+                            self.agent = AgentView::default();
                             self.scroll = 0;
                         }
                         _ => {}
@@ -196,6 +214,7 @@ impl TaskPanel {
                     {
                         self.selected = self.rows(kind).get(*i).map(|r| r.id.clone());
                         self.detail = true;
+                        self.agent = AgentView::default();
                         self.scroll = 0;
                     }
                 }
@@ -239,6 +258,11 @@ impl TaskPanel {
             area.width.saturating_sub(4).min(102),
             h.min(area.height),
         );
+        if agents && self.detail {
+            frame
+                .buffer_mut()
+                .set_style(area, Style::default().fg(theme.text_dim));
+        }
         let inner = render_modal_frame(
             frame,
             rect,
@@ -254,9 +278,17 @@ impl TaskPanel {
         let width = inner.width - 2;
         let body = Rect::new(inner.x + 1, inner.y + 1, width, inner.height - 3);
         let footer = Rect::new(body.x, inner.bottom() - 1, width, 1);
-        let row = index.map(|i| &self.rows(kind)[i]);
+        let row = index.map(|i| {
+            if agents {
+                &self.agents[i]
+            } else {
+                &self.schedules[i]
+            }
+        });
         let mut hint = if width < 62 && !self.detail {
             ui_text("N 新建 · ⏎ 查看 · Esc 关闭", "N New · ⏎ Open · Esc Close").to_owned()
+        } else if self.detail && agents {
+            self.agent.hint(width)
         } else if self.detail {
             ui_text("↑↓ 滚动 · Esc 返回", "↑↓ Scroll · Esc Back").to_string()
         } else {
@@ -329,10 +361,16 @@ impl TaskPanel {
             frame.set_cursor_position((x, body.y + 1));
             hint = ui_text("Enter 确认 · Esc 取消", "Enter Submit · Esc Cancel").to_owned();
         } else if self.detail
+            && agents
             && let Some(row) = row
         {
+            self.agent.render(frame, body, row, theme);
+        } else if self.detail
+            && let Some(row) = row
+            && let TaskDetail::Schedule(detail) = &row.detail
+        {
             let mut text = TextInput::new();
-            text.set_text_end(&format!("{}\n{}\n\n{}", row.title, row.status, row.detail));
+            text.set_text_end(&format!("{}\n{}\n\n{}", row.title, row.status, detail));
             let layout = text.layout_cached(width);
             let max = layout
                 .line_count()

@@ -1,10 +1,14 @@
 //! Thin coordinator delegating read-only subagent turns to `mizar-agent-loop`
 //! over persisted child sessions owned by a parent conversation.
 use cordis::{BoxError, BoxFuture, Cleanup, Context, Inject, Plugin};
+mod activity;
+pub use activity::{Activity, ActivityLog, Operation, ToolActivity};
 use mizar_agent_loop::{
-    AgentLoop, AgentStepStartEvent, AgentToolCallEvent, AgentToolResultEvent, AgentTurnEndEvent,
-    AgentUsageEvent, EVENT_AGENT_STEP_START, EVENT_AGENT_TOOL_CALL, EVENT_AGENT_TOOL_RESULT,
-    EVENT_AGENT_TURN_END, EVENT_AGENT_USAGE, InboxMessage, TurnEndReason,
+    AgentLoop, AgentRetryEvent, AgentStepStartEvent, AgentTextDeltaEvent, AgentToolCallEvent,
+    AgentToolResultEvent, AgentToolUpdateEvent, AgentTurnEndEvent, AgentUsageEvent,
+    EVENT_AGENT_RETRY, EVENT_AGENT_STEP_START, EVENT_AGENT_TEXT_DELTA, EVENT_AGENT_TOOL_CALL,
+    EVENT_AGENT_TOOL_RESULT, EVENT_AGENT_TOOL_UPDATE, EVENT_AGENT_TURN_END, EVENT_AGENT_USAGE,
+    InboxMessage, TurnEndReason,
 };
 use mizar_llm::{LlmRuntime, ModelInfo, ReasoningEffort};
 use mizar_session::{
@@ -47,7 +51,7 @@ pub struct SubagentInfo {
     pub model: String,
     pub tokens: u64,
     pub elapsed_ms: u64,
-    pub detail: String,
+    pub detail: ActivityLog,
 }
 
 struct LiveChild {
@@ -59,12 +63,6 @@ struct LiveChild {
 }
 
 impl LiveChild {
-    fn append(&mut self, line: &str) {
-        self.info.detail.push_str(line);
-        self.info.detail.push('\n');
-        truncate_tail_bytes(&mut self.info.detail, MAX_DETAIL_BYTES);
-    }
-
     fn snapshot(&self) -> SubagentInfo {
         let mut info = self.info.clone();
         if self.active {
@@ -430,8 +428,8 @@ impl SubagentRuntime {
         );
         self.apply_child_tool_policy(&parent.id, &id);
 
-        let mut detail = format!("❯ {task}\n");
-        truncate_tail_bytes(&mut detail, MAX_DETAIL_BYTES);
+        let mut detail = ActivityLog::default();
+        detail.push(Activity::Prompt(task.clone()));
         let model_label = format_selection(&selection);
         let info = SubagentInfo {
             id: id.clone(),
@@ -516,7 +514,7 @@ impl SubagentRuntime {
                 model,
                 tokens: 0,
                 elapsed_ms: 0,
-                detail: String::new(),
+                detail: ActivityLog::default(),
             });
         }
         out.sort_by(|a, b| {
@@ -580,7 +578,7 @@ impl SubagentRuntime {
                         model: model_label,
                         tokens: 0,
                         elapsed_ms: 0,
-                        detail: String::new(),
+                        detail: ActivityLog::default(),
                     },
                     start: Instant::now(),
                     active: false,
@@ -591,6 +589,7 @@ impl SubagentRuntime {
                 entry.info.status,
                 entry.start,
                 entry.stop_requested,
+                entry.info.detail.step,
             );
             entry.owner_id.clone_from(&parent.id);
             entry.stop_requested = false;
@@ -598,8 +597,9 @@ impl SubagentRuntime {
                 entry.start = Instant::now();
                 entry.active = true;
                 entry.info.status = AgentState::Running;
+                entry.info.detail.step = 0;
             }
-            entry.append(&format!("❯ {text}"));
+            entry.info.detail.push(Activity::Prompt(text.clone()));
             prev
         };
 
@@ -614,7 +614,9 @@ impl SubagentRuntime {
                     entry.info.status,
                     entry.start,
                     entry.stop_requested,
+                    entry.info.detail.step,
                 ) = prev;
+                entry.info.detail.entries.pop_back();
             }
             return Err(err.to_string());
         }
@@ -726,7 +728,7 @@ impl SubagentRuntime {
                             .unwrap_or_default(),
                         tokens: 0,
                         elapsed_ms: 0,
-                        detail: String::new(),
+                        detail: ActivityLog::default(),
                     },
                     start: Instant::now(),
                     active: still_busy,
@@ -741,7 +743,8 @@ impl SubagentRuntime {
                 entry.info.elapsed_ms = entry.start.elapsed().as_millis() as u64;
             }
             entry.info.action.clear();
-            entry.append(&reply);
+            entry.info.detail.step = ev.steps;
+            entry.info.detail.reply(&reply);
             summarize_task(&entry.info.task)
         };
 
@@ -859,12 +862,11 @@ impl SubagentRuntime {
             }
             Some("status") => {
                 let child_id = id()?;
-                let mut worker = self
+                let worker = self
                     .list(sid)
                     .into_iter()
                     .find(|w| w.id == child_id)
                     .ok_or("Unknown agent")?;
-                truncate_tail_bytes(&mut worker.detail, MAX_DETAIL_BYTES);
                 json!(worker)
             }
             _ => return Err("Invalid subagent action".into()),
@@ -934,7 +936,34 @@ impl Plugin for SubagentPlugin {
                         if !route.is_empty() {
                             w.info.model = route;
                         }
+                        w.info.detail.commit_text();
+                        w.info.detail.step = ev.step;
                         w.info.action = format!("#{}", ev.step);
+                    });
+                }
+            })?;
+
+            let r = runtime.clone();
+            ctx.on(EVENT_AGENT_TEXT_DELTA, move |ev: &AgentTextDeltaEvent| {
+                if let Some(w) = r.state.lock().unwrap().workers.get_mut(&ev.session.id)
+                    && w.active
+                {
+                    w.info.detail.text(&ev.text);
+                }
+            })?;
+
+            let r = runtime.clone();
+            ctx.on(EVENT_AGENT_RETRY, move |ev: &AgentRetryEvent| {
+                if ev.reset_draft && ev.session.header().is_subagent() {
+                    r.update(&ev.session.id, |w| w.info.detail.draft.clear());
+                }
+            })?;
+
+            let r = runtime.clone();
+            ctx.on(EVENT_AGENT_TOOL_UPDATE, move |ev: &AgentToolUpdateEvent| {
+                if ev.name == "codemode" && ev.session.header().is_subagent() {
+                    r.update(&ev.session.id, |w| {
+                        w.info.detail.preview(&ev.tool_call_id, &ev.preview)
                     });
                 }
             })?;
@@ -944,7 +973,7 @@ impl Plugin for SubagentPlugin {
                 if ev.session.header().is_subagent() {
                     r.update(&ev.session.id, |w| {
                         w.info.action.clone_from(&ev.call.name);
-                        w.append(&format!("→ {}", ev.call.name));
+                        w.info.detail.start(ev);
                     });
                 }
             })?;
@@ -952,14 +981,7 @@ impl Plugin for SubagentPlugin {
             let r = runtime.clone();
             ctx.on(EVENT_AGENT_TOOL_RESULT, move |ev: &AgentToolResultEvent| {
                 if ev.session.header().is_subagent() {
-                    r.update(&ev.session.id, |w| {
-                        let mark = if ev.is_error || ev.blocked {
-                            "✗"
-                        } else {
-                            "✓"
-                        };
-                        w.append(&format!("{mark} {}", ev.name));
-                    });
+                    r.update(&ev.session.id, |w| w.info.detail.finish(ev));
                 }
             })?;
 
