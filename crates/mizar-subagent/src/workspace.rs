@@ -213,14 +213,37 @@ pub(crate) async fn open(
                 return Err("Start worktree agents at the Git repository root".into());
             }
             if saved.is_none() {
-                if let Err(err) = setup(
-                    stop,
-                    run(git(parent).args(["worktree", "add", "--detach", dest, "HEAD"])),
-                )
-                .await
-                {
-                    // A timed out checkout may already have registered its private worktree.
-                    discard_empty(id, d, &path).await;
+                if path.try_exists().map_err(|e| e.to_string())? {
+                    return Err("Child workspace already exists".into());
+                }
+                // Split registration from checkout. Cancelling a slow checkout must stop
+                // the Git process doing the writes, not just its worktree-add parent.
+                let result = async {
+                    setup(
+                        stop,
+                        run(git(parent).args([
+                            "worktree",
+                            "add",
+                            "--detach",
+                            "--no-checkout",
+                            dest,
+                            "HEAD",
+                        ])),
+                    )
+                    .await?;
+                    setup(
+                        stop,
+                        run(git(&path).args(["read-tree", "--reset", "-u", "HEAD"])),
+                    )
+                    .await
+                }
+                .await;
+                if let Err(err) = result {
+                    if path.exists()
+                        && let Err(cleanup) = remove_unpublished_tree(parent, &path).await
+                    {
+                        return Err(format!("{err}. Could not remove {dest}: {cleanup}"));
+                    }
                     return Err(err);
                 }
             } else {
@@ -290,24 +313,29 @@ pub(crate) async fn open(
                 let _ = std::fs::remove_dir(&path);
                 return Err(err);
             }
-            let mounted = match setup(
+            let mounted = setup(
                 stop,
                 layerfs(&["workspace", "mount", project, id, "--host", "--path", dest]),
             )
             .await
-            {
-                Ok(mounted) => mounted,
-                Err(err) => {
-                    // Never remove an existing branch on a failed resume.
-                    if saved.is_none() {
-                        let _ = layerfs(&["branch", "remove", project, id]).await;
-                        let _ = std::fs::remove_dir(&path);
-                    }
-                    return Err(err);
+            .and_then(|mounted| {
+                if mounted["path"] != dest || mounted["workspace"] != format!("host:{id}") {
+                    return Err("LayerFS returned an unexpected workspace or path".to_owned());
                 }
-            };
-            if mounted["path"] != dest || mounted["workspace"] != format!("host:{id}") {
-                return Err("LayerFS returned an unexpected workspace or path".into());
+                Ok(())
+            });
+            if let Err(err) = mounted {
+                // A daemon can finish mounting even if the calling CLI was cancelled.
+                // Only a fresh fork is owned exclusively by this failed submission.
+                if saved.is_none() {
+                    let _ = layerfs(&["workspace", "unmount", &format!("host:{id}")]).await;
+                    let removed = layerfs(&["branch", "remove", project, id]).await;
+                    let _ = std::fs::remove_dir(&path);
+                    if let Err(cleanup) = removed {
+                        return Err(format!("{err}. Check LayerFS branch {id}: {cleanup}"));
+                    }
+                }
+                return Err(err);
             }
         }
     }
@@ -339,13 +367,19 @@ pub(crate) async fn close_layer(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+// Only used with a freshly allocated ID before any child has entered the tree.
+// Git requires the second --force to remove an interrupted "initializing" registration.
+async fn remove_unpublished_tree(parent: &Path, path: &Path) -> Result<String, String> {
+    run(git(parent)
+        .args(["worktree", "remove", "--force", "--force"])
+        .arg(path))
+    .await
+}
+
 pub(crate) async fn discard_empty(id: &str, d: &Delegation, path: &Path) {
     match d.workspace {
         WorkspaceKind::Worktree => {
-            let _ = run(git(Path::new(&d.parent_cwd))
-                .args(["worktree", "remove"])
-                .arg(path))
-            .await;
+            let _ = remove_unpublished_tree(Path::new(&d.parent_cwd), path).await;
         }
         WorkspaceKind::Layerfs => {
             if close_layer(id).await.is_ok()

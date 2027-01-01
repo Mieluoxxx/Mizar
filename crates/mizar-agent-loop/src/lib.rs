@@ -54,6 +54,8 @@ pub const EVENT_AGENT_RETRY: &str = "agent/retry";
 pub const EVENT_AGENT_USAGE: &str = "agent/usage";
 pub const EVENT_AGENT_TURN_START: &str = "agent/turn-start";
 pub const EVENT_AGENT_TURN_INPUT: &str = "agent/turn-input";
+/// Async listeners finish per-turn side effects before the slot can advance.
+pub const EVENT_AGENT_TURN_SETTLING: &str = "agent/turn-settling";
 pub const EVENT_AGENT_TURN_END: &str = "agent/turn-end";
 pub const EVENT_AGENT_STEP_START: &str = "agent/step-start";
 pub const EVENT_AGENT_STEP_FIRST_TOKEN: &str = "agent/step-first-token";
@@ -552,6 +554,12 @@ pub struct AgentTurnInputEvent {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub ts_ms: u128,
+}
+
+#[derive(Clone)]
+pub struct AgentTurnSettlingEvent {
+    pub session: Arc<Session>,
+    pub turn: u64,
 }
 
 #[derive(Clone)]
@@ -2504,6 +2512,20 @@ impl AgentLoop {
             } else {
                 logger.error(diag.format_for_log());
             }
+        }
+        // Keep the slot busy until all asynchronous turn boundaries have completed.
+        if let Err(err) = self
+            .ctx
+            .parallel(
+                EVENT_AGENT_TURN_SETTLING,
+                AgentTurnSettlingEvent {
+                    session: session.clone(),
+                    turn: guard.turn,
+                },
+            )
+            .await
+        {
+            self.ctx.logger_named("agent-loop").warn(err.to_string());
         }
         let next = self.finish_turn(lease, &session.id, &guard.reason);
         drop(guard);

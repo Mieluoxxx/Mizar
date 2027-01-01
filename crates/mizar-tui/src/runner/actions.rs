@@ -42,6 +42,7 @@ pub(super) struct ActionCtx<'a> {
     pub(super) host_ext: &'a mut crate::runner::HostExtensionsRuntime,
     pub(super) task_state: &'a mut RunController,
     pub(super) jobs: &'a mut tokio::task::JoinSet<()>,
+    pub(super) submissions: &'a mut super::tasks::Submissions,
     pub(super) system_jobs: &'a mut tokio::task::JoinSet<()>,
 }
 

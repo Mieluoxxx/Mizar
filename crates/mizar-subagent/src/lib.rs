@@ -4,8 +4,9 @@ mod workspace;
 use cordis::{BoxError, BoxFuture, Cleanup, Context, Inject, Plugin};
 use mizar_agent_loop::{
     AgentLoop, AgentStepStartEvent, AgentToolCallEvent, AgentToolResultEvent, AgentTurnEndEvent,
-    AgentUsageEvent, EVENT_AGENT_STEP_START, EVENT_AGENT_TOOL_CALL, EVENT_AGENT_TOOL_RESULT,
-    EVENT_AGENT_TURN_END, EVENT_AGENT_USAGE, InboxMessage, TurnEndReason,
+    AgentTurnSettlingEvent, AgentUsageEvent, EVENT_AGENT_STEP_START, EVENT_AGENT_TOOL_CALL,
+    EVENT_AGENT_TOOL_RESULT, EVENT_AGENT_TURN_END, EVENT_AGENT_TURN_SETTLING, EVENT_AGENT_USAGE,
+    InboxMessage, TurnEndReason,
 };
 use mizar_llm::{LlmRuntime, ModelInfo, ReasoningEffort};
 use mizar_session::delegation::{Delegation, SubagentMode, SubagentSettings, WorkspaceKind};
@@ -64,8 +65,7 @@ struct LiveChild {
     start: Instant,
     active: bool,
     stop_requested: bool,
-    // Chain checkpoints in turn order and let unmount wait for the final checkpoint.
-    checkpoint: Option<tokio::task::JoinHandle<()>>,
+    checkpoint: Option<(u64, Result<String, String>)>,
 }
 
 impl LiveChild {
@@ -87,7 +87,28 @@ impl LiveChild {
 #[derive(Default)]
 struct State {
     workers: HashMap<String, LiveChild>,
+    // Outlives the worker: a resumed session must wait even after the old instance is gone.
+    layer_ops: HashMap<String, CancellationToken>,
     closed: bool,
+}
+
+impl State {
+    // Reserve synchronously, including from unload callbacks, before scheduling the subprocess.
+    fn layer_operation(
+        &mut self,
+        id: &str,
+    ) -> impl Future<Output = tokio_util::sync::DropGuard> + use<> {
+        self.layer_ops.retain(|_, done| !done.is_cancelled());
+        let done = CancellationToken::new();
+        let previous = self.layer_ops.insert(id.to_owned(), done.clone());
+        let release = done.drop_guard();
+        async move {
+            if let Some(previous) = previous {
+                previous.cancelled().await;
+            }
+            release
+        }
+    }
 }
 
 fn truncate_tail_bytes(buf: &mut String, max_bytes: usize) {
@@ -189,20 +210,20 @@ impl SubagentRuntime {
     fn clear_child_tools(&self, child_id: &str) {
         // Revoke before invoking an external CLI. No agent or tool lock spans the subprocess.
         let configured = self.tools.clear_session_config(child_id);
-        let layer = configured
-            .then(|| {
-                let mut st = self.state.lock().unwrap();
-                let w = st.workers.get_mut(child_id)?;
-                (w.info.delegation.workspace == WorkspaceKind::Layerfs).then(|| w.checkpoint.take())
-            })
-            .flatten();
-        if let Some(checkpoint) = layer {
+        let layer = {
+            let mut st = self.state.lock().unwrap();
+            (configured
+                && st
+                    .workers
+                    .get(child_id)
+                    .is_some_and(|w| w.info.delegation.workspace == WorkspaceKind::Layerfs))
+            .then(|| st.layer_operation(child_id))
+        };
+        if let Some(ready) = layer {
             let id = child_id.to_owned();
             let ctx = self.ctx.clone();
             self.workspace_tasks.spawn(async move {
-                if let Some(checkpoint) = checkpoint {
-                    let _ = checkpoint.await;
-                }
+                let _operation = ready.await;
                 if let Err(e) = workspace::close_layer(&id).await {
                     ctx.logger_named(SERVICE_SUBAGENT)
                         .warn(format!("LayerFS {id}: {e}"));
@@ -670,20 +691,33 @@ impl SubagentRuntime {
         if delegation.workspace != WorkspaceKind::Shared && header.cwd.is_none() {
             return Err("Missing saved workspace".into());
         }
-        // Do not remount a suspended branch if we know the turn cannot start.
-        if delegation.workspace == WorkspaceKind::Layerfs {
-            let st = self.state.lock().unwrap();
-            if st.closed {
-                return Err("Subagent service closed".into());
+        let _layer = if delegation.workspace == WorkspaceKind::Layerfs {
+            // Do not reserve behind another operation until ready. A cancelled caller
+            // must never release the previous generation's unmount barrier.
+            loop {
+                let pending = {
+                    let mut st = self.state.lock().unwrap();
+                    if !st
+                        .workers
+                        .get(id)
+                        .is_some_and(|w| w.active || self.agent.is_busy(id))
+                    {
+                        self.check_capacity_locked(&st, &parent.id, delegation.mode)?;
+                    }
+                    if let Some(done) = st.layer_ops.get(id).filter(|t| !t.is_cancelled()) {
+                        Err(done.clone())
+                    } else {
+                        Ok(st.layer_operation(id))
+                    }
+                };
+                match pending {
+                    Ok(ready) => break Some(ready.await),
+                    Err(done) => done.cancelled().await,
+                }
             }
-            if !st
-                .workers
-                .get(id)
-                .is_some_and(|w| w.active || self.agent.is_busy(id))
-            {
-                self.check_capacity_locked(&st, &parent.id, delegation.mode)?;
-            }
-        }
+        } else {
+            None
+        };
         let cwd = workspace::open(
             id,
             &delegation,
@@ -826,19 +860,23 @@ impl SubagentRuntime {
         self.changed(&owner_id);
     }
 
-    fn handle_turn_end(&self, ev: &AgentTurnEndEvent, checkpoint: Option<Result<String, String>>) {
+    fn handle_turn_end(&self, ev: &AgentTurnEndEvent) {
         let header = ev.session.header();
         let Some(owner_id) = header.owner_session_id else {
             return;
         };
         let child_id = ev.session.id.as_str();
-        let stop_requested = {
+        let (stop_requested, checkpoint) = {
             let mut st = self.state.lock().unwrap();
-            st.workers.get_mut(child_id).is_some_and(|w| {
-                let requested = w.stop_requested;
-                w.stop_requested = false;
-                requested
-            })
+            let Some(worker) = st.workers.get_mut(child_id) else {
+                return;
+            };
+            let checkpoint = worker
+                .checkpoint
+                .take()
+                .filter(|(turn, _)| *turn == ev.turn)
+                .map(|(_, result)| result);
+            (std::mem::take(&mut worker.stop_requested), checkpoint)
         };
         let (state, status_str, reply) =
             if stop_requested || matches!(ev.reason, TurnEndReason::Cancelled) {
@@ -1056,6 +1094,9 @@ impl SubagentRuntime {
         let _admission = self.admission.write().await;
         let tracked_ids: Vec<_> = {
             let mut st = self.state.lock().unwrap();
+            if st.closed {
+                return;
+            }
             st.closed = true;
             st.workers.keys().cloned().collect()
         };
@@ -1188,33 +1229,49 @@ impl Plugin for SubagentPlugin {
             })?;
 
             let r = runtime.clone();
+            ctx.on_parallel(
+                EVENT_AGENT_TURN_SETTLING,
+                move |ev: AgentTurnSettlingEvent| {
+                    let r = r.clone();
+                    async move {
+                        if !ev
+                            .session
+                            .header()
+                            .delegation
+                            .is_some_and(|d| d.workspace == WorkspaceKind::Layerfs)
+                        {
+                            return Ok::<_, BoxError>(());
+                        }
+                        let id = &ev.session.id;
+                        let ready = {
+                            let mut st = r.state.lock().unwrap();
+                            if st.closed || !st.workers.contains_key(id) {
+                                return Ok(());
+                            }
+                            st.layer_operation(id)
+                        };
+                        let _operation = ready.await;
+                        let result = workspace::checkpoint(id).await;
+                        if r.sessions
+                            .get_loaded(id)
+                            .is_some_and(|s| Arc::ptr_eq(&s, &ev.session))
+                            && let Some(child) = r.state.lock().unwrap().workers.get_mut(id)
+                        {
+                            child.checkpoint = Some((ev.turn, result));
+                        }
+                        Ok(())
+                    }
+                },
+            )?;
+            let r = runtime.clone();
             ctx.on(EVENT_AGENT_TURN_END, move |ev: &AgentTurnEndEvent| {
-                let header = ev.session.header();
-                if !header.is_subagent() || r.shutdown.is_cancelled() {
-                    return;
-                }
-                if header
-                    .delegation
-                    .is_some_and(|d| d.workspace == WorkspaceKind::Layerfs)
+                if ev.session.header().is_subagent()
+                    && !r.shutdown.is_cancelled()
+                    && r.sessions
+                        .get_loaded(&ev.session.id)
+                        .is_some_and(|s| Arc::ptr_eq(&s, &ev.session))
                 {
-                    let runtime = r.clone();
-                    let ev = ev.clone();
-                    let mut st = r.state.lock().unwrap();
-                    let Some(child) = st.workers.get_mut(&ev.session.id) else {
-                        return;
-                    };
-                    let previous = child.checkpoint.take();
-                    child.checkpoint = Some(r.workspace_tasks.spawn(async move {
-                        if let Some(previous) = previous {
-                            let _ = previous.await;
-                        }
-                        let result = workspace::checkpoint(&ev.session.id).await;
-                        if !runtime.shutdown.is_cancelled() {
-                            runtime.handle_turn_end(&ev, Some(result));
-                        }
-                    }));
-                } else {
-                    r.handle_turn_end(ev, None);
+                    r.handle_turn_end(ev);
                 }
             })?;
 

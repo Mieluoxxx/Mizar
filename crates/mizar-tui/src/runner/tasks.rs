@@ -188,30 +188,55 @@ fn reminder(input: &str) -> Result<(String, Duration, Option<Duration>), String>
     Ok((text.to_owned(), delay, interval))
 }
 
+type Submission = Result<&'static str, String>;
+
+#[derive(Default)]
+pub(super) struct Submissions {
+    jobs: tokio::task::JoinSet<Submission>,
+    owners: std::collections::HashMap<tokio::task::Id, String>,
+    failures: std::collections::HashMap<String, Vec<String>>,
+}
+
+impl Submissions {
+    fn submit(&mut self, owner: &str, future: impl Future<Output = Submission> + Send + 'static) {
+        let handle = self.jobs.spawn(future);
+        self.owners.insert(handle.id(), owner.to_owned());
+    }
+
+    pub(super) fn pending(&self, id: &str) -> bool {
+        self.owners.values().any(|owner| owner == id)
+    }
+
+    pub(super) async fn next(&mut self) -> Option<(String, Submission)> {
+        let (id, result) = match self.jobs.join_next_with_id().await? {
+            Ok(pair) => pair,
+            Err(error) => (error.id(), Err(error.to_string())),
+        };
+        Some((self.owners.remove(&id)?, result))
+    }
+
+    pub(super) fn finish(&mut self, owner: String, result: Submission, app: &mut AppState) {
+        match result {
+            Ok(message) if owner == app.session_id => app.set_flash(message),
+            Ok(_) => {}
+            Err(err) if owner == app.session_id => app.push_notice(NoticeLevel::Warn, err),
+            Err(err) => self.failures.entry(owner).or_default().push(err),
+        }
+    }
+
+    pub(super) fn restore(&mut self, app: &mut AppState) {
+        if let Some(errors) = self.failures.remove(&app.session_id) {
+            for err in errors {
+                app.push_notice(NoticeLevel::Warn, err);
+            }
+        }
+    }
+}
+
 pub(super) fn execute(action: &mut super::actions::ActionCtx<'_>, cmd: TaskCommand) {
     let ctx = action.ctx;
     let app = &mut *action.app;
     let sid = &action.active_session.id;
-    let mut submit = |future: cordis::BoxFuture<'static, Result<&'static str, String>>| {
-        use mizar_client::events::LoopClientMsg;
-        use mizar_client_core::ClientEvent;
-        let tx = action.loop_tx.clone();
-        let active = action.active_sid.clone();
-        let owner = sid.clone();
-        action.system_jobs.spawn(async move {
-            let result = future.await;
-            if *active.read().unwrap() == owner {
-                let event = match result {
-                    Ok(message) => ClientEvent::Flash(message.to_owned()),
-                    Err(message) => ClientEvent::Notice {
-                        level: NoticeLevel::Warn,
-                        text: message,
-                    },
-                };
-                let _ = tx.send(LoopClientMsg::Bus(event));
-            }
-        });
-    };
     let agent = || {
         ctx.get::<SubagentRuntime>(SERVICE_SUBAGENT)
             .ok_or_else(|| ui_text("子代理未启用", "Agents unavailable").to_owned())
@@ -227,12 +252,14 @@ pub(super) fn execute(action: &mut super::actions::ActionCtx<'_>, cmd: TaskComma
                 let agent = agent()?;
                 let task = task.to_owned();
                 let sid = sid.clone();
-                submit(Box::pin(async move {
-                    agent
-                        .spawn_delegated(&sid, task, None, None, options)
-                        .await?;
-                    Ok(ui_text("已启动子代理 · /agents", "Agent started · /agents"))
-                }));
+                action
+                    .submissions
+                    .submit(&action.active_session.id, async move {
+                        agent
+                            .spawn_delegated(&sid, task, None, None, options)
+                            .await?;
+                        Ok(ui_text("已启动子代理 · /agents", "Agent started · /agents"))
+                    });
                 Ok(ui_text("正在启动子代理…", "Starting agent…"))
             }
             TaskCommand::Create(TaskKind::Schedule, input) => {
@@ -246,10 +273,12 @@ pub(super) fn execute(action: &mut super::actions::ActionCtx<'_>, cmd: TaskComma
             TaskCommand::Send(id, text) => {
                 let agent = agent()?;
                 let sid = sid.clone();
-                submit(Box::pin(async move {
-                    agent.send(&sid, &id, text).await?;
-                    Ok(ui_text("已发送给子代理", "Sent to agent"))
-                }));
+                action
+                    .submissions
+                    .submit(&action.active_session.id, async move {
+                        agent.send(&sid, &id, text).await?;
+                        Ok(ui_text("已发送给子代理", "Sent to agent"))
+                    });
                 Ok(ui_text("正在发送…", "Sending…"))
             }
             TaskCommand::Stop(kind, id) => {
