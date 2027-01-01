@@ -173,6 +173,9 @@ pub struct BridgeArgs {
     sessions_dir: Option<String>,
     #[arg(long)]
     isolated: bool,
+    /// Skip automatic discovery of global and project instruction files.
+    #[arg(long)]
+    no_instructions: bool,
     #[cfg(feature = "mock")]
     #[arg(long)]
     mock: bool,
@@ -593,6 +596,7 @@ impl BridgeArgs {
         Ok(BridgeCliConfig {
             workspace,
             sessions_dir,
+            no_instructions: self.no_instructions,
             isolated: self.isolated,
             #[cfg(feature = "mock")]
             mock: self.mock,

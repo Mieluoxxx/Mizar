@@ -24,6 +24,9 @@ pub struct InstructionsConfig {
     pub mizar_home: Option<PathBuf>,
     pub agents_home: Option<PathBuf>,
     pub project_root_markers: Vec<String>,
+    /// Project settings can narrow the search within the user-selected root.
+    pub project_root_markers_override: Option<Vec<String>>,
+    pub global_candidates: Vec<String>,
     pub candidates: Vec<String>,
     pub local_candidates: Vec<String>,
     pub max_bytes: usize,
@@ -39,6 +42,8 @@ impl InstructionsConfig {
             mizar_home: None,
             agents_home: None,
             project_root_markers: default_project_root_markers(),
+            project_root_markers_override: None,
+            global_candidates: default_instruction_candidates(),
             candidates: default_instruction_candidates(),
             local_candidates: default_local_instruction_candidates(),
             max_bytes: DEFAULT_MAX_BYTES,

@@ -165,11 +165,13 @@ Codemode 模块保持常驻。旧设置 `codemode.enabled: false`、`disabledPlu
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `instructions.enabled` | `boolean` | `true` | 是否启用启动期指令扫描与系统提示词注入 |
-| `instructions.candidates` | `string[]` | `["AGENTS.md", "CLAUDE.md"]` | 候选指令文件名列表 |
+| `instructions.candidates` | `string[]` | `["AGENTS.md", "CLAUDE.md"]` | 全局配置指定 `MIZAR_HOME` 的候选文件名，项目默认继承。项目覆盖仅影响项目目录。 |
 | `instructions.localCandidates` | `string[]` | `["AGENTS.local.md", "CLAUDE.local.md"]` | 本地覆盖指令文件名列表 |
-| `instructions.projectRootMarkers` | `string[]` | `[".git"]` | 向上回溯止步标记 |
+| `instructions.projectRootMarkers` | `string[]` | `[".git"]` | 全局标记限定扫描范围，找不到时仅扫描工作目录。项目标记只能缩小范围。 |
 | `instructions.maxBytes` | `number` | `65536` | 全量指令拼装总字节预算（超出优先淘汰最远祖先目录） |
 | `instructions.maxSourceBytes` | `number` | `1048576` | 单个指令源文件允许读取的最大字节数（1 MiB） |
+
+项目指令文件可以使用符号链接，目标须位于全局标记确定的项目根目录内。需要跨目录共享的指令可放入 `MIZAR_HOME`。
 
 ### `handoff` — 热缓存感知去重清理与 `handoff` 分段交接
 

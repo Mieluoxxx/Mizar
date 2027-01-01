@@ -668,10 +668,11 @@ where
                     });
                 }
                 if !result.missing.is_empty() {
-                    emit(ClientEvent::Notice {
-                        level: NoticeLevel::Warn,
-                        text: ui_format!("未找到或无法读取 @ 引用：{}", "Missing or unreadable @ references: {}", result.missing.join(", ")),
-                    });
+                    ctx_hook.logger_named(PLUGIN_FILE_MENTIONS).warn(ui_format!(
+                        "未找到或无法读取 @ 引用：{}",
+                        "Missing or unreadable @ references: {}",
+                        result.missing.join(", ")
+                    ));
                 }
 
                 None

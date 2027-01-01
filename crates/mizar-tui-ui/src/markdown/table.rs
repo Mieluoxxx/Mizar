@@ -263,6 +263,7 @@ fn clip_rendered_line(rl: RenderedLine, max_w: usize) -> (RenderedLine, usize) {
     (
         RenderedLine {
             diagram: None,
+            diagram_continuation: false,
             formulas: Vec::new(),
             copy: Default::default(),
             line: Line::from(clipped),
@@ -567,6 +568,7 @@ impl TableRows {
                 }
                 out.push(RenderedLine {
                     diagram: None,
+                    diagram_continuation: false,
                     formulas: Vec::new(),
                     copy: CopySource::Table {
                         sub_row,

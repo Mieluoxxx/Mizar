@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 pub const SERVICE_SUBAGENT: &str = "subagent";
 pub const EVENT_SUBAGENT_CHANGED: &str = "subagent/changed";
-const MAX_ACTIVE: usize = 4;
+const MAX_ACTIVE: usize = 128;
 const MAX_PROMPT_BYTES: usize = 32768;
 const MAX_DETAIL_BYTES: usize = 8192;
 const MAX_REPORT_CHARS: usize = 8192;
@@ -207,11 +207,18 @@ impl SubagentRuntime {
         self.tools.set_active_tools(child_id, &names);
     }
 
-    fn active_count_locked(&self, st: &State, owner_id: &str) -> usize {
-        st.workers
+    fn check_capacity_locked(&self, st: &State, owner_id: &str) -> Result<(), String> {
+        let active = st
+            .workers
             .iter()
             .filter(|(id, w)| w.owner_id == owner_id && (w.active || self.agent.is_busy(id)))
-            .count()
+            .count();
+        if active >= MAX_ACTIVE {
+            return Err(format!(
+                "Up to {MAX_ACTIVE} subagents may run at once per parent session"
+            ));
+        }
+        Ok(())
     }
 
     fn list_owned_headers(&self, owner_id: &str) -> Vec<SessionHeader> {
@@ -394,9 +401,7 @@ impl SubagentRuntime {
             if st.closed {
                 return Err("Subagent service closed".into());
             }
-            if self.active_count_locked(&st, &parent.id) >= MAX_ACTIVE {
-                return Err("Up to four subagents may run at once".into());
-            }
+            self.check_capacity_locked(&st, &parent.id)?;
         }
 
         let parent_header = parent.header();
@@ -444,11 +449,11 @@ impl SubagentRuntime {
                 let _ = self.sessions.unload_instance(&child);
                 return Err("Subagent service closed".into());
             }
-            if self.active_count_locked(&st, &parent.id) >= MAX_ACTIVE {
+            if let Err(err) = self.check_capacity_locked(&st, &parent.id) {
                 drop(st);
                 self.clear_child_tools(&id);
                 let _ = self.sessions.unload_instance(&child);
-                return Err("Up to four subagents may run at once".into());
+                return Err(err);
             }
             st.workers.insert(
                 id.clone(),
@@ -550,8 +555,8 @@ impl SubagentRuntime {
                 .workers
                 .get(id)
                 .is_some_and(|w| w.active || self.agent.is_busy(id));
-            if !is_active && self.active_count_locked(&st, &parent.id) >= MAX_ACTIVE {
-                return Err("Up to four subagents may run at once".into());
+            if !is_active {
+                self.check_capacity_locked(&st, &parent.id)?;
             }
             let model_label = child
                 .latest_selection()
@@ -1045,7 +1050,7 @@ impl Plugin for SubagentPlugin {
             )
             .with_prompt_guidelines(vec![
                 "Subagents start without parent conversation history. They have read-only access to your available file tools (read, grep, find) and can batch and filter results with codemode when available.".into(),
-                "At most 4 subagents may be actively running per parent session; idle or completed children do not occupy active slots.".into(),
+                format!("At most {MAX_ACTIVE} subagents may run at once per parent session. Idle or completed children do not occupy active slots."),
                 "Completion notices arrive automatically in this session; do not busy-poll status or sleep while waiting.".into(),
                 "Omit model and reasoningEffort unless a specific route is requested; use action=\"models\" to inspect available models and supported efforts.".into(),
                 "Use send to continue an existing child session (persisted across restarts) instead of spawning a duplicate.".into(),

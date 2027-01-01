@@ -33,6 +33,13 @@
   - 表格切换为纯文本或恢复边框时，所选单元格里的文字仍然高亮，复制结果不变。25 列下首格仅容一列，汉字被裁掉时不高亮填充符，仍可复制「中」，汉字再次可见时高亮自动恢复。
   - 按 `Esc` 后立即停止生成并恢复可输入状态，状态栏正确提示中断，程序不崩溃、不死锁。
 
+### 思考摘要的段落间距（Computer Use + 独立 Agent）
+
+- 用本地 Responses 端点分别返回单段摘要、同一条目中的两段摘要、连续两个独立摘要条目。在每次 `response.reasoning_summary_part.done` 后暂停，再继续输出正文或调用工具。另让上游直接返回以多个换行和空格结束的思考内容。
+- 检查 Bridge 的 `agent.reasoning_delta` 和会话记录。单段结束时没有额外换行事件，同条目内两段之间保留一个空行。上游提供的尾部空白保留在原始内容中。
+- 在 TUI 检查流式输出和完成后的画面，按 `Ctrl+O` 收起再展开，最后恢复同一会话。单行摘要收起显示 1 行，展开时末尾没有空竖线，与正文或工具卡片只隔一行。独立摘要各自起行，段落间距在恢复会话后保持一致。
+- 先返回只有空格的独立摘要，再返回一条单行摘要。展开后没有空白首行，收起显示 1 行，恢复会话后保持一致。若同一条摘要先收到缩进、再收到正文，保留该缩进。
+
 ### S1a. 按分类速查快捷键与命令（Computer Use，#95）
 
 - 分别以 `MIZAR_TUI_LANG=zh` 和 `MIZAR_TUI_LANG=en` 启动 `mizar --mock --isolated`，使用 80 × 24 终端。
@@ -311,6 +318,10 @@
 | 为会话 A 完成一轮对话，调用 `session.compact`，让本地模型端点在 `handoff.start` 后暂缓响应。向 A 发送 `turn.run`、`turn.resume`、`session.unload`、`turn.followup` 和 `turn.steer`，同时在同一 Bridge 向会话 B 发送 `turn.run`，最后放行压缩。 | 在 `handoff.end` 前，A 的运行、恢复与卸载均返回 `-32006`，两条信箱消息均确认进入 `next_turn`，B 获得 `runId` 并能独立执行。压缩结束后只处理已入队消息，被拒绝的显式请求不会启动回合。 |
 | 并发向同一已归档会话提交不可恢复的 `turn.resume` 与新 `turn.run`，并用另一 Bridge 进程尝试写入。 | 恢复请求返回不可恢复或忙，成功启动的回合始终持有写锁，另一进程在卸载前无法写入。 |
 | 分别运行 `mizar bridge --protocol-version`、`mizar bridge --version` 与 `mizar bridge --help`。 | `--protocol-version` 仅向 stdout 输出 `3.0` 并以退出码 0 退出；`--version` 输出 `mizar <version>`；`--help` 列出桥接选项并退出 0。 |
+| #217 在临时 `MIZAR_HOME/AGENTS.md`、带 `.git` 的项目根 `AGENTS.md`、工作目录 `CLAUDE.md` 和 `AGENTS.local.md` 分别写入不同标记。使用本地 Completions 端点，分别以默认和 `--tools-mode coding` 启动 Bridge，创建会话、用 `prompt.set_section` 写入宿主标记后执行 `turn.run`。先用默认配置，再设全局 `instructions.enabled=false` 并在项目中设为 true。 | 直接检查请求中的 system 消息。默认配置包含四个文件标记，禁用后四者均消失，项目不能重新开启全局关闭的指令。宿主标记和显式身份仍在，路由与会话持久化保持原样。 |
+| 令项目 `instructions.candidates` 仅包含 `PROJECT_ONLY.md`，在工作目录和 `MIZAR_HOME` 的同名文件中写入不同标记。分别使用默认全局配置和只指定 `TRUSTED.md` 的全局配置启动 Bridge，检查发往本地端点的 system 消息。 | 两次均只出现项目的 `PROJECT_ONLY.md` 标记。全局指令分别来自默认文件和用户指定的 `TRUSTED.md`。 |
+| 在仓库上层放置标记和同名候选文件，项目 `projectRootMarkers` 指向该标记。工作目录中另建两份候选文件，分别链接到仓库内和仓库外的不同标记文件。用 Bridge 发送一轮请求。 | system 仅包含仓库内链接的内容，不含上层文件和仓库外链接的内容。 |
+| 在开启指令的同一项目用 `mizar bridge --no-instructions` 和 SDK `noInstructions: true` 分别重试。另用 `--isolated` 启动，再同时指定两个开关。 | 显式关闭后仅跳过自动指令。单独隔离时保留项目指令，叠加关闭开关后不再加载项目指令。 |
 | 启动 `mizar bridge --isolated --mock --sessions-dir none`，检查首帧并依次调用 `runtime.info`、`session.create`、`prompt.set_section`、`tools.register`、`tools.list`。 | stdout 每行均为合法 JSON-RPC 2.0 帧（所有内部日志仅出现在 stderr）；首帧为 `bridge.ready` 通知，含 `protocolVersion == "3.0"`、`mockMode == true`、`activeProvider == "mock"`；首帧与 `runtime.info` 均含 `toolsMode == "none"`；`runtime.info` 同含 `protocolVersion == "3.0"`、`bridgeVersion` 与完整工具清单；注册的动态工具立即出现在 `tools.list` 中。 |
 | 通过 TS SDK 连接提供模型元数据及用量的本地回放端点，读取 `runtime.info`、`llm.complete` 与 `tools.list` 的结果。 | 模型的 `contextWindow`、`maxTokens`、`reasoningEfforts` 和用量的 `inputTokens`、`outputTokens`、`totalTokens`、`cacheReadTokens`、`cacheWriteTokens`、`reasoningTokens` 与回放值一致。工具命名空间的 `description`、`instructions` 可为 `null`。 |
 | 通过 `tools.register` 注册一个宿主动态工具并启用 `tools.set_session_active`，向本地回放端点（或 mock 会话）发送 `turn.run` 触发该工具调用，在 `tool.invoke` 反向请求到达时由宿主返回工具结果，再中途测试一次 `turn.cancel`。 | 模型调用动态工具时 Mizar 经 stdout 发出 `tool.invoke` 反向 RPC 请求，收到宿主响应后继续推理并连续推送 `agent.*` 流式事件与最终 `agent.turn_end`；`turn.cancel` 命中在途回合返回 `cancelled: true` 并收敛终止。 |
@@ -351,6 +362,7 @@
 
 ### S19a. 轨迹告警与日志显示级别（Agent + Computer Use）
 
+- 在启用文件引用的 TUI 中发送「输入 @出来成员列表 怎么处理？」。默认 `error` 和 `hidden` 下不显示缺失引用警告。通过 `/settings logLevel` 切到 `warn` 后重发，每次只在模型回复前出现一条 `[file-mentions]` 警告，不打断流式正文。三个档位均正常发送消息，混合引用存在的 `@note.txt` 时该文件仍会附加。
 - 在未配置 `ui.logLevel`（默认 `error`）的会话中，分别触发同参数连续调用 3 次（R01 和重复调用守卫）、连续 3 次工具失败（R02）、被拦截后原样重试（R03）、达到步数上限（R04）、未闭合的工具调用（R05）和工具成功返回但耗时超过 30 秒（R06）。确认对话流没有“轨迹告警”消息也没有 `⚠` 日志警告，统计侧栏和 `/trace` 仍保留告警记录。
 - 在默认 `error` 档下确认 MCP 配置错误/连接失败、插件加载/挂载失败、hook 失败或 panic 等 `Error` 日志仍以红叉显示在对话流中；`agent-loop` 内部错误诊断仍隐藏。
 - 通过 `/settings logLevel` 切换“日志显示级别”到 `warn`，确认新触发的轨迹告警、`Warn` 日志及 `tools`/`agent-loop` 诊断日志插入对话流。重启后设置仍有效。
@@ -741,6 +753,10 @@ flowchart TD
 | --- | --- |
 | 在 96 列终端观察生成过程，结束后重新打开会话。 | 未闭合时显示源码，闭合后显示一张字符图。中文边框对齐，“是”指向“进入审核”，“否”指向“补充资料”。回路箭头指向“提交申请”，虚线指向“发送通知”。图前后正文完整且只出现一次。 |
 | 缩至 30 列，再将条件改成长中文短句。 | 空间不足时按起点分组列出连线，节点和条件折行可读，实线、虚线及箭头方向可辨。放宽后重新排版。 |
+| 在 96 列终端回放 18 个节点、22 条连线的中文流程图。让两路聊天输入汇合到路由，再把缓冲、话题、问题记忆、项目知识、Bot 记忆和历史等输入接到上下文节点，回复复盘回连问题记忆，确认分支回连项目和 Bot。 | 流式闭合和恢复会话后都能看到字符图，各路输入和反馈回路可辨，长标签会折行。切到源码保留原始标签和空行。 |
+| 在 220 列终端显示横向五节点流程图，使用长度约 16 列的中文标签，旁边写一段长正文。缩至 38 列再放宽。 | 图表可以使用正文右侧的可用空白，正文仍按 88 列排版。缩窄后保留可读的连线，放宽后恢复图形，不覆盖时间轴或侧栏。 |
+| 将上面的复杂图截到回复复盘节点，去掉回连与确认分支，使布局达到计算上限。再回放一个方括号未闭合的节点。在 `/settings logLevel` 选择 `warn` 后观察两张图，反复缩放并切换源码。 | 计算超限时能读到节点与方向关系，解析失败时保留可复制的源码。每个失败图块最多显示一条 `[mermaid]` 警告，日志不含原文。默认日志级别下没有警告刷屏。 |
+| 在图形终端同一条消息放置块级公式、宽流程图和末尾文字，选中末尾文字，窗口在 220 列和 110 列间反复调整，取消选区后观察公式。 | 图表预览变高或切换为连接列表时，复制内容和正文阅读位置保持不变。公式图片始终相对正文栏居中。 |
 | 在同一消息放两张图。单击其中一张的“源码”和“预览”，在两种视图分别单击“复制源码”。滚动到目标图的操作栏是屏幕上最后一条可见的 Mermaid 操作栏，按 `F3` 切换、`F4` 复制。 | 另一张图保持原状。粘贴结果与围栏内的 Mermaid 文本一致，保留缩进和空行，没有围栏、边框、软换行或控制序列。 |
 | 依次回放包含未知语句的流程图、未闭合的 Mermaid 围栏、超出已启用类型集合的图表（如 `c4` / `radar`）及普通 Rust 代码块。 | 不支持或解析失败的图整块显示源码，可复制且没有预览入口。未闭合围栏不生成半张图。普通代码块保留原有样式。 |
 | 分别在 120 列与 70 列终端回放含 `flowchart LR`、多个 `subgraph ... end`（含中文 ID 与引号标题）、`{...}` 判断节点与 `((...))` 圆形节点的流程图。 | 120 列下横向渲染为多列 Unicode 流程图，带子图分组框、分支标签、判断与圆形节点；放不下时自动降级为 `Plain` / 结构化文本（折行可读）。 |
@@ -957,6 +973,7 @@ flowchart TD
 
 | 操作 | 可观察结果 |
 | --- | --- |
+| 让本地端点暂缓响应，在同一父会话连续调用 129 次 `subagent.spawn`。满员时向运行中的子代理追问，并从另一个父会话启动任务。结束一个子代理后重试创建。 | 前 128 个可同时运行，第 129 次被拒绝并提示上限 128。追问运行中的子代理不额外占位，另一父会话仍可启动。释放一个名额后可再次创建，满员时用 `subagent.send` 唤醒空闲子代理同样受限。 |
 | 在父会话开放 `codemode`、`read`、`grep`、`bash` 和 `write`，通过 `subagent.spawn` 查询两个文件。 | 子代理只声明 `read`、`grep` 和 `codemode`。只读提示引导批量筛选。一次脚本读取两个文件，只返回两条标记。 |
 | 打开 `codemode.onlyMode` 后用 `subagent.send` 追问。查看 `api()`、`ALL_TOOLS` 并尝试调用写工具、Shell、子代理和连接中的 MCP 服务。 | 只声明 `codemode`，沙箱只列出 `read`、`grep`。越权调用均被拒绝，不等待 MCP 连接，不创建文件。 |
 | 让子代理输出 11 KiB 文本，再从父会话排除 `codemode` 和 `grep` 后继续追问。 | 超长结果提示在内存中截断，没有归档路径。下一轮只有 `read`，可正常读取文件。 |

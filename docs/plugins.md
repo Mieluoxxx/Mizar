@@ -211,7 +211,7 @@ ToolRuntime 通过代次绑定的 watch 发布命名空间，MCP 每个服务独
 
 ### CLI、宿主策略与预算
 
-- 只有 `mizar-tui/src/cli.rs` 解析命令树（clap 4）。Bridge 库只接受 `BridgeCliConfig` / `BridgeToolsMode`，由 `run_bridge` 执行；协议探测仍是 `mizar bridge --protocol-version`。三个宿主共用 `mizar-agent-spine::host::assemble_host`，按 `HostProfile` 返回配置和带来源的诊断。InteractiveTui 投递启动通知，HeadlessExec 在配置错误时退出，Bridge 只继承路由，不套用个人工具、人格、步数或会话目录。
+- 只有 `mizar-tui/src/cli.rs` 解析命令树（clap 4）。Bridge 库只接受 `BridgeCliConfig` / `BridgeToolsMode`，由 `run_bridge` 执行；协议探测仍是 `mizar bridge --protocol-version`。各宿主共用 `mizar-agent-spine::host::assemble_host`，按 `HostProfile` 返回配置和带来源的诊断。InteractiveTui 投递启动通知，HeadlessExec 在配置错误时退出，Bridge 继承路由并单独装配指令服务，复用 `LoadedMizarConfig::apply_instructions_config` 读取指令配置，不套用个人工具、人格、步数或会话目录。
 - 项目不能把全局 ask 降为 auto、解除工作区限制或放宽全局工具白名单。审批参数 `--approve` / `--no-approve` 只覆盖本次运行。无头 ask 在 `tools/pre-execute` 拒绝非只读调用，不能靠禁用审批插件绕过。全局工具过滤也作用于恢复的会话策略和嵌套调用。只读模式封闭到 `read`、`grep`、`find`、`codemode`，不装配写工具、默认 MCP 和本地 Bash；显式 `--only-mcp` 才另放行指定命名空间。服务器白名单在连接前同时过滤主配置和插件服务（如 `--only-mcp demo:s`）；禁用 MCP 不等待首轮目录。
 - `--isolated` 不加载用户配置、指令、技能与托管二进制，不持久化，即便项目设置了 sessionsDir。项目配置仍生效。资源可独立关闭：`--no-mcp`、`--no-skills`、`--no-mentions`、`--no-instructions`、`--no-persist`。恢复提示使用 `-s ID` 并携带启动限制。
 - `CompletionRequest<C>` 由无运行时依赖的类型层定义，`GenerateOptions` 绑定取消令牌。Agent Loop 在固定系统段声明请求预算（含重试），倒数第二次（预算至少 3）临时提醒，最后一次（至少 2）保留工具列表并要求 `ToolChoice::None`。Completions / Responses 发送字符串 none，Messages 发送类型对象。两条临时消息都不入历史；收尾拒绝执行工具，保留模型总结并写入 TurnNotice，返回 MaxSteps。预算 1 的首步仍能执行工具，之后绝不补发请求。

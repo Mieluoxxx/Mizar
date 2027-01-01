@@ -322,6 +322,7 @@ pub(super) fn rows(
     let can_toggle = preview.is_some();
     let preview = preview.filter(|_| !show_source);
     let mut rows = DiagramHeader {
+        warning: None,
         source: start..start + source.len(),
         thinking: view.thinking,
         can_toggle,

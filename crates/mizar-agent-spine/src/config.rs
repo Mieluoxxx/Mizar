@@ -46,6 +46,7 @@ pub fn resolve_default_sessions_dir() -> Option<PathBuf> {
 #[derive(Debug, Clone, Default)]
 pub struct LoadedMizarConfig {
     pub global_dir: Option<PathBuf>,
+    pub global_instructions: InstructionsSettings,
     pub project_dir: PathBuf,
     pub isolated: bool,
     pub settings: SettingsConfig,
@@ -282,6 +283,10 @@ fn load_config_layers(
             &mut legacy_handoff,
         ) {
             Ok(Some(mut cfg)) => {
+                // Project overrides must not expand the file search beyond the user's project root.
+                if global_dir == Some(dir.as_path()) {
+                    out.global_instructions = cfg.instructions.clone().unwrap_or_default();
+                }
                 // Keep workspace input out of the host-trusted configured paths.
                 if let Some(pl) = cfg.plugins.as_mut() {
                     if dir == out.project_dir {
@@ -396,6 +401,38 @@ impl LoadedMizarConfig {
         }
     }
 
+    #[cfg(feature = "coding")]
+    pub fn apply_instructions_config(
+        &self,
+        instructions: &mut mizar_instructions::InstructionsConfig,
+    ) {
+        instructions.mizar_home = self.global_dir.clone();
+        instructions.include_default_global = !self.isolated;
+        apply_if_some(
+            &mut instructions.global_candidates,
+            self.global_instructions.candidates.clone(),
+        );
+        apply_if_some(
+            &mut instructions.project_root_markers,
+            self.global_instructions.project_root_markers.clone(),
+        );
+        if let Some(inst) = &self.settings.instructions {
+            apply_if_some(&mut instructions.enabled, inst.enabled);
+            apply_if_some(&mut instructions.candidates, inst.candidates.clone());
+            apply_if_some(
+                &mut instructions.local_candidates,
+                inst.local_candidates.clone(),
+            );
+            instructions.project_root_markers_override = inst
+                .project_root_markers
+                .as_ref()
+                .filter(|markers| **markers != instructions.project_root_markers)
+                .cloned();
+            apply_if_some(&mut instructions.max_bytes, inst.max_bytes);
+            apply_if_some(&mut instructions.max_source_bytes, inst.max_source_bytes);
+        }
+    }
+
     pub fn apply_to_spine(&self, spine: &mut AgentSpineConfig) {
         apply_opt_clone(&mut spine.personality, &self.soul);
         apply_opt_clone(&mut spine.personality, &self.settings.personality);
@@ -485,22 +522,7 @@ impl LoadedMizarConfig {
             }
             coding.managed_bins = !self.isolated;
             self.apply_skills_config(skills);
-            instructions.mizar_home = self.global_dir.clone();
-            instructions.include_default_global = !self.isolated;
-            if let Some(inst) = &self.settings.instructions {
-                apply_if_some(&mut instructions.enabled, inst.enabled);
-                apply_if_some(&mut instructions.candidates, inst.candidates.clone());
-                apply_if_some(
-                    &mut instructions.local_candidates,
-                    inst.local_candidates.clone(),
-                );
-                apply_if_some(
-                    &mut instructions.project_root_markers,
-                    inst.project_root_markers.clone(),
-                );
-                apply_if_some(&mut instructions.max_bytes, inst.max_bytes);
-                apply_if_some(&mut instructions.max_source_bytes, inst.max_source_bytes);
-            }
+            self.apply_instructions_config(instructions);
             if let Some(preset_str) = &self.settings.tools_preset {
                 coding.preset = match preset_str.trim().to_ascii_lowercase().as_str() {
                     "all" => CodingToolsPreset::All,
