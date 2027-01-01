@@ -46,6 +46,7 @@ pub fn resolve_default_sessions_dir() -> Option<PathBuf> {
 #[derive(Debug, Clone, Default)]
 pub struct LoadedMizarConfig {
     pub global_dir: Option<PathBuf>,
+    pub global_instruction_candidates: Option<Vec<String>>,
     pub project_dir: PathBuf,
     pub isolated: bool,
     pub settings: SettingsConfig,
@@ -282,6 +283,13 @@ fn load_config_layers(
             &mut legacy_handoff,
         ) {
             Ok(Some(mut cfg)) => {
+                // Project overrides must never select files in the user's global directory.
+                if global_dir == Some(dir.as_path()) {
+                    out.global_instruction_candidates = cfg
+                        .instructions
+                        .as_ref()
+                        .and_then(|inst| inst.candidates.clone());
+                }
                 // Keep workspace input out of the host-trusted configured paths.
                 if let Some(pl) = cfg.plugins.as_mut() {
                     if dir == out.project_dir {
@@ -403,6 +411,10 @@ impl LoadedMizarConfig {
     ) {
         instructions.mizar_home = self.global_dir.clone();
         instructions.include_default_global = !self.isolated;
+        apply_if_some(
+            &mut instructions.global_candidates,
+            self.global_instruction_candidates.clone(),
+        );
         if let Some(inst) = &self.settings.instructions {
             apply_if_some(&mut instructions.enabled, inst.enabled);
             apply_if_some(&mut instructions.candidates, inst.candidates.clone());

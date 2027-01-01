@@ -334,10 +334,11 @@ pub fn discover_instructions(config: &InstructionsConfig) -> DiscoveryResult {
     if config.include_default_global {
         let mut global_digests = HashSet::new();
         let default_agents = [String::from("AGENTS.md")];
-        let mizar_candidates = if base_candidates.is_empty() {
+        let global_candidates = sanitize_candidates(&config.global_candidates);
+        let mizar_candidates = if global_candidates.is_empty() {
             &default_agents[..]
         } else {
-            &base_candidates[..]
+            &global_candidates[..]
         };
         if let Some(mizar_home) = resolve_mizar_home(config.mizar_home.as_deref()) {
             state.probe_group(

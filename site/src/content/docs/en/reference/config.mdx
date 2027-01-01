@@ -165,7 +165,7 @@ Codemode stays loaded. The legacy settings `codemode.enabled: false` and `disabl
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `instructions.enabled` | `boolean` | `true` | Enable startup `AGENTS.md` / `CLAUDE.md` injection |
-| `instructions.candidates` | `string[]` | `["AGENTS.md", "CLAUDE.md"]` | Primary instruction filenames |
+| `instructions.candidates` | `string[]` | `["AGENTS.md", "CLAUDE.md"]` | Global settings select filenames in `MIZAR_HOME`. Projects inherit this list and can override it for their own directories only. |
 | `instructions.localCandidates` | `string[]` | `["AGENTS.local.md", "CLAUDE.local.md"]` | Local override filenames |
 | `instructions.projectRootMarkers` | `string[]` | `[".git"]` | Ancestor walk boundary markers |
 | `instructions.maxBytes` | `number` | `65536` | Total byte cap across all loaded instruction files (evicts furthest ancestors first) |
