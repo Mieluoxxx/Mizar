@@ -489,6 +489,8 @@ pub struct SessionHeader {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation: Option<crate::delegation::Delegation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_reason: Option<String>,
     pub created_at_ms: u128,
     pub updated_at_ms: u128,
@@ -512,6 +514,7 @@ impl SessionHeader {
             fork_seq: None,
             owner_session_id: None,
             root_session_id: None,
+            delegation: None,
             last_turn_reason: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
@@ -550,6 +553,7 @@ pub struct SessionCreateOptions {
     pub fork_seq: Option<u64>,
     pub owner_session_id: Option<String>,
     pub root_session_id: Option<String>,
+    pub delegation: Option<crate::delegation::Delegation>,
 }
 
 #[derive(Debug, Clone, Default)]

@@ -966,6 +966,16 @@ flowchart TD
 | 父会话用显式白名单授权一个 MCP 工具和 Codemode，执行 `mcp.reload(waitReady: false)`，在慢握手期间查询已授权命名空间，再调用工具。 | 查询等待握手并返回已授权工具，实际调用仍校验当前权限。只读子会话的 `api()` 不列出该命名空间。 |
 | 用默认策略仅启用本地只读工具和 Codemode，分别在间接 MCP 握手前后记录模型请求。 | Codemode 描述和系统提示词保持相同，握手完成后 `api()` 能发现新工具。 |
 
+### S54b. 子代理委派与工作区（独立 Agent + Computer Use）
+
+| 操作 | 可观察结果 |
+| --- | --- |
+| 在隔离的临时目录启动带编码工具的 Bridge。先按默认值派发任务，再用 `mode=edit` 和 `writeScope=["src"]` 派发。在本地回放端点触发直接写入、Codemode 写入、越界路径及指向外部的链接。 | 只读子代理无法写入。编辑子代理只能写入授权范围，直接与嵌套成功写入均出现在 `changedFiles`。拼错 `write_scope` 返回参数错误。 |
+| 让两个编辑子代理分别读取相同文件，再先后写入。开启 TUI 审批，拒绝一次、批准一次。 | 第二个代理需要重新读取已变化文件。审批显示所属子代理、目录和参数。拒绝后磁盘不变。 |
+| 设置 `maxWriters=1`，先运行一个编辑任务，再启动另一个编辑任务和一个只读任务。重启后用 `send` 改权限。 | 第二个编辑任务收到 `rpc.busy`，只读任务可运行。追问不能切换原授权。项目配置不能提升全局上限。 |
+| 在 Git 根目录用 `/agents --mode=edit --workspace=worktree 修改 README` 创建子代理，重启后继续追问。 | TUI 详情显示模式和独立路径。主目录未提交内容保持原状。追问使用原工作树，移走工作树后明确报错。 |
+| 未提供 LayerFS 时分别启动普通任务和绑定项目的 `layerfs` 任务。再在具备 FUSE 的 Linux 上通过 PATH 提供外部 CLI，挂载后修改文件，重启并追问。 | 普通任务不需要 LayerFS，缺 CLI 时不下载也不降级。正常回合生成子分支提交，关闭时解除挂载。重启读回修改，父目录和 LayerFS main 不变。挂载路径不一致时拒绝恢复。 |
+
 ## S55. `/settings` 分页签、`defaultModel`、三类热开关与隔离重载（Computer Use + Agent）
 
 - **前置**：准备独立 `MIZAR_HOME` 与临时工作区；全局配置含默认 `defaultProvider/defaultModel`、`skills.disabled`（含带首尾空白的技能名）、`plugins.disabledPlugins` 及一个全局 MCP / 插件；项目配置含可覆写的 `defaultModel`、项目插件 `plugins.extraPaths` 与 `plugins.includeGlobalPlugins: true`。

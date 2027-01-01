@@ -1,3 +1,4 @@
+pub mod delegation;
 pub mod model;
 pub mod persistence;
 
@@ -1668,6 +1669,7 @@ impl SessionStore {
         header.fork_seq = opts.fork_seq;
         header.owner_session_id = opts.owner_session_id;
         header.root_session_id = opts.root_session_id;
+        header.delegation = opts.delegation;
 
         let mut session = Session::from_parts(self.ctx.clone(), header.clone(), Vec::new());
         session.ephemeral = ephemeral;

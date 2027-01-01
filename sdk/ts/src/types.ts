@@ -927,7 +927,17 @@ export type SubagentState =
   | "cancelled"
   | "failed";
 
+export type SubagentMode = "read_only" | "edit" | "inherit";
+export type SubagentWorkspace = "shared" | "worktree" | "layerfs";
+
 export interface SubagentInfo {
+  mode?: SubagentMode;
+  workspace?: SubagentWorkspace;
+  writeScope?: string[];
+  cwd?: string | null;
+  parentCwd?: string;
+  layerfsProject?: string;
+  changedFiles?: string[];
   id: string;
   task: string;
   status: SubagentState;
@@ -949,6 +959,10 @@ export interface SubagentListResponse {
 }
 
 export interface SubagentSpawnParams {
+  mode?: SubagentMode;
+  workspace?: SubagentWorkspace;
+  /** Relative paths for edit mode. Omit for the entire workspace. */
+  writeScope?: string[];
   sessionId: string;
   task: string;
   model?: string;

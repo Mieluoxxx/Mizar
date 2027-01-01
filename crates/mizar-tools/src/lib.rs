@@ -1,4 +1,5 @@
 pub mod config;
+pub mod delegation;
 pub mod mutation_queue;
 pub mod profile;
 pub mod truncate;
@@ -446,6 +447,7 @@ pub type ToolUpdateCallback = Arc<dyn Fn(ToolUpdate) + Send + Sync>;
 
 #[derive(Debug, Clone, Default)]
 pub struct SessionToolConfig {
+    pub delegation: Option<Arc<delegation::DelegatedTools>>,
     pub disable_codemode_disk_spill: bool,
     pub cwd: Option<PathBuf>,
     pub restrict_to_workspace: Option<bool>,
@@ -2002,6 +2004,43 @@ impl ToolRuntime {
         st.find(name).map(|t| t.execution_mode).unwrap_or_default()
     }
 
+    fn still_delegated(
+        &self,
+        id: Option<&str>,
+        cfg: Option<&SessionToolConfig>,
+        name: &str,
+    ) -> bool {
+        let Some(d) = cfg.and_then(|c| c.delegation.as_ref()) else {
+            return true;
+        };
+        if !d.allowed.contains(name) {
+            return false;
+        }
+        let st = self.state.lock().unwrap();
+        let Some(sid) = id else {
+            return false;
+        };
+        let Some(child) = st.session_configs.get(sid) else {
+            return false;
+        };
+        if !child
+            .delegation
+            .as_ref()
+            .is_some_and(|active| active.owner == d.owner && active.allowed.contains(name))
+        {
+            return false;
+        }
+        let Some(tool) = st.find(name) else {
+            return false;
+        };
+        if tool.exposure == ToolExposure::ModelOnly {
+            st.visible(Some(&d.owner), tool)
+                && st.is_tool_active_for_session(st.session_policies.get(&d.owner), tool)
+        } else {
+            st.is_callable_in_sandbox(Some(&d.owner), name)
+        }
+    }
+
     fn find_tool(&self, name: &str) -> Option<Arc<ToolDefinition>> {
         let st = self.state.lock().unwrap();
         if st.is_excluded(name) {
@@ -2151,6 +2190,10 @@ impl ToolRuntime {
                         let on_update = update_for_exec.clone();
                         let session_config = session_cfg_for_exec.clone();
                         Box::pin(async move {
+                            if !runtime.still_delegated(exec.session_id.as_deref(), session_config.as_deref(), &exec.name) {
+                                return ToolResult::denied_diagnostic(attach_exec_ctx(
+                                    ErrorDiagnostic::new("tool.blocked", "Tool outside current delegation"), &exec));
+                            }
                             let Some(tool) = runtime
                                 .find_tool(&exec.name)
                                 .filter(|t| t.exposure != ToolExposure::Hidden && t.visible_in(session_config.as_deref()))

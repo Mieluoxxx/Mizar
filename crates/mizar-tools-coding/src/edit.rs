@@ -87,6 +87,7 @@ pub fn create_edit_tool(
                 let edit_count = edits.len();
 
                 let result = with_file_mutation_queue(&target, || async {
+                    crate::delegation::check(&call_ctx, &eff_cwd, &target).await.map_err(|e| e.to_string())?;
                     let raw = tokio::fs::read_to_string(&target).await.map_err(|e| {
                         if e.kind() == std::io::ErrorKind::NotFound {
                             format!("File not found: {}", target.display())
@@ -115,6 +116,7 @@ pub fn create_edit_tool(
                     let write = tokio::fs::write(&target, final_text).await;
                     crate::read::invalidate_index(&target).await;
                     write.map_err(|e| e.to_string())?;
+                    crate::delegation::written(&call_ctx, &target).await;
 
                     Ok::<_, String>((
                         diff, compact,

@@ -286,6 +286,11 @@ fn load_config_layers(
                 // Project overrides must not expand the file search beyond the user's project root.
                 if global_dir == Some(dir.as_path()) {
                     out.global_instructions = cfg.instructions.clone().unwrap_or_default();
+                    out.settings.subagent = cfg.subagent.take();
+                } else if cfg.subagent.take().is_some() {
+                    out.settings_warnings.push(
+                        "Subagent permissions are only accepted in global settings.json".into(),
+                    );
                 }
                 // Keep workspace input out of the host-trusted configured paths.
                 if let Some(pl) = cfg.plugins.as_mut() {
@@ -306,6 +311,13 @@ fn load_config_layers(
             }
             Ok(None) => {}
             Err(err) => {
+                // An invalid global file might have contained a read-only delegation ceiling.
+                if global_dir == Some(dir.as_path()) {
+                    out.settings.subagent = Some(mizar_session::delegation::SubagentSettings {
+                        max_mode: mizar_session::delegation::SubagentMode::ReadOnly,
+                        ..Default::default()
+                    });
+                }
                 out.settings_errors.push(err.clone());
                 out.errors.push(err);
             }

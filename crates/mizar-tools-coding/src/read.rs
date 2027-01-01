@@ -519,6 +519,7 @@ pub fn create_read_tool_with_sessions(
 
                 let file = tokio::fs::File::open(&target).await?;
                 let file_meta = file.metadata().await?;
+                crate::delegation::observe(&call_ctx, &target, &file_meta);
                 let canonical = tokio::fs::canonicalize(&target).await.unwrap_or_else(|_| target.clone());
                 let version = FileVersion::new(&canonical, &file_meta);
                 let mut reader = BufReader::with_capacity(64 * 1024, file);

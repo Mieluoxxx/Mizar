@@ -37,8 +37,10 @@ pub(super) fn refresh(ctx: &Context, sid: &str, app: &mut AppState) {
             } else {
                 w.tokens.to_string()
             };
+            let mode = w.delegation.mode.as_str();
+            let workspace = w.delegation.workspace.as_str();
             let status = format!(
-                "{state} {}  {tokens} tok  {:02}:{:02}",
+                "{mode} · {state} {}  {tokens} tok  {:02}:{:02}",
                 w.action,
                 secs / 60,
                 secs % 60
@@ -49,7 +51,14 @@ pub(super) fn refresh(ctx: &Context, sid: &str, app: &mut AppState) {
                 active: w.status == AgentState::Running,
                 failed: w.status == AgentState::Failed,
                 can_send: w.status != AgentState::Cancelled,
-                detail: format!("{} · {}\n\n{}", w.model, w.id, w.detail),
+                detail: format!(
+                    "{} · {}\n{mode} · {workspace} · {}\n{}\n{}",
+                    w.model,
+                    w.id,
+                    w.cwd.as_deref().unwrap_or(""),
+                    w.delegation.write_scope.join(", "),
+                    w.detail
+                ),
                 id: w.id,
             }
         })
@@ -94,6 +103,37 @@ pub(super) fn refresh(ctx: &Context, sid: &str, app: &mut AppState) {
             }
         })
         .collect();
+}
+
+fn parse_agent_task(mut text: &str) -> Result<(mizar_subagent::SpawnOptions, &str), String> {
+    let mut opts = mizar_subagent::SpawnOptions::default();
+    while text.starts_with("--") {
+        let (arg, rest) = text
+            .split_once(char::is_whitespace)
+            .ok_or("Missing agent task")?;
+        text = rest.trim_start();
+        if arg == "--" {
+            break;
+        }
+        if let Some(mode) = arg.strip_prefix("--mode=") {
+            opts.mode = Some(
+                serde_json::from_value(serde_json::json!(mode))
+                    .map_err(|_| "Expected --mode=read_only|edit|inherit")?,
+            );
+        } else if let Some(workspace) = arg.strip_prefix("--workspace=") {
+            opts.workspace = Some(
+                serde_json::from_value(serde_json::json!(workspace))
+                    .map_err(|_| "Expected --workspace=shared|worktree|layerfs")?,
+            );
+        } else if let Some(scope) = arg.strip_prefix("--write-scope=") {
+            opts.write_scope
+                .get_or_insert_with(Vec::new)
+                .push(scope.to_owned());
+        } else {
+            return Err(format!("Unknown /agents option: {arg}"));
+        }
+    }
+    Ok((opts, text))
 }
 
 fn reminder(input: &str) -> Result<(String, Duration, Option<Duration>), String> {
@@ -160,11 +200,9 @@ pub(super) fn execute(ctx: &Context, sid: &str, app: &mut AppState, cmd: TaskCom
     let result = (|| -> Result<&'static str, String> {
         match cmd {
             TaskCommand::Create(TaskKind::Agents, text) => {
-                agent()?.spawn(sid, text)?;
-                Ok(ui_text(
-                    "已启动只读子代理 · /agents",
-                    "Agent started · /agents",
-                ))
+                let (options, task) = parse_agent_task(&text)?;
+                agent()?.spawn_delegated(sid, task.to_owned(), None, None, options)?;
+                Ok(ui_text("已启动子代理 · /agents", "Agent started · /agents"))
             }
             TaskCommand::Create(TaskKind::Schedule, input) => {
                 let (text, delay, interval) = reminder(&input)?;

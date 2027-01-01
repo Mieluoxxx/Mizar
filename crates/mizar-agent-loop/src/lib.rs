@@ -77,7 +77,7 @@ fn ensure_environment_context(session: &Arc<Session>) {
         .filter(|s| !s.is_empty())
         .map(|raw| raw.replace('\\', "/"));
 
-    let text = match cwd {
+    let mut text = match cwd {
         Some(cwd) => format!(
             "<environment_context>\n<cwd>{cwd}</cwd>\n<current_date>{date}</current_date>\n</environment_context>"
         ),
@@ -85,6 +85,19 @@ fn ensure_environment_context(session: &Arc<Session>) {
             "<environment_context>\n<current_date>{date}</current_date>\n</environment_context>"
         ),
     };
+    if let Some(d) = session.header().delegation {
+        let paths = serde_json::json!(d.write_scope).to_string();
+        let scope = mizar_llm::escape_xml_attr(&paths);
+        text.push_str(&format!(
+            "\n<delegation mode=\"{}\" workspace=\"{}\" writeScope=\"{scope}\">",
+            d.mode.as_str(),
+            d.workspace.as_str()
+        ));
+        if d.mode == mizar_session::delegation::SubagentMode::Edit {
+            text.push_str("Read existing files before editing or overwriting them. Only write under the listed relative paths, or within the working directory if none are specified.");
+        }
+        text.push_str("</delegation>");
+    }
     session.append(SessionEvent::context_notice(
         ENVIRONMENT_CONTEXT_SOURCE,
         text,

@@ -297,7 +297,7 @@ Can be toggled at startup via `settings.json` or live in `/settings`:
 
 ### 2. Official Host & TUI Extension IDs (12 `KNOWN_HOST_EXTENSION_IDS`)
 
-Controlled by `mizar-client` and `mizar-tui` (`"tui"` cascades to all `tui-*` UI features and refuses to enter terminal raw mode; `"subagent"` and `"schedule"` toggle the interactive read-only subagent and reminder plugins at startup or via `/reload`):
+Controlled by `mizar-client` and `mizar-tui` (`"tui"` cascades to all `tui-*` UI features and refuses to enter terminal raw mode; `"subagent"` and `"schedule"` toggle the interactive subagent and reminder plugins at startup or via `/reload`):
 
 `subagent`, `schedule`, `file-mentions`, `local-bash`, `approval-gate`, `tui`, `tui-emphasis`, `tui-side-panel`, `tui-timeline-rail`, `tui-trajectory-view`, `tui-selection`, `tui-clipboard`
 
@@ -349,3 +349,9 @@ Loads `~/.mizar/mcp.json` and `<workspace>/.mizar/mcp.json`. A project can only 
   }
 }
 ```
+
+## Subagent permissions and workspaces
+
+Only global `settings.json` can set `subagent`. Defaults are `defaultMode: "read_only"`, `maxMode: "edit"`, `maxActive: 128`, `maxWriters: 8` and `workspace: "shared"`. Set `maxMode` to `read_only` to disable delegation of edits. Use `inherit` only for trusted tasks. It allows the parent's available shell and external tools, which are outside file path enforcement.
+
+Use `worktree` from the repository root for a detached checkout of HEAD. Use `layerfs` with your own LayerFS 2.x CLI on PATH, a configured home, `layerfsProject` set to an existing `store/project` and `layerfsSource` set to the absolute parent directory. Children fork the project's main branch. Mizar never installs LayerFS or publishes changes to main.

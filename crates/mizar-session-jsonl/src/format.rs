@@ -229,6 +229,8 @@ struct SessionLineOut<'a> {
     owner_session_id: &'a Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     root_session_id: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delegation: &'a Option<mizar_session::delegation::Delegation>,
     created_at_ms: u128,
     updated_at_ms: u128,
     event_count: u64,
@@ -251,6 +253,7 @@ struct SessionLineIn {
     fork_seq: Option<u64>,
     owner_session_id: Option<String>,
     root_session_id: Option<String>,
+    delegation: Option<mizar_session::delegation::Delegation>,
     created_at_ms: u128,
     updated_at_ms: u128,
     event_count: u64,
@@ -308,6 +311,7 @@ fn session_header_line(header: &SessionHeader) -> SessionLineOut<'_> {
         fork_seq: &header.fork_seq,
         owner_session_id: &header.owner_session_id,
         root_session_id: &header.root_session_id,
+        delegation: &header.delegation,
         created_at_ms: header.created_at_ms,
         updated_at_ms: header.updated_at_ms,
         event_count: 0,
@@ -620,6 +624,7 @@ pub(crate) fn scan_with_offsets(
                         fork_seq: rec.fork_seq,
                         owner_session_id: rec.owner_session_id,
                         root_session_id: rec.root_session_id,
+                        delegation: rec.delegation,
                         last_turn_reason: None,
                         created_at_ms: rec.created_at_ms,
                         updated_at_ms: rec.updated_at_ms,

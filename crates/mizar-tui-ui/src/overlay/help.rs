@@ -174,7 +174,7 @@ fn commands() -> Vec<Row> {
         Action(
             "/agents",
             ui_text(
-                "只读子代理 · N 新建 / M 追问 / K 停止",
+                "子代理 · N 新建 / M 追问 / K 停止",
                 "Read-only agents · N New / M Message / K Stop",
             ),
         ),

@@ -298,25 +298,36 @@ pub(super) fn render_approval_modal(
         state,
     );
 
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled(
-                ui_text("工具：", "Tool: "),
-                Style::default().fg(theme.text_muted),
-            ),
-            Span::styled(
-                tool_name.to_string(),
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(Span::styled(
-            ui_format!("参数：{args_preview}", "Args: {args_preview}"),
-            Style::default().fg(theme.text),
-        )),
-        Line::default(),
-    ];
+    let mut lines = vec![Line::from(vec![
+        Span::styled(
+            ui_text("工具：", "Tool: "),
+            Style::default().fg(theme.text_muted),
+        ),
+        Span::styled(
+            tool_name.to_string(),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ])];
+    let preview = ui_format!("参数：{args_preview}", "Args: {args_preview}");
+    let available = usize::from(inner.height.saturating_sub(3).max(1));
+    let rows = preview
+        .lines()
+        .flat_map(|line| {
+            crate::markdown::wrap_styled_spans_rich(
+                vec![Span::styled(
+                    line.to_owned(),
+                    Style::default().fg(theme.text),
+                )],
+                None,
+                None,
+                usize::from(inner.width.max(1)),
+            )
+        })
+        .take(available);
+    lines.extend(rows.map(|r| r.line));
+    lines.push(Line::default());
 
     if editing_reason {
         lines.push(Line::from(vec![
@@ -352,8 +363,8 @@ pub(super) fn render_approval_modal(
             ));
         }
         lines.push(Line::from(btn_spans));
-        if inner.height >= 4 {
-            let row = inner.y + 3;
+        if lines.len() <= usize::from(inner.height) {
+            let row = inner.y + lines.len() as u16 - 1;
             let mut x_cursor = inner.x;
             let max_end = inner.x + inner.width;
             for (idx, &(label, _)) in buttons.iter().enumerate() {

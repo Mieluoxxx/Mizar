@@ -152,6 +152,7 @@ pub fn format_resume_command(
 
 #[derive(Debug, Clone)]
 pub struct TuiConfig {
+    pub subagent: mizar_session::delegation::SubagentSettings,
     pub isolated: bool,
     pub workspace: PathBuf,
     pub global_dir: Option<PathBuf>,
@@ -200,6 +201,7 @@ impl TuiConfig {
             isolated: false,
             global_dir: None,
             settings_path: None,
+            subagent: Default::default(),
             inherited_disabled_plugins: Arc::new(RwLock::new(Vec::new())),
             inherited_disabled_skills: Arc::new(RwLock::new(Vec::new())),
             inherited_disabled_agent_plugins: Arc::new(RwLock::new(Vec::new())),
@@ -250,6 +252,7 @@ impl Drop for LoggerRestoreGuard {
 }
 
 pub(crate) struct HostExtensionReloadContext<'a> {
+    pub subagent: mizar_session::delegation::SubagentSettings,
     pub flags: HostExtensionFlags,
     pub restrict_to_workspace: bool,
     pub loop_tx: &'a mpsc::UnboundedSender<LoopClientMsg>,
@@ -263,6 +266,7 @@ pub(crate) struct HostExtensionsRuntime {
     restrict_to_workspace: bool,
     emphasis: Option<Fiber>,
     agents: Option<Fiber>,
+    agent_settings: mizar_session::delegation::SubagentSettings,
     schedule: Option<Fiber>,
     file_mentions: Option<Fiber>,
     approval_gate: Option<DisposableHandle>,
@@ -276,6 +280,7 @@ impl HostExtensionsRuntime {
             restrict_to_workspace,
             emphasis: None,
             agents: None,
+            agent_settings: Default::default(),
             schedule: None,
             file_mentions: None,
             approval_gate: None,
@@ -289,6 +294,7 @@ impl HostExtensionsRuntime {
         warnings: &mut Vec<String>,
     ) -> bool {
         let HostExtensionReloadContext {
+            subagent,
             flags,
             restrict_to_workspace,
             loop_tx,
@@ -309,7 +315,10 @@ impl HostExtensionsRuntime {
                 mizar_schedule::SERVICE_SCHEDULE,
             ),
         ] {
-            if wanted == handle.is_some() {
+            let changed_config = name == mizar_subagent::SERVICE_SUBAGENT
+                && wanted
+                && self.agent_settings != subagent;
+            if wanted == handle.is_some() && !changed_config {
                 continue;
             }
             if let Some(fiber) = handle.take() {
@@ -317,8 +326,9 @@ impl HostExtensionsRuntime {
             }
             if wanted {
                 let result = if name == mizar_subagent::SERVICE_SUBAGENT {
+                    self.agent_settings = subagent.clone();
                     self.scope_ctx
-                        .try_plugin(mizar_subagent::SubagentPlugin, ())
+                        .try_plugin(mizar_subagent::SubagentPlugin, subagent.clone())
                 } else {
                     self.scope_ctx
                         .try_plugin(mizar_schedule::SchedulePlugin, ())
@@ -1025,6 +1035,7 @@ async fn bootstrap_tui_session(
             &mut app,
             HostExtensionReloadContext {
                 flags: ext_flags.clone(),
+                subagent: config.subagent.clone(),
                 restrict_to_workspace: config.restrict_to_workspace,
                 loop_tx: &loop_tx,
                 active_sid: &active_sid,

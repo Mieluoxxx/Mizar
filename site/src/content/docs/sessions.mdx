@@ -26,7 +26,7 @@ Mizar 将每轮用户输入、模型推理、工具调用与回执记录为只�
 | **单写者内核锁** | 每个活跃 `.jsonl` 持有非阻塞 OS 排他锁（`flock` / `LockFileEx`），跨进程同写会立即拒绝并返回 `persistence.session_busy`，防止互相覆盖；Bridge 空闲时可用 `session.unload` 刷盘并释放锁 |
 | **非静默落盘报错** | 初始化、运行期或退出刷盘失败时，TUI 立即弹出错误提示，`mizar exec` 以 `reason="storage"`、退出码 `1` 失败退出，绝不静默丢数据 |
 | **崩溃自愈与断点续传** | 恢复历史或分叉时，若末尾存在缺少回执的孤儿 `tool_call`，自动补齐占位结果；因网络错误或 `Esc` 取消中断的回合，空输入框按 `Enter` 即可沿原回合继续 |
-| **子代理独立持久化** | `/agents` 派生的只读子会话写入带 `ownerSessionId` / `rootSessionId` 的独立 JSONL，默认隐藏于普通会话列表，拒绝 `/resume`、`--session` 与 ACP 直接切入，仅通过父会话 `/agents` 或 `subagent.send` 延续历史 |
+| **子代理独立持久化** | `/agents` 派生的子会话写入带 `ownerSessionId` / `rootSessionId` 的独立 JSONL，默认隐藏于普通会话列表，拒绝 `/resume`、`--session` 与 ACP 直接切入，仅通过父会话 `/agents` 或 `subagent.send` 延续历史 |
 
 </div>
 

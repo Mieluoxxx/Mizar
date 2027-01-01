@@ -193,6 +193,7 @@ pub struct SettingsConfig {
     pub restrict_to_workspace: Option<bool>,
     pub sessions_dir: Option<PathBuf>,
     pub codemode: Option<CodemodeSettings>,
+    pub subagent: Option<mizar_session::delegation::SubagentSettings>,
     pub tool_search: Option<ToolSearchSettings>,
     pub skills: Option<SkillsSettings>,
     pub instructions: Option<InstructionsSettings>,

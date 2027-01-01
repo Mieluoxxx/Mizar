@@ -74,8 +74,11 @@ pub(super) async fn handle_subagent_list(
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SubagentSpawnParams {
+    mode: Option<mizar_session::delegation::SubagentMode>,
+    workspace: Option<mizar_session::delegation::WorkspaceKind>,
+    write_scope: Option<Vec<String>>,
     session_id: String,
     task: String,
     #[serde(default)]
@@ -91,13 +94,23 @@ pub(super) async fn handle_subagent_spawn(
     let p: SubagentSpawnParams = parse_params(params)?;
     let svc = subagent_service(&state)?;
     let id = svc
-        .spawn_with_options(&p.session_id, p.task, p.model, p.reasoning_effort)
+        .spawn_delegated(
+            &p.session_id,
+            p.task,
+            p.model,
+            p.reasoning_effort,
+            mizar_subagent::SpawnOptions {
+                mode: p.mode,
+                workspace: p.workspace,
+                write_scope: p.write_scope,
+            },
+        )
         .map_err(map_subagent_err)?;
     Ok(json!({ "id": id }))
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SubagentSendParams {
     session_id: String,
     id: String,

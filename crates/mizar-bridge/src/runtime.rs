@@ -194,7 +194,25 @@ pub(crate) async fn start_runtime(
             AgentInstructions::plugin(),
             instructions_cfg,
         )?;
-        mount_plugin(&app, "SubagentPlugin", mizar_subagent::SubagentPlugin, ())?;
+        let mut delegation = host.loaded.settings.subagent.clone().unwrap_or_default();
+        // The stdio host has no interactive tool approval responder.
+        if host
+            .loaded
+            .settings
+            .ui
+            .as_ref()
+            .and_then(|u| u.approval_mode.as_deref())
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("ask"))
+        {
+            delegation.max_mode = mizar_session::delegation::SubagentMode::ReadOnly;
+            delegation.default_mode = delegation.max_mode;
+        }
+        mount_plugin(
+            &app,
+            "SubagentPlugin",
+            mizar_subagent::SubagentPlugin,
+            delegation,
+        )?;
         mount_plugin(&app, "SchedulePlugin", mizar_schedule::SchedulePlugin, ())?;
 
         let bridge_scope = app
