@@ -1159,6 +1159,7 @@ struct StepGuard {
 struct AttemptProgress {
     saw_reasoning_delta: bool,
     last_summary_index: Option<usize>,
+    summary_prefixes: BTreeMap<usize, String>,
     saw_text_delta: bool,
     has_visible_output: bool,
     has_tool_calls: bool,
@@ -1167,6 +1168,25 @@ struct AttemptProgress {
 }
 
 impl AttemptProgress {
+    // Replay skips whitespace-only reasoning blocks. Hold a new summary's leading
+    // whitespace until it has visible content, then preserve it with the first delta.
+    fn reasoning_delta(&mut self, index: usize, text: &str, summary: bool) -> Option<String> {
+        if summary && self.last_summary_index != Some(index) && text.trim().is_empty() {
+            self.summary_prefixes
+                .entry(index)
+                .or_default()
+                .push_str(text);
+            return None;
+        }
+        let mut delta = self.summary_prefixes.remove(&index).unwrap_or_default();
+        if self.last_summary_index.is_some_and(|prev| prev != index) {
+            delta.insert(0, '\n');
+        }
+        self.last_summary_index = summary.then_some(index);
+        delta.push_str(text);
+        Some(delta)
+    }
+
     fn has_draft_output(&self) -> bool {
         self.saw_reasoning_delta || self.saw_text_delta || self.has_tool_calls
     }
@@ -1233,9 +1253,15 @@ impl StepGuard {
                 }
             }
             StreamChunk::BlockEnd {
+                index,
                 block: ContentBlock::Reasoning { text },
-                ..
-            } if !text.is_empty() => progress.saw_reasoning_delta = true,
+            } => {
+                progress.summary_prefixes.remove(index);
+                if text.is_empty() {
+                    return;
+                }
+                progress.saw_reasoning_delta = true;
+            }
             StreamChunk::BlockStart {
                 index,
                 kind: ContentBlockKind::ToolCall,
@@ -1280,21 +1306,15 @@ impl StepGuard {
             StreamChunk::ReasoningDelta { index, text }
             | StreamChunk::ReasoningSummaryDelta { index, text } => {
                 let summary = matches!(chunk, StreamChunk::ReasoningSummaryDelta { .. });
-                // Live events flatten blocks. Match the line break between blocks on replay.
-                let new_block = progress
-                    .last_summary_index
-                    .is_some_and(|prev| prev != *index);
-                progress.last_summary_index = summary.then_some(*index);
+                let Some(text) = progress.reasoning_delta(*index, text, summary) else {
+                    return;
+                };
                 self.ctx.emit(
                     EVENT_AGENT_REASONING_DELTA,
                     AgentReasoningDeltaEvent {
                         summary,
                         session: Arc::clone(&self.session),
-                        text: if new_block {
-                            format!("\n{text}")
-                        } else {
-                            text.clone()
-                        },
+                        text,
                         ts_ms,
                     },
                 );
