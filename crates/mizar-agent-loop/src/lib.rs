@@ -1158,6 +1158,7 @@ struct StepGuard {
 #[derive(Default)]
 struct AttemptProgress {
     saw_reasoning_delta: bool,
+    last_summary_index: Option<usize>,
     saw_text_delta: bool,
     has_visible_output: bool,
     has_tool_calls: bool,
@@ -1240,6 +1241,7 @@ impl StepGuard {
                 kind: ContentBlockKind::ToolCall,
             } => {
                 progress.has_tool_calls = true;
+                progress.last_summary_index = None;
                 progress.tool_drafts.entry(*index).or_default();
             }
             StreamChunk::ToolCallDelta { .. }
@@ -1275,16 +1277,28 @@ impl StepGuard {
                     ts_ms,
                 },
             ),
-            StreamChunk::ReasoningDelta { text, .. }
-            | StreamChunk::ReasoningSummaryDelta { text, .. } => self.ctx.emit(
-                EVENT_AGENT_REASONING_DELTA,
-                AgentReasoningDeltaEvent {
-                    summary: matches!(chunk, StreamChunk::ReasoningSummaryDelta { .. }),
-                    session: Arc::clone(&self.session),
-                    text: text.clone(),
-                    ts_ms,
-                },
-            ),
+            StreamChunk::ReasoningDelta { index, text }
+            | StreamChunk::ReasoningSummaryDelta { index, text } => {
+                let summary = matches!(chunk, StreamChunk::ReasoningSummaryDelta { .. });
+                // Live events flatten blocks. Match the line break between blocks on replay.
+                let new_block = progress
+                    .last_summary_index
+                    .is_some_and(|prev| prev != *index);
+                progress.last_summary_index = summary.then_some(*index);
+                self.ctx.emit(
+                    EVENT_AGENT_REASONING_DELTA,
+                    AgentReasoningDeltaEvent {
+                        summary,
+                        session: Arc::clone(&self.session),
+                        text: if new_block {
+                            format!("\n{text}")
+                        } else {
+                            text.clone()
+                        },
+                        ts_ms,
+                    },
+                );
+            }
             StreamChunk::ToolCallDelta {
                 index,
                 id,
