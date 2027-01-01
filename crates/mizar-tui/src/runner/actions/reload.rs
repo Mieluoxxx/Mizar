@@ -254,7 +254,7 @@ impl ActionCtx<'_> {
                 .reconcile(
                     self.app,
                     crate::runner::HostExtensionReloadContext {
-                        subagent: settings.subagent.clone().unwrap_or_default(),
+                        subagent: loaded.subagent_settings(),
                         flags,
                         restrict_to_workspace,
                         loop_tx: self.loop_tx,

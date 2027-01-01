@@ -181,6 +181,7 @@ pub fn create_edit_tool(
         }]))
     })
     .with_profile_result_projector(file_modify_result_projection)
+    .with_restricted_delegation()
     .with_prompt_snippet("Make precise file edits with exact text replacement, including multiple disjoint edits in one call")
     .with_prompt_guidelines(vec![
         "Use edit for targeted changes. Batch changes to one file in a single call.".into(),

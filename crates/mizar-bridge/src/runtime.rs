@@ -194,7 +194,7 @@ pub(crate) async fn start_runtime(
             AgentInstructions::plugin(),
             instructions_cfg,
         )?;
-        let mut delegation = host.loaded.settings.subagent.clone().unwrap_or_default();
+        let mut delegation = host.loaded.subagent_settings();
         // The stdio host has no interactive tool approval responder.
         if host
             .loaded

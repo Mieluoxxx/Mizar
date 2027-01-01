@@ -4,7 +4,10 @@ use super::{Delegation, SubagentMode, SubagentSettings, WorkspaceKind};
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -104,13 +107,19 @@ pub(crate) fn validate(
     validate_scope(d)
 }
 
-fn run(cmd: &mut Command) -> Result<String, String> {
-    let name = cmd.get_program().to_string_lossy().into_owned();
-    let out = cmd.stdin(Stdio::null()).output().map_err(|e| {
-        if name == "layerfs" && e.kind() == std::io::ErrorKind::NotFound {
-            "LayerFS requires your own layerfs 2.x CLI on PATH. Mizar does not install it. Choose shared or worktree to run without LayerFS.".to_owned()
-        } else { format!("Cannot run {name}: {e}") }
-    })?;
+async fn run(cmd: &mut Command) -> Result<String, String> {
+    let name = cmd.as_std().get_program().to_string_lossy().into_owned();
+    let output = cmd.stdin(Stdio::null()).kill_on_drop(true).output();
+    let out = tokio::time::timeout(Duration::from_secs(60), output)
+        .await
+        .map_err(|_| format!("{name} timed out after 60 seconds"))?
+        .map_err(|e| {
+            if name == "layerfs" && e.kind() == std::io::ErrorKind::NotFound {
+                "LayerFS requires your own layerfs 2.x CLI on PATH. Mizar does not install it. Choose shared or worktree to run without LayerFS.".to_owned()
+            } else {
+                format!("Cannot run {name}: {e}")
+            }
+        })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let error = serde_json::from_str::<Value>(&stderr).ok();
@@ -127,12 +136,12 @@ fn run(cmd: &mut Command) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
 
-fn layerfs(args: &[&str]) -> Result<Value, String> {
+async fn layerfs(args: &[&str]) -> Result<Value, String> {
     let mut cmd = Command::new("layerfs");
     if std::env::var_os("LAYERFS_CALLER").is_none() {
         cmd.env("LAYERFS_CALLER", "mizar");
     }
-    let output = run(cmd.args(args).arg("--json"))?;
+    let output = run(cmd.args(args).arg("--json")).await?;
     serde_json::from_str(&output).map_err(|e| format!("Invalid LayerFS 2.x response: {e}"))
 }
 
@@ -152,27 +161,37 @@ fn git(root: &Path) -> Command {
     cmd
 }
 
-fn checkout_path(id: &str) -> Result<PathBuf, String> {
+fn checkout_path(id: &str, settings: &SubagentSettings) -> Result<PathBuf, String> {
     if !id.starts_with("subagent-") || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return Err("Invalid child workspace identifier".into());
     }
-    let base = mizar_tools::config::resolve_global_config_dir()
-        .ok_or("Missing Mizar home")?
-        .join("workspaces");
-    std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+    let base = settings.workspace_root.as_deref()
+        .ok_or("Persistent workspaces require a Mizar home and are disabled in --isolated mode. Use shared.")?;
+    std::fs::create_dir_all(base).map_err(|e| e.to_string())?;
     Ok(base.canonicalize().map_err(|e| e.to_string())?.join(id))
 }
 
-pub(crate) fn open(
+async fn setup<T>(
+    stop: &CancellationToken,
+    operation: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    stop.run_until_cancelled(operation)
+        .await
+        .ok_or("Subagent service closed")?
+}
+
+pub(crate) async fn open(
     id: &str,
     d: &Delegation,
     parent: &Path,
     saved: Option<&str>,
+    settings: &SubagentSettings,
+    stop: &CancellationToken,
 ) -> Result<PathBuf, String> {
     if d.workspace == WorkspaceKind::Shared {
         return Ok(parent.to_owned());
     }
-    let path = checkout_path(id)?;
+    let path = checkout_path(id, settings)?;
     let dest = path.to_str().ok_or("Workspace must be valid UTF-8")?;
     if let Some(saved) = saved
         && saved != dest
@@ -185,14 +204,31 @@ pub(crate) fn open(
     match d.workspace {
         WorkspaceKind::Shared => unreachable!(),
         WorkspaceKind::Worktree => {
-            let root = run(git(parent).args(["rev-parse", "--show-toplevel"]))?;
+            let root = setup(
+                stop,
+                run(git(parent).args(["rev-parse", "--show-toplevel"])),
+            )
+            .await?;
             if Path::new(&root) != parent {
                 return Err("Start worktree agents at the Git repository root".into());
             }
             if saved.is_none() {
-                run(git(parent).args(["worktree", "add", "--detach", dest, "HEAD"]))?;
+                if let Err(err) = setup(
+                    stop,
+                    run(git(parent).args(["worktree", "add", "--detach", dest, "HEAD"])),
+                )
+                .await
+                {
+                    // A timed out checkout may already have registered its private worktree.
+                    discard_empty(id, d, &path).await;
+                    return Err(err);
+                }
             } else {
-                let list = run(git(parent).args(["worktree", "list", "--porcelain", "-z"]))?;
+                let list = setup(
+                    stop,
+                    run(git(parent).args(["worktree", "list", "--porcelain", "-z"])),
+                )
+                .await?;
                 if !path.join(".git").is_file()
                     || !list
                         .split('\0')
@@ -208,15 +244,19 @@ pub(crate) fn open(
                 .as_deref()
                 .ok_or("Missing LayerFS project")?;
             if saved.is_some() && path.is_dir() {
-                let mounts = layerfs(&[
-                    "workspace",
-                    "list",
-                    "--project",
-                    project,
-                    "--detail",
-                    "--limit",
-                    "1000",
-                ])?;
+                let mounts = setup(
+                    stop,
+                    layerfs(&[
+                        "workspace",
+                        "list",
+                        "--project",
+                        project,
+                        "--detail",
+                        "--limit",
+                        "1000",
+                    ]),
+                )
+                .await?;
                 let handle = format!("host:{id}");
                 if let Some(item) = mounts["items"]
                     .as_array()
@@ -227,7 +267,7 @@ pub(crate) fn open(
                     if item["path"] != dest || item["branch"] != id || item["project"] != project {
                         return Err("LayerFS workspace does not match the saved session".into());
                     }
-                    layerfs(&["workspace", "status", &handle])?;
+                    setup(stop, layerfs(&["workspace", "status", &handle])).await?;
                     return Ok(path);
                 }
             }
@@ -244,23 +284,28 @@ pub(crate) fn open(
                     .map_err(|e| format!("Cannot create LayerFS mount point: {e}"))?;
             }
             if saved.is_none()
-                && let Err(err) = layerfs(&["branch", "fork", project, id, "main"])
+                && let Err(err) =
+                    setup(stop, layerfs(&["branch", "fork", project, id, "main"])).await
             {
                 let _ = std::fs::remove_dir(&path);
                 return Err(err);
             }
-            let mounted =
-                match layerfs(&["workspace", "mount", project, id, "--host", "--path", dest]) {
-                    Ok(mounted) => mounted,
-                    Err(err) => {
-                        // Never remove an existing branch on a failed resume.
-                        if saved.is_none() {
-                            let _ = layerfs(&["branch", "remove", project, id]);
-                            let _ = std::fs::remove_dir(&path);
-                        }
-                        return Err(err);
+            let mounted = match setup(
+                stop,
+                layerfs(&["workspace", "mount", project, id, "--host", "--path", dest]),
+            )
+            .await
+            {
+                Ok(mounted) => mounted,
+                Err(err) => {
+                    // Never remove an existing branch on a failed resume.
+                    if saved.is_none() {
+                        let _ = layerfs(&["branch", "remove", project, id]).await;
+                        let _ = std::fs::remove_dir(&path);
                     }
-                };
+                    return Err(err);
+                }
+            };
             if mounted["path"] != dest || mounted["workspace"] != format!("host:{id}") {
                 return Err("LayerFS returned an unexpected workspace or path".into());
             }
@@ -272,14 +317,15 @@ pub(crate) fn open(
     Ok(path)
 }
 
-pub(crate) fn checkpoint(id: &str) -> Result<String, String> {
+pub(crate) async fn checkpoint(id: &str) -> Result<String, String> {
     let data = layerfs(&[
         "workspace",
         "commit",
         &format!("host:{id}"),
         "-m",
         "Mizar child turn",
-    ])?;
+    ])
+    .await?;
     data["commit"]
         .as_str()
         .map(str::to_owned)
@@ -287,24 +333,25 @@ pub(crate) fn checkpoint(id: &str) -> Result<String, String> {
 }
 
 // An unsuccessful checkpoint leaves the live mount available for manual recovery.
-pub(crate) fn close_layer(id: &str) -> Result<(), String> {
-    checkpoint(id)?;
-    layerfs(&["workspace", "unmount", &format!("host:{id}")])?;
+pub(crate) async fn close_layer(id: &str) -> Result<(), String> {
+    checkpoint(id).await?;
+    layerfs(&["workspace", "unmount", &format!("host:{id}")]).await?;
     Ok(())
 }
 
-pub(crate) fn discard_empty(id: &str, d: &Delegation, path: &Path) {
+pub(crate) async fn discard_empty(id: &str, d: &Delegation, path: &Path) {
     match d.workspace {
         WorkspaceKind::Worktree => {
             let _ = run(git(Path::new(&d.parent_cwd))
                 .args(["worktree", "remove"])
-                .arg(path));
+                .arg(path))
+            .await;
         }
         WorkspaceKind::Layerfs => {
-            if close_layer(id).is_ok()
+            if close_layer(id).await.is_ok()
                 && let Some(project) = d.layerfs_project.as_deref()
             {
-                let _ = layerfs(&["branch", "remove", project, id]);
+                let _ = layerfs(&["branch", "remove", project, id]).await;
             }
         }
         WorkspaceKind::Shared => {}

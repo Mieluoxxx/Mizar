@@ -124,6 +124,12 @@ fn expand_route(mut route: ProviderRouteConfig) -> ProviderRouteConfig {
 
 #[cfg(feature = "router")]
 impl LoadedMizarConfig {
+    pub fn subagent_settings(&self) -> mizar_session::delegation::SubagentSettings {
+        let mut settings = self.settings.subagent.clone().unwrap_or_default();
+        settings.workspace_root = self.global_dir.as_ref().map(|d| d.join("workspaces"));
+        settings
+    }
+
     /// Read just the model layers, keeping the host's effective defaults.
     pub fn load_models(
         workspace: &Path,

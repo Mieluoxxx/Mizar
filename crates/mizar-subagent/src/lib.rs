@@ -64,6 +64,8 @@ struct LiveChild {
     start: Instant,
     active: bool,
     stop_requested: bool,
+    // Chain checkpoints in turn order and let unmount wait for the final checkpoint.
+    checkpoint: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl LiveChild {
@@ -160,6 +162,8 @@ pub struct SubagentRuntime {
     llm: Arc<LlmRuntime>,
     shutdown: CancellationToken,
     state: Mutex<State>,
+    workspace_tasks: tokio_util::task::TaskTracker,
+    admission: tokio::sync::RwLock<()>,
 }
 
 impl SubagentRuntime {
@@ -186,17 +190,24 @@ impl SubagentRuntime {
         // Revoke before invoking an external CLI. No agent or tool lock spans the subprocess.
         let configured = self.tools.clear_session_config(child_id);
         let layer = configured
-            && self
-                .state
-                .lock()
-                .unwrap()
-                .workers
-                .get(child_id)
-                .is_some_and(|w| w.info.delegation.workspace == WorkspaceKind::Layerfs);
-        if layer && let Err(e) = workspace::close_layer(child_id) {
-            self.ctx
-                .logger_named(SERVICE_SUBAGENT)
-                .warn(format!("LayerFS {child_id}: {e}"));
+            .then(|| {
+                let mut st = self.state.lock().unwrap();
+                let w = st.workers.get_mut(child_id)?;
+                (w.info.delegation.workspace == WorkspaceKind::Layerfs).then(|| w.checkpoint.take())
+            })
+            .flatten();
+        if let Some(checkpoint) = layer {
+            let id = child_id.to_owned();
+            let ctx = self.ctx.clone();
+            self.workspace_tasks.spawn(async move {
+                if let Some(checkpoint) = checkpoint {
+                    let _ = checkpoint.await;
+                }
+                if let Err(e) = workspace::close_layer(&id).await {
+                    ctx.logger_named(SERVICE_SUBAGENT)
+                        .warn(format!("LayerFS {id}: {e}"));
+                }
+            });
         }
         self.tools.reset_session_activations(child_id);
     }
@@ -227,6 +238,7 @@ impl SubagentRuntime {
             cfg.extra_dirs.clear();
         }
 
+        let restricted = d.mode != SubagentMode::Inherit;
         // The sandbox sees callable tools even when onlyMode hides their declarations.
         let mut names: Vec<_> = self
             .tools
@@ -240,7 +252,8 @@ impl SubagentRuntime {
                     return false;
                 }
                 d.mode == SubagentMode::Inherit
-                    || (t.namespace.is_none()
+                    || (t.supports_restricted_delegation
+                        && t.namespace.is_none()
                         && ((t.annotations.read_only
                             && matches!(t.name.as_str(), "read" | "grep" | "find" | "ls"))
                             || (d.mode == SubagentMode::Edit
@@ -249,7 +262,10 @@ impl SubagentRuntime {
             .map(|t| t.name)
             .collect();
         if self.tools.declared_infos(Some(parent_id)).iter().any(|t| {
-            t.name == "codemode" && t.namespace.is_none() && t.exposure == ToolExposure::ModelOnly
+            t.supports_restricted_delegation
+                && t.name == "codemode"
+                && t.namespace.is_none()
+                && t.exposure == ToolExposure::ModelOnly
         }) {
             names.push("codemode".into());
         }
@@ -258,6 +274,7 @@ impl SubagentRuntime {
             &names,
             d.write_scope.iter().map(PathBuf::from).collect(),
             d.mode == SubagentMode::Edit,
+            restricted,
         )));
         self.tools.configure_session(child_id, cfg);
         self.tools.set_active_tools(child_id, &names);
@@ -269,6 +286,9 @@ impl SubagentRuntime {
         owner_id: &str,
         mode: SubagentMode,
     ) -> Result<(), String> {
+        if st.closed || self.shutdown.is_cancelled() {
+            return Err("Subagent service closed".into());
+        }
         let active = st
             .workers
             .iter()
@@ -452,21 +472,7 @@ impl SubagentRuntime {
             .is_some_and(|s| s.header().owner_session_id.as_deref() == Some(parent_id))
     }
 
-    pub fn spawn(self: &Arc<Self>, sid: &str, task: String) -> Result<String, String> {
-        self.spawn_with_options(sid, task, None, None)
-    }
-
-    pub fn spawn_with_options(
-        self: &Arc<Self>,
-        sid: &str,
-        task: String,
-        model: Option<String>,
-        reasoning_effort: Option<ReasoningEffort>,
-    ) -> Result<String, String> {
-        self.spawn_delegated(sid, task, model, reasoning_effort, SpawnOptions::default())
-    }
-
-    pub fn spawn_delegated(
+    pub async fn spawn_delegated(
         self: &Arc<Self>,
         sid: &str,
         task: String,
@@ -475,6 +481,7 @@ impl SubagentRuntime {
         options: SpawnOptions,
     ) -> Result<String, String> {
         Self::check_prompt(&task)?;
+        let _admission = self.admission.read().await;
         let parent = self.parent(sid)?;
         let parent_dir = self.parent_dir(&parent)?;
         let delegation = options.resolve(&self.settings, &parent_dir)?;
@@ -483,20 +490,25 @@ impl SubagentRuntime {
 
         {
             let st = self.state.lock().unwrap();
-            if st.closed {
-                return Err("Subagent service closed".into());
-            }
             self.check_capacity_locked(&st, &parent.id, delegation.mode)?;
         }
 
-        let cwd = workspace::open(&id, &delegation, &parent_dir, None)?;
+        let cwd = workspace::open(
+            &id,
+            &delegation,
+            &parent_dir,
+            None,
+            &self.settings,
+            &self.shutdown,
+        )
+        .await?;
         // Slow external setup can outlive the owning session.
         if !self
             .sessions
             .get_loaded(sid)
             .is_some_and(|current| Arc::ptr_eq(&current, &parent))
         {
-            workspace::discard_empty(&id, &delegation, &cwd);
+            workspace::discard_empty(&id, &delegation, &cwd).await;
             return Err("Parent session closed during workspace setup".into());
         }
         let parent_header = parent.header();
@@ -540,32 +552,28 @@ impl SubagentRuntime {
             elapsed_ms: 0,
             detail,
         };
-        {
+        let admitted = {
             let mut st = self.state.lock().unwrap();
-            if st.closed {
-                drop(st);
-                self.clear_child_tools(&id);
-                let _ = self.sessions.unload_instance(&child);
-                workspace::discard_empty(&id, &delegation, &cwd);
-                return Err("Subagent service closed".into());
-            }
-            if let Err(err) = self.check_capacity_locked(&st, &parent.id, delegation.mode) {
-                drop(st);
-                self.clear_child_tools(&id);
-                let _ = self.sessions.unload_instance(&child);
-                workspace::discard_empty(&id, &delegation, &cwd);
-                return Err(err);
-            }
-            st.workers.insert(
-                id.clone(),
-                LiveChild {
-                    owner_id: parent.id.clone(),
-                    info,
-                    start: Instant::now(),
-                    active: true,
-                    stop_requested: false,
-                },
-            );
+            self.check_capacity_locked(&st, &parent.id, delegation.mode)
+                .map(|()| {
+                    st.workers.insert(
+                        id.clone(),
+                        LiveChild {
+                            owner_id: parent.id.clone(),
+                            info,
+                            start: Instant::now(),
+                            active: true,
+                            stop_requested: false,
+                            checkpoint: None,
+                        },
+                    );
+                })
+        };
+        if let Err(err) = admitted {
+            self.clear_child_tools(&id);
+            let _ = self.sessions.unload_instance(&child);
+            workspace::discard_empty(&id, &delegation, &cwd).await;
+            return Err(err);
         }
 
         // Send as user input so AgentLoop clears any paused state and records the task as the child's turn prompt.
@@ -574,7 +582,7 @@ impl SubagentRuntime {
             self.state.lock().unwrap().workers.remove(&id);
             self.clear_child_tools(&id);
             let _ = self.sessions.unload_instance(&child);
-            workspace::discard_empty(&id, &delegation, &cwd);
+            workspace::discard_empty(&id, &delegation, &cwd).await;
             return Err(err.to_string());
         }
         self.changed(&parent.id);
@@ -638,8 +646,12 @@ impl SubagentRuntime {
             .any(|(id, w)| w.owner_id == sid && (w.active || self.agent.is_busy(id)))
     }
 
-    pub fn send(&self, sid: &str, id: &str, text: String) -> Result<(), String> {
+    pub async fn send(&self, sid: &str, id: &str, text: String) -> Result<(), String> {
         Self::check_prompt(&text)?;
+        let _admission = self.admission.read().await;
+        if self.shutdown.is_cancelled() {
+            return Err("Subagent service closed".into());
+        }
         let parent = self.parent(sid)?;
 
         // Load from persistence when continuing a child session created before a restart.
@@ -672,7 +684,26 @@ impl SubagentRuntime {
                 self.check_capacity_locked(&st, &parent.id, delegation.mode)?;
             }
         }
-        let cwd = workspace::open(id, &delegation, &parent_dir, header.cwd.as_deref())?;
+        let cwd = workspace::open(
+            id,
+            &delegation,
+            &parent_dir,
+            header.cwd.as_deref(),
+            &self.settings,
+            &self.shutdown,
+        )
+        .await?;
+        if !self
+            .sessions
+            .get_loaded(sid)
+            .is_some_and(|s| Arc::ptr_eq(&s, &parent))
+            || !self
+                .sessions
+                .get_loaded(id)
+                .is_some_and(|s| Arc::ptr_eq(&s, &child))
+        {
+            return Err("Session closed during workspace setup".into());
+        }
         let prev = {
             let mut st = self.state.lock().unwrap();
             if st.closed {
@@ -713,6 +744,7 @@ impl SubagentRuntime {
                     start: Instant::now(),
                     active: false,
                     stop_requested: false,
+                    checkpoint: None,
                 });
             let prev = (
                 entry.active,
@@ -794,7 +826,7 @@ impl SubagentRuntime {
         self.changed(&owner_id);
     }
 
-    fn handle_turn_end(&self, ev: &AgentTurnEndEvent) {
+    fn handle_turn_end(&self, ev: &AgentTurnEndEvent, checkpoint: Option<Result<String, String>>) {
         let header = ev.session.header();
         let Some(owner_id) = header.owner_session_id else {
             return;
@@ -836,12 +868,8 @@ impl SubagentRuntime {
                 }
             };
 
-        let (state, status_str, reply) = if header
-            .delegation
-            .as_ref()
-            .is_some_and(|d| d.workspace == WorkspaceKind::Layerfs)
-        {
-            match workspace::checkpoint(child_id) {
+        let (state, status_str, reply) = if let Some(result) = checkpoint {
+            match result {
                 Ok(commit) => (
                     state,
                     status_str,
@@ -859,32 +887,10 @@ impl SubagentRuntime {
         let still_busy = !stop_requested && self.agent.is_busy(child_id);
         let (task_summary, workspace_note) = {
             let mut st = self.state.lock().unwrap();
-            let entry = st
-                .workers
-                .entry(child_id.to_owned())
-                .or_insert_with(|| LiveChild {
-                    owner_id: owner_id.clone(),
-                    info: SubagentInfo {
-                        delegation: header.delegation.clone().unwrap_or_default(),
-                        cwd: header.cwd,
-                        changed_files: vec![],
-                        id: child_id.to_owned(),
-                        task: header.title.unwrap_or_else(|| "Subagent".into()),
-                        status: state,
-                        action: String::new(),
-                        model: ev
-                            .session
-                            .latest_selection()
-                            .map(|s| format_selection(&s))
-                            .unwrap_or_default(),
-                        tokens: 0,
-                        elapsed_ms: 0,
-                        detail: String::new(),
-                    },
-                    start: Instant::now(),
-                    active: still_busy,
-                    stop_requested: false,
-                });
+            // A late checkpoint must not recreate an unloaded worker.
+            let Some(entry) = st.workers.get_mut(child_id) else {
+                return;
+            };
             if still_busy {
                 entry.active = true;
                 entry.info.status = AgentState::Running;
@@ -965,7 +971,7 @@ impl SubagentRuntime {
         }
     }
 
-    fn invoke(self: &Arc<Self>, sid: &str, args: Value) -> Result<ToolOutput, BoxError> {
+    async fn invoke(self: &Arc<Self>, sid: &str, args: Value) -> Result<ToolOutput, BoxError> {
         let id = || args["id"].as_str().ok_or("Missing id");
         let value = match args["action"].as_str() {
             Some("models") => self.list_models(),
@@ -991,13 +997,15 @@ impl SubagentRuntime {
                 for key in ["action", "prompt", "model", "reasoningEffort", "id"] {
                     options.remove(key);
                 }
-                let child_id = self.spawn_delegated(
-                    sid,
-                    prompt.to_owned(),
-                    model,
-                    effort,
-                    serde_json::from_value(Value::Object(options))?,
-                )?;
+                let child_id = self
+                    .spawn_delegated(
+                        sid,
+                        prompt.to_owned(),
+                        model,
+                        effort,
+                        serde_json::from_value(Value::Object(options))?,
+                    )
+                    .await?;
                 json!({ "id": child_id })
             }
             Some("send") => {
@@ -1012,7 +1020,7 @@ impl SubagentRuntime {
                     );
                 }
                 let prompt = args["prompt"].as_str().ok_or("Missing prompt")?;
-                self.send(sid, id()?, prompt.to_owned())?;
+                self.send(sid, id()?, prompt.to_owned()).await?;
                 json!({ "queued": true })
             }
             Some("stop") => json!({ "stopped": self.stop(sid, id()?) }),
@@ -1044,20 +1052,33 @@ impl SubagentRuntime {
 
     pub async fn shutdown(&self) {
         self.shutdown.cancel();
-        let tracked_ids: Vec<(String, bool)> = {
+        // No in-flight send may reopen a slot after revocation.
+        let _admission = self.admission.write().await;
+        let tracked_ids: Vec<_> = {
             let mut st = self.state.lock().unwrap();
             st.closed = true;
-            st.workers
-                .iter()
-                .map(|(id, w)| (id.clone(), w.active))
-                .collect()
+            st.workers.keys().cloned().collect()
         };
-        for (id, was_active) in tracked_ids {
-            if was_active || self.agent.is_busy(&id) {
-                let _ = self.agent.cancel(&id, false);
+        for id in &tracked_ids {
+            self.agent.close_session(id);
+        }
+        self.workspace_tasks.close();
+        self.workspace_tasks.wait().await;
+        let jobs = self
+            .ctx
+            .get::<mizar_jobs::JobsRuntime>(mizar_jobs::SERVICE_JOBS);
+        for id in tracked_ids {
+            if let Some(jobs) = &jobs
+                && let Some(child) = self.sessions.get_loaded(&id)
+                && let Err(e) = jobs.stop_session_jobs(&child).await
+            {
+                self.ctx
+                    .logger_named(SERVICE_SUBAGENT)
+                    .warn(format!("Stopping jobs for {id}: {e}"));
             }
             self.clear_child_tools(&id);
         }
+        self.workspace_tasks.wait().await;
     }
 }
 
@@ -1091,6 +1112,8 @@ impl Plugin for SubagentPlugin {
                 llm: ctx.service("llm")?,
                 shutdown: CancellationToken::new(),
                 state: Mutex::default(),
+                workspace_tasks: tokio_util::task::TaskTracker::new(),
+                admission: Default::default(),
             });
             ctx.provide(SERVICE_SUBAGENT, runtime.clone())?;
 
@@ -1166,8 +1189,32 @@ impl Plugin for SubagentPlugin {
 
             let r = runtime.clone();
             ctx.on(EVENT_AGENT_TURN_END, move |ev: &AgentTurnEndEvent| {
-                if ev.session.header().is_subagent() {
-                    r.handle_turn_end(ev);
+                let header = ev.session.header();
+                if !header.is_subagent() || r.shutdown.is_cancelled() {
+                    return;
+                }
+                if header
+                    .delegation
+                    .is_some_and(|d| d.workspace == WorkspaceKind::Layerfs)
+                {
+                    let runtime = r.clone();
+                    let ev = ev.clone();
+                    let mut st = r.state.lock().unwrap();
+                    let Some(child) = st.workers.get_mut(&ev.session.id) else {
+                        return;
+                    };
+                    let previous = child.checkpoint.take();
+                    child.checkpoint = Some(r.workspace_tasks.spawn(async move {
+                        if let Some(previous) = previous {
+                            let _ = previous.await;
+                        }
+                        let result = workspace::checkpoint(&ev.session.id).await;
+                        if !runtime.shutdown.is_cancelled() {
+                            runtime.handle_turn_end(&ev, Some(result));
+                        }
+                    }));
+                } else {
+                    r.handle_turn_end(ev, None);
                 }
             })?;
 
@@ -1209,7 +1256,7 @@ impl Plugin for SubagentPlugin {
                 }),
                 move |args, call| {
                     let r = r.clone();
-                    async move { r.invoke(call.session_id().ok_or("Missing session")?, args) }
+                    async move { r.invoke(call.session_id().ok_or("Missing session")?, args).await }
                 },
             )
             .with_read_only_with(|args| {

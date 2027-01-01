@@ -54,6 +54,9 @@ pub struct Delegation {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct SubagentSettings {
+    /// Host-owned persistence location. Settings files cannot supply this path.
+    #[serde(skip)]
+    pub workspace_root: Option<std::path::PathBuf>,
     pub default_mode: SubagentMode,
     pub max_mode: SubagentMode,
     pub max_active: usize,
@@ -66,6 +69,7 @@ pub struct SubagentSettings {
 impl Default for SubagentSettings {
     fn default() -> Self {
         Self {
+            workspace_root: None,
             default_mode: SubagentMode::ReadOnly,
             max_mode: SubagentMode::Edit,
             max_active: 128,

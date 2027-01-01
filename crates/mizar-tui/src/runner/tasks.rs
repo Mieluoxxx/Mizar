@@ -188,7 +188,30 @@ fn reminder(input: &str) -> Result<(String, Duration, Option<Duration>), String>
     Ok((text.to_owned(), delay, interval))
 }
 
-pub(super) fn execute(ctx: &Context, sid: &str, app: &mut AppState, cmd: TaskCommand) {
+pub(super) fn execute(action: &mut super::actions::ActionCtx<'_>, cmd: TaskCommand) {
+    let ctx = action.ctx;
+    let app = &mut *action.app;
+    let sid = &action.active_session.id;
+    let mut submit = |future: cordis::BoxFuture<'static, Result<&'static str, String>>| {
+        use mizar_client::events::LoopClientMsg;
+        use mizar_client_core::ClientEvent;
+        let tx = action.loop_tx.clone();
+        let active = action.active_sid.clone();
+        let owner = sid.clone();
+        action.system_jobs.spawn(async move {
+            let result = future.await;
+            if *active.read().unwrap() == owner {
+                let event = match result {
+                    Ok(message) => ClientEvent::Flash(message.to_owned()),
+                    Err(message) => ClientEvent::Notice {
+                        level: NoticeLevel::Warn,
+                        text: message,
+                    },
+                };
+                let _ = tx.send(LoopClientMsg::Bus(event));
+            }
+        });
+    };
     let agent = || {
         ctx.get::<SubagentRuntime>(SERVICE_SUBAGENT)
             .ok_or_else(|| ui_text("子代理未启用", "Agents unavailable").to_owned())
@@ -201,8 +224,16 @@ pub(super) fn execute(ctx: &Context, sid: &str, app: &mut AppState, cmd: TaskCom
         match cmd {
             TaskCommand::Create(TaskKind::Agents, text) => {
                 let (options, task) = parse_agent_task(&text)?;
-                agent()?.spawn_delegated(sid, task.to_owned(), None, None, options)?;
-                Ok(ui_text("已启动子代理 · /agents", "Agent started · /agents"))
+                let agent = agent()?;
+                let task = task.to_owned();
+                let sid = sid.clone();
+                submit(Box::pin(async move {
+                    agent
+                        .spawn_delegated(&sid, task, None, None, options)
+                        .await?;
+                    Ok(ui_text("已启动子代理 · /agents", "Agent started · /agents"))
+                }));
+                Ok(ui_text("正在启动子代理…", "Starting agent…"))
             }
             TaskCommand::Create(TaskKind::Schedule, input) => {
                 let (text, delay, interval) = reminder(&input)?;
@@ -213,8 +244,13 @@ pub(super) fn execute(ctx: &Context, sid: &str, app: &mut AppState, cmd: TaskCom
                 ))
             }
             TaskCommand::Send(id, text) => {
-                agent()?.send(sid, &id, text)?;
-                Ok(ui_text("已发送给子代理", "Sent to agent"))
+                let agent = agent()?;
+                let sid = sid.clone();
+                submit(Box::pin(async move {
+                    agent.send(&sid, &id, text).await?;
+                    Ok(ui_text("已发送给子代理", "Sent to agent"))
+                }));
+                Ok(ui_text("正在发送…", "Sending…"))
             }
             TaskCommand::Stop(kind, id) => {
                 let (stopped, done_msg) = match kind {

@@ -177,6 +177,7 @@ fn register_codemode_tool(
             }
         },
     )
+    .with_restricted_delegation()
     .with_exposure(ToolExposure::ModelOnly)
     .with_default_active(true)
     .with_execution_mode(ToolExecutionMode::Sequential)

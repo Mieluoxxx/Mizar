@@ -32,6 +32,7 @@ pub struct DelegatedTools {
     pub allowed: HashSet<String>,
     pub write_scope: Vec<PathBuf>,
     pub guarded_edits: bool,
+    pub restricted: bool,
     changed: Mutex<std::collections::BTreeSet<String>>,
     revisions: Mutex<HashMap<PathBuf, Revision>>,
 }
@@ -42,12 +43,14 @@ impl DelegatedTools {
         names: &[String],
         write_scope: Vec<PathBuf>,
         guarded_edits: bool,
+        restricted: bool,
     ) -> Self {
         Self {
             owner: owner.to_owned(),
             allowed: names.iter().cloned().collect(),
             write_scope,
             guarded_edits,
+            restricted,
             ..Default::default()
         }
     }

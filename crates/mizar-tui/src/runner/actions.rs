@@ -145,7 +145,7 @@ impl ActionCtx<'_> {
                     self.app.model.clone(),
                     self.app.reasoning_effort,
                 );
-                super::tasks::execute(self.ctx, &self.active_session.id, self.app, cmd);
+                super::tasks::execute(self, cmd);
             }
             AppAction::CancelRun => self.cancel_run(),
             AppAction::OpenExternalEditor => self.open_external_editor().await,

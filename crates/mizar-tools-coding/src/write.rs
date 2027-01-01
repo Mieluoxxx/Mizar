@@ -114,6 +114,7 @@ pub fn create_write_tool(
         }]))
     })
     .with_profile_result_projector(file_modify_result_projection)
+    .with_restricted_delegation()
     .with_prompt_snippet("Create or overwrite files")
     .with_prompt_guidelines(vec!["Use write only for new files or complete rewrites.".into()])
 }

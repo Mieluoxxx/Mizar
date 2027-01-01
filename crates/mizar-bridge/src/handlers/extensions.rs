@@ -105,6 +105,7 @@ pub(super) async fn handle_subagent_spawn(
                 write_scope: p.write_scope,
             },
         )
+        .await
         .map_err(map_subagent_err)?;
     Ok(json!({ "id": id }))
 }
@@ -124,6 +125,7 @@ pub(super) async fn handle_subagent_send(
     let p: SubagentSendParams = parse_params(params)?;
     let svc = subagent_service(&state)?;
     svc.send(&p.session_id, &p.id, p.text)
+        .await
         .map_err(map_subagent_err)?;
     Ok(json!({ "ok": true }))
 }

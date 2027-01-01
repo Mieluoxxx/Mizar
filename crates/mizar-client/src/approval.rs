@@ -171,14 +171,22 @@ where
                 let raw_args = serde_json::to_string_pretty(&exec.args)
                     .unwrap_or_else(|_| exec.args.to_string());
                 let args_preview = match &child {
-                    Some((id, _)) => format!(
-                        "[{id}] {}\n{}",
-                        exec.execution_cwd
-                            .as_deref()
-                            .unwrap_or_else(|| std::path::Path::new("."))
-                            .display(),
-                        truncate_display(&exec.args.to_string(), 400)
-                    ),
+                    Some((id, _)) => {
+                        let target = exec
+                            .args
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .map(|path| format!("path = {path:?}\n"))
+                            .unwrap_or_default();
+                        format!(
+                            "[{id}] {}\n{target}{}",
+                            exec.execution_cwd
+                                .as_deref()
+                                .unwrap_or_else(|| std::path::Path::new("."))
+                                .display(),
+                            truncate_display(&exec.args.to_string(), 400)
+                        )
+                    }
                     None => truncate_display(&raw_args, 400),
                 };
                 let (tx, rx) = futures::channel::oneshot::channel();

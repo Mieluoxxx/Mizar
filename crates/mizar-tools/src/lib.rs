@@ -696,6 +696,7 @@ pub struct ToolVariant {
 
 #[derive(Debug, Clone)]
 pub struct ToolRuntimeInfo {
+    pub supports_restricted_delegation: bool,
     pub declarable: bool,
     pub name: String,
     pub description: String,
@@ -757,6 +758,8 @@ pub type ReadOnlyWithFn = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
 
 #[derive(Clone)]
 pub struct ToolDefinition {
+    /// Only native implementations that honor restricted session policies may opt in.
+    pub supports_restricted_delegation: bool,
     /// A project tool is visible only within its canonical workspace.
     pub authorized_workspace: Option<PathBuf>,
     pub name: String,
@@ -842,6 +845,7 @@ impl ToolDefinition {
             execution_mode: ToolExecutionMode::Sequential,
             annotations: ToolAnnotations::default(),
             trusted_annotations: true,
+            supports_restricted_delegation: false,
             authorized_workspace: None,
             namespace: None,
             default_active: None,
@@ -873,6 +877,11 @@ impl ToolDefinition {
 
     pub fn with_annotations(mut self, annotations: ToolAnnotations) -> Self {
         self.annotations = annotations;
+        self
+    }
+
+    pub fn with_restricted_delegation(mut self) -> Self {
+        self.supports_restricted_delegation = true;
         self
     }
 
@@ -941,6 +950,7 @@ impl ToolDefinition {
 
     fn info(&self) -> ToolRuntimeInfo {
         ToolRuntimeInfo {
+            supports_restricted_delegation: self.supports_restricted_delegation,
             name: self.name.clone(),
             description: self.description.clone(),
             parameters: self.parameters.clone(),
@@ -2008,8 +2018,9 @@ impl ToolRuntime {
         &self,
         id: Option<&str>,
         cfg: Option<&SessionToolConfig>,
-        name: &str,
+        implementation: &Arc<ToolDefinition>,
     ) -> bool {
+        let name = &implementation.name;
         let Some(d) = cfg.and_then(|c| c.delegation.as_ref()) else {
             return true;
         };
@@ -2026,13 +2037,18 @@ impl ToolRuntime {
         if !child
             .delegation
             .as_ref()
-            .is_some_and(|active| active.owner == d.owner && active.allowed.contains(name))
+            .is_some_and(|active| Arc::ptr_eq(active, d))
         {
             return false;
         }
         let Some(tool) = st.find(name) else {
             return false;
         };
+        if !Arc::ptr_eq(tool, implementation)
+            || (d.restricted && !tool.supports_restricted_delegation)
+        {
+            return false;
+        }
         if tool.exposure == ToolExposure::ModelOnly {
             st.visible(Some(&d.owner), tool)
                 && st.is_tool_active_for_session(st.session_policies.get(&d.owner), tool)
@@ -2190,10 +2206,6 @@ impl ToolRuntime {
                         let on_update = update_for_exec.clone();
                         let session_config = session_cfg_for_exec.clone();
                         Box::pin(async move {
-                            if !runtime.still_delegated(exec.session_id.as_deref(), session_config.as_deref(), &exec.name) {
-                                return ToolResult::denied_diagnostic(attach_exec_ctx(
-                                    ErrorDiagnostic::new("tool.blocked", "Tool outside current delegation"), &exec));
-                            }
                             let Some(tool) = runtime
                                 .find_tool(&exec.name)
                                 .filter(|t| t.exposure != ToolExposure::Hidden && t.visible_in(session_config.as_deref()))
@@ -2207,6 +2219,10 @@ impl ToolRuntime {
                                     &exec,
                                 ));
                             };
+                            if !runtime.still_delegated(exec.session_id.as_deref(), session_config.as_deref(), &tool) {
+                                return ToolResult::denied_diagnostic(attach_exec_ctx(
+                                    ErrorDiagnostic::new("tool.blocked", "Tool outside current delegation"), &exec));
+                            }
                             let args = exec.args.clone();
                             let call_ctx = ToolCallContext {
                                 exec,
