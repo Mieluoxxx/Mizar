@@ -67,6 +67,7 @@ fn prepare_item(
                 app.metrics
                     .reveal
                     .visible_slice(RevealSlot::AssistantReasoning(idx), reasoning)
+                    .trim_end()
             } else {
                 ""
             };
@@ -75,7 +76,9 @@ fn prepare_item(
                 .reveal
                 .visible_slice(RevealSlot::AssistantText(idx), text);
             let folded = if !app.show_thinking && has_reasoning {
-                meta.reasoning_newlines + usize::from(!reasoning.ends_with('\n'))
+                let trailing = &reasoning[reasoning.trim_end().len()..];
+                let hidden = trailing.bytes().filter(|&b| b == b'\n').count();
+                meta.reasoning_newlines.saturating_sub(hidden) + 1
             } else {
                 0
             };
