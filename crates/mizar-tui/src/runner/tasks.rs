@@ -272,13 +272,11 @@ pub(super) fn execute(action: &mut super::actions::ActionCtx<'_>, cmd: TaskComma
             }
             TaskCommand::Send(id, text) => {
                 let agent = agent()?;
-                let sid = sid.clone();
-                action
-                    .submissions
-                    .submit(&action.active_session.id, async move {
-                        agent.send(&sid, &id, text).await?;
-                        Ok(ui_text("已发送给子代理", "Sent to agent"))
-                    });
+                let pending = agent.send(sid, &id, text);
+                action.submissions.submit(sid, async move {
+                    pending.await?;
+                    Ok(ui_text("已发送给子代理", "Sent to agent"))
+                });
                 Ok(ui_text("正在发送…", "Sending…"))
             }
             TaskCommand::Stop(kind, id) => {

@@ -453,7 +453,6 @@ pub(super) async fn run_event_loop(
     task_state.abort_for_session_switch();
     app.overlay
         .resolve_all_approvals(mizar_tui_ui::overlay::ApprovalDecision::Deny);
-    super::actions::drain_session_jobs(&mut jobs).await;
     // Workspace setup owns external resources. Cancel cooperatively and let rollback finish
     // before applying the generic two-second abort policy to unrelated background jobs.
     if let Some(agents) =
@@ -462,6 +461,7 @@ pub(super) async fn run_event_loop(
         agents.shutdown().await;
     }
     while submissions.next().await.is_some() {}
+    super::actions::drain_session_jobs(&mut jobs).await;
     super::actions::drain_session_jobs(&mut system_jobs).await;
     bin_tasks.shutdown().await;
     log_job_control_event(

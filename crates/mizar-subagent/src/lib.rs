@@ -87,6 +87,7 @@ impl LiveChild {
 #[derive(Default)]
 struct State {
     workers: HashMap<String, LiveChild>,
+    pending_sends: HashMap<String, std::sync::Weak<CancellationToken>>,
     // Outlives the worker: a resumed session must wait even after the old instance is gone.
     layer_ops: HashMap<String, CancellationToken>,
     closed: bool,
@@ -501,6 +502,31 @@ impl SubagentRuntime {
         reasoning_effort: Option<ReasoningEffort>,
         options: SpawnOptions,
     ) -> Result<String, String> {
+        // The caller may be a resumed turn that the host aborts. Keep ownership of
+        // checkout and rollback until the external resources are accounted for.
+        let stop = self.shutdown.child_token();
+        let _cancel_on_drop = stop.clone().drop_guard();
+        let runtime = self.clone();
+        let sid = sid.to_owned();
+        self.workspace_tasks
+            .spawn(async move {
+                runtime
+                    .prepare_child(&sid, task, model, reasoning_effort, options, &stop)
+                    .await
+            })
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    async fn prepare_child(
+        &self,
+        sid: &str,
+        task: String,
+        model: Option<String>,
+        reasoning_effort: Option<ReasoningEffort>,
+        options: SpawnOptions,
+        stop: &CancellationToken,
+    ) -> Result<String, String> {
         Self::check_prompt(&task)?;
         let _admission = self.admission.read().await;
         let parent = self.parent(sid)?;
@@ -514,20 +540,14 @@ impl SubagentRuntime {
             self.check_capacity_locked(&st, &parent.id, delegation.mode)?;
         }
 
-        let cwd = workspace::open(
-            &id,
-            &delegation,
-            &parent_dir,
-            None,
-            &self.settings,
-            &self.shutdown,
-        )
-        .await?;
+        let cwd =
+            workspace::open(&id, &delegation, &parent_dir, None, &self.settings, stop).await?;
         // Slow external setup can outlive the owning session.
-        if !self
-            .sessions
-            .get_loaded(sid)
-            .is_some_and(|current| Arc::ptr_eq(&current, &parent))
+        if stop.is_cancelled()
+            || !self
+                .sessions
+                .get_loaded(sid)
+                .is_some_and(|current| Arc::ptr_eq(&current, &parent))
         {
             workspace::discard_empty(&id, &delegation, &cwd).await;
             return Err("Parent session closed during workspace setup".into());
@@ -599,7 +619,7 @@ impl SubagentRuntime {
 
         // Send as user input so AgentLoop clears any paused state and records the task as the child's turn prompt.
         let msg = InboxMessage::user(task, Vec::new()).with_internal_delegation(true);
-        if let Err(err) = self.agent.followup(&id, msg) {
+        if let Err(err) = self.agent.followup_unless_cancelled(&id, msg, stop) {
             self.state.lock().unwrap().workers.remove(&id);
             self.clear_child_tools(&id);
             let _ = self.sessions.unload_instance(&child);
@@ -667,11 +687,41 @@ impl SubagentRuntime {
             .any(|(id, w)| w.owner_id == sid && (w.active || self.agent.is_busy(id)))
     }
 
-    pub async fn send(&self, sid: &str, id: &str, text: String) -> Result<(), String> {
+    pub fn send(
+        self: &Arc<Self>,
+        sid: &str,
+        id: &str,
+        text: String,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        // Reserve before the TUI schedules the future, so a subsequent stop also
+        // covers submissions that have not been polled yet.
+        let generation = {
+            let mut st = self.state.lock().unwrap();
+            st.pending_sends
+                .retain(|_, pending| pending.strong_count() != 0);
+            let pending = st.pending_sends.entry(id.to_owned()).or_default();
+            pending.upgrade().unwrap_or_else(|| {
+                let token = Arc::new(self.shutdown.child_token());
+                *pending = Arc::downgrade(&token);
+                token
+            })
+        };
+        let runtime = self.clone();
+        let (sid, id) = (sid.to_owned(), id.to_owned());
+        Box::pin(async move { runtime.send_pending(&sid, &id, text, &generation).await })
+    }
+
+    async fn send_pending(
+        &self,
+        sid: &str,
+        id: &str,
+        text: String,
+        stop: &CancellationToken,
+    ) -> Result<(), String> {
         Self::check_prompt(&text)?;
         let _admission = self.admission.read().await;
-        if self.shutdown.is_cancelled() {
-            return Err("Subagent service closed".into());
+        if stop.is_cancelled() {
+            return Err("Subagent follow-up cancelled".into());
         }
         let parent = self.parent(sid)?;
 
@@ -712,7 +762,10 @@ impl SubagentRuntime {
                 };
                 match pending {
                     Ok(ready) => break Some(ready.await),
-                    Err(done) => done.cancelled().await,
+                    Err(done) => stop
+                        .run_until_cancelled(done.cancelled())
+                        .await
+                        .ok_or("Subagent follow-up cancelled")?,
                 }
             }
         } else {
@@ -724,7 +777,7 @@ impl SubagentRuntime {
             &parent_dir,
             header.cwd.as_deref(),
             &self.settings,
-            &self.shutdown,
+            stop,
         )
         .await?;
         if !self
@@ -740,6 +793,9 @@ impl SubagentRuntime {
         }
         let prev = {
             let mut st = self.state.lock().unwrap();
+            if stop.is_cancelled() {
+                return Err("Subagent follow-up cancelled".into());
+            }
             if st.closed {
                 return Err("Subagent service closed".into());
             }
@@ -802,8 +858,11 @@ impl SubagentRuntime {
         }
         let _ = self.agent.reopen_session(id);
         let msg = InboxMessage::user(text, Vec::new()).with_internal_delegation(true);
-        if let Err(err) = self.agent.followup(id, msg) {
+        if let Err(err) = self.agent.followup_unless_cancelled(id, msg, stop) {
             let mut st = self.state.lock().unwrap();
+            if stop.is_cancelled() {
+                return Err("Subagent follow-up cancelled".into());
+            }
             if let Some(entry) = st.workers.get_mut(id) {
                 (
                     entry.active,
@@ -824,6 +883,10 @@ impl SubagentRuntime {
         }
         let was_active = {
             let mut st = self.state.lock().unwrap();
+            let pending = st.pending_sends.remove(id).and_then(|weak| weak.upgrade());
+            if let Some(stop) = &pending {
+                stop.cancel();
+            }
             st.workers.get_mut(id).is_some_and(|w| {
                 if w.active {
                     w.stop_requested = true;
@@ -831,7 +894,7 @@ impl SubagentRuntime {
                 } else {
                     false
                 }
-            })
+            }) || pending.is_some()
         };
         let cancelled = self.agent.cancel(id, false);
         if !cancelled && !was_active {
@@ -1100,6 +1163,9 @@ impl SubagentRuntime {
             st.closed = true;
             st.workers.keys().cloned().collect()
         };
+        // Tasks queued before shutdown may still need to acquire the read lock
+        // to observe the closed state and return.
+        drop(_admission);
         for id in &tracked_ids {
             self.agent.close_session(id);
         }
@@ -1313,7 +1379,15 @@ impl Plugin for SubagentPlugin {
                 }),
                 move |args, call| {
                     let r = r.clone();
-                    async move { r.invoke(call.session_id().ok_or("Missing session")?, args).await }
+                    async move {
+                        let sid = call.session_id().ok_or("Missing session")?;
+                        if args["action"] == "spawn" {
+                            call.cancel.run_until_cancelled(r.invoke(sid, args)).await
+                                .ok_or("Subagent creation cancelled")?
+                        } else {
+                            r.invoke(sid, args).await
+                        }
+                    }
                 },
             )
             .with_read_only_with(|args| {

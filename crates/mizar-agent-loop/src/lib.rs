@@ -1799,6 +1799,20 @@ impl AgentLoop {
             .map(|(id, _)| id)
     }
 
+    /// Check invalidation under the same slot lock as enqueueing. A concurrent
+    /// cancellation either prevents delivery or discards the already queued input.
+    pub fn followup_unless_cancelled(
+        &self,
+        session_id: &str,
+        msg: InboxMessage,
+        stop: &CancellationToken,
+    ) -> Result<InboxMessageId, AgentError> {
+        self.deliver(session_id, msg, |_| {
+            (!stop.is_cancelled()).then_some(DeliveryOutcome::Woke)
+        })
+        .map(|(id, _)| id)
+    }
+
     pub fn inject_or_followup(
         &self,
         session_id: &str,
