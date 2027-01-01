@@ -46,6 +46,7 @@ pub(crate) struct MarkdownView<'a> {
 pub struct RenderedLine {
     pub line: Line<'static>,
     pub soft_wrapped: bool,
+    pub(crate) diagram_continuation: bool,
     pub links: Vec<LineLink>,
     pub(crate) formulas: Vec<math::InlineFormula>,
     pub(crate) diagram: Option<Box<DiagramHeader>>,
@@ -90,6 +91,7 @@ impl RenderedLine {
             links: Vec::new(),
             formulas: Vec::new(),
             diagram: None,
+            diagram_continuation: false,
             copy: Default::default(),
         }
     }

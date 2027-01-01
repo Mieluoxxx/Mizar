@@ -380,6 +380,10 @@ impl Fence {
             }
         }
         rows.push(footer(self.friendly, theme));
+        // Reflow treats the entire fence as one paragraph. Keep hard breaks for copying.
+        for row in rows.iter_mut().skip(1) {
+            row.diagram_continuation = true;
+        }
         rows
     }
 }

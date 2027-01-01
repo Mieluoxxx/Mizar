@@ -629,10 +629,15 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
                 .map_or_else(|| stream.unwrap().row_with_part(i), |r| (&r[i], false));
             if let Some(header) = rl.diagram.as_deref() {
                 let indent = if header.thinking { 2 } else { 0 };
+                let width = if header.math_rows.is_some() {
+                    col.width
+                } else {
+                    content_area.width
+                };
                 let rect = Rect::new(
                     content_area.x + indent,
                     content_area.y + row_off as u16,
-                    content_area.width.saturating_sub(indent),
+                    width.saturating_sub(indent),
                     1,
                 );
                 app.frame.diagram_hits.push((rect, idx, header.clone()));
