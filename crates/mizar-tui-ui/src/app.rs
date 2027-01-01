@@ -79,6 +79,7 @@ pub(crate) struct ItemMeta {
     pub(crate) revision: u64,
     pub reasoning_newlines: usize,
     pub diagram_sources: Vec<(bool, usize)>,
+    warned_diagrams: Vec<(bool, usize)>,
     tool_bytes: usize,
 }
 
@@ -164,6 +165,24 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Report a failed preview once per fence, even after scrolling or resizing.
+    pub fn report_diagram_warnings(&mut self, mut report: impl FnMut(&'static str)) {
+        // A visible log notice closes the current streaming assistant item.
+        if self.is_busy() {
+            return;
+        }
+        for (_, idx, header) in &self.frame.diagram_hits {
+            if let Some(reason) = header.warning {
+                let key = (header.thinking, header.source.start);
+                let warned = &mut self.item_meta[*idx].warned_diagrams;
+                if !warned.contains(&key) {
+                    warned.push(key);
+                    report(reason);
+                }
+            }
+        }
+    }
+
     pub fn new(
         workspace: PathBuf,
         session_id: impl Into<String>,

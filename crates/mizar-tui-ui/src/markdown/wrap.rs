@@ -376,6 +376,7 @@ impl<'a> WrapLineBuilder<'a> {
     fn flush(&mut self) {
         self.lines.push(RenderedLine {
             diagram: None,
+            diagram_continuation: false,
             copy: self.copy_source(),
             line: Line::from(std::mem::take(&mut self.cur_spans)),
             soft_wrapped: !self.is_first,
@@ -428,6 +429,7 @@ impl<'a> WrapLineBuilder<'a> {
         }
         self.lines.push(RenderedLine {
             diagram: None,
+            diagram_continuation: false,
             copy: self.copy_source(),
             line: Line::from(self.cur_spans),
             soft_wrapped: !self.is_first,
