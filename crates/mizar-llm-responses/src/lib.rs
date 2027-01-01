@@ -820,6 +820,7 @@ enum ActiveSlot {
         item_id: Option<String>,
         started: bool,
         saw_raw_text: bool,
+        pending_summary_break: bool,
         text: String,
     },
     Message {
@@ -951,16 +952,31 @@ fn validate_function_call(item: &Value, call_id: &str, name: &str) -> Result<(),
     Ok(())
 }
 
+fn summary_separator(previous: &str, next: &str) -> &'static str {
+    if previous.is_empty() || previous.ends_with("\n\n") || next.starts_with("\n\n") {
+        return "";
+    }
+    match (previous.ends_with('\n'), next.starts_with('\n')) {
+        (true, true) => "",
+        (true, false) | (false, true) => "\n",
+        (false, false) => "\n\n",
+    }
+}
+
 fn join_item_texts(item: &Value, key: &str) -> String {
-    item.get(key)
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|part| part.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        })
-        .unwrap_or_default()
+    let Some(parts) = item.get(key).and_then(Value::as_array) else {
+        return String::new();
+    };
+    let texts = parts.iter().filter_map(|part| part.get("text")?.as_str());
+    if key != "summary" {
+        return texts.collect::<Vec<_>>().join("\n\n");
+    }
+    let mut text = String::new();
+    for part in texts.filter(|s| !s.is_empty()) {
+        text.push_str(summary_separator(&text, part));
+        text.push_str(part);
+    }
+    text
 }
 
 fn emit_completed_block(
@@ -1076,6 +1092,7 @@ impl ResponsesDecoder {
                     output_index,
                     item_id: clean_id,
                     started: false,
+                    pending_summary_break: false,
                     saw_raw_text: event_type == "response.reasoning_text.delta",
                     text: String::new(),
                 }
@@ -1091,16 +1108,22 @@ impl ResponsesDecoder {
             };
             self.insert_slot(key.clone(), item_id, slot);
         }
+        let mut separator = "";
         let (idx, started, text) = match self.active_slots.get_mut(&key) {
             Some(ActiveSlot::Reasoning {
                 stream_idx,
                 started,
                 saw_raw_text,
+                pending_summary_break,
                 text,
                 ..
             }) if is_reasoning => {
                 if event_type == "response.reasoning_text.delta" {
                     *saw_raw_text = true;
+                    *pending_summary_break = false;
+                } else if *pending_summary_break && !delta.trim_matches('\n').is_empty() {
+                    separator = summary_separator(text, delta);
+                    *pending_summary_break = false;
                 }
                 (*stream_idx, started, text)
             }
@@ -1123,11 +1146,13 @@ impl ResponsesDecoder {
                 return false;
             }
         }
+        let start = text.len();
+        text.push_str(separator);
         text.push_str(delta);
         let chunk = if event_type == "response.reasoning_summary_text.delta" {
             StreamChunk::ReasoningSummaryDelta {
                 index: idx,
-                text: delta.to_string(),
+                text: text[start..].to_string(),
             }
         } else if is_reasoning {
             StreamChunk::ReasoningDelta {
@@ -1325,6 +1350,7 @@ impl ResponsesDecoder {
                                         output_index,
                                         item_id: item_id.map(ToString::to_string),
                                         started: false,
+                                        pending_summary_break: false,
                                         saw_raw_text: false,
                                         text: String::new(),
                                     },
@@ -1426,23 +1452,12 @@ impl ResponsesDecoder {
                 if let Some(key) =
                     self.resolve_slot_key(output_index, item_id, Some(&SlotKey::FallbackReasoning))
                     && let Some(ActiveSlot::Reasoning {
-                        stream_idx,
-                        started,
-                        text,
+                        pending_summary_break,
                         ..
                     }) = self.active_slots.get_mut(&key)
-                    && *started
-                    && !text.is_empty()
-                    && !text.ends_with("\n\n")
                 {
-                    let idx = *stream_idx;
-                    text.push_str("\n\n");
-                    if !emit(StreamChunk::ReasoningSummaryDelta {
-                        index: idx,
-                        text: "\n\n".to_string(),
-                    }) {
-                        return Ok(true);
-                    }
+                    // The last part also emits done. Only a subsequent part needs a separator.
+                    *pending_summary_break = true;
                 }
             }
             "response.function_call_arguments.delta" => {

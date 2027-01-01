@@ -825,10 +825,11 @@ async fn bootstrap_tui_session(
     let (loop_tx, loop_rx) = mpsc::unbounded_channel::<LoopClientMsg>();
     let (ui_tx, ui_rx) = mpsc::unbounded_channel::<UiEvent>();
 
-    let log_tx = ui_tx.clone();
+    // Keep pre-step warnings ahead of the first streamed token in the same queue.
+    let log_tx = loop_tx.clone();
     ctx.logger().set_handler(move |record| {
         if record.level >= LogLevel::Warn {
-            let _ = log_tx.send(UiEvent::Log(to_ui_log_record(record)));
+            let _ = log_tx.send(LoopClientMsg::Bus(UiEvent::Log(to_ui_log_record(record))));
         }
     });
     let logger_restore = LoggerRestoreGuard { ctx: ctx.clone() };
