@@ -112,6 +112,8 @@ export interface MizarClientOptions {
   workspace: string;
   sessionsDir?: string | "none";
   isolated?: boolean;
+  /** Skip automatic global and project instruction discovery for this Bridge process. */
+  noInstructions?: boolean;
   mock?: boolean;
   toolsMode?: BridgeToolsMode;
   identity?: string;
@@ -229,6 +231,9 @@ export class MizarClient {
     }
     if (this.opts.isolated) {
       args.push("--isolated");
+    }
+    if (this.opts.noInstructions) {
+      args.push("--no-instructions");
     }
     if (this.opts.mock) {
       args.push("--mock");

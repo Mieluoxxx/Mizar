@@ -33,6 +33,7 @@ mizar bridge --tools-mode coding -C /path/to/workspace
 
 - `--tools-mode none` (default): omits built-in coding tools and `job` so the host owns tool execution via `tools.register`.
 - `--tools-mode coding`: mounts built-in `read`, `bash`, `edit`, `write`, `grep`, `find`, and background `job`.
+- `--no-instructions` (SDK option `noInstructions: true`) skips global and project instruction files for this process. Routing, session persistence and `prompt.set_section` are unaffected. You can also set `{"instructions":{"enabled":false}}` in `settings.json`. Using `--isolated` alone still allows project instructions.
 - `runtime.shutdown`, `stdin` EOF, or `SIGINT`/`SIGTERM` cancels active turns, shuts down AgentLoop, stops scheduled reminders and subagents, reaps background jobs and MCP child processes, and exits with code `0`.
 
 ### Migrating history to Bridge 3.0

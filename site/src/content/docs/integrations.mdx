@@ -33,6 +33,7 @@ mizar bridge --tools-mode coding -C /path/to/workspace
 
 - `--tools-mode none`（默认）：不挂载内置编码工具与 `job`，适合宿主通过 `tools.register` 完全接管工具执行。
 - `--tools-mode coding`：额外挂载内置 `read`、`bash`、`edit`、`write`、`grep`、`find` 与后台任务 `job`。
+- `--no-instructions`（SDK 选项 `noInstructions: true`）关闭本次进程的全局与项目指令文件加载，保留模型路由、会话持久化和 `prompt.set_section`。也可在 `settings.json` 中设置 `{"instructions":{"enabled":false}}`。单独使用 `--isolated` 仍会读取项目指令。
 - 收到 `runtime.shutdown`、关闭 `stdin`（EOF）或收到 `SIGINT`/`SIGTERM` 时自动取消在途回合、关闭 AgentLoop、停止定时提醒与子代理、回收后台任务与 MCP 子进程并退出（码 `0`）。
 
 ### 迁移到 Bridge 3.0

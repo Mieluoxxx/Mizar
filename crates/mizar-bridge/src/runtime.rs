@@ -54,6 +54,7 @@ pub struct BridgeCliConfig {
     pub workspace: PathBuf,
     pub sessions_dir: Option<PathBuf>,
     pub isolated: bool,
+    pub no_instructions: bool,
     pub mock: bool,
     pub tools_mode: BridgeToolsMode,
     pub identity: Option<String>,
@@ -175,8 +176,18 @@ pub(crate) async fn start_runtime(
         }
 
         let mut instructions_cfg = InstructionsConfig::new(&workspace);
-        instructions_cfg.mizar_home = host.loaded.global_dir.clone();
-        instructions_cfg.include_default_global = !cfg.isolated;
+        host.loaded.apply_instructions_config(&mut instructions_cfg);
+        // Bridge mounts instructions separately from the spine's coding modules.
+        if cfg.no_instructions
+            || host
+                .loaded
+                .settings
+                .disabled_plugins
+                .iter()
+                .any(|id| id == "instructions")
+        {
+            instructions_cfg.enabled = false;
+        }
         mount_plugin(
             &app,
             "AgentInstructions",
