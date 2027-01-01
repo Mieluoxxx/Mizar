@@ -9,9 +9,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
 use super::chrome::render_inline_pills;
-use super::reading_column;
 use super::tool_card::{build_tool_lines, compute_tool_group_ctx};
 use super::welcome::render_corner_badge;
+use super::{MAX_READING_WIDTH, reading_column};
 use crate::app::{
     AppState, AssistantRows, ChatItem, ItemRenderKey, NoticeLevel, TextAnchor, truncate_display,
 };
@@ -38,6 +38,9 @@ fn prepare_item(
     width: usize,
     has_gutter: bool,
 ) -> Option<Arc<[RenderedLine]>> {
+    // Only diagram previews may use the extra cells to the right of the reading column.
+    let diagram_extra_cols = width.saturating_sub(usize::from(MAX_READING_WIDTH));
+    let width = width.min(usize::from(MAX_READING_WIDTH));
     let theme = &app.theme;
     let streaming = idx + 1 == app.items.len() && app.is_busy();
     let item = &app.items[idx];
@@ -54,6 +57,7 @@ fn prepare_item(
         ChatItem::Assistant { reasoning, text } => {
             let view = MarkdownView {
                 thinking: false,
+                diagram_extra_cols,
                 offset: 0,
                 graphics: app.image_previews.supports_math(),
                 mode: app.interaction_mode,
@@ -197,6 +201,7 @@ fn sync_item_cache_layout(app: &mut AppState, width_usize: usize, has_gutter: bo
         app.verbose_expanded,
         has_gutter,
     );
+    let width_usize = width_usize.min(usize::from(MAX_READING_WIDTH));
     for idx in app.item_cache.measured_end()..total_items {
         let estimated = match &app.items[idx] {
             ChatItem::User { text } | ChatItem::Notice { text, .. } => 2 + text.len() / width_usize,
@@ -484,7 +489,8 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
     let content_area = Rect::new(
         col.x,
         main_area.y.saturating_add(top_inset),
-        col.width,
+        col.width
+            .max(main_area.right().saturating_sub(col.x).saturating_sub(2)),
         main_area.height.saturating_sub(top_inset),
     );
     let has_gutter = content_area.x.saturating_sub(main_area.x) >= SPEAKER_GUTTER_WIDTH;
@@ -564,14 +570,14 @@ pub(super) fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App
                 pinned_idx + 1,
                 truncate_display(
                     text.lines().find(|s| !s.trim().is_empty()).unwrap_or(text),
-                    content_area.width.saturating_sub(14) as usize
+                    col.width.saturating_sub(14) as usize
                 )
             );
             buf.set_stringn(
                 content_area.x,
                 content_area.y,
                 label,
-                content_area.width as usize,
+                col.width as usize,
                 Style::default()
                     .fg(app.theme.text_muted)
                     .add_modifier(Modifier::BOLD),

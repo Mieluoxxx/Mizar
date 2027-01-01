@@ -37,6 +37,7 @@ pub(crate) struct MarkdownView<'a> {
     pub thinking: bool,
     pub offset: usize,
     pub graphics: bool,
+    pub diagram_extra_cols: usize,
     pub show_source: &'a [(bool, usize)],
     pub mode: mizar_client_core::InteractionMode,
 }
