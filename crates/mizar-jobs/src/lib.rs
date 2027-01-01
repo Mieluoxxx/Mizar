@@ -135,6 +135,16 @@ impl JobsRuntime {
         self.registry.register_session(session)
     }
 
+    /// Stop work from a revoked delegation while retaining in-memory conversation history.
+    pub async fn stop_session_jobs(
+        &self,
+        session: &Arc<mizar_session::Session>,
+    ) -> Result<(), String> {
+        self.registry.shutdown_session(session).await?;
+        self.registry.reopen(session);
+        Ok(())
+    }
+
     pub fn has_active_jobs(&self, session_id: &str) -> bool {
         self.registry.has_active_jobs(session_id)
     }

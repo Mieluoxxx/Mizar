@@ -42,6 +42,7 @@ pub(super) struct ActionCtx<'a> {
     pub(super) host_ext: &'a mut crate::runner::HostExtensionsRuntime,
     pub(super) task_state: &'a mut RunController,
     pub(super) jobs: &'a mut tokio::task::JoinSet<()>,
+    pub(super) submissions: &'a mut super::tasks::Submissions,
     pub(super) system_jobs: &'a mut tokio::task::JoinSet<()>,
 }
 
@@ -145,7 +146,7 @@ impl ActionCtx<'_> {
                     self.app.model.clone(),
                     self.app.reasoning_effort,
                 );
-                super::tasks::execute(self.ctx, &self.active_session.id, self.app, cmd);
+                super::tasks::execute(self, cmd);
             }
             AppAction::CancelRun => self.cancel_run(),
             AppAction::OpenExternalEditor => self.open_external_editor().await,

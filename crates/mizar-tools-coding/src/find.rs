@@ -294,5 +294,6 @@ pub fn create_find_tool(
         idempotent: true,
         open_world: false,
     })
+    .with_restricted_delegation()
     .with_prompt_snippet("Find files by glob pattern respecting .gitignore (fd / ignore walker)")
 }

@@ -233,7 +233,7 @@ impl TaskPanel {
     ) {
         let agents = kind == TaskKind::Agents;
         let title = if agents {
-            ui_text(" 子代理 · 只读 ", " Agents · Read-only ")
+            ui_text(" 子代理 ", " Agents ")
         } else {
             ui_text(" 定时提醒 · 退出后失效 ", " Schedule · Until exit ")
         };
@@ -313,8 +313,8 @@ impl TaskPanel {
                 )
             } else if agents {
                 ui_text(
-                    "新子代理 · 描述一个独立的只读任务",
-                    "New agent · Describe a read-only task",
+                    "新子代理 · [--mode=edit] [--workspace=worktree] 任务",
+                    "New agent · [--mode=edit] [--workspace=worktree] task",
                 )
                 .to_owned()
             } else {

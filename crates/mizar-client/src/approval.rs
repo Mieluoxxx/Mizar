@@ -155,17 +155,40 @@ where
                     return next.call(exec).await;
                 }
 
-                if exec
-                    .session_id
-                    .as_deref()
-                    .is_some_and(|sid| sid != *active_sid.read().unwrap())
-                {
+                let child = exec.session_id.as_deref().and_then(|id| {
+                    let tools = ctx_inner.get::<ToolRuntime>("tools")?;
+                    let cfg = tools.session_config(id)?;
+                    Some((id, cfg.delegation.as_ref()?.owner.clone()))
+                });
+                let owner = child
+                    .as_ref()
+                    .map(|(_, owner)| owner.as_str())
+                    .or(exec.session_id.as_deref());
+                if owner.is_some_and(|sid| sid != *active_sid.read().unwrap()) {
                     return PreExecuteDecision::deny("会话已切换，取消过期审批请求");
                 }
 
                 let raw_args = serde_json::to_string_pretty(&exec.args)
                     .unwrap_or_else(|_| exec.args.to_string());
-                let args_preview = truncate_display(&raw_args, 400);
+                let args_preview = match &child {
+                    Some((id, _)) => {
+                        let target = exec
+                            .args
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .map(|path| format!("path = {path:?}\n"))
+                            .unwrap_or_default();
+                        format!(
+                            "[{id}] {}\n{target}{}",
+                            exec.execution_cwd
+                                .as_deref()
+                                .unwrap_or_else(|| std::path::Path::new("."))
+                                .display(),
+                            truncate_display(&exec.args.to_string(), 400)
+                        )
+                    }
+                    None => truncate_display(&raw_args, 400),
+                };
                 let (tx, rx) = futures::channel::oneshot::channel();
                 emit(ClientEvent::ApprovalRequested {
                     tool_name: exec.name.clone(),
@@ -174,6 +197,9 @@ where
                 });
 
                 match rx.await {
+                    Ok(_) if owner.is_some_and(|sid| sid != *active_sid.read().unwrap()) => {
+                        PreExecuteDecision::deny("会话已切换，取消过期审批请求")
+                    }
                     Ok(ApprovalDecision::AllowOnce | ApprovalDecision::AllowAlwaysForTool) => {
                         next.call(exec).await
                     }

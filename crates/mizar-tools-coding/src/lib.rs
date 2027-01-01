@@ -1,4 +1,5 @@
 pub mod bash;
+mod delegation;
 pub mod edit;
 pub mod edit_diff;
 pub mod find;

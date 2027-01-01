@@ -86,7 +86,9 @@ pub(super) fn refresh(ctx: &Context, sid: &str, app: &mut AppState) {
                 AgentState::Failed => ui_text("✗ 失败", "✗ Failed"),
             };
             let secs = w.elapsed_ms / 1000;
-            let mut status = state.to_owned();
+            let mode = w.delegation.mode.as_str();
+            let workspace = w.delegation.workspace.as_str();
+            let mut status = format!("{mode} · {state}");
             let step = w.detail.step;
             if step > 0 {
                 status.push_str(&ui_format!(" · 第 {step} 步", " · Step {step}"));
@@ -110,6 +112,11 @@ pub(super) fn refresh(ctx: &Context, sid: &str, app: &mut AppState) {
                     entries: agent_entries(w.detail, &w.task),
                     task: w.task,
                     model: w.model,
+                    workspace: format!(
+                        "{mode} · {workspace} · {}\n{}",
+                        w.cwd.as_deref().unwrap_or(""),
+                        w.delegation.write_scope.join(", ")
+                    ),
                 },
                 id: w.id,
             }
@@ -155,6 +162,37 @@ pub(super) fn refresh(ctx: &Context, sid: &str, app: &mut AppState) {
             }
         })
         .collect();
+}
+
+fn parse_agent_task(mut text: &str) -> Result<(mizar_subagent::SpawnOptions, &str), String> {
+    let mut opts = mizar_subagent::SpawnOptions::default();
+    while text.starts_with("--") {
+        let (arg, rest) = text
+            .split_once(char::is_whitespace)
+            .ok_or("Missing agent task")?;
+        text = rest.trim_start();
+        if arg == "--" {
+            break;
+        }
+        if let Some(mode) = arg.strip_prefix("--mode=") {
+            opts.mode = Some(
+                serde_json::from_value(serde_json::json!(mode))
+                    .map_err(|_| "Expected --mode=read_only|edit|inherit")?,
+            );
+        } else if let Some(workspace) = arg.strip_prefix("--workspace=") {
+            opts.workspace = Some(
+                serde_json::from_value(serde_json::json!(workspace))
+                    .map_err(|_| "Expected --workspace=shared|worktree|layerfs")?,
+            );
+        } else if let Some(scope) = arg.strip_prefix("--write-scope=") {
+            opts.write_scope
+                .get_or_insert_with(Vec::new)
+                .push(scope.to_owned());
+        } else {
+            return Err(format!("Unknown /agents option: {arg}"));
+        }
+    }
+    Ok((opts, text))
 }
 
 fn reminder(input: &str) -> Result<(String, Duration, Option<Duration>), String> {
@@ -209,7 +247,55 @@ fn reminder(input: &str) -> Result<(String, Duration, Option<Duration>), String>
     Ok((text.to_owned(), delay, interval))
 }
 
-pub(super) fn execute(ctx: &Context, sid: &str, app: &mut AppState, cmd: TaskCommand) {
+type Submission = Result<&'static str, String>;
+
+#[derive(Default)]
+pub(super) struct Submissions {
+    jobs: tokio::task::JoinSet<Submission>,
+    owners: std::collections::HashMap<tokio::task::Id, String>,
+    failures: std::collections::HashMap<String, Vec<String>>,
+}
+
+impl Submissions {
+    fn submit(&mut self, owner: &str, future: impl Future<Output = Submission> + Send + 'static) {
+        let handle = self.jobs.spawn(future);
+        self.owners.insert(handle.id(), owner.to_owned());
+    }
+
+    pub(super) fn pending(&self, id: &str) -> bool {
+        self.owners.values().any(|owner| owner == id)
+    }
+
+    pub(super) async fn next(&mut self) -> Option<(String, Submission)> {
+        let (id, result) = match self.jobs.join_next_with_id().await? {
+            Ok(pair) => pair,
+            Err(error) => (error.id(), Err(error.to_string())),
+        };
+        Some((self.owners.remove(&id)?, result))
+    }
+
+    pub(super) fn finish(&mut self, owner: String, result: Submission, app: &mut AppState) {
+        match result {
+            Ok(message) if owner == app.session_id => app.set_flash(message),
+            Ok(_) => {}
+            Err(err) if owner == app.session_id => app.push_notice(NoticeLevel::Warn, err),
+            Err(err) => self.failures.entry(owner).or_default().push(err),
+        }
+    }
+
+    pub(super) fn restore(&mut self, app: &mut AppState) {
+        if let Some(errors) = self.failures.remove(&app.session_id) {
+            for err in errors {
+                app.push_notice(NoticeLevel::Warn, err);
+            }
+        }
+    }
+}
+
+pub(super) fn execute(action: &mut super::actions::ActionCtx<'_>, cmd: TaskCommand) {
+    let ctx = action.ctx;
+    let app = &mut *action.app;
+    let sid = &action.active_session.id;
     let agent = || {
         ctx.get::<SubagentRuntime>(SERVICE_SUBAGENT)
             .ok_or_else(|| ui_text("子代理未启用", "Agents unavailable").to_owned())
@@ -221,11 +307,19 @@ pub(super) fn execute(ctx: &Context, sid: &str, app: &mut AppState, cmd: TaskCom
     let result = (|| -> Result<&'static str, String> {
         match cmd {
             TaskCommand::Create(TaskKind::Agents, text) => {
-                agent()?.spawn(sid, text)?;
-                Ok(ui_text(
-                    "已启动只读子代理 · /agents",
-                    "Agent started · /agents",
-                ))
+                let (options, task) = parse_agent_task(&text)?;
+                let agent = agent()?;
+                let task = task.to_owned();
+                let sid = sid.clone();
+                action
+                    .submissions
+                    .submit(&action.active_session.id, async move {
+                        agent
+                            .spawn_delegated(&sid, task, None, None, options)
+                            .await?;
+                        Ok(ui_text("已启动子代理 · /agents", "Agent started · /agents"))
+                    });
+                Ok(ui_text("正在启动子代理…", "Starting agent…"))
             }
             TaskCommand::Create(TaskKind::Schedule, input) => {
                 let (text, delay, interval) = reminder(&input)?;
@@ -236,8 +330,13 @@ pub(super) fn execute(ctx: &Context, sid: &str, app: &mut AppState, cmd: TaskCom
                 ))
             }
             TaskCommand::Send(id, text) => {
-                agent()?.send(sid, &id, text)?;
-                Ok(ui_text("已发送给子代理", "Sent to agent"))
+                let agent = agent()?;
+                let pending = agent.send(sid, &id, text);
+                action.submissions.submit(sid, async move {
+                    pending.await?;
+                    Ok(ui_text("已发送给子代理", "Sent to agent"))
+                });
+                Ok(ui_text("正在发送…", "Sending…"))
             }
             TaskCommand::Stop(kind, id) => {
                 let (stopped, done_msg) = match kind {

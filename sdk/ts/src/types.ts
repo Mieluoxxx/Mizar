@@ -162,6 +162,7 @@ export interface McpServerStatus {
 }
 
 export interface SessionHeader {
+  delegation?: Delegation;
   id: string;
   formatVersion: number;
   cwd?: string;
@@ -927,7 +928,20 @@ export type SubagentState =
   | "cancelled"
   | "failed";
 
-export interface SubagentInfo {
+export type SubagentMode = "read_only" | "edit" | "inherit";
+export type SubagentWorkspace = "shared" | "worktree" | "layerfs";
+
+export interface Delegation {
+  mode: SubagentMode;
+  workspace: SubagentWorkspace;
+  writeScope: string[];
+  parentCwd: string;
+  layerfsProject?: string;
+}
+
+export interface SubagentInfo extends Partial<Delegation> {
+  cwd?: string | null;
+  changedFiles?: string[];
   id: string;
   task: string;
   status: SubagentState;
@@ -949,6 +963,10 @@ export interface SubagentListResponse {
 }
 
 export interface SubagentSpawnParams {
+  mode?: SubagentMode;
+  workspace?: SubagentWorkspace;
+  /** Relative paths for edit mode. Omit for the entire workspace. */
+  writeScope?: string[];
   sessionId: string;
   task: string;
   model?: string;

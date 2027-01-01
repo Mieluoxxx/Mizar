@@ -54,6 +54,8 @@ pub const EVENT_AGENT_RETRY: &str = "agent/retry";
 pub const EVENT_AGENT_USAGE: &str = "agent/usage";
 pub const EVENT_AGENT_TURN_START: &str = "agent/turn-start";
 pub const EVENT_AGENT_TURN_INPUT: &str = "agent/turn-input";
+/// Async listeners finish per-turn side effects before the slot can advance.
+pub const EVENT_AGENT_TURN_SETTLING: &str = "agent/turn-settling";
 pub const EVENT_AGENT_TURN_END: &str = "agent/turn-end";
 pub const EVENT_AGENT_STEP_START: &str = "agent/step-start";
 pub const EVENT_AGENT_STEP_FIRST_TOKEN: &str = "agent/step-first-token";
@@ -77,7 +79,7 @@ fn ensure_environment_context(session: &Arc<Session>) {
         .filter(|s| !s.is_empty())
         .map(|raw| raw.replace('\\', "/"));
 
-    let text = match cwd {
+    let mut text = match cwd {
         Some(cwd) => format!(
             "<environment_context>\n<cwd>{cwd}</cwd>\n<current_date>{date}</current_date>\n</environment_context>"
         ),
@@ -85,6 +87,19 @@ fn ensure_environment_context(session: &Arc<Session>) {
             "<environment_context>\n<current_date>{date}</current_date>\n</environment_context>"
         ),
     };
+    if let Some(d) = session.header().delegation {
+        let paths = serde_json::json!(d.write_scope).to_string();
+        let scope = mizar_llm::escape_xml_attr(&paths);
+        text.push_str(&format!(
+            "\n<delegation mode=\"{}\" workspace=\"{}\" writeScope=\"{scope}\">",
+            d.mode.as_str(),
+            d.workspace.as_str()
+        ));
+        if d.mode == mizar_session::delegation::SubagentMode::Edit {
+            text.push_str("Read existing files before editing or overwriting them. Only write under the listed relative paths, or within the working directory if none are specified.");
+        }
+        text.push_str("</delegation>");
+    }
     session.append(SessionEvent::context_notice(
         ENVIRONMENT_CONTEXT_SOURCE,
         text,
@@ -540,6 +555,12 @@ pub struct AgentTurnInputEvent {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub ts_ms: u128,
+}
+
+#[derive(Clone)]
+pub struct AgentTurnSettlingEvent {
+    pub session: Arc<Session>,
+    pub turn: u64,
 }
 
 #[derive(Clone)]
@@ -1813,6 +1834,20 @@ impl AgentLoop {
             .map(|(id, _)| id)
     }
 
+    /// Check invalidation under the same slot lock as enqueueing. A concurrent
+    /// cancellation either prevents delivery or discards the already queued input.
+    pub fn followup_unless_cancelled(
+        &self,
+        session_id: &str,
+        msg: InboxMessage,
+        stop: &CancellationToken,
+    ) -> Result<InboxMessageId, AgentError> {
+        self.deliver(session_id, msg, |_| {
+            (!stop.is_cancelled()).then_some(DeliveryOutcome::Woke)
+        })
+        .map(|(id, _)| id)
+    }
+
     pub fn inject_or_followup(
         &self,
         session_id: &str,
@@ -2526,6 +2561,20 @@ impl AgentLoop {
             } else {
                 logger.error(diag.format_for_log());
             }
+        }
+        // Keep the slot busy until all asynchronous turn boundaries have completed.
+        if let Err(err) = self
+            .ctx
+            .parallel(
+                EVENT_AGENT_TURN_SETTLING,
+                AgentTurnSettlingEvent {
+                    session: session.clone(),
+                    turn: guard.turn,
+                },
+            )
+            .await
+        {
+            self.ctx.logger_named("agent-loop").warn(err.to_string());
         }
         let next = self.finish_turn(lease, &session.id, &guard.reason);
         drop(guard);

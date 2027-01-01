@@ -109,6 +109,7 @@ pub(super) async fn run_event_loop(
     let mut terminal_suspended = false;
     let mut panel_jobs = tokio::task::JoinSet::new();
     let mut jobs = tokio::task::JoinSet::new();
+    let mut submissions = super::tasks::Submissions::default();
     let mut system_jobs = tokio::task::JoinSet::new();
     let mut paste_jobs = PasteJobs::new();
     let mut pending_model_action = None;
@@ -203,7 +204,7 @@ pub(super) async fn run_event_loop(
                             if id == active_session.id || !sessions.get_loaded(&id).is_some_and(|s| weak.ptr_eq(&Arc::downgrade(&s))) {
                                 continue;
                             }
-                            if super::tasks::has_pending(ctx,&id) || runtime.as_ref().is_some_and(|rt| rt.has_jobs(&id))
+                            if submissions.pending(&id) || super::tasks::has_pending(ctx,&id) || runtime.as_ref().is_some_and(|rt| rt.has_jobs(&id))
                                 || ctx.agent_loop().is_ok_and(|agent| agent.needs_residency(&id))
                             {
                                 deferred.insert(id, weak);
@@ -279,6 +280,10 @@ pub(super) async fn run_event_loop(
                 Some(result) = update_check.join_next(), if !update_check.is_empty() => {
                     let Ok(Some(tag)) = result else { continue };
                     app.push_startup_notice(NoticeLevel::Info, crate::update::format_update_notice(&tag));
+                    (AppAction::None, true)
+                }
+                Some((owner, result)) = submissions.next() => {
+                    submissions.finish(owner, result, app);
                     (AppAction::None, true)
                 }
                 Some(_) = system_jobs.join_next(), if !system_jobs.is_empty() => continue,
@@ -367,6 +372,7 @@ pub(super) async fn run_event_loop(
             let mut actions = ActionCtx {
                 pending_model_action: &mut pending_model_action,
                 jobs: &mut jobs,
+                submissions: &mut submissions,
                 system_jobs: &mut system_jobs,
                 ctx,
                 config,
@@ -393,6 +399,7 @@ pub(super) async fn run_event_loop(
                 needs_redraw = true;
             }
             actions.handle(action).await;
+            if switching { submissions.restore(app); }
             if switching || (!jobs_were_open && app.overlay.jobs_open()) {
                 super::background_jobs::refresh(ctx, active_session, app);
             }
@@ -400,7 +407,7 @@ pub(super) async fn run_event_loop(
                 let has_jobs = ctx
                     .get::<mizar_jobs::JobsRuntime>(mizar_jobs::SERVICE_JOBS)
                     .is_some_and(|rt| rt.has_jobs(&id));
-                let keep_loaded = has_jobs || super::tasks::has_pending(ctx,&id) || ctx.agent_loop().is_ok_and(|agent| agent.needs_residency(&id));
+                let keep_loaded = has_jobs || submissions.pending(&id) || super::tasks::has_pending(ctx,&id) || ctx.agent_loop().is_ok_and(|agent| agent.needs_residency(&id));
                 deferred.remove(&active_session.id);
                 if keep_loaded {
                     if let Some(old)=sessions.get_loaded(&id) {
@@ -447,6 +454,14 @@ pub(super) async fn run_event_loop(
     task_state.abort_for_session_switch();
     app.overlay
         .resolve_all_approvals(mizar_tui_ui::overlay::ApprovalDecision::Deny);
+    // Workspace setup owns external resources. Cancel cooperatively and let rollback finish
+    // before applying the generic two-second abort policy to unrelated background jobs.
+    if let Some(agents) =
+        ctx.get::<mizar_subagent::SubagentRuntime>(mizar_subagent::SERVICE_SUBAGENT)
+    {
+        agents.shutdown().await;
+    }
+    while submissions.next().await.is_some() {}
     super::actions::drain_session_jobs(&mut jobs).await;
     super::actions::drain_session_jobs(&mut system_jobs).await;
     bin_tasks.shutdown().await;

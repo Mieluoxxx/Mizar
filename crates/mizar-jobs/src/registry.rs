@@ -309,6 +309,7 @@ struct PendingNotice {
 }
 
 struct SessionState {
+    is_subagent: bool,
     session: Weak<Session>,
     generation: u64,
     closing: bool,
@@ -468,6 +469,7 @@ impl JobRegistry {
     }
 
     pub(crate) fn register_session(&self, session: &Arc<Session>) {
+        let is_subagent = session.header().is_subagent();
         let mut st = self.state.lock().unwrap();
         let weak = Arc::downgrade(session);
         if st.closing
@@ -496,6 +498,7 @@ impl JobRegistry {
         st.sessions.insert(
             session.id.clone(),
             SessionState {
+                is_subagent,
                 session: weak,
                 generation,
                 closing: false,
@@ -989,6 +992,9 @@ impl JobRegistry {
                 return false;
             };
             if session.closing
+                // An idle child needs a fresh delegation and capacity check via send.
+                // Active turns still receive injected notices without claiming a wake.
+                || session.is_subagent
                 || session.session.strong_count() == 0
                 || max_consecutive_wakes.is_some_and(|max| session.spent_wakes >= max)
             {

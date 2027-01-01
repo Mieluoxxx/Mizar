@@ -366,5 +366,6 @@ pub fn create_grep_tool(
         idempotent: true,
         open_world: false,
     })
+    .with_restricted_delegation()
     .with_prompt_snippet("Search file contents by regex or literal pattern (ripgrep)")
 }

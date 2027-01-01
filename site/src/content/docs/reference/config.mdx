@@ -299,7 +299,7 @@ EOF
 
 ### 2. 官方宿主 / TUI 扩展 ID（12 个 `KNOWN_HOST_EXTENSION_IDS`）
 
-由 `mizar-client` 与 `mizar-tui` 读取控制宿主及工作台特性开关（加入 `"tui"` 将级联禁用所有 `tui-*` 特性并拒绝进入终端交互模式；加入 `"subagent"` 或 `"schedule"` 可在启动期或 `/reload` 时停用只读子代理或定时提醒插件）：
+由 `mizar-client` 与 `mizar-tui` 读取控制宿主及工作台特性开关（加入 `"tui"` 将级联禁用所有 `tui-*` 特性并拒绝进入终端交互模式；加入 `"subagent"` 或 `"schedule"` 可在启动期或 `/reload` 时停用子代理或定时提醒插件）：
 
 `subagent`、`schedule`、`file-mentions`、`local-bash`、`approval-gate`、`tui`、`tui-emphasis`、`tui-side-panel`、`tui-timeline-rail`、`tui-trajectory-view`、`tui-selection`、`tui-clipboard`
 
@@ -351,3 +351,9 @@ EOF
   }
 }
 ```
+
+## 子代理权限与工作区
+
+仅全局 `settings.json` 可设置 `subagent`。默认值为 `defaultMode: "read_only"`、`maxMode: "edit"`、`maxActive: 128`、`maxWriters: 8` 和 `workspace: "shared"`。要禁止委派写入，将 `maxMode` 设为 `read_only`。仅对可信任务开放 `inherit`，它允许使用父会话已有的 Shell 和外部工具，这些工具不受文件写入范围控制。
+
+从仓库根目录选择 `worktree` 会从 HEAD 创建独立工作树。使用 `layerfs` 时，请自行在 PATH 中提供 LayerFS 2.x CLI、配置其运行环境，并将 `layerfsProject` 指向已有的 `store/project`，`layerfsSource` 指向父工作区绝对路径。子代理从项目 main 派生分支。Mizar 不安装 LayerFS，也不自动发布到 main。

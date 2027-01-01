@@ -52,6 +52,7 @@ pub fn create_write_tool(
 
                 const MAX_PATCH_CONTENT_BYTES: usize = 1024 * 1024;
                 let (operation, old_content) = with_file_mutation_queue(&target, || async {
+                    crate::delegation::check(&call_ctx, &eff_cwd, &target).await?;
                     let (operation, old_content) = match tokio::fs::metadata(&target).await {
                         Ok(meta) => {
                             let old = if meta.len() <= MAX_PATCH_CONTENT_BYTES as u64 {
@@ -69,6 +70,7 @@ pub fn create_write_tool(
                     }
                     let result = tokio::fs::write(&target, &content).await;
                     crate::read::invalidate_index(&target).await;
+                    if result.is_ok() { crate::delegation::written(&call_ctx, &target).await; }
                     result.map(|()| (operation, old_content))
                 })
                 .await?;
@@ -112,6 +114,7 @@ pub fn create_write_tool(
         }]))
     })
     .with_profile_result_projector(file_modify_result_projection)
+    .with_restricted_delegation()
     .with_prompt_snippet("Create or overwrite files")
     .with_prompt_guidelines(vec!["Use write only for new files or complete rewrites.".into()])
 }

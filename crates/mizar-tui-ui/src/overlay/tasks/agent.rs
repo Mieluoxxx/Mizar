@@ -22,6 +22,7 @@ pub enum TaskDetail {
     Agent {
         task: String,
         model: String,
+        workspace: String,
         entries: Vec<AgentEntry>,
     },
 }
@@ -258,6 +259,7 @@ impl AgentView {
         let TaskDetail::Agent {
             task,
             model,
+            workspace,
             entries,
         } = &row.detail
         else {
@@ -317,6 +319,7 @@ impl AgentView {
             lines.push(Line::default());
             plain(&mut lines, model, theme.text_muted, width);
             plain(&mut lines, &row.id, theme.text_muted, width);
+            plain(&mut lines, workspace, theme.text_muted, width);
         } else if entries.is_empty() {
             let text = if row.active {
                 ui_text("等待子代理响应…", "Waiting for agent…")

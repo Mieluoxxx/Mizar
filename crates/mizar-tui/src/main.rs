@@ -187,6 +187,7 @@ async fn tui(
         mcp.trust_files_provider = Some(tui_cfg.trust_files.provider());
     }
     tui_cfg.startup_logs = startup_logs;
+    tui_cfg.subagent = loaded_cfg.subagent_settings();
     tui_cfg.isolated = host.isolated;
     tui_cfg.global_dir = loaded_cfg.global_dir.clone();
     tui_cfg.llm_override = host.llm.clone();

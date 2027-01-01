@@ -54,7 +54,7 @@ mizar bridge --tools-mode coding -C /path/to/workspace
 | **提示词与策略** | `prompt.set_section`、`prompt.remove_section`、`session.set_tool_policy` | 动态增删系统提示词段落，以及按会话差量开关工具 |
 | **动态工具与 MCP** | `tools.register`、`tools.unregister`、`tools.list`、`tools.set_session_active`、`tool.emit_update`、`mcp.reload`、`mcp.status`、`mcp.add`、`mcp.remove`、`mcp.enable`、`mcp.disable`、`mcp.probe` | 注册宿主侧反向工具、推送中间进度、热重载与查询 MCP 状态、原子增删启停 `mcp.json`（含 `--isolated` 下禁改全局）与限并发握手探测 |
 | **插件、信任与调参** | `plugins.status`、`plugins.reload`、`trust.status`、`trust.approve`、`trust.revoke`、`skills.list`、`trajectory.export`、`codemode.set_config`、`hooks.set_config` | 查询/热重载 Agent Plugins 1.1 状态；查询/授权/撤销项目信任指纹（`--isolated` 下禁写且不读全局）；列出技能与遮蔽报告；导出轨迹（`json` / `jsonl`）；进程内热调 `codemode` 与 `hooks` 参数 |
-| **子代理与定时提醒** | `subagent.list`、`subagent.spawn`、`subagent.send`、`subagent.stop`、`schedule.create`、`schedule.list`、`schedule.cancel` | 管理持久化只读子代理（含可用模型列表）与会话级定时提醒，配合 `subagent.changed` / `schedule.changed` 事件刷新 |
+| **子代理与定时提醒** | `subagent.list`、`subagent.spawn`、`subagent.send`、`subagent.stop`、`schedule.create`、`schedule.list`、`schedule.cancel` | 管理持久化子代理（含可用模型列表）与会话级定时提醒，配合 `subagent.changed` / `schedule.changed` 事件刷新 |
 | **回合控制** | `turn.run`、`turn.resume`、`turn.steer`、`turn.followup`、`turn.remove_inbox`、`turn.cancel` | 显式启动新回合（支持持久化 `metadata`）；沿原回合恢复可恢复的中断或取消回合（不追加用户消息）；步间插话或排入下一轮（返回 `messageId`）；取消运行中回合并保留排队消息；显式 `run`/`resume` 返回 `{ runId, sessionId }`，活跃会话上的新 `run`/`resume` 返回 `session_busy` |
 
 </div>

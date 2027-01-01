@@ -178,6 +178,9 @@ impl WriterState {
             if existing.root_session_id.is_none() {
                 existing.root_session_id = header.root_session_id;
             }
+            if existing.delegation.is_none() {
+                existing.delegation = header.delegation;
+            }
             existing.created_at_ms = existing.created_at_ms.min(header.created_at_ms);
             existing.updated_at_ms = existing.updated_at_ms.max(header.updated_at_ms);
             existing.sealed_up_to_seq = existing.sealed_up_to_seq.max(header.sealed_up_to_seq);

@@ -519,11 +519,18 @@ pub fn create_read_tool_with_sessions(
 
                 let file = tokio::fs::File::open(&target).await?;
                 let file_meta = file.metadata().await?;
+                let finish = |output| -> Result<ToolOutput, cordis::BoxError> {
+                    if call_ctx.cancel.is_cancelled() {
+                        return Err("Operation aborted".into());
+                    }
+                    crate::delegation::observe(&call_ctx, &target, &file_meta);
+                    Ok(output)
+                };
                 let canonical = tokio::fs::canonicalize(&target).await.unwrap_or_else(|_| target.clone());
                 let version = FileVersion::new(&canonical, &file_meta);
                 let mut reader = BufReader::with_capacity(64 * 1024, file);
                 if sniff_image_format(reader.fill_buf().await?).is_some() {
-                    return read_image(reader, raw_path, file_meta.len()).await;
+                    return finish(read_image(reader, raw_path, file_meta.len()).await?);
                 }
                 let exact_total = args.get("exact_total").and_then(Value::as_bool).unwrap_or(false);
                 let (page, total_lines) = indexed_page(reader, &target, version, offset, limit, exact_total, &call_ctx.cancel).await?;
@@ -539,7 +546,7 @@ pub fn create_read_tool_with_sessions(
                         "has_more": false,
                         "truncated": false,
                     });
-                    return Ok(ToolOutput::text("(empty file)").with_details(empty_meta));
+                    return finish(ToolOutput::text("(empty file)").with_details(empty_meta));
                 }
 
                 if let Some(total_lines) = total_lines && offset > total_lines {
@@ -620,7 +627,7 @@ pub fn create_read_tool_with_sessions(
                 });
 
                 if let Some(total) = total_lines {meta_json["total_lines"] = json!(total);}
-                Ok(ToolOutput::text(output_text).with_details(meta_json))
+                finish(ToolOutput::text(output_text).with_details(meta_json))
             }
         },
     )
@@ -648,6 +655,7 @@ pub fn create_read_tool_with_sessions(
             }
         ]
     }))
+    .with_restricted_delegation()
     .with_prompt_snippet("Read images or inspect text files with line numbers, offset and limit")
     .with_prompt_guidelines(vec!["Use read to examine files instead of cat or sed.".into()])
 }

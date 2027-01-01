@@ -2539,11 +2539,13 @@ version = "0.5.1"
 dependencies = [
  "cordis",
  "mizar-agent-loop",
+ "mizar-jobs",
  "mizar-llm",
  "mizar-session",
  "mizar-tools",
  "serde",
  "serde_json",
+ "tokio",
  "tokio-util",
  "uuid",
 ]
@@ -4262,6 +4264,7 @@ dependencies = [
  "futures-core",
  "futures-io",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",
