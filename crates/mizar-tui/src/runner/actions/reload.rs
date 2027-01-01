@@ -707,28 +707,7 @@ impl ActionCtx<'_> {
         if let Some(instructions) = self.ctx.get::<AgentInstructions>("agentInstructions") {
             let warnings_out = if settings_valid {
                 let mut config = InstructionsConfig::new(self.app.workspace.clone());
-                config.mizar_home = loaded.global_dir.clone();
-                config.include_default_global = !loaded.isolated;
-                if let Some(inst) = &loaded.settings.instructions {
-                    if let Some(v) = inst.enabled {
-                        config.enabled = v;
-                    }
-                    if let Some(v) = &inst.candidates {
-                        config.candidates.clone_from(v);
-                    }
-                    if let Some(v) = &inst.local_candidates {
-                        config.local_candidates.clone_from(v);
-                    }
-                    if let Some(v) = &inst.project_root_markers {
-                        config.project_root_markers.clone_from(v);
-                    }
-                    if let Some(v) = inst.max_bytes {
-                        config.max_bytes = v;
-                    }
-                    if let Some(v) = inst.max_source_bytes {
-                        config.max_source_bytes = v;
-                    }
-                }
+                loaded.apply_instructions_config(&mut config);
                 instructions.reload_with_config(config)
             } else {
                 instructions.reload()

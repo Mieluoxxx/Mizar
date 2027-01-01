@@ -56,6 +56,8 @@ for (const message of history.messages ?? []) {
 await client.stop();
 ```
 
+Set `noInstructions: true` in `MizarClient` to start the Bridge with `--no-instructions`. This skips automatic global and project instruction files for that process. It preserves the configured model, session persistence and sections supplied through `setPromptSection`. With the option omitted, the Bridge honors `instructions.enabled` in `settings.json`. Using `isolated: true` alone still allows project instructions.
+
 The CLI and SDK use Bridge protocol 3.0. Install the same release of the CLI and `@moguw/mizar-sdk`. `start()` verifies both the protocol major and the exact `bridgeVersion` before exposing `bridge.ready`. An optional leading `v` is accepted. Setting `opts.version` cannot override the SDK release. With `isolated: true` sessions stay in memory even when a sessions directory is supplied. `llmComplete` accepts optional `toolChoice: "auto" | "none"`. For a budget-limited turn, listen for `agent.turn_notice` and read the final text from `agent.turn_end.text` when `reason` is `max_steps`. Send another turn with the same session ID to continue with a new budget.
 
 `runTurn` and `resumeTurn` return `{ runId, sessionId }`; their `agent.turn_start` and `agent.turn_end` notifications carry that same `runId`. `runTurnAndWait` and `resumeTurnAndWait` match only that `runId`, so they are unaffected by other turns. Turns started by queued follow-ups or background-job wakeups use `trigger: "wakeup"` and `runId: null`.

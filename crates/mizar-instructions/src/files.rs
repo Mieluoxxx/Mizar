@@ -89,21 +89,20 @@ pub fn sanitize_candidates(raw: &[String]) -> Vec<String> {
 }
 
 pub fn find_project_root(workspace: &Path, markers: &[String]) -> PathBuf {
-    let effective_ws = canonical_or_abs(workspace);
-    let clean_markers = sanitize_candidates(markers);
-    if clean_markers.is_empty() {
-        return effective_ws;
+    find_root_within(&canonical_or_abs(workspace), markers, None)
+}
+
+fn find_root_within(workspace: &Path, markers: &[String], boundary: Option<&Path>) -> PathBuf {
+    let markers = sanitize_candidates(markers);
+    if markers.is_empty() {
+        return workspace.to_path_buf();
     }
-    let mut cur = effective_ws.clone();
-    loop {
-        if clean_markers.iter().any(|m| cur.join(m).exists()) {
-            return cur;
-        }
-        match cur.parent() {
-            Some(parent) if parent != cur => cur = parent.to_path_buf(),
-            _ => return effective_ws,
-        }
-    }
+    workspace
+        .ancestors()
+        .take_while(|dir| boundary.is_none_or(|root| dir.starts_with(root)))
+        .find(|dir| markers.iter().any(|m| dir.join(m).exists()))
+        .unwrap_or(workspace)
+        .to_path_buf()
 }
 
 pub fn ancestor_chain(project_root: &Path, workspace: &Path) -> Vec<PathBuf> {
@@ -200,6 +199,7 @@ fn read_candidate_file(
     path: &Path,
     max_source_bytes: usize,
     seen: &HashSet<PathBuf>,
+    boundary: Option<&Path>,
 ) -> ReadCandidate {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -220,7 +220,18 @@ fn read_candidate_file(
     if len > max_source_bytes as u64 {
         return ReadCandidate::SkipWarn(oversized_warning(path, len, max_source_bytes));
     }
-    let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical(path));
+    let canonical_path = match std::fs::canonicalize(path) {
+        Ok(target) => target,
+        Err(err) => {
+            return ReadCandidate::SkipWarn(format!(
+                "解析指令文件路径失败 ({}): {err}",
+                path.display()
+            ));
+        }
+    };
+    if boundary.is_some_and(|root| !canonical_path.starts_with(root)) {
+        return ReadCandidate::SkipWarn(format!("跳过指向项目外的指令文件 ({})", path.display()));
+    }
     if seen.contains(&path_key(&canonical_path)) {
         return ReadCandidate::MissingOrEmpty;
     }
@@ -262,6 +273,7 @@ fn read_candidate_file(
 
 struct DiscoveryState<'a> {
     workspace: &'a Path,
+    trusted_root: &'a Path,
     max_source_bytes: usize,
     seen_canonical: HashSet<PathBuf>,
     warnings: Vec<String>,
@@ -277,9 +289,12 @@ impl DiscoveryState<'_> {
         digest_dedup: &mut HashSet<String>,
         out: &mut Vec<DiscoveredFile>,
     ) {
+        let boundary =
+            (*scope_kind != InstructionScopeKind::UserGlobal).then_some(self.trusted_root);
         for filename in filenames {
             let path = dir.join(filename);
-            match read_candidate_file(&path, self.max_source_bytes, &self.seen_canonical) {
+            match read_candidate_file(&path, self.max_source_bytes, &self.seen_canonical, boundary)
+            {
                 ReadCandidate::MissingOrEmpty => {}
                 ReadCandidate::SkipWarn(msg) => self.warnings.push(msg),
                 ReadCandidate::Loaded {
@@ -318,12 +333,17 @@ impl DiscoveryState<'_> {
 
 pub fn discover_instructions(config: &InstructionsConfig) -> DiscoveryResult {
     let effective_ws = canonical_or_abs(&config.workspace);
-    let project_root = find_project_root(&effective_ws, &config.project_root_markers);
+    let trusted_root = find_root_within(&effective_ws, &config.project_root_markers, None);
+    let project_root = match &config.project_root_markers_override {
+        Some(markers) => find_root_within(&effective_ws, markers, Some(&trusted_root)),
+        None => trusted_root.clone(),
+    };
     let base_candidates = sanitize_candidates(&config.candidates);
     let local_candidates = sanitize_candidates(&config.local_candidates);
 
     let mut state = DiscoveryState {
         workspace: &effective_ws,
+        trusted_root: &trusted_root,
         max_source_bytes: config.max_source_bytes,
         seen_canonical: HashSet::new(),
         warnings: Vec::new(),
@@ -334,10 +354,11 @@ pub fn discover_instructions(config: &InstructionsConfig) -> DiscoveryResult {
     if config.include_default_global {
         let mut global_digests = HashSet::new();
         let default_agents = [String::from("AGENTS.md")];
-        let mizar_candidates = if base_candidates.is_empty() {
+        let global_candidates = sanitize_candidates(&config.global_candidates);
+        let mizar_candidates = if global_candidates.is_empty() {
             &default_agents[..]
         } else {
-            &base_candidates[..]
+            &global_candidates[..]
         };
         if let Some(mizar_home) = resolve_mizar_home(config.mizar_home.as_deref()) {
             state.probe_group(
